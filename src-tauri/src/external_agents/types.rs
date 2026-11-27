@@ -533,6 +533,7 @@ pub struct RuntimeAgentDef {
     /// unchanged by its argument or protocol builder. Empty means there is no meaningful
     /// user-selectable sandbox capability.
     pub sandbox_options: &'static [(&'static str, &'static str)],
+    pub(crate) delegation: super::delegation::DelegationPolicy,
     pub list_models_args: Option<&'static [&'static str]>,
     pub list_models_timeout_secs: Option<u64>,
     pub models_from_stderr: bool,

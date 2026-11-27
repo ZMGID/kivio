@@ -113,6 +113,7 @@ pub(crate) async fn chat_send_message(
         user_message_id,
         send_reservation.interruption_epoch(),
         None,
+        None,
     )
     .await
 }
@@ -120,6 +121,35 @@ pub(crate) async fn chat_send_message(
 pub(crate) enum QueuedSendOutcome {
     Sent { user_message_id: String },
     Cancelled,
+}
+
+pub(crate) enum AutomationTurnOutcome {
+    Completed(String),
+    Failed(String),
+    Interrupted,
+}
+
+pub(crate) type SendTargetCheck<'a> =
+    &'a (dyn Fn(&Conversation) -> Result<(), String> + Send + Sync);
+
+fn is_plan_approval(content: &str) -> bool {
+    matches!(
+        content.trim(),
+        "开始执行" | "按计划执行" | "执行计划" | "按这条计划开始执行。"
+    )
+}
+
+pub(crate) fn validate_automation_prompt(content: &str) -> Result<(), String> {
+    if content.trim().is_empty() {
+        return Err("Message text is required".into());
+    }
+    if content.trim_start().starts_with('/')
+        || !crate::chat::slash_commands::command_ranges(content).is_empty()
+        || is_plan_approval(content)
+    {
+        return Err("Automated messages cannot execute slash commands or approve plans".into());
+    }
+    Ok(())
 }
 
 struct SendCompletion<'a>(&'a (dyn Fn() + Send + Sync));
@@ -157,6 +187,70 @@ pub(crate) async fn send_user_message_when_idle(
     // Clear the scheduled-turn guard before releasing Chat's send reservation.
     let _completion = SendCompletion(on_send_finished);
     let user_message_id = format!("msg_{}", Uuid::new_v4());
+    send_backend_user_message(
+        app,
+        conversation_id,
+        content,
+        &user_message_id,
+        &send_reservation,
+        on_user_message_saved,
+        None,
+    )
+    .await?;
+    Ok(QueuedSendOutcome::Sent { user_message_id })
+}
+
+pub(crate) async fn send_automation_message_when_idle(
+    app: &AppHandle,
+    conversation_id: &str,
+    claim: impl FnOnce() -> Result<Option<(String, String)>, String>,
+    check_target: &(dyn Fn(&str, &Conversation) -> Result<(), String> + Send + Sync),
+) -> Result<Option<(String, AutomationTurnOutcome)>, String> {
+    let state = app.state::<AppState>();
+    let Some((reservation, id, content)) =
+        claim_automation_message_when_idle(state.inner(), conversation_id, claim).await?
+    else {
+        return Ok(None);
+    };
+    let outcome = match validate_automation_prompt(&content) {
+        Ok(()) => send_backend_user_message(
+            app,
+            conversation_id,
+            content,
+            &id,
+            &reservation,
+            &|| {},
+            Some(&|target| check_target(&id, target)),
+        )
+        .await
+        .and_then(|reply| automation_turn_outcome(&reply, &id)),
+        Err(error) => Err(error),
+    }
+    .unwrap_or_else(|error| match error.as_str() {
+        "cancelled" => AutomationTurnOutcome::Interrupted,
+        _ => AutomationTurnOutcome::Failed(error),
+    });
+    Ok(Some((id, outcome)))
+}
+
+async fn claim_automation_message_when_idle<'a>(
+    state: &'a AppState,
+    conversation_id: &str,
+    claim: impl FnOnce() -> Result<Option<(String, String)>, String>,
+) -> Result<Option<(ChatSendReservation<'a>, String, String)>, String> {
+    let reservation = ChatSendReservation::acquire_when_idle(state, conversation_id).await;
+    Ok(claim()?.map(|(id, text)| (reservation, id, text)))
+}
+
+async fn send_backend_user_message(
+    app: &AppHandle,
+    conversation_id: &str,
+    content: String,
+    user_message_id: &str,
+    reservation: &ChatSendReservation<'_>,
+    on_user_message_saved: &(dyn Fn() + Send + Sync),
+    check_target: Option<SendTargetCheck<'_>>,
+) -> Result<serde_json::Value, String> {
     let outcome = send_reserved(
         app.clone(),
         app.state::<AppState>(),
@@ -166,19 +260,87 @@ pub(crate) async fn send_user_message_when_idle(
         None,
         None,
         None,
-        Some(user_message_id.clone()),
-        send_reservation.interruption_epoch(),
+        Some(user_message_id.to_string()),
+        reservation.interruption_epoch(),
         Some(on_user_message_saved),
+        check_target,
     )
     .await?;
     if outcome.get("success").and_then(|value| value.as_bool()) == Some(true) {
-        Ok(QueuedSendOutcome::Sent { user_message_id })
+        Ok(outcome)
     } else {
         Err(outcome
             .get("error")
             .and_then(|value| value.as_str())
             .unwrap_or("发送失败")
             .to_string())
+    }
+}
+
+fn automation_turn_outcome(
+    outcome: &serde_json::Value,
+    user_id: &str,
+) -> Result<AutomationTurnOutcome, String> {
+    let conversation = &outcome["conversation"];
+    let messages = conversation["messages"]
+        .as_array()
+        .ok_or("Message history is unavailable")?;
+    let user_index = messages
+        .iter()
+        .position(|message| message["role"] == "user" && message["id"] == user_id)
+        .ok_or("The queued message was not saved")?;
+    let user = &messages[user_index];
+    let interrupted = |message: &serde_json::Value| {
+        matches!(
+            message["stream_outcome"].as_str(),
+            Some("cancelled" | "interrupted")
+        )
+    };
+    if interrupted(user) {
+        return Ok(AutomationTurnOutcome::Interrupted);
+    }
+    let mut first = None;
+    let mut was_interrupted = false;
+    for message in messages[user_index + 1..]
+        .iter()
+        .take_while(|message| message["role"] != "user")
+        .filter(|message| {
+            message["role"] == "assistant"
+                && message["irc_message"].is_null()
+                && !message["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("subagent-result-"))
+                && message["group_id"] == user["group_id"]
+        })
+    {
+        was_interrupted |= interrupted(message);
+        if !message["degraded"].is_null()
+            || message["stream_outcome"]
+                .as_str()
+                .is_some_and(|status| status != "completed")
+        {
+            continue;
+        }
+        let Some(text) = message["content"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+        else {
+            continue;
+        };
+        if message["group_id"]
+            .as_str()
+            .is_some_and(|group| conversation["group_selections"][group] == message["id"])
+        {
+            return Ok(AutomationTurnOutcome::Completed(text.to_string()));
+        }
+        first.get_or_insert(text);
+    }
+    if let Some(text) = first {
+        Ok(AutomationTurnOutcome::Completed(text.to_string()))
+    } else if was_interrupted {
+        Ok(AutomationTurnOutcome::Interrupted)
+    } else {
+        Err("The queued turn has no completed text reply".into())
     }
 }
 
@@ -556,6 +718,104 @@ mod recovery_tests {
     }
 }
 
+#[cfg(test)]
+mod automation_send_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn queue_claim_runs_after_busy_reply_and_uses_current_head() {
+        let state = crate::state::test_app_state();
+        let conversation_id = "queued-thread";
+        let busy = ChatSendReservation::try_acquire(&state, conversation_id).unwrap();
+        let head = std::sync::Mutex::new(("first".to_string(), "old head".to_string()));
+        let waiting = claim_automation_message_when_idle(&state, conversation_id, || {
+            Ok(Some(head.lock().unwrap().clone()))
+        });
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        *head.lock().unwrap() = ("second".to_string(), "edited head".to_string());
+        drop(busy);
+        let (reservation, id, text) = waiting.await.unwrap().unwrap();
+        assert_eq!((id.as_str(), text.as_str()), ("second", "edited head"));
+        assert!(ChatSendReservation::try_acquire(&state, conversation_id).is_none());
+        drop(reservation);
+        assert!(ChatSendReservation::try_acquire(&state, conversation_id).is_some());
+    }
+
+    #[test]
+    fn automation_cannot_trigger_slash_commands_or_plan_approval() {
+        for text in [
+            "  ",
+            "   /goal finish",
+            "请启动/goal 新任务",
+            "Please use /review before finishing",
+            " / ",
+            "开始执行",
+            "  按计划执行\n",
+            "执行计划",
+            "按这条计划开始执行。",
+        ] {
+            assert!(validate_automation_prompt(text).is_err(), "{text}");
+        }
+        for text in [
+            "Please continue the review",
+            "请解释 `/goal` 的用途",
+            "Read C:/repo/plan.md",
+            "你可以解释为什么有人会说“开始执行”吗？",
+        ] {
+            assert!(validate_automation_prompt(text).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn response_from_send_matches_user_id_and_excludes_background_reports() {
+        let reply = json!({"conversation": {
+            "messages": [
+                {"id": "manual", "role": "user", "content": "same question"},
+                {"id": "old", "role": "assistant", "content": "prior answer"},
+                {"id": "target", "role": "user", "content": "same question"},
+                {"id": "subagent-result-job", "role": "assistant", "content": "background job"},
+                {"id": "irc", "role": "assistant", "content": "background message", "irc_message": {}},
+                {"id": "other-arm", "role": "assistant", "content": "different group", "group_id": "other"},
+                {"id": "answer", "role": "assistant", "content": " the exact answer\n", "stream_outcome": "completed"},
+                {"id": "later", "role": "user", "content": "same question"},
+                {"id": "next", "role": "assistant", "content": "later answer"}
+            ]
+        }});
+        assert!(matches!(
+            automation_turn_outcome(&reply, "target").unwrap(),
+            AutomationTurnOutcome::Completed(text) if text == " the exact answer\n"
+        ));
+        assert!(automation_turn_outcome(&reply, "unknown").is_err());
+    }
+
+    #[test]
+    fn cancelled_turn_does_not_return_partial_text_and_fan_out_uses_selected_result() {
+        let reply = json!({"conversation": {
+            "group_selections": {"g": "picked"},
+            "messages": [
+                {"id": "grouped", "role": "user", "group_id": "g"},
+                {"id": "degraded", "role": "assistant", "group_id": "g", "content": "degraded", "degraded": {}},
+                {"id": "first", "role": "assistant", "group_id": "g", "content": "first"},
+                {"id": "picked", "role": "assistant", "group_id": "g", "content": "picked"},
+                {"id": "stopped", "role": "user"},
+                {"id": "partial", "role": "assistant", "content": "partial", "stream_outcome": "cancelled"},
+                {"id": "next", "role": "user"},
+                {"id": "next-answer", "role": "assistant", "content": "next"}
+            ]
+        }});
+        assert!(matches!(
+            automation_turn_outcome(&reply, "grouped").unwrap(),
+            AutomationTurnOutcome::Completed(text) if text == "picked"
+        ));
+        assert!(matches!(
+            automation_turn_outcome(&reply, "stopped").unwrap(),
+            AutomationTurnOutcome::Interrupted
+        ));
+    }
+}
+
 /// The send transaction; the caller already holds the conversation's send reservation.
 #[allow(clippy::too_many_arguments)]
 async fn send_reserved(
@@ -570,6 +830,7 @@ async fn send_reserved(
     user_message_id: Option<String>,
     interruption_epoch: u64,
     on_user_message_saved: Option<&(dyn Fn() + Send + Sync)>,
+    check_target: Option<SendTargetCheck<'_>>,
 ) -> Result<serde_json::Value, String> {
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("send_reserved entered");
@@ -679,12 +940,8 @@ async fn send_reserved(
     }
 
     let plan_message_id = plan_message_id.or_else(|| {
-        (conversation.agent_plan_state.document.is_some()
-            && matches!(
-                content.trim(),
-                "开始执行" | "按计划执行" | "执行计划" | "按这条计划开始执行。"
-            ))
-        .then(String::new)
+        (conversation.agent_plan_state.document.is_some() && is_plan_approval(&content))
+            .then(String::new)
     });
     let selected_plan = if let Some(id) = plan_message_id.as_deref() {
         let snapshot = crate::chat::plan_document::prepare_execution(&app, &mut conversation, id)?;
@@ -835,6 +1092,9 @@ async fn send_reserved(
             let selected_plan = selected_plan.clone();
             let plan_message_id = plan_message_id.clone();
             move |latest| {
+                if let Some(check) = check_target {
+                    check(latest)?;
+                }
                 if latest
                     .messages
                     .iter()

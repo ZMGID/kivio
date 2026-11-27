@@ -107,10 +107,14 @@ Kivio 向外部 CLI 代理和 Codex 语音编排提供工具的统一本机 MCP 
 服务通过 `serverInfo.icons` 声明应用标志的透明 PNG。Kivio 作为 MCP 客户端时，在 MCP 列表自动显示服务声明的图标，按明暗主题选择，缺失或加载失败回退默认 MCP 图标。传输与图标校验规则仍以工程规范为准。
 _Avoid_: 将聊天 MCP 和语音 MCP 命名为两个长期独立的 Kivio 服务
 
+**编排子对话**：通过 Kivio-server 创建的独立聊天对话，可在侧栏打开。本地 CLI 调用 `kivio_thread_list`，传入 `{"view":"agents"}` 查看可选代理，再向 `delegate_task` 传入 `agent` 和 `task`。省略 `agent` 时沿用当前运行时。子对话继承工作区，按目标 CLI 的原生权限模式运行。目标无法继承当前权限时，由用户确认这条子对话的权限。子对话可在配置的委派深度内继续派工，默认允许两层。任务 ID 对应首条消息，用 `task_status` 读取这条消息的执行结果。
+
+**编排消息队列**：聊天 CLI 和语音编排提交的待发送文本，按目标对话持久化。待发项支持读取、编辑、取消和排序。聊天发送入口取得空闲预留后领取下一项，已领取的项保留同一消息 ID。用户在编辑器里的窗口内队列由编辑器管理。
+
 ### 页面回复
 
 **页面回复**：
-代理用 `html_render` 发布一个自包含 HTML 页面（图表、表格、示意图、界面草图），页面无边框地显示在对话时间线里、回复正文上方，自动适配高度，跟随应用主题（T3 同名变量 `--background`、`--foreground`、`--card`、`--border`、`--chart-1..6`、`--radius` 等），悬停提供全屏与在浏览器打开。`html_preview` 先在无头浏览器里按回复栏宽度（默认 728px）截图，返回截图、内容高度与控制台输出供自查。页面存为会话附件 `htmlrender-<uuid>.html`，随会话删除、分叉复制、未被引用时由附件回收清理；以沙箱、无同源、独立预览源加载。拒收 CSS 中的视口高度单位；本地图片只从会话工作目录与附件目录内联并校验文件头，单图 10 MiB、整页 25 MiB。截图优先使用系统 Edge/Chrome，没有时从官方 Chrome for Testing 下载一次到应用数据目录 `html-preview-browser/`；浏览器不可用不影响发布。内置运行时进程内直接调用。Claude、Codex、Pi、dsh 与本机 ACP 代理经 `Kivio-server` 调用，接入方式见[工程规范](docs/engineering-standards.md#kivio-server-统一提供本机-mcp-工具)。Antigravity 及 WSL 启动的代理仍可用 ```html 代码块预览。
+代理用 `html_render` 发布一个自包含 HTML 页面（图表、表格、示意图、界面草图），页面无边框地显示在对话时间线里、回复正文上方，自动适配高度，跟随应用主题（T3 同名变量 `--background`、`--foreground`、`--card`、`--border`、`--chart-1..6`、`--radius` 等），悬停提供全屏与在浏览器打开。`html_preview` 先在无头浏览器里按回复栏宽度（默认 728px）截图，返回截图、内容高度与控制台输出供自查。页面存为会话附件 `htmlrender-<uuid>.html`，随会话删除、分叉复制、未被引用时由附件回收清理；以沙箱、无同源、独立预览源加载。拒收 CSS 中的视口高度单位；本地图片只从会话工作目录与附件目录内联并校验文件头，单图 10 MiB、整页 25 MiB。截图优先使用系统 Edge/Chrome，没有时从官方 Chrome for Testing 下载一次到应用数据目录 `html-preview-browser/`；浏览器不可用不影响发布。内置运行时进程内直接调用。Claude、Codex、Pi、dsh 与本机 ACP 代理经 `Kivio-server` 调用，接入方式见[工程规范](docs/engineering-standards.md#kivio-server-统一提供本机-mcp-工具)。本机 Antigravity 通过 `tool_search` 和 `tool_call` 使用两个 HTML 工具。WSL 启动的代理仍可用 ```html 代码块预览。
 _Avoid_: 网页卡片、artifact
 
 ### 语音编排
@@ -122,7 +126,7 @@ Codex 订阅语音的媒体会话归原生端所有。聊天页整页刷新或�
 _Avoid_: 语音输入、听写
 
 **编排对话**：
-GPT-Live 通道使用标题为「语音编排」、助手哨兵为 `asst_voice_orchestrator` 的内置运行时对话，跨通话复用；默认用当前选中的模型，设置「语音编排」可单独指定编排模型。Codex 通道使用独立的临时 Codex 编排线程，不使用该模型覆盖。两条通道复用 `kivio_*` 工具（列出代理/项目/对话、读取、新建、发送、中断），可派发给内置运行时或任意外部 CLI 代理；工具免审批，被派发对话保留各自的权限模式。Codex 通道通过 `Kivio-server` 取得仅允许编排工具的通话凭据。服务仅监听本机随机端口，校验 Bearer、Host 与 Origin。挂断撤销通话凭据，不关闭共享服务，具体生命周期见工程规范。不把 API 密钥发送给前端。
+GPT-Live 通道使用标题为「语音编排」、助手哨兵为 `asst_voice_orchestrator` 的内置运行时对话，跨通话复用；默认用当前选中的模型，设置「语音编排」可单独指定编排模型。Codex 通道使用独立的临时 Codex 编排线程，不使用该模型覆盖。两条通道通过 `tool_search` 和 `tool_call` 使用与聊天 CLI 相同的线程、队列和委派工具。语音可按项目和代理派发，已派任务进入目标对话的持久队列，按任务 ID 查进度。通话授权覆盖这些动作，目标对话仍保留自己的运行权限。Codex 通道通过 `Kivio-server` 取得通话凭据，GPT-Live 在进程内调用同一套工具。服务仅监听本机随机端口，校验 Bearer、Host 与 Origin。挂断撤销通话凭据，不关闭共享服务，具体生命周期见工程规范。不把 API 密钥发送给前端。
 GPT-Live 重连时，编排对话若仍在生成则明确报忙，等待旧任务完成后重试再应用本次模型选择，不静默沿用旧模型。工具等待多模型回答时优先返回本轮选中的成功非空回答，否则返回首个成功非空回答；只有本轮没有可用回答才报告失败，不跨用户轮次取结果。
 _Avoid_: 大脑、隐藏会话
 

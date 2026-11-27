@@ -157,7 +157,7 @@ mod tests {
                     RetryStrategy::NeverReplay,
                 ),
                 "claude" => (
-                    AdditionalDirsStrategy::ConversationOnly,
+                    AdditionalDirsStrategy::Effective,
                     ModelSelectionStrategy::ClaudeWire,
                     RegenerateStrategy::None,
                     ApprovalStrategy::Default,

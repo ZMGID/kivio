@@ -1420,15 +1420,10 @@ fn append_voice_orchestration_tools(
     is_brain: bool,
 ) {
     if is_brain {
-        tools.extend([
-            crate::mcp::types::native_kivio_list_agents_tool(),
-            crate::mcp::types::native_kivio_list_projects_tool(),
-            crate::mcp::types::native_kivio_list_conversations_tool(),
-            crate::mcp::types::native_kivio_read_conversation_tool(),
-            crate::mcp::types::native_kivio_create_conversation_tool(),
-            crate::mcp::types::native_kivio_send_message_tool(),
-            crate::mcp::types::native_kivio_interrupt_tool(),
-        ]);
+        tools.extend(
+            [crate::app_mcp::TOOL_SEARCH, crate::app_mcp::TOOL_CALL]
+                .map(crate::app_mcp::native_voice_gateway),
+        );
     }
 }
 
@@ -1622,16 +1617,7 @@ mod tests {
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            [
-                "web_fetch",
-                "kivio_list_agents",
-                "kivio_list_projects",
-                "kivio_list_conversations",
-                "kivio_read_conversation",
-                "kivio_create_conversation",
-                "kivio_send_message",
-                "kivio_interrupt",
-            ]
+            ["web_fetch", "tool_search", "tool_call",]
         );
     }
 

@@ -880,20 +880,6 @@ impl ExecuteTestHost {
     }
 
     #[test]
-    fn voice_orchestration_wait_owns_its_timeout() {
-        let mut tool = crate::mcp::types::native_save_assistant_tool();
-        tool.name = "kivio_send_message".into();
-        assert_eq!(
-            effective_tool_timeout_ms(
-                &Settings::default(),
-                &tool,
-                &serde_json::json!({"wait": true})
-            ),
-            NO_OUTER_TOOL_TIMEOUT
-        );
-    }
-
-    #[test]
     fn native_subagent_wait_owns_its_timeout() {
         let mut settings = Settings::default();
         settings.chat_tools.tool_timeout_ms = 1_000;

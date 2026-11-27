@@ -19,6 +19,7 @@ import {
   isClaudePlanApproval,
   isCursorPlanApproval,
   isEnterPlanApproval,
+  ordinaryToolApprovalActions,
   PLAN_APPROVAL_ACTIONS,
   toolApprovalTitle,
 } from '../toolApproval'
@@ -106,11 +107,7 @@ function PopoutPendingSlot({
                   { label: '不用，直接做', disabled: toolConfirmSubmitting, onSelect: () => { void resolveToolConfirm(false) } },
                   { label: '进入计划模式', primary: true, disabled: toolConfirmSubmitting, onSelect: () => { void resolveToolConfirm(true) } },
                 ]
-                : [
-                  { label: '拒绝', disabled: toolConfirmSubmitting, onSelect: () => { void resolveToolConfirm(false) } },
-                  { label: '总是允许', disabled: toolConfirmSubmitting, onSelect: () => { void resolveToolConfirm(true, true) } },
-                  { label: '允许一次', primary: true, disabled: toolConfirmSubmitting, onSelect: () => { void resolveToolConfirm(true) } },
-                ]}
+                : ordinaryToolApprovalActions(pendingToolConfirm, toolConfirmSubmitting, resolveToolConfirm)}
           />
         )}
         {pendingSessionConsent && (

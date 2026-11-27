@@ -34,16 +34,12 @@ use super::registry::NativeToolContext;
 use super::types::{
     native_advisor_tool, native_automation_tool, native_bash_output_tool, native_edit_file_tool,
     native_glob_files_tool, native_html_preview_tool, native_html_render_tool,
-    native_kill_background_tool, native_kivio_create_conversation_tool,
-    native_kivio_interrupt_tool, native_kivio_list_agents_tool,
-    native_kivio_list_conversations_tool, native_kivio_list_projects_tool,
-    native_kivio_read_conversation_tool, native_kivio_send_message_tool,
-    native_knowledge_search_tool, native_list_dir_tool, native_memory_modify_tool,
-    native_memory_read_tool, native_memory_search_tool, native_present_artifacts_tool,
-    native_read_file_tool, native_run_command_tool, native_save_assistant_tool,
-    native_search_files_tool, native_web_fetch_tool, native_web_search_tool,
-    native_write_file_tool, ChatToolArtifact, ChatToolDefinition, McpToolCallResult,
-    PRESENT_ARTIFACTS_ARGUMENTS_MAX_CHARS,
+    native_kill_background_tool, native_knowledge_search_tool, native_list_dir_tool,
+    native_memory_modify_tool, native_memory_read_tool, native_memory_search_tool,
+    native_present_artifacts_tool, native_read_file_tool, native_run_command_tool,
+    native_save_assistant_tool, native_search_files_tool, native_web_fetch_tool,
+    native_web_search_tool, native_write_file_tool, ChatToolArtifact, ChatToolDefinition,
+    McpToolCallResult, PRESENT_ARTIFACTS_ARGUMENTS_MAX_CHARS,
 };
 
 /// Gate signature mirrors `list_native_builtin_tool_defs(native,
@@ -366,8 +362,8 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
     },
     NativeToolEntry {
         load_mode: ToolLoadMode::Essential,
-        name: "kivio_list_agents",
-        def: native_kivio_list_agents_tool,
+        name: crate::app_mcp::TOOL_SEARCH,
+        def: || crate::app_mcp::native_voice_gateway(crate::app_mcp::TOOL_SEARCH),
         enabled: |_, _, _| false,
         parallel_safe: false,
         timeout: ToolTimeout::Default,
@@ -376,82 +372,12 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
         read_only: true,
         read_only_actions: &[],
         requires_session_consent: false,
-        call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_list_agents")),
+        call: NativeToolCall::Async(|ctx| call_voice_gateway(ctx, crate::app_mcp::TOOL_SEARCH)),
     },
     NativeToolEntry {
         load_mode: ToolLoadMode::Essential,
-        name: "kivio_list_projects",
-        def: native_kivio_list_projects_tool,
-        enabled: |_, _, _| false,
-        parallel_safe: false,
-        timeout: ToolTimeout::Default,
-        arguments: ArgumentPolicy::Schema,
-        bypasses_approval: true,
-        read_only: true,
-        read_only_actions: &[],
-        requires_session_consent: false,
-        call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_list_projects")),
-    },
-    NativeToolEntry {
-        load_mode: ToolLoadMode::Essential,
-        name: "kivio_list_conversations",
-        def: native_kivio_list_conversations_tool,
-        enabled: |_, _, _| false,
-        parallel_safe: false,
-        timeout: ToolTimeout::Default,
-        arguments: ArgumentPolicy::Schema,
-        bypasses_approval: true,
-        read_only: true,
-        read_only_actions: &[],
-        requires_session_consent: false,
-        call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_list_conversations")),
-    },
-    NativeToolEntry {
-        load_mode: ToolLoadMode::Essential,
-        name: "kivio_read_conversation",
-        def: native_kivio_read_conversation_tool,
-        enabled: |_, _, _| false,
-        parallel_safe: false,
-        timeout: ToolTimeout::Default,
-        arguments: ArgumentPolicy::Schema,
-        bypasses_approval: true,
-        read_only: true,
-        read_only_actions: &[],
-        requires_session_consent: false,
-        call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_read_conversation")),
-    },
-    NativeToolEntry {
-        load_mode: ToolLoadMode::Essential,
-        name: "kivio_create_conversation",
-        def: native_kivio_create_conversation_tool,
-        enabled: |_, _, _| false,
-        parallel_safe: false,
-        timeout: ToolTimeout::Managed,
-        arguments: ArgumentPolicy::Schema,
-        bypasses_approval: true,
-        read_only: false,
-        read_only_actions: &[],
-        requires_session_consent: false,
-        call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_create_conversation")),
-    },
-    NativeToolEntry {
-        load_mode: ToolLoadMode::Essential,
-        name: "kivio_send_message",
-        def: native_kivio_send_message_tool,
-        enabled: |_, _, _| false,
-        parallel_safe: false,
-        timeout: ToolTimeout::Managed,
-        arguments: ArgumentPolicy::Schema,
-        bypasses_approval: true,
-        read_only: false,
-        read_only_actions: &[],
-        requires_session_consent: false,
-        call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_send_message")),
-    },
-    NativeToolEntry {
-        load_mode: ToolLoadMode::Essential,
-        name: "kivio_interrupt",
-        def: native_kivio_interrupt_tool,
+        name: crate::app_mcp::TOOL_CALL,
+        def: || crate::app_mcp::native_voice_gateway(crate::app_mcp::TOOL_CALL),
         enabled: |_, _, _| false,
         parallel_safe: false,
         timeout: ToolTimeout::Default,
@@ -460,7 +386,7 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
         read_only: false,
         read_only_actions: &[],
         requires_session_consent: false,
-        call: NativeToolCall::Async(|ctx| call_voice_tool(ctx, "kivio_interrupt")),
+        call: NativeToolCall::Async(|ctx| call_voice_gateway(ctx, crate::app_mcp::TOOL_CALL)),
     },
     NativeToolEntry {
         load_mode: ToolLoadMode::Essential,
@@ -1635,11 +1561,20 @@ fn call_save_assistant(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
     })
 }
 
-fn call_voice_tool<'a>(ctx: NativeCallCtx<'a>, name: &'static str) -> NativeToolFuture<'a> {
+fn call_voice_gateway<'a>(ctx: NativeCallCtx<'a>, name: &'static str) -> NativeToolFuture<'a> {
     Box::pin(async move {
-        crate::chat::voice_orchestrator::call_tool(ctx.app, name, ctx.arguments)
-            .await
-            .map(text_tool_result)
+        let native = ctx
+            .native_ctx
+            .filter(|context| context.depth == 0)
+            .ok_or("Voice orchestration requires a top-level voice conversation")?;
+        crate::app_mcp::call_native_voice_gateway(
+            ctx.app,
+            &native.conversation_id,
+            name,
+            ctx.arguments,
+        )
+        .await
+        .map(text_tool_result)
     })
 }
 
@@ -1831,13 +1766,8 @@ mod tests {
             "edit",
             "bash",
             "save_assistant",
-            "kivio_list_agents",
-            "kivio_list_projects",
-            "kivio_list_conversations",
-            "kivio_read_conversation",
-            "kivio_create_conversation",
-            "kivio_send_message",
-            "kivio_interrupt",
+            "tool_search",
+            "tool_call",
             "present_artifacts",
             "save_plan",
             "todo_write",
@@ -1882,13 +1812,7 @@ mod tests {
 
     #[test]
     fn tool_policies_preserve_native_lifetimes_and_task_validation() {
-        for name in [
-            "bash",
-            "task",
-            "wait",
-            "kivio_create_conversation",
-            "kivio_send_message",
-        ] {
+        for name in ["bash", "task", "wait"] {
             let tool = (find_entry(name).unwrap().def)();
             assert_eq!(
                 tool.timeout_policy()
@@ -2161,13 +2085,8 @@ mod tests {
         "bash_output",
         "kill_background",
         "save_assistant",
-        "kivio_list_agents",
-        "kivio_list_projects",
-        "kivio_list_conversations",
-        "kivio_read_conversation",
-        "kivio_create_conversation",
-        "kivio_send_message",
-        "kivio_interrupt",
+        "tool_search",
+        "tool_call",
         "present_artifacts",
         "html_render",
         "html_preview",
@@ -2242,13 +2161,8 @@ mod tests {
             bypass,
             [
                 "advisor",
-                "kivio_list_agents",
-                "kivio_list_projects",
-                "kivio_list_conversations",
-                "kivio_read_conversation",
-                "kivio_create_conversation",
-                "kivio_send_message",
-                "kivio_interrupt",
+                "tool_search",
+                "tool_call",
                 "present_artifacts",
                 "html_render",
                 "html_preview",
@@ -2288,10 +2202,7 @@ mod tests {
                 "grep",
                 "glob",
                 "bash_output",
-                "kivio_list_agents",
-                "kivio_list_projects",
-                "kivio_list_conversations",
-                "kivio_read_conversation",
+                "tool_search",
                 "present_artifacts",
                 "html_render",
                 "html_preview",
@@ -2342,15 +2253,7 @@ mod tests {
     #[test]
     fn voice_orchestration_tools_are_brain_only_and_bypass_approval() {
         let native = ChatNativeToolsConfig::default();
-        for name in [
-            "kivio_list_agents",
-            "kivio_list_projects",
-            "kivio_list_conversations",
-            "kivio_read_conversation",
-            "kivio_create_conversation",
-            "kivio_send_message",
-            "kivio_interrupt",
-        ] {
+        for name in ["tool_search", "tool_call"] {
             let entry = find_entry(name).unwrap();
             assert!(!(entry.enabled)(&native, true, true), "{name}");
             assert!(!(entry.enabled)(&native, false, false), "{name}");

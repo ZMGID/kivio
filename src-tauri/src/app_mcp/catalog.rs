@@ -1,0 +1,227 @@
+use serde_json::{json, Value};
+
+use super::{gemini_questions, ToolOutput, ToolScope};
+use crate::html_render;
+
+pub(crate) const TOOL_SEARCH: &str = "tool_search";
+pub(crate) const TOOL_CALL: &str = "tool_call";
+const MAX_QUERY_LENGTH: usize = 256;
+const MAX_SEARCH_RESULTS: usize = 5;
+const MAX_SEARCH_ENTRY_BYTES: usize = 12 * 1024;
+
+pub(super) fn discovery_definitions() -> [Value; 2] {
+    [
+        json!({
+            "name": TOOL_SEARCH,
+            "description": "Find Kivio tools by name or keyword. For agent delegation, look up kivio_thread_list and delegate_task. Search for html_preview to preview HTML. Call the selected tool with tool_call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "maxLength": MAX_QUERY_LENGTH}},
+                "required": ["query"],
+            },
+        }),
+        json!({
+            "name": TOOL_CALL,
+            "description": "Run a deferred Kivio tool by its exact name. Use tool_search for its inputSchema, then pass its parameters as arguments.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}},
+                "required": ["name", "arguments"],
+            },
+        }),
+    ]
+}
+
+#[derive(Default)]
+pub(super) struct ToolCatalog {
+    pub(super) eager: Vec<Value>,
+    deferred: Vec<Value>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CatalogCall<'a> {
+    Search(&'a str),
+    Invoke { name: &'a str, arguments: &'a Value },
+}
+
+impl ToolCatalog {
+    pub(super) fn new(scope: ToolScope, deferred: Vec<Value>) -> Self {
+        let mut catalog = Self::default();
+        match scope {
+            ToolScope::Chat | ToolScope::AntigravityChat | ToolScope::GeminiChat => {
+                for tool in html_render::tool_definitions() {
+                    match tool["name"].as_str() {
+                        Some(html_render::HTML_RENDER_TOOL)
+                            if !matches!(scope, ToolScope::AntigravityChat) =>
+                        {
+                            catalog.eager.push(tool);
+                        }
+                        Some(html_render::HTML_RENDER_TOOL | html_render::HTML_PREVIEW_TOOL) => {
+                            catalog.deferred.push(tool);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ToolScope::Voice => {}
+        }
+        catalog.eager.extend(discovery_definitions());
+        if matches!(scope, ToolScope::GeminiChat) {
+            let ask = crate::chat::ask_user::ask_user_tool();
+            catalog.eager.push(json!({
+                "name": gemini_questions::TOOL,
+                "description": ask.description,
+                "inputSchema": ask.input_schema,
+            }));
+        }
+        catalog.deferred.extend(deferred);
+        catalog
+    }
+
+    pub(super) fn resolve<'a>(
+        &self,
+        name: &'a str,
+        arguments: &'a Value,
+    ) -> Result<CatalogCall<'a>, &'static str> {
+        if !self
+            .eager
+            .iter()
+            .chain(&self.deferred)
+            .any(|tool| tool["name"] == name)
+        {
+            return Err("Unknown tool");
+        }
+        if !arguments.is_object() {
+            return Err("Invalid tool arguments");
+        }
+        match name {
+            TOOL_SEARCH => {
+                let query = arguments["query"]
+                    .as_str()
+                    .filter(|query| {
+                        query.chars().take(MAX_QUERY_LENGTH + 1).count() <= MAX_QUERY_LENGTH
+                    })
+                    .ok_or("Invalid tool_search query")?;
+                Ok(CatalogCall::Search(query.trim()))
+            }
+            TOOL_CALL => {
+                let name = arguments["name"].as_str().ok_or("Invalid tool_call name")?;
+                if !self.deferred.iter().any(|tool| tool["name"] == name) {
+                    return Err("Unknown deferred tool");
+                }
+                let arguments = &arguments["arguments"];
+                if !arguments.is_object() {
+                    return Err("Invalid tool_call arguments");
+                }
+                Ok(CatalogCall::Invoke { name, arguments })
+            }
+            _ => Ok(CatalogCall::Invoke { name, arguments }),
+        }
+    }
+
+    pub(super) fn search(&self, query: &str) -> ToolOutput {
+        let query = query.to_lowercase();
+        let terms: Vec<_> = query.split_whitespace().collect();
+        let mut matches = self
+            .deferred
+            .iter()
+            .filter_map(|tool| {
+                let name = tool["name"].as_str().unwrap_or_default().to_lowercase();
+                let description = tool["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase();
+                terms
+                    .iter()
+                    .all(|&term| name.contains(term) || description.contains(term))
+                    .then_some((name != query, tool))
+            })
+            .collect::<Vec<_>>();
+        matches.sort_by_key(|(partial, _)| *partial);
+
+        let mut tools = Vec::new();
+        let mut remaining = MAX_SEARCH_ENTRY_BYTES;
+        let mut truncated = false;
+        for (_, tool) in matches {
+            if tools.len() == MAX_SEARCH_RESULTS {
+                truncated = true;
+                break;
+            }
+            let size = tool.to_string().len();
+            if size > remaining {
+                truncated = true;
+                continue;
+            }
+            remaining -= size;
+            tools.push(tool);
+        }
+        let structured = json!({"tools": tools, "truncated": truncated});
+        ToolOutput {
+            text: structured.to_string(),
+            structured: Some(structured),
+            image_png_base64: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_name_wins_before_the_result_limit() {
+        let mut catalog = ToolCatalog {
+            deferred: (1..=6)
+                .map(|i| json!({"name": format!("preview_{i}"), "inputSchema":{"type":"object"}}))
+                .collect(),
+            ..ToolCatalog::default()
+        };
+        catalog
+            .deferred
+            .push(json!({"name":"preview", "inputSchema":{"type":"object"}}));
+        let result = catalog.search("PREVIEW").structured.unwrap();
+        let names: Vec<_> = result["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "preview",
+                "preview_1",
+                "preview_2",
+                "preview_3",
+                "preview_4"
+            ]
+        );
+        assert_eq!(result["truncated"], true);
+    }
+
+    #[test]
+    fn schema_budget_keeps_full_definitions_and_reports_truncation() {
+        let large_schema = json!({"type":"object", "description":"x".repeat(7 * 1024)});
+        let small_schema = json!({"type":"object"});
+        let catalog = ToolCatalog {
+            deferred: vec![
+                json!({"name":"preview_a", "inputSchema":large_schema}),
+                json!({"name":"preview_b", "inputSchema":large_schema}),
+                json!({"name":"preview_c", "inputSchema":small_schema}),
+            ],
+            ..ToolCatalog::default()
+        };
+        let output = catalog.search("preview");
+        assert!(output.text.len() <= 12 * 1024);
+        assert_eq!(
+            output.structured.unwrap(),
+            json!({
+                "tools":[
+                    {"name":"preview_a", "inputSchema":large_schema},
+                    {"name":"preview_c", "inputSchema":small_schema},
+                ],
+                "truncated":true,
+            })
+        );
+    }
+}

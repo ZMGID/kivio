@@ -89,6 +89,7 @@ pub const DSH_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     auth_probe_args: None,
     fallback_models: OFFICIAL_MODELS,
     reasoning_options: REASONING,
+    delegation: crate::external_agents::delegation::DSH,
     sandbox_options: &[
         ("read-only", "只读"),
         ("workspace-write", "工作区写 (默认)"),

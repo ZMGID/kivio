@@ -29,6 +29,8 @@ pub mod model;
 pub(crate) mod model_database;
 pub mod model_metadata;
 pub(crate) mod notification_viewing;
+pub(crate) mod orchestration;
+pub(crate) mod orchestration_queue;
 pub mod plan;
 pub mod plan_document;
 pub mod popout;

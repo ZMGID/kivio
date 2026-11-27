@@ -7,8 +7,12 @@ async function fixture(t) {
   const calls = []
   const cancelled = Promise.withResolvers()
   const started = Promise.withResolvers()
-  const catalog = ['html_render', 'html_preview'].map(name => ({
-    name, description: name, inputSchema: { type: 'object', properties: { html: { type: 'string' } } },
+  const catalog = Object.entries({
+    html_render: { html: { type: 'string' } },
+    tool_search: { query: { type: 'string' } },
+    tool_call: { name: { type: 'string' }, arguments: { type: 'object' } },
+  }).map(([name, properties]) => ({
+    name, description: name, inputSchema: { type: 'object', properties },
   }))
   const state = { catalog, revoked: false }
   const server = createServer(async (request, response) => {
@@ -66,7 +70,9 @@ async function fixture(t) {
 test('Pi discovers chat tools and preserves text, images and structured output', async t => {
   const { load, calls } = await fixture(t)
   const client = await load()
-  assert.deepEqual([...client.tools.keys()], ['mcp__Kivio-server__html_render', 'mcp__Kivio-server__html_preview'])
+  assert.deepEqual([...client.tools.keys()], [
+    'mcp__Kivio-server__html_render', 'mcp__Kivio-server__tool_search', 'mcp__Kivio-server__tool_call',
+  ])
   const result = await client.execute('<p>Hello</p>')
   assert.deepEqual(result.content, [{ type: 'text', text: 'htmlrender-test.html' }, { type: 'image', mimeType: 'image/png', data: 'cG5n' }])
   assert.equal(result.structuredContent.structuredContent.height, 120)

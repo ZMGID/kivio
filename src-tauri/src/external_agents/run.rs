@@ -293,6 +293,11 @@ async fn run_external_cli_reply_owned(
             def.name
         )
     })?;
+    let workspace_only =
+        match app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>() {
+            Some(queue) => queue.delegated_workspace_only(app, conversation, &resolved_bin)?,
+            None => false,
+        };
     let launch_identity =
         crate::external_agents::overrides::LaunchIdentity::capture(def, &resolved_bin);
     if crate::external_agents::overrides::launch_revision(def.id) != Some(launch_revision) {
@@ -638,7 +643,11 @@ async fn run_external_cli_reply_owned(
         }
     }
 
-    let mut extra_dirs = extra_allowed_dirs_for_agent(def, &settings.chat_tools.skill_scan_paths);
+    let mut extra_dirs = if workspace_only {
+        Vec::new()
+    } else {
+        extra_allowed_dirs_for_agent(def, &settings.chat_tools.skill_scan_paths)
+    };
     // 降级图片 / 文件需要 CLI 自己从磁盘读 → 把本会话附件目录加进 allowed-dir。
     if include_attachments && (!degraded_image_paths.is_empty() || !file_paths.is_empty()) {
         if let Ok(dir) = crate::chat::storage::conversation_attachments_dir(app, &conversation.id) {
@@ -1853,7 +1862,14 @@ where
         pi_regenerate.filter(|_| matches!(protocol, StreamFormat::PiRpc))
     {
         let chat_credential = if !crate::external_agents::wsl::is_wsl_target(resolved_bin) {
-            Some(crate::app_mcp::issue_chat_credential(app, conversation_id, None).await?)
+            Some(
+                crate::app_mcp::issue_chat_credential(
+                    app,
+                    conversation_id,
+                    crate::app_mcp::ChatMcpClient::Standard,
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -4262,18 +4278,18 @@ async fn connect_persistent_session(
                 StreamFormat::ClaudeStreamJson
                     | StreamFormat::CodexAppServer
                     | StreamFormat::AcpJsonRpc
+                    | StreamFormat::AntigravityAcp
                     | StreamFormat::PiRpc
                     | StreamFormat::DshJsonRpc
             ) && !crate::external_agents::wsl::is_wsl_target(resolved_bin)
             {
-                Some(
-                    crate::app_mcp::issue_chat_credential(
-                        app,
-                        conversation_id,
-                        gemini_questions.clone(),
-                    )
-                    .await?,
-                )
+                use crate::app_mcp::ChatMcpClient;
+                let client = match gemini_questions.clone() {
+                    Some(questions) => ChatMcpClient::Gemini(questions),
+                    None if protocol == StreamFormat::AntigravityAcp => ChatMcpClient::Antigravity,
+                    None => ChatMcpClient::Standard,
+                };
+                Some(crate::app_mcp::issue_chat_credential(app, conversation_id, client).await?)
             } else {
                 None
             };
@@ -5313,6 +5329,7 @@ fn is_qualified_html_render_name(tool_name: &str) -> bool {
     // Keep old names readable in persisted CLI history.
     [
         format!("mcp__{server}__html_render"),
+        format!("mcp_{server}_html_render"),
         format!("{server}.html_render"),
         format!("{server}/html_render"),
         format!("{server}__html_render"),
@@ -5393,12 +5410,36 @@ fn attach_external_html_render(
                             .is_some_and(is_qualified_html_render_name)
                 })
             });
-    if !is_qualified_html_render_name(&record.name) && !acp_title && !acp_name && !acp_nested {
+    // agy omits the MCP result body from ACP tool updates, but includes the original arguments.
+    let antigravity_arguments = acp
+        .then(|| {
+            let name = record.name.strip_prefix("Run ").unwrap_or(&record.name);
+            let server = crate::app_mcp::SERVER_NAME;
+            let args = input.get("rawInput")?;
+            if name == format!("mcp_{server}_html_render") {
+                Some(args)
+            } else if name == format!("mcp_{server}_tool_call") && args["name"] == "html_render" {
+                args.get("arguments")
+            } else {
+                None
+            }
+        })
+        .flatten();
+    if antigravity_arguments.is_none()
+        && !is_qualified_html_render_name(&record.name)
+        && !acp_title
+        && !acp_name
+        && !acp_nested
+    {
         return;
     }
-    if let Some(reference) = render_attachment_id(result_content)
-        .and_then(|id| crate::html_render::take_pending_render(conversation_id, id))
-    {
+    let reference = match render_attachment_id(result_content) {
+        Some(id) => crate::html_render::take_pending_render(conversation_id, id),
+        None => antigravity_arguments.and_then(|args| {
+            crate::html_render::take_pending_render_by_arguments(conversation_id, args)
+        }),
+    };
+    if let Some(reference) = reference {
         if let Ok(reference) = serde_json::to_value(reference) {
             record.structured_content = Some(reference);
         }
@@ -5963,6 +6004,7 @@ mod tests {
         crate::html_render::record_pending_render(
             conversation_id,
             serde_json::from_value(reference.clone()).unwrap(),
+            &serde_json::Value::Null,
         );
         reference
     }
@@ -6032,6 +6074,43 @@ mod tests {
             );
             assert_eq!(record.structured_content, Some(reference), "{key}");
         }
+    }
+
+    #[test]
+    fn antigravity_proxy_attaches_the_page_without_a_result_body() {
+        let conversation = format!("conv_{}", Uuid::new_v4());
+        let render_args =
+            serde_json::json!({"html": "<p>Chart</p>", "title": "Chart", "height": 480});
+        let attachment_id = format!("htmlrender-{}", Uuid::new_v4());
+        let expected = serde_json::json!({
+            "type": "html_render", "attachmentId": attachment_id, "title": "Chart", "height": 480
+        });
+        crate::html_render::record_pending_render(
+            &conversation,
+            serde_json::from_value(expected.clone()).unwrap(),
+            &render_args,
+        );
+        let name = "Run mcp_Kivio-server_tool_call";
+        let input = serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "status": "completed",
+            "rawInput": {"name": "html_render", "arguments": render_args, "toolSummary": "Publish chart"},
+        });
+        let mut wrong_args = input.clone();
+        wrong_args["rawInput"]["arguments"]["html"] = serde_json::json!("<p>Other chart</p>");
+        for (name, input, error) in [
+            ("Run mcp_other_tool_call", &input, false),
+            (name, &wrong_args, false),
+            (name, &input, true),
+        ] {
+            let mut record = render_test_record(name, input.clone());
+            attach_external_html_render(&mut record, &conversation, name, error);
+            assert_eq!(record.structured_content.as_ref(), Some(input));
+        }
+        let mut record = render_test_record(name, input.clone());
+        attach_external_html_render(&mut record, &conversation, name, false);
+        assert_eq!(record.structured_content, Some(expected));
+        assert!(crate::html_render::take_pending_render(&conversation, &attachment_id).is_none());
     }
 
     #[test]

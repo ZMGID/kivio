@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use uuid::Uuid;
 
 use store::Store;
@@ -38,6 +38,7 @@ const MAX_SLEEP_SECS: i64 = 60;
 const MISSED_REASON: &str = "错过了计划时间（电脑休眠或应用未运行），本次未发送";
 const STILL_QUEUED_REASON: &str = "上一次运行仍在等待对话空闲，本次未重复排队";
 const CANCELLED_REASON: &str = "任务已暂停、删除或修改，本次未发送";
+const TASK_NOT_BOUND: &str = "这个对话下没有该定时任务";
 
 pub struct ScheduledTasks {
     store: Store,
@@ -140,6 +141,16 @@ impl ScheduledTasks {
         source: TaskSource,
         now: i64,
     ) -> Result<ScheduledTask, String> {
+        self.save_checked(input, source, now, None)
+    }
+
+    fn save_checked(
+        &self,
+        input: ScheduledTaskInput,
+        source: TaskSource,
+        now: i64,
+        expected: Option<&ScheduledTask>,
+    ) -> Result<ScheduledTask, String> {
         let TaskTarget::Conversation { conversation_id } = &input.target else {
             return Err("新对话需要先创建再绑定".into());
         };
@@ -167,6 +178,14 @@ impl ScheduledTasks {
                         .iter_mut()
                         .find(|task| task.id == id)
                         .ok_or("定时任务不存在")?;
+                    if let Some(expected) = expected {
+                        if existing.conversation_id != expected.conversation_id {
+                            return Err(TASK_NOT_BOUND.into());
+                        }
+                        if existing.revision != expected.revision {
+                            return Err("定时任务已修改，请重新读取后再试".into());
+                        }
+                    }
                     existing.name = name;
                     existing.prompt = prompt;
                     existing.schedule = schedule;
@@ -208,12 +227,23 @@ impl ScheduledTasks {
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
+        self.delete_checked(id, None)
+    }
+
+    fn delete_checked(&self, id: &str, conversation_id: Option<&str>) -> Result<(), String> {
         self.mutate_tasks(Some(id), |tasks| {
-            let before = tasks.len();
-            tasks.retain(|task| task.id != id);
-            if tasks.len() == before {
-                return Err("定时任务不存在".into());
-            }
+            let index = tasks
+                .iter()
+                .position(|task| {
+                    task.id == id
+                        && conversation_id.is_none_or(|owner| owner == task.conversation_id)
+                })
+                .ok_or(if conversation_id.is_some() {
+                    TASK_NOT_BOUND
+                } else {
+                    "定时任务不存在"
+                })?;
+            tasks.remove(index);
             Ok(())
         })?;
         let _runs = self.lock_runs();
@@ -537,7 +567,7 @@ impl ScheduledTasks {
     }
 }
 
-pub fn service(app: &AppHandle) -> tauri::State<'_, ScheduledTasks> {
+pub fn service<R: Runtime>(app: &AppHandle<R>) -> tauri::State<'_, ScheduledTasks> {
     app.state::<ScheduledTasks>()
 }
 
@@ -681,7 +711,7 @@ pub fn preview(schedule: &ScheduleRule) -> Result<Vec<i64>, String> {
     rule::preview(&schedule, now, 5)
 }
 
-fn emit_changed(app: &AppHandle, task_id: &str, run: Option<&TaskRun>) {
+fn emit_changed<R: Runtime>(app: &AppHandle<R>, task_id: &str, run: Option<&TaskRun>) {
     let _ = app.emit(
         CHANGED_EVENT,
         serde_json::json!({ "taskId": task_id, "run": run }),
@@ -851,6 +881,37 @@ mod tests {
             },
             enabled: None,
         }
+    }
+
+    #[test]
+    fn scoped_edits_cannot_overwrite_newer_edits_or_a_rebound_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path());
+        let mut edit = input(ScheduleRule::Once { at: 2_000 });
+        let old = svc.save(edit.clone(), TaskSource::User, 1_000).unwrap();
+        edit.id = Some(old.id.clone());
+        let mut newer = edit.clone();
+        newer.name = "Edited by the user".into();
+        let current = svc.save(newer.clone(), TaskSource::User, 1_100).unwrap();
+        assert!(svc
+            .save_checked(edit.clone(), TaskSource::User, 1_100, Some(&old))
+            .is_err());
+        assert_eq!(svc.get(&old.id).unwrap().name, newer.name);
+
+        newer.target = TaskTarget::Conversation {
+            conversation_id: "conv_2".into(),
+        };
+        svc.save(newer, TaskSource::User, 1_100).unwrap();
+        assert_eq!(
+            svc.save_checked(edit, TaskSource::User, 1_100, Some(&current))
+                .unwrap_err(),
+            TASK_NOT_BOUND
+        );
+        assert_eq!(
+            svc.delete_checked(&old.id, Some("conv_1")).unwrap_err(),
+            TASK_NOT_BOUND
+        );
+        assert_eq!(svc.get(&old.id).unwrap().conversation_id, "conv_2");
     }
 
     #[test]

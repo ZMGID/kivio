@@ -129,10 +129,14 @@ pub(crate) fn append_chat_mcp_args(
         "--mcp-config".to_string(),
         path.to_string(),
         "--allowedTools".to_string(),
-        format!(
-            "mcp__{0}__html_render mcp__{0}__html_preview",
-            crate::app_mcp::SERVER_NAME
-        ),
+        [
+            crate::html_render::HTML_RENDER_TOOL,
+            crate::html_render::HTML_PREVIEW_TOOL,
+            crate::app_mcp::TOOL_SEARCH,
+            crate::app_mcp::TOOL_CALL,
+        ]
+        .map(|name| format!("mcp__{}__{name}", crate::app_mcp::SERVER_NAME))
+        .join(" "),
     ]);
     Ok(file)
 }
@@ -450,6 +454,7 @@ pub const CLAUDE_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     reasoning_options: REASONING,
     // `default` asks through the stdio control channel. `auto` uses Claude's classifier and
     // falls back to asking; `dontAsk` only permits allow-rules/read-only commands.
+    delegation: crate::external_agents::delegation::CLAUDE,
     sandbox_options: &[
         ("plan", "计划 (只读)"),
         ("default", "每次确认"),
@@ -492,6 +497,7 @@ pub const CLAUDE_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
         history_title: super::super::types::HistoryTitleStrategy::Claude,
     },
     run: super::super::types::AgentRunPolicy {
+        additional_dirs: super::super::types::AdditionalDirsStrategy::Effective,
         model_selection: super::super::types::ModelSelectionStrategy::ClaudeWire,
         ..super::super::types::AgentRunPolicy::STANDARD
     },
@@ -530,7 +536,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_mcp_args_preserve_other_servers_and_allow_both_tools() {
+    fn chat_mcp_args_preserve_other_servers_and_allow_html_and_discovery_tools() {
         let mut args = vec!["--permission-mode".to_string(), "plan".to_string()];
         let file =
             append_chat_mcp_args(&mut args, "http://127.0.0.1:1234/mcp", "Bearer secret").unwrap();
@@ -554,7 +560,9 @@ mod tests {
             args[allowed + 1].split_whitespace().collect::<Vec<_>>(),
             [
                 "mcp__Kivio-server__html_render",
-                "mcp__Kivio-server__html_preview"
+                "mcp__Kivio-server__html_preview",
+                "mcp__Kivio-server__tool_search",
+                "mcp__Kivio-server__tool_call",
             ]
         );
         assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));

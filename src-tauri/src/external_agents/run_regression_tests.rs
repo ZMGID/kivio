@@ -13,6 +13,10 @@ if '--version' in sys.argv:
 if 'models' in sys.argv:
     sys.exit(0)
 mode = (root / 'mode').read_text()
+if mode == 'cross-agent':
+    assert 'acp' in sys.argv and '--sandbox' in sys.argv, sys.argv
+    assert '--dangerously-skip-permissions' not in sys.argv, sys.argv
+    assert '--add-dir' not in sys.argv, sys.argv
 native = 'fixture-native'
 def send(value):
     print(json.dumps(dict(jsonrpc='2.0', **value)), flush=True)
@@ -35,6 +39,8 @@ for line in sys.stdin:
             sys.exit(0)
         send(dict(id=rid, result={}))
     elif method == 'session/prompt':
+        if mode == 'orchestration-before-restart' and 'admitted hold marker' in json.dumps(request):
+            continue
         send(dict(method='session/update', params=dict(sessionId=native,
             update=dict(sessionUpdate='agent_message_chunk', content=dict(type='text', text='partial answer')))))
         if mode == 'error':
@@ -79,16 +85,20 @@ pub(crate) fn run_peer<F: std::future::Future>(run: F) -> F::Output {
 
 pub(crate) fn with_acp_peer(mode: &str, test: impl FnOnce(&AppHandle, &Path)) {
     let directory = tempfile::tempdir().unwrap();
-    let data = directory.path().join("data");
-    let workspace = directory.path().join("workspace");
-    let home = directory.path().join("home");
+    with_acp_peer_at(mode, directory.path(), test);
+}
+
+fn with_acp_peer_at(mode: &str, directory: &Path, test: impl FnOnce(&AppHandle, &Path)) {
+    let data = directory.join("data");
+    let workspace = directory.join("workspace");
+    let home = directory.join("home");
     std::fs::create_dir_all(&home).unwrap();
     std::env::set_var("GROK_HOME", &home);
     std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(directory.path().join("peer.py"), PEER).unwrap();
-    std::fs::write(directory.path().join("mode"), mode).unwrap();
+    std::fs::write(directory.join("peer.py"), PEER).unwrap();
+    std::fs::write(directory.join("mode"), mode).unwrap();
     let binary = {
-        let path = directory.path().join("peer.cmd");
+        let path = directory.join("peer.cmd");
         std::fs::write(&path, "@echo off\r\npython -u \"%~dp0peer.py\" %*\r\n").unwrap();
         path
     };
@@ -109,7 +119,7 @@ pub(crate) fn with_acp_peer(mode: &str, test: impl FnOnce(&AppHandle, &Path)) {
     let _restore = Restore(previous);
     let state = AppState::new_headless(
         crate::settings::Settings::default(),
-        directory.path().join("usage"),
+        directory.join("usage"),
     );
     state.update_settings_for_test(|settings| {
         settings.chat_memory.enabled = false;
@@ -127,6 +137,25 @@ pub(crate) fn with_acp_peer(mode: &str, test: impl FnOnce(&AppHandle, &Path)) {
                 ..Default::default()
             },
         );
+        if mode == "cross-agent" {
+            settings.chat.external_cli_agents.insert(
+                "antigravity".into(),
+                crate::settings::ExternalCliAgentConfig {
+                    path: binary.to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+            );
+        }
+        if mode == "delegation-catalog" {
+            for def in crate::external_agents::registry::AGENT_DEFS {
+                settings
+                    .chat
+                    .external_cli_agents
+                    .entry(def.id.into())
+                    .or_default()
+                    .path = binary.to_string_lossy().into_owned();
+            }
+        }
     });
     crate::external_agents::overrides::sync_from_settings(&state.settings_read());
     std::fs::create_dir_all(&data).unwrap();
@@ -148,7 +177,7 @@ pub(crate) fn with_acp_peer(mode: &str, test: impl FnOnce(&AppHandle, &Path)) {
         .manage(crate::app_mcp::KivioServer::default())
         .build(context)
         .unwrap();
-    test(application.handle(), directory.path());
+    test(application.handle(), directory);
 }
 
 pub(crate) fn conversation(id: &str) -> Conversation {
@@ -162,6 +191,1329 @@ pub(crate) fn conversation(id: &str) -> Conversation {
 
 fn message(id: &str, role: &str, text: &str) -> crate::chat::ChatMessage {
     serde_json::from_value(json!({"id":id,"role":role,"content":text,"timestamp":1})).unwrap()
+}
+
+async fn mcp_rpc(
+    client: &reqwest::Client,
+    lease: &crate::app_mcp::McpCredential,
+    request: Value,
+) -> Value {
+    let response = client
+        .post(&lease.url)
+        .bearer_auth(lease.authorization.strip_prefix("Bearer ").unwrap())
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    if response.status() == reqwest::StatusCode::ACCEPTED {
+        return Value::Null;
+    }
+    response.json().await.unwrap()
+}
+async fn mcp_call(
+    client: &reqwest::Client,
+    lease: &crate::app_mcp::McpCredential,
+    name: &str,
+    args: Value,
+) -> Value {
+    mcp_rpc(client, lease, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tool_call","arguments":{"name":name,"arguments":args}}})).await["result"].clone()
+}
+async fn mcp_successful(
+    client: &reqwest::Client,
+    lease: &crate::app_mcp::McpCredential,
+    name: &str,
+    args: Value,
+) -> Value {
+    let result = mcp_call(client, lease, name, args).await;
+    assert_eq!(result["isError"], false, "{name}: {result}");
+    result["structuredContent"].clone()
+}
+
+async fn mcp_initialize(client: &reqwest::Client, lease: &crate::app_mcp::McpCredential) {
+    let init = mcp_rpc(client, lease, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"orchestration-test","version":"1"}}})).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "Kivio-server");
+    mcp_rpc(
+        client,
+        lease,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .await;
+}
+
+#[test]
+fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("orchestration", |app, directory| {
+        use crate::chat::orchestration_queue::OrchestrationQueue;
+        use crate::scheduled_tasks::{
+            self,
+            types::{RunStatus, RunTrigger, ScheduleRule, ScheduledTaskInput, TaskTarget},
+        };
+        use std::time::Duration;
+
+        assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
+        assert!(app.manage(scheduled_tasks::ScheduledTasks::load(directory.join("tasks")).unwrap()));
+        let state = app.state::<AppState>();
+        state.update_settings_for_test(|settings| {
+            settings.chat_tools.approval_policy = "auto".into();
+            settings.chat_tools.native_tools.scheduled_tasks = true;
+        });
+
+        run_peer(async {
+            const OWNER: &str = "conv_mcp_orchestration_owner";
+            const OTHER: &str = "conv_mcp_orchestration_other";
+            for id in [OWNER, OTHER] {
+                repository(app).create(app, conversation(id)).await.unwrap();
+            }
+            let owner = crate::app_mcp::issue_chat_credential(
+                app,
+                OWNER,
+                crate::app_mcp::ChatMcpClient::Standard,
+            )
+            .await
+            .unwrap();
+            repository(app)
+                .mutate(app, OTHER, |thread| {
+                    thread.agent_runtime.external_sandbox = Some("read-only".into());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let other = crate::app_mcp::issue_chat_credential(
+                app,
+                OTHER,
+                crate::app_mcp::ChatMcpClient::Standard,
+            )
+            .await
+            .unwrap();
+            repository(app)
+                .mutate(app, OTHER, |thread| {
+                    thread.agent_runtime.external_sandbox = None;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            for lease in [&owner, &other] {
+                mcp_initialize(&client, lease).await;
+            }
+            let list = mcp_rpc(
+                &client,
+                &owner,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            )
+            .await;
+            assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+            let discovery = mcp_rpc(&client, &owner, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tool_search","arguments":{"query":"delegate_task"}}})).await;
+            assert_eq!(
+                discovery["result"]["structuredContent"]["tools"][0]["name"],
+                "delegate_task"
+            );
+
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &other,
+                    "kivio_thread_launch",
+                    json!({"title":"stale read-only credential"})
+                )
+                .await["isError"],
+                true
+            );
+            let launched = mcp_successful(
+                &client,
+                &owner,
+                "kivio_thread_launch",
+                json!({"title":"Queue fixture"}),
+            )
+            .await;
+            let thread = launched["thread_id"].as_str().unwrap();
+            let listed = mcp_successful(&client, &owner, "kivio_thread_list", json!({})).await;
+            assert_eq!(listed["threads"][1]["id"], thread);
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &other,
+                    "kivio_thread_read",
+                    json!({"thread_id":thread})
+                )
+                .await["isError"],
+                true
+            );
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &other,
+                    "kivio_thread_send",
+                    json!({"thread_id":thread,"text":"foreign"})
+                )
+                .await["isError"],
+                true
+            );
+            let busy =
+                crate::chat::commands::ChatSendReservation::try_acquire(&state, thread).unwrap();
+            let first = mcp_successful(
+                &client,
+                &owner,
+                "kivio_thread_send",
+                json!({"thread_id":thread,"text":"first ordered marker"}),
+            )
+            .await;
+            let second = mcp_successful(
+                &client,
+                &owner,
+                "kivio_thread_send",
+                json!({"thread_id":thread,"text":"unedited marker"}),
+            )
+            .await;
+            let cancelled = mcp_successful(
+                &client,
+                &owner,
+                "kivio_thread_send",
+                json!({"thread_id":thread,"text":"cancelled marker"}),
+            )
+            .await;
+            mcp_successful(
+                &client,
+                &owner,
+                "kivio_thread_queue",
+                json!({"action":"edit","id":second["id"],"text":"second edited marker"}),
+            )
+            .await;
+            mcp_successful(
+                &client,
+                &owner,
+                "kivio_thread_queue",
+                json!({"action":"reorder","id":second["id"],"before_id":first["id"]}),
+            )
+            .await;
+            mcp_successful(
+                &client,
+                &owner,
+                "task_cancel",
+                json!({"task_id":cancelled["id"]}),
+            )
+            .await;
+            let pending = mcp_successful(
+                &client,
+                &owner,
+                "kivio_thread_queue",
+                json!({"action":"list","thread_id":thread}),
+            )
+            .await;
+            assert_eq!(pending["messages"][0]["id"], second["id"]);
+            assert_eq!(pending["messages"][1]["id"], first["id"]);
+            drop(busy);
+
+            let task = mcp_successful(
+                &client,
+                &owner,
+                "delegate_task",
+                json!({"task":"delegated fixture marker","request_id":"delegate-one"}),
+            )
+            .await;
+            let retried = mcp_successful(
+                &client,
+                &owner,
+                "delegate_task",
+                json!({"task":"delegated fixture marker","request_id":"delegate-one"}),
+            )
+            .await;
+            assert_eq!(retried["id"], task["id"]);
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &other,
+                    "task_status",
+                    json!({"task_id":task["id"]})
+                )
+                .await["isError"],
+                true
+            );
+            for id in [&first["id"], &second["id"], &task["id"]] {
+                loop {
+                    let entry =
+                        mcp_successful(&client, &owner, "task_status", json!({"task_id":id})).await;
+                    match entry["status"].as_str().unwrap() {
+                        "queued" | "running" => tokio::time::sleep(Duration::from_millis(30)).await,
+                        "completed" => {
+                            assert_eq!(entry["response"], "partial answer");
+                            break;
+                        }
+                        _ => panic!("Expected completion: {entry}"),
+                    }
+                }
+            }
+            let history = repository(app).get(app, thread).await.unwrap();
+            let user_messages: Vec<_> = history
+                .messages
+                .iter()
+                .filter(|item| item.role == "user")
+                .map(|item| item.content.as_str())
+                .collect();
+            assert_eq!(
+                user_messages,
+                ["second edited marker", "first ordered marker"]
+            );
+
+            let busy =
+                crate::chat::commands::ChatSendReservation::try_acquire(&state, thread).unwrap();
+            let stale = mcp_successful(
+                &client,
+                &owner,
+                "kivio_thread_send",
+                json!({"thread_id":thread,"text":"must not run in a changed scope"}),
+            )
+            .await;
+            for id in [OWNER, thread] {
+                repository(app)
+                    .mutate(app, id, |conversation| {
+                        conversation.agent_runtime.external_sandbox =
+                            Some("workspace-write".into());
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+            drop(busy);
+            loop {
+                let failed = mcp_successful(
+                    &client,
+                    &owner,
+                    "task_status",
+                    json!({"task_id":stale["id"]}),
+                )
+                .await;
+                match failed["status"].as_str().unwrap() {
+                    "queued" => tokio::time::sleep(Duration::from_millis(30)).await,
+                    "failed" => {
+                        assert!(failed["error"].as_str().unwrap().contains("scope changed"));
+                        break;
+                    }
+                    _ => panic!("Expected changed-scope rejection: {failed}"),
+                }
+            }
+            for id in [OWNER, thread] {
+                repository(app)
+                    .mutate(app, id, |conversation| {
+                        conversation.agent_runtime.external_sandbox = None;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            let schedule = mcp_successful(&client, &owner, "schedule", json!({"action":"create","name":"MCP reminder","prompt":"scheduled fixture marker","delay_minutes":5})).await;
+            let id = schedule["created"]["id"].as_str().unwrap();
+            let tasks = mcp_successful(&client, &other, "schedule", json!({"action":"list"})).await;
+            assert_eq!(tasks["tasks"], json!([]));
+            let scheduler = scheduled_tasks::service(app);
+            let task = scheduler.get(id).unwrap();
+            assert_eq!(task.conversation_id, OWNER);
+            let now = scheduled_tasks::now_secs();
+            let due_at = now + 2;
+            scheduler
+                .save(
+                    ScheduledTaskInput {
+                        id: Some(task.id),
+                        name: task.name,
+                        prompt: task.prompt,
+                        schedule: ScheduleRule::Once { at: due_at },
+                        target: TaskTarget::Conversation {
+                            conversation_id: OWNER.into(),
+                        },
+                        enabled: Some(true),
+                    },
+                    task.source,
+                    now,
+                )
+                .unwrap();
+            scheduled_tasks::spawn_scheduler(app.clone());
+            loop {
+                let runs = scheduler.runs(id).unwrap();
+                if let [run] = runs.as_slice() {
+                    assert_eq!(run.trigger, RunTrigger::Schedule);
+                    assert_eq!(run.scheduled_at, Some(due_at));
+                    if run.status.is_terminal() {
+                        assert_eq!(run.status, RunStatus::Succeeded, "{run:?}");
+                        break;
+                    }
+                } else {
+                    assert!(runs.is_empty(), "The scheduled task ran twice: {runs:?}");
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            let history = repository(app).get(app, OWNER).await.unwrap();
+            let messages: Vec<_> = history
+                .messages
+                .iter()
+                .map(|item| (item.role.as_str(), item.content.as_str()))
+                .collect();
+            assert_eq!(
+                messages,
+                [
+                    ("user", "scheduled fixture marker"),
+                    ("assistant", "partial answer")
+                ]
+            );
+        });
+    });
+}
+
+#[test]
+fn kivio_server_orchestration_requires_default_user_approval() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("orchestration-approval", |app, directory| {
+        use crate::chat::commands::interaction::chat_confirm_tool_call;
+        use crate::chat::orchestration_queue::OrchestrationQueue;
+        use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
+
+        assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
+        run_peer(async {
+            const OWNER: &str = "conv_mcp_orchestration_approval";
+            let state = app.state::<AppState>();
+            assert_eq!(
+                state.settings_read().chat_tools.approval_policy,
+                "always_confirm"
+            );
+            repository(app)
+                .create(app, conversation(OWNER))
+                .await
+                .unwrap();
+            state.chat_runtime().begin_generation(OWNER);
+            register_run(app, OWNER, "approval-run", "approval-message", 0);
+
+            let lease = crate::app_mcp::issue_chat_credential(
+                app,
+                OWNER,
+                crate::app_mcp::ChatMcpClient::Standard,
+            )
+            .await
+            .unwrap();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            mcp_initialize(&client, &lease).await;
+            let pending = || {
+                state
+                    .chat_protocol()
+                    .running_snapshot(OWNER, "approval-run", "approval-message")
+                    .unwrap()
+                    .pending_interactions
+            };
+            let launch = |title| {
+                mcp_call(
+                    &client,
+                    &lease,
+                    "kivio_thread_launch",
+                    json!({"title":title}),
+                )
+            };
+            let wait_for_approval = || async {
+                loop {
+                    if let [ChatPendingInteractionSnapshot::ToolApprovalRequested {
+                        interaction_id,
+                        ..
+                    }] = pending().as_slice()
+                    {
+                        return interaction_id.clone();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+
+            let (denied, ()) = tokio::join!(launch("Denied"), async {
+                let id = wait_for_approval().await;
+                chat_confirm_tool_call(app.clone(), state.clone(), id, false, None, None).unwrap();
+            });
+            assert_eq!(denied["isError"], true, "{denied}");
+            assert!(
+                denied.to_string().contains("user did not approve"),
+                "{denied}"
+            );
+            assert!(pending().is_empty());
+
+            let (cancelled, id) = tokio::join!(launch("Cancelled"), async {
+                let id = wait_for_approval().await;
+                let result = mcp_rpc(&client, &lease, json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}})).await;
+                assert!(result.is_null());
+                id
+            });
+            assert!(cancelled.is_null(), "{cancelled}");
+            assert!(pending().is_empty());
+            assert!(
+                chat_confirm_tool_call(app.clone(), state.clone(), id, true, None, None).is_err()
+            );
+            let listed = mcp_successful(&client, &lease, "kivio_thread_list", json!({})).await;
+            assert_eq!(listed["threads"].as_array().unwrap().len(), 1, "{listed}");
+
+            let (approved, ()) = tokio::join!(launch("Approved"), async {
+                let id = wait_for_approval().await;
+                chat_confirm_tool_call(app.clone(), state.clone(), id, true, None, None).unwrap();
+            });
+            assert_eq!(approved["isError"], false, "{approved}");
+            let id = approved["structuredContent"]["thread_id"].as_str().unwrap();
+            assert_eq!(
+                repository(app).get(app, id).await.unwrap().title,
+                "Approved"
+            );
+            assert!(pending().is_empty());
+        });
+    });
+}
+
+#[test]
+fn kivio_server_orchestration_recovers_after_process_exit() {
+    use crate::chat::orchestration_queue::OrchestrationQueue;
+    use std::time::Duration;
+
+    const RESTART_DIRECTORY: &str = "KIVIO_ORCHESTRATION_RESTART_DIRECTORY";
+    const RESTART_PHASE: &str = "KIVIO_ORCHESTRATION_RESTART_PHASE";
+    const OWNER: &str = "conv_mcp_orchestration_restart";
+    let Some(directory) = std::env::var_os(RESTART_DIRECTORY) else {
+        let directory = tempfile::tempdir().unwrap();
+        let test = std::thread::current();
+        for phase in ["before", "after"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    test.name().unwrap(),
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(RESTART_DIRECTORY, directory.path())
+                .env(RESTART_PHASE, phase)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{phase} restart failed\n{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(directory.path().join("restart.json").exists());
+        }
+        return;
+    };
+
+    let before_restart = std::env::var(RESTART_PHASE).unwrap() == "before";
+    let mode = if before_restart {
+        "orchestration-before-restart"
+    } else {
+        "orchestration-after-restart"
+    };
+    with_acp_peer_at(mode, Path::new(&directory), |app, directory| {
+        let restart = directory.join("restart.json");
+        assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
+        app.state::<AppState>()
+            .update_settings_for_test(|settings| {
+                settings.chat_tools.approval_policy = "auto".into();
+            });
+        run_peer(async {
+            if before_restart {
+                repository(app)
+                    .create(app, conversation(OWNER))
+                    .await
+                    .unwrap();
+            }
+            let lease = crate::app_mcp::issue_chat_credential(
+                app,
+                OWNER,
+                crate::app_mcp::ChatMcpClient::Standard,
+            )
+            .await
+            .unwrap();
+            let voice = crate::app_mcp::issue_voice_credential(app, "restart-voice")
+                .await
+                .unwrap();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            mcp_initialize(&client, &lease).await;
+            mcp_initialize(&client, &voice).await;
+            let status =
+                |id: Value| mcp_successful(&client, &lease, "task_status", json!({"task_id":id}));
+
+            if before_restart {
+                let child = mcp_successful(
+                    &client,
+                    &lease,
+                    "kivio_thread_launch",
+                    json!({"title":"Restart fixture"}),
+                )
+                .await;
+                let thread = child["thread_id"].as_str().unwrap();
+                let send = |text| {
+                    mcp_successful(
+                        &client,
+                        &lease,
+                        "kivio_thread_send",
+                        json!({"thread_id":thread,"text":text}),
+                    )
+                };
+                let running = send("admitted hold marker").await;
+                let wire = directory.join("wire.jsonl");
+                while !std::fs::read_to_string(&wire)
+                    .unwrap_or_default()
+                    .contains("admitted hold marker")
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert_eq!(status(running["id"].clone()).await["status"], "running");
+                let queued = send("queued before restart marker").await;
+                let voice_queued = mcp_successful(
+                    &client,
+                    &voice,
+                    "kivio_thread_send",
+                    json!({"thread_id":thread,"text":"voice before restart marker"}),
+                )
+                .await;
+                let cancelled = send("cancelled before restart marker").await;
+                mcp_successful(
+                    &client,
+                    &lease,
+                    "kivio_thread_queue",
+                    json!({"action":"cancel","id":cancelled["id"]}),
+                )
+                .await;
+                assert_eq!(status(queued["id"].clone()).await["status"], "queued");
+                std::fs::write(&restart, json!({"thread":thread,"running":running["id"],"queued":queued["id"],"voice":voice_queued["id"],"cancelled":cancelled["id"]}).to_string()).unwrap();
+                std::process::exit(0);
+            }
+
+            let ids: Value = serde_json::from_slice(&std::fs::read(&restart).unwrap()).unwrap();
+            assert_eq!(
+                status(ids["running"].clone()).await["status"],
+                "interrupted"
+            );
+            assert_eq!(status(ids["queued"].clone()).await["status"], "queued");
+            assert_eq!(
+                status(ids["cancelled"].clone()).await["status"],
+                "cancelled"
+            );
+            let queue = app.state::<OrchestrationQueue>();
+            queue.resume(app);
+            queue.resume(app);
+            for (caller, id) in [(&lease, &ids["queued"]), (&voice, &ids["voice"])] {
+                loop {
+                    let job =
+                        mcp_successful(&client, caller, "task_status", json!({"task_id":id})).await;
+                    match job["status"].as_str().unwrap() {
+                        "queued" | "running" => tokio::time::sleep(Duration::from_millis(20)).await,
+                        "completed" => {
+                            assert_eq!(job["response"], "partial answer");
+                            break;
+                        }
+                        _ => panic!("Expected queued work to resume: {job}"),
+                    }
+                }
+            }
+
+            let thread = ids["thread"].as_str().unwrap();
+            let history = repository(app).get(app, thread).await.unwrap();
+            let messages: Vec<_> = history
+                .messages
+                .iter()
+                .filter(|item| item.role == "user")
+                .map(|item| item.content.as_str())
+                .collect();
+            assert_eq!(
+                messages,
+                [
+                    "admitted hold marker",
+                    "queued before restart marker",
+                    "voice before restart marker"
+                ]
+            );
+        });
+    });
+}
+
+#[test]
+fn kivio_server_voice_and_chat_share_orchestration_and_durable_fifo() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("voice-orchestration", |app, directory| {
+        use crate::app_mcp::{
+            call_native_voice_gateway, issue_chat_credential, issue_voice_credential,
+        };
+        use crate::chat::orchestration_queue::OrchestrationQueue;
+
+        assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
+        let state = app.state::<AppState>();
+        state.update_settings_for_test(|settings| {
+            settings.chat_tools.approval_policy = "auto".into()
+        });
+        run_peer(async {
+            const OWNER: &str = "conv_shared_tools_owner";
+            const PROJECT: &str = "proj_voice_fixture";
+            repository(app)
+                .create(app, conversation(OWNER))
+                .await
+                .unwrap();
+            let brain = crate::chat::voice_orchestrator::ensure_brain_conversation(app, None, None)
+                .await
+                .unwrap();
+            crate::chat::storage::create_project(
+                app,
+                crate::chat::types::ChatProject {
+                    id: PROJECT.into(),
+                    name: "Voice project".into(),
+                    description: None,
+                    color: None,
+                    root_path: Some(directory.join("workspace").to_string_lossy().into_owned()),
+                    created_at: 1,
+                    updated_at: 1,
+                },
+            )
+            .unwrap();
+
+            let chat = issue_chat_credential(app, OWNER, crate::app_mcp::ChatMcpClient::Standard)
+                .await
+                .unwrap();
+            let voice = issue_voice_credential(app, "voice-one").await.unwrap();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            assert_eq!(chat.url, voice.url);
+            for lease in [&chat, &voice] {
+                mcp_initialize(&client, lease).await;
+            }
+            let tools = mcp_rpc(
+                &client,
+                &voice,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            )
+            .await;
+            let names: Vec<_> = tools["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["tool_search", "tool_call"]);
+            for name in [
+                "kivio_thread_list",
+                "delegate_task",
+                "kivio_thread_interrupt",
+            ] {
+                let query = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tool_search","arguments":{"query":name}}});
+                let chat_tool = mcp_rpc(&client, &chat, query.clone()).await;
+                let voice_tool = mcp_rpc(&client, &voice, query).await;
+                let native: Value = serde_json::from_str(
+                    &call_native_voice_gateway(app, &brain, "tool_search", &json!({"query":name}))
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                let shared = &voice_tool["result"]["structuredContent"];
+                assert_eq!(shared["tools"][0]["name"], name);
+                assert_eq!(shared, &chat_tool["result"]["structuredContent"]);
+                assert_eq!(shared, &native);
+            }
+            assert!(call_native_voice_gateway(
+                app,
+                OWNER,
+                "tool_search",
+                &json!({"query":"delegate_task"})
+            )
+            .await
+            .is_err());
+            assert_eq!(mcp_rpc(&client, &voice, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kivio_list_agents","arguments":{}}})).await["error"]["code"], -32602);
+
+            let projects = mcp_successful(
+                &client,
+                &voice,
+                "kivio_thread_list",
+                json!({"view":"projects"}),
+            )
+            .await;
+            assert_eq!(projects["projects"][0]["id"], PROJECT);
+            let route =
+                json!({"title":"Voice-selected runtime","project_id":PROJECT,"agent":"grok"});
+            assert_eq!(
+                mcp_call(&client, &chat, "kivio_thread_launch", route.clone()).await["isError"],
+                true
+            );
+            let routed = mcp_successful(&client, &voice, "kivio_thread_launch", route).await;
+            let routed_id = routed["thread_id"].as_str().unwrap();
+            let routed_thread = repository(app).get(app, routed_id).await.unwrap();
+            assert_eq!(routed_thread.project_id.as_deref(), Some(PROJECT));
+            assert_eq!(
+                routed_thread.agent_runtime.external_agent_id.as_deref(),
+                Some("grok")
+            );
+            assert!(app.state::<OrchestrationQueue>().owner(routed_id).is_none());
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &chat,
+                    "kivio_thread_read",
+                    json!({"thread_id":routed_id})
+                )
+                .await["isError"],
+                true
+            );
+            let generation = state.chat_runtime().begin_generation(routed_id);
+            let stop = mcp_successful(
+                &client,
+                &voice,
+                "kivio_thread_interrupt",
+                json!({"thread_id":routed_id}),
+            )
+            .await;
+            assert_eq!(stop["interrupted"], true);
+            assert!(!state
+                .chat_runtime()
+                .is_generation_active(routed_id, generation));
+
+            let child = mcp_successful(
+                &client,
+                &chat,
+                "kivio_thread_launch",
+                json!({"title":"Shared target"}),
+            )
+            .await;
+            let target = child["thread_id"].as_str().unwrap();
+            let busy =
+                crate::chat::commands::ChatSendReservation::try_acquire(&state, target).unwrap();
+            let first = mcp_successful(
+                &client,
+                &chat,
+                "kivio_thread_send",
+                json!({"thread_id":target,"text":"first chat marker"}),
+            )
+            .await;
+            let second: Value = serde_json::from_str(&call_native_voice_gateway(app, &brain, "tool_call", &json!({"name":"kivio_thread_send","arguments":{"thread_id":target,"text":"second voice marker"}})).await.unwrap()).unwrap();
+            let third = mcp_successful(
+                &client,
+                &chat,
+                "kivio_thread_send",
+                json!({"thread_id":target,"text":"third chat marker"}),
+            )
+            .await;
+            assert_eq!(second["status"], "queued");
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &chat,
+                    "task_status",
+                    json!({"task_id":second["id"]})
+                )
+                .await["isError"],
+                true
+            );
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &voice,
+                    "task_status",
+                    json!({"task_id":first["id"]})
+                )
+                .await["isError"],
+                true
+            );
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &voice,
+                    "kivio_thread_queue",
+                    json!({"action":"reorder","id":second["id"],"before_id":first["id"]})
+                )
+                .await["isError"],
+                true
+            );
+            let chat_queue = mcp_successful(
+                &client,
+                &chat,
+                "kivio_thread_queue",
+                json!({"action":"list","thread_id":target}),
+            )
+            .await;
+            assert_eq!(chat_queue["messages"].as_array().unwrap().len(), 2);
+            let voice_queue = mcp_successful(
+                &client,
+                &voice,
+                "kivio_thread_queue",
+                json!({"action":"list","thread_id":target}),
+            )
+            .await;
+            assert_eq!(voice_queue["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(voice_queue["messages"][0]["id"], second["id"]);
+
+            drop(voice);
+            drop(busy);
+            let voice = issue_voice_credential(app, "voice-two").await.unwrap();
+            mcp_initialize(&client, &voice).await;
+            for (lease, entry) in [(&chat, first), (&voice, second), (&chat, third)] {
+                loop {
+                    let status = mcp_successful(
+                        &client,
+                        lease,
+                        "task_status",
+                        json!({"task_id":entry["id"]}),
+                    )
+                    .await;
+                    match status["status"].as_str().unwrap() {
+                        "queued" | "running" => {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await
+                        }
+                        "completed" => {
+                            assert_eq!(status["response"], "partial answer");
+                            break;
+                        }
+                        _ => panic!("Expected delivery from the shared queue: {status}"),
+                    }
+                }
+            }
+            let history = repository(app).get(app, target).await.unwrap();
+            let turns: Vec<_> = history
+                .messages
+                .iter()
+                .filter(|message| message.role == "user")
+                .map(|message| message.content.as_str())
+                .collect();
+            assert_eq!(
+                turns,
+                [
+                    "first chat marker",
+                    "second voice marker",
+                    "third chat marker"
+                ]
+            );
+
+            let busy =
+                crate::chat::commands::ChatSendReservation::try_acquire(&state, routed_id).unwrap();
+            let stale = mcp_successful(
+                &client,
+                &voice,
+                "kivio_thread_send",
+                json!({"thread_id":routed_id,"text":"stale voice marker"}),
+            )
+            .await;
+            assert!(app.state::<OrchestrationQueue>().owner(routed_id).is_none());
+            repository(app)
+                .mutate(app, routed_id, |thread| {
+                    thread.agent_runtime.external_sandbox = Some("workspace-write".into());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            drop(busy);
+            loop {
+                let job = mcp_successful(
+                    &client,
+                    &voice,
+                    "task_status",
+                    json!({"task_id":stale["id"]}),
+                )
+                .await;
+                match job["status"].as_str().unwrap() {
+                    "queued" => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                    "failed" => {
+                        assert!(job["error"].as_str().unwrap().contains("scope changed"));
+                        break;
+                    }
+                    _ => panic!("Expected the voice target scope to fence delivery: {job}"),
+                }
+            }
+            assert!(repository(app)
+                .get(app, routed_id)
+                .await
+                .unwrap()
+                .messages
+                .is_empty());
+        });
+    });
+}
+
+#[test]
+fn kivio_server_codex_delegates_to_sandboxed_antigravity() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("cross-agent", |app, directory| {
+        use crate::chat::orchestration_queue::OrchestrationQueue;
+        use std::time::Duration;
+
+        assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
+        let state = app.state::<AppState>();
+        let skills = directory.join("skills-outside-parent-workspace");
+        std::fs::create_dir(&skills).unwrap();
+        state.update_settings_for_test(|settings| {
+            settings.chat_tools.approval_policy = "auto".into();
+            settings.chat_tools.skill_scan_paths = vec![skills.to_string_lossy().into_owned()];
+        });
+        run_peer(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut parent = conversation("conv_codex_cross_agent");
+            parent.agent_runtime.external_agent_id = Some("codex".into());
+            parent.agent_runtime.external_sandbox = Some("workspace-write".into());
+            let cwd = directory.join("workspace");
+            parent.external_cwd = Some(cwd.to_string_lossy().into_owned());
+            repository(app).create(app, parent.clone()).await.unwrap();
+            let lease = crate::app_mcp::issue_chat_credential(
+                app,
+                &parent.id,
+                crate::app_mcp::ChatMcpClient::Standard,
+            )
+            .await
+            .unwrap();
+            mcp_initialize(&client, &lease).await;
+            let args = json!({"agent":"antigravity","task":"cross-agent fixture marker","request_id":"cross-agent-once"});
+            let agents = mcp_successful(
+                &client,
+                &lease,
+                "kivio_thread_list",
+                json!({"view":"agents"}),
+            )
+            .await;
+            assert!(agents["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|agent| agent["id"] == "antigravity"));
+            let receipt = mcp_successful(&client, &lease, "delegate_task", args.clone()).await;
+            let retry = mcp_successful(&client, &lease, "delegate_task", args).await;
+            assert_eq!(receipt["id"], retry["id"]);
+            assert_eq!(mcp_call(&client, &lease, "delegate_task", json!({"agent":"codex","task":"cross-agent fixture marker","request_id":"cross-agent-once"})).await["isError"], true);
+            let id = receipt["thread_id"].as_str().unwrap();
+            let child = repository(app).get(app, id).await.unwrap();
+            assert_eq!(
+                child.agent_runtime.external_agent_id.as_deref(),
+                Some("antigravity")
+            );
+            assert_eq!(
+                child.agent_runtime.external_sandbox.as_deref(),
+                Some("sandbox")
+            );
+            assert_eq!(child.external_cwd, parent.external_cwd);
+            loop {
+                let result = mcp_successful(
+                    &client,
+                    &lease,
+                    "task_status",
+                    json!({"task_id":receipt["id"]}),
+                )
+                .await;
+                match result["status"].as_str().unwrap() {
+                    "queued" | "running" => tokio::time::sleep(Duration::from_millis(30)).await,
+                    "completed" => {
+                        assert_eq!(result["response"], "partial answer");
+                        break;
+                    }
+                    _ => panic!("Expected Antigravity to finish the delegated task: {result}"),
+                }
+            }
+            let busy = crate::chat::commands::ChatSendReservation::try_acquire(&state, id).unwrap();
+            let pending = mcp_successful(
+                &client,
+                &lease,
+                "kivio_thread_send",
+                json!({"thread_id":id,"text":"never send after sandbox change"}),
+            )
+            .await;
+            repository(app)
+                .mutate(app, id, |thread| {
+                    thread.agent_runtime.external_sandbox = Some("always-proceed".into());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            drop(busy);
+            loop {
+                let result = mcp_successful(
+                    &client,
+                    &lease,
+                    "task_status",
+                    json!({"task_id":pending["id"]}),
+                )
+                .await;
+                match result["status"].as_str().unwrap() {
+                    "queued" => tokio::time::sleep(Duration::from_millis(30)).await,
+                    "failed" => {
+                        assert!(result["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("runtime scope changed"));
+                        break;
+                    }
+                    _ => panic!("Expected the changed sandbox to fence delivery: {result}"),
+                }
+            }
+            let wire = std::fs::read_to_string(directory.join("wire.jsonl")).unwrap();
+            assert_eq!(wire.matches("cross-agent fixture marker").count(), 1);
+            assert!(!wire.contains("never send after sandbox change"));
+        });
+    });
+}
+
+#[test]
+fn kivio_server_orchestration_discovers_and_launches_each_local_cli() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("delegation-catalog", |app, directory| {
+        use crate::app_mcp::{issue_chat_credential, ChatMcpClient};
+        use crate::chat::commands::interaction::chat_confirm_tool_call;
+        use crate::chat::orchestration_queue::OrchestrationQueue;
+        use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
+        use crate::external_agents::registry::AGENT_DEFS;
+        use std::collections::BTreeSet;
+        use std::time::Duration;
+
+        assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
+        let state = app.state::<AppState>();
+        state.update_settings_for_test(|settings| {
+            settings.chat_tools.approval_policy = "auto".into()
+        });
+        run_peer(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let cwd = directory.join("workspace").to_string_lossy().into_owned();
+            for def in AGENT_DEFS {
+                let mut parent = conversation(&format!("conv_delegation_catalog_{}", def.id));
+                parent.external_cwd = Some(cwd.clone());
+                parent.agent_runtime.external_agent_id = Some(def.id.into());
+                parent.agent_runtime.external_sandbox = match def.id {
+                    "antigravity" => Some("sandbox".into()),
+                    "claude" => Some("bypassPermissions".into()),
+                    "grok" => Some("ask".into()),
+                    _ => None,
+                };
+                repository(app).create(app, parent.clone()).await.unwrap();
+                let lease = issue_chat_credential(app, &parent.id, ChatMcpClient::Standard)
+                    .await
+                    .unwrap();
+                mcp_initialize(&client, &lease).await;
+                let catalog = mcp_successful(
+                    &client,
+                    &lease,
+                    "kivio_thread_list",
+                    json!({"view":"agents"}),
+                )
+                .await;
+                let entries = catalog["agents"].as_array().unwrap();
+                let listed: BTreeSet<_> = entries
+                    .iter()
+                    .map(|agent| agent["id"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    listed,
+                    AGENT_DEFS.iter().map(|def| def.id).collect(),
+                    "source {}",
+                    def.id
+                );
+                assert_eq!(
+                    listed.len(),
+                    entries.len(),
+                    "duplicate target for {}",
+                    def.id
+                );
+                let task = json!({"agent":"kimi","task":"approved cross-runtime fixture","request_id":"native-scope"});
+                if def.id == "grok" {
+                    assert_eq!(
+                        entries.iter().find(|entry| entry["id"] == "codex").unwrap()
+                            ["requires_confirmation"],
+                        true
+                    );
+                }
+                if def.id == "antigravity" {
+                    let for_agent = |id| entries.iter().find(|entry| entry["id"] == id).unwrap();
+                    assert_eq!(for_agent("kimi")["requires_confirmation"], true);
+                    assert_eq!(for_agent("codex")["requires_confirmation"], false);
+                    let refused = mcp_call(&client, &lease, "delegate_task", task.clone()).await;
+                    assert_eq!(refused["isError"], true);
+                }
+                let run_id = format!("catalog-run-{}", def.id);
+                state.chat_runtime().begin_generation(&parent.id);
+                register_run(app, &parent.id, &run_id, "catalog-message", 0);
+                let parent_id = &parent.id;
+                let run_id = &run_id;
+                let state = &state;
+                let confirm = |allow, target_id: &'static str| async move {
+                    loop {
+                        let snapshot = state
+                            .chat_protocol()
+                            .running_snapshot(parent_id, run_id, "catalog-message")
+                            .unwrap();
+                        if let [ChatPendingInteractionSnapshot::ToolApprovalRequested {
+                            interaction_id,
+                            target,
+                            name,
+                            arguments_preview,
+                            ..
+                        }] = snapshot.pending_interactions.as_slice()
+                        {
+                            let def =
+                                crate::external_agents::registry::get_agent_def(target_id).unwrap();
+                            assert_eq!(name, "authorize_delegated_runtime");
+                            assert_eq!(target.as_deref(), Some(def.name));
+                            assert!(arguments_preview.contains("工作目录："));
+                            assert!(arguments_preview.contains("workspace"));
+                            assert!(arguments_preview.contains("这条子对话"));
+                            if target_id == "kimi" {
+                                assert!(arguments_preview.contains("CLI 当前配置"));
+                            }
+                            chat_confirm_tool_call(
+                                app.clone(),
+                                (*state).clone(),
+                                interaction_id.clone(),
+                                allow,
+                                None,
+                                None,
+                            )
+                            .unwrap();
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                if def.id == "antigravity" {
+                    let (denied, ()) = tokio::join!(
+                        mcp_call(&client, &lease, "delegate_task", task.clone()),
+                        confirm(false, "kimi")
+                    );
+                    assert_eq!(denied["isError"], true);
+                    assert!(app
+                        .state::<OrchestrationQueue>()
+                        .children(&parent.id)
+                        .is_empty());
+                    let (receipt, ()) = tokio::join!(
+                        mcp_successful(&client, &lease, "delegate_task", task.clone()),
+                        confirm(true, "kimi")
+                    );
+                    loop {
+                        let job = mcp_successful(
+                            &client,
+                            &lease,
+                            "task_status",
+                            json!({"task_id":receipt["id"]}),
+                        )
+                        .await;
+                        match job["status"].as_str().unwrap() {
+                            "queued" | "running" => {
+                                tokio::time::sleep(Duration::from_millis(15)).await
+                            }
+                            "completed" => {
+                                assert_eq!(job["response"], "partial answer");
+                                break;
+                            }
+                            _ => panic!("approved cross-runtime delegate failed: {job}"),
+                        }
+                    }
+                    let child_id = receipt["thread_id"].as_str().unwrap();
+                    let child = issue_chat_credential(app, child_id, ChatMcpClient::Standard)
+                        .await
+                        .unwrap();
+                    mcp_initialize(&client, &child).await;
+                    let targets = mcp_successful(
+                        &client,
+                        &child,
+                        "kivio_thread_list",
+                        json!({"view":"agents"}),
+                    )
+                    .await;
+                    let inherited = targets["agents"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|entry| entry["id"] == "kimi")
+                        .unwrap();
+                    assert_eq!(inherited["requires_confirmation"], true);
+                    let repeated_grant = mcp_call(
+                        &client,
+                        &child,
+                        "kivio_thread_launch",
+                        json!({"title":"Consent covers only the original child"}),
+                    )
+                    .await;
+                    assert_eq!(repeated_grant["isError"], true);
+                    assert!(app
+                        .state::<OrchestrationQueue>()
+                        .children(child_id)
+                        .is_empty());
+                }
+                for entry in entries {
+                    let target = entry["id"].as_str().unwrap();
+                    let launch = mcp_successful(
+                        &client,
+                        &lease,
+                        "kivio_thread_launch",
+                        json!({"title":"Verify selected CLI","agent":target}),
+                    );
+                    let receipt = if entry["requires_confirmation"].as_bool().unwrap() {
+                        let id = crate::external_agents::registry::get_agent_def(target)
+                            .unwrap()
+                            .id;
+                        tokio::join!(launch, confirm(true, id)).0
+                    } else {
+                        launch.await
+                    };
+                    let thread = repository(app)
+                        .get(app, receipt["thread_id"].as_str().unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        thread.agent_runtime.external_agent_id.as_deref(),
+                        Some(target)
+                    );
+                    assert_eq!(thread.external_cwd.as_deref(), Some(cwd.as_str()));
+                    if def.id == "antigravity" && target == "codex" {
+                        assert_eq!(
+                            thread.agent_runtime.external_sandbox.as_deref(),
+                            Some("workspace-write")
+                        );
+                    }
+                }
+            }
+            let owner = "conv_delegation_catalog_claude";
+            let lease = issue_chat_credential(app, owner, ChatMcpClient::Standard)
+                .await
+                .unwrap();
+            mcp_initialize(&client, &lease).await;
+            state.update_settings_for_test(|settings| {
+                settings
+                    .chat
+                    .external_cli_agents
+                    .get_mut("codex")
+                    .unwrap()
+                    .disabled = true;
+                settings
+                    .chat
+                    .external_cli_agents
+                    .get_mut("grok")
+                    .unwrap()
+                    .path = directory
+                    .join("missing-cli.cmd")
+                    .to_string_lossy()
+                    .into_owned();
+            });
+            crate::external_agents::overrides::sync_from_settings(&state.settings_read());
+            let catalog = mcp_successful(
+                &client,
+                &lease,
+                "kivio_thread_list",
+                json!({"view":"agents"}),
+            )
+            .await;
+            assert!(catalog["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|agent| agent["id"] != "codex" && agent["id"] != "grok"));
+            for target in ["codex", "grok", "unknown-agent"] {
+                let denied = mcp_call(
+                    &client,
+                    &lease,
+                    "delegate_task",
+                    json!({"agent":target,"task":"must not start"}),
+                )
+                .await;
+                assert_eq!(denied["isError"], true, "{target}: {denied}");
+            }
+        });
+    });
 }
 
 #[test]
@@ -604,6 +1956,154 @@ fn native_diagnostics_records_real_conversation_id_from_common_entry() {
                     .all(|record| record["conversation"] == conversation.id),
                 "native trace lost common-entry conversation attribution: {records:?}"
             );
+        })
+    });
+}
+
+#[test]
+fn kivio_server_nested_orchestration_keeps_direct_ownership_and_ancestor_grants() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("delegation-catalog", |app, directory| {
+        use crate::app_mcp::{issue_chat_credential, ChatMcpClient};
+        use crate::chat::orchestration_queue::OrchestrationQueue;
+        assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
+        let state = app.state::<AppState>();
+        state.update_settings_for_test(|settings| {
+            settings.chat_tools.approval_policy = "auto".into()
+        });
+        run_peer(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut root = conversation("conv_nested_root");
+            root.external_cwd = Some(directory.join("workspace").to_string_lossy().into_owned());
+            root.agent_runtime.external_agent_id = Some("claude".into());
+            root.agent_runtime.external_sandbox = Some("bypassPermissions".into());
+            repository(app).create(app, root.clone()).await.unwrap();
+            let parent = issue_chat_credential(app, &root.id, ChatMcpClient::Standard)
+                .await
+                .unwrap();
+            mcp_initialize(&client, &parent).await;
+            let branch = mcp_successful(
+                &client,
+                &parent,
+                "kivio_thread_launch",
+                json!({"title":"First level", "agent":"antigravity"}),
+            )
+            .await;
+            let sibling = mcp_successful(
+                &client,
+                &parent,
+                "kivio_thread_launch",
+                json!({"title":"Sibling"}),
+            )
+            .await;
+            let child = issue_chat_credential(
+                app,
+                branch["thread_id"].as_str().unwrap(),
+                ChatMcpClient::Antigravity,
+            )
+            .await
+            .unwrap();
+            mcp_initialize(&client, &child).await;
+            let nested = mcp_successful(
+                &client,
+                &child,
+                "kivio_thread_launch",
+                json!({"title":"Second level","agent":"codex"}),
+            )
+            .await;
+            let nested_id = nested["thread_id"].as_str().unwrap();
+            let leaf = issue_chat_credential(app, nested_id, ChatMcpClient::Standard)
+                .await
+                .unwrap();
+            mcp_initialize(&client, &leaf).await;
+            assert_eq!(
+                mcp_successful(
+                    &client,
+                    &leaf,
+                    "kivio_thread_list",
+                    json!({"view":"agents"})
+                )
+                .await["agents"],
+                json!([])
+            );
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &leaf,
+                    "kivio_thread_launch",
+                    json!({"title":"Too deep"})
+                )
+                .await["isError"],
+                true
+            );
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &parent,
+                    "kivio_thread_read",
+                    json!({"thread_id":nested_id})
+                )
+                .await["isError"],
+                true
+            );
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &child,
+                    "kivio_thread_read",
+                    json!({"thread_id":sibling["thread_id"]})
+                )
+                .await["isError"],
+                true
+            );
+            let busy =
+                crate::chat::commands::ChatSendReservation::try_acquire(&state, nested_id).unwrap();
+            let pending = mcp_successful(
+                &client,
+                &child,
+                "kivio_thread_send",
+                json!({"thread_id":nested_id,"text":"keep this out of the native CLI"}),
+            )
+            .await;
+            repository(app)
+                .mutate(app, &root.id, |conversation| {
+                    conversation.agent_plan_state.mode = crate::chat::types::AgentPlanMode::Plan;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &child,
+                    "delegate_task",
+                    json!({"task":"cannot use stale root grant"})
+                )
+                .await["isError"],
+                true
+            );
+            drop(busy);
+            loop {
+                let result = mcp_successful(
+                    &client,
+                    &child,
+                    "task_status",
+                    json!({"task_id":pending["id"]}),
+                )
+                .await;
+                if result["status"] == "queued" {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    continue;
+                }
+                assert_eq!(result["status"], "failed", "{result}");
+                assert!(
+                    result["error"].as_str().unwrap().contains("ancestor"),
+                    "{result}"
+                );
+                break;
+            }
         })
     });
 }

@@ -1189,6 +1189,22 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
     // 的话外部 CLI 的审批卡永远落进 `_` 分支、只剩一坨截断的 JSON（与 spec 第 23 条前端
     // 工具卡踩过的是同一个坑）。字段名同理：claude 用 `file_path`，我们用 `path`。
     match record.name.to_ascii_lowercase().as_str() {
+        crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL => {
+            target = field(&["agent"]);
+            let mode = match (field(&["sandbox_label"]), field(&["sandbox"])) {
+                (Some(label), Some(id)) => format!("{label} ({id})"),
+                (_, Some(id)) => id,
+                _ => "CLI 当前配置".into(),
+            };
+            lines.push(format!("目标运行模式：{mode}"));
+            if let Some(cwd) = field(&["cwd"]) {
+                lines.push(format!("工作目录：{cwd}"));
+            }
+            lines.push("目标 CLI 无法保证沿用当前对话的权限限制。允许后，这条子对话及后续发给它的消息将使用上面的运行模式。".into());
+            if let Some(task) = field(&["task", "title"]) {
+                lines.push(format!("任务：{}", truncate_chars(&task, 600)));
+            }
+        }
         "bash" | "run_command" | "write_stdin" => {
             if let Some(command) = field(&["command"]) {
                 target = Some(truncate_chars(

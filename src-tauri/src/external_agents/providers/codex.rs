@@ -103,6 +103,7 @@ pub const CODEX_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     auth_probe_args: Some(&["login", "status"]),
     fallback_models: FALLBACK_MODELS,
     reasoning_options: REASONING,
+    delegation: crate::external_agents::delegation::CODEX,
     sandbox_options: &[
         // Codex 原生计划模式（collaborationMode plan，线程只读），见
         // `codex_app_server::CODEX_PLAN_MODE`。

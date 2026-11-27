@@ -8,6 +8,7 @@ pub mod claude_todo;
 pub mod commands;
 pub mod compact;
 pub mod context;
+pub(crate) mod delegation;
 pub mod detection;
 pub(crate) mod diagnostics;
 pub(crate) mod discovery_state;

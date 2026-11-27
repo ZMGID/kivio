@@ -1089,6 +1089,16 @@ impl ChatProtocolState {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    pub(crate) fn single_running_id(&self, conversation_id: &str) -> Option<String> {
+        let hub = self.hub();
+        let mut runs = hub.runs.values().filter(|run| {
+            run.snapshot.conversation_id == conversation_id
+                && run.snapshot.status == ChatRunStatus::Running
+        });
+        let run_id = &runs.next()?.snapshot.run_id;
+        runs.next().is_none().then(|| run_id.clone())
+    }
+
     pub(crate) fn running_snapshot(
         &self,
         conversation_id: &str,

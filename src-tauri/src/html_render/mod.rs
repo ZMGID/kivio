@@ -1219,7 +1219,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": HTML_PREVIEW_TOOL,
-            "description": format!("Check before html_render: PNG/contentHeight/console/missing images. Browser installing? Retry in a minute. {page_rules} {LAYOUT_GUIDE} {THEME_GUIDE}"),
+            "description": format!("Check before html_render: PNG screenshot, contentHeight, console, missing images. Browser installing? Retry in a minute. {page_rules} {LAYOUT_GUIDE} {THEME_GUIDE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1345,6 +1345,7 @@ pub(crate) async fn call_tool(
 
 struct PendingRender {
     reference: HtmlRenderReference,
+    arguments_hash: Option<[u8; 32]>,
     created: Instant,
 }
 
@@ -1363,7 +1364,12 @@ fn prune_pending(ledger: &mut PendingLedger, now: Instant) {
 }
 
 /// Called only after an MCP render succeeds; native calls have structured results already.
-pub(crate) fn record_pending_render(conversation_id: &str, reference: HtmlRenderReference) {
+pub(crate) fn record_pending_render(
+    conversation_id: &str,
+    reference: HtmlRenderReference,
+    arguments: &Value,
+) {
+    let arguments_hash = render_arguments_hash(arguments);
     let now = Instant::now();
     let mut ledger = pending_renders().lock();
     prune_pending(&mut ledger, now);
@@ -1372,6 +1378,7 @@ pub(crate) fn record_pending_render(conversation_id: &str, reference: HtmlRender
         .or_default()
         .push_back(PendingRender {
             reference,
+            arguments_hash,
             created: now,
         });
 }
@@ -1384,12 +1391,39 @@ pub(crate) fn take_pending_render(
     conversation_id: &str,
     attachment_id: &str,
 ) -> Option<HtmlRenderReference> {
+    take_pending_render_matching(conversation_id, |entry| {
+        entry.reference.attachment_id == attachment_id
+    })
+}
+
+pub(crate) fn take_pending_render_by_arguments(
+    conversation_id: &str,
+    arguments: &Value,
+) -> Option<HtmlRenderReference> {
+    let hash = render_arguments_hash(arguments)?;
+    take_pending_render_matching(conversation_id, |entry| entry.arguments_hash == Some(hash))
+}
+
+fn render_arguments_hash(arguments: &Value) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+
+    let (html, title, height) = render_args(arguments).ok()?;
+    let mut hash = Sha256::new();
+    hash.update(height.to_le_bytes());
+    hash.update((title.len() as u64).to_le_bytes());
+    hash.update(title);
+    hash.update(html);
+    Some(hash.finalize().into())
+}
+
+fn take_pending_render_matching(
+    conversation_id: &str,
+    matches: impl FnMut(&PendingRender) -> bool,
+) -> Option<HtmlRenderReference> {
     let mut ledger = pending_renders().lock();
     prune_pending(&mut ledger, Instant::now());
     let entries = ledger.get_mut(conversation_id)?;
-    let position = entries
-        .iter()
-        .position(|entry| entry.reference.attachment_id == attachment_id)?;
+    let position = entries.iter().position(matches)?;
     let reference = entries.remove(position)?.reference;
     if entries.is_empty() {
         ledger.remove(conversation_id);
@@ -1879,10 +1913,10 @@ mod tests {
     fn pending_is_per_conversation_by_attachment_id_and_expires() {
         let first = format!("conv_{}", uuid::Uuid::new_v4());
         let second = format!("conv_{}", uuid::Uuid::new_v4());
-        record_pending_render(&first, reference("same", "first"));
-        record_pending_render(&first, reference("other", "other"));
-        record_pending_render(&first, reference("same", "second"));
-        record_pending_render(&second, reference("same", "separate"));
+        record_pending_render(&first, reference("same", "first"), &Value::Null);
+        record_pending_render(&first, reference("other", "other"), &Value::Null);
+        record_pending_render(&first, reference("same", "second"), &Value::Null);
+        record_pending_render(&second, reference("same", "separate"), &Value::Null);
         assert_eq!(
             take_pending_render(&first, "second").unwrap().attachment_id,
             "second"
@@ -1911,9 +1945,9 @@ mod tests {
     fn revocation_clears_only_the_named_conversation() {
         let first = format!("conv_{}", uuid::Uuid::new_v4());
         let second = format!("conv_{}", uuid::Uuid::new_v4());
-        record_pending_render(&first, reference("first", "first"));
-        record_pending_render(&first, reference("other", "other"));
-        record_pending_render(&second, reference("second", "second"));
+        record_pending_render(&first, reference("first", "first"), &Value::Null);
+        record_pending_render(&first, reference("other", "other"), &Value::Null);
+        record_pending_render(&second, reference("second", "second"), &Value::Null);
         clear_pending_renders(&first);
         assert!(take_pending_render(&first, "first").is_none());
         assert!(take_pending_render(&first, "other").is_none());

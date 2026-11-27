@@ -87,6 +87,7 @@ pub const ANTIGRAVITY_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
         ("xhigh", "Extra high"),
         ("max", "Max"),
     ],
+    delegation: crate::external_agents::delegation::ANTIGRAVITY,
     sandbox_options: &[
         ("default", "遵循 CLI 配置"),
         ("plan", "计划"),

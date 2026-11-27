@@ -704,6 +704,9 @@ pub(super) async fn try_resolve_binary(
     // 与实际跑的东西对不上，比诚实报「未安装」更难查。
     if let Some(path) = crate::external_agents::overrides::custom_path(def.id) {
         let path = crate::external_agents::wsl::normalize_custom_path(path).await;
+        if !crate::external_agents::wsl::is_wsl_target(&path) && !path.is_file() {
+            return Ok(None);
+        }
         return Ok(probe_executable_cached(&path, def.version_args)
             .await?
             .then_some(path));

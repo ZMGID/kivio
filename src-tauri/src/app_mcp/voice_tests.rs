@@ -13,6 +13,10 @@ impl Backend for TestBackend {
         ToolScope::Voice
     }
 
+    fn deferred_tools(&self) -> Vec<Value> {
+        Tool::definitions(false).collect()
+    }
+
     async fn call(&self, _name: &str, arguments: &Value) -> Result<ToolOutput, String> {
         self.started.notify_one();
         self.release.notified().await;
@@ -90,8 +94,13 @@ async fn handshake_lists_the_exact_voice_tools_and_negotiates_versions() {
     assert_eq!(response.status(), StatusCode::OK);
     let response: Value = response.json().await.unwrap();
     assert_eq!(response["id"], "list");
-    assert_eq!(response["result"]["tools"], json!(ToolScope::Voice.tools()));
-    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 7);
+    let names: Vec<_> = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["tool_search", "tool_call"]);
 
     let init = initialize(&client, &server, "2099-01-01").await;
     assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
@@ -260,7 +269,7 @@ async fn rpc_errors_body_limit_and_tool_results_are_observable_over_http() {
         &client,
         &server,
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"kivio_list_agents","arguments":{"fail":true}}}),
+        "params":{"name":"kivio_thread_list","arguments":{"fail":true}}}),
     )
     .send()
     .await
@@ -319,7 +328,7 @@ async fn concurrent_calls_are_bounded_and_cancellations_update_counts() {
             &client,
             &server,
             json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-            "params":{"name":"kivio_list_agents","arguments":{}}}),
+            "params":{"name":"kivio_thread_list","arguments":{}}}),
         );
         tasks.push(tokio::spawn(async move { pending.send().await }));
         tokio::time::timeout(Duration::from_secs(3), backend.started.notified())
@@ -330,7 +339,7 @@ async fn concurrent_calls_are_bounded_and_cancellations_update_counts() {
         &client,
         &server,
         json!({"jsonrpc":"2.0","id":99,"method":"tools/call",
-        "params":{"name":"kivio_list_agents","arguments":{}}}),
+        "params":{"name":"kivio_thread_list","arguments":{}}}),
     )
     .send()
     .await
@@ -375,13 +384,13 @@ async fn sdk_client_initializes_lists_and_calls_over_streamable_http() {
         .src
         .starts_with("data:image/png;base64,"));
     let tools = service.list_tools().await.unwrap();
-    assert_eq!(tools.len(), 7);
-    assert!(tools.iter().any(|tool| tool.name == "kivio_list_agents"));
+    assert_eq!(tools.len(), 2);
+    assert!(tools.iter().any(|tool| tool.name == "tool_call"));
     backend.release.notify_one();
     let result = service
         .call_tool(
-            "kivio_list_agents",
-            json!({}),
+            "tool_call",
+            json!({"name":"kivio_thread_list","arguments":{}}),
             Duration::from_secs(3),
             std::future::pending(),
         )
@@ -401,7 +410,7 @@ async fn cancellation_and_owner_drop_clear_pending_work() {
         &client,
         &server,
         json!({"jsonrpc":"2.0","id":42,"method":"tools/call",
-        "params":{"name":"kivio_list_agents","arguments":{}}}),
+        "params":{"name":"kivio_thread_list","arguments":{}}}),
     );
     let task = tokio::spawn(async move { pending.send().await });
     tokio::time::timeout(Duration::from_secs(3), backend.started.notified())
@@ -423,7 +432,7 @@ async fn cancellation_and_owner_drop_clear_pending_work() {
         &client,
         &server,
         json!({"jsonrpc":"2.0","id":43,"method":"tools/call",
-        "params":{"name":"kivio_list_projects","arguments":{}}}),
+        "params":{"name":"kivio_thread_read","arguments":{}}}),
     );
     let task = tokio::spawn(async move { pending.send().await });
     tokio::time::timeout(Duration::from_secs(3), backend.started.notified())

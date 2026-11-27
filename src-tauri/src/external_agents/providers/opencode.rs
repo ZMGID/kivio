@@ -34,6 +34,7 @@ const OPENCODE_INSTALL: AgentInstallSpec = AgentInstallSpec {
 // OpenCode 自报 category:"mode" 的 build / plan；经权限胶囊选，连接时发 session/set_config_option。
 pub const OPENCODE_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     fallback_bins: &["opencode"],
+    delegation: crate::external_agents::delegation::OPENCODE,
     sandbox_options: &[("build", "构建 (默认)"), ("plan", "计划 (只读)")],
     model_probe: Some(ModelProbeStrategy::OpenCodeThenAcp),
     provider_profile: ProviderProfileStrategy::OpenCode,

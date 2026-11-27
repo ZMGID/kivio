@@ -5,14 +5,16 @@
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager, Runtime};
 
+use crate::chat::commands::send::validate_automation_prompt;
 use crate::mcp::native_registry::NativeToolFuture;
 use crate::mcp::registry::NativeToolContext;
 use crate::mcp::types::{ChatToolDefinition, McpToolCallResult};
+use crate::state::AppState;
 
 use super::types::{ScheduleRule, ScheduledTask, ScheduledTaskInput, TaskSource, TaskTarget};
-use super::{emit_changed, now_secs, service};
+use super::{emit_changed, now_secs, service, TASK_NOT_BOUND};
 
 pub const TOOL_NAME: &str = "schedule";
 
@@ -102,55 +104,103 @@ struct IdArgs {
     id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum ScheduleAction {
+    Create(CreateArgs),
+    List,
+    Update(UpdateArgs),
+    Delete(IdArgs),
+}
+
+#[derive(PartialEq, Eq)]
+enum ScheduleAccess {
+    ReadOnly,
+    NativeWrite,
+    McpWrite,
+}
+
 pub fn handle_conversation_tool_call<'a>(
     app: &'a AppHandle,
     ctx: &'a NativeToolContext,
-    tool_name: &'a str,
+    _tool_name: &'a str,
     arguments: Value,
 ) -> NativeToolFuture<'a> {
-    Box::pin(async move { Ok(call(app, ctx, tool_name, arguments)) })
+    Box::pin(async move {
+        let access = if ctx.depth > 0 {
+            ScheduleAccess::ReadOnly
+        } else {
+            ScheduleAccess::NativeWrite
+        };
+        let dispatched = dispatch(app, &ctx.conversation_id, access, arguments);
+        Ok(match dispatched {
+            Ok(value) => result(value, false),
+            Err(message) => result(json!({ "error": message }), true),
+        })
+    })
 }
 
-fn call(
-    app: &AppHandle,
-    ctx: &NativeToolContext,
-    tool_name: &str,
-    arguments: Value,
-) -> McpToolCallResult {
-    match dispatch(app, ctx, tool_name, arguments) {
-        Ok(value) => result(value, false),
-        Err(message) => result(json!({ "error": message }), true),
-    }
+pub(crate) fn mcp_enabled<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.state::<AppState>()
+        .settings_read()
+        .chat_tools
+        .native_tools
+        .scheduled_tasks
 }
 
-fn dispatch(
-    app: &AppHandle,
-    ctx: &NativeToolContext,
-    _tool_name: &str,
+pub(crate) fn call_mcp<R: Runtime>(
+    app: &AppHandle<R>,
+    conversation_id: &str,
+    read_only: bool,
     arguments: Value,
 ) -> Result<Value, String> {
-    let action = arguments
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    validate_action(&action, ctx.depth)?;
-    let conversation_id = ctx.conversation_id.as_str();
+    if !mcp_enabled(app) {
+        return Err("定时任务工具已关闭".into());
+    }
+    let access = if read_only {
+        ScheduleAccess::ReadOnly
+    } else {
+        ScheduleAccess::McpWrite
+    };
+    dispatch(app, conversation_id, access, arguments)
+}
+
+fn dispatch<R: Runtime>(
+    app: &AppHandle<R>,
+    conversation_id: &str,
+    access: ScheduleAccess,
+    arguments: Value,
+) -> Result<Value, String> {
+    let action: ScheduleAction =
+        serde_json::from_value(arguments).map_err(|err| format!("参数无效：{err}"))?;
     let svc = service(app);
-    if action == "list" {
-        let tasks: Vec<Value> = bound_tasks(&svc.list(), conversation_id)
-            .into_iter()
-            .map(describe)
-            .collect();
-        return Ok(json!({ "tasks": tasks }));
-    }
-    if svc.is_scheduled_conversation_busy(conversation_id) {
-        return Err("定时任务触发的这一轮对话里不能再创建或修改定时任务".into());
-    }
-    let now = now_secs();
-    match action.as_str() {
-        "create" => {
-            let args: CreateArgs = parse(arguments)?;
+    match action {
+        ScheduleAction::List => {
+            let tasks: Vec<Value> = svc
+                .list()
+                .iter()
+                .filter(|task| task.conversation_id == conversation_id)
+                .map(describe)
+                .collect();
+            Ok(json!({ "tasks": tasks }))
+        }
+        _ if svc.is_scheduled_conversation_busy(conversation_id) => {
+            Err("定时任务触发的这一轮对话里不能再创建或修改定时任务".into())
+        }
+        _ if access == ScheduleAccess::ReadOnly => {
+            Err("只读轮次只能使用 schedule action=list，不能创建或修改定时任务".into())
+        }
+        _ if app
+            .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+            .is_some_and(|queue| queue.owner(conversation_id).is_some()) =>
+        {
+            Err("编排子对话只能查看定时任务".into())
+        }
+        ScheduleAction::Create(args) => {
+            if access == ScheduleAccess::McpWrite {
+                validate_automation_prompt(&args.prompt)?;
+            }
+            let now = now_secs();
             let schedule = schedule_from(args.schedule, args.delay_minutes, now)?
                 .ok_or("需要提供 schedule 或 delay_minutes")?;
             let task = svc.save(
@@ -170,69 +220,43 @@ fn dispatch(
             emit_changed(app, &task.id, None);
             Ok(json!({ "created": describe(&task) }))
         }
-        "update" => {
-            let args: UpdateArgs = parse(arguments)?;
-            let task = owned_task(&svc.list(), conversation_id, &args.id)?;
+        ScheduleAction::Update(args) => {
+            let task = svc
+                .get(&args.id)
+                .ok()
+                .filter(|task| task.conversation_id == conversation_id)
+                .ok_or(TASK_NOT_BOUND)?;
+            let now = now_secs();
             let schedule = schedule_from(args.schedule, args.delay_minutes, now)?;
-            let saved = svc.save(
+            let enabled = args.enabled.unwrap_or(task.enabled);
+            let prompt = args.prompt.as_deref().unwrap_or(&task.prompt);
+            if access == ScheduleAccess::McpWrite && (enabled || args.prompt.is_some()) {
+                validate_automation_prompt(prompt)?;
+            }
+            let saved = svc.save_checked(
                 ScheduledTaskInput {
                     id: Some(task.id.clone()),
                     name: args.name.unwrap_or(task.name.clone()),
-                    prompt: args.prompt.unwrap_or(task.prompt.clone()),
+                    prompt: prompt.to_owned(),
                     schedule: schedule.unwrap_or(task.schedule.clone()),
                     target: TaskTarget::Conversation {
                         conversation_id: task.conversation_id.clone(),
                     },
-                    enabled: Some(args.enabled.unwrap_or(task.enabled)),
+                    enabled: Some(enabled),
                 },
                 task.source,
                 now,
+                Some(&task),
             )?;
             emit_changed(app, &saved.id, None);
             Ok(json!({ "updated": describe(&saved) }))
         }
-        "delete" => {
-            let args: IdArgs = parse(arguments)?;
-            let task = owned_task(&svc.list(), conversation_id, &args.id)?;
-            svc.delete(&task.id)?;
-            emit_changed(app, &task.id, None);
-            Ok(json!({ "deleted": task.id }))
+        ScheduleAction::Delete(args) => {
+            svc.delete_checked(&args.id, Some(conversation_id))?;
+            emit_changed(app, &args.id, None);
+            Ok(json!({ "deleted": args.id }))
         }
-        other => Err(format!("unknown schedule action: {other}")),
     }
-}
-
-fn validate_action(action: &str, depth: u8) -> Result<(), String> {
-    if !matches!(action, "create" | "list" | "update" | "delete") {
-        return Err("schedule requires action: create, list, update or delete".into());
-    }
-    if depth > 0 && action != "list" {
-        return Err("子代理只能使用 schedule action=list，不能创建或修改定时任务".into());
-    }
-    Ok(())
-}
-
-fn parse<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T, String> {
-    serde_json::from_value(arguments).map_err(|err| format!("参数无效：{err}"))
-}
-
-fn bound_tasks<'a>(tasks: &'a [ScheduledTask], conversation_id: &str) -> Vec<&'a ScheduledTask> {
-    tasks
-        .iter()
-        .filter(|task| task.conversation_id == conversation_id)
-        .collect()
-}
-
-fn owned_task(
-    tasks: &[ScheduledTask],
-    conversation_id: &str,
-    id: &str,
-) -> Result<ScheduledTask, String> {
-    bound_tasks(tasks, conversation_id)
-        .into_iter()
-        .find(|task| task.id == id)
-        .cloned()
-        .ok_or_else(|| "这个对话下没有该定时任务".to_string())
 }
 
 fn schedule_from(
@@ -352,17 +376,99 @@ fn result(value: Value, is_error: bool) -> McpToolCallResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduled_tasks::{types::RunTrigger, ScheduledTasks};
+    use crate::settings::Settings;
+
+    fn test_app(dir: &std::path::Path, enabled: bool) -> tauri::App<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_app();
+        let mut settings = Settings::default();
+        settings.chat_tools.native_tools.scheduled_tasks = enabled;
+        app.manage(AppState::new_headless(settings, dir.join("usage")));
+        app.manage(ScheduledTasks::load(dir.join("schedules")).unwrap());
+        app
+    }
 
     #[test]
-    fn subagents_can_only_list_schedules() {
-        assert!(validate_action("list", 1).is_ok());
-        for action in ["create", "update", "delete"] {
-            assert!(validate_action(action, 1)
+    fn mcp_schedules_respect_the_live_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path(), false);
+        assert!(!mcp_enabled(app.handle()));
+        assert_eq!(
+            call_mcp(app.handle(), "conv", false, json!({ "action": "list" })).unwrap_err(),
+            "定时任务工具已关闭"
+        );
+    }
+
+    #[test]
+    fn mcp_schedules_follow_the_caller_and_the_normal_due_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path(), true);
+        let app = app.handle();
+        let call = |conversation, read_only, args| call_mcp(app, conversation, read_only, args);
+        let svc = service(app);
+        let create = json!({
+            "action": "create",
+            "name": "Cabinet reminder",
+            "prompt": "Check the supply cabinet",
+            "delay_minutes": 20,
+            "conversationId": "other"
+        });
+        let created = call("caller", false, create.clone()).unwrap();
+        let id = created["created"]["id"].as_str().unwrap();
+        assert_eq!(svc.get(id).unwrap().conversation_id, "caller");
+        assert_eq!(
+            call("caller", true, json!({ "action": "list" })).unwrap()["tasks"][0]["id"],
+            id
+        );
+        assert_eq!(
+            call("other", false, json!({ "action": "list" })).unwrap()["tasks"],
+            json!([])
+        );
+        let update = json!({ "action": "update", "id": id, "prompt": "Count the supplies" });
+        let delete = json!({ "action": "delete", "id": id });
+        for request in [&update, &delete] {
+            assert_eq!(
+                call("other", false, request.clone()).unwrap_err(),
+                TASK_NOT_BOUND
+            );
+        }
+        for request in [&create, &update, &delete] {
+            assert!(call("caller", true, request.clone())
                 .unwrap_err()
                 .contains("action=list"));
-            assert!(validate_action(action, 0).is_ok());
         }
-        assert!(validate_action("unknown", 0).is_err());
+        for prompt in ["/compact", "Please /goal reset", "按计划执行"] {
+            let mut unsafe_update = update.clone();
+            unsafe_update["prompt"] = json!(prompt);
+            assert!(call("caller", false, unsafe_update).is_err());
+        }
+
+        let updated = call("caller", false, update).unwrap();
+        assert_eq!(updated["updated"]["name"], "Cabinet reminder");
+        let due = svc.get(id).unwrap().next_run_at.unwrap();
+        let (fires, missed) = svc.claim_due(due);
+        assert!(missed.is_empty());
+        let [fire] = fires.as_slice() else {
+            panic!("expected one due task")
+        };
+        assert_eq!(fire.task.conversation_id, "caller");
+        assert_eq!(fire.task.prompt, "Count the supplies");
+        let (run, _) = svc
+            .queue_run(&fire.task, RunTrigger::Schedule, Some(due), due)
+            .unwrap();
+        let other_task = call("caller", false, create.clone()).unwrap();
+        let other_task_id = other_task["created"]["id"].as_str().unwrap();
+        assert!(svc.begin_send(&fire.task, &run.id));
+        assert!(call("caller", false, create)
+            .unwrap_err()
+            .contains("定时任务触发"));
+        assert!(call("caller", false, json!({ "action": "list" })).is_ok());
+        svc.end_send(&run.id);
+        assert_eq!(call("caller", false, delete).unwrap()["deleted"], id);
+        assert_eq!(
+            call("caller", false, json!({ "action": "list" })).unwrap()["tasks"][0]["id"],
+            other_task_id
+        );
     }
 
     #[test]

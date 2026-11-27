@@ -83,6 +83,7 @@ pub const PI_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     auth_probe_args: None,
     fallback_models: FALLBACK_MODELS,
     reasoning_options: REASONING,
+    delegation: crate::external_agents::delegation::NATIVE,
     sandbox_options: &[],
     list_models_args: Some(&["--list-models"]),
     list_models_timeout_secs: Some(20),

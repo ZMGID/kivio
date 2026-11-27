@@ -10,6 +10,8 @@ use super::ask_user::{
     take_validated_response, AskUserPromptPayload, AskUserResponseResult, PendingAskUserPrompt,
 };
 
+pub(crate) const DELEGATED_RUNTIME_APPROVAL: &str = "authorize_delegated_runtime";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ToolApprovalOutcome {
     pub approved: bool,
@@ -64,9 +66,13 @@ impl ChatInteractionState {
             .contains(&(conversation_id.to_string(), tool_name.to_ascii_lowercase()))
     }
 
-    pub(crate) fn grant_tool_always_allow(&self, conversation_id: &str, tool_name: &str) {
+    pub(crate) fn grant_tool_always_allow(&self, conversation_id: &str, tool_name: &str) -> bool {
+        if tool_name.eq_ignore_ascii_case(DELEGATED_RUNTIME_APPROVAL) {
+            return false;
+        }
         Self::lock(&self.tool_always_allow)
             .insert((conversation_id.to_string(), tool_name.to_ascii_lowercase()));
+        true
     }
 
     pub(crate) async fn lock_consent_prompt(&self) -> AsyncMutexGuard<'_, ()> {
@@ -132,13 +138,12 @@ impl ChatInteractionState {
         let Some(pending) = Self::lock(&self.pending_tool_approvals).remove(interaction_id) else {
             return false;
         };
-        if outcome.approved && always {
-            self.grant_tool_always_allow(&pending.conversation_id, &pending.tool_name);
-        }
-        let _ = pending.sender.send(ToolApprovalOutcome {
-            always: outcome.approved && always,
-            ..outcome
-        });
+        let always = outcome.approved
+            && always
+            && self.grant_tool_always_allow(&pending.conversation_id, &pending.tool_name);
+        let _ = pending
+            .sender
+            .send(ToolApprovalOutcome { always, ..outcome });
         true
     }
 
@@ -321,6 +326,19 @@ mod tests {
         );
         assert!(consent.await.unwrap());
         assert!(state.respond_session_consent("conv-1", false).is_none());
+    }
+
+    #[tokio::test]
+    async fn delegated_runtime_approval_cannot_be_remembered_for_another_child() {
+        let state = ChatInteractionState::default();
+        let pending = state.begin_tool_approval("approval", "parent", DELEGATED_RUNTIME_APPROVAL);
+        let allow_once = ToolApprovalOutcome {
+            approved: true,
+            ..Default::default()
+        };
+        assert!(state.respond_tool_approval("approval", allow_once.clone(), true));
+        assert_eq!(pending.await.unwrap(), allow_once);
+        assert!(!state.has_tool_always_allow("parent", DELEGATED_RUNTIME_APPROVAL));
     }
 
     #[tokio::test]

@@ -406,6 +406,12 @@ pub fn run() {
             app.manage(connectors::OAuthFlows::default());
             app.manage(voice_codex::VoiceCodexService::default());
             app.manage(app_mcp::KivioServer::default());
+            match chat::orchestration_queue::OrchestrationQueue::load(
+                &app.path().app_data_dir()?.join("orchestration"),
+            ) {
+                Ok(queue) => { app.manage(queue); }
+                Err(error) => eprintln!("Failed to load orchestration queue: {error}"),
+            }
 
             // 崩溃残留的中断草稿日志:按每个 message_id 的最后一行合并回会话文件后删除。
             // setup 返回前完成草稿恢复，确保 UI run 不与日志恢复/删除并发。
@@ -443,6 +449,9 @@ pub fn run() {
             }
             crate::automation::spawn_scheduler(app.handle().clone());
             crate::scheduled_tasks::spawn_scheduler(app.handle().clone());
+            if let Some(queue) = app.try_state::<chat::orchestration_queue::OrchestrationQueue>() {
+                queue.resume(app.handle());
+            }
             if let Err(err) = setup_tray(&app.handle()) {
                 eprintln!("Failed to setup tray: {err}");
             }
