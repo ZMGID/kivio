@@ -961,7 +961,10 @@ fn resolve_api_format(
 /// 从 `/models` JSON 抽出模型 id。
 /// OpenAI / Anthropic / Responses：`data[].id`（或 `data[]` 字符串）。
 /// Gemini 原生 ListModels：`models[].name`，形如 `models/gemini-2.5-flash`。
-fn parse_model_list_ids(value: &serde_json::Value) -> Result<Vec<String>, String> {
+fn parse_model_list_ids(
+    value: &serde_json::Value,
+    required_endpoint: Option<&str>,
+) -> Result<Vec<String>, String> {
     if let Some(msg) = models_api_error_message(value) {
         return Err(format!("Models API error: {msg}"));
     }
@@ -980,6 +983,19 @@ fn parse_model_list_ids(value: &serde_json::Value) -> Result<Vec<String>, String
     for item in items {
         if !model_item_is_listable(item) {
             continue;
+        }
+        if let Some(endpoint) = required_endpoint {
+            let supports_endpoint =
+                item["supported_endpoints"]
+                    .as_array()
+                    .is_some_and(|endpoints| {
+                        endpoints
+                            .iter()
+                            .any(|value| value.as_str() == Some(endpoint))
+                    });
+            if !supports_endpoint {
+                continue;
+            }
         }
         let Some(id) = model_item_id(item) else {
             continue;
@@ -1132,7 +1148,17 @@ async fn fetch_models_with_state(
         .await
         .map_err(|e| format!("Failed to parse models response JSON: {e}"))?;
 
-    let mut ids = parse_model_list_ids(&value)?;
+    let required_endpoint = if base == "https://api.commandcode.ai/provider/v1" {
+        match api_format {
+            ProviderApiFormat::OpenAiChat => Some("/chat/completions"),
+            ProviderApiFormat::AnthropicMessages => Some("/messages"),
+            ProviderApiFormat::OpenAiResponses => Some("/responses"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut ids = parse_model_list_ids(&value, required_endpoint)?;
     if anonymous {
         ids.retain(|id| crate::opencode_free::is_free_model(id));
     }
@@ -1838,8 +1864,29 @@ mod tests {
             ]
         });
         assert_eq!(
-            parse_model_list_ids(&value).unwrap(),
+            parse_model_list_ids(&value, None).unwrap(),
             vec!["gpt-4o", "gpt-4o-mini", "o4-mini"]
+        );
+    }
+
+    #[test]
+    fn command_code_catalog_lists_only_models_for_the_configured_endpoint() {
+        let value = json!({
+            "data": [
+                { "id": "claude-sonnet-5-5", "supported_endpoints": ["/messages"] },
+                { "id": "deepseek/deepseek-v4.1-flash", "supported_endpoints": ["/chat/completions", "/responses", "/messages"] },
+                { "id": "gpt-6.2-sol", "supported_endpoints": ["/chat/completions", "/responses"] },
+                { "id": "typesafe/jev", "supported_endpoints": ["/systemone"] },
+                { "id": "model-without-endpoints" }
+            ]
+        });
+        assert_eq!(
+            parse_model_list_ids(&value, Some("/chat/completions")).unwrap(),
+            vec!["deepseek/deepseek-v4.1-flash", "gpt-6.2-sol"]
+        );
+        assert_eq!(
+            parse_model_list_ids(&value, Some("/messages")).unwrap(),
+            vec!["claude-sonnet-5-5", "deepseek/deepseek-v4.1-flash"]
         );
     }
 
@@ -1864,7 +1911,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            parse_model_list_ids(&value).unwrap(),
+            parse_model_list_ids(&value, None).unwrap(),
             vec!["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
         );
     }
@@ -1878,7 +1925,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            parse_model_list_ids(&value).unwrap(),
+            parse_model_list_ids(&value, None).unwrap(),
             vec!["gemini-2.5-flash"]
         );
     }
@@ -1888,13 +1935,13 @@ mod tests {
         let value = json!({
             "error": { "code": 400, "message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT" }
         });
-        let err = parse_model_list_ids(&value).unwrap_err();
+        let err = parse_model_list_ids(&value, None).unwrap_err();
         assert!(err.contains("API key not valid"), "{err}");
     }
 
     #[test]
     fn parse_model_list_rejects_unknown_shape() {
-        let err = parse_model_list_ids(&json!({ "hello": "world" })).unwrap_err();
+        let err = parse_model_list_ids(&json!({ "hello": "world" }), None).unwrap_err();
         assert!(err.contains("data") && err.contains("models"), "{err}");
     }
 

@@ -56,6 +56,22 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     apiKeyUrl: 'https://opencode.ai/auth',
   },
   {
+    name: 'OpenDesign Cloud',
+    baseUrl: 'https://amr-link.open-design.ai/v1',
+    apiKeyUrl: 'https://open-design.ai/cloud/dashboard',
+  },
+  {
+    name: 'Command Code (Chat)',
+    baseUrl: 'https://api.commandcode.ai/provider/v1',
+    apiKeyUrl: 'https://commandcode.ai/settings/keys',
+  },
+  {
+    name: 'Command Code (Messages)',
+    baseUrl: 'https://api.commandcode.ai/provider/v1',
+    apiKeyUrl: 'https://commandcode.ai/settings/keys',
+    apiFormat: 'anthropic_messages',
+  },
+  {
     name: 'DeepSeek',
     baseUrl: 'https://api.deepseek.com/v1',
     apiKeyUrl: 'https://platform.deepseek.com/api_keys',
@@ -148,6 +164,26 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     name: 'OpenRouter',
     baseUrl: 'https://openrouter.ai/api/v1',
     apiKeyUrl: 'https://openrouter.ai/keys',
+  },
+  {
+    name: 'Kilo Gateway',
+    baseUrl: 'https://ai-gateway.kilo.ai/api/v1',
+    apiKeyUrl: 'https://kilo.ai/docs/getting-started/setup-authentication#kilo-gateway-api-key',
+  },
+  {
+    name: 'ZenMux',
+    baseUrl: 'https://zenmux.ai/api/v1',
+    apiKeyUrl: 'https://zenmux.ai/platform/pay-as-you-go',
+  },
+  {
+    name: 'AIHubMix',
+    baseUrl: 'https://aihubmix.com/v1',
+    apiKeyUrl: 'https://console.aihubmix.com/',
+  },
+  {
+    name: 'Chutes',
+    baseUrl: 'https://llm.chutes.ai/v1',
+    apiKeyUrl: 'https://www.chutes.ai/docs/getting-started/authentication#api-keys',
   },
   {
     name: 'Grok',
