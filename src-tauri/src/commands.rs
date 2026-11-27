@@ -909,7 +909,7 @@ pub(crate) async fn replace_translation_pack_install(
 }
 
 /// 拼一个只用来读「请求配置」的临时 provider：优先前端传来的编辑中配置，缺省回落已保存的；
-/// 供应商都还没保存过时给一份默认值（跟随系统代理、无自定义头）。
+/// 供应商尚未保存时使用默认请求配置。
 ///
 /// `provider_request::apply` / `AppState::client_for` 只读 `request` 字段，其余字段是什么
 /// 不影响结果，所以这里用 `Default` 填充而不是去构造一份真实配置。
@@ -1627,9 +1627,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anonymous_model_commands_reach_endpoint_without_auth_headers() {
+    async fn anonymous_model_commands_use_the_draft_proxy_mode_without_auth_headers() {
         use super::{fetch_models_with_state, test_provider_connection_with_state};
-        let state = crate::state::test_app_state();
+        let mut state = crate::state::test_app_state();
+        state.http = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:0").unwrap())
+            .build()
+            .unwrap()
+            .into();
+        let direct_request = crate::settings::ProviderRequestConfig {
+            proxy_mode: crate::settings::ProviderProxyMode::Direct,
+            ..Default::default()
+        };
         for format in [
             ProviderApiFormat::OpenAiChat,
             ProviderApiFormat::OpenAiResponses,
@@ -1644,6 +1654,7 @@ mod tests {
             .await;
             let mut input = anonymous_input(&base, format);
             input.api_keys.clear();
+            input.request = Some(direct_request.clone());
             let models = fetch_models_with_state(&state, "anonymous".into(), Some(input), None)
                 .await
                 .unwrap();
@@ -1660,6 +1671,7 @@ mod tests {
             for model in [None, Some("paid-model")] {
                 let (base, server) = provider_http_response("200 OK", "{}").await;
                 let mut input = anonymous_input(&base, format);
+                input.request = Some(direct_request.clone());
                 input.model = model.map(str::to_string);
                 let result =
                     test_provider_connection_with_state(&state, "anonymous".into(), Some(input))

@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { api, type ProviderOAuthUsage } from '../api/tauri'
+import { api, type ModelProvider, type ProviderOAuthUsage } from '../api/tauri'
 import { ProviderUsageCard, ProviderUsageSummary } from './ProviderUsageCard'
 import { makeProvider } from './tabs/testFixtures'
 vi.mock('../api/tauri', async () => {
@@ -63,10 +63,12 @@ describe('ProviderUsageCard', () => {
     await act(async () => finish({ ...usage, windows: [{ ...usage.windows[0], usedPercent: 60 }] }))
     expect(screen.getByText('剩余 90%')).toBeInTheDocument()
   })
-  it('keeps separate snapshots when the same credential uses different request settings', async () => {
-    const provider = account('shared-account')
-    const direct = { ...provider, baseUrl: `${provider.baseUrl}/direct` }
-    const proxied = { ...provider, baseUrl: `${provider.baseUrl}/relay` }
+  it.each([
+    ['endpoints', provider => ({ ...provider, baseUrl: `${provider.baseUrl}/relay` })],
+    ['proxy modes', provider => ({ ...provider, request: { ...provider.request, proxyMode: 'direct' } })],
+  ] satisfies [string, (provider: ModelProvider) => ModelProvider][])('keeps separate snapshots when the same credential uses different %s', async (change, update) => {
+    const direct = account(`shared-account-${change}`)
+    const proxied = update(direct)
     const view = render(<ProviderUsageCard provider={direct} lang="zh" />)
     expect(await screen.findByText('剩余 25%')).toBeInTheDocument()
 

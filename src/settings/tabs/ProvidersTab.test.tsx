@@ -293,7 +293,7 @@ describe('ProvidersTab 详情', () => {
     expect(props.onOpenModelDrawer).not.toHaveBeenCalled()
   })
 
-  it('opens request settings, toggles gzip details, and returns to provider details', async () => {
+  it('opens request settings, updates the provider proxy, and returns to provider details', async () => {
     const { props, rerender } = await renderDetail()
     expect(screen.queryByText(t.customHeaders)).toBeNull()
     expect(screen.queryByRole('switch', { name: '压缩请求体 (gzip)' })).toBeNull()
@@ -306,6 +306,14 @@ describe('ProvidersTab 详情', () => {
     expect(props.onToggleGzipInfo).toHaveBeenCalledWith('p1')
     rerender({ ...props, gzipInfoOpen: new Set(['p1']) })
     expect(screen.getByText(/WAF 会扫描明文请求体/)).toBeTruthy()
+    const globalProxy = screen.getByRole('switch', { name: t.providerFollowGlobalProxy })
+    expect(globalProxy).toBeChecked()
+    await userEvent.click(globalProxy)
+    const provider = props.settings.providers[0]
+    const request: typeof provider.request = { ...provider.request, proxyMode: 'direct' }
+    expect(props.onUpdateProvider).toHaveBeenCalledWith(provider.id, { request })
+    const changed = { ...provider, request }
+    rerender({ ...props, selectedProvider: changed, settings: { ...props.settings, providers: [changed] } })
     // 二级页接管整页：一级页的字段和供应商顶栏都不该还留在 DOM 里。
     expect(screen.queryByText(t.baseUrl)).toBeNull()
     expect(screen.queryByRole('button', { name: t.testConnection })).toBeNull()
@@ -314,11 +322,16 @@ describe('ProvidersTab 详情', () => {
     await userEvent.click(screen.getByRole('button', { name: /返回/ }))
     expect(screen.getByText(t.baseUrl)).toBeTruthy()
     expect(screen.queryByText(t.customHeaders)).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: new RegExp(t.requestConfig) }))
+    const direct = screen.getByRole('switch', { name: t.providerFollowGlobalProxy })
+    expect(direct).not.toBeChecked()
+    await userEvent.click(direct)
+    expect(props.onUpdateProvider).toHaveBeenLastCalledWith(provider.id, { request: provider.request })
   })
 })
 
 it('reconnects a saved ChatGPT account, requests plan access and flags unavailable selections', async () => {
-  const saved = makeProvider({ name: 'Work account', request: { oauth: { provider: 'chatgpt', credentialId: 'saved', requiresReauthorization: true } } })
+  const saved = makeProvider({ name: 'Work account', request: { proxyMode: 'direct', oauth: { provider: 'chatgpt', credentialId: 'saved', requiresReauthorization: true } } })
   const original = buildProps({ selectedProvider: saved, settings: makeSettings({ providers: [saved] }) })
   let latest = original.settings
   const account = { credentialId: 'saved', clientId: 'app', email: 'work@example.test', subject: 'sub', connected: true, planEnabled: false }
@@ -362,7 +375,7 @@ it('reconnects a saved ChatGPT account, requests plan access and flags unavailab
   expect(card().getByText('work@example.test')).toBeInTheDocument()
   await openDetail('Work account')
   await userEvent.click(await screen.findByRole('button', { name: '授权 ChatGPT 套餐' }))
-  expect(api.providerOAuthStart).toHaveBeenLastCalledWith('chatgpt', 'saved')
+  expect(api.providerOAuthStart).toHaveBeenLastCalledWith({ provider: 'chatgpt', credentialId: 'saved', proxyMode: 'direct' })
   expect(await screen.findByText(/当前账号无法使用 gpt-4o/)).toBeInTheDocument()
   expect(latest.providers[0]).toMatchObject({ id: saved.id, name: saved.name, availableModels: ['new-id'], enabledModels: ['gpt-4o'] })
   expect(latest.screenshotTranslation.model).toBe('gpt-4o')
@@ -373,7 +386,7 @@ it('reconnects a saved ChatGPT account, requests plan access and flags unavailab
   await openDetail('Work account')
   await screen.findByRole('button', { name: '断开授权' })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '断开授权' })) })
-  expect(api.providerOAuthDisconnect).toHaveBeenCalledWith('saved')
+  expect(api.providerOAuthDisconnect).toHaveBeenCalledWith({ credentialId: 'saved', proxyMode: 'direct' })
   expect(screen.getByText('Remote revocation could not be confirmed.')).toBeInTheDocument()
   expect(screen.getByRole('button', { name: '管理模型' })).toBeDisabled()
   await userEvent.click(screen.getByRole('button', { name: '全部供应商' }))

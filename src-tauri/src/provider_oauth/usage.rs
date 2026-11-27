@@ -198,7 +198,7 @@ fn antigravity_windows(value: &Value, fetched: i64) -> Vec<UsageWindow> {
 }
 
 async fn antigravity_usage(provider: &ModelProvider) -> Result<AccountUsage, String> {
-    let client = http()?;
+    let client = http(provider.request.proxy_mode)?;
     let token = provider.preferred_api_key().ok_or("OAuth token missing")?;
     let project = provider
         .request
@@ -560,7 +560,9 @@ async fn api_key_usage(provider: &ModelProvider) -> Result<AccountUsage, String>
     if vendor == Vendor::MiniMax && key.starts_with("sk-api-") {
         return Err("This provider does not expose account usage here".into());
     }
-    let mut request = http()?.get(&url).header("Accept", "application/json");
+    let mut request = http(provider.request.proxy_mode)?
+        .get(&url)
+        .header("Accept", "application/json");
     request = match vendor {
         // Zhipu's quota endpoint takes the plan key itself, without a Bearer prefix.
         Vendor::Glm => request
@@ -638,7 +640,7 @@ pub async fn provider_oauth_usage(
         _ => return Err("This provider does not expose account usage here".into()),
     };
     let resolved = resolve_provider(&state, &provider).await?;
-    let client = http()?;
+    let client = http(provider.request.proxy_mode)?;
     let mut request = client
         .get(url)
         .bearer_auth(resolved.preferred_api_key().ok_or("OAuth token missing")?)

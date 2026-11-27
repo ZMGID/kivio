@@ -165,13 +165,57 @@ pub struct ProviderCustomHeader {
     pub value: String,
 }
 
-/// 供应商级「请求配置」：自定义请求头 / prompt 缓存 / CLI 身份伪装。代理由全局 `network_proxy` 决定。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderProxyMode {
+    #[default]
+    Inherit,
+    Direct,
+}
+
+mod provider_proxy_setting {
+    use super::ProviderProxyMode;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use serde_json::Value;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Wire {
+        proxy_mode: Option<Value>,
+        use_system_proxy: Option<Value>,
+    }
+
+    pub(super) fn serialize<S>(mode: &ProviderProxyMode, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_map([("proxyMode", *mode)])
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<ProviderProxyMode, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = Wire::deserialize(deserializer)?;
+        let mode = wire
+            .proxy_mode
+            .and_then(|value| serde_json::from_value(value).ok());
+        Ok(mode.unwrap_or_else(|| match wire.use_system_proxy {
+            Some(Value::Bool(false)) => ProviderProxyMode::Direct,
+            _ => ProviderProxyMode::Inherit,
+        }))
+    }
+}
+
+/// 供应商级「请求配置」：自定义请求头 / 代理 / prompt 缓存 / CLI 身份伪装。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProviderRequestConfig {
     /// OAuth metadata only; secrets live in the local JSON credential store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<crate::provider_oauth::OAuthConfig>,
+    #[serde(flatten, with = "provider_proxy_setting")]
+    pub proxy_mode: ProviderProxyMode,
     /// 附加到该供应商所有请求上的自定义头。同名时覆盖 CLI 身份预设。
     pub custom_headers: Vec<ProviderCustomHeader>,
     /// 遗留 on/off。sanitize 时迁移进 `prompt_cache_retention` 后清空，新配置不再写入。
@@ -192,6 +236,7 @@ impl Default for ProviderRequestConfig {
     fn default() -> Self {
         Self {
             oauth: None,
+            proxy_mode: ProviderProxyMode::default(),
             custom_headers: Vec::new(),
             prompt_caching: None,
             prompt_cache_retention: "short".to_string(),
@@ -2120,7 +2165,7 @@ pub struct Settings {
     /// 高频开关 / 低配机可避免每次冷创建的启动延迟和风扇起来。
     #[serde(default = "default_false")]
     pub keep_chat_window_alive: bool,
-    /// App-wide outbound proxy for every client, child process and window (`network_proxy`).
+    /// Default outbound proxy for the app, child processes and windows.
     #[serde(default)]
     pub network_proxy: crate::network_proxy::NetworkProxySettings,
     /// 回复完成时发送系统通知；默认关闭，开启后正在查看该对话时不提醒。
@@ -4641,19 +4686,37 @@ mod tests {
     }
 
     #[test]
-    fn legacy_per_provider_proxy_switch_loads_into_the_global_system_proxy() {
+    fn provider_proxy_settings_migrate_and_save_the_canonical_mode() {
         let settings: Settings = serde_json::from_value(serde_json::json!({
-            "providers": [{"id": "p", "name": "P", "baseUrl": "https://api.example.com", "apiFormat": "openai", "request": {"useSystemProxy": false}}]
+            "networkProxy": {"mode": "custom", "url": "http://127.0.0.1:7890"},
+            "providers": [
+                {"id": "missing", "name": "Missing", "baseUrl": "http://example.test"},
+                {"id": "legacyOff", "name": "Legacy off", "baseUrl": "http://example.test", "request": {"useSystemProxy": false}},
+                {"id": "legacyOn", "name": "Legacy on", "baseUrl": "http://example.test", "request": {"useSystemProxy": true}},
+                {"id": "canonical", "name": "Canonical", "baseUrl": "http://example.test", "request": {"proxyMode": "inherit", "useSystemProxy": false}},
+                {"id": "unknown", "name": "Unknown", "baseUrl": "http://example.test", "request": {"proxyMode": "future", "useSystemProxy": false}},
+                {"id": "invalid", "name": "Invalid", "baseUrl": "http://example.test", "request": {"proxyMode": {}, "useSystemProxy": 0, "cliIdentity": "codex"}}
+            ]
         }))
-        .expect("legacy provider proxy switch still parses");
+        .unwrap();
         let settings = sanitize_settings(settings);
-        assert_eq!(
-            settings.network_proxy.mode,
-            crate::network_proxy::MODE_SYSTEM
-        );
+        let modes = |settings: &Settings| {
+            settings
+                .providers
+                .iter()
+                .map(|p| p.request.proxy_mode)
+                .collect::<Vec<_>>()
+        };
+        use ProviderProxyMode::{Direct, Inherit};
+        let expected = [Inherit, Direct, Inherit, Inherit, Direct, Inherit];
+        assert_eq!(modes(&settings), expected);
+        assert_eq!(settings.providers[5].request.cli_identity, "codex");
         let saved = serde_json::to_value(&settings).unwrap();
         assert!(!saved.to_string().contains("useSystemProxy"));
-        assert_eq!(saved["networkProxy"]["mode"], "system");
+        assert_eq!(saved["networkProxy"]["mode"], "custom");
+        assert_eq!(saved["providers"][1]["request"]["proxyMode"], "direct");
+        assert_eq!(saved["providers"][2]["request"]["proxyMode"], "inherit");
+        assert_eq!(modes(&serde_json::from_value(saved).unwrap()), expected);
     }
 
     #[test]

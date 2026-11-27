@@ -981,8 +981,6 @@ fn parse_gemini_native_response(value: &Value) -> Result<Vec<GeneratedImage>, St
     Ok(images)
 }
 
-/// 下载出图返回的图片 URL。走**该供应商的**客户端：关掉「跟随系统代理」的供应商，
-/// 这一跳也该直连——否则 UI 上写着「该供应商所有请求」的开关在这条路径上不成立。
 async fn fetch_image_url(
     state: &AppState,
     provider: &ModelProvider,

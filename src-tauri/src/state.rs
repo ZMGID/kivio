@@ -262,13 +262,16 @@ impl AppState {
         self.http.get()
     }
 
-    /// 该供应商应当使用的 HTTP 客户端。代理统一由全局网络代理设置决定；
     /// OAuth 供应商使用禁止重定向的推理客户端。
     pub fn client_for(&self, provider: &crate::settings::ModelProvider) -> Client {
+        let mode = provider.request.proxy_mode;
         if provider.request.oauth.is_some() {
-            return crate::provider_oauth::inference_client();
+            return crate::provider_oauth::inference_client(mode);
         }
-        self.http()
+        match mode {
+            crate::settings::ProviderProxyMode::Inherit => self.http(),
+            crate::settings::ProviderProxyMode::Direct => crate::api::direct_http_client(),
+        }
     }
 
     /// 安全读取设置（锁中毒时返回内部数据，不 panic）

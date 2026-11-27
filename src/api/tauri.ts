@@ -1052,8 +1052,11 @@ export type SubagentRoleSummary = {
   unsupported: string[]
 }
 
+export type ProviderProxyMode = 'inherit' | 'direct'
+
 export type ProviderRequestConfig = {
   oauth?: ProviderOAuthConfig | null
+  proxyMode: ProviderProxyMode
   /** 附加到该供应商所有请求上的自定义头。同名时覆盖 CLI 身份预设。 */
   customHeaders: { key: string; value: string }[]
   /**
@@ -1933,13 +1936,14 @@ export const api = {
   },
 
   providerOAuthChatGPTAccounts: () => invoke<ChatGPTAccount[]>('provider_oauth_chatgpt_accounts'),
-  providerOAuthStart: (provider: ProviderOAuthConfig['provider'], credentialId?: string) =>
-    invoke<ProviderOAuthLogin>('provider_oauth_start', { provider, credentialId }),
+  providerOAuthStart: (args: { provider: ProviderOAuthConfig['provider']; proxyMode: ProviderProxyMode; credentialId?: string }) =>
+    invoke<ProviderOAuthLogin>('provider_oauth_start', args),
   providerOAuthPoll: (loginId: string) => invoke<ProviderOAuthPoll>('provider_oauth_poll', { loginId }),
   providerOAuthCancel: (loginId: string) => invoke<void>('provider_oauth_cancel', { loginId }),
   providerOAuthAccount: (provider: ModelProvider) => invoke<ProviderOAuthAccount>('provider_oauth_account', { provider }),
   providerOAuthUsage: (provider: ModelProvider) => invoke<ProviderOAuthUsage>('provider_oauth_usage', { provider }),
-  providerOAuthDisconnect: (credentialId: string) => invoke<string | null>('provider_oauth_disconnect', { credentialId }),
+  providerOAuthDisconnect: (args: { credentialId: string; proxyMode: ProviderProxyMode }) =>
+    invoke<string | null>('provider_oauth_disconnect', args),
   desktopPetGetEnabled: () => invoke<boolean>('desktop_pet_get_enabled'),
   desktopPetSetEnabled: (enabled: boolean) =>
     invoke<boolean>('desktop_pet_set_enabled', { enabled }),

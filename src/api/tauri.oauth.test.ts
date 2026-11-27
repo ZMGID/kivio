@@ -7,6 +7,14 @@ vi.mock('@tauri-apps/api/core', () => ({
   Channel: class { onmessage: (value: unknown) => void = () => {} },
 }))
 
+it('passes the provider proxy mode across the OAuth command boundary', async () => {
+  invoke.mockReset().mockResolvedValue(undefined)
+  await api.providerOAuthStart({ provider: 'chatgpt', credentialId: 'account', proxyMode: 'direct' })
+  await api.providerOAuthDisconnect({ credentialId: 'account', proxyMode: 'direct' })
+  expect(invoke).toHaveBeenNthCalledWith(1, 'provider_oauth_start', { provider: 'chatgpt', credentialId: 'account', proxyMode: 'direct' })
+  expect(invoke).toHaveBeenNthCalledWith(2, 'provider_oauth_disconnect', { credentialId: 'account', proxyMode: 'direct' })
+})
+
 describe('connector OAuth cancellation boundary', () => {
   beforeEach(() => { invoke.mockReset() })
 

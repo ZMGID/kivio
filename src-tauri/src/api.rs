@@ -190,7 +190,10 @@ pub fn attach_json_body(
 /// 连接池加保活 + 缩短空闲淘汰：长时间运行后不再复用被对端静默关闭的陈旧连接
 /// （见任务 07-24-http-connection-pool-diagnosis）。
 pub fn build_http_client() -> Client {
-    build_client(crate::network_proxy::client_builder())
+    build_client(crate::network_proxy::client_builder()).unwrap_or_else(|err| {
+        eprintln!("Failed to build HTTP client: {err}");
+        Client::new()
+    })
 }
 
 /// 跟随全局代理设置自动重建的共享客户端（代理变更后下一次取用时重建）。
@@ -200,10 +203,19 @@ pub fn shared_http_client() -> crate::network_proxy::SharedHttp {
 
 /// 回环专用客户端：同样的连接池调优，但不走任何代理。仅用于只访问本机的请求。
 pub fn build_loopback_http_client() -> Client {
-    build_client(Client::builder().no_proxy())
+    build_client(Client::builder().no_proxy()).expect("Direct TLS client initialization")
 }
 
-fn build_client(builder: reqwest::ClientBuilder) -> Client {
+pub(crate) fn direct_http_client() -> Client {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            build_client(Client::builder().no_proxy()).expect("Direct TLS client initialization")
+        })
+        .clone()
+}
+
+fn build_client(builder: reqwest::ClientBuilder) -> Result<Client, reqwest::Error> {
     builder
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .read_timeout(HTTP_READ_IDLE_TIMEOUT)
@@ -213,10 +225,6 @@ fn build_client(builder: reqwest::ClientBuilder) -> Client {
         .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
         .http2_keep_alive_while_idle(true)
         .build()
-        .unwrap_or_else(|err| {
-            eprintln!("Failed to build HTTP client: {err}");
-            Client::new()
-        })
 }
 
 /// 流式 UTF-8 增量解码器：SSE 分片可能在多字节字符（如中文 3 字节）中间切开，

@@ -211,7 +211,7 @@ async fn call_chat_provider(
 #[cfg(test)]
 mod anonymous_http_tests {
     use super::*;
-    use crate::settings::{ModelProvider, ProviderCustomHeader};
+    use crate::settings::{ModelProvider, ProviderCustomHeader, ProviderProxyMode};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const FORMATS: [&str; 5] = [
@@ -1320,7 +1320,8 @@ mod anonymous_http_tests {
                 for stream in [false, true] {
                     let (url, server) =
                         endpoint(vec![("200 OK", success(format, stream))], false).await;
-                    let provider = provider(format, url, keys.clone());
+                    let mut provider = provider(format, url, keys.clone());
+                    provider.request.proxy_mode = ProviderProxyMode::Direct;
                     let state = crate::state::test_app_state();
                     let output = call(&state, &provider, stream).await.unwrap();
                     assert_eq!(output.text, "anonymous ok", "{format}, stream={stream}");
@@ -1329,6 +1330,37 @@ mod anonymous_http_tests {
                     assert_anonymous(&captured[0]);
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_proxy_mode_selects_the_route_for_each_model_protocol() {
+        for format in FORMATS {
+            let (proxy_url, proxy) = endpoint(vec![("200 OK", success(format, true))], false).await;
+            let (origin, direct) = endpoint(vec![("200 OK", success(format, true))], false).await;
+            let mut state = crate::state::test_app_state();
+            state.http = reqwest::Client::builder()
+                .no_proxy()
+                .proxy(reqwest::Proxy::all(proxy_url.trim_end_matches("/v1")).unwrap())
+                .build()
+                .unwrap()
+                .into();
+            let mut provider = provider(format, "http://provider.test/v1".into(), Vec::new());
+            let output = call(&state, &provider, true).await.unwrap();
+            assert_eq!(output.text, "anonymous ok", "{format}");
+            assert!(
+                proxy.await.unwrap()[0].starts_with("POST http://provider.test/"),
+                "{format}"
+            );
+
+            provider.base_url = origin;
+            provider.request.proxy_mode = ProviderProxyMode::Direct;
+            let output = call(&state, &provider, true).await.unwrap();
+            assert_eq!(output.text, "anonymous ok", "{format}");
+            assert!(
+                direct.await.unwrap()[0].starts_with("POST /v1/"),
+                "{format}"
+            );
         }
     }
 
@@ -1517,7 +1549,6 @@ mod anonymous_http_tests {
             let output = call(&state, &provider, false).await.unwrap();
             assert_eq!(output.text, "anonymous ok");
             let captured = server.await.unwrap();
-            // Every provider uses the app's shared client; the proxy is decided globally.
             assert_eq!(header(&captured[0], "x-client-route"), Some("shared"));
             assert_eq!(header(&captured[0], "x-local-routing"), Some("preserved"));
 

@@ -256,10 +256,6 @@ function isProxyAddressValid(address: string): boolean {
   }
 }
 
-/**
- * 全局网络代理：Kivio 所有出网请求、外部 CLI / MCP 子进程，以及 Windows 上窗口内的网页内容
- * 自定义代理填完地址后一次提交，测试连接可以使用未保存的配置。
- */
 export function NetworkProxyGroup({
   settings,
   lang,
@@ -314,8 +310,8 @@ export function NetworkProxyGroup({
     <SettingsGroup
       title={zh ? '网络代理' : 'Network proxy'}
       description={zh
-        ? 'Kivio 的所有网络请求、外部 CLI 与 MCP 进程都按此设置连接，本机地址始终直连。Windows 上窗口内的网页内容（图片、预览）需重启 Kivio 后生效。'
-        : 'All Kivio network traffic, external CLIs and MCP processes follow this setting; local addresses always connect directly. On Windows, web content inside windows (images, previews) changes after restarting Kivio.'}
+        ? 'Kivio 的网络请求、外部 CLI 和 MCP 进程默认使用此设置。供应商可在「请求配置」中设为直连。自定义代理始终绕过本机回环地址。Windows 上的网页内容（图片、预览）需重启 Kivio 后生效。'
+        : 'Kivio network requests, external CLIs and MCP processes follow this setting by default. A provider can connect directly via Request settings. Custom proxies always bypass loopback addresses. On Windows, changes to web content (images and previews) take effect after restarting Kivio.'}
     >
       <SettingRow label={zh ? '代理模式' : 'Proxy mode'}>
         <Select

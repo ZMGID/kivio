@@ -58,12 +58,12 @@ export function accountUsageKind(provider: ModelProvider): AccountUsageKind | nu
   return key ? apiKeyUsageKind(provider.baseUrl, key) : null
 }
 
-/** 额度归属的账户标识；切换凭据、Key 或请求端点都会换一份读数。不支持时为 null。 */
+/** 额度缓存键随账户、端点和代理模式切换。不支持时为 null。 */
 export function accountUsageKey(provider: ModelProvider): string | null {
   const kind = accountUsageKind(provider)
   if (!kind) return null
   const account = provider.request.oauth ? provider.request.oauth.credentialId : preferredApiKey(provider)
-  return JSON.stringify([kind, account, provider.baseUrl, provider.apiFormat])
+  return JSON.stringify([kind, account, provider.baseUrl, provider.apiFormat, provider.request.proxyMode])
 }
 
 function fetchUsage(provider: ModelProvider, usageKey: string) {

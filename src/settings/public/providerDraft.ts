@@ -6,6 +6,7 @@ export function createProviderRequestDraft(
 ): ProviderRequestConfig {
   return {
     ...(oauth ? { oauth: { provider: oauth } } : {}),
+    proxyMode: 'inherit',
     customHeaders: [],
     promptCacheRetention: 'short',
     cliIdentity: '',

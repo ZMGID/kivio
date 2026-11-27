@@ -1,6 +1,6 @@
 import { ErrorNotice } from '../components/AppNotice'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, type ModelProvider, type ProviderOAuthLogin, type Settings } from '../api/tauri'
+import { api, type ModelProvider, type ProviderOAuthLogin, type ProviderProxyMode, type Settings } from '../api/tauri'
 import { Button } from '../components/Button'
 import { FieldBlock, Select } from './components'
 import type { Lang } from '../components/i18n'
@@ -19,7 +19,7 @@ export function ProviderOAuthPanel({ provider, settings, lang, onUpdateProvider,
   const zh = lang === 'zh'
   const auth = provider.request.oauth
   const chatgpt = auth?.provider === 'chatgpt'
-  const [login, setLogin] = useState<ProviderOAuthLogin | null>(null)
+  const [login, setLogin] = useState<(ProviderOAuthLogin & { proxyMode: ProviderProxyMode }) | null>(null)
   const [operation, setOperation] = useState<'sign-in' | 'disconnect' | null>(null)
   const busy = operation !== null
   const [error, setError] = useState('')
@@ -50,7 +50,9 @@ export function ProviderOAuthPanel({ provider, settings, lang, onUpdateProvider,
       try {
         const result = await api.providerOAuthPoll(login.loginId)
         if (stopped) {
-          if (result.auth?.credentialId && result.auth.provider !== 'chatgpt') void api.providerOAuthDisconnect(result.auth.credentialId).catch(() => {})
+          if (result.auth?.credentialId && result.auth.provider !== 'chatgpt') {
+            void api.providerOAuthDisconnect({ credentialId: result.auth.credentialId, proxyMode: login.proxyMode }).catch(() => {})
+          }
           return
         }
         if (result.status === 'authorized' && result.auth) {
@@ -84,10 +86,11 @@ export function ProviderOAuthPanel({ provider, settings, lang, onUpdateProvider,
     const run = ++generation.current
     setOperation('sign-in'); setError(''); setNotice('')
     try {
-      const next = await api.providerOAuthStart(auth.provider, credentialId)
+      const proxyMode = provider.request.proxyMode
+      const next = await api.providerOAuthStart({ provider: auth.provider, proxyMode, credentialId })
       if (generation.current !== run) { await cancelLogin(next.loginId); return }
       loginRef.current = next
-      setLogin(next)
+      setLogin({ ...next, proxyMode })
       if (!next.verificationUrl) return
       try { await api.openExternal(next.verificationUrl) }
       catch { if (generation.current === run) setError(zh ? '无法自动打开浏览器，请点击下方授权链接。' : 'Could not open your browser. Use the authorization link below.') }
@@ -106,7 +109,7 @@ export function ProviderOAuthPanel({ provider, settings, lang, onUpdateProvider,
     if (!auth?.credentialId) return
     setOperation('disconnect'); setError('')
     try {
-      const warning = await api.providerOAuthDisconnect(auth.credentialId)
+      const warning = await api.providerOAuthDisconnect({ credentialId: auth.credentialId, proxyMode: provider.request.proxyMode })
       const latest = current.current.provider
       if (latest.id !== provider.id || latest.request.oauth?.credentialId !== auth.credentialId) return
       const oauth = chatgpt ? { ...auth, requiresReauthorization: true } : { provider: auth.provider }

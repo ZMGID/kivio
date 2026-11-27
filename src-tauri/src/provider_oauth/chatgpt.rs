@@ -289,11 +289,12 @@ impl Attempt {
     async fn exchange(
         mut self,
         mut listener: TcpListener,
+        proxy_mode: ProviderProxyMode,
         app: tauri::AppHandle,
         host: String,
         mut profile: LoginProfile,
     ) -> Result<OAuthConfig, String> {
-        let client = http()?;
+        let client = http(proxy_mode)?;
         let mut restarted = false;
         let (client_id, value) = loop {
             let (code, client_id) =
@@ -446,6 +447,7 @@ impl LoginProfile {
 pub(super) async fn start(
     app: tauri::AppHandle,
     credential_id: Option<String>,
+    proxy_mode: ProviderProxyMode,
 ) -> Result<Login, String> {
     let (host, profile) = {
         let _lock = store_lock().await?;
@@ -469,7 +471,7 @@ pub(super) async fn start(
     let task = tokio::spawn(async move {
         tokio::time::timeout(
             Duration::from_secs(300),
-            attempt.exchange(listener, app, host, profile),
+            attempt.exchange(listener, proxy_mode, app, host, profile),
         )
         .await
         .map_err(|_| "ChatGPT sign-in expired. Start again.".to_string())?
@@ -854,7 +856,11 @@ fn finish_refresh(root: &Path, id: &str, tokens: &mut Tokens, keys: &JwkSet) -> 
     save_tokens_in(root, id, tokens)
 }
 
-pub(super) async fn prepare_session(id: &str, tokens: &mut Tokens) -> Result<(), String> {
+pub(super) async fn prepare_session(
+    id: &str,
+    tokens: &mut Tokens,
+    proxy_mode: ProviderProxyMode,
+) -> Result<(), String> {
     let reg = tokens
         .chatgpt
         .as_ref()
@@ -897,7 +903,7 @@ pub(super) async fn prepare_session(id: &str, tokens: &mut Tokens) -> Result<(),
             );
         }
     }
-    refresh_session(&credential_root()?, id, tokens, &http()?).await
+    refresh_session(&credential_root()?, id, tokens, &http(proxy_mode)?).await
 }
 
 async fn refresh_session(
@@ -969,7 +975,11 @@ async fn refresh_session(
     Ok(())
 }
 
-pub(super) async fn sign_out(id: &str, tokens: &mut Tokens) -> Result<Option<String>, String> {
+pub(super) async fn sign_out(
+    id: &str,
+    tokens: &mut Tokens,
+    proxy_mode: ProviderProxyMode,
+) -> Result<Option<String>, String> {
     let reg = tokens
         .chatgpt
         .as_ref()
@@ -981,7 +991,7 @@ pub(super) async fn sign_out(id: &str, tokens: &mut Tokens) -> Result<Option<Str
         .unwrap_or(&tokens.refresh_token);
     let mut confirmed = refresh_token.is_empty();
     if !confirmed {
-        if let Ok(client) = http() {
+        if let Ok(client) = http(proxy_mode) {
             for attempt in 0..2 {
                 if attempt > 0 {
                     tokio::time::sleep(Duration::from_millis(500)).await;
