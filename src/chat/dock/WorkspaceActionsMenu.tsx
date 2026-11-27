@@ -200,6 +200,7 @@ function WorkspaceActionsPanel({
   const [popoverOpen, setPopoverOpen] = useState(false)
   const open = inline ? (autoOpen ?? Boolean(projectName)) : popoverOpen
   const presence = usePresence(open)
+  const panelMotion = !inline || presence.closing ? motionClass(presence.closing) : ''
   const showGit = Boolean(projectName)
   const { state, diffStat, loading: gitLoading, applyMutationState, refresh } = useGitBadge(open && showGit ? workdir : '', true)
   const tasks = useBackgroundTasks(conversationId)
@@ -530,7 +531,7 @@ function WorkspaceActionsPanel({
         <div
           ref={panelRef}
           {...{ [PANEL_SCOPE_ATTR]: '' }}
-          className={`kv-menu custom-scrollbar fixed z-40 overflow-y-auto overscroll-contain !rounded-2xl !p-0 ${motionClass(presence.closing)}`}
+          className={`kv-menu custom-scrollbar fixed z-40 overflow-y-auto overscroll-contain !rounded-2xl !p-0 ${panelMotion}`}
           style={{
             top: place.top,
             right: place.right,

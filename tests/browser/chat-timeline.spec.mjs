@@ -3,8 +3,8 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-timeline.html'
 const viewport = '.chat-scroll-viewport'
 
-test('keeps the chat column in place while restoring a project conversation', async ({ page }) => {
-  await page.emulateMedia({ reducedMotion: 'reduce' })
+test('keeps the chat column and workspace panel steady while restoring a project conversation', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.addInitScript(() => {
     localStorage.setItem('kivio-chat-workspace-panel', 'true')
@@ -32,9 +32,18 @@ test('keeps the chat column in place while restoring a project conversation', as
   await select('bravo')
   await expect(page.getByText('bravo question', { exact: true })).toBeVisible()
   await expect(workspace).toBeVisible()
+  await workspace.evaluate(panel => Promise.all(
+    panel.getAnimations().map(animation => animation.finished.catch(() => {})),
+  ))
   const settledLayout = await chatLayout()
 
   await page.evaluate(async () => {
+    window.workspaceAnimations = []
+    document.addEventListener('animationstart', event => {
+      if (event.target.closest('[data-workspace-panel][data-inline]')) {
+        window.workspaceAnimations.push(event.animationName)
+      }
+    })
     const { chatApi } = await import('/src/chat/api.ts')
     const sync = chatApi.syncConversation
     chatApi.syncConversation = async (...args) => {
@@ -52,6 +61,9 @@ test('keeps the chat column in place while restoring a project conversation', as
   await expect(page.getByRole('button', { name: '工作区', exact: true })).toBeEnabled()
   await expect(workspace).not.toHaveAttribute('inert')
   expect(await chatLayout()).toEqual(settledLayout)
+  expect(await page.evaluate(() => new Promise(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.workspaceAnimations)))
+  }))).toEqual([])
 })
 
 test('keeps the target model and effort visible throughout a conversation switch', async ({ page }) => {
