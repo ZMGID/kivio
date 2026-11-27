@@ -26,7 +26,6 @@ use crate::external_agents::prompt::{
 };
 use crate::external_agents::providers::claude::append_system_prompt_file_args;
 use crate::external_agents::registry::get_agent_def;
-use crate::external_agents::session::acp::AcpMcpServer;
 use crate::external_agents::session::live::{LaunchConfig, SessionLease};
 use crate::external_agents::session::{
     persist_delivered_session, resolve_agent_resume_context, save_live_binding, stable_prompt_hash,
@@ -4417,18 +4416,6 @@ async fn connect_persistent_session(
                     .identified(&identity))
                 }
                 StreamFormat::AcpJsonRpc | StreamFormat::AntigravityAcp => {
-                    let mcp_servers: Vec<AcpMcpServer> = chat_credential
-                        .as_ref()
-                        .map(|credential| AcpMcpServer::Http {
-                            name: crate::app_mcp::SERVER_NAME.to_string(),
-                            url: credential.url.clone(),
-                            headers: vec![(
-                                "Authorization".to_string(),
-                                credential.authorization.clone(),
-                            )],
-                        })
-                        .into_iter()
-                        .collect();
                     let sid = resume_native
                         .as_deref()
                         .map(str::trim)
@@ -4441,7 +4428,7 @@ async fn connect_persistent_session(
                         model,
                         reasoning,
                         sandbox,
-                        &mcp_servers,
+                        mcp,
                         sid,
                         additional_directories,
                     )

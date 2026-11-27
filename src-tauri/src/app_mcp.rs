@@ -37,6 +37,7 @@ use tokio::{
 use crate::html_render;
 
 pub(crate) mod gemini_questions;
+pub(crate) mod stdio;
 #[cfg(test)]
 mod voice_tests;
 
@@ -1162,6 +1163,114 @@ mod tests {
             scope: ToolScope::Chat,
             started: Arc::new(Notify::new()),
         }
+    }
+
+    #[tokio::test]
+    async fn acp_stdio_bridge_preserves_tool_results_and_revocation() {
+        use tokio::io::{
+            AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines,
+        };
+
+        async fn send(stdin: &mut (impl AsyncWrite + Unpin), frame: Value) {
+            stdin
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        async fn recv(stdout: &mut Lines<impl AsyncBufRead + Unpin>) -> Value {
+            serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap()
+        }
+
+        let server = start_server().await.unwrap();
+        let backend = backend("stdio conversation");
+        let started = backend.started.clone();
+        let credential = server.issue(backend).unwrap();
+        let session = credential._lease.session.clone();
+        let bridge = stdio::StdioBridge::new(&credential.url, &credential.authorization).unwrap();
+        let (client, transport) = tokio::io::duplex(8192);
+        let (input, output) = tokio::io::split(transport);
+        let (output_reader, mut input_writer) = tokio::io::split(client);
+        let task = tokio::spawn(async move { bridge.run(input, output).await.unwrap() });
+        let mut replies = BufReader::new(output_reader).lines();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            send(
+                &mut input_writer,
+                json!({
+                    "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
+                        "protocolVersion":"2025-11-25", "capabilities":{},
+                        "clientInfo":{"name":"acp-stdio-test", "version":"1"}
+                    }
+                }),
+            )
+            .await;
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+            )
+            .await;
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"}),
+            )
+            .await;
+            let initialized = recv(&mut replies).await;
+            assert_eq!(initialized["result"]["serverInfo"]["name"], SERVER_NAME);
+            let catalog = recv(&mut replies).await;
+            assert_eq!(
+                catalog["result"]["tools"],
+                json!(html_render::tool_definitions())
+            );
+
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "id":"preview", "method":"tools/call",
+                "params":{"name":"html_preview", "arguments":{}}}),
+            )
+            .await;
+            let preview = recv(&mut replies).await;
+            assert_eq!(preview["id"], "preview");
+            assert_eq!(
+                preview["result"]["content"][0]["text"],
+                "stdio conversation"
+            );
+            assert_eq!(preview["result"]["content"][1]["data"], "aGVsbG8=");
+            assert_eq!(preview["result"]["structuredContent"]["width"], 728);
+
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "id":3, "method":"tools/call",
+                "params":{"name":"html_preview", "arguments":{"wait":true}}}),
+            )
+            .await;
+            started.notified().await;
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "method":"notifications/cancelled",
+                "params":{"requestId":3}}),
+            )
+            .await;
+            while !session.control.lock().unwrap().calls.is_empty() {
+                tokio::task::yield_now().await;
+            }
+
+            drop(credential);
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "id":4, "method":"tools/list"}),
+            )
+            .await;
+            let revoked = recv(&mut replies).await;
+            assert_eq!(revoked["id"], 4);
+            assert_eq!(
+                revoked["error"]["message"],
+                "Kivio-server returned HTTP 401"
+            );
+            input_writer.shutdown().await.unwrap();
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     fn client() -> reqwest::Client {

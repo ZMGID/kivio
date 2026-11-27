@@ -45,64 +45,46 @@ const ACP_SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(30);
 
 use crate::external_agents::spawn::{fold_stderr, join_stderr_tail as join_tail};
 
-#[derive(Debug, Clone)]
-pub enum AcpMcpServer {
-    Stdio {
-        name: String,
-        command: String,
-        args: Vec<String>,
-        env: Vec<(String, String)>,
-    },
-    Http {
-        name: String,
-        url: String,
-        headers: Vec<(String, String)>,
-    },
-}
-
-fn supported_mcp_servers<'a>(
-    servers: &'a [AcpMcpServer],
+fn kivio_mcp_servers(
     initialize_result: &Value,
-    is_wsl: bool,
-) -> Vec<&'a AcpMcpServer> {
-    let http = !is_wsl
-        && initialize_result
-            .pointer("/agentCapabilities/mcpCapabilities/http")
-            .and_then(Value::as_bool)
-            == Some(true);
-    // WSL loopback may not reach the Windows-hosted server.
-    servers
-        .iter()
-        .filter(|server| http || matches!(server, AcpMcpServer::Stdio { .. }))
-        .collect()
+    mcp: Option<(&str, &str)>,
+) -> Result<Vec<Value>, String> {
+    use crate::app_mcp::{stdio, SERVER_NAME};
+
+    let Some((url, authorization)) = mcp else {
+        return Ok(Vec::new());
+    };
+    if initialize_result
+        .pointer("/agentCapabilities/mcpCapabilities/http")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return Ok(vec![json!({
+            "type": "http", "name": SERVER_NAME, "url": url,
+            "headers": [{ "name": "Authorization", "value": authorization }],
+        })]);
+    }
+    let executable = std::env::current_exe().map_err(|e| format!("Find MCP bridge: {e}"))?;
+    let command = executable
+        .to_str()
+        .ok_or("MCP bridge executable path is not valid UTF-8")?;
+    Ok(vec![json!({
+        "name": SERVER_NAME, "command": command, "args": [stdio::STDIO_MCP_BRIDGE_ARG],
+        "env": [
+            { "name": stdio::URL_ENV, "value": url },
+            { "name": stdio::AUTH_ENV, "value": authorization },
+        ],
+    })])
 }
 
 fn build_session_new_params(
     cwd: &Path,
-    mcp_servers: &[&AcpMcpServer],
+    mcp_servers: &[Value],
     additional_directories: Option<&[String]>,
 ) -> Value {
-    let servers: Vec<Value> = mcp_servers
-        .iter()
-        .map(|server| match server {
-            AcpMcpServer::Stdio { name, command, args, env } => json!({
-                "type": "stdio",
-                "name": name,
-                "command": command,
-                "args": args,
-                "env": env.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect::<Vec<_>>(),
-            }),
-            AcpMcpServer::Http { name, url, headers } => json!({
-                "type": "http",
-                "name": name,
-                "url": url,
-                "headers": headers.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect::<Vec<_>>(),
-            }),
-        })
-        .collect();
     let mut params = json!({
         "cwd": cwd.to_string_lossy(),
-        "mcpServers": servers,
+        "mcpServers": mcp_servers,
     });
     if let Some(dirs) = additional_directories {
         params["additionalDirectories"] = json!(dirs);
@@ -113,7 +95,7 @@ fn build_session_new_params(
 fn build_session_load_params(
     cwd: &Path,
     session_id: &str,
-    mcp_servers: &[&AcpMcpServer],
+    mcp_servers: &[Value],
     additional_directories: Option<&[String]>,
 ) -> Value {
     let mut params = build_session_new_params(cwd, mcp_servers, additional_directories);
@@ -1985,7 +1967,7 @@ impl AcpSession {
         reasoning: Option<&str>,
         // 会话模式（OpenCode build / plan），取自权限胶囊；CLI 没自报该值时忽略。
         mode: Option<&str>,
-        mcp_servers: &[AcpMcpServer],
+        mcp: Option<(&str, &str)>,
         resume_session: Option<&str>,
         additional_directories: &[String],
     ) -> Result<Self, String> {
@@ -2044,11 +2026,7 @@ impl AcpSession {
             .and_then(AcpHandshakeReply::into_result)
             .map_err(|e| format!("initialize: {e}"))?;
             validate_initialize_result(&init_result)?;
-            let mcp_servers = supported_mcp_servers(
-                mcp_servers,
-                &init_result,
-                crate::external_agents::wsl::is_wsl_target(resolved_bin),
-            );
+            let mcp_servers = kivio_mcp_servers(&init_result, mcp)?;
             let additional_directories = agent_supports_additional_directories(&init_result)
                 .then_some(additional_directories);
 
@@ -4509,53 +4487,46 @@ mod tests {
     }
 
     #[test]
-    fn http_mcp_requires_capability_and_native_loopback() {
-        let servers = vec![
-            AcpMcpServer::Stdio {
-                name: "existing".into(),
-                command: "server".into(),
-                args: vec![],
-                env: vec![],
-            },
-            AcpMcpServer::Http {
-                name: crate::app_mcp::SERVER_NAME.into(),
-                url: "http://127.0.0.1:1234/mcp".into(),
-                headers: vec![("Authorization".into(), "Bearer secret".into())],
-            },
-        ];
+    fn kivio_mcp_uses_http_or_stdio_on_native_acp() {
+        let mcp = Some(("http://127.0.0.1:1234/mcp", "Bearer test"));
         let capable = json!({"agentCapabilities":{"mcpCapabilities":{"http":true}}});
-        let wsl =
-            crate::external_agents::wsl::is_wsl_target(Path::new(r"\\wsl$\Ubuntu\usr\bin\kimi"));
-        assert!(wsl);
-        for (init, wsl, include_http) in [
-            (capable.clone(), false, true),
-            (capable, wsl, false),
+        for (init, http) in [
+            (capable.clone(), true),
             (
                 json!({"agentCapabilities":{"mcpCapabilities":{"http":false}}}),
                 false,
-                false,
             ),
-            (json!({}), false, false),
+            (json!({}), false),
         ] {
-            let accepted = supported_mcp_servers(&servers, &init, wsl);
+            let accepted = kivio_mcp_servers(&init, mcp).unwrap();
             let new = build_session_new_params(Path::new("/project"), &accepted, None);
             let load = build_session_load_params(Path::new("/project"), "session", &accepted, None);
             assert_eq!(new["mcpServers"], load["mcpServers"]);
-            assert_eq!(new["mcpServers"][0]["type"], "stdio");
-            assert_eq!(
-                new["mcpServers"].as_array().unwrap().len(),
-                if include_http { 2 } else { 1 }
-            );
-            if include_http {
+            assert_eq!(new["mcpServers"].as_array().unwrap().len(), 1);
+            let server = &new["mcpServers"][0];
+            if http {
                 assert_eq!(
-                    new["mcpServers"][1],
+                    *server,
                     json!({
                         "type": "http", "name": "Kivio-server", "url": "http://127.0.0.1:1234/mcp",
-                        "headers": [{"name": "Authorization", "value": "Bearer secret"}]
+                        "headers": [{"name": "Authorization", "value": "Bearer test"}]
                     })
+                );
+            } else {
+                assert_eq!(server["name"], "Kivio-server");
+                assert!(server.get("type").is_none());
+                assert!(Path::new(server["command"].as_str().unwrap()).is_absolute());
+                assert_eq!(server["args"], json!(["--kivio-acp-mcp-bridge"]));
+                assert_eq!(
+                    server["env"],
+                    json!([
+                        {"name": "KIVIO_ACP_MCP_URL", "value": "http://127.0.0.1:1234/mcp"},
+                        {"name": "KIVIO_ACP_MCP_AUTHORIZATION", "value": "Bearer test"}
+                    ])
                 );
             }
         }
+        assert!(kivio_mcp_servers(&capable, None).unwrap().is_empty());
     }
 
     #[test]
@@ -4828,7 +4799,7 @@ mod tests {
             None,
             None,
             None,
-            &[],
+            None,
             None,
             &[],
         )
@@ -6109,7 +6080,7 @@ mod tests {
             None,
             None,
             None,
-            &[],
+            None,
             None,
             &[],
         )
@@ -6248,7 +6219,7 @@ mod tests {
             None,
             None,
             None,
-            &[],
+            None,
             None,
             &[],
         )

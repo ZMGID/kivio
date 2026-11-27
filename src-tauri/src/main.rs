@@ -13,6 +13,9 @@ fn main() -> ExitCode {
         if first == kivio::rapidocr::RAPIDOCR_WORKER_ARG {
             return kivio::rapidocr::run_worker_entry(args);
         }
+        if first == kivio::STDIO_MCP_BRIDGE_ARG {
+            return kivio::run_stdio_mcp_bridge();
+        }
     }
 
     kivio::run();

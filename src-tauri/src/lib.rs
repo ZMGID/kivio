@@ -4,6 +4,8 @@ pub mod agents;
 pub mod api;
 pub mod app_data;
 mod app_mcp;
+#[doc(hidden)]
+pub use app_mcp::stdio::{run_stdio_mcp_bridge, STDIO_MCP_BRIDGE_ARG};
 pub mod automation;
 pub mod backup;
 pub mod capture_geometry;
