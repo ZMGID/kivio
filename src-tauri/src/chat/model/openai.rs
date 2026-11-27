@@ -589,6 +589,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         let adapter = OpenAiChatProvider::new(
             ModelTransport::for_test(&state, &provider),
@@ -642,6 +643,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         let adapter = OpenAiChatProvider::new(
             ModelTransport::for_test(&state, &provider),
@@ -786,6 +788,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         let adapter = OpenAiChatProvider::new(
             ModelTransport::for_test(&state, &provider),
@@ -862,6 +865,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         let adapter = OpenAiChatProvider::new(
             ModelTransport::for_test(&state, &provider),
@@ -915,6 +919,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         let adapter = OpenAiChatProvider::new(
             ModelTransport::for_test(&state, &provider),
@@ -979,6 +984,7 @@ mod tests {
                 compress_request_body: false,
                 request: Default::default(),
                 active_key_index: 0,
+                disabled_key_indices: Vec::new(),
             };
             let adapter = OpenAiChatProvider::new(
                 ModelTransport::for_test(&state, &provider),
@@ -1043,6 +1049,7 @@ mod tests {
                     ..Default::default()
                 },
                 active_key_index: 0,
+                disabled_key_indices: Vec::new(),
             };
             let adapter = OpenAiChatProvider::new(
                 ModelTransport::for_test(&state, &provider),
@@ -1100,6 +1107,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         assert_eq!(p.request.prompt_cache_retention, "short");
         assert!(p.prompt_caching_enabled());

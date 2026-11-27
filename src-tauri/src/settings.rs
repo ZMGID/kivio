@@ -249,9 +249,7 @@ impl Default for ProviderRequestConfig {
 /**
  * AI 模型提供商配置
  *
- * api_keys 是密钥池；`active_key_index` 是用户点选的当前 Key。
- * 鉴权/配额失败时仍会自动切到池里其它 Key（进程内 `active_key_idx`），
- * 重启或用户再次点选后回到这里保存的索引。
+ * api_keys 按优先级排列，disabled_key_indices 指向停用的槽位。
  *
  * api_key_legacy 字段仅用于反序列化兼容旧版（v2.3.1 及之前）单 key 配置，
  * sanitize_settings 会把它合并到 api_keys[0]。
@@ -290,9 +288,11 @@ pub struct ModelProvider {
     /// 「请求配置」：自定义头 / 代理 / prompt 缓存 / CLI 身份。
     #[serde(default)]
     pub request: ProviderRequestConfig,
-    /// 用户点选的当前 Key 下标。缺省 / 越界时按 0 处理。
+    /// Legacy selection, migrated to list order during normalization.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub active_key_index: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_key_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,6 +335,25 @@ impl ProviderApiFormat {
     }
 }
 
+pub(crate) const NO_ENABLED_API_KEYS: &str = "没有已启用的 API Key / No enabled API keys";
+
+/// An empty configuration permits anonymous requests. An explicitly disabled pool does not.
+pub(crate) fn enabled_request_keys(
+    keys: &[String],
+    disabled: &[usize],
+) -> Result<Vec<String>, String> {
+    let enabled: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .filter(|(i, key)| !disabled.contains(i) && !key.trim().is_empty())
+        .map(|(_, key)| key.trim().to_owned())
+        .collect();
+    if enabled.is_empty() && keys.iter().any(|key| !key.trim().is_empty()) {
+        return Err(NO_ENABLED_API_KEYS.into());
+    }
+    Ok(enabled)
+}
+
 impl ModelProvider {
     pub(crate) fn model_extra_body(&self, model: &str) -> &serde_json::Value {
         self.model_overrides
@@ -353,37 +372,42 @@ impl ModelProvider {
 
     /// API-key requests may be anonymous; OAuth still requires a saved login.
     pub fn authentication_ready(&self) -> bool {
-        self.request
-            .oauth
-            .as_ref()
-            .is_none_or(|auth| auth.credential_id.is_some() && !auth.requires_reauthorization)
+        match &self.request.oauth {
+            Some(auth) => auth.credential_id.is_some() && !auth.requires_reauthorization,
+            None => {
+                self.preferred_api_key().is_some()
+                    || self.api_keys.iter().all(|k| k.trim().is_empty())
+            }
+        }
+    }
+
+    pub fn require_authentication(
+        &self,
+        login_error: impl FnOnce() -> String,
+    ) -> Result<(), String> {
+        if self.authentication_ready() {
+            Ok(())
+        } else if self.request.oauth.is_some() {
+            Err(login_error())
+        } else {
+            Err(NO_ENABLED_API_KEYS.to_owned())
+        }
     }
 
     pub fn api_format_kind(&self) -> ProviderApiFormat {
         ProviderApiFormat::from_raw(&self.api_format)
     }
 
-    /// 夹到现有密钥池范围内；空池为 0。
-    pub fn clamped_active_key_index(&self) -> usize {
-        match self.api_keys.len() {
-            0 => 0,
-            n => self.active_key_index.min(n - 1),
-        }
+    pub fn preferred_api_key(&self) -> Option<&str> {
+        self.api_keys
+            .iter()
+            .enumerate()
+            .find(|(i, key)| !self.disabled_key_indices.contains(i) && !key.trim().is_empty())
+            .map(|(_, key)| key.trim())
     }
 
-    /// 当前点选的 Key；该槽为空时退回池里第一条非空。
-    pub fn preferred_api_key(&self) -> Option<&str> {
-        let idx = self.clamped_active_key_index();
-        self.api_keys
-            .get(idx)
-            .map(String::as_str)
-            .filter(|k| !k.trim().is_empty())
-            .or_else(|| {
-                self.api_keys
-                    .iter()
-                    .map(String::as_str)
-                    .find(|k| !k.trim().is_empty())
-            })
+    pub fn request_keys(&self) -> Result<Vec<String>, String> {
+        enabled_request_keys(&self.api_keys, &self.disabled_key_indices)
     }
 
     /// Prompt 缓存策略。非法/空串视为 `short`（与 sanitize 一致）。
@@ -2581,6 +2605,7 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
                 compress_request_body: false,
                 request: Default::default(),
                 active_key_index: 0,
+                disabled_key_indices: Vec::new(),
             });
             settings.translator_provider_id = "default-translator".to_string();
             settings.translator_model = old_openai.model;
@@ -2611,6 +2636,7 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
                 compress_request_body: false,
                 request: Default::default(),
                 active_key_index: 0,
+                disabled_key_indices: Vec::new(),
             });
             settings.screenshot_translation.provider_id = "default-ocr".to_string();
             settings.screenshot_translation.model = old_ocr.model;
@@ -2628,30 +2654,36 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
             if !trimmed.is_empty() && !provider.api_keys.contains(&trimmed) {
                 provider.api_keys.insert(0, trimmed);
                 provider.active_key_index = provider.active_key_index.saturating_add(1);
+                for index in &mut provider.disabled_key_indices {
+                    *index = index.saturating_add(1);
+                }
             }
         }
-        // 去重 + 去空，并跟着挪 active_key_index（删掉当前槽前面的空/重复项时不能还指着旧下标）。
-        let old_active = provider.active_key_index;
+        // Migrate the previously selected key to the front, preserving the old failover order.
+        if !provider.api_keys.is_empty() && provider.active_key_index != 0 {
+            let count = provider.api_keys.len();
+            let first = provider.active_key_index.min(count - 1);
+            provider.api_keys.rotate_left(first);
+            provider.disabled_key_indices.retain(|&i| i < count);
+            for index in &mut provider.disabled_key_indices {
+                *index = (*index + count - first) % count;
+            }
+        }
+        provider.active_key_index = 0;
         let mut seen = std::collections::HashSet::new();
-        let mut kept: Vec<String> = Vec::with_capacity(provider.api_keys.len());
-        let mut mapped_active: Option<usize> = None;
-        for (i, k) in provider.api_keys.iter().enumerate() {
-            let trimmed = k.trim();
-            if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+        let disabled = std::mem::take(&mut provider.disabled_key_indices);
+        let mut keys = Vec::new();
+        for (i, key) in provider.api_keys.drain(..).enumerate() {
+            let key = key.trim();
+            if key.is_empty() || !seen.insert(key.to_owned()) {
                 continue;
             }
-            if i == old_active {
-                mapped_active = Some(kept.len());
+            if disabled.contains(&i) {
+                provider.disabled_key_indices.push(keys.len());
             }
-            kept.push(k.clone());
+            keys.push(key.to_owned());
         }
-        provider.api_keys = kept;
-        provider.active_key_index = match provider.api_keys.len() {
-            0 => 0,
-            n => mapped_active
-                .unwrap_or_else(|| old_active.min(n - 1))
-                .min(n - 1),
-        };
+        provider.api_keys = keys;
 
         // 请求配置归一：settings.json 是用户可以手改的文件，非法头名会让 reqwest
         // 构造请求时直接失败，头值里的 CR/LF 是 header 注入，这里一并丢掉。
@@ -3453,7 +3485,7 @@ fn normalize_onboarding_status(settings: &Settings) -> String {
  * 持久化设置到存储文件
  * 从 v2.4 起 API Key 直接保存在 settings.json 的 api_keys 数组中
  *
- * 降级兼容：写盘前把 api_keys[0] 镜像到 api_key_legacy（serde rename = "apiKey"）字段，
+ * 降级兼容：写盘前把第一条已启用的 Key 镜像到 api_key_legacy（serde rename = "apiKey"）字段，
  * 这样老版本（v2.3.x）反序列化时仍能从 apiKey 字段读到主 key 不丢。
  * 新版加载时 sanitize_settings 会把 api_key_legacy.take() 合并回 api_keys 并去重，无副作用。
  */
@@ -5064,6 +5096,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "cloud".to_string(),
@@ -5079,6 +5112,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "apple".to_string();
         s.translator_model = "apple-foundation".to_string();
@@ -5132,6 +5166,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         let p = s.get_provider("p").unwrap();
@@ -5156,6 +5191,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         let p = s.get_provider("p").unwrap();
@@ -5183,6 +5219,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         let p = s.get_provider("p").unwrap();
@@ -5210,14 +5247,43 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 2,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         let p = s.get_provider("p").unwrap();
         assert_eq!(
             p.api_keys,
-            vec!["sk-keep".to_string(), "sk-current".to_string()]
+            vec!["sk-current".to_string(), "sk-keep".to_string()]
         );
-        assert_eq!(p.active_key_index, 1);
+        assert_eq!(p.active_key_index, 0);
+    }
+
+    #[test]
+    fn disabled_key_slots_survive_cleanup_and_reopen() {
+        let mut settings = Settings::default();
+        let provider: ModelProvider = serde_json::from_value(serde_json::json!({
+            "id": "keys", "name": "Keys", "baseUrl": "http://localhost",
+            "apiKeys": ["", "a", "b", "b", " c "], "disabledKeyIndices": [1, 4]
+        }))
+        .unwrap();
+        settings.providers.push(provider);
+        let (_, stored) = settings_for_persistence(&settings);
+        let mut reopened = sanitize_settings(stored);
+        let provider = reopened
+            .providers
+            .iter_mut()
+            .find(|p| p.id == "keys")
+            .unwrap();
+        assert_eq!(provider.api_keys, ["a", "b", "c"]);
+        assert_eq!(provider.disabled_key_indices, [0, 2]);
+        assert_eq!(provider.request_keys().unwrap(), ["b"]);
+        provider.disabled_key_indices.push(1);
+        let (_, stored) = settings_for_persistence(&reopened);
+        let reopened = sanitize_settings(stored);
+        let provider = reopened.get_provider("keys").unwrap();
+        assert!(provider.request_keys().is_err());
+        assert!(!provider.authentication_ready());
+        assert_eq!(provider.api_keys.len(), 3);
     }
 
     #[test]
@@ -5237,10 +5303,11 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 9,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         let p = s.get_provider("p").unwrap();
-        assert_eq!(p.active_key_index, 1);
+        assert_eq!(p.preferred_api_key(), Some("sk-b"));
     }
 
     #[test]
@@ -5330,6 +5397,7 @@ mod tests {
                 ..Default::default()
             },
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         }];
         // 非法 retention + bool false → none
         let s = sanitize_settings(settings.clone());
@@ -5559,6 +5627,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "p".to_string();
         s.screenshot_translation.provider_id = "p".to_string();
@@ -5588,6 +5657,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "lens".to_string(),
@@ -5603,6 +5673,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "translator".to_string();
         s.translator_model = "gpt-4o".to_string();
@@ -5653,6 +5724,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         settings.providers.push(ModelProvider {
             id: "session".to_string(),
@@ -5668,6 +5740,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         settings.default_models.chat.provider_id = "global".to_string();
         settings.default_models.chat.model = "gemini-3.1-flash-lite".to_string();
@@ -5712,6 +5785,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.chat_provider_id = "chat".to_string();
         s.chat_model = "m2".to_string();
@@ -5740,6 +5814,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "vision".to_string(),
@@ -5755,6 +5830,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "title".to_string(),
@@ -5770,6 +5846,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "compression".to_string(),
@@ -5785,6 +5862,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "image".to_string(),
@@ -5800,6 +5878,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "chat".to_string();
         s.translator_model = "chat-model".to_string();
@@ -5860,6 +5939,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "chat".to_string();
         s.translator_model = "m1".to_string();
@@ -5907,6 +5987,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "lens".to_string(),
@@ -5922,6 +6003,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "translator".to_string();
         s.translator_model = "gpt-4o".to_string();
@@ -6161,6 +6243,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.lens.provider_id = "nonexistent".to_string();
         s.lens.model = "ghost-model".to_string();
@@ -6187,6 +6270,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         assert_eq!(s.onboarding_status, "completed");
@@ -6216,6 +6300,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         assert_eq!(s.onboarding_status, "pending");
@@ -6238,6 +6323,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "active".to_string(),
@@ -6253,6 +6339,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "disabled".to_string();
         s.translator_model = "off-model".to_string();

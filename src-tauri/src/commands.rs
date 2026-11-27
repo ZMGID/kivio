@@ -281,10 +281,6 @@ async fn apply_settings(
 
     drop(profile_lease);
 
-    state
-        .provider_runtime()
-        .sync_preferred_api_keys(&previous_settings, &committed.settings);
-
     if previous_settings.keep_chat_window_alive && !committed.settings.keep_chat_window_alive {
         crate::shortcuts::destroy_hidden_chat_window(app);
     }
@@ -519,9 +515,7 @@ pub(crate) async fn translate_text(
         .get_provider(&settings.translator_provider_id)
         .ok_or_else(|| "Translator provider not found".to_string())?;
 
-    if !provider.authentication_ready() {
-        return Err("Please log in to the provider first".to_string());
-    }
+    provider.require_authentication(|| "Please log in to the provider first".to_string())?;
     if settings.translator_model.trim().is_empty() {
         return Err("Please select a model first".to_string());
     }
@@ -935,6 +929,7 @@ fn effective_request_provider(
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
     if let Some(request) = request_override {
         provider.request = request;
@@ -1096,19 +1091,12 @@ async fn fetch_models_with_state(
 
     let api_format = resolve_api_format(&settings, &provider_id, provider.as_ref());
     let request_override = provider.as_ref().and_then(|p| p.request.clone());
-    let preferred_idx = provider.as_ref().and_then(|p| p.active_key_index);
     let (base_url, api_keys) = resolve_provider_credentials(&settings, &provider_id, provider)?;
     let anonymous = api_format == ProviderApiFormat::OpenAiChat
         && crate::opencode_free::is_endpoint(&base_url)
         && api_keys.iter().all(|key| key.trim().is_empty());
     let retry_attempts = effective_retry_attempts(&settings);
     let effective = effective_request_provider(&settings, &provider_id, request_override);
-
-    if let Some(idx) = preferred_idx.filter(|_| !api_keys.is_empty()) {
-        state
-            .provider_runtime()
-            .prefer_key(&provider_id, idx.min(api_keys.len() - 1));
-    }
 
     let base = base_url.trim_end_matches('/');
     // Gemini 原生 ListModels 默认每页约 50；官方上限 1000。中转站一般忽略未知 query。
@@ -1225,21 +1213,12 @@ async fn test_provider_connection_with_state(
     // 协议优先取前端传入（未保存的编辑中配置），缺省回退 settings 里已保存的。
     let api_format = resolve_api_format(&settings, &provider_id, provider.as_ref());
     let request_override = provider.as_ref().and_then(|p| p.request.clone());
-    let preferred_idx = provider
-        .as_ref()
-        .and_then(|p| p.active_key_index)
-        .or_else(|| {
-            settings
-                .get_provider(&provider_id)
-                .map(|p| p.clamped_active_key_index())
-        })
-        .unwrap_or(0);
     let (base_url, api_keys) = resolve_provider_credentials(&settings, &provider_id, provider)?;
     let anonymous = api_format == ProviderApiFormat::OpenAiChat
         && crate::opencode_free::is_endpoint(&base_url)
         && api_keys.iter().all(|key| key.trim().is_empty());
 
-    let api_key = crate::api::pick_key_at(&api_keys, preferred_idx).unwrap_or_default();
+    let api_key = api_keys.first().cloned().unwrap_or_default();
 
     let retry_attempts = effective_retry_attempts(&settings);
     let base = base_url.trim_end_matches('/');

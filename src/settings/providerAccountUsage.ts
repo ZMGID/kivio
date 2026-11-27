@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, clampedActiveKeyIndex, type ModelProvider, type ProviderOAuthUsage } from '../api/tauri'
+import { api, preferredApiKey, type ModelProvider, type ProviderOAuthUsage } from '../api/tauri'
 
 /**
  * 供应商账户额度：OAuth 会话、带额度接口的 API Key 套餐与可查余额的 API Key 共用一份读取、缓存与文案。
@@ -40,12 +40,6 @@ function apiKeyUsageKind(baseUrl: string, key: string): AccountUsageKind | null 
 export function isApiKeyPlanUsage(provider: ModelProvider): boolean {
   const kind = accountUsageKind(provider)
   return !provider.request.oauth && kind !== null && kind !== 'balance'
-}
-
-function preferredApiKey(provider: ModelProvider): string | null {
-  const keys = provider.apiKeys
-  const key = keys[clampedActiveKeyIndex(keys, provider.activeKeyIndex)]?.trim()
-  return key || keys.map(item => item.trim()).find(Boolean) || null
 }
 
 export function accountUsageKind(provider: ModelProvider): AccountUsageKind | null {

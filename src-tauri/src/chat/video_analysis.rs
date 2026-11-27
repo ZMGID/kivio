@@ -302,9 +302,8 @@ pub(super) fn select_model(
             .filter(|p| p.enabled)
             .ok_or("视频分析模型不可用，请在混音器中重新选择。")?;
         super::video::validate_model(provider, &selection.model).map_err(|e| e.to_string())?;
-        if !provider.authentication_ready() {
-            return Err(super::format_chat_login_required_error(&provider.name));
-        }
+        provider
+            .require_authentication(|| super::format_chat_login_required_error(&provider.name))?;
         return Ok(Some(VideoAnalysisModel {
             provider_id: provider.id.clone(),
             model: selection.model.clone(),

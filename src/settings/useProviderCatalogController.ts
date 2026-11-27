@@ -14,7 +14,7 @@ function connectionIdentity(provider: ModelProvider): string {
     id: provider.id,
     baseUrl: provider.baseUrl,
     apiKeys: provider.apiKeys,
-    activeKeyIndex: provider.activeKeyIndex,
+    disabledKeyIndices: provider.disabledKeyIndices,
     apiFormat: provider.apiFormat,
     request: provider.request,
   })
@@ -41,7 +41,7 @@ export function useProviderCatalogController(port: ProviderCatalogPort) {
       id: provider.id,
       baseUrl: provider.baseUrl,
       apiKeys: provider.apiKeys,
-      activeKeyIndex: provider.activeKeyIndex,
+      disabledKeyIndices: provider.disabledKeyIndices,
       apiFormat: provider.apiFormat,
       request: provider.request,
     }).then(catalog => {

@@ -281,7 +281,7 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
         id: provider.id,
         baseUrl: provider.baseUrl,
         apiKeys: provider.apiKeys,
-        activeKeyIndex: provider.activeKeyIndex,
+        disabledKeyIndices: provider.disabledKeyIndices,
         apiFormat: provider.apiFormat,
         request: provider.request,
         model: provider.enabledModels[0] ?? provider.availableModels[0],

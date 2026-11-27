@@ -535,6 +535,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         }
     }
 

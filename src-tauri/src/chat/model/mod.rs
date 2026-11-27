@@ -296,6 +296,7 @@ mod anonymous_http_tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         provider.request.custom_headers.push(ProviderCustomHeader {
             key: "X-Local-Routing".into(),
@@ -1576,8 +1577,24 @@ mod anonymous_http_tests {
                 false,
             )
             .await;
-            let provider = provider(format, url, vec!["invalid-key".into(), "valid-key".into()]);
+            let mut provider = provider(
+                format,
+                url,
+                vec![
+                    "disabled-first".into(),
+                    "invalid-key".into(),
+                    "disabled-backup".into(),
+                    "valid-key".into(),
+                ],
+            );
+            provider.disabled_key_indices = vec![0, 2];
             let state = crate::state::test_app_state();
+            let mut all_off = provider.clone();
+            all_off.disabled_key_indices = (0..all_off.api_keys.len()).collect();
+            let error = call_with_retries(&state, &all_off, false, 2)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("No enabled API keys"));
             // Unified RetryBudget counts key switches as retries; attempts=1 cannot
             // leave room to try the backup key after a 401.
             assert_eq!(

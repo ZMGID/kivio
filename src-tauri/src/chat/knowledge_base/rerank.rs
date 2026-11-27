@@ -28,9 +28,7 @@ pub async fn rerank(
     if model.trim().is_empty() {
         return Err("Rerank model is not set".to_string());
     }
-    if !provider.authentication_ready() {
-        return Err(format!("Please log in to provider '{}'", provider.name));
-    }
+    provider.require_authentication(|| format!("Please log in to provider '{}'", provider.name))?;
     let url = format!("{}/rerank", provider.base_url.trim_end_matches('/'));
     let body = serde_json::json!({
         "model": model,
@@ -44,7 +42,7 @@ pub async fn rerank(
         "Rerank API",
         attempts,
         &provider.id,
-        &provider.api_keys,
+        &provider.request_keys()?,
         |key| {
             with_standard_request_timeout(
                 crate::provider_request::apply(

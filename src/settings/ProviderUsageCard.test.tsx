@@ -92,16 +92,16 @@ describe('ProviderUsageCard', () => {
       { label: '5h', usedPercent: 20, used: null, limit: null, resetsAt: null },
       { label: 'MCP · Monthly', usedPercent: 4, used: 4, limit: 100, resetsAt: null },
     ] })
-    const glm = { ...baseProvider, baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4', apiKeys: ['first', 'second'], activeKeyIndex: 1 }
+    const glm = { ...baseProvider, baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4', apiKeys: ['first', 'second'], disabledKeyIndices: [0] }
     const view = render(<ProviderUsageCard provider={glm} lang="zh" />)
     expect(await screen.findByText('5 小时额度')).toBeInTheDocument()
     expect(screen.getByText('MCP 每月额度')).toBeInTheDocument()
     expect(screen.getByText('Lite')).toBeInTheDocument()
-    view.rerender(<ProviderUsageCard provider={{ ...glm, activeKeyIndex: 0 }} lang="zh" />)
+    view.rerender(<ProviderUsageCard provider={{ ...glm, disabledKeyIndices: [] }} lang="zh" />)
     await screen.findByText('5 小时额度')
     expect(api.providerOAuthUsage).toHaveBeenCalledTimes(2)
     view.unmount()
-    render(<ProviderUsageSummary provider={{ ...glm, activeKeyIndex: 0 }} lang="zh" />)
+    render(<ProviderUsageSummary provider={{ ...glm, disabledKeyIndices: [] }} lang="zh" />)
     expect(screen.getByText('剩余 80%')).toBeInTheDocument()
     expect(api.providerOAuthUsage).toHaveBeenCalledTimes(2)
   })

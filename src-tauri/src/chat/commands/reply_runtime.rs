@@ -18,11 +18,8 @@ pub(super) fn resolve_reply_provider<'a>(
     let provider = settings
         .get_provider(provider_id)
         .ok_or_else(|| "Chat provider not found".to_string())?;
-    if !provider.authentication_ready() {
-        return Err(crate::chat::format_chat_login_required_error(
-            &provider.name,
-        ));
-    }
+    provider
+        .require_authentication(|| crate::chat::format_chat_login_required_error(&provider.name))?;
     if model.trim().is_empty() {
         return Err(crate::chat::chat_missing_model_error());
     }

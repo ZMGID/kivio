@@ -59,43 +59,23 @@ pub struct ProviderConnectionInput {
     /// **正在编辑**的这份，否则「测试通过、聊天 403」，用户完全查不出原因。
     #[serde(default)]
     pub request: Option<crate::settings::ProviderRequestConfig>,
-    /// 用户点选的当前 Key 下标。测试连接只用这一条，不遍历整池。
     #[serde(default)]
-    pub active_key_index: Option<usize>,
+    pub disabled_key_indices: Vec<usize>,
 }
 
 impl ProviderConnectionInput {
-    /// 整理出非空 key 列表：优先 api_keys，回退到 api_key。
-    pub fn merged_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self
-            .api_keys
-            .iter()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            .collect();
+    fn request_keys(&self) -> Result<Vec<String>, String> {
+        let keys = settings::enabled_request_keys(&self.api_keys, &self.disabled_key_indices)?;
         if keys.is_empty() {
-            if let Some(legacy) = self.api_key.as_deref() {
-                let trimmed = legacy.trim().to_string();
-                if !trimmed.is_empty() {
-                    keys.push(trimmed);
-                }
-            }
+            return Ok(self
+                .api_key
+                .iter()
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty())
+                .collect());
         }
-        keys
+        Ok(keys)
     }
-}
-
-/// 按用户点选的下标取一条非空 Key；该槽为空则退回池里第一条非空。
-pub fn pick_key_at(keys: &[String], idx: usize) -> Option<String> {
-    if keys.is_empty() {
-        return None;
-    }
-    let clamped = idx.min(keys.len() - 1);
-    let at = keys[clamped].trim();
-    if !at.is_empty() {
-        return Some(keys[clamped].clone());
-    }
-    keys.iter().find(|k| !k.trim().is_empty()).cloned()
 }
 
 /// 解析供应商的凭据信息（base_url + 多 key 列表）
@@ -113,14 +93,14 @@ pub fn resolve_provider_credentials(
             .unwrap_or(true);
 
         if id_matches {
-            return Ok((input.base_url.clone(), input.merged_keys()));
+            return Ok((input.base_url.clone(), input.request_keys()?));
         }
     }
 
     let provider = settings
         .get_provider(provider_id)
         .ok_or_else(|| "Provider not found".to_string())?;
-    Ok((provider.base_url.clone(), provider.api_keys.clone()))
+    Ok((provider.base_url.clone(), provider.request_keys()?))
 }
 
 /// 普通非流式 API 请求的总超时。
@@ -607,7 +587,7 @@ where
                 ModelErrorKind::Cancelled,
             ));
         }
-        let idx = match runtime.pick_active_key(provider_id, total, &tried) {
+        let idx = match runtime.pick_active_key(provider_id, api_keys, &tried) {
             Some(i) => i,
             None => break,
         };
@@ -616,7 +596,7 @@ where
 
         // 是否还有未试过的备用 key —— 决定 429 是否在阈值处提前交回外层换 key。
         let has_backup_key = runtime
-            .pick_active_key(provider_id, total, &tried)
+            .pick_active_key(provider_id, api_keys, &tried)
             .is_some();
         let rate_limit_cap = if has_backup_key {
             Some(RATE_LIMIT_KEY_SWITCH_THRESHOLD)
@@ -635,12 +615,12 @@ where
         .await
         {
             Ok(resp) => {
-                runtime.mark_key_ok(provider_id, idx);
+                runtime.mark_key_ok(provider_id, key);
                 return Ok(resp);
             }
             Err(err_msg) => {
                 if matches!(err_msg.status, Some(401 | 402 | 403 | 429)) && tried.len() < total {
-                    runtime.mark_key_failed(provider_id, idx);
+                    runtime.mark_key_failed(provider_id, key);
                     eprintln!(
                         "[failover] {} key #{}/{} failed, switching to next: {}",
                         label,
@@ -658,7 +638,7 @@ where
                 }
                 // 非 failover 错误（或已穷举所有 key）→ 直接返回
                 if matches!(err_msg.status, Some(401 | 402 | 403 | 429)) {
-                    runtime.mark_key_failed(provider_id, idx);
+                    runtime.mark_key_failed(provider_id, key);
                 }
                 return Err(err_msg);
             }

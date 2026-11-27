@@ -1,19 +1,19 @@
 import { providerModelLabel } from '../../data/modelCatalog'
 import { useModelDatabase } from '../../data/useModelDatabase'
 import {
-  Plus, Minus, Trash2, Eye, EyeOff, Wrench, Brain,
+  Minus, Eye, Wrench, Brain,
   ArrowLeft, ChevronRight, SlidersHorizontal, List,
   Image as ImageIcon, Video, Clapperboard,
 } from 'lucide-react'
-import { Select, Input, SettingsGroup, FieldBlock, Toggle } from '../components'
-import { Button, IconButton } from '../../components/Button'
+import { Select, Input, SettingsGroup, FieldBlock } from '../components'
+import { Button } from '../../components/Button'
 import { ModelIcon } from '../../components/ModelIcon'
-import { PROVIDER_PRESETS } from '../providerPresets'
+import { ProviderKeyList } from '../ProviderKeyList'
 import { ProviderRequestPanel } from '../ProviderRequestPanel'
 import { ProviderOAuthPanel } from '../ProviderOAuthPanel'
 import { ProviderUsageCard } from '../ProviderUsageCard'
 import { resolveModelInfo } from '../../data/modelMatching'
-import { api, providerAuthenticationReady, isOpenCodeFree, clampedActiveKeyIndex, activeKeyIndexAfterRemove } from '../../api/tauri'
+import { providerAuthenticationReady, isOpenCodeFree } from '../../api/tauri'
 import type { I18n, Lang } from '../../components/i18n'
 import type { ModelProvider, ProviderApiFormat, Settings } from '../../api/tauri'
 
@@ -24,13 +24,11 @@ export function ProviderDetail({
   onFetchModels,
   t,
   lang,
-  revealedKeys,
   gzipInfoOpen,
   requestPageOpen,
   onRequestPageOpenChange,
   onUpdateProvider,
   onToggleGzipInfo,
-  onToggleKeyReveal,
   onOpenModelPicker,
   onOpenModelDrawer,
   onRemoveEnabledModel,
@@ -40,14 +38,12 @@ export function ProviderDetail({
   onFetchModels: (id: string) => Promise<boolean>
   t: I18n
   lang: Lang
-  revealedKeys: Set<string>
   gzipInfoOpen: Set<string>
   /** 「请求配置」二级页是否打开。由供应商页持有：打开时它要收起自己的顶栏，换供应商时要退回一级页。 */
   requestPageOpen: boolean
   onRequestPageOpenChange: (open: boolean) => void
   onUpdateProvider: (id: string, updates: Partial<ModelProvider>) => void
   onToggleGzipInfo: (id: string) => void
-  onToggleKeyReveal: (keyId: string) => void
   onOpenModelPicker: (id: string) => void
   onOpenModelDrawer: (target: { providerId: string; model: string }) => void
   onRemoveEnabledModel: (providerId: string, model: string) => void
@@ -110,101 +106,9 @@ export function ProviderDetail({
       </FieldBlock>
 
       {isOpenCodeFree(provider) && <p className="kv-row-desc">{lang === 'zh' ? '免费模型，无需账号、API Key 或安装 OpenCode。管理模型可刷新当前免费列表。' : 'Free models: no account, API key or OpenCode installation required. Manage models to refresh the free catalog.'}</p>}
-      {!provider.request.oauth && !isOpenCodeFree(provider) && <FieldBlock label={t.apiKey} description={t.apiKeysHint}>
-        <div className="space-y-1.5">
-          {(() => {
-            // 命中快速预设 baseUrl 时，给出「获取 API Key」外链引导用户申请。
-            const preset = PROVIDER_PRESETS.find(
-              (p) => p.baseUrl === provider.baseUrl && p.apiKeyUrl,
-            )
-            if (!preset?.apiKeyUrl) return null
-            return (
-              <button
-                type="button"
-                onClick={() => void api.openExternal(preset.apiKeyUrl!)}
-                className="kv-provider-link"
-                data-tauri-drag-region="false"
-              >
-                {lang === 'zh' ? `获取 ${preset.name} API Key ↗` : `Get ${preset.name} API key ↗`}
-              </button>
-            )
-          })()}
-          {(() => {
-            const keys = provider.apiKeys.length > 0 ? provider.apiKeys : ['']
-            const total = keys.length
-            const activeIndex = clampedActiveKeyIndex(keys, provider.activeKeyIndex)
-            return keys.map((key, idx) => {
-              const keyId = `${provider.id}-${idx}`
-              const revealed = revealedKeys.has(keyId)
-              const isCurrent = idx === activeIndex
-              return (
-                <div key={`${provider.id}-${total}-${idx}`} className="flex items-center gap-1.5">
-                  {total > 1 && (
-                    <Toggle
-                      checked={isCurrent}
-                      onChange={() => {
-                        if (isCurrent) return
-                        onUpdateProvider(provider.id, { activeKeyIndex: idx })
-                      }}
-                      ariaLabel={isCurrent ? t.apiKeyCurrent : t.apiKeyUse}
-                    />
-                  )}
-                  <Input
-                    type={revealed ? 'text' : 'password'}
-                    value={key}
-                    mono
-                    onChange={(v) => {
-                      const base = provider.apiKeys.length > 0 ? [...provider.apiKeys] : ['']
-                      base[idx] = v
-                      onUpdateProvider(provider.id, { apiKeys: base })
-                    }}
-                    placeholder={isCurrent ? `sk-... (${t.apiKeyPrimary})` : `sk-... (${t.apiKeyBackup})`}
-                  />
-                  <IconButton
-                    size="xs"
-                    onClick={() => onToggleKeyReveal(keyId)}
-                    title={revealed ? (lang === 'zh' ? '隐藏密钥' : 'Hide key') : (lang === 'zh' ? '显示密钥' : 'Show key')}
-                    label={revealed ? (lang === 'zh' ? '隐藏密钥' : 'Hide key') : (lang === 'zh' ? '显示密钥' : 'Show key')}
-                    data-tauri-drag-region="false"
-                  >
-                    {revealed ? <EyeOff size={12} /> : <Eye size={12} />}
-                  </IconButton>
-                  {total > 1 && (
-                    <IconButton
-                      variant="danger"
-                      size="xs"
-                      onClick={() => {
-                        const next = provider.apiKeys.filter((_, i) => i !== idx)
-                        onUpdateProvider(provider.id, {
-                          apiKeys: next,
-                          activeKeyIndex: activeKeyIndexAfterRemove(activeIndex, idx, next.length),
-                        })
-                      }}
-                      title={t.removeKey}
-                      label={t.removeKey}
-                      data-tauri-drag-region="false"
-                    >
-                      <Trash2 size={12} />
-                    </IconButton>
-                  )}
-                </div>
-              )
-            })
-          })()}
-        </div>
-        <Button
-          size="sm"
-          className="mt-2"
-          onClick={() => {
-            const base = provider.apiKeys.length > 0 ? provider.apiKeys : ['']
-            onUpdateProvider(provider.id, { apiKeys: [...base, ''] })
-          }}
-          data-tauri-drag-region="false"
-        >
-          <Plus size={11} />
-          {t.addKey}
-        </Button>
-      </FieldBlock>}
+      {!provider.request.oauth && !isOpenCodeFree(provider) && (
+        <ProviderKeyList key={"keys-" + provider.id} provider={provider} t={t} lang={lang} onUpdateProvider={onUpdateProvider} />
+      )}
 
     </SettingsGroup>
 

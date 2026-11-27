@@ -90,9 +90,7 @@ pub async fn embed_batch(
     if model.trim().is_empty() {
         return Err("Embedding model is not set".to_string());
     }
-    if !provider.authentication_ready() {
-        return Err(format!("Please log in to provider '{}'", provider.name));
-    }
+    provider.require_authentication(|| format!("Please log in to provider '{}'", provider.name))?;
     let url = format!("{}/embeddings", provider.base_url.trim_end_matches('/'));
     let (inputs, extra) = apply_retrieval_role(&provider.base_url, model, role, inputs);
     let mut body = serde_json::json!({ "model": model, "input": inputs });
@@ -134,7 +132,7 @@ pub async fn embed_batch(
         "Embeddings API",
         attempts,
         &provider.id,
-        &provider.api_keys,
+        &provider.request_keys()?,
         |key| {
             with_standard_request_timeout(
                 crate::provider_request::apply(

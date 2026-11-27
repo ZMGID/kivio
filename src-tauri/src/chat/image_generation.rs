@@ -444,7 +444,7 @@ async fn generate_with_images_api(
         operation,
         retry_attempts,
         &provider.id,
-        &provider.api_keys,
+        &provider.request_keys()?,
         |key| {
             crate::provider_request::apply(
                 crate::provider_request::apply_api_key_auth(
@@ -492,7 +492,7 @@ async fn generate_with_images_edits(
             operation,
             retry_attempts,
             &provider.id,
-            &provider.api_keys,
+            &provider.request_keys()?,
             |key| {
                 crate::provider_request::apply(
                     crate::provider_request::apply_api_key_auth(
@@ -553,7 +553,7 @@ async fn post_images_json(
         operation,
         retry_attempts,
         &provider.id,
-        &provider.api_keys,
+        &provider.request_keys()?,
         |key| {
             crate::provider_request::apply(
                 crate::provider_request::apply_api_key_auth(
@@ -699,7 +699,7 @@ async fn generate_with_openrouter_chat(
         operation,
         retry_attempts,
         &provider.id,
-        &provider.api_keys,
+        &provider.request_keys()?,
         |key| {
             crate::provider_request::apply(
                 crate::provider_request::apply_api_key_auth(
@@ -794,7 +794,7 @@ async fn generate_with_gemini_native(
             operation,
             retry_attempts,
             &provider.id,
-            &provider.api_keys,
+            &provider.request_keys()?,
             |key| {
                 crate::provider_request::apply(
                     crate::provider_request::apply_api_key_auth(
@@ -1922,6 +1922,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
 
         assert_eq!(
@@ -2004,6 +2005,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         assert_eq!(
             resolve_image_route(&openrouter, "google/gemini-3.1-flash-image-preview"),
@@ -2147,6 +2149,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
 
         assert!(uses_xai_images_api(&provider, "grok-imagine-image-quality"));
@@ -2172,6 +2175,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         let openrouter = ModelProvider {
             base_url: "https://openrouter.ai/api/v1".to_string(),
@@ -2221,6 +2225,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         }
     }
 
@@ -2458,6 +2463,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         }
     }
 
@@ -2805,6 +2811,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         assert_eq!(max_reference_images(&xai, "grok-imagine-image"), 3);
         assert_eq!(

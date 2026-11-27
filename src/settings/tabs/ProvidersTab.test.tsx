@@ -42,7 +42,6 @@ function buildProps(overrides: Partial<Props> = {}): Props {
     t,
     lang: 'zh',
     selectedProvider: provider,
-    revealedKeys: new Set<string>(),
     gzipInfoOpen: new Set<string>(),
     onSelectProvider: vi.fn(),
     onReorderProviders: vi.fn(),
@@ -52,7 +51,6 @@ function buildProps(overrides: Partial<Props> = {}): Props {
     onSetProviderIcon: vi.fn(),
     onRequestDeleteProvider: vi.fn(),
     onToggleGzipInfo: vi.fn(),
-    onToggleKeyReveal: vi.fn(),
     onOpenModelPicker: vi.fn(),
     onFetchModels: vi.fn(),
     onOpenModelTest: vi.fn(),
@@ -221,8 +219,8 @@ describe('ProvidersTab 详情', () => {
   })
 
   it('revealedKeys 只解掩指定那一条', async () => {
-    renderTab({ revealedKeys: new Set(['p1-0']) })
-    await openDetail()
+    await renderDetail()
+    await userEvent.click(screen.getAllByRole('button', { name: '显示密钥' })[0])
     expect(document.querySelectorAll('input[type="password"]')).toHaveLength(1)
     expect(screen.getByDisplayValue('sk-aaa')).toBeTruthy()
   })
@@ -231,24 +229,30 @@ describe('ProvidersTab 详情', () => {
     const { props } = await renderDetail()
     const removes = document.querySelectorAll<HTMLButtonElement>('.kv-icon-btn[aria-label="移除"]')
     await userEvent.click(removes[1])
-    expect(props.onUpdateProvider).toHaveBeenCalledWith('p1', { apiKeys: ['sk-aaa'], activeKeyIndex: 0 })
+    expect(props.onUpdateProvider).toHaveBeenCalledWith('p1', { apiKeys: ['sk-aaa'], disabledKeyIndices: [] })
   })
 
-  it('点备用 Key 的开关切到该条，不改密钥顺序', async () => {
+  it('两个 Key 都可以启用，关闭一条保留另一条', async () => {
     const { props } = await renderDetail()
-    const current = screen.getByRole('switch', { name: t.apiKeyCurrent })
-    const backup = screen.getByRole('switch', { name: t.apiKeyUse })
-    expect(current.getAttribute('aria-checked')).toBe('true')
-    expect(backup.getAttribute('aria-checked')).toBe('false')
-    await userEvent.click(backup)
-    expect(props.onUpdateProvider).toHaveBeenCalledWith('p1', { activeKeyIndex: 1 })
+    expect(screen.getByRole('switch', { name: '启用 Key 1' })).toBeChecked()
+    const second = screen.getByRole('switch', { name: '启用 Key 2' })
+    expect(second).toBeChecked()
+    await userEvent.click(second)
+    expect(props.onUpdateProvider).toHaveBeenCalledWith('p1', { apiKeys: ['sk-aaa', 'sk-bbb'], disabledKeyIndices: [1] })
   })
 
-  it('单条密钥时不显示切换开关和删除按钮', async () => {
-    await renderDetail(makeProvider({ apiKeys: ['sk-only'] }))
-    expect(screen.queryByRole('switch', { name: t.apiKeyCurrent })).toBeNull()
-    expect(screen.queryByRole('switch', { name: t.apiKeyUse })).toBeNull()
-    expect(document.querySelectorAll('.kv-icon-btn[aria-label="移除"]')).toHaveLength(0)
+  it('停用的 Key 调整位置后仍是停用', async () => {
+    const { props } = await renderDetail(makeProvider({ apiKeys: ['a', 'b'], disabledKeyIndices: [1] }))
+    const handle = screen.getByRole('button', { name: /调整 Key 2/ })
+    fireEvent.keyDown(handle, { key: 'ArrowUp' })
+    expect(props.onUpdateProvider).toHaveBeenCalledWith('p1', { apiKeys: ['b', 'a'], disabledKeyIndices: [0] })
+  })
+
+  it('单条 Key 可以关闭，全部关闭会显示恢复提示', async () => {
+    await renderDetail(makeProvider({ apiKeys: ['sk-only'], disabledKeyIndices: [0] }))
+    expect(screen.getByRole('switch', { name: '启用 Key 1' })).not.toBeChecked()
+    expect(screen.getByText(t.apiKeysAllOff)).toBeVisible()
+    expect(screen.getByRole('button', { name: t.testConnection })).toBeDisabled()
   })
 
   it('新增密钥追加空串而非覆盖', async () => {

@@ -1562,10 +1562,10 @@ pub(crate) async fn lens_translate(
             return Ok(serde_json::json!({ "success": false, "error": "OCR provider not found" }))
         }
     };
-    if !ocr_provider.authentication_ready() {
-        return Ok(
-            serde_json::json!({ "success": false, "error": "Please log in to the provider first" }),
-        );
+    if let Err(error) =
+        ocr_provider.require_authentication(|| "Please log in to the provider first".into())
+    {
+        return Ok(serde_json::json!({ "success": false, "error": error }));
     }
     if settings.screenshot_translation.model.trim().is_empty() {
         return Ok(serde_json::json!({
@@ -1819,8 +1819,9 @@ pub(crate) async fn lens_translate_text(
             return Ok(serde_json::json!({ "success": false, "error": msg }));
         }
     };
-    if !provider.authentication_ready() {
-        let msg = "Please log in to the provider first".to_string();
+    if let Err(msg) =
+        provider.require_authentication(|| "Please log in to the provider first".into())
+    {
         emit_done(false, Some(&msg));
         return Ok(serde_json::json!({ "success": false, "error": msg }));
     }
@@ -2155,8 +2156,10 @@ pub(crate) async fn lens_replace_translate(
         Some(p) => p.clone(),
         None => return fail("Translation provider not found"),
     };
-    if !provider.authentication_ready() {
-        return fail("Please log in to the provider first");
+    if let Err(msg) =
+        provider.require_authentication(|| "Please log in to the provider first".into())
+    {
+        return fail(&msg);
     }
     if settings.screenshot_translation.model.trim().is_empty() {
         return fail("Please select a model first");

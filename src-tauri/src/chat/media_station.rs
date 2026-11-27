@@ -617,7 +617,8 @@ async fn generate(
     // Asynchronous video API: create once, then poll the task until it ends.
     let api = video_generation::resolve_video_api(provider, &request.model)
         .ok_or("这个模型没有已知的视频接口；目前支持 Grok、MiniMax H3、Seedance 和万相。")?;
-    let key = provider.preferred_api_key().unwrap_or_default();
+    let keys = provider.request_keys()?;
+    let key = keys.first().map(String::as_str).unwrap_or_default();
     let send = |builder: reqwest::RequestBuilder| {
         crate::provider_request::apply(
             crate::provider_request::apply_api_key_auth(
@@ -919,6 +920,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new_headless(

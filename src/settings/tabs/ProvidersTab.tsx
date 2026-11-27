@@ -21,7 +21,6 @@ interface ProvidersTabProps {
   lang: Lang
   /** 外壳当前选中的供应商；新增后外壳会把它指向新建的那一条。 */
   selectedProvider: ModelProvider | undefined
-  revealedKeys: Set<string>
   gzipInfoOpen: Set<string>
   onSelectProvider: (id: string) => void
   onReorderProviders: (fromId: string, toId: string) => void
@@ -31,7 +30,6 @@ interface ProvidersTabProps {
   onSetProviderIcon: (id: string, dataUrl: string) => void
   onRequestDeleteProvider: (id: string) => void
   onToggleGzipInfo: (id: string) => void
-  onToggleKeyReveal: (keyId: string) => void
   onOpenModelPicker: (id: string) => void
   onFetchModels: (id: string) => Promise<boolean>
   onOpenModelTest: (id: string) => void
@@ -54,7 +52,6 @@ export function ProvidersTab({
   t,
   lang,
   selectedProvider,
-  revealedKeys,
   gzipInfoOpen,
   onSelectProvider,
   onReorderProviders,
@@ -64,7 +61,6 @@ export function ProvidersTab({
   onSetProviderIcon,
   onRequestDeleteProvider,
   onToggleGzipInfo,
-  onToggleKeyReveal,
   onOpenModelPicker,
   onOpenModelTest,
   onFetchModels,
@@ -177,7 +173,7 @@ export function ProvidersTab({
               <span className={`kv-tag ${enabled && configured ? 'ok' : enabled ? 'warn' : ''}`}>
                 {!enabled
                   ? (zh ? '已停用' : 'Disabled')
-                  : configured ? t.connectionOk : t.permissionMissing}
+                  : configured ? t.connectionOk : opened.request.oauth ? t.permissionMissing : (zh ? '密钥已停用' : 'Keys disabled')}
               </span>
               <Button
                 size="sm"
@@ -246,13 +242,11 @@ export function ProvidersTab({
           onFetchModels={onFetchModels}
           t={t}
           lang={lang}
-          revealedKeys={revealedKeys}
           gzipInfoOpen={gzipInfoOpen}
           requestPageOpen={requestPageOpen}
           onRequestPageOpenChange={setRequestPageOpen}
           onUpdateProvider={onUpdateProvider}
           onToggleGzipInfo={onToggleGzipInfo}
-          onToggleKeyReveal={onToggleKeyReveal}
           onOpenModelPicker={onOpenModelPicker}
           onOpenModelDrawer={onOpenModelDrawer}
           onRemoveEnabledModel={onRemoveEnabledModel}

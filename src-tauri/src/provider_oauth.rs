@@ -836,6 +836,8 @@ pub async fn resolve_provider(
 ) -> Result<ModelProvider, String> {
     let mut resolved = provider.clone();
     let Some(auth) = &provider.request.oauth else {
+        resolved.api_keys = provider.request_keys()?;
+        resolved.disabled_key_indices.clear();
         return Ok(resolved);
     };
     validate_provider(provider)?;
@@ -895,7 +897,7 @@ pub async fn resolve_provider(
         auth.project_id = tokens.project_id;
     }
     resolved.api_keys = vec![tokens.access_token];
-    resolved.active_key_index = 0;
+    resolved.disabled_key_indices.clear();
     // This argument keeps parity with normal providers.
     let _ = state;
     Ok(resolved)

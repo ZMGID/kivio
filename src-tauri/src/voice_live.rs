@@ -262,7 +262,7 @@ mod tests {
             provider("custom", "https://example.test/v1", &["secret"]),
         ];
         settings.providers[3].enabled = false;
-        settings.providers[3].active_key_index = 1;
+        settings.providers[3].disabled_key_indices = vec![0];
         assert_eq!(select_live_provider(&settings).unwrap().id, "openai");
         assert_eq!(
             select_live_provider(&settings).unwrap().preferred_api_key(),

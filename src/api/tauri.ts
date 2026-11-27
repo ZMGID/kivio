@@ -1014,8 +1014,6 @@ export type ModelInfo = {
 }
 
 // AI 模型提供商配置
-// apiKeys 是密钥池；activeKeyIndex 是用户点选的当前 Key。
-// 鉴权/配额失败时后端仍会自动切到池里其它 Key。
 export type ProviderOAuthConfig = { provider: 'chatgpt' | 'codex' | 'kimi' | 'antigravity'; credentialId?: string; requiresReauthorization?: boolean }
 export type ChatGPTAccount = { credentialId: string; clientId: string; subject: string | null; email?: string | null; connected: boolean; planEnabled: boolean }
 export const CHATGPT_USAGE_URL = 'https://chatgpt.com/settings/usage'
@@ -1041,7 +1039,8 @@ export function isOpenCodeFree(provider: ModelProvider): boolean {
 export function providerAuthenticationReady(provider: ModelProvider): boolean {
   // API keys are optional for local/anonymous endpoints; OAuth still requires login.
   const auth = provider.request.oauth
-  return !auth || Boolean(auth.credentialId && !auth.requiresReauthorization)
+  if (auth) return Boolean(auth.credentialId && !auth.requiresReauthorization)
+  return !provider.apiKeys.some(key => key.trim()) || preferredApiKey(provider) !== null
 }
 
 export type SubagentRoleSummary = {
@@ -1079,8 +1078,7 @@ export type ModelProvider = {
   id: string
   name: string
   apiKeys: string[]
-  /** 用户点选的当前 Key 下标。缺省 / 越界按 0。 */
-  activeKeyIndex?: number
+  disabledKeyIndices?: number[]
   baseUrl: string
   availableModels: string[]
   enabledModels: string[]
@@ -1099,8 +1097,7 @@ export type ProviderConnectionInput = {
   id?: string
   baseUrl: string
   apiKeys: string[]
-  /** 测试 / 拉模型时用这条；不传则后端回落已保存的点选下标。 */
-  activeKeyIndex?: number
+  disabledKeyIndices?: number[]
   model?: string
   apiFormat?: string
   /** 编辑中（可能尚未保存）的请求配置。不传则后端回落已保存的那份。 */
@@ -1734,19 +1731,8 @@ export type OfflineModelProgress = {
   error?: string | null
 }
 
-/** 把点选下标夹到密钥池范围内；空池为 0。 */
-export function clampedActiveKeyIndex(apiKeys: string[], index?: number): number {
-  if (apiKeys.length <= 0) return 0
-  if (!Number.isFinite(index) || (index ?? 0) < 0) return 0
-  return Math.min(Math.floor(index ?? 0), apiKeys.length - 1)
-}
-
-/** 删掉一条 Key 后，当前点选下标怎么跟着挪。 */
-export function activeKeyIndexAfterRemove(current: number, removedIdx: number, remaining: number): number {
-  if (remaining <= 0) return 0
-  if (removedIdx < current) return Math.max(0, current - 1)
-  if (removedIdx === current) return Math.min(current, remaining - 1)
-  return Math.min(current, remaining - 1)
+export function preferredApiKey(provider: ModelProvider): string | null {
+  return provider.apiKeys.find((key, i) => key.trim() && !provider.disabledKeyIndices?.includes(i))?.trim() || null
 }
 
 /**
