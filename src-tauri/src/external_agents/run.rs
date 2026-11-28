@@ -1349,7 +1349,7 @@ async fn run_external_cli_reply_owned(
         } else {
             Some(reasoning)
         },
-        vec![],
+        state.chat_protocol().take_cli_artifacts(&run_id),
         tool_calls,
         vec![],
         segments,

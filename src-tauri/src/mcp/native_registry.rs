@@ -1199,11 +1199,23 @@ fn call_web_fetch(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
 /// own embedding model, runs a cosine search, merges the hits, and returns
 /// passages tagged with `[n]` citation markers plus structured hits for the UI.
 fn call_knowledge_search(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
+    search_knowledge(
+        ctx.app, ctx.state, ctx.settings,
+        ctx.native_ctx.map(|context| context.conversation_id.as_str()), ctx.arguments,
+    )
+}
+
+pub(crate) fn search_knowledge<'a>(
+    app: &'a AppHandle,
+    state: &'a AppState,
+    settings: &'a Settings,
+    conversation_id: Option<&'a str>,
+    arguments: &'a Value,
+) -> NativeToolFuture<'a> {
     Box::pin(async move {
         use crate::chat::knowledge_base as kb;
 
-        let query = ctx
-            .arguments
+        let query = arguments
             .get("query")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
@@ -1212,9 +1224,8 @@ fn call_knowledge_search(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
         if query.is_empty() {
             return Err("knowledge_search query is empty".to_string());
         }
-        let default_top_k = (ctx.settings.knowledge_base.top_k as usize).clamp(1, 20);
-        let top_k = ctx
-            .arguments
+        let default_top_k = (settings.knowledge_base.top_k as usize).clamp(1, 20);
+        let top_k = arguments
             .get("top_k")
             .and_then(|v| v.as_u64())
             .map(|n| n as usize)
@@ -1222,18 +1233,18 @@ fn call_knowledge_search(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
             .unwrap_or(default_top_k)
             .min(20);
 
-        let Some(context) = ctx.native_ctx else {
+        let Some(conversation_id) = conversation_id else {
             return Err("Knowledge search requires a conversation.".to_string());
         };
         let conversation =
-            crate::chat::storage::load_conversation(ctx.app, &context.conversation_id)?;
+            crate::chat::storage::load_conversation(app, conversation_id)?;
         let kb_ids = conversation.knowledge_base_ids;
         if kb_ids.is_empty() {
             return Ok(text_tool_result(
                 "No knowledge base is attached to this conversation. Ask the user to attach one before searching.".to_string(),
             ));
         }
-        let requested = ctx.arguments.get("kb_ids").and_then(Value::as_array);
+        let requested = arguments.get("kb_ids").and_then(Value::as_array);
         let kb_ids = if let Some(requested) = requested.filter(|ids| !ids.is_empty()) {
             if requested.iter().any(|id| {
                 id.as_str()
@@ -1259,7 +1270,7 @@ fn call_knowledge_search(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
         // Build the retrieval request from settings; the orchestrator owns
         // embed → recall → fuse → rerank → threshold → context select so the
         // Retrieval Test command runs the exact same core.
-        let kbcfg = &ctx.settings.knowledge_base;
+        let kbcfg = &settings.knowledge_base;
         let (w_vec, w_kw) = if kbcfg.hybrid_enabled {
             (kbcfg.weight_vector, kbcfg.weight_keyword)
         } else {
@@ -1286,7 +1297,7 @@ fn call_knowledge_search(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
             min_score: kbcfg.min_score.clamp(0.0, 1.0),
         };
 
-        let resp = kb::retrieval::retrieve(ctx.app, ctx.state, ctx.settings, &req).await?;
+        let resp = kb::retrieval::retrieve(app, state, settings, &req).await?;
         let warning = resp.warning();
         let all_hits = resp.hits;
 

@@ -5,7 +5,7 @@ use std::path::Path;
 use tauri::Manager;
 
 #[path = "live_orchestration_test.rs"]
-mod live_orchestration_test;
+pub(crate) mod live_orchestration_test;
 
 const PEER: &str = r#"
 import json, pathlib, sys

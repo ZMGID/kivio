@@ -37,6 +37,7 @@ use tokio::{
 use crate::html_render;
 
 mod catalog;
+mod services;
 mod client;
 mod developer;
 pub(crate) use developer::remove_thread_watches;
@@ -449,21 +450,19 @@ impl Backend for AppBackend {
                 .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
                 .is_some() =>
             {
-                let writable = crate::chat::orchestration::workspace_source(
+                let source = crate::chat::orchestration::workspace_source(
                     app,
                     conversation_id,
                     orchestration_grant.as_deref(),
                     true,
-                )
-                .is_ok();
-                let readable = writable
-                    || crate::chat::orchestration::workspace_source(
-                        app,
-                        conversation_id,
-                        orchestration_grant.as_deref(),
-                        false,
-                    )
-                    .is_ok();
+                );
+                let writable = source.is_ok();
+                let source = source
+                    .or_else(|_| crate::chat::orchestration::workspace_source(
+                        app, conversation_id, orchestration_grant.as_deref(), false,
+                    ))
+                    .ok();
+                let readable = source.is_some();
                 let can_link = writable && app.state::<crate::chat::orchestration_queue::OrchestrationQueue>().owner(conversation_id).is_none();
                 crate::chat::orchestration::Tool::definitions_for_scope(
                     crate::scheduled_tasks::tools::mcp_enabled(app),
@@ -480,6 +479,7 @@ impl Backend for AppBackend {
                     )
                     .filter(|_| readable),
                 )
+                .chain(services::definitions(app, source.as_ref(), writable))
                 .chain(peers::definitions().filter(|_| can_link))
                 .chain(readable.then(html_render::live::definition))
                 .chain(
@@ -542,6 +542,9 @@ impl Backend for AppBackend {
                         false,
                     )?;
                     return previews.call(app, conversation_id, grant, arguments).await;
+                }
+                if let Some(service) = services::Service::find(name) {
+                    return service.call(app, conversation_id, grant, arguments).await;
                 }
                 if let Some(tool) = client::ClientTool::find(name) {
                     return Ok(tool
@@ -762,7 +765,7 @@ async fn execute_voice_tool(
 }
 
 pub(crate) fn native_voice_gateway(name: &str) -> crate::mcp::types::ChatToolDefinition {
-    let mut definition = catalog::discovery_definitions()
+    let mut definition = catalog::discovery_definitions(ToolScope::Voice)
         .into_iter()
         .find(|tool| tool["name"] == name)
         .expect("registered discovery tool");

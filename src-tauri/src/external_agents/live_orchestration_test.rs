@@ -43,6 +43,7 @@ async fn answer_fixture_approvals(app: &AppHandle, thread: &str, target_agent: &
                 && details.contains(target_agent))
                 || name.ends_with("tool_search")
                 || name.ends_with("kivio_project_list")
+                || name.to_lowercase().ends_with("kivio_generate_image")
                 || details.contains("mcp_kivio-server_tool_search")
                 || ["delegate_task", "task_status", "orchestrator_capabilities"]
                     .iter()
@@ -70,7 +71,7 @@ async fn answer_fixture_approvals(app: &AppHandle, thread: &str, target_agent: &
     }
 }
 
-async fn handle_approvals(app: &AppHandle, thread: &str, target_agent: &str) {
+pub(crate) async fn handle_approvals(app: &AppHandle, thread: &str, target_agent: &str) {
     loop {
         tokio::time::sleep(Duration::from_millis(350)).await;
         answer_fixture_approvals(app, thread, target_agent).await;
@@ -89,7 +90,7 @@ fn installed_antigravity_delegates_and_receives_codex_output() {
     verify_delegation("antigravity", "codex", "sandbox");
 }
 
-fn configure_installed_clis(app: &AppHandle, agents: &[&str]) {
+pub(crate) fn configure_installed_clis(app: &AppHandle, agents: &[&str]) {
     let state = app.state::<AppState>();
     state.update_settings_for_test(|settings| {
         settings.chat_tools.approval_policy = "auto".into();

@@ -14,11 +14,12 @@ const MAX_QUERY_LENGTH: usize = 256;
 const MAX_SEARCH_RESULTS: usize = 5;
 const MAX_SEARCH_ENTRY_BYTES: usize = 12 * 1024;
 
-pub(super) fn discovery_definitions() -> [Value; 2] {
+pub(super) fn discovery_definitions(scope: ToolScope) -> [Value; 2] {
+    let services = if matches!(scope, ToolScope::Voice) { "" } else { " Find Kivio services for web search, webpage fetching, knowledge base search and image generation when configured." };
     [
         json!({
             "name": TOOL_SEARCH,
-            "description": "Find available Kivio tools. Use names_only with an empty query to list names cheaply, then search by name for parameters. Run deferred tools with tool_call.",
+            "description": format!("Find available Kivio tools.{services} Use names_only with an empty query to list names cheaply, then search by name for parameters. Run deferred tools with tool_call."),
             "inputSchema": {
                 "type": "object",
                 "properties": {"query": {"type": "string", "maxLength": MAX_QUERY_LENGTH},"names_only":{"type":"boolean","default":false}},
@@ -71,7 +72,7 @@ impl ToolCatalog {
             }
             ToolScope::Voice => {}
         }
-        catalog.direct_only.extend(discovery_definitions());
+        catalog.direct_only.extend(discovery_definitions(scope));
         if matches!(scope, ToolScope::GeminiChat) {
             let ask = crate::chat::ask_user::ask_user_tool();
             catalog.direct_only.push(json!({

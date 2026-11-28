@@ -1104,6 +1104,35 @@ impl ChatProtocolState {
         runs.next().is_none().then(|| run_id.clone())
     }
 
+    /// Images from the shared MCP server are delivered with the owning CLI reply,
+    /// including when the CLI omits tool results from its event stream.
+    pub(crate) fn add_cli_artifacts(
+        &self,
+        conversation: &str,
+        run_id: &str,
+        files: Vec<crate::mcp::types::ChatToolArtifact>,
+    ) -> Result<(), String> {
+        let mut hub = self.hub();
+        let pending = hub.runs.get_mut(run_id)
+            .filter(|run| {
+                run.snapshot.conversation_id == conversation
+                    && run.snapshot.status == ChatRunStatus::Running
+            })
+            .and_then(|run| run.cli_artifacts.as_mut())
+            .ok_or("The Kivio turn ended before image delivery")?;
+        pending.extend(files);
+        Ok(())
+    }
+
+    pub(crate) fn take_cli_artifacts(
+        &self,
+        run_id: &str,
+    ) -> Vec<crate::mcp::types::ChatToolArtifact> {
+        self.hub().runs.get_mut(run_id)
+            .and_then(|run| run.cli_artifacts.take())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn run_status(
         &self,
         conversation_id: &str,
@@ -1560,6 +1589,7 @@ impl PendingDelta {
 }
 
 struct RunState {
+    cli_artifacts: Option<Vec<crate::mcp::types::ChatToolArtifact>>,
     snapshot: ChatRunSnapshot,
     replay: VecDeque<(usize, ChatRunEventEnvelope)>,
     replay_bytes: usize,
@@ -1718,6 +1748,7 @@ impl ChatProtocolHub {
         self.runs.insert(
             run_id.to_string(),
             RunState {
+                cli_artifacts: Some(Vec::new()),
                 snapshot,
                 replay: VecDeque::new(),
                 replay_bytes: 0,
