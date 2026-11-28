@@ -1222,7 +1222,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 memoryDrafts={memoryEditor.view.drafts}
                 memorySnapshots={memoryEditor.view.snapshots}
                 onUpdateChatMemory={updateChatMemory}
-                onRefresh={() => void memoryEditor.refresh()}
+                onRefresh={(layer) => void memoryEditor.refresh(layer)}
                 onOpenFolder={() => void memoryEditor.openFolder()}
                 onDraftChange={memoryEditor.edit}
                 onSaveLayer={(layer) => void memoryEditor.save(layer)}

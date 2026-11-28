@@ -754,7 +754,7 @@ pub fn native_memory_modify_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__memory_modify".to_string(),
         name: "memory_modify".to_string(),
-        description: "Modify Kivio Chat memory. Use for adding, replacing, removing, or archiving durable user-approved memory. L1 is short online memory limited to 5000 bytes; L2 is long-term memory that is never auto-loaded.".to_string(),
+        description: "Modify durable user-approved Kivio Chat memory. If an L1 append or replace exceeds 5000 UTF-8 bytes, older blocks can move verbatim to L2. A new or edited block that cannot fit in L1 is saved in L2. L2 is loaded on demand.".to_string(),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),

@@ -2576,8 +2576,8 @@ export const api = {
     invoke<void>('chat_kill_background_command', { jobId }),
   chatMemoryGet: () =>
     invoke<ChatMemoryState>('chat_memory_get'),
-  chatMemorySave: (layer: 'l1' | 'l2', content: string) =>
-    invoke<ChatMemoryLayerContent>('chat_memory_save', { layer, content }),
+  chatMemorySave: (layer: 'l1' | 'l2', content: string, expectedContent: string) =>
+    invoke<ChatMemoryLayerContent>('chat_memory_save', { layer, content, expectedContent }),
   chatMemoryOpenFolder: () =>
     invoke<{ success: boolean; path?: string | null; error?: string | null }>(
       'chat_memory_open_folder',

@@ -99,6 +99,9 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
     for (directory, _) in DIRECTORY_VERSIONS {
         let _notes = (directory == crate::notes::DIRECTORY).then(crate::notes::lock_storage);
         let path = root.join(directory);
+        let _memory = (directory == crate::chat::memory::DIRECTORY && root.is_dir())
+            .then(|| crate::chat::memory::lock_memory(&path))
+            .transpose()?;
         if path.exists() {
             if target.starts_with(path.canonicalize().map_err(error)?) {
                 return Err("请将备份保存到聊天数据目录之外".into());
@@ -283,6 +286,9 @@ pub(crate) fn restore_at_startup(root: &Path) -> Result<(), String> {
             continue;
         }
         let current = root.join(directory);
+        let _memory = (directory == crate::chat::memory::DIRECTORY)
+            .then(|| crate::chat::memory::lock_memory(&current))
+            .transpose()?;
         let old = previous.join(directory);
         if !old.exists() {
             if current.exists() {
@@ -304,7 +310,9 @@ pub(crate) fn restore_at_startup(root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::memory::{memory_dir_at, read_layer_at, save_layer_at, MemoryLayer};
+    use crate::chat::memory::{
+        memory_dir_at, read_layer_at, save_layer_at, tool_modify_at, MemoryLayer,
+    };
     use std::io::Write;
 
     #[test]
@@ -350,15 +358,25 @@ mod tests {
     }
 
     #[test]
-    fn full_archive_restores_both_memory_layers_and_keeps_previous_memory() {
+    fn full_archive_restores_compacted_memory_and_keeps_previous_memory() {
         let workspace = tempfile::tempdir().unwrap();
         let source = workspace.path().join("source");
         let target = workspace.path().join("target");
         let source_memory = memory_dir_at(&source).unwrap();
         let target_memory = memory_dir_at(&target).unwrap();
-        let layers = [(MemoryLayer::L1, "当前偏好"), (MemoryLayer::L2, "长期记录")];
-        for (layer, content) in layers {
-            save_layer_at(&source_memory, layer, content).unwrap();
+        let layers = [MemoryLayer::L1, MemoryLayer::L2];
+        let old_detail = format!("## 项目细节\n\n{}", "细节".repeat(815));
+        let new_preference = "当前偏好".repeat(20);
+        save_layer_at(&source_memory, MemoryLayer::L1, &old_detail).unwrap();
+        save_layer_at(&source_memory, MemoryLayer::L2, "长期记录").unwrap();
+        tool_modify_at(
+            &source_memory,
+            &serde_json::json!({
+                "layer": "l1", "operation": "append", "content": &new_preference,
+            }),
+        )
+        .unwrap();
+        for layer in layers {
             save_layer_at(&target_memory, layer, "Previous memory").unwrap();
         }
         let archive = workspace.path().join("chat.zip");
@@ -366,12 +384,20 @@ mod tests {
         export(&source, &archive).unwrap();
         prepare(&target, &archive).unwrap();
         restore_at_startup(&target).unwrap();
-        for (layer, content) in layers {
+        for layer in layers {
             assert_eq!(
                 read_layer_at(&target_memory, layer).unwrap().content,
-                content
+                read_layer_at(&source_memory, layer).unwrap().content
             );
         }
+        let online = read_layer_at(&target_memory, MemoryLayer::L1)
+            .unwrap()
+            .content;
+        let long_term = read_layer_at(&target_memory, MemoryLayer::L2)
+            .unwrap()
+            .content;
+        assert!(online.contains(&new_preference));
+        assert!(long_term.contains(&old_detail));
         let retained_memory = fs::read_dir(workspace.path())
             .unwrap()
             .map(Result::unwrap)
@@ -384,7 +410,7 @@ mod tests {
             .unwrap()
             .path()
             .join("previous/chat-memory");
-        for (layer, _) in layers {
+        for layer in layers {
             assert_eq!(
                 read_layer_at(&retained_memory, layer).unwrap().content,
                 "Previous memory"

@@ -5,7 +5,7 @@ import type { Lang } from '../components/i18n'
 
 export interface SettingsMemoryPort {
   get(): Promise<ChatMemoryState>
-  save(layer: MemoryLayerKey, content: string): Promise<ChatMemoryLayerContent>
+  save(layer: MemoryLayerKey, content: string, expectedContent: string): Promise<ChatMemoryLayerContent>
   openFolder(): Promise<{ success: boolean; path?: string | null; error?: string | null }>
 }
 
@@ -54,23 +54,23 @@ export function useSettingsMemoryEditor(
     }))
   }, [commit])
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (reloadLayer?: MemoryLayerKey) => {
+    const draftsAtStart = viewRef.current.drafts
     const sequence = ++refreshSequence.current
     commit((current) => ({ ...current, loading: true, error: '' }))
     try {
       const result = await port.get()
       if (sequence !== refreshSequence.current) return
-      const snapshots = { l1: result.l1.content, l2: result.l2.content }
-      commit((current) => ({
-        ...current,
-        snapshots,
-        drafts: {
-          l1: current.drafts.l1 === current.snapshots.l1 ? snapshots.l1 : current.drafts.l1,
-          l2: current.drafts.l2 === current.snapshots.l2 ? snapshots.l2 : current.drafts.l2,
-        },
-        dir: result.dir,
-        success: '',
-      }))
+      commit((current) => {
+        const drafts = { ...current.drafts }
+        const snapshots = { ...current.snapshots }
+        for (const layer of ['l1', 'l2'] as const) {
+          if (drafts[layer] === snapshots[layer] || (reloadLayer === layer && drafts[layer] === draftsAtStart[layer])) {
+            drafts[layer] = snapshots[layer] = result[layer].content
+          }
+        }
+        return { ...current, drafts, snapshots, dir: result.dir, success: '' }
+      })
     } catch (error) {
       if (sequence === refreshSequence.current) {
         commit((current) => ({ ...current, error: error instanceof Error ? error.message : String(error) }))
@@ -82,7 +82,8 @@ export function useSettingsMemoryEditor(
 
   const save = useCallback(async (layer: MemoryLayerKey) => {
     if (saving.current) return
-    const submitted = viewRef.current.drafts[layer]
+    const { drafts, snapshots } = viewRef.current
+    const submitted = drafts[layer]
     if (layer === 'l1' && utf8ByteLength(submitted) > MEMORY_L1_MAX_BYTES) {
       commit((current) => ({
         ...current,
@@ -97,7 +98,7 @@ export function useSettingsMemoryEditor(
     refreshSequence.current += 1
     commit((current) => ({ ...current, savingLayer: layer, loading: false, error: '', success: '' }))
     try {
-      const saved = await port.save(layer, submitted)
+      const saved = await port.save(layer, submitted, snapshots[layer])
       commit((current) => ({
         ...current,
         drafts: current.drafts[layer] === submitted
