@@ -91,6 +91,16 @@ async fn invite_and_link_credentials_are_isolated_single_use_and_revocable() {
             .unwrap()["status"],
         "cancelled"
     );
+    let routed = json!({"target":{"environment_id":id,"agent":"pi"},"task":"Approved repeatable task","request_id":"routed"});
+    let review = dispatch(&source_user, "delegate_task", &routed)
+        .await
+        .unwrap();
+    assert_eq!(review["status"], "awaiting_approval");
+    let mut changed = routed;
+    changed["target"]["agent"] = json!("codex");
+    assert!(dispatch(&source_user, "delegate_task", &changed)
+        .await
+        .is_err());
     let changed_title=dispatch(&source_user,"delegate_task",&json!({"target":{"environment_id":id},"task":"Approved repeatable task","title":"Other user supplied context"})).await.unwrap();
     assert_eq!(changed_title["status"], "awaiting_approval");
     let receipt = dispatch(&source_user, "delegate_task", &args)
@@ -324,6 +334,46 @@ fn chat_mcp_delegates_across_two_listeners_with_target_approval() {
             .await
             .unwrap();
             let env = uuid(&linked["linked"]).unwrap();
+            let remote_project = "proj_peer_checkout";
+            crate::chat::storage::create_project(
+                app,
+                crate::chat::ChatProject {
+                    id: remote_project.into(),
+                    name: "Remote checkout".into(),
+                    root_path: Some(dir.join("workspace").to_string_lossy().into_owned()),
+                    description: None,
+                    color: None,
+                    created_at: 0,
+                    updated_at: 0,
+                },
+            )
+            .unwrap();
+            let catalog = mcp_successful(
+                &client,
+                &lease,
+                "orchestrator_capabilities",
+                json!({"environment_id":env,"search":"codex"}),
+            )
+            .await;
+            assert!(catalog["agents"].is_array());
+            let projects = mcp_successful(
+                &client,
+                &lease,
+                "kivio_project_list",
+                json!({"environment_id":env,"limit":1}),
+            )
+            .await;
+            assert!(projects["projects"].is_array());
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &separate_source,
+                    "kivio_project_list",
+                    json!({"environment_id":env})
+                )
+                .await["isError"],
+                true
+            );
             assert_eq!(
                 mcp_successful(&client, &lease, LIST, json!({})).await["environments"][0]["status"],
                 "online"
@@ -332,7 +382,7 @@ fn chat_mcp_delegates_across_two_listeners_with_target_approval() {
                 mcp_successful(&client, &separate_source, LIST, json!({})).await["environments"],
                 json!([])
             );
-            let receipt=mcp_successful(&client,&lease,"delegate_task",json!({"target":{"environment_id":env},"task":"Target-only test prompt","request_id":"test-job"})).await;
+            let receipt=mcp_successful(&client,&lease,"delegate_task",json!({"target":{"environment_id":env,"agent":"grok","project_id":remote_project},"task":"Target-only test prompt","request_id":"test-job"})).await;
             assert_eq!(receipt["status"], "awaiting_approval");
             let follow = json!({"task_id":receipt["id"]});
             assert_eq!(
@@ -351,6 +401,12 @@ fn chat_mcp_delegates_across_two_listeners_with_target_approval() {
                 receiving.peers.host.views().await[0]["tasks"][0]["text"],
                 "Target-only test prompt"
             );
+            let preview = receiving.peers.host.views().await;
+            assert_eq!(
+                preview[0]["tasks"][0]["execution"]["project_id"],
+                remote_project
+            );
+            assert_eq!(preview[0]["tasks"][0]["execution"]["agent"], "grok");
             receiving.peers.host.decide(env, task, true).await.unwrap();
             let child = json!({"thread_id":receipt["thread_id"],"timeout_ms":10_000});
             let finished = mcp_successful(&client, &lease, "kivio_thread_wait", child).await;

@@ -165,11 +165,14 @@ pub(crate) trait Backend: Clone + Send + Sync + 'static {
     fn revoke(&self) {}
 
     fn working(&self, _count: usize) {}
+    #[cfg(test)]
+    fn record_wire_call(&self, _name: &str) {}
 }
 
 struct Control {
     negotiated: Option<&'static str>,
     initialized: bool,
+    discovered: Option<std::collections::BTreeSet<String>>,
     calls: HashMap<String, Option<oneshot::Sender<()>>>,
 }
 
@@ -271,6 +274,7 @@ impl<B: Backend> Server<B> {
                 control: Mutex::new(Control {
                     negotiated: None,
                     initialized: false,
+                    discovered: None,
                     calls: HashMap::new(),
                 }),
                 shutdown,
@@ -392,7 +396,27 @@ impl AppBackend {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestWireCalls(pub parking_lot::Mutex<Vec<(String, String)>>);
+
 impl Backend for AppBackend {
+    #[cfg(test)]
+    fn record_wire_call(&self, name: &str) {
+        if let Self::Chat {
+            app,
+            conversation_id,
+            ..
+        } = self
+        {
+            if let Some(calls) = app.try_state::<TestWireCalls>() {
+                calls
+                    .0
+                    .lock()
+                    .push((conversation_id.clone(), name.to_owned()));
+            }
+        }
+    }
     fn scope(&self) -> ToolScope {
         match self {
             Self::Voice { .. } => ToolScope::Voice,
@@ -446,8 +470,8 @@ impl Backend for AppBackend {
                     writable,
                 )
                 .filter(|_| readable)
-                .map(|definition| peers::include_remote_delegation(definition, can_link, chat_client))
                 .chain(workspace::definitions(writable).filter(|_| readable))
+                .map(|definition| peers::include_peer_targets(definition, can_link, chat_client))
                 .chain(developer::definitions(writable, can_link).filter(|_| readable))
                 .chain(
                     client::ClientTool::definitions(
@@ -1007,6 +1031,10 @@ fn authorize<B>(
 }
 
 pub(crate) fn accepts_json(headers: &HeaderMap) -> bool {
+    accepts_media(headers, "application/json", "application/*")
+}
+
+fn accepts_media(headers: &HeaderMap, expected: &str, wildcard: &str) -> bool {
     let all = headers.get_all(header::ACCEPT);
     if all.iter().next().is_none() {
         return true;
@@ -1019,9 +1047,9 @@ pub(crate) fn accepts_json(headers: &HeaderMap) -> bool {
     {
         let mut parts = item.split(';');
         let media = parts.next().unwrap_or("").trim();
-        let specificity = if media.eq_ignore_ascii_case("application/json") {
+        let specificity = if media.eq_ignore_ascii_case(expected) {
             2
-        } else if media.eq_ignore_ascii_case("application/*") {
+        } else if media.eq_ignore_ascii_case(wildcard) {
             1
         } else if media == "*/*" {
             0
@@ -1136,6 +1164,7 @@ async fn handle_request<B: Backend>(
     if !accepts_json(request.headers()) {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     }
+    let accepts_events = accepts_media(request.headers(), "text/event-stream", "text/*");
     let bytes = tokio::select! {
         biased;
         _ = stopped(state.shutdown.subscribe()) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -1241,6 +1270,11 @@ async fn handle_request<B: Backend>(
                 .copied()
                 .find(|supported| Some(*supported) == version)
                 .unwrap_or("2025-11-25");
+            let dynamic = accepts_events
+                && matches!(session.scope, ToolScope::Chat)
+                && capabilities
+                    .and_then(|caps| caps.pointer("/experimental/kivio.dynamicToolList"))
+                    .is_some_and(Value::is_object);
             {
                 let mut control = session
                     .control
@@ -1248,12 +1282,13 @@ async fn handle_request<B: Backend>(
                     .unwrap_or_else(|error| error.into_inner());
                 control.negotiated = Some(version);
                 control.initialized = false;
+                control.discovered = dynamic.then(Default::default);
             }
             rpc_result(
                 id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": false}},
+                    "capabilities": {"tools": {"listChanged": dynamic}},
                     "serverInfo": server_info(version),
                 }),
             )
@@ -1272,7 +1307,15 @@ async fn handle_request<B: Backend>(
                 if params.and_then(|params| params.get("cursor")).is_some() {
                     return rpc_error(StatusCode::OK, id, -32602, "Invalid cursor");
                 }
-                return rpc_result(id, json!({"tools": session.catalog.listed(session.scope)}));
+                let control = session
+                    .control
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut listed = session.catalog.listed(session.scope);
+                if let Some(names) = &control.discovered {
+                    listed.extend(session.catalog.discovered_tools(names));
+                }
+                return rpc_result(id, json!({"tools": listed}));
             }
             let Some(name) = params
                 .and_then(|params| params.get("name"))
@@ -1312,9 +1355,23 @@ async fn handle_request<B: Backend>(
                 key,
                 _permit: permit,
             };
+            #[cfg(test)]
+            session.backend.record_wire_call(name);
             let run = async {
                 match call {
-                    CatalogCall::Search(query) => Ok(session.catalog.search(query)),
+                    CatalogCall::Search(query) => {
+                        let dynamic = session
+                            .control
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .discovered
+                            .is_some();
+                        Ok(if dynamic {
+                            session.catalog.dynamic_search(query)
+                        } else {
+                            session.catalog.search(query)
+                        })
+                    }
                     CatalogCall::Names(query) => Ok(session.catalog.names(query)),
                     CatalogCall::Invoke { name, arguments } => {
                         session.backend.call(name, arguments).await
@@ -1349,6 +1406,34 @@ async fn handle_request<B: Backend>(
             let mut result = json!({"content": content, "isError": is_error});
             if let Some(structured) = output.structured {
                 result["structuredContent"] = structured;
+            }
+            if matches!(call, CatalogCall::Search(_)) && !is_error {
+                let mut control = session
+                    .control
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(loaded) = &mut control.discovered {
+                    let before = loaded.len();
+                    for tool in result
+                        .pointer("/structuredContent/tools")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(name) = tool["name"].as_str() {
+                            if !catalog::CHAT_ORCHESTRATION_TOOLS.contains(&name) {
+                                loaded.insert(name.to_owned());
+                            }
+                        }
+                    }
+                    if loaded.len() != before && accepts_events {
+                        let notice =
+                            json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"});
+                        let reply = json!({"jsonrpc":"2.0","id":id,"result":result});
+                        return ([(header::CONTENT_TYPE, "text/event-stream")],
+                            format!("event: message\ndata: {notice}\n\nevent: message\ndata: {reply}\n\n")).into_response();
+                    }
+                }
             }
             rpc_result(id, result)
         }
@@ -1555,7 +1640,7 @@ mod tests {
                 &mut input_writer,
                 json!({
                     "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
-                        "protocolVersion":"2025-11-25", "capabilities":{},
+                        "protocolVersion":"2025-11-25", "capabilities":{"experimental":{"kivio.dynamicToolList":{}}},
                         "clientInfo":{"name":"acp-stdio-test", "version":"1"}
                     }
                 }),
@@ -1573,7 +1658,7 @@ mod tests {
             .await;
             let initialized = recv(&mut replies).await;
             assert_eq!(initialized["result"]["serverInfo"]["name"], SERVER_NAME);
-            assert_eq!(initialized["result"]["capabilities"]["tools"]["listChanged"], false);
+            assert_eq!(initialized["result"]["capabilities"]["tools"]["listChanged"], true);
             let catalog = recv(&mut replies).await;
             assert_eq!(listed_names(&catalog), CHAT_TOOL_NAMES);
 
@@ -1590,12 +1675,16 @@ mod tests {
                 "params":{"name":"tool_search", "arguments":{"query":"HTML_PREVIEW"}}}),
             )
             .await;
+            assert_eq!(recv(&mut replies).await["method"], "notifications/tools/list_changed");
             let search = recv(&mut replies).await;
             assert_eq!(search["id"], "search");
             let discovery = &search["result"]["structuredContent"];
             let tool = &discovery["tools"][0];
             assert_eq!(tool["name"], "html_preview");
-            assert_eq!(tool["inputSchema"]["required"], json!(["html"]));
+            assert!(tool.get("inputSchema").is_none());
+            send(&mut input_writer,json!({"jsonrpc":"2.0","id":"refreshed","method":"tools/list"})).await;
+            let refreshed=recv(&mut replies).await;
+            assert_eq!(refreshed["result"]["tools"].as_array().unwrap().last().unwrap()["inputSchema"]["required"],json!(["html"]));
             assert_eq!(
                 serde_json::from_str::<Value>(search["result"]["content"][0]["text"].as_str().unwrap()).unwrap(),
                 *discovery
@@ -1767,16 +1856,16 @@ mod tests {
                         const search = await tools.get('mcp__Kivio-server__tool_search').execute('search', { query: 'preview screenshot' });
                         const [tool] = JSON.parse(search.content[0].text).tools;
                         assert.equal(tool.name, 'html_preview');
-                        assert.deepEqual(tool.inputSchema.required, ['html']);
-                        const preview = await tools.get('mcp__Kivio-server__tool_call').execute('preview', {
-                          name: tool.name, arguments: { html: '<p>preview</p>' },
-                        });
+                        assert.equal(tool.inputSchema, undefined);
+                        assert.deepEqual(tools.get('mcp__Kivio-server__html_preview').parameters.required, ['html']);
+                        const preview = await tools.get('mcp__Kivio-server__html_preview').execute('preview', { html: '<p>preview</p>' });
+                        await tools.get('mcp__Kivio-server__tool_search').execute('again', { query: 'html_preview' });
                         assert.equal(preview.content[0].text, process.env.KIVIO_TEST_CONVERSATION);
                         assert.equal(preview.content[1].type, 'image');
                         assert.equal(preview.content[1].data, 'aGVsbG8=');
                         const render = await tools.get('mcp__Kivio-server__html_render').execute('render', {});
                         assert.equal(render.structuredContent.structuredContent.type, 'html_render');
-                        assert.equal(listRequests, 1);
+                        assert.equal(listRequests, 2);
                     "#])
                     .env("KIVIO_TEST_EXTENSION", extension.path())
                     .env("KIVIO_TEST_CONVERSATION", conversation)

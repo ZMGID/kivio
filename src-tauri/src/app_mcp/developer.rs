@@ -8,7 +8,7 @@ use super::ToolOutput;
 use crate::{
     chat::{
         orchestration::{approve, approve_once, workspace_source},
-        storage::resolve_conversation_project,
+        storage::{self, resolve_conversation_project},
     },
     external_agents::{spawn::AgentChild, workspace::resolve_loaded_cwd},
 };
@@ -32,8 +32,8 @@ macro_rules! developer_tools {
 }
 
 developer_tools! {
-    Issues => ("list_issues", false, "List issues in the current workspace's GitHub repository."),
-    Issue => ("read_issue", false, "Read a GitHub issue by key or URL, including recent comments."),
+    Issues => ("list_issues", false, "List GitHub issues in this workspace or the registered project selected by projectId."),
+    Issue => ("read_issue", false, "Read a GitHub issue by key and optional projectId, or by URL from a registered repository, including recent comments."),
     IssueCreate => ("create_issue", true, "Create an issue in the current workspace's GitHub repository."),
     IssueComment => ("comment_on_issue", true, "Post a GitHub issue comment."),
     IssueState => ("set_issue_state", true, "Close or reopen a GitHub issue."),
@@ -107,8 +107,45 @@ impl DeveloperTool {
             arguments,
         )?;
         let thread = workspace_source(app, conversation_id, grant, write)?;
-        let cwd = resolve_loaded_cwd(app, &thread)?;
-        let project = resolve_conversation_project(app, &thread)?;
+        let source_cwd = resolve_loaded_cwd(app, &thread)?;
+        let mut cwd = source_cwd.clone();
+        let mut project = resolve_conversation_project(app, &thread)?;
+        let source_project_id = project.as_ref().map(|p| p.id.clone());
+        let issue_target = matches!(
+            self,
+            Self::Issues | Self::Issue | Self::IssueCreate | Self::IssueComment | Self::IssueState
+        );
+        if issue_target {
+            if let Some(id) = arguments["projectId"].as_str() {
+                if project.as_ref().is_none_or(|p| p.id != id) {
+                    let target = storage::find_project_by_id(app, id)?;
+                    cwd = crate::external_agents::workspace::project_cli_root(target.clone())?;
+                    project = Some(target);
+                }
+            } else if self == Self::Issue {
+                if let Some(url) = arguments["url"].as_str() {
+                    let slug = github::issue_url_slug(url)?;
+                    if !github::origin_matches(&cwd, &slug).await {
+                        let mut found = None;
+                        for target in storage::load_project_index(app)?.projects {
+                            let Ok(root) =
+                                crate::external_agents::workspace::project_cli_root(target.clone())
+                            else {
+                                continue;
+                            };
+                            if github::origin_matches(&root, &slug).await {
+                                found = Some((root, target));
+                                break;
+                            }
+                        }
+                        let (root, target) =
+                            found.ok_or("No registered project matches this GitHub issue URL")?;
+                        cwd = root;
+                        project = Some(target);
+                    }
+                }
+            }
+        }
         let state_dir = state_directory(app)?;
         let context = Context {
             cwd: &cwd,
@@ -134,6 +171,9 @@ impl DeveloperTool {
                 details["hostId"] = json!("local");
             }
             details["cwd"] = json!(cwd);
+            if context.project_id != source_project_id.as_deref() {
+                details["project_id"] = json!(context.project_id);
+            }
             if matches!(
                 self,
                 Self::IssueLink
@@ -148,8 +188,17 @@ impl DeveloperTool {
                 approve_once(app, conversation_id, name, &details).await?;
             }
             let current = workspace_source(app, conversation_id, grant, true)?;
-            if resolve_loaded_cwd(app, &current)? != cwd {
+            if resolve_loaded_cwd(app, &current)? != source_cwd {
                 return Err("The conversation's working directory changed during approval".into());
+            }
+            if context.project_id != source_project_id.as_deref() {
+                let target = storage::find_project_by_id(
+                    app,
+                    context.project_id.ok_or("Missing target project")?,
+                )?;
+                if crate::external_agents::workspace::project_cli_root(target)? != cwd {
+                    return Err("The target project changed during approval".into());
+                }
             }
             if let Some(repo) = &repo {
                 if github::Repository::resolve(&cwd).await? != *repo {

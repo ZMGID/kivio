@@ -50,6 +50,7 @@ pub(crate) struct Capture {
     pub(crate) captured_height: u32,
     pub(crate) console: Vec<ConsoleMessage>,
     pub(crate) observations: Vec<String>,
+    pub(crate) accessibility_tree: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -114,18 +115,8 @@ impl PreviewStep {
             .validate()?;
         }
         if let Self::Press { selector, key } = self {
-            let selector = json!(selector);
-            let focus=format!("(()=>{{const el=document.querySelector({selector});if(!el) return false;el.focus();return true}})()");
-            let result = cdp
-                .call(
-                    "Runtime.evaluate",
-                    json!({"expression":focus,"returnByValue":true}),
-                    true,
-                )
+            cdp.element_step(json!({"action":"focus","selector":selector}))
                 .await?;
-            if result["result"]["value"] != true {
-                return Err("No matching focus target".into());
-            }
             let code = match key.as_str() {
                 "Enter" => 13,
                 "Tab" => 9,
@@ -160,8 +151,9 @@ impl PreviewStep {
                 format!("(async () => {{ const v=await ({expression}); return (typeof v === 'string' ? v : JSON.stringify(v) ?? 'null').slice(0,16384) }})()")
             }
             step => {
-                let args = serde_json::to_string(step).map_err(|error| error.to_string())?;
-                format!("({})({args})", include_str!("preview_step.js"))
+                return cdp
+                    .element_step(serde_json::to_value(step).map_err(|e| e.to_string())?)
+                    .await
             }
         };
         let result = cdp
@@ -755,6 +747,7 @@ pub(super) struct Cdp<R, W> {
     reader: BufReader<R>,
     writer: W,
     next_id: u64,
+    element_refs: HashMap<String, i64>,
     session: Option<String>,
     body: Option<String>,
     fulfill_id: Option<u64>,
@@ -766,6 +759,113 @@ pub(super) struct Cdp<R, W> {
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
+    pub(super) async fn accessibility_snapshot(&mut self) -> Result<Value, String> {
+        self.element_refs.clear();
+        let frame_tree = self.call("Page.getFrameTree", json!({}), true).await?;
+        let mut frames = vec![&frame_tree["frameTree"]];
+        let mut entries = Vec::new();
+        let generation = uuid::Uuid::new_v4().simple();
+        while let Some(frame) = frames.pop() {
+            if let Some(children) = frame["childFrames"].as_array() {
+                frames.extend(children.iter().rev());
+            }
+            let Some(frame_id) = frame["frame"]["id"].as_str() else {
+                continue;
+            };
+            let tree = self
+                .call(
+                    "Accessibility.getFullAXTree",
+                    json!({"frameId":frame_id}),
+                    true,
+                )
+                .await?;
+            for node in tree["nodes"].as_array().into_iter().flatten() {
+                if node["ignored"] == true {
+                    continue;
+                }
+                let role = node["role"]["value"].as_str().unwrap_or("");
+                if role == "InlineTextBox" {
+                    continue;
+                }
+                let name: String = node["name"]["value"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(180)
+                    .collect();
+                if role == "generic" && name.is_empty() {
+                    continue;
+                }
+                let mut entry = json!({"frame":frame_id,"id":node["nodeId"],"parent":node["parentId"],"role":role,"name":name});
+                if let Some(backend) = node["backendDOMNodeId"].as_i64() {
+                    let reference = format!("aria-ref={generation}-{}", entries.len());
+                    self.element_refs.insert(reference.clone(), backend);
+                    entry["ref"] = json!(reference);
+                }
+                entries.push(entry);
+                if entries.len() == 128 {
+                    return Ok(json!({"nodes":entries,"truncated":true}));
+                }
+            }
+        }
+        Ok(json!({"nodes":entries,"truncated":false}))
+    }
+
+    async fn element_step(&mut self, step: Value) -> Result<String, String> {
+        let mut handles = Vec::new();
+        let mut receiver = None;
+        for key in ["selector", "target"] {
+            let Some(reference) = step[key].as_str().filter(|s| s.starts_with("aria-ref=")) else {
+                handles.push(json!({"value":null}));
+                continue;
+            };
+            let backend = self
+                .element_refs
+                .get(reference)
+                .copied()
+                .ok_or("Stale accessibility reference; take a new snapshot")?;
+            let resolved = self
+                .call(
+                    "DOM.resolveNode",
+                    json!({"backendNodeId":backend,"objectGroup":"kivio-preview-step"}),
+                    true,
+                )
+                .await?;
+            let object = resolved["object"]["objectId"]
+                .as_str()
+                .ok_or("The referenced element is unavailable")?
+                .to_owned();
+            receiver = Some(object.clone());
+            handles.push(json!({"objectId":object}));
+        }
+        let script = include_str!("preview_step.js");
+        let result = if let Some(object) = receiver {
+            let response = self.call("Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":script,
+                "arguments":[{"value":step},handles[0],handles[1]],"awaitPromise":true,"returnByValue":true}),true).await;
+            self.call(
+                "Runtime.releaseObjectGroup",
+                json!({"objectGroup":"kivio-preview-step"}),
+                true,
+            )
+            .await?;
+            response?
+        } else {
+            self.call("Runtime.evaluate",json!({"expression":format!("({script})({step})"),"awaitPromise":true,"returnByValue":true}),true).await?
+        };
+        if let Some(error) = result.get("exceptionDetails") {
+            return Err(error["exception"]["description"]
+                .as_str()
+                .unwrap_or("Preview action failed")
+                .chars()
+                .take(1024)
+                .collect());
+        }
+        result["result"]["value"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "Browser returned no observation".into())
+    }
+
     async fn send(&mut self, method: &str, params: Value, session: bool) -> Result<u64, String> {
         self.next_id += 1;
         let id = self.next_id;
@@ -867,6 +967,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
                     )
                     .await?;
                 }
+            } else if matches!(method, "Page.frameNavigated" | "Page.frameDetached") {
+                self.element_refs.clear();
             } else if method == "Page.javascriptDialogOpening" {
                 let (accept, text) = self.next_dialog.take().unwrap_or_default();
                 self.send(
@@ -889,6 +991,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
     }
 
     pub(super) async fn navigate_html(&mut self, html: &str) -> Result<(), String> {
+        self.element_refs.clear();
         self.development_origin = None;
         self.body = Some(STANDARD.encode(html));
         self.call(
@@ -900,6 +1003,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
         load_page(self, PAGE_URL).await
     }
     pub(super) async fn navigate_development_url(&mut self, url: &url::Url) -> Result<(), String> {
+        self.element_refs.clear();
         self.development_origin = Some(url.origin());
         self.body = None;
         self.call(
@@ -946,6 +1050,7 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         reader: BufReader::new(reader),
         writer,
         next_id: 0,
+        element_refs: HashMap::new(),
         session: None,
         body: Some(STANDARD.encode(html)),
         fulfill_id: None,
@@ -1103,6 +1208,7 @@ pub(super) async fn capture_page<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         captured_height,
         console: std::mem::take(&mut cdp.console),
         observations,
+        accessibility_tree: None,
     })
 }
 
@@ -1525,6 +1631,7 @@ mod tests {
             reader: BufReader::new(reader),
             writer,
             next_id: 0,
+            element_refs: HashMap::new(),
             session: None,
             body: None,
             fulfill_id: None,
@@ -1651,6 +1758,7 @@ mod tests {
             reader: BufReader::new(reader),
             writer,
             next_id: 0,
+            element_refs: HashMap::new(),
             session: None,
             body: None,
             fulfill_id: None,

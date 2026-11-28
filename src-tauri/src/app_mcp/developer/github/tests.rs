@@ -57,6 +57,89 @@ impl Fixture {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn registered_issue_project_is_resolved_by_id_or_url_over_mcp() {
+    use crate::app_mcp::{issue_chat_credential, ChatMcpClient};
+    use crate::chat::{
+        orchestration_queue::OrchestrationQueue, repository::repository, storage, ChatProject,
+    };
+    use crate::external_agents::run::regression_tests::{
+        conversation, isolated_peer_test, mcp_call, mcp_initialize, mcp_successful, with_acp_peer,
+    };
+    use tauri::Manager;
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("issue-project", |app, dir| {
+        let fixture = Fixture::new();
+        let root = fixture.directory.path();
+        std::fs::copy(&fixture.repository.gh, root.join("gh.exe")).unwrap();
+        let mut paths = vec![root.to_path_buf()];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/owner/project.git",
+            ],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let project_id = "proj_github";
+        storage::create_project(
+            app,
+            ChatProject {
+                id: project_id.into(),
+                name: "GitHub".into(),
+                root_path: Some(root.to_string_lossy().into_owned()),
+                description: None,
+                color: None,
+                created_at: 0,
+                updated_at: 0,
+            },
+        )
+        .unwrap();
+        app.manage(OrchestrationQueue::load(&dir.join("queue")).unwrap());
+        tauri::async_runtime::block_on(async {
+            let id = "conv_github_reader";
+            let mut parent = conversation(id);
+            parent.external_cwd = Some(dir.join("workspace").to_string_lossy().into_owned());
+            repository(app).create(app, parent).await.unwrap();
+            let cred = issue_chat_credential(app, id, ChatMcpClient::Standard)
+                .await
+                .unwrap();
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            mcp_initialize(&http, &cred).await;
+            for args in [
+                json!({"projectId":project_id,"key":"7"}),
+                json!({"url":"https://github.com/owner/project/issues/7"}),
+            ] {
+                let result = mcp_successful(&http, &cred, "read_issue", args).await;
+                assert_eq!(result["comments"][0]["body"], "Latest feedback");
+            }
+            assert_eq!(
+                mcp_call(
+                    &http,
+                    &cred,
+                    "read_issue",
+                    json!({"url":"https://github.com/other/project/issues/7"})
+                )
+                .await["isError"],
+                true
+            );
+        });
+    });
+}
+
 #[tokio::test]
 async fn issues_serialize_writes_and_keep_idempotent_thread_links() {
     let fixture = Fixture::new();

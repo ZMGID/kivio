@@ -18,11 +18,13 @@ describe('Linked environments settings', () => {
     vi.mocked(peerSettingsApi.list).mockResolvedValue({
       requests: [{ id: 'request', hint: 'Build machine', thread: 'source' }],
       incoming: [{ id: 'link', name: 'Build workspace', paired: true, repeatable_task: null,
-        tasks: [{ id: 'task', title: 'Review source', text: 'Read the release metadata.', output_schema: { type: 'string' } }] }],
+        tasks: [{ id: 'task', title: 'Review source', text: 'Read the release metadata.', route: { agent: 'pi', project_id: 'release-project' }, output_schema: { type: 'string' } }] }],
     })
     render(<LinkedEnvironments zh={false} />)
     fireEvent.click(screen.getByRole('button', { name: 'Manage links' }))
     expect(await screen.findByText('Read the release metadata.')).toBeVisible()
+    expect(screen.getByText('pi')).toBeVisible()
+    expect(screen.getByText('release-project')).toBeVisible()
     expect(screen.getByText('Requested JSON result schema')).toBeVisible()
     expect(peerSettingsApi.decide).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: 'Approve and run' }))

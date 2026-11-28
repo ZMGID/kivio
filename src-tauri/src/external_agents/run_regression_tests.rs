@@ -703,6 +703,22 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
             )
             .await;
             assert_eq!(older["messages"][0]["text"], "first ordered marker");
+            let first = mcp_successful(
+                &client,
+                &owner,
+                "kivio_thread_read",
+                json!({"thread_id":thread,"after_id":"","limit":1,"view":"activity"}),
+            )
+            .await;
+            assert_eq!(first["messages"][0]["text"], "second edited marker");
+            let next = mcp_successful(
+                &client,
+                &owner,
+                "kivio_thread_read",
+                json!({"thread_id":thread,"after_id":first["next_after_id"],"limit":1}),
+            )
+            .await;
+            assert_ne!(first["messages"][0]["id"], next["messages"][0]["id"]);
 
             let parent_busy =
                 crate::chat::commands::ChatSendReservation::try_acquire(&state, OWNER).unwrap();

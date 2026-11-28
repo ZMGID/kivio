@@ -244,14 +244,14 @@ impl Tool {
             .map(Self::definition)
     }
 
-    fn definition(self) -> Value {
+    pub(crate) fn definition(self) -> Value {
         let string = || json!({"type":"string", "minLength":1});
         let page_size = || json!({"type":"integer","minimum":1,"maximum":20});
         let (description, mut properties, required) = match self {
             Self::Capabilities => ("List available local agents, configured models, delegation depth and the current credential scope. Use search to filter agents and models.", json!({"search":string()}),json!([])),
             Self::CreateThreads => ("Create up to 20 threads. Each item takes a title, optional agent and optional prompt. A prompt starts a queued turn. Keep request_id to resume the same batch and recover each result.",json!({"threads":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"title":string(),"prompt":string(),"agent":string(),"provider_id":string(),"model":string(),"project_id":string(),"workspace_strategy":workspace::strategy_schema()},"additionalProperties":false}},"request_id":string()}),json!(["threads"])),
             Self::List => ("List accessible threads, projects, or agents. The agents view shows the native mode and whether choosing it needs confirmation.", json!({"limit":page_size(),"offset":{"type":"integer","minimum":0},"view":{"type":"string","enum":["threads","projects","agents"]},"project_id":string()}), json!([])),
-            Self::Read => ("Read thread messages in chronological order. Page backwards using before_id. For longer text, supply item_id and text_offset in characters.", json!({"thread_id":string(),"limit":page_size(),"before_id":string(),"item_id":string(),"text_offset":{"type":"integer","minimum":0},"view":{"enum":["messages","activity"]}}), json!([])),
+            Self::Read => ("Read thread messages in chronological order. Page backwards using before_id, or forwards using after_id (empty string starts at the beginning). Activity includes tool outcomes, public question answers and attachment metadata. Read more tools for an item using item_id and tool_offset=next_tool_offset. For longer text, supply item_id and text_offset in characters.", json!({"thread_id":string(),"limit":page_size(),"before_id":string(),"after_id":{"type":"string"},"item_id":string(),"text_offset":{"type":"integer","minimum":0},"tool_offset":{"type":"integer","minimum":0},"view":{"enum":["messages","activity"]}}), json!([])),
             Self::Search => ("Find accessible threads by title or message text. Continue using next_offset.", json!({"query":{"type":"string","minLength":1,"maxLength":256},"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["query"])),
             Self::Update => ("Rename a thread or regenerate its title from the first turn.", json!({"thread_id":string(),"action":{"enum":["rename","regenerate_title"]},"title":{"type":"string","minLength":1,"maxLength":200}}), json!(["action"])),
             Self::Organize => ("Pin, archive, snooze, settle, or mark a thread unread. snooze needs an RFC 3339 snoozed_until. Settling a running thread takes effect only when its turn succeeds with no queued work.", json!({"thread_id":string(),"action":{"enum":["pin","unpin","archive","unarchive","snooze","unsnooze","settle","unsettle","mark_unread","mark_read"]},"snoozed_until":string()}), json!(["action"])),
@@ -293,7 +293,7 @@ impl Tool {
         caller: Caller<'_>,
         arguments: Value,
     ) -> Result<Value, String> {
-        self.call_inner(app, caller, arguments, false).await
+        self.call_inner(app, caller, arguments, None).await
     }
 
     pub(crate) async fn call_approved_peer_task(
@@ -302,6 +302,7 @@ impl Tool {
         source: &str,
         grant: &str,
         arguments: Value,
+        review: &PeerApproval,
     ) -> Result<Value, String> {
         if !matches!(self, Self::Delegate | Self::TaskStatus | Self::TaskCancel) {
             return Err("Unsupported peer task operation".into());
@@ -314,7 +315,7 @@ impl Tool {
                 grant: Some(grant),
             },
             arguments,
-            true,
+            Some(review),
         )
         .await
     }
@@ -324,7 +325,7 @@ impl Tool {
         app: &AppHandle,
         caller: Caller<'_>,
         arguments: Value,
-        approved_peer_task: bool,
+        approved_peer_task: Option<&PeerApproval>,
     ) -> Result<Value, String> {
         let wait = matches!(self, Self::Delegate) && arguments["mode"] == "wait";
         if matches!(self, Self::Delegate) && !wait && arguments.get("timeout_ms").is_some() {
@@ -371,7 +372,7 @@ impl Tool {
         app: &AppHandle,
         caller: Caller<'_>,
         arguments: Value,
-        approved_peer_task: bool,
+        approved_peer_task: Option<&PeerApproval>,
     ) -> Result<Value, String> {
         let queue = app
             .try_state::<OrchestrationQueue>()
@@ -447,7 +448,15 @@ impl Tool {
                         if !external_agent_available(route.def, true).await {
                             return Err(format!("External CLI agent is unavailable: {agent}"));
                         }
-                        if route.requires_confirmation {
+                        if let Some(review) = approved_peer_task {
+                            let stamp = delegation_context(app, &thread, route)?;
+                            if review.runtime.as_ref() != Some(&stamp) {
+                                return Err("The reviewed remote runtime changed".into());
+                            }
+                            if route.requires_confirmation {
+                                confirmed_route = Some(stamp);
+                            }
+                        } else if route.requires_confirmation {
                             let stamp = delegation_context(app, &thread, route)?;
                             let mut details = approval_arguments.clone();
                             details["agent"] = json!(route.def.name);
@@ -485,17 +494,25 @@ impl Tool {
                     )
                     .await?
                     {
-                        approve_once(
-                            app,
-                            source,
-                            self.name(),
-                            &proposed.approval(approval_arguments),
-                        )
-                        .await?;
+                        if let Some(review) = approved_peer_task {
+                            if review.workspace.as_ref() != Some(&proposed) {
+                                return Err("The reviewed remote workspace changed".into());
+                            }
+                        } else {
+                            approve_once(
+                                app,
+                                source,
+                                self.name(),
+                                &proposed.approval(approval_arguments),
+                            )
+                            .await?;
+                        }
                         confirmed_workspace = Some(proposed);
                     }
                 }
-                if confirmed_route.is_none() && confirmed_workspace.is_none() && !approved_peer_task
+                if confirmed_route.is_none()
+                    && confirmed_workspace.is_none()
+                    && approved_peer_task.is_none()
                 {
                     approve(app, source, self.name(), approval_arguments).await?;
                 }
@@ -872,8 +889,10 @@ struct Read {
     thread_id: Option<String>,
     limit: Option<usize>,
     before_id: Option<String>,
+    after_id: Option<String>,
     item_id: Option<String>,
     text_offset: Option<usize>,
+    tool_offset: Option<usize>,
     #[serde(default)]
     view: threads::ReadView,
 }
@@ -1485,6 +1504,41 @@ async fn available_agents(
 }
 
 // Bind a wider native mode to the caller, the workspace and both CLI configurations.
+#[derive(Default)]
+pub(crate) struct PeerApproval {
+    workspace: Option<workspace::LaunchWorkspace>,
+    runtime: Option<String>,
+    pub(crate) details: Value,
+}
+
+pub(crate) async fn peer_approval(
+    app: &AppHandle,
+    source: &str,
+    grant: &str,
+    agent: Option<&str>,
+    project: Option<&str>,
+) -> Result<PeerApproval, String> {
+    let thread = workspace_source(app, source, Some(grant), true)?;
+    let workspace = workspace::prepare(app, &thread, project, None).await?;
+    let mut details = match &workspace {
+        Some(workspace) => workspace.approval(&json!({})),
+        None => json!({"cwd":crate::external_agents::workspace::resolve_loaded_cwd(app,&thread)?}),
+    };
+    let mut runtime = None;
+    if let Some(agent) = agent.or(thread.agent_runtime.external_agent_id.as_deref()) {
+        let queue = app.state::<OrchestrationQueue>();
+        let route = delegated_agent(&thread, agent, &granting_callers(app, &queue, &thread)?)?;
+        details["agent"] = json!(route.def.id);
+        details["sandbox"] = json!(route.sandbox);
+        runtime = Some(delegation_context(app, &thread, route)?);
+    }
+    Ok(PeerApproval {
+        workspace,
+        runtime,
+        details,
+    })
+}
+
 fn delegation_context(
     app: &AppHandle,
     caller: &Conversation,

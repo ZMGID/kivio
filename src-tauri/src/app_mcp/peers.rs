@@ -52,11 +52,13 @@ impl Connection {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(if matches!(action, Action::Wait { .. }) {
-                Duration::from_secs(65)
-            } else {
-                Duration::from_secs(15)
-            })
+            .timeout(
+                if matches!(action, Action::Wait { .. } | Action::Catalog { .. }) {
+                    Duration::from_secs(65)
+                } else {
+                    Duration::from_secs(15)
+                },
+            )
             .build()
             .map_err(|_| "Could not initialize the peer connection")?;
         let mut response = client
@@ -93,7 +95,13 @@ impl Connection {
 enum Action {
     Pair,
     Ping,
+    Catalog {
+        name: String,
+        arguments: Value,
+    },
     Delegate {
+        #[serde(default, skip_serializing_if = "PeerRoute::is_default")]
+        route: PeerRoute,
         task: String,
         title: Option<String>,
         request_id: Option<String>,
@@ -275,8 +283,16 @@ pub(super) fn definitions() -> impl Iterator<Item = Value> {
     ].into_iter().map(|(name,description,properties,required)| json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}))
 }
 
+fn peer_catalog(name: &str) -> bool {
+    matches!(
+        name,
+        "orchestrator_capabilities" | "kivio_project_list" | "kivio_project_read"
+    )
+}
+
 pub(super) fn handles(name: &str, args: &Value) -> bool {
     matches!(name, LIST | LINK | UNLINK)
+        || peer_catalog(name) && args.get("environment_id").is_some()
         || name == "delegate_task" && args.get("target").is_some()
         || matches!(
             name,
@@ -301,6 +317,37 @@ fn uuid(value: &Value) -> Result<Uuid, String> {
 #[serde(deny_unknown_fields)]
 struct RemoteTarget {
     environment_id: Uuid,
+    #[serde(flatten)]
+    route: PeerRoute,
+}
+
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerRoute {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+}
+impl PeerRoute {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+    fn validate(&self) -> bool {
+        [
+            &self.agent,
+            &self.model,
+            &self.provider_id,
+            &self.project_id,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|s| !s.trim().is_empty() && s.len() <= 256)
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -318,7 +365,7 @@ fn remote_delegation_schema() -> Value {
     json!({
         "type":"object","additionalProperties":false,"required":["target","task"],
         "properties":{
-            "target":{"type":"object","additionalProperties":false,"required":["environment_id"],"properties":{"environment_id":{"type":"string","format":"uuid"}}},
+            "target":{"type":"object","additionalProperties":false,"required":["environment_id"],"properties":{"environment_id":{"type":"string","format":"uuid"},"agent":{"type":"string","maxLength":256},"model":{"type":"string","maxLength":256},"provider_id":{"type":"string","maxLength":256},"project_id":{"type":"string","maxLength":256}}},
             "task":{"type":"string","minLength":1,"maxLength":16384,"description":"Task prompt, at most 16 KiB."},
             "title":{"type":"string","minLength":1,"maxLength":200},
             "request_id":{"type":"string","minLength":1,"maxLength":128},
@@ -328,11 +375,14 @@ fn remote_delegation_schema() -> Value {
     })
 }
 
-pub(super) fn include_remote_delegation(
+pub(super) fn include_peer_targets(
     mut definition: Value,
     can_link: bool,
     client: &super::ChatMcpClient,
 ) -> Value {
+    if can_link && definition["name"].as_str().is_some_and(peer_catalog) {
+        definition["inputSchema"]["properties"]["environment_id"] = json!({"type":"string","format":"uuid","description":"Query a linked environment instead of this machine."});
+    }
     if definition["name"] == "delegate_task" {
         if !can_link {
             return definition;
@@ -347,12 +397,30 @@ pub(super) fn include_remote_delegation(
             definition["inputSchema"] = json!({"type":"object","oneOf":[local,remote]});
         }
         let local_help = definition["description"].as_str().unwrap_or_default();
-        definition["description"]=json!(format!("{local_help} For a linked environment pass target.environment_id with task, optional title, request_id, wake_on_completion and output_schema. The target selects its workspace and runtime."));
+        definition["description"]=json!(format!("{local_help} For a linked environment pass target.environment_id with task, optional title, request_id, wake_on_completion and output_schema. Optional target.agent, target.provider_id, target.model and target.project_id select the remote runtime and project for review."));
     }
     definition
 }
 
 async fn dispatch(outgoing: &Outgoing, name: &str, args: &Value) -> Result<Value, String> {
+    if peer_catalog(name) {
+        let environment = uuid(&args["environment_id"])?;
+        let mut arguments = args.clone();
+        arguments
+            .as_object_mut()
+            .ok_or("Invalid catalog query")?
+            .remove("environment_id");
+        let link = outgoing.link(environment)?;
+        let result = link
+            .connection
+            .post(&Action::Catalog {
+                name: name.into(),
+                arguments,
+            })
+            .await?;
+        outgoing.link(environment)?;
+        return Ok(result);
+    }
     let (environment, action) = match name {
         "delegate_task" => {
             validate_arguments(&remote_delegation_schema(), args)?;
@@ -361,6 +429,7 @@ async fn dispatch(outgoing: &Outgoing, name: &str, args: &Value) -> Result<Value
             (
                 task.target.environment_id,
                 Action::Delegate {
+                    route: task.target.route,
                     task: task.task,
                     title: task.title,
                     request_id: task.request_id,
@@ -401,7 +470,13 @@ async fn dispatch(outgoing: &Outgoing, name: &str, args: &Value) -> Result<Value
                     if options.keys().all(|s| {
                         matches!(
                             s.as_str(),
-                            "limit" | "before_id" | "item_id" | "text_offset" | "view"
+                            "limit"
+                                | "before_id"
+                                | "after_id"
+                                | "item_id"
+                                | "tool_offset"
+                                | "text_offset"
+                                | "view"
                         )
                     }) =>
                 {

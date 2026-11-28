@@ -52,6 +52,12 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
   }
 
   const requested = snapshot.requests.find(item => item.id === requestId)
+  const targetLabels: Record<string, string> = {
+    agent: zh ? '代理' : 'Agent', model: zh ? '模型' : 'Model',
+    provider_id: zh ? '提供商' : 'Provider', project_id: zh ? '项目 ID' : 'Project ID',
+    project: zh ? '项目' : 'Project', cwd: zh ? '工作目录' : 'Working directory',
+    sandbox: zh ? '权限模式' : 'Permission mode',
+  }
   return <SettingsGroup title={zh ? '已连接的环境' : 'Linked environments'}>
     <SettingRow label={zh ? '跨设备任务' : 'Tasks between devices'} description={zh
       ? '通过已认证的本机端口转发连接另一台 Kivio，由接收方授权任务。'
@@ -62,7 +68,7 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
     </SettingRow>
     {open && <>
       <SettingRow label={zh ? '允许接收任务的对话' : 'Conversation for incoming tasks'} stack
-        description={zh ? '批准的任务继承此对话的工作区、运行时和权限。邀请五分钟有效，连接一小时有效。' : 'Approved tasks inherit this conversation’s workspace, runtime and permissions. Invitations last five minutes and links last one hour.'}>
+        description={zh ? '对方可查询本机项目和代理目录。任务默认继承此对话的工作区与运行时，指定目标的任务会单独请求批准。邀请五分钟有效，连接一小时有效。' : 'The sender can read project and agent catalogs. Tasks inherit this workspace and runtime by default. Explicit targets require review. Invitations last five minutes and links last one hour.'}>
         <div className="flex flex-wrap gap-2">
           <Select ariaLabel={zh ? '目标对话' : 'Target conversation'} value={thread} onChange={setThread}
             options={[{ value: '', label: zh ? '选择对话' : 'Choose a conversation' }, ...targets.map(t => ({ value: t.id, label: t.name }))]} />
@@ -109,8 +115,12 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
         </SettingRow>
         {link.repeatable_task && <SettingRow label={zh ? '预先授权的任务' : 'Preapproved task'} stack><pre className="custom-scrollbar max-h-64 overflow-auto whitespace-pre-wrap break-words">{link.repeatable_task}</pre></SettingRow>}
         {link.tasks.map(task => <SettingRow key={task.id} label={task.title || (zh ? '待审阅任务' : 'Task for review')} stack
-          description={zh ? '批准后在上方对话的工作区运行，并向发起方提供结果和取消权限。' : 'Approval runs this task in the workspace above and allows the sender to read its result and cancel it.'}>
+          description={zh ? '批准后按所示目标运行，发起方可读取结果或取消任务。' : 'Approval runs this task on the requested target and allows the sender to read its result or cancel it.'}>
           <pre className="custom-scrollbar max-h-64 overflow-auto whitespace-pre-wrap break-words">{task.text}</pre>
+          {(task.route || task.execution) && <dl>
+            {Object.entries({ ...task.route, ...task.execution }).filter(([, value]) => value != null).map(([key, value]) =>
+              <div key={key}><dt>{targetLabels[key] ?? key}</dt><dd>{value}</dd></div>)}
+          </dl>}
           {task.output_schema && <div>
             <p>{zh ? '要求返回的 JSON 结构' : 'Requested JSON result schema'}</p>
             <pre className="custom-scrollbar max-h-64 overflow-auto whitespace-pre-wrap break-words">{JSON.stringify(task.output_schema, null, 2)}</pre>

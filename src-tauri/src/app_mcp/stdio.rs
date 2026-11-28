@@ -118,7 +118,7 @@ impl StdioBridge {
                         calls.insert(key.clone(), abort);
                         let call = self.forward(line, Some(id.clone()));
                         pending.push(async move {
-                            (key, Abortable::new(call, registration).await.ok().flatten())
+                            (key, Abortable::new(call, registration).await.unwrap_or_default())
                         });
                         continue;
                     }
@@ -129,13 +129,13 @@ impl StdioBridge {
                     }
                     // The handshake must reach HTTP in input order. Tool calls use separate futures
                     // so cancellations can get through even when a tool is waiting for the user.
-                    if let Some(reply) = self.forward(line, id).await {
+                    for reply in self.forward(line, id).await {
                         write_response(&mut stdout, reply).await?;
                     }
                 }
                 Some((key, reply)) = pending.next(), if !pending.is_empty() => {
                     calls.remove(&key);
-                    if let Some(reply) = reply {
+                    for reply in reply {
                         write_response(&mut stdout, reply).await?;
                     }
                 }
@@ -143,7 +143,7 @@ impl StdioBridge {
         }
     }
 
-    async fn forward(&self, line: String, id: Option<Value>) -> Option<Value> {
+    async fn forward(&self, line: String, id: Option<Value>) -> Vec<Value> {
         let response = self
             .client
             .post(self.url.clone())
@@ -154,12 +154,35 @@ impl StdioBridge {
             .send()
             .await;
         let error = match response {
-            Ok(response) if response.status() == StatusCode::ACCEPTED => return None,
+            Ok(response) if response.status() == StatusCode::ACCEPTED => return Vec::new(),
             Ok(response)
                 if matches!(response.status(), StatusCode::OK | StatusCode::BAD_REQUEST) =>
             {
+                if response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with("text/event-stream"))
+                {
+                    if let Ok(body) = response.text().await {
+                        let frames: Result<Vec<Value>, _> = body
+                            .lines()
+                            .filter_map(|line| line.strip_prefix("data:"))
+                            .map(|data| serde_json::from_str(data.trim_start()))
+                            .collect();
+                        if let Ok(frames) = frames {
+                            if frames.last().and_then(|v| v.get("id")) == id.as_ref() {
+                                return frames;
+                            }
+                        }
+                    }
+                    return id
+                        .map(|id| rpc_error(id, -32000, "Invalid Kivio-server event stream"))
+                        .into_iter()
+                        .collect();
+                }
                 match response.json().await {
-                    Ok(reply) => return Some(reply),
+                    Ok(reply) => return vec![reply],
                     Err(_) => "Invalid Kivio-server response".to_owned(),
                 }
             }
@@ -167,6 +190,8 @@ impl StdioBridge {
             Err(_) => "Kivio-server connection failed".to_owned(),
         };
         id.map(|id| rpc_error(id, -32000, &error))
+            .into_iter()
+            .collect()
     }
 }
 

@@ -28,7 +28,12 @@ impl Anchor {
             Self::Fixture => "Test workspace",
         }
     }
-    async fn call(&self, tool: Tool, args: Value) -> Result<Value, String> {
+    async fn call(
+        &self,
+        tool: Tool,
+        args: Value,
+        review: &orchestration::PeerApproval,
+    ) -> Result<Value, String> {
         match self {
             Self::Conversation {
                 app, thread, grant, ..
@@ -46,7 +51,8 @@ impl Anchor {
                         )
                         .await;
                 }
-                tool.call_approved_peer_task(app, thread, grant, args).await
+                tool.call_approved_peer_task(app, thread, grant, args, review)
+                    .await
             }
             #[cfg(test)]
             Self::Fixture => Ok(match tool {
@@ -93,6 +99,8 @@ impl Link {
     }
 }
 struct Job {
+    approval: orchestration::PeerApproval,
+    route: PeerRoute,
     text: String,
     title: Option<String>,
     request: Option<String>,
@@ -191,7 +199,7 @@ impl Host {
                 .await
                 .iter()
                 .filter(|(_, j)| matches!(j.phase, Phase::Review))
-                .map(|(id, j)| json!({"id":id,"title":j.title,"text":j.text,"output_schema":j.output_schema}))
+                .map(|(id, j)| json!({"id":id,"title":j.title,"text":j.text,"output_schema":j.output_schema,"route":j.route,"execution":j.approval.details}))
                 .collect::<Vec<_>>();
             result.push(json!({"id":link.id,"name":link.anchor.name(),"paired":link.credential.lock().paired,"repeatable_task":link.repeatable_task,"tasks":tasks}));
         }
@@ -253,7 +261,43 @@ impl Host {
             Action::Pair => unreachable!(),
             Action::Ping => Ok(json!({"online":true})),
             Action::Unlink => Ok(json!({"revoked":self.revoke(link.id)})),
+            Action::Catalog { name, arguments } => match &link.anchor {
+                Anchor::Conversation {
+                    app, thread, grant, ..
+                } => {
+                    let value = if name == "orchestrator_capabilities" {
+                        let definition = Tool::Capabilities.definition();
+                        validate_arguments(&definition["inputSchema"], &arguments)?;
+                        Box::pin(Tool::Capabilities.call(
+                            app,
+                            orchestration::Caller::Chat {
+                                source: thread,
+                                grant: Some(grant),
+                            },
+                            arguments,
+                        ))
+                        .await?
+                    } else if matches!(name.as_str(), "kivio_project_list" | "kivio_project_read") {
+                        Box::pin(crate::app_mcp::workspace::call(
+                            app,
+                            thread,
+                            Some(grant),
+                            &name,
+                            arguments,
+                        ))
+                        .await
+                        .ok_or("Unknown catalog")??
+                    } else {
+                        return Err("Unknown remote catalog".into());
+                    };
+                    link.require_active()?;
+                    Ok(value)
+                }
+                #[cfg(test)]
+                Anchor::Fixture => Err("No fixture catalog".into()),
+            },
             Action::Delegate {
+                route,
                 task,
                 title,
                 request_id,
@@ -264,7 +308,8 @@ impl Host {
                     ..Default::default()
                 }
                 .validate()?;
-                if task.trim().is_empty()
+                if !route.validate()
+                    || task.trim().is_empty()
                     || task.len() > 16 * 1024
                     || title
                         .as_ref()
@@ -279,7 +324,8 @@ impl Host {
                 link.require_active()?;
                 if request_id.is_some() {
                     if let Some((id, job)) = tasks.iter().find(|(_, j)| j.request == request_id) {
-                        if job.text != task
+                        if job.route != route
+                            || job.text != task
                             || job.title != title
                             || job.output_schema != output_schema
                         {
@@ -292,7 +338,26 @@ impl Host {
                     return Err("Task capacity reached for this link".into());
                 }
                 let id = Uuid::new_v4();
+                let approval = match &link.anchor {
+                    Anchor::Conversation {
+                        app, thread, grant, ..
+                    } => {
+                        orchestration::peer_approval(
+                            app,
+                            thread,
+                            grant,
+                            route.agent.as_deref(),
+                            route.project_id.as_deref(),
+                        )
+                        .await?
+                    }
+                    #[cfg(test)]
+                    Anchor::Fixture => Default::default(),
+                };
+                link.require_active()?;
                 let job = tasks.entry(id).or_insert(Job {
+                    approval,
+                    route,
                     text: task,
                     title,
                     request: request_id,
@@ -300,6 +365,7 @@ impl Host {
                     phase: Phase::Review,
                 });
                 if link.repeatable_task.as_deref() == Some(job.text.as_str())
+                    && job.route.is_default()
                     && job.title.is_none()
                     && job.output_schema.is_none()
                 {
@@ -331,7 +397,13 @@ impl Host {
                             if !options.keys().all(|s| {
                                 matches!(
                                     s.as_str(),
-                                    "limit" | "before_id" | "item_id" | "text_offset" | "view"
+                                    "limit"
+                                        | "before_id"
+                                        | "after_id"
+                                        | "item_id"
+                                        | "tool_offset"
+                                        | "text_offset"
+                                        | "view"
                                 )
                             }) {
                                 return Err("Unsupported read options".into());
@@ -347,7 +419,7 @@ impl Host {
                         _ => return Err("Invalid peer action".into()),
                     };
                     drop(tasks);
-                    let result = link.anchor.call(tool, args).await?;
+                    let result = link.anchor.call(tool, args, &Default::default()).await?;
                     link.require_active()?;
                     let mut receipt = json!({"id":id,"status":result["status"]});
                     for field in [
@@ -359,6 +431,7 @@ impl Host {
                         "work_state",
                         "messages",
                         "next_before_id",
+                        "next_after_id",
                         "timed_out",
                     ] {
                         if let Some(value) = result.get(field) {
@@ -379,13 +452,16 @@ impl Host {
 async fn submit(anchor: &Anchor, id: Uuid, job: &mut Job) -> Result<(), String> {
     let mut args =
         json!({"task":job.text,"request_id":format!("peer-{id}"),"wake_on_completion":false});
+    if let Value::Object(fields) = serde_json::to_value(&job.route).map_err(|e| e.to_string())? {
+        args.as_object_mut().unwrap().extend(fields);
+    }
     if let Some(title) = &job.title {
         args["title"] = json!(title);
     }
     if let Some(schema) = &job.output_schema {
         args["output_schema"] = schema.clone();
     }
-    let result = anchor.call(Tool::Delegate, args).await?;
+    let result = anchor.call(Tool::Delegate, args, &job.approval).await?;
     let task = result["id"]
         .as_str()
         .ok_or("Missing delegated task receipt")?

@@ -41,8 +41,12 @@ async fn answer_fixture_approvals(app: &AppHandle, thread: &str, target_agent: &
             .to_lowercase();
             let approved = (name == crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL
                 && details.contains(target_agent))
+                || name.ends_with("tool_search")
+                || name.ends_with("kivio_project_list")
                 || details.contains("mcp_kivio-server_tool_search")
-                || ["delegate_task", "task_status", "orchestrator_capabilities"].iter().any(|tool| name.to_lowercase().ends_with(tool))
+                || ["delegate_task", "task_status", "orchestrator_capabilities"]
+                    .iter()
+                    .any(|tool| name.to_lowercase().ends_with(tool))
                 || (details.contains("tool_call")
                     && [
                         "delegate_task",
@@ -119,16 +123,27 @@ fn installed_claude_and_pi_delegate_with_direct_tools() {
 #[ignore = "requires the installed, configured CLI selected by KIVIO_TEST_MCP_AGENT"]
 fn installed_chat_cli_calls_direct_capabilities() {
     let agent = std::env::var("KIVIO_TEST_MCP_AGENT").expect("select an installed CLI");
+    verify_direct_tools(&agent, "Call the directly listed Kivio-server orchestrator_capabilities tool with search=codex. Reply with just the scope string returned by the tool. Use no shell, files or other tools.", &["orchestrator_capabilities"], "current_thread_and_direct_children");
+}
+
+#[test]
+#[ignore = "requires a configured Pi CLI"]
+fn installed_pi_calls_a_newly_discovered_tool() {
+    verify_direct_tools("pi", "Search Kivio tools for kivio_project_list. Invoke the newly listed kivio_project_list directly. After it returns projects, reply DYNAMIC_LIST_OK.",
+        &["tool_search", "kivio_project_list"], "DYNAMIC_LIST_OK");
+}
+
+fn verify_direct_tools(agent: &str, prompt: &str, direct: &[&str], expected: &str) {
     with_acp_peer("live-tools", |app, directory| {
         assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
-        configure_installed_clis(app, &[&agent]);
+        app.manage(crate::app_mcp::TestWireCalls::default());
+        configure_installed_clis(app, &[agent]);
         tauri::async_runtime::block_on(async {
             let id = format!("conv_direct_{agent}");
             let mut parent = conversation(&id);
             parent.external_cwd = Some(directory.join("workspace").to_string_lossy().into_owned());
-            parent.agent_runtime.external_agent_id = Some(agent.clone());
+            parent.agent_runtime.external_agent_id = Some(agent.to_owned());
             repository(app).create(app, parent).await.unwrap();
-            let prompt = "Call the directly listed Kivio-server orchestrator_capabilities tool with search=codex. Reply with just the scope string returned by the tool. Use no shell, files or other tools.";
             let send = send_automation_message_when_idle(
                 app, &id, |_| Ok(Some((format!("msg_{}", uuid::Uuid::new_v4()), prompt.into()))),
                 &|_, _| Ok(()),
@@ -137,7 +152,7 @@ fn installed_chat_cli_calls_direct_capabilities() {
                 outcome = tokio::time::timeout(Duration::from_secs(180), send) => {
                     outcome.expect("CLI capability check timed out").unwrap().unwrap()
                 }
-                _ = handle_approvals(app, &id, &agent) => unreachable!(),
+                _ = handle_approvals(app, &id, agent) => unreachable!(),
             };
             match outcome {
                 AutomationTurnOutcome::Completed(_) => {}
@@ -145,11 +160,23 @@ fn installed_chat_cli_calls_direct_capabilities() {
                 AutomationTurnOutcome::Interrupted => panic!("{agent} turn interrupted"),
             }
             let stored = repository(app).get(app, &id).await.unwrap();
-            let calls: Vec<_> = stored.messages.iter().flat_map(|m| &m.tool_calls).collect();
-            assert!(calls.iter().any(|call| call.name.contains("orchestrator_capabilities")
-                || call.arguments.contains("orchestrator_capabilities")),
-                "{agent} tool history: {:?}", calls.iter().map(|call| &call.name).collect::<Vec<_>>());
-            assert!(stored.messages.iter().any(|m| m.role == "assistant" && m.content.contains("current_thread_and_direct_children")), "{agent} did not report the credential scope");
+            let observed = app.state::<crate::app_mcp::TestWireCalls>();
+            for name in direct {
+                assert!(
+                    observed
+                        .0
+                        .lock()
+                        .contains(&(id.clone(), (*name).to_owned())),
+                    "{agent} did not call {name} directly"
+                );
+            }
+            assert!(
+                stored
+                    .messages
+                    .iter()
+                    .any(|m| m.role == "assistant" && m.content.contains(expected)),
+                "{agent} did not report {expected}"
+            );
         });
     });
 }
@@ -160,6 +187,7 @@ fn verify_delegation(source_agent: &str, target_agent: &str, sandbox: &str) {
     );
     with_acp_peer("live-tools", |app, directory| {
         assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
+        app.manage(crate::app_mcp::TestWireCalls::default());
         configure_installed_clis(app, &[source_agent, target_agent]);
         tauri::async_runtime::block_on(async {
             tokio::time::timeout(Duration::from_secs(300),async{
@@ -202,6 +230,10 @@ fn verify_delegation(source_agent: &str, target_agent: &str, sandbox: &str) {
                         QueueStatus::Completed=>{
                             let parent=repository(app).get(app,id).await.unwrap();
                             if parent.messages.iter().any(|m|m.role=="assistant" && m.content.trim()=="LIVE_SUM_41"){
+                                let observed = app.state::<crate::app_mcp::TestWireCalls>();
+                                for name in ["delegate_task","task_status"] {
+                                    assert!(observed.0.lock().contains(&(thread_id.clone(),name.to_owned())), "{source_agent} did not call {name} directly");
+                                }
                                 let status=mcp_successful(&client,&lease,"task_status",json!({"task_id":job.id})).await;
                                 assert_eq!(status["output"],json!({"sum":41}));
                                 break;

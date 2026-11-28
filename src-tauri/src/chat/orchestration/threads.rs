@@ -161,9 +161,16 @@ pub(super) fn read(thread: &Conversation, args: Read) -> Result<Value, String> {
         .iter()
         .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
         .collect::<Vec<_>>();
+    if args.tool_offset.is_some() && (args.item_id.is_none() || args.view != ReadView::Activity) {
+        return Err("tool_offset needs item_id and view=activity".into());
+    }
+    let tool_offset = args.tool_offset.unwrap_or(0);
     let offset = args.text_offset.unwrap_or(0);
     if args.item_id.is_none() && offset != 0 {
         return Err("text_offset needs item_id".into());
+    }
+    if args.after_id.is_some() && (args.before_id.is_some() || args.item_id.is_some()) {
+        return Err("Choose one of before_id, after_id or item_id".into());
     }
     if let Some(id) = args.before_id {
         if args.item_id.is_some() {
@@ -181,8 +188,19 @@ pub(super) fn read(thread: &Conversation, args: Read) -> Result<Value, String> {
             return Err("Unknown item_id".into());
         }
     }
-    let start = messages.len().saturating_sub(limit);
-    let page = &messages[start..];
+    let start = match args.after_id.as_deref() {
+        Some("") => 0,
+        Some(id) => {
+            messages
+                .iter()
+                .position(|m| m.id == id)
+                .ok_or("Unknown after_id")?
+                + 1
+        }
+        None => messages.len().saturating_sub(limit),
+    };
+    let end = (start + limit).min(messages.len());
+    let page = &messages[start..end];
     let items: Vec<_> = page
         .iter()
         .map(|m| {
@@ -192,19 +210,110 @@ pub(super) fn read(thread: &Conversation, args: Read) -> Result<Value, String> {
             "next_text_offset":chars.next().map(|_| offset + 2_000)});
             if args.view == ReadView::Activity {
                 item["outcome"] = json!(m.stream_outcome);
+                item["attachments"] = json!(m
+                    .attachments
+                    .iter()
+                    .take(50)
+                    .map(|a| json!({"id":a.id,"name":a.name,"type":a.attachment_type}))
+                    .collect::<Vec<_>>());
+                let next = tool_offset.saturating_add(50);
+                item["next_tool_offset"] = json!((next < m.tool_calls.len()).then_some(next));
                 item["tools"] = json!(m
                     .tool_calls
                     .iter()
+                    .skip(tool_offset)
                     .take(50)
-                    .map(|t| json!({
-                        "id":t.id, "name":t.name, "status":t.status
-                    }))
+                    .map(tool_activity)
                     .collect::<Vec<_>>());
             }
             item
         })
         .collect();
-    Ok(json!({"messages":items,"next_before_id": (start > 0).then(|| &page[0].id)}))
+    Ok(
+        json!({"messages":items,"next_before_id":page.first().filter(|_| start > 0).map(|m| &m.id),"next_after_id":page.last().filter(|_| end < messages.len()).map(|m| &m.id)}),
+    )
+}
+
+fn tool_activity(call: &crate::chat::ToolCallRecord) -> Value {
+    let mut item =
+        json!({"id":call.id,"name":call.name,"status":call.status,"duration_ms":call.duration_ms});
+    if call.sensitive {
+        return item;
+    }
+    if !call.artifacts.is_empty() {
+        item["artifacts"] = json!(call.artifacts.iter().take(16).map(|a|
+            json!({"id":a.id,"name":a.name,"mime_type":a.mime_type,"size_bytes":a.size_bytes})).collect::<Vec<_>>());
+    }
+    let short = |text: &str| text.chars().take(512).collect::<String>();
+    if let Some(card) = call
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("askUser"))
+    {
+        let mut questions = Vec::new();
+        for question in card["questions"].as_array().into_iter().flatten() {
+            if question["is_secret"] == true {
+                continue;
+            }
+            let Some(id) = question["id"].as_str() else {
+                continue;
+            };
+            let answer = &card["answers"][id];
+            let choices: Vec<_> = answer["selected_option_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .take(16)
+                .map(short)
+                .collect();
+            questions.push(json!({
+                "id":id, "prompt":question["prompt"].as_str().map(short),
+                "selected_option_ids":choices,"custom_text":answer["custom_text"].as_str().map(short)
+            }));
+            if questions.len() == 3 {
+                break;
+            }
+        }
+        item["questions"] = json!(questions);
+    }
+    item
+}
+
+#[cfg(test)]
+#[test]
+fn thread_activity_exposes_only_public_answers() {
+    let mut call: crate::chat::ToolCallRecord = serde_json::from_value(json!({
+        "id":"q","name":"ask_user","status":"success","result_preview":"hidden-raw-result",
+        "structured_content":{"askUser":{"questions":[{"id":"a","prompt":"Color?"},{"id":"b","is_secret":true}],
+        "answers":{"a":{"custom_text":"blue"},"b":{"custom_text":"hidden-answer"}}}}
+    })).unwrap();
+    assert_eq!(tool_activity(&call)["questions"][0]["custom_text"], "blue");
+    assert!(!tool_activity(&call).to_string().contains("hidden"));
+    call.sensitive = true;
+    assert!(tool_activity(&call).get("questions").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn thread_activity_can_read_beyond_the_first_fifty_calls() {
+    let tools: Vec<_> = (0..52)
+        .map(|i| json!({"id":i.to_string(),"name":"read","status":"success"}))
+        .collect();
+    let thread: Conversation = serde_json::from_value(
+        json!({"id":"t","title":"t","provider_id":"","model":"","created_at":0,"updated_at":0,
+        "messages":[{"role":"assistant","id":"m","content":"","timestamp":0,"tool_calls":tools}]}),
+    )
+    .unwrap();
+    let page =
+        |args| read(&thread, serde_json::from_value(args).unwrap()).unwrap()["messages"][0].clone();
+    let first = page(json!({"view":"activity"}));
+    assert_eq!(first["tools"].as_array().unwrap().len(), 50);
+    let second =
+        page(json!({"view":"activity","item_id":"m","tool_offset":first["next_tool_offset"]}));
+    assert_eq!(second["tools"][0]["id"], "50");
+    assert_eq!(second["tools"].as_array().unwrap().len(), 2);
+    assert!(second["next_tool_offset"].is_null());
 }
 
 #[derive(Deserialize)]

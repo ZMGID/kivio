@@ -88,7 +88,7 @@ pub(super) struct LiveSession {
 pub(crate) fn definition() -> Value {
     let mut schema = json!(schemars::schema_for!(Action));
     schema["type"] = json!("object");
-    json!({"name":NAME,"description":"Control isolated live HTML previews in this CLI session. Open a visible browser window (show=false keeps it in the background). Open or navigate with self-contained HTML, or use open_url/navigate_url for a user-approved loopback development server. Interact with CSS selectors. Actions include click, fill, press, hover, select, scroll, drag, upload, read_text, wait_for and evaluate. Dialog sets how the next dialog is answered. Record up to 16 seconds of sampled viewport frames and save an animated GIF. Previews expire after two idle minutes.","inputSchema":schema})
+    json!({"name":NAME,"description":"Control isolated live HTML previews in this CLI session. Open a visible browser window (show=false keeps it in the background). Open or navigate with self-contained HTML, or use open_url/navigate_url for a user-approved loopback development server. Snapshot returns an accessibility tree. Use its aria-ref values or CSS selectors to interact. Take a new snapshot after navigation. Actions include click, fill, press, hover, select, scroll, drag, upload, read_text, wait_for and evaluate. Dialog sets how the next dialog is answered. Record up to 16 seconds of sampled viewport frames and save an animated GIF. Previews expire after two idle minutes.","inputSchema":schema})
 }
 
 #[derive(Default, Clone)]
@@ -210,7 +210,10 @@ impl PreviewBook {
         }
         match reply? {
             Reply::Snapshot(s) => {
-                let metadata = json!({"id":id,"observations":s.observations,"console":s.console,"content_height":s.content_height,"captured_height":s.captured_height,"missing_images":missing_images});
+                let mut metadata = json!({"id":id,"observations":s.observations,"console":s.console,"content_height":s.content_height,"captured_height":s.captured_height,"missing_images":missing_images});
+                if let Some(tree) = s.accessibility_tree {
+                    metadata["accessibility_tree"] = tree;
+                }
                 Ok(ToolOutput {
                     text: metadata.to_string(),
                     structured: Some(metadata),
@@ -376,7 +379,11 @@ pub(super) async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     let info=cdp.call("Runtime.evaluate",json!({"expression":"({url:location.href,title:document.title,loading:document.readyState!=='complete',text:(document.body?.innerText??'').slice(0,12000)})","returnByValue":true}),true).await?;
                     Ok(Reply::Info(json!({"width":width,"height":height,"dark":dark,"recording":recording.is_some(),"page":info["result"]["value"]})))
                 }
-                Action::Snapshot{..}=>browser::capture_page(cdp,width,&[]).await.map(Reply::Snapshot),
+                Action::Snapshot{..}=>{
+                    let mut capture = browser::capture_page(cdp,width,&[]).await?;
+                    capture.accessibility_tree = Some(cdp.accessibility_snapshot().await?);
+                    Ok(Reply::Snapshot(capture))
+                },
                 Action::Interact{steps,..}=>browser::capture_page(cdp,width,&steps).await.map(Reply::Snapshot),
                 Action::Navigate{html,..}=>{
                     cdp.navigate_html(&html).await?;
@@ -456,6 +463,19 @@ mod tests {
             .await
             .unwrap();
         let req = |action| book.request(&id, action);
+        let Reply::Snapshot(first) = req(Action::Snapshot { id: id.clone() }).await.unwrap() else {
+            panic!("expected accessibility snapshot")
+        };
+        let tree = first.accessibility_tree.unwrap();
+        let button = tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["role"] == "button" && node["name"] == "Edit")
+            .unwrap()["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         req(Action::Dialog {
             id: id.clone(),
             accept: true,
@@ -466,7 +486,7 @@ mod tests {
         req(Action::Interact {
             id: id.clone(),
             steps: vec![PreviewStep::Click {
-                selector: "button".into(),
+                selector: button.clone(),
             }],
         })
         .await
@@ -482,6 +502,13 @@ mod tests {
             panic!("snapshot")
         };
         assert_eq!(s.observations, ["saved"]);
+        req(Action::Snapshot { id: id.clone() }).await.unwrap();
+        assert!(req(Action::Interact {
+            id: id.clone(),
+            steps: vec![PreviewStep::ReadText { selector: button }]
+        })
+        .await
+        .is_err());
         req(Action::RecordingStart { id: id.clone() })
             .await
             .unwrap();
@@ -512,9 +539,11 @@ mod tests {
         let page = axum::Router::new().route(
             "/app",
             axum::routing::get(|| async {
-                axum::response::Html("<title>Local development</title><main>hello</main>")
+                axum::response::Html(r#"<title>Local development</title><main>hello</main><iframe src="/frame"></iframe>"#)
             }),
-        );
+        ).route("/frame", axum::routing::get(|| async {
+            axum::response::Html(r#"<button onclick="this.textContent='done'">Frame action</button>"#)
+        }));
         let listener = tokio::spawn(async move { axum::serve(server, page).await.unwrap() });
         req(Action::NavigateUrl {
             id: id.clone(),
@@ -533,6 +562,35 @@ mod tests {
             panic!("snapshot")
         };
         assert_eq!(local.observations, ["hello"]);
+        let Reply::Snapshot(framed) = req(Action::Snapshot { id: id.clone() }).await.unwrap()
+        else {
+            panic!("missing frame snapshot")
+        };
+        let tree = framed.accessibility_tree.unwrap();
+        let target = tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "Frame action" && n["role"] == "button")
+            .unwrap()["ref"]
+            .as_str()
+            .unwrap();
+        let Reply::Snapshot(clicked) = req(Action::Interact {
+            id: id.clone(),
+            steps: vec![
+                PreviewStep::Click {
+                    selector: target.into(),
+                },
+                PreviewStep::ReadText {
+                    selector: target.into(),
+                },
+            ],
+        })
+        .await
+        .unwrap() else {
+            panic!("missing click result")
+        };
+        assert_eq!(clicked.observations, ["clicked", "done"]);
         listener.abort();
         book.revoke();
         assert!(req(Action::Status { id: id.clone() }).await.is_err());

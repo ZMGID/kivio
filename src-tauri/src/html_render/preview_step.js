@@ -1,5 +1,6 @@
-async function runPreviewStep(step) {
-    let element = document.querySelector(step.selector);
+async function runPreviewStep(step, source, destination) {
+    if ((source && !source.isConnected) || (destination && !destination.isConnected)) throw new Error("Stale accessibility reference");
+    let element = source ?? document.querySelector(step.selector);
     if (step.action === "wait_for") {
         const deadline = performance.now() + 3000;
         while (!element && performance.now() < deadline) {
@@ -9,6 +10,9 @@ async function runPreviewStep(step) {
     }
     if (!element) throw new Error("No element matched " + step.selector);
     switch (step.action) {
+        case "focus":
+            element.focus();
+            return "focused";
         case "click":
             element.click();
             return "clicked";
@@ -38,7 +42,7 @@ async function runPreviewStep(step) {
             return "selected";
         }
         case "drag": {
-            const target = document.querySelector(step.target);
+            const target = destination ?? document.querySelector(step.target);
             if (!target) throw new Error("No matching drop target");
             const transfer = new DataTransfer();
             for (const [node, type] of [[element, "dragstart"], [target, "dragover"], [target, "drop"], [element, "dragend"]]) {

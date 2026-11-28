@@ -1905,7 +1905,7 @@ export type VoiceCodexEvent = { sessionId: string } & (
 export const peerSettingsApi = {
     list: () => invoke<{
       requests: { id: string; hint: string; thread: string }[]
-      incoming: { id: string; name: string; paired: boolean; repeatable_task: string | null; tasks: { id: string; title: string | null; text: string; output_schema: Record<string, unknown> | null }[] }[]
+      incoming: { id: string; name: string; paired: boolean; repeatable_task: string | null; tasks: { id: string; title: string | null; text: string; execution?: { cwd?: string; sandbox?: string; project?: string; agent?: string }; route?: { agent?: string; model?: string; provider_id?: string; project_id?: string }; output_schema: Record<string, unknown> | null }[] }[]
     }>('kivio_peer_settings', { action: { action: 'list' } }),
     targets: () => invoke<{ targets: { id: string; name: string }[] }>('kivio_peer_settings', { action: { action: 'targets' } }),
     invite: (thread: string, repeatableTask: string | null) => invoke<{ invitation: string; port: string; id: string }>('kivio_peer_settings', { action: { action: 'invite', thread, repeatable_task: repeatableTask } }),

@@ -94,6 +94,17 @@ impl ToolCatalog {
         self.direct_only.iter().chain(orchestration).collect()
     }
 
+    pub(super) fn discovered_tools<'a>(
+        &'a self,
+        names: &'a std::collections::BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a Value> {
+        self.searchable.iter().filter(move |tool| {
+            tool["name"]
+                .as_str()
+                .is_some_and(|name| names.contains(name))
+        })
+    }
+
     pub(super) fn resolve<'a>(
         &self,
         name: &'a str,
@@ -139,9 +150,12 @@ impl ToolCatalog {
         }
     }
 
-    pub(super) fn search(&self, query: &str) -> ToolOutput {
+    fn ranked(&self, query: &str) -> Vec<&Value> {
         let query = query.to_lowercase();
-        let terms: Vec<_> = query.split_whitespace().collect();
+        let terms: Vec<_> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|term| !term.is_empty())
+            .collect();
         let mut matches = self
             .searchable
             .iter()
@@ -151,18 +165,44 @@ impl ToolCatalog {
                     .as_str()
                     .unwrap_or_default()
                     .to_lowercase();
-                terms
+                let score: usize = terms
                     .iter()
-                    .all(|&term| name.contains(term) || description.contains(term))
-                    .then_some((name != query, tool))
+                    .map(|&term| {
+                        if name == term {
+                            10
+                        } else if name.contains(term) {
+                            3
+                        } else {
+                            usize::from(description.contains(term))
+                        }
+                    })
+                    .sum();
+                (query.is_empty() || score > 0).then_some((
+                    name != query,
+                    std::cmp::Reverse(score),
+                    tool,
+                ))
             })
             .collect::<Vec<_>>();
-        matches.sort_by_key(|(partial, _)| *partial);
+        matches.sort_by_key(|(partial, score, _)| (*partial, *score));
+        matches.into_iter().map(|(_, _, tool)| tool).collect()
+    }
 
+    pub(super) fn dynamic_search(&self, query: &str) -> ToolOutput {
+        let ranked = self.ranked(query);
+        let tools: Vec<_> = ranked
+            .iter()
+            .take(10)
+            .map(|tool| json!({"name":tool["name"],"description":tool["description"]}))
+            .collect();
+        json!({"tools":tools,"truncated":ranked.len()>10}).into()
+    }
+
+    pub(super) fn search(&self, query: &str) -> ToolOutput {
         let mut tools = Vec::new();
         let mut remaining = MAX_SEARCH_ENTRY_BYTES;
         let mut truncated = false;
-        for (_, tool) in matches {
+        for tool in self.ranked(query) {
             if tools.len() == MAX_SEARCH_RESULTS {
                 truncated = true;
                 break;
@@ -184,23 +224,14 @@ impl ToolCatalog {
     }
 
     pub(super) fn names(&self, query: &str) -> ToolOutput {
-        let query = query.to_lowercase();
-        let mut names = self
-            .searchable
-            .iter()
-            .filter_map(|tool| {
-                let name = tool["name"].as_str()?;
-                let description = tool["description"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_lowercase();
-                query
-                    .split_whitespace()
-                    .all(|term| name.contains(term) || description.contains(term))
-                    .then_some(name)
-            })
-            .collect::<Vec<_>>();
-        names.sort_unstable();
+        let mut names: Vec<_> = self
+            .ranked(query)
+            .into_iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        if query.is_empty() {
+            names.sort_unstable();
+        }
         json!({"names":names}).into()
     }
 }
@@ -208,6 +239,31 @@ impl ToolCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_words_do_not_hide_a_tool_and_name_matches_rank_first() {
+        let catalog = ToolCatalog {
+            direct_only: vec![],
+            searchable: vec![
+                json!({"name":"calendar","description":"schedule"}),
+                json!({"name":"schedule","description":"create reminders"}),
+            ],
+        };
+        assert_eq!(
+            catalog
+                .names("schedule reminder tomorrow")
+                .structured
+                .unwrap()["names"],
+            json!(["schedule", "calendar"])
+        );
+        assert_eq!(
+            catalog
+                .search("schedule reminder tomorrow")
+                .structured
+                .unwrap()["tools"][0]["name"],
+            "schedule"
+        );
+    }
 
     #[test]
     fn exact_name_wins_before_the_result_limit() {

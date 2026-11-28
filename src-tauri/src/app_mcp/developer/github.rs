@@ -317,6 +317,30 @@ fn github_url_parts(url: &url::Url) -> Option<Vec<&str>> {
     Some(url.path_segments()?.collect())
 }
 
+pub(super) fn issue_url_slug(value: &str) -> Result<String, String> {
+    let url = url::Url::parse(value).map_err(|_| "Invalid GitHub issue URL")?;
+    let parts = github_url_parts(&url).ok_or("Expected a GitHub issue URL")?;
+    let [owner, repo, "issues", number] = parts.as_slice() else {
+        return Err("Expected a GitHub issue URL".into());
+    };
+    if url.scheme() != "https" || !url.username().is_empty() {
+        return Err("Expected an HTTPS GitHub issue URL".into());
+    }
+    parse_number(number)?;
+    Ok(format!("{owner}/{repo}"))
+}
+
+pub(super) async fn origin_matches(cwd: &Path, slug: &str) -> bool {
+    let Some(git) = executable("git") else {
+        return false;
+    };
+    git_text(cwd, &git, &["remote", "get-url", "origin"])
+        .await
+        .ok()
+        .and_then(|url| remote_slug(&url))
+        .is_some_and(|origin| origin.eq_ignore_ascii_case(slug))
+}
+
 fn remote_slug(remote: &str) -> Option<String> {
     let parsed;
     let parts = if let Some(path) = remote.strip_prefix("git@github.com:") {
