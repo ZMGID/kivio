@@ -4,6 +4,7 @@ import { unified } from 'unified'
 import { foldToolName } from './askUserTools'
 import { normalizeToolCallStatus } from './toolStatus'
 import { isImageArtifact } from './artifacts'
+import { kivioMcpInvocation } from './kivioMcpTool'
 
 export function segmentToolCallId(segment: ChatMessageSegment): string {
   return segment.tool_call_id ?? segment.toolCallId ?? ''
@@ -55,6 +56,12 @@ function foldedToolName(toolCall: ToolCallRecord): string {
 }
 
 export function canonicalToolName(toolCall: ToolCallRecord): string {
+  switch (kivioMcpInvocation(toolCall)?.name) {
+    case 'kivio_web_search': return 'web_search'
+    case 'kivio_web_fetch': return 'web_fetch'
+    case 'kivio_knowledge_search': return 'knowledge_search'
+    case 'kivio_generate_image': return 'mixer_generate_image'
+  }
   const raw = toolRecordRawName(toolCall).toLowerCase()
   if (toolCall.source === 'native' && (raw === 'native__task' || raw === 'native__wait')) return raw.slice(8)
   const folded = foldedToolName(toolCall)
@@ -631,6 +638,7 @@ export type ToolGroupCategory =
   | 'runCommand'
   | 'webFetch'
   | 'webSearch'
+  | 'knowledge'
   | 'listDir'
   | 'fileOps'
   | 'todo'
@@ -673,6 +681,8 @@ function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
       return 'webFetch'
     case 'web_search':
       return 'webSearch'
+    case 'knowledge_search':
+      return 'knowledge'
     case 'ls':
     case 'list_dir':
       return 'listDir'
@@ -758,6 +768,8 @@ function categoryFragment(category: ToolGroupCategory, count: number, fileCountK
       return '搜索代码'
     case 'webSearch':
       return '搜索网络'
+    case 'knowledge':
+      return '检索知识库'
     case 'globFiles':
       return '查找文件'
     case 'todo':

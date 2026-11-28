@@ -9,6 +9,7 @@ import { formatTaskElapsed, partitionTasks } from '../backgroundTasks'
 import { stopBackgroundTask, updateBackgroundTasks, useBackgroundTasks } from '../useBackgroundTasks'
 import { SubagentTaskList } from '../AgentHub'
 import { useSubagentRoster } from '../useSubagentRoster'
+import { useDelegationProjection } from '../delegation'
 import { BackgroundTaskIcon } from './BackgroundTaskIcon'
 
 function TaskGlyph({ kind }: { kind: string }) {
@@ -20,12 +21,14 @@ type BackgroundTasksPanelProps = {
   lang: Lang
   /** 面板按对话隔离：只展示当前对话自己的任务。null = 还没有对话（新建未发送）。 */
   conversationId: string | null
+  onOpenConversation?: (id: string) => void
 }
 
-export function BackgroundTasksPanel({ active, lang, conversationId }: BackgroundTasksPanelProps) {
+export function BackgroundTasksPanel({ active, lang, conversationId, onOpenConversation }: BackgroundTasksPanelProps) {
   const t = i18n[lang]
   const tasks = useBackgroundTasks(conversationId, active)
   const { roster } = useSubagentRoster(active ? conversationId : null)
+  const { children } = useDelegationProjection(conversationId, active)
 
   const { running, finished } = partitionTasks(tasks)
 
@@ -55,7 +58,7 @@ export function BackgroundTasksPanel({ active, lang, conversationId }: Backgroun
         ? t.chatBgStatusFailed
         : t.chatBgStatusStopped
 
-  if (tasks.length === 0 && !roster?.agents.length) {
+  if (tasks.length === 0 && !roster?.agents.length && !children.length) {
     return (
       <div className="grid flex-1 place-items-center px-6 text-center text-[12px] text-neutral-400 dark:text-neutral-500">
         {t.chatBgEmpty}
@@ -65,7 +68,8 @@ export function BackgroundTasksPanel({ active, lang, conversationId }: Backgroun
 
   return (
     <div className="shrink-0 px-2 py-2">
-      {conversationId && roster && <SubagentTaskList key={conversationId} conversationId={conversationId} roster={roster} />}
+      {conversationId && <SubagentTaskList key={conversationId} conversationId={conversationId} roster={roster}
+        delegated={children} onOpenConversation={onOpenConversation} />}
       {running.length > 0 && (
         <div className="px-1 py-1.5 text-[12px] font-medium text-neutral-500">
           {t.chatBgRunning} · {running.length}

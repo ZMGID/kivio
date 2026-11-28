@@ -991,10 +991,9 @@ fn kivio_server_orchestration_requires_default_user_approval() {
                 state.settings_read().chat_tools.approval_policy,
                 "always_confirm"
             );
-            repository(app)
-                .create(app, conversation(OWNER))
-                .await
-                .unwrap();
+            let mut parent = conversation(OWNER);
+            parent.agent_runtime.external_sandbox = Some("ask".into());
+            repository(app).create(app, parent).await.unwrap();
             state.chat_runtime().begin_generation(OWNER);
             register_run(app, OWNER, "approval-run", "approval-message", 0);
 
@@ -1075,6 +1074,41 @@ fn kivio_server_orchestration_requires_default_user_approval() {
                 repository(app).get(app, id).await.unwrap().title,
                 "Approved"
             );
+            assert!(pending().is_empty());
+
+            repository(app)
+                .mutate(app, OWNER, |parent| {
+                    parent.agent_runtime.external_agent_id = Some("codex".into());
+                    parent.agent_runtime.external_sandbox = Some("danger-full-access".into());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let full_access = crate::app_mcp::issue_chat_credential(
+                app,
+                OWNER,
+                crate::app_mcp::ChatMcpClient::Standard,
+            )
+            .await
+            .unwrap();
+            mcp_initialize(&client, &full_access).await;
+            let delegate = mcp_rpc(
+                &client,
+                &full_access,
+                json!({"jsonrpc":"2.0","id":"full-access-delegation","method":"tools/call","params":{
+                    "name":"delegate_task","arguments":{"agent":"grok","task":"Full-access fixture","wake_on_completion":false}
+                }}),
+            );
+            let response = tokio::select! {
+                response = delegate => response,
+                _ = wait_for_approval() => panic!("Full access prompted for a same-workspace delegation"),
+            };
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            let child = response["result"]["structuredContent"]["thread_id"]
+                .as_str()
+                .unwrap();
+            let child = repository(app).get(app, child).await.unwrap();
+            assert_eq!(child.agent_runtime.external_sandbox.as_deref(), Some("full"));
             assert!(pending().is_empty());
         });
     });

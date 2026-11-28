@@ -3,6 +3,106 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-timeline.html'
 const viewport = '.chat-scroll-viewport'
 
+test('groups parallel Kivio subagents before any CLI tool receipt arrives', async ({ page }) => {
+  await page.addInitScript(() => {
+    const child = {
+      parentMessageId: 'dispatch', status: 'running', waitingForInput: false,
+      activity: null, result: null, error: null, model: null, createdAt: 1,
+      startedAt: Date.now(), finishedAt: null,
+    }
+    window.delegatedChildren = [
+      { ...child, taskId: 'review', threadId: 'review-chat', title: 'Review with Pi', runtime: 'pi', activity: 'Reading sources' },
+      { ...child, taskId: 'verify', threadId: 'verify-chat', title: 'Verify with Codex', runtime: 'codex', waitingForInput: true },
+    ]
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: async (command, { conversationId } = {}) =>
+        command === 'chat_get_delegation_projection' && conversationId === 'alpha'
+          ? { children: structuredClone(window.delegatedChildren), parent: null } : null,
+    }
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
+  })
+  await page.goto(fixture)
+  await page.evaluate(() => window.chatTimeline.showConversation({
+    id: 'alpha', title: 'Parent', created_at: 1, updated_at: 2,
+    messages: [
+      { id: 'question', role: 'user', content: 'Review and verify in parallel', timestamp: 1 },
+      { id: 'dispatch', role: 'assistant', content: 'Both checks have started.', timestamp: 2 },
+      { id: 'next-reply', role: 'assistant', content: 'I can continue here.', timestamp: 3 },
+    ],
+  }))
+  const origin = page.locator('[data-message-id="dispatch"] [data-subagent-group]')
+  const group = origin.getByRole('button', { name: /2 subagents|2 个子代理/ })
+  await expect(group).toHaveAttribute('aria-expanded', 'false')
+  await expect(group).toContainText(/awaiting input|等待确认/i)
+  await expect(origin).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+  await expect(origin).toHaveCSS('border-width', '0px')
+  await group.hover()
+  await expect(group).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+  await group.press('Enter')
+  await expect(origin.getByText('Reading sources')).toBeVisible()
+  await expect(origin.getByText('Verify with Codex')).toBeVisible()
+  const rows = origin.getByRole('list')
+  await expect(rows).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+  await expect(rows).toHaveCSS('border-width', '0px')
+  const heading = await group.boundingBox()
+  const child = await rows.getByRole('listitem').first().boundingBox()
+  expect(child.x).toBeGreaterThan(heading.x)
+  await rows.getByRole('listitem').first().hover()
+  const preview = origin.locator('.kv-subagent-hover')
+  await expect(preview).toHaveCSS('opacity', '1')
+  await expect(preview).toContainText('Reading sources')
+  await page.keyboard.press('Escape')
+  await expect(preview).toHaveCount(0)
+  await expect(page.locator('[data-message-id="next-reply"] [data-subagent-group]')).toHaveCount(0)
+  await page.evaluate(() => {
+    Object.assign(window.delegatedChildren[0], {
+      status: 'completed', activity: null, result: 'Pi verified the sources.', finishedAt: Date.now(),
+    })
+  })
+  await expect(origin.getByText('Pi verified the sources.')).toBeVisible()
+})
+
+test('opens a child conversation from its Kivio MCP receipt in the chat timeline', async ({ page }) => {
+  await page.addInitScript(() => {
+    const runtime = { kind: 'external', externalAgentId: 'codex' }
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([
+      {
+        id: 'conv_parent', title: 'Kivio parent', created_at: 1, updated_at: 2, revision: 1,
+        provider_id: '', model: '', agent_runtime: runtime,
+        messages: [
+          { id: 'parent-prompt', role: 'user', content: 'Open a separate conversation for the release notes', timestamp: 1 },
+          {
+            id: 'parent-answer', role: 'assistant', content: 'The release notes conversation is ready.', timestamp: 2,
+            stream_outcome: 'completed',
+            tool_calls: [{
+              id: 'create', name: 'mcp__Kivio-server__tool_call', source: 'external_cli', status: 'success',
+              arguments: JSON.stringify({ name: 'kivio_thread_launch', arguments: { title: 'Release notes' } }),
+              result_preview: JSON.stringify({ structuredContent: { thread_id: 'conv_release_notes' } }),
+            }],
+            segments: [
+              { id: 'create-step', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'create' },
+              { id: 'final', kind: 'text', phase: 'answer', order: 1, text: 'The release notes conversation is ready.' },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'conv_release_notes', title: 'Release notes', created_at: 1, updated_at: 1, revision: 1,
+        provider_id: '', model: '', agent_runtime: runtime,
+        messages: [{ id: 'child-prompt', role: 'user', content: 'Review the release notes draft', timestamp: 1 }],
+      },
+    ]))
+  })
+  await page.goto('/#chat')
+  await page.getByRole('button', { name: 'Kivio parent', exact: true }).click()
+  const child = page.locator(viewport).getByRole('button', { name: /打开 Release notes|Open Release notes/ })
+  await expect(child).toBeVisible()
+  await child.click()
+  await expect(page).toHaveURL(/#chat\/conv_release_notes$/)
+  await expect(page.getByText('Review the release notes draft', { exact: true })).toBeVisible()
+})
+
 test('keeps the chat column and workspace panel steady while restoring a project conversation', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   await page.setViewportSize({ width: 1440, height: 900 })

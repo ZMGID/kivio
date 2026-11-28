@@ -2360,6 +2360,10 @@ button.chat-composer-status-item:hover {
   text-align: center;
 }
 
+.chat-timeline-divider[role='group'] .chat-timeline-divider-content {
+  max-width: 100%;
+}
+
 .chat-compaction-divider-arrow {
   color: var(--text-muted);
 }

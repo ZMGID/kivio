@@ -99,7 +99,7 @@ describe('tool activity in the message timeline', () => {
     const { container } = render(<MessageBubble message={message([read, task, wait, external, externalMessage, mcpTask, command])} messageStreaming />)
     expect(screen.queryByRole('button', { name: 'Research 已派工' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /等待子代理/ })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'CLI research 开始工作' }).closest('[data-tool-call-cluster]')).toBeNull()
+    expect(screen.getByRole('button', { name: 'CLI research 运行中' }).closest('[data-tool-call-cluster]')).toBeNull()
     expect(screen.getByText('SendMessage').closest('[data-tool-call-cluster]')).toBeNull()
     expect(container.querySelectorAll('[data-tool-call-cluster]')).toHaveLength(2)
   })

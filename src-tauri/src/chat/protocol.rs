@@ -1095,13 +1095,21 @@ impl ChatProtocolState {
     }
 
     pub(crate) fn single_running_id(&self, conversation_id: &str) -> Option<String> {
+        self.single_running(conversation_id, |run| run.run_id.clone())
+    }
+
+    pub(super) fn single_running<T>(
+        &self,
+        conversation_id: &str,
+        read: impl FnOnce(&ChatRunSnapshot) -> T,
+    ) -> Option<T> {
         let hub = self.hub();
         let mut runs = hub.runs.values().filter(|run| {
             run.snapshot.conversation_id == conversation_id
                 && run.snapshot.status == ChatRunStatus::Running
         });
-        let run_id = &runs.next()?.snapshot.run_id;
-        runs.next().is_none().then(|| run_id.clone())
+        let run = &runs.next()?.snapshot;
+        runs.next().is_none().then(|| read(run))
     }
 
     /// Images from the shared MCP server are delivered with the owning CLI reply,
@@ -1144,16 +1152,20 @@ impl ChatProtocolState {
             .then(|| (snapshot.status.clone(), snapshot.message_id.clone()))
     }
 
+    pub(crate) fn has_pending_input(&self, thread: &str) -> bool {
+        self.hub().runs.values().any(|r| {
+            r.snapshot.conversation_id == thread
+                && r.snapshot.status == ChatRunStatus::Running
+                && !r.snapshot.pending_interactions.is_empty()
+        })
+    }
+
     pub(crate) async fn wait_for_human_input(&self, thread: &str) {
         loop {
             let changed = self.wait_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.hub().runs.values().any(|r| {
-                r.snapshot.conversation_id == thread
-                    && r.snapshot.status == ChatRunStatus::Running
-                    && !r.snapshot.pending_interactions.is_empty()
-            }) {
+            if self.has_pending_input(thread) {
                 return;
             }
             changed.await;

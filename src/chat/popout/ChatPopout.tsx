@@ -5,6 +5,7 @@ import { configureChatProtocolFilter } from '../../api/chatProtocol'
 import { ApprovalCard } from '../ApprovalCard'
 import { AskUserBlock } from '../AskUserBlock'
 import { InputBar } from '../InputBar'
+import { DelegationComposerStatus, DelegationOrigin } from '../DelegationConversationStatus'
 import { useStreamCoarse } from '../streamingStore'
 import { useBackgroundTaskWait } from '../useBackgroundTaskWait'
 import { SubagentSidebar } from '../AgentHub'
@@ -154,6 +155,7 @@ function ChatPopoutBody({
       busy={Boolean(session.inputBarProps.disabled)}
       workdir={session.workdir}
       projectName={session.projectName}
+      onOpenConversation={session.messageListProps.onOpenConversation}
       historyBranches={session.conversation && !session.usesExternalRuntime ? {
         revision: session.conversation.revision,
         disabled: Boolean(session.inputBarProps.disabled),
@@ -168,6 +170,8 @@ function ChatPopoutBody({
     </div>
   ) : (
     <>
+      <DelegationOrigin conversationId={session.conversation ? conversationId : null} lang={lang}
+        onOpenConversation={session.messageListProps.onOpenConversation} />
       {session.streamError && (
         <div className="shrink-0 px-4 pt-2 text-center text-[12px] text-danger">
           {session.streamError}
@@ -197,15 +201,18 @@ function ChatPopoutBody({
         <MessageList key={conversationId} {...session.messageListProps} waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
       </Suspense>
       <PopoutPendingSlot session={session} />
-      <InputBar {...session.inputBarProps} onStopBackgroundWait={stopBackgroundWait} goalSlot={visibleGoal && (
-        <GoalCard
-          goal={visibleGoal}
-          onEdit={session.editGoal}
-          onPause={session.pauseGoal}
-          onResume={session.resumeGoal}
-          onCancel={session.cancelGoal}
-        />
-      )} />
+      <InputBar {...session.inputBarProps} onStopBackgroundWait={stopBackgroundWait}
+        backgroundTaskSlot={!streaming && !streamFrozen && session.conversation
+          ? <DelegationComposerStatus conversationId={conversationId} lang={lang} /> : undefined}
+        goalSlot={visibleGoal && (
+          <GoalCard
+            goal={visibleGoal}
+            onEdit={session.editGoal}
+            onPause={session.pauseGoal}
+            onResume={session.resumeGoal}
+            onCancel={session.cancelGoal}
+          />
+        )} />
     </>
   )
 

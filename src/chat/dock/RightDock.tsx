@@ -67,6 +67,7 @@ type RightDockProps = {
   conversationTitle?: string
   subagent?: DockSubagent | null
   onBackFromSubagent?: () => void
+  onOpenConversation?: (id: string) => void
   onToggleTab: (tab: DockTab) => void
   onOpenTabRequestHandled: (request: DockOpenTabRequest) => void
   onWidthChange: (width: number) => void
@@ -135,6 +136,7 @@ export const RightDock = memo(function RightDock({
   previewRequest,
   subagent,
   onBackFromSubagent,
+  onOpenConversation,
   onToggleTab,
   onOpenTabRequestHandled,
   onWidthChange,
@@ -356,6 +358,7 @@ export const RightDock = memo(function RightDock({
           active={open && shown === 'tasks'}
           lang={lang}
           conversationId={conversationId}
+          onOpenConversation={onOpenConversation}
         />}
       </div>
       {open && shown === 'devices' && <DevicePanel conversationId={conversationId} lang={lang} />}

@@ -26,6 +26,8 @@ import { requestDockSubagent } from './dockPreview'
 import { AgentAvatar } from '../AgentAvatar'
 import { BackgroundTaskIcon } from './BackgroundTaskIcon'
 import { AgentStatus } from '../AgentProgress'
+import { DelegationTaskListRow } from '../AgentHub'
+import { isDelegationPending, useDelegationProjection, type DelegationChild } from '../delegation'
 import { useSubagentRoster } from '../useSubagentRoster'
 import { subagentsApi, type SubagentView } from '../../api/subagents'
 import { useGitBadge } from './useGitBadge'
@@ -59,6 +61,7 @@ type WorkspaceActionsMenuProps = {
   readOnly?: boolean
   onOpenGitPanel?: () => void
   onOpenTasks?: () => void
+  onOpenConversation?: (id: string) => void
   historyBranches?: HistoryBranchActions | null
   environment?: WorkspaceEnvironment | null
   usage?: WorkspaceUsageSource | null
@@ -190,6 +193,7 @@ function WorkspaceActionsPanel({
   readOnly = false,
   onOpenGitPanel,
   onOpenTasks,
+  onOpenConversation,
   historyBranches,
   environment,
   usage,
@@ -233,6 +237,7 @@ function WorkspaceActionsPanel({
     })
   }
   const { roster, refresh: refreshRoster } = useSubagentRoster(open ? conversationId : null)
+  const { children: delegated } = useDelegationProjection(conversationId, show.subagents)
 
   // 窗口恢复内联布局时，清掉临时浮层状态。
   useLayoutEffect(() => { if (inline) setPopoverOpen(false) }, [inline])
@@ -473,6 +478,15 @@ function WorkspaceActionsPanel({
 
   const runningAgents = roster?.agents.filter(agent => agent.status === 'running') ?? []
   const finishedAgents = roster?.agents.filter(agent => agent.status !== 'running') ?? []
+  const runningDelegations = delegated.filter(child => isDelegationPending(child.status))
+  const finishedDelegations = delegated.filter(child => !isDelegationPending(child.status))
+  const runningAgentCount = (roster?.runningCount ?? 0) + runningDelegations.length
+  const finishedAgentCount = finishedAgents.length + finishedDelegations.length
+  const delegatedRow = (child: DelegationChild) => conversationId && <DelegationTaskListRow key={child.taskId}
+    child={child} conversationId={conversationId} onOpenConversation={onOpenConversation && (id => {
+      setPopoverOpen(false)
+      onOpenConversation(id)
+    })} />
   const agentRow = (agent: SubagentView) => (
     <div key={agent.id} className="group/agent flex items-center">
       <PanelRow
@@ -500,12 +514,13 @@ function WorkspaceActionsPanel({
     </div>
   )
 
-  const tasksLabel = runningTasks > 0 ? t.chatBgJobsRunning.replace('{n}', String(runningTasks)) : t.dockTabTasks
+  const activeWorkCount = runningTasks + runningDelegations.length
+  const tasksLabel = activeWorkCount > 0 ? t.chatBgJobsRunning.replace('{n}', String(activeWorkCount)) : t.dockTabTasks
 
   return (
     <div ref={wrapRef} className="relative shrink-0" data-tauri-drag-region="false">
       <IconButton
-        label={runningTasks > 0 ? `${t.workspaceMenu} · ${tasksLabel}` : t.workspaceMenu}
+        label={activeWorkCount > 0 ? `${t.workspaceMenu} · ${tasksLabel}` : t.workspaceMenu}
         size="sm"
         variant="ghost"
         disabled={readOnly}
@@ -519,7 +534,7 @@ function WorkspaceActionsPanel({
         className="relative"
       >
         <SquareMenu size={15} strokeWidth={1.75} />
-        {runningTasks > 0 && !open && (
+        {activeWorkCount > 0 && !open && (
           <span aria-hidden className="absolute right-1 top-1 flex size-1.5">
             <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-75 motion-reduce:hidden" />
             <span className="relative inline-flex size-1.5 rounded-full bg-emerald-500" />
@@ -736,7 +751,7 @@ function WorkspaceActionsPanel({
           {show.tasks && conversationId && tasks.length > 0 && <PanelSection>
             <div className="flex items-center gap-2 px-2.5 pb-1 pt-1.5 text-[12px] font-medium text-neutral-400">
               <span className="min-w-0 flex-1">{t.chatBgJobs}</span>
-              {runningTasks > 0 && <span aria-label={tasksLabel} className="shrink-0 text-success">{runningTasks}</span>}
+              {runningTasks > 0 && <span aria-label={t.chatBgJobsRunning.replace('{n}', String(runningTasks))} className="shrink-0 text-success">{runningTasks}</span>}
               {onOpenTasks && <IconButton label={t.dockTabTasks} variant="ghost" size="sm" onClick={() => { setPopoverOpen(false); onOpenTasks() }}>
                 <Activity size={14} />
               </IconButton>}
@@ -755,25 +770,27 @@ function WorkspaceActionsPanel({
             </div>
           </PanelSection>}
 
-          {show.subagents && roster && roster.agents.length > 0 && (
+          {show.subagents && ((roster?.agents.length ?? 0) + delegated.length > 0) && (
             <PanelSection>
               <div className="flex items-center justify-between px-2.5 pb-1 pt-1.5 text-[12px] font-medium text-neutral-400">
                 <span>{t.workspaceSubagents}</span>
-                {roster.runningCount > 0 && (
+                {runningAgentCount > 0 && (
                   <span className="inline-flex items-center gap-1.5 font-normal text-success">
                     <span aria-hidden className="size-1.5 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" />
-                    {t.workspaceSubagentsRunningShort.replace('{n}', String(roster.runningCount))}
+                    {t.workspaceSubagentsRunningShort.replace('{n}', String(runningAgentCount))}
                   </span>
                 )}
               </div>
               <div className="custom-scrollbar max-h-[13.5rem] overflow-y-auto">
                 {runningAgents.map(agentRow)}
-                {finishedAgents.length > 0 && <details className="group/finished">
+                {runningDelegations.map(delegatedRow)}
+                {finishedAgentCount > 0 && <details className="group/finished">
                   <summary className={`${ITEM} list-none`}>
                     <ChevronRight size={14} className="shrink-0 transition-transform group-open/finished:rotate-90" aria-hidden="true" />
-                    {t.chatBgFinished} · {finishedAgents.length}
+                    {t.chatBgFinished} · {finishedAgentCount}
                   </summary>
                   {finishedAgents.map(agentRow)}
+                  {finishedDelegations.map(delegatedRow)}
                 </details>}
               </div>
             </PanelSection>

@@ -1,7 +1,8 @@
 // `knowledge_search` 工具结果解析：把 structured_content.hits 转成来源卡视图模型。
 // 拆成独立模块（非组件），避免 ToolCallBlock.tsx 触发 react-refresh/only-export-components。
 import type { ToolCallRecord } from './types'
-import { toolRecordRawName } from './segments'
+import { canonicalToolName } from './segments'
+import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
 
 export interface KbHitView {
   n: number
@@ -31,8 +32,10 @@ function asNumber(value: unknown): number {
 
 /** Parse `knowledge_search` structured hits into source-card view models. */
 export function knowledgeSearchHits(toolCall: ToolCallRecord): KbHitView[] | null {
-  if (toolRecordRawName(toolCall) !== 'knowledge_search') return null
-  const structured = asObject(toolCall.structured_content ?? toolCall.structuredContent)
+  if (canonicalToolName(toolCall) !== 'knowledge_search') return null
+  const structured = kivioMcpInvocation(toolCall)?.name === 'kivio_knowledge_search'
+    ? kivioMcpResult(toolCall)
+    : asObject(toolCall.structured_content ?? toolCall.structuredContent)
   const hits = structured?.hits
   if (!Array.isArray(hits) || hits.length === 0) return null
   const views = hits

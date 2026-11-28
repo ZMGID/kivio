@@ -46,6 +46,7 @@ export interface ConversationTitlebarControlsProps {
   projectName: string | null
   onOpenGitPanel: () => void
   onOpenTasks: () => void
+  onOpenConversation?: (id: string) => void
   historyBranches?: HistoryBranchActions | null
   environment?: WorkspaceEnvironment | null
   usage?: WorkspaceUsageSource | null
@@ -81,6 +82,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
   projectName,
   onOpenGitPanel,
   onOpenTasks,
+  onOpenConversation,
   historyBranches,
   environment,
   usage,
@@ -142,7 +144,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
           <ConversationHistoryBranches conversationId={conversationId} lang={uiLang} {...historyBranches} />
         )}
         {showWorkspace && (
-          <WorkspaceActionsMenu workdir={workdir} projectName={projectName} conversationId={conversationId} dockOpen={dockOpen} lang={uiLang} readOnly={readOnly} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState} />
+          <WorkspaceActionsMenu workdir={workdir} projectName={projectName} conversationId={conversationId} dockOpen={dockOpen} lang={uiLang} readOnly={readOnly} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} onOpenConversation={onOpenConversation} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState} />
         )}
         {usesNativeTitlebar && !usesChatRuntime && !dockOpen && (
           <div className="shrink-0" data-tauri-drag-region="false">

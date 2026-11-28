@@ -53,7 +53,7 @@ const ARTIFACT_DEFINITION_HINT = /\]:\s*<?artifact:/
 /** Parse real Markdown links/images; examples in code must not hide deliveries.
  * Message texts are passed separately: only the ones that mention an artifact
  * are parsed, so long reasoning and tool-heavy runs cost nothing here. */
-export function referencedArtifactIds(markdown: string | readonly string[]): Set<string> {
+export function referencedArtifactIds(markdown: string | readonly string[], kind: 'all' | 'image' = 'all'): Set<string> {
   const texts = typeof markdown === 'string' ? [markdown] : markdown
   const mentioning = [...new Set(texts.filter(text => text.includes('artifact:')))]
   const ids = new Set<string>()
@@ -61,24 +61,25 @@ export function referencedArtifactIds(markdown: string | readonly string[]): Set
   // Definitions resolve across the whole message, so that rare shape keeps one joint parse.
   const sources = texts.length > 1 && mentioning.some(text => ARTIFACT_DEFINITION_HINT.test(text))
     ? [texts.join('\n\n')] : mentioning
-  for (const source of sources) for (const id of parsedArtifactIds(source)) ids.add(id)
+  for (const source of sources) for (const id of parsedArtifactIds(source)[kind]) ids.add(id)
   return ids
 }
 
 // Rows remount while scrolling and switching, and a message asks twice per mount.
-const parsedIds = new Map<string, readonly string[]>()
+type ArtifactReferences = { all: Set<string>; image: Set<string> }
+const parsedIds = new Map<string, ArtifactReferences>()
 
-function parsedArtifactIds(markdown: string): readonly string[] {
+function parsedArtifactIds(markdown: string): ArtifactReferences {
   const cached = parsedIds.get(markdown)
   if (cached) return cached
-  const ids = [...collectReferencedArtifactIds(markdown)]
+  const ids = collectReferencedArtifactIds(markdown)
   if (parsedIds.size >= 64) parsedIds.delete(parsedIds.keys().next().value!)
   parsedIds.set(markdown, ids)
   return ids
 }
 
-function collectReferencedArtifactIds(markdown: string): Set<string> {
-  const ids = new Set<string>()
+function collectReferencedArtifactIds(markdown: string): ArtifactReferences {
+  const ids: ArtifactReferences = { all: new Set(), image: new Set() }
   const tree = parser.parse(markdown) as ReferenceNode
   const definitions = new Map<string, string>()
   const visit = (node: ReferenceNode, callback: (node: ReferenceNode) => void) => {
@@ -95,7 +96,9 @@ function collectReferencedArtifactIds(markdown: string): Set<string> {
       : node.type === 'linkReference' || node.type === 'imageReference'
         ? definitions.get((node.identifier ?? '').toLowerCase()) : undefined
     const id = url ? artifactReferenceId(url) : null
-    if (id) ids.add(id)
+    if (!id) return
+    ids.all.add(id)
+    if (node.type === 'image' || node.type === 'imageReference') ids.image.add(id)
   })
   return ids
 }

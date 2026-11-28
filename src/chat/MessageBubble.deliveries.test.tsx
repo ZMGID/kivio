@@ -118,6 +118,32 @@ describe('selected final deliverables', () => {
     expect(screen.queryByLabelText('展示文件')).not.toBeInTheDocument()
   })
 
+  it.each(['structured', 'text'])('shows a generated Kivio image from a %s result on reopen and when cited', format => {
+    const image = prepared.artifacts![1]
+    const result = format === 'structured'
+      ? { structured_content: { kivioMcpResult: { images: [{ id: image.id, name: image.name }] } } }
+      : { result_preview: `Generated image.\n[${image.name}](artifact://${image.id})` }
+    const message: ChatMessage = { ...prepared, artifacts: [image], tool_calls: [{
+      id: 'prepare', name: 'mcp__Kivio-server__kivio_generate_image', source: 'external_cli', status: 'completed',
+      ...result,
+    }] }
+    const live = render(<MessageBubble message={message} messageStreaming />)
+    expect(screen.getByRole('img')).toHaveAttribute('src', image.data_url)
+    live.unmount()
+
+    const reopened = render(<MessageBubble message={message} />)
+    expect(screen.getByRole('img')).toHaveAttribute('src', image.data_url)
+    reopened.rerender(<MessageBubble message={{ ...withAnswer('[Generated image](artifact://art_final)'),
+      artifacts: message.artifacts, tool_calls: message.tool_calls,
+    }} />)
+    expect(screen.getByRole('img')).toHaveAttribute('src', image.data_url)
+    reopened.rerender(<MessageBubble message={{ ...withAnswer('![Generated image](artifact://art_final)'),
+      artifacts: message.artifacts, tool_calls: message.tool_calls,
+    }} />)
+    expect(screen.getByRole('img', { name: 'Generated image' })).toBeVisible()
+    expect(screen.getAllByRole('img')).toHaveLength(1)
+  })
+
   it('does not treat an artifact link inside a code example as a delivered file', () => {
     render(<MessageBubble message={withAnswer('Example: `[Recording](artifact:art_video)`')} />)
     expect(screen.getByLabelText('交付文件')).toHaveTextContent('demo.mp4')

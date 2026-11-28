@@ -1,5 +1,5 @@
 import { requestDockPreview } from './dock/dockPreview'
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
+import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import {
   AlertCircle,
   Check,
@@ -11,7 +11,7 @@ import {
   RotateCcw,
 } from 'lucide-react'
 import { Button, IconButton } from '../components/Button'
-import { useT, type I18n } from '../components/i18n'
+import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
 import { api } from '../api/tauri'
 import { record } from '../api/subagents'
@@ -40,6 +40,9 @@ import { WorkTimelineWindow } from './WorkTimelineWindow'
 import type { ChatReadingBlock } from './chatReadingPosition'
 import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { SubagentLifecycleEvent, ExternalSubagentEvents } from './SubagentTimelineEvents'
+import { asRemoteSubagentMember, asSubagentMember, delegationForMessage, DelegationProjectionContext, OpenDelegatedConversation } from './delegation'
+import { SharedSubagentGroup } from './SharedSubagentGroup'
+import { mcpActionReceipt } from './mcpActionReceipts'
 import { ModelIcon } from '../components/ModelIcon'
 import { ToolCallBlock, ToolCallCluster, ImageReadCluster } from './ToolCallBlock'
 import { ToolCallErrorBoundary } from './ToolCallErrorBoundary'
@@ -771,6 +774,7 @@ function renderProcessSegments({
       && !lifecycleSubagentProvider(tool)
       && !(tool.source === 'external_cli' && canonicalToolName(tool) === 'agent')
       && !isNativeTaskToolCall(tool)
+      && !mcpActionReceipt(tool)
   }
   for (let index = 0; index < segments.length; ) {
     const segment = segments[index]
@@ -1102,7 +1106,7 @@ function TimelineSegments({
       (segment, afterReply) => {
         const tool = toolCallById.get(segmentToolCallId(segment))
         if (!tool) return
-        if (messageFromKivioTool(tool) || isVisiblePresentation(tool) || isUserInjectedToolCall(tool)
+        if (mcpActionReceipt(tool) || messageFromKivioTool(tool) || isVisiblePresentation(tool) || isUserInjectedToolCall(tool)
           || isAwaitingAskUser(tool) || isPendingPermissionTool(tool)) return 'presentation'
         if (afterReply && tool.status) {
           const status = normalizeToolCallStatus(tool.status)
@@ -1113,15 +1117,18 @@ function TimelineSegments({
     )
     const processGroups = groupItems.filter(item => item.type === 'group')
     const allProcessSegments = processGroups.flatMap(item => item.segments)
-    const referencedIds = referencedArtifactIds(groupItems
-      .filter(item => item.type === 'text').map(item => segmentText(item.segment)))
+    const answerTexts = groupItems.filter(item => item.type === 'text').map(item => segmentText(item.segment))
+    const referencedIds = referencedArtifactIds(answerTexts)
+    let inlineImageIds: Set<string> | undefined
     const presentedIds = new Set<string>()
     const presentationExclusions = new Map<string, ReadonlySet<string>>()
     for (const item of groupItems) {
       if (item.type !== 'presentation') continue
-      presentationExclusions.set(item.segment.id, new Set([...referencedIds, ...presentedIds]))
       const tool = toolCallById.get(segmentToolCallId(item.segment))
       const presentation = tool ? artifactPresentationFromToolCall(tool) : null
+      const inAnswer = presentation?.mode === 'generated_image'
+        ? (inlineImageIds ??= referencedArtifactIds(answerTexts, 'image')) : referencedIds
+      presentationExclusions.set(item.segment.id, new Set([...inAnswer, ...presentedIds]))
       presentation?.artifactIds.forEach(id => presentedIds.add(id))
     }
     const fallbackIds = [...new Set(toolCalls.flatMap(tool => {
@@ -1336,6 +1343,9 @@ function MessageBubbleComponent({
   const t = useT()
   const connectingTitle = messageStreaming && cliConnecting ? t.chatMsgCliConnecting : undefined
   const isUser = message.role === 'user'
+  const zh = useLang() === 'zh'
+  const { children: delegations } = useContext(DelegationProjectionContext)
+  const openDelegatedConversation = useContext(OpenDelegatedConversation)
   const showAnswer = !turnWork?.foldAnswer || turnWork.open
   const streamOutcome = message.stream_outcome ?? message.streamOutcome
   const cancelled = streamOutcome === 'cancelled'
@@ -1358,7 +1368,9 @@ function MessageBubbleComponent({
   const prepared = useMemo(() => {
     const attachments = message.attachments ?? []
     const recordedCalls = message.tool_calls ?? message.toolCalls ?? EMPTY_TOOL_CALLS
-    const hiddenCalls = new Set(recordedCalls.filter(tool => isNativeWaitToolCall(tool) || isNativeIrcToolCall(tool) || isExternalChildToolCall(tool)))
+    const delegated = delegationForMessage(delegations, message.id, recordedCalls)
+    const hiddenCalls = new Set(recordedCalls.filter(tool => delegated.represented.has(tool)
+      || isNativeWaitToolCall(tool) || isNativeIrcToolCall(tool) || isExternalChildToolCall(tool)))
     const hiddenCallIds = new Set([...hiddenCalls].map(toolRecordId).filter(Boolean))
     const visibleCalls = hiddenCalls.size ? recordedCalls.filter(tool => !hiddenCalls.has(tool)) : recordedCalls
     const lifecycleAgentsByCall = new Map<string, string[]>()
@@ -1452,6 +1464,7 @@ function MessageBubbleComponent({
     const hasGeneratedFiles = generatedFileArtifacts.length > 0
 
     return {
+      delegated,
       attachments,
       toolCalls,
       timelineSegments,
@@ -1464,8 +1477,9 @@ function MessageBubbleComponent({
       hasGeneratedImages,
       hasGeneratedFiles,
     }
-  }, [bodyText, conversationArtifactsById, isUser, message])
+  }, [bodyText, conversationArtifactsById, delegations, isUser, message])
   const {
+    delegated,
     attachments,
     toolCalls,
     timelineSegments,
@@ -1620,7 +1634,8 @@ function MessageBubbleComponent({
     )
   }
 
-  if (message.degraded && !hasAnswerContent && !hasTimelineSegments && !toolCalls.length
+  const hasDelegations = delegated.owned.length + delegated.remote.length > 0
+  if (message.degraded && !hasAnswerContent && !hasTimelineSegments && !toolCalls.length && !hasDelegations
     && !message.reasoning && !hasGeneratedImages && !hasGeneratedFiles && !isAgentPlanMessage) return null
 
   return (
@@ -1637,6 +1652,10 @@ function MessageBubbleComponent({
         {!turnWork && messageStreaming && !hasTimelineSegments && (
           <TimelineWorkHeader generating open title={connectingTitle ?? workingGroupTitle(true)} />
         )}
+        {hasDelegations && <SharedSubagentGroup live={messageStreaming} members={[
+          ...delegated.owned.map(child => asSubagentMember(child, openDelegatedConversation, zh)),
+          ...delegated.remote.map(receipt => asRemoteSubagentMember(receipt, zh)),
+        ]} />}
         {toolCalls.length > 0 && !hasTimelineSegments && (
           <section
             aria-label={t.chatMsgToolCalls}

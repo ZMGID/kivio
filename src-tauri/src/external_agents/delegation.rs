@@ -103,7 +103,20 @@ pub(crate) struct DelegatedAgent<'a> {
     pub(crate) requires_confirmation: bool,
 }
 
+impl<'a> DelegatedAgent<'a> {
+    pub(crate) fn with_registered_sandbox(self, sandbox: Option<&'a str>) -> Self {
+        if !self.inherit && sandbox == self.def.delegation.target_mode {
+            return Self { sandbox, ..self };
+        }
+        self
+    }
+}
+
 impl DelegationPolicy {
+    pub(crate) fn is_unrestricted(&self, mode: Option<&str>) -> bool {
+        self.authority(mode) == Unrestricted
+    }
+
     fn authority(&self, mode: Option<&str>) -> Authority {
         match mode.map(str::trim) {
             None | Some("") => self.default,
@@ -128,19 +141,26 @@ impl RuntimeAgentDef {
         target: &'static Self,
     ) -> DelegatedAgent<'a> {
         let inherit = self.id == target.id;
+        let authority = self.delegation.authority(sandbox);
+        let target_policy = target.delegation;
+        let target_sandbox = if inherit {
+            sandbox
+        } else if authority == Unrestricted {
+            target_policy
+                .selected
+                .iter()
+                .find(|(_, authority)| *authority == Unrestricted)
+                .map(|(mode, _)| *mode)
+                .or(target_policy.target_mode)
+        } else {
+            target_policy.target_mode
+        };
         DelegatedAgent {
             def: target,
-            sandbox: if inherit {
-                sandbox
-            } else {
-                target.delegation.target_mode
-            },
+            sandbox: target_sandbox,
             inherit,
             requires_confirmation: !inherit
-                && !self
-                    .delegation
-                    .authority(sandbox)
-                    .permits(target.delegation.authority(target.delegation.target_mode)),
+                && !authority.permits(target_policy.authority(target_sandbox)),
         }
     }
 

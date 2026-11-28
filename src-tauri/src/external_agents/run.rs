@@ -4974,6 +4974,9 @@ fn apply_unified_event(
                 if let Some(record) = tool_calls.get_mut(idx) {
                     apply_external_tool_result(record, &result_content, is_error, now);
                     attach_external_html_render(record, conversation_id, &result_content, is_error);
+                    if !is_error {
+                        preserve_kivio_mcp_result(record, &result_content);
+                    }
                     // 问用户答完时留下的 `askUser` 载荷（问题 + 用户选的答案）在这里落进记录，
                     // 覆盖流解析层塞的原始入参 —— 否则消息流里那块刷新一次就只剩一行灰字。
                     if let Some(answered) = app
@@ -5530,6 +5533,76 @@ fn apply_external_tool_result(
         Some(truncate_for_preview(result_content, 800))
     };
     record.completed_at = Some(now);
+}
+
+fn preserve_kivio_mcp_result(record: &mut ToolCallRecord, content: &str) {
+    let Some(input) = record.structured_content.as_mut() else {
+        return;
+    };
+    let name = [
+        Some(record.name.as_str()),
+        input["name"].as_str(),
+        input["toolName"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|name| {
+        let name = name.strip_prefix("Run ").unwrap_or(name);
+        let name = name
+            .strip_prefix("mcp__")
+            .or_else(|| name.strip_prefix("mcp_"))
+            .unwrap_or(name);
+        let (server, name) = name.split_once(['_', '.', '/'])?;
+        (server.eq_ignore_ascii_case(crate::app_mcp::SERVER_NAME)
+            || server.eq_ignore_ascii_case("kivio"))
+        .then_some(name.strip_prefix('_').unwrap_or(name))
+    });
+    let name = match name {
+        Some("tool_call") => input.get("rawInput").unwrap_or(input)["name"].as_str(),
+        name => name,
+    };
+    if !matches!(
+        name,
+        Some(
+            "delegate_task"
+                | "kivio_thread_launch"
+                | "create_threads"
+                | "kivio_thread_transfer"
+                | "schedule"
+                | "kivio_web_search"
+                | "kivio_web_fetch"
+                | "kivio_knowledge_search"
+                | "kivio_generate_image"
+        )
+    ) {
+        return;
+    }
+    let envelope: serde_json::Value =
+        serde_json::from_str(content).unwrap_or(serde_json::Value::Null);
+    let blocks = envelope.as_array().or_else(|| envelope["content"].as_array());
+    let text = blocks.map(|blocks| {
+        blocks.iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let text = text.as_deref().unwrap_or(content);
+    let structured = envelope
+        .get("structuredContent")
+        .filter(|value| value.is_object())
+        .cloned()
+        .or_else(|| {
+            serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .filter(|value| value.is_object())
+        });
+    if let Some(input) = input.as_object_mut() {
+        if let Some(structured) = structured {
+            input.insert("kivioMcpResult".into(), structured);
+        }
+        input.insert("kivioMcpText".into(), truncate_for_preview(text, 800).into());
+    }
 }
 
 fn attach_background_task_id(record: &mut ToolCallRecord, task_id: &str) {

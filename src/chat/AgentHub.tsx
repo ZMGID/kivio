@@ -1,7 +1,9 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowLeft, Bot, ChevronRight, Users, Wrench, X } from 'lucide-react'
+import { Activity, ArrowLeft, ChevronRight, Square, Users, Wrench, X } from 'lucide-react'
+import { AgentIcon } from '../components/AgentIcon'
 import { Button, IconButton } from '../components/Button'
+import { notifyError } from '../components/appNoticeStore'
 import { useLang } from '../components/i18n'
 import { Input } from '../settings/public/controls'
 import { parsedRecord, record, subagentProgress, subagentsApi, text, type SubagentActivity, type SubagentRoster, type SubagentTranscriptEntry, type SubagentView } from '../api/subagents'
@@ -11,6 +13,7 @@ import { useSubagentRoster } from './useSubagentRoster'
 import { ChatMarkdown } from './ChatMarkdown'
 import { requestDockSubagent, type DockSubagent } from './dock/dockPreview'
 import { TimelineDivider } from './TimelineDivider'
+import { cancelDelegatedTask, delegationStatusLabel, isDelegationPending, type DelegationChild } from './delegation'
 import './AgentHub.css'
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
@@ -28,12 +31,64 @@ function lifecycleLabel(status: string, zh: boolean) {
   return lifecycleLabels.get(status)?.[zh ? 0 : 1]
 }
 
-export function SubagentTaskList({ conversationId, roster }: { conversationId: string; roster: SubagentRoster }) {
+export function DelegationTaskListRow({ child, conversationId, onOpenConversation }: {
+  child: DelegationChild
+  conversationId: string
+  onOpenConversation?: (id: string) => void
+}) {
+  const zh = useLang() === 'zh'
+  const [stopping, setStopping] = useState(false)
+  const remote = child.threadId.startsWith('peer:')
+  const openConversation = remote ? undefined : onOpenConversation
+  const title = child.title || (zh ? '委派任务' : 'Delegated task')
+  const detail = child.error || child.activity
+  const label = delegationStatusLabel(child.status, zh, child.waitingForInput, remote)
+  const status = child.waitingForInput ? 'waiting_for_input' : child.status
+  const stop = async () => {
+    setStopping(true)
+    try { await cancelDelegatedTask(conversationId, child.taskId) }
+    catch (error) { notifyError(errorText(error)) }
+    finally { setStopping(false) }
+  }
+  const content = <>
+    {child.runtime && <AgentIcon id={child.runtime} size={16} className="shrink-0" />}
+    <span className="flex min-w-0 flex-1 flex-col">
+      <span className="truncate font-medium">{title}</span>
+      {detail && <span className="truncate text-[11px] text-[var(--text-muted)]">{detail}</span>}
+    </span>
+    <AgentStatus state={status} label={label} zh={zh} />
+    {openConversation && <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />}
+  </>
+  return <div className="group/agent flex items-center">
+    {openConversation ? <button type="button" className="kv-agent-list-row" title={detail ?? title}
+      onClick={() => openConversation(child.threadId)}>{content}</button>
+      : <div className="kv-agent-list-row" title={detail ?? title}>{content}</div>}
+    {!remote && isDelegationPending(child.status) && <IconButton variant="ghost" size="sm" disabled={stopping}
+      label={zh ? `停止 ${title}` : `Stop ${title}`}
+      className="shrink-0 opacity-0 transition-opacity focus-visible:opacity-100 group-hover/agent:opacity-100"
+      onClick={() => void stop()}>
+      <Square size={12} strokeWidth={2} aria-hidden="true" />
+    </IconButton>}
+  </div>
+}
+
+export function SubagentTaskList({ conversationId, roster, delegated = [], onOpenConversation }: {
+  conversationId: string
+  roster: SubagentRoster | null
+  delegated?: readonly DelegationChild[]
+  onOpenConversation?: (id: string) => void
+}) {
   const zh = useLang() === 'zh'
   const [showActivity, setShowActivity] = useState(false)
-  if (!roster.agents.length) return null
-  const active = roster.agents.filter(agent => agent.status === 'running')
-  const finished = roster.agents.filter(agent => agent.status !== 'running')
+  const agents = roster?.agents ?? []
+  if (!agents.length && !delegated.length) return null
+  const active = agents.filter(agent => agent.status === 'running')
+  const finished = agents.filter(agent => agent.status !== 'running')
+  const activeDelegations = delegated.filter(child => isDelegationPending(child.status))
+  const finishedDelegations = delegated.filter(child => !isDelegationPending(child.status))
+  const finishedCount = finished.length + finishedDelegations.length
+  const delegatedRow = (child: DelegationChild) => <DelegationTaskListRow key={child.taskId} child={child}
+    conversationId={conversationId} onOpenConversation={onOpenConversation} />
   const agentRow = (agent: SubagentView) => <button key={agent.id} type="button" className="kv-agent-list-row" onClick={() => requestDockSubagent({ conversationId, agentId: agent.id })}>
     <AgentAvatar agentId={agent.id} />
     <span className="min-w-0 flex-1 truncate font-medium">{agent.displayName || agent.id}</span>
@@ -44,18 +99,20 @@ export function SubagentTaskList({ conversationId, roster }: { conversationId: s
     <header className="flex items-center gap-2 px-2 py-1.5">
       <Users size={15} aria-hidden="true" />
       <h3 className="min-w-0 flex-1 text-xs font-semibold">{zh ? '子代理' : 'Subagents'}</h3>
-      <IconButton variant="ghost" aria-haspopup="dialog" label={zh ? '查看子代理活动' : 'View subagent activity'} onClick={() => setShowActivity(true)}><Activity size={15} /></IconButton>
+      {agents.length > 0 && <IconButton variant="ghost" aria-haspopup="dialog" label={zh ? '查看子代理活动' : 'View subagent activity'} onClick={() => setShowActivity(true)}><Activity size={15} /></IconButton>}
     </header>
-    {active.length > 0 && <section className="kv-agent-group">
+    {active.length + activeDelegations.length > 0 && <section className="kv-agent-group">
       <h4>{zh ? '进行中' : 'Active'}</h4>
       {active.map(agentRow)}
+      {activeDelegations.map(delegatedRow)}
     </section>}
-    {finished.length > 0 && <details className="kv-agent-group group/finished">
+    {finishedCount > 0 && <details className="kv-agent-group group/finished">
       <summary className="kv-agent-list-row list-none">
         <ChevronRight size={14} className="shrink-0 transition-transform group-open/finished:rotate-90" aria-hidden="true" />
-        {zh ? '已结束' : 'Finished'} · {finished.length}
+        {zh ? '已结束' : 'Finished'} · {finishedCount}
       </summary>
       {finished.map(agentRow)}
+      {finishedDelegations.map(delegatedRow)}
     </details>}
     {showActivity && <SubagentDialog title={zh ? '子代理活动' : 'Subagent activity'} onClose={() => setShowActivity(false)}>
       <SubagentActivityList conversationId={conversationId} roster={roster} onSelect={entry => {
@@ -127,7 +184,10 @@ export function SubagentSidebar({ target, onBack, conversationTitle }: { target:
         origin={parentTitle && <TimelineDivider label={zh ? '子代理来源' : 'Subagent origin'} action={parent ? {
           label: parentTitle, open: () => requestDockSubagent({ conversationId, agentId: parent.id }),
         } : mainParent && onBack ? { label: parentTitle, open: onBack } : undefined}>
-          <Bot size={13} aria-hidden="true" />{zh ? '父对话' : 'Subagent of'} · {parentTitle}
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            {parent ? <AgentAvatar agentId={parent.id} /> : mainParent && <AgentIcon id="kivio" size={14} />}
+            <span className="truncate">{zh ? '父对话' : 'Subagent of'} · {parentTitle}</span>
+          </span>
         </TimelineDivider>} />
       : <div className="kv-agent-panel-scroll custom-scrollbar text-sm">
         {error ? <div role="alert"><p className="mb-2 break-words">{error}</p><Button size="sm" onClick={refresh}>{zh ? '重试' : 'Retry'}</Button></div>

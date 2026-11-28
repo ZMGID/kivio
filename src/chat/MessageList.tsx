@@ -20,6 +20,7 @@ import type { QueuedMessage } from './hooks/useMessageQueue'
 import { QueuedMessages } from './QueuedMessages'
 import { isNativeTaskToolCall, isSubagentTimelineSegment, userSteerId, userFollowUpId } from './segments'
 import { MessageBubble, type TurnWorkDisclosure } from './MessageBubble'
+import { DelegationProjectionContext, OpenDelegatedConversation, useDelegationProjection } from './delegation'
 import { DegradedAnswerCard } from './DegradedAnswerCard'
 import { MessageGroup } from './MessageGroup'
 import { useMultiAnswerViewMode } from './multiAnswerViewMode'
@@ -406,6 +407,7 @@ function MessageListBase({
   historyLoadError,
   onFocusHistoryMessage,
 }: MessageListProps) {
+  const delegationProjection = useDelegationProjection(conversationId ?? null)
   // The turn rail reads its full directory only when the reader uses it. Keep
   // the window anchors available while a request is pending or superseded.
   const [railInterest, setRailInterest] = useState<string | null>(null)
@@ -3183,6 +3185,8 @@ function MessageListBase({
 
       >
         <ScrollFollowingContext.Provider value={followContext}>
+        <OpenDelegatedConversation.Provider value={onOpenConversation}>
+        <DelegationProjectionContext.Provider value={delegationProjection}>
         <div ref={setContentEl} className={`chat-message-list-inner mx-auto w-full px-6 ${hasWideGroups ? 'chat-message-list-inner--wide' : 'max-w-4xl'}`}>
           <div data-chat-rows-root className="relative w-full">
             <div aria-hidden="true" style={{ height: historySize }} />
@@ -3191,6 +3195,8 @@ function MessageListBase({
             </div>
           </div>
         </div>
+        </DelegationProjectionContext.Provider>
+        </OpenDelegatedConversation.Provider>
         </ScrollFollowingContext.Provider>
       </div>
       {/* 上下边界渐变遮罩，纯覆盖层。颜色必须跟 .chat-main-pane 的底色走（--theme-surface）——

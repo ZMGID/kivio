@@ -28,7 +28,7 @@ describe('OpenCode subagent timeline', () => {
   it.each(['Agent', 'Task', 'subagent', 'subagent_fork', 'workflow', 'ralph'])('replaces every legacy %s card even before arguments arrive', (name) => {
     const { rerender } = render(<ToolCallBlock toolCall={call({ name, arguments: {}, status: 'running' })} />)
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /开始工作/ })).toBeVisible()
+    expect(screen.getByRole('button', { name: /运行中/ })).toBeVisible()
     rerender(<ToolCallBlock toolCall={call({ name, arguments: {}, status: 'success',
       structured_content: { type: 'subagent', name: 'Worker', model: 'model-a', result: 'Final report',
         usage: { inputTokens: 30, outputTokens: 10, totalTokens: 40 },
@@ -45,7 +45,7 @@ describe('OpenCode subagent timeline', () => {
   it('recognizes partial ACP arguments from structured content and hides historical child tool rows', () => {
     const root = call()
     render(<ToolCallBlock toolCall={{ ...root, arguments: {}, structured_content: root.arguments }} />)
-    expect(screen.getByRole('button', { name: 'Inspect source 开始工作' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Inspect source 运行中' })).toBeVisible()
     render(<ToolCallBlock toolCall={call({ name: 'Inspect source: shell', arguments: {
       sessionUpdate: 'tool_call', name: 'shell', kind: 'execute', rawInput: { command: 'dir' },
       _meta: { 'opencode/child-session': { id: 'child', parentID: 'parent', depth: 1 } },
@@ -69,19 +69,19 @@ describe('OpenCode subagent timeline', () => {
     } }))).toBeNull()
   })
 
-  it('keeps one lifecycle entry while arguments, progress and the final reply arrive', () => {
+  it('updates a single card as arguments, progress and the final reply arrive', () => {
     const pending = call({ arguments: { sessionUpdate: 'tool_call', name: 'subagent', kind: 'think', rawInput: {} } })
     const { rerender } = render(<ToolCallBlock toolCall={pending} />)
-    expect(screen.getByRole('button', { name: 'OpenCode 子代理 开始工作' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'OpenCode 子代理 运行中' })).toBeVisible()
     rerender(<ToolCallBlock toolCall={call({ result_preview: 'Reading source' })} />)
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    const started = screen.getByRole('button', { name: 'Inspect source 开始工作' })
-    expect(within(started).getByTitle('opencode')).toBeInTheDocument()
+    const started = screen.getByRole('button', { name: 'Inspect source 运行中' })
+    expect(within(started).getByTitle('opencode').querySelector('.agent-icon')).toHaveStyle({ maskImage: 'url("/agent-icons/opencode.svg")' })
     fireEvent.click(started)
     expect(within(screen.getByRole('dialog')).getByText('Read the code')).toBeVisible()
     expect(within(screen.getByRole('dialog')).getByText('Reading source')).toBeVisible()
     rerender(<ToolCallBlock toolCall={call({ status: 'success', result_preview: '<subagent session_id="child">\nFound the cause\n</subagent>' })} />)
-    expect(screen.getByRole('button', { name: 'Inspect source 已完成' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Inspect source 已完成' })).toBe(started)
     expect(within(screen.getByRole('dialog')).getByText('Found the cause')).toBeVisible()
     expect(screen.queryByText(/session_id=/)).not.toBeInTheDocument()
   })
@@ -100,9 +100,12 @@ describe('OpenCode subagent timeline', () => {
     }} />)
     fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
     expect(screen.queryByText(/Inspect source: shell|opencode\/child-session/)).not.toBeInTheDocument()
-    const starts = screen.getAllByRole('button', { name: 'Inspect source 开始工作' })
-    expect(starts).toHaveLength(2)
-    expect(starts[0].parentElement).toBe(starts[1].parentElement)
+    const group = screen.getByRole('button', { name: '2 个子代理' })
+    expect(group).toHaveAttribute('aria-expanded', 'false')
+    expect(group).toHaveTextContent('1 运行中')
+    expect(group).toHaveTextContent('1 已完成')
+    fireEvent.click(group)
+    expect(screen.getByRole('button', { name: 'Inspect source 运行中' })).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Inspect source 已完成' }))
     expect(within(screen.getByRole('dialog')).getByText('CHILD_OK')).toBeVisible()
     expect(screen.queryByText(/<subagent/)).not.toBeInTheDocument()
@@ -113,6 +116,7 @@ describe('OpenCode subagent timeline', () => {
       result_preview: '<subagent>Started in background</subagent>',
       structured_content: { rawOutput: { metadata: { status: 'running', sessionID: 'child' } } },
     })} />)
+    expect(screen.getByRole('button', { name: 'Inspect source 运行中' })).toBeVisible()
     expect(screen.queryByRole('button', { name: 'Inspect source 已完成' })).not.toBeInTheDocument()
     rerender(<ToolCallBlock toolCall={call({ status: 'cancelled',
       structured_content: { rawOutput: { metadata: { status: 'running' } } },

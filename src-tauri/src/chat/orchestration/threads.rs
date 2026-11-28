@@ -9,6 +9,7 @@ pub(super) async fn batch(
     queue: &OrchestrationQueue,
     caller: Caller<'_>,
     args: Value,
+    dispatch: Option<DelegationDispatch>,
 ) -> Result<Value, String> {
     let items = args["threads"]
         .as_array()
@@ -50,7 +51,7 @@ pub(super) async fn batch(
             args["task"] = prompt.clone();
             args["wake_on_completion"] = json!(false);
             args["request_id"] = json!(format!("batch:{:x}:{index}", Sha256::digest(&request)));
-            Box::pin(Tool::Delegate.call(app, caller, args)).await
+            Box::pin(Tool::Delegate.call_inner(app, caller, args, None, dispatch.clone())).await
         } else {
             Box::pin(Tool::Launch.call(app, caller, args)).await
         };

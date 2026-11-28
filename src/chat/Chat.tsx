@@ -2658,6 +2658,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       projectName={selectedProject?.name || conversationProject?.name || null}
       onOpenGitPanel={handleOpenDockGit}
       onOpenTasks={handleOpenDockTasks}
+      onOpenConversation={handleSidebarSelectConversation}
       historyBranches={currentConversation && !usesExternalRuntime ? {
         revision: currentConversation.revision,
         disabled: isCurrentConversationBusy() || streamCoarse.streaming || streamCoarse.streamFrozen || streamCoarse.cancelling || conversationOccupied,
@@ -2703,6 +2704,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     dockWorkdir,
     handleOpenDockGit,
     handleOpenDockTasks,
+    handleSidebarSelectConversation,
     handleSwitchBranch,
     isCurrentConversationBusy,
     savingSelection,
@@ -3229,6 +3231,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
               conversationTitle={currentConversation?.title}
               subagent={dock.subagent.selection}
               onBackFromSubagent={dock.subagent.close}
+              onOpenConversation={handleSidebarSelectConversation}
               onToggleTab={dock.setTab}
               onOpenTabRequestHandled={dock.onOpenTabRequestHandled}
               onWidthChange={dock.setWidth}

@@ -222,6 +222,16 @@ describe('groupTimelineSegments', () => {
 
 describe('summarizeToolGroup', () => {
   it.each([
+    ['kivio_web_fetch', '读取 1 个网页'],
+    ['kivio_web_search', '搜索网络'],
+    ['kivio_knowledge_search', '检索知识库'],
+    ['kivio_generate_image', '处理图像'],
+  ])('describes completed %s calls in the folded timeline', (name, text) => {
+    const call = tool({ id: 'c1', name: `mcp__Kivio-server__${name}`, source: 'external_cli' })
+    expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [call]).text).toBe(text)
+  })
+
+  it.each([
     { name: 'view_file', arguments: { path: 'probe.txt' }, text: '读取 1 个文件' },
     { name: 'Read the fixture', arguments: { sessionUpdate: 'tool_call', kind: 'read', rawInput: { path: 'probe.txt' } }, text: '读取 1 个文件' },
     { name: 'Check the output', arguments: { sessionUpdate: 'tool_call', kind: 'execute' }, text: '执行 1 条命令' },

@@ -11,7 +11,9 @@ use crate::state::AppState;
 
 use super::commands::catalog::{create_chat_conversation_configured, ConversationLaunch};
 use super::commands::interaction::{request_scoped_tool_approval, withdraw_tool_confirm};
-use super::orchestration_queue::{ChildTask, OrchestrationQueue, QueueStatus, QueuedMessage};
+use super::orchestration_queue::{
+    ChildTask, DelegationDispatch, OrchestrationQueue, QueueStatus, QueuedMessage,
+};
 use super::repository::{repository, repository_error};
 use super::storage::{load_conversation, resolve_conversation_project};
 use super::types::{
@@ -293,7 +295,22 @@ impl Tool {
         caller: Caller<'_>,
         arguments: Value,
     ) -> Result<Value, String> {
-        self.call_inner(app, caller, arguments, None).await
+        let dispatch = match (self, caller) {
+            (Self::Delegate | Self::CreateThreads, Caller::Chat { source, .. }) => {
+                app.try_state::<AppState>().and_then(|state| {
+                    state
+                        .chat_protocol()
+                        .single_running(source, |run| DelegationDispatch {
+                            run_id: run.run_id.clone(),
+                            message_id: run.message_id.clone(),
+                            source_agent_id: None,
+                        })
+                })
+            }
+            _ => None,
+        };
+        self.call_inner(app, caller, arguments, None, dispatch)
+            .await
     }
 
     pub(crate) async fn call_approved_peer_task(
@@ -316,6 +333,7 @@ impl Tool {
             },
             arguments,
             Some(review),
+            None,
         )
         .await
     }
@@ -326,6 +344,7 @@ impl Tool {
         caller: Caller<'_>,
         arguments: Value,
         approved_peer_task: Option<&PeerApproval>,
+        dispatch: Option<DelegationDispatch>,
     ) -> Result<Value, String> {
         let wait = matches!(self, Self::Delegate) && arguments["mode"] == "wait";
         if matches!(self, Self::Delegate) && !wait && arguments.get("timeout_ms").is_some() {
@@ -338,7 +357,7 @@ impl Tool {
                 .min(45_000),
         );
         let receipt = self
-            .execute(app, caller, arguments, approved_peer_task)
+            .execute(app, caller, arguments, approved_peer_task, dispatch)
             .await?;
         if !wait {
             return Ok(receipt);
@@ -373,6 +392,7 @@ impl Tool {
         caller: Caller<'_>,
         arguments: Value,
         approved_peer_task: Option<&PeerApproval>,
+        dispatch: Option<DelegationDispatch>,
     ) -> Result<Value, String> {
         let queue = app
             .try_state::<OrchestrationQueue>()
@@ -414,7 +434,7 @@ impl Tool {
         let source = if let Caller::Chat { source, grant } = caller {
             let thread = workspace_source(app, source, grant, !read_only)?;
             if matches!(self, Self::CreateThreads) {
-                return threads::batch(app, &queue, caller, arguments).await;
+                return threads::batch(app, &queue, caller, arguments, dispatch).await;
             }
             if !read_only {
                 if matches!(self, Self::Schedule) {
@@ -510,9 +530,21 @@ impl Tool {
                         confirmed_workspace = Some(proposed);
                     }
                 }
+                let authorized_local_delegation = matches!(self, Self::Launch | Self::Delegate)
+                    && thread.agent_runtime.is_external()
+                    && thread
+                        .agent_runtime
+                        .external_agent_id
+                        .as_deref()
+                        .and_then(registry::get_agent_def)
+                        .is_some_and(|def| {
+                            def.delegation
+                                .is_unrestricted(thread.agent_runtime.external_sandbox.as_deref())
+                        });
                 if confirmed_route.is_none()
                     && confirmed_workspace.is_none()
                     && approved_peer_task.is_none()
+                    && !authorized_local_delegation
                 {
                     approve(app, source, self.name(), approval_arguments).await?;
                 }
@@ -524,7 +556,7 @@ impl Tool {
         };
         let owner = caller.owner();
         match self {
-            Self::CreateThreads => threads::batch(app, &queue, caller, arguments).await,
+            Self::CreateThreads => threads::batch(app, &queue, caller, arguments, dispatch).await,
             Self::Capabilities => {
                 let mut agents = Box::pin(Self::List.call(app, caller, json!({"view":"agents"})))
                     .await?["agents"]
@@ -777,6 +809,7 @@ impl Tool {
                         _ => None,
                     },
                     inputs: args.inputs,
+                    dispatch,
                 };
                 let (id, message) = launch(
                     app,
@@ -794,53 +827,17 @@ impl Tool {
             }
             Self::TaskStatus | Self::TaskCancel => {
                 let args: Task = parse(arguments)?;
-                let mut entry = queue.get(owner, &args.task_id)?;
                 if matches!(self, Self::TaskCancel) {
-                    let _creation = CREATE_CHILD.lock().await;
-                    let _steering = queue.steering_effects.write().await;
-                    if let Caller::Chat { source, grant } = caller {
-                        workspace_source(app, source, grant, true)?;
-                    }
-                    caller.target(app, &queue, &entry.thread_id)?;
-                    entry = queue.get(owner, &args.task_id)?;
-                    if !entry.status.is_pending() {
-                        return receipt(entry);
-                    }
-                    let mut links = Vec::new();
-                    if entry.is_delegation() {
-                        links = queue.subtree(&entry.thread_id)?;
-                        for (parent, child) in &links {
-                            verify_target(app, &queue, parent, child)?;
-                        }
-                    }
-                    let (result, reservations) = queue.cancel_task(owner, &args.task_id, &links)?;
-                    let state = app.state::<AppState>();
-                    for (thread, reservation) in reservations {
-                        state
-                            .chat_runtime()
-                            .cancel_reserved_turn(&thread, Some(&reservation));
-                    }
-                    let cancelled_delegation =
-                        result.status == QueueStatus::Cancelled && result.is_delegation();
-                    let mut result = receipt(result)?;
-                    if cancelled_delegation {
-                        let mut threads = vec![entry.thread_id];
-                        threads.extend(links.into_iter().map(|(_, child)| child));
-                        match crate::app_mcp::remove_thread_watches(app, &threads).await {
-                            Ok(count) => result["stopped_watches"] = json!(count),
-                            Err(error) => result["watch_cleanup_warning"] = json!(error),
-                        }
-                    }
-                    Ok(result)
-                } else {
-                    if caller.target(app, &queue, &entry.thread_id).is_err() {
-                        entry.response = None;
-                        entry.output = None;
-                    } else {
-                        entry = queue.acknowledge(owner, &entry.id)?;
-                    }
-                    receipt(entry)
+                    return cancel_task(app, &queue, caller, &args.task_id).await;
                 }
+                let mut entry = queue.get(owner, &args.task_id)?;
+                if caller.target(app, &queue, &entry.thread_id).is_err() {
+                    entry.response = None;
+                    entry.output = None;
+                } else {
+                    entry = queue.acknowledge(owner, &entry.id)?;
+                }
+                receipt(entry)
             }
             Self::Queue => queue_action(app, &queue, caller, parse(arguments)?).await,
             Self::Schedule => {
@@ -1050,6 +1047,219 @@ fn thread_info(app: &AppHandle, thread: &Conversation) -> Value {
         "runtime":thread.agent_runtime.external_agent_id.as_deref().unwrap_or("kivio"),
         "run_id":app.state::<AppState>().chat_protocol().single_running_id(&thread.id),
     })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DelegatedTaskView {
+    status: QueueStatus,
+    waiting_for_input: bool,
+    error: Option<String>,
+}
+
+#[tauri::command]
+pub(crate) fn chat_get_delegated_task(
+    app: AppHandle,
+    conversation_id: String,
+    task_id: String,
+    thread_id: String,
+) -> Result<DelegatedTaskView, String> {
+    let queue = app.state::<OrchestrationQueue>();
+    let entry = queue.get(&conversation_id, &task_id)?;
+    if !entry.is_delegation() || entry.thread_id != thread_id {
+        return Err("Delegated task is not in this conversation".into());
+    }
+    Ok(DelegatedTaskView {
+        status: entry.status,
+        waiting_for_input: app.state::<AppState>().chat_protocol().has_pending_input(&thread_id),
+        error: entry.error,
+    })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DelegationProjection {
+    children: Vec<DelegationChildView>,
+    parent: Option<DelegationParentView>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DelegationChildView {
+    task_id: String,
+    thread_id: String,
+    parent_message_id: Option<String>,
+    title: String,
+    runtime: Option<String>,
+    model: Option<String>,
+    status: QueueStatus,
+    waiting_for_input: bool,
+    activity: Option<String>,
+    result: Option<String>,
+    error: Option<String>,
+    created_at: i64,
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DelegationParentView {
+    thread_id: String,
+    title: String,
+    agent_id: Option<String>,
+    agent_name: Option<String>,
+}
+
+fn runtime_agent_id(runtime: &AgentRuntimeConfig) -> Option<&str> {
+    if runtime.is_external() {
+        runtime.external_agent_id.as_deref()
+    } else {
+        Some("kivio")
+    }
+}
+
+#[tauri::command]
+pub(crate) fn chat_get_delegation_projection(
+    app: AppHandle,
+    conversation_id: String,
+) -> Result<DelegationProjection, String> {
+    let queue = app.state::<OrchestrationQueue>();
+    let (parent, children) = queue.delegation_projection(&conversation_id);
+    if parent.is_none() && children.is_empty() {
+        return Ok(DelegationProjection {
+            children: Vec::new(),
+            parent: None,
+        });
+    }
+    let index = super::storage::load_index_or_scan(&app)?;
+    let lookup = |id: &str| index.conversations.iter().find(|row| row.id == id);
+    let state = app.state::<AppState>();
+    let children = children
+        .into_iter()
+        .map(|child| {
+            let header = lookup(&child.thread_id);
+            let (waiting_for_input, activity) = if child.status == QueueStatus::Running {
+                state
+                    .chat_protocol()
+                    .single_running(&child.thread_id, |run| {
+                        let activity = run.status_note.clone().or_else(|| {
+                            run.tools
+                                .iter()
+                                .rev()
+                                .find(|tool| !tool.sensitive && tool.status == "running")
+                                .map(|tool| tool.name.clone())
+                        });
+                        (!run.pending_interactions.is_empty(), activity)
+                    })
+                    .unwrap_or_default()
+            } else {
+                (false, None)
+            };
+            DelegationChildView {
+                task_id: child.task_id,
+                thread_id: child.thread_id,
+                parent_message_id: child.parent_message_id,
+                title: header.map(|row| row.title.clone()).unwrap_or(child.title),
+                runtime: header.and_then(|row| runtime_agent_id(&row.agent_runtime).map(str::to_owned)),
+                model: header.and_then(|row| {
+                    if row.agent_runtime.is_external() {
+                        row.agent_runtime.external_model.clone()
+                    } else {
+                        Some(row.model.clone())
+                    }
+                }),
+                status: child.status,
+                waiting_for_input,
+                activity,
+                result: child.result,
+                error: child.error,
+                created_at: child.created_at,
+                started_at: child.started_at,
+                finished_at: child.finished_at,
+            }
+        })
+        .collect();
+    let parent = parent.map(|origin| {
+        let header = lookup(&origin.thread_id);
+        let title = header
+            .map(|row| row.title.clone())
+            .unwrap_or_else(|| origin.thread_id.clone());
+        let agent_id = origin.agent_id.or_else(|| {
+            header.and_then(|row| runtime_agent_id(&row.agent_runtime).map(str::to_owned))
+        });
+        let agent_name = agent_id.as_deref().map(|id| {
+            registry::get_agent_def(id).map_or(
+                if id == "kivio" { "Kivio" } else { id },
+                |agent| agent.name,
+            ).to_owned()
+        });
+        DelegationParentView { thread_id: origin.thread_id, title, agent_id, agent_name }
+    });
+    Ok(DelegationProjection { children, parent })
+}
+
+#[tauri::command]
+pub(crate) async fn chat_cancel_delegated_task(
+    app: AppHandle,
+    conversation_id: String,
+    task_id: String,
+) -> Result<(), String> {
+    let queue = app.state::<OrchestrationQueue>();
+    if !queue.get(&conversation_id, &task_id)?.is_delegation() {
+        return Err("The task is not a delegation".into());
+    }
+    let grant = credential_grant(&app, &conversation_id);
+    let caller = Caller::Chat {
+        source: &conversation_id,
+        grant: grant.as_deref(),
+    };
+    cancel_task(&app, &queue, caller, &task_id)
+        .await
+        .map(|_| ())
+}
+
+async fn cancel_task(
+    app: &AppHandle,
+    queue: &OrchestrationQueue,
+    caller: Caller<'_>,
+    task_id: &str,
+) -> Result<Value, String> {
+    let _creation = CREATE_CHILD.lock().await;
+    let _steering = queue.steering_effects.write().await;
+    if let Caller::Chat { source, grant } = caller {
+        workspace_source(app, source, grant, true)?;
+    }
+    let entry = queue.get(caller.owner(), task_id)?;
+    caller.target(app, queue, &entry.thread_id)?;
+    if !entry.status.is_pending() {
+        return receipt(entry);
+    }
+    let mut links = Vec::new();
+    if entry.is_delegation() {
+        links = queue.subtree(&entry.thread_id)?;
+        for (parent, child) in &links {
+            verify_target(app, queue, parent, child)?;
+        }
+    }
+    let (result, reservations) = queue.cancel_task(caller.owner(), task_id, &links)?;
+    let state = app.state::<AppState>();
+    for (thread, reservation) in reservations {
+        state
+            .chat_runtime()
+            .cancel_reserved_turn(&thread, Some(&reservation));
+    }
+    let cancelled_delegation = result.status == QueueStatus::Cancelled && result.is_delegation();
+    let mut result = receipt(result)?;
+    if cancelled_delegation {
+        let mut threads = vec![entry.thread_id];
+        threads.extend(links.into_iter().map(|(_, child)| child));
+        match crate::app_mcp::remove_thread_watches(app, &threads).await {
+            Ok(count) => result["stopped_watches"] = json!(count),
+            Err(error) => result["watch_cleanup_warning"] = json!(error),
+        }
+    }
+    Ok(result)
 }
 
 fn receipt(entry: QueuedMessage) -> Result<Value, String> {
@@ -1327,9 +1537,10 @@ fn verify_workspace(
             .external_agent_id
             .as_deref()
             .unwrap_or_default();
-        let route = delegated_agent(caller, agent, &[])?;
+        let sandbox = target.agent_runtime.external_sandbox.as_deref();
+        let route = delegated_agent(caller, agent, &[])?.with_registered_sandbox(sandbox);
         let confirmed = expected.starts_with("confirmed:");
-        if target.agent_runtime.external_sandbox.as_deref() != route.sandbox
+        if sandbox != route.sandbox
             || overrides::is_disabled(agent)
             || (!confirmed && (route.inherit || route.requires_confirmation))
             || child_delegation_stamp(app, caller, target, route, confirmed)? != expected
@@ -1597,7 +1808,7 @@ async fn launch(
     route: LaunchRoute,
     confirmed_route: Option<&str>,
     confirmed_workspace: Option<workspace::LaunchWorkspace>,
-    task: Option<ChildTask>,
+    mut task: Option<ChildTask>,
 ) -> Result<(String, Option<QueuedMessage>), String> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 200 {
@@ -1641,6 +1852,9 @@ async fn launch(
     }
     let parent = load_conversation(app, source)?;
     check_grant(app, &parent, grant)?;
+    if let Some(dispatch) = task.as_mut().and_then(|task| task.dispatch.as_mut()) {
+        dispatch.source_agent_id = runtime_agent_id(&parent.agent_runtime).map(str::to_owned);
+    }
     let approved_workspace = workspace::prepare(
         app,
         &parent,
@@ -1908,4 +2122,62 @@ async fn prompt_approval(
         return Err("The user did not approve the orchestration tool".into());
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::app_mcp::{issue_chat_credential, ChatMcpClient};
+    use crate::external_agents::run::regression_tests::{
+        conversation, isolated_peer_test, mcp_call, mcp_initialize, run_peer, with_acp_peer,
+    };
+
+    #[test]
+    fn kivio_server_keeps_earlier_cross_cli_grants_after_full_access_inheritance() {
+        if isolated_peer_test() {
+            return;
+        }
+        with_acp_peer("registered-runtime", |app, directory| {
+            assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
+            run_peer(async {
+                let mut parent = conversation("conv_full_access_parent");
+                parent.agent_runtime.external_agent_id = Some("codex".into());
+                parent.agent_runtime.external_sandbox = Some("danger-full-access".into());
+                parent.external_cwd = Some(directory.join("workspace").to_string_lossy().into());
+                let mut child = conversation("conv_preexisting_cross_cli_child");
+                child.agent_runtime.external_sandbox = Some("ask".into());
+                child.external_cwd = parent.external_cwd.clone();
+                repository(app).create(app, parent.clone()).await.unwrap();
+                repository(app).create(app, child.clone()).await.unwrap();
+                app.state::<OrchestrationQueue>()
+                    .register_scoped_thread(
+                        &parent.id,
+                        &child.id,
+                        &registration_scope(app, &parent).unwrap(),
+                        Some(target_scope_stamp(app, &child).unwrap()),
+                    )
+                    .unwrap();
+                let lease = issue_chat_credential(app, &parent.id, ChatMcpClient::Standard)
+                    .await
+                    .unwrap();
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                mcp_initialize(&client, &lease).await;
+                let read_child = || {
+                    mcp_call(&client, &lease, "kivio_thread_read", json!({"thread_id":child.id}))
+                };
+                let response = read_child().await;
+                assert_eq!(response["isError"], false, "{response}");
+                repository(app)
+                    .mutate(app, &child.id, |thread| {
+                        thread.agent_runtime.external_sandbox = Some("full".into());
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                let response = read_child().await;
+                assert_eq!(response["isError"], true, "{response}");
+                assert!(response.to_string().contains("delegated runtime scope changed"), "{response}");
+            });
+        });
+    }
 }

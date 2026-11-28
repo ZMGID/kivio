@@ -82,6 +82,8 @@ pub(crate) struct QueuedMessage {
     wake_grant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) dispatch: Option<DelegationDispatch>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     delivering_notice: bool,
     #[serde(skip)]
@@ -148,6 +150,7 @@ impl QueuedMessage {
             parent_task_id: wake_grant
                 .as_ref()
                 .and_then(|_| snapshot.active_task(owner)),
+            dispatch: None,
             wake_grant,
             delivering_notice: false,
             reservation: None,
@@ -245,12 +248,24 @@ struct ThreadQueue {
 }
 
 impl ThreadQueue {
+    fn delegation(&self) -> Option<&QueuedMessage> {
+        self.messages
+            .iter()
+            .find(|message| message.owner == self.owner && message.is_delegation())
+    }
+
     fn oldest_finished(&self, snapshot: &Snapshot) -> Option<(usize, Option<i64>)> {
+        // The first delegation is the thread's receipt. The thread quota bounds these receipts.
+        let retained = (self.owner != VOICE_OWNER)
+            .then(|| self.delegation())
+            .flatten()
+            .map(|message| message.id.as_str());
         self.messages
             .iter()
             .enumerate()
             .filter(|(_, message)| {
                 !message.status.is_pending()
+                    && retained != Some(message.id.as_str())
                     && message.wake_grant.is_none()
                     && !snapshot.waiting_for_children(message)
             })
@@ -281,12 +296,39 @@ struct ChildAdmission {
     task: Option<QueuedMessage>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct DelegationDispatch {
+    pub run_id: String,
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_agent_id: Option<String>,
+}
+
+pub(super) struct DelegationOrigin {
+    pub thread_id: String,
+    pub agent_id: Option<String>,
+}
+
+pub(super) struct DelegationSummary {
+    pub task_id: String,
+    pub thread_id: String,
+    pub parent_message_id: Option<String>,
+    pub title: String,
+    pub status: QueueStatus,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
 pub(super) struct ChildTask {
     pub text: String,
     pub request_id: Option<String>,
     pub options: String,
     pub wake_grant: Option<String>,
     pub inputs: DeliveryInputs,
+    pub dispatch: Option<DelegationDispatch>,
 }
 
 pub(super) struct AdmittedChild {
@@ -934,7 +976,7 @@ impl OrchestrationQueue {
             None => None,
         };
         let message = task.map(|task| {
-            QueuedMessage::new(
+            let mut message = QueuedMessage::new(
                 &state.snapshot,
                 owner,
                 &id,
@@ -946,7 +988,9 @@ impl OrchestrationQueue {
                 task.wake_grant,
                 Some(task.options),
                 task.inputs,
-            )
+            );
+            message.dispatch = task.dispatch;
+            message
         });
         self.commit(&mut state, |snapshot| {
             snapshot.evict(eviction);
@@ -1115,6 +1159,68 @@ impl OrchestrationQueue {
             .filter(|(_, queue)| queue.owner == parent)
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    pub(super) fn delegation_projection(
+        &self,
+        conversation: &str,
+    ) -> (Option<DelegationOrigin>, Vec<DelegationSummary>) {
+        let state = self.state.lock().unwrap();
+        let snapshot = &state.snapshot;
+        let parent = snapshot
+            .threads
+            .get(conversation)
+            .filter(|thread| thread.owner != VOICE_OWNER)
+            .map(|thread| DelegationOrigin {
+                thread_id: thread.owner.clone(),
+                agent_id: thread
+                    .delegation()
+                    .and_then(|message| message.dispatch.as_ref()?.source_agent_id.clone()),
+            });
+        let mut children: Vec<_> = snapshot
+            .threads
+            .values()
+            .filter(|thread| thread.owner == conversation)
+            .filter_map(ThreadQueue::delegation)
+            .map(|message| {
+                let waiting = snapshot.waiting_for_children(message);
+                let result = if waiting {
+                    None
+                } else {
+                    message
+                        .output
+                        .as_ref()
+                        .map(|output| bounded_text(output.value.to_string(), 2048).0)
+                        .or_else(|| {
+                            message
+                                .response
+                                .as_ref()
+                                .map(|text| bounded_text(text.clone(), 2048).0)
+                        })
+                };
+                DelegationSummary {
+                    task_id: message.id.clone(),
+                    thread_id: message.thread_id.clone(),
+                    parent_message_id: message
+                        .dispatch
+                        .as_ref()
+                        .map(|origin| origin.message_id.clone()),
+                    title: message.text.chars().take(120).collect(),
+                    status: if waiting {
+                        QueueStatus::WaitingForChildren
+                    } else {
+                        message.status
+                    },
+                    result,
+                    error: message.error.clone(),
+                    created_at: message.created_at,
+                    started_at: message.started_at,
+                    finished_at: if waiting { None } else { message.finished_at },
+                }
+            })
+            .collect();
+        children.sort_by(|a, b| (a.created_at, &a.task_id).cmp(&(b.created_at, &b.task_id)));
+        (parent, children)
     }
 
     pub(super) fn contains_thread(&self, thread: &str) -> bool {
@@ -2137,15 +2243,25 @@ mod tests {
     fn child_admission_resumes_with_one_identity_and_publishes_its_task_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let queue = OrchestrationQueue::load(dir.path()).unwrap();
-        let task = |options: &str| ChildTask {
+        let task = |options: &str, message_id: &str| ChildTask {
             text: "Keep the same task".into(),
             request_id: Some("delegate:once".into()),
             options: options.into(),
             wake_grant: None,
             inputs: DeliveryInputs::default(),
+            dispatch: Some(DelegationDispatch {
+                run_id: format!("run-{message_id}"),
+                message_id: message_id.into(),
+                source_agent_id: Some("codex".into()),
+            }),
         };
         let first = queue
-            .admit_child("parent", "scope", Some("repo".into()), Some(task("opts")))
+            .admit_child(
+                "parent",
+                "scope",
+                Some("repo".into()),
+                Some(task("opts", "original")),
+            )
             .unwrap();
         assert!(!first.recovering);
         assert!(queue.children("parent").is_empty());
@@ -2158,7 +2274,7 @@ mod tests {
                 "parent",
                 "scope",
                 Some("repo".into()),
-                Some(task("changed"))
+                Some(task("changed", "replay"))
             )
             .is_err());
         assert!(queue
@@ -2166,11 +2282,16 @@ mod tests {
                 "parent",
                 "scope",
                 Some("another repo".into()),
-                Some(task("opts"))
+                Some(task("opts", "replay"))
             )
             .is_err());
         let resumed = queue
-            .admit_child("parent", "scope", Some("repo".into()), Some(task("opts")))
+            .admit_child(
+                "parent",
+                "scope",
+                Some("repo".into()),
+                Some(task("opts", "replay")),
+            )
             .unwrap();
         assert!(resumed.recovering);
         assert_eq!(resumed.id, first.id);
@@ -2183,7 +2304,53 @@ mod tests {
             queue.lookup_request("parent", "delegate:once").unwrap().id,
             receipt.id
         );
+        assert_eq!(
+            receipt
+                .dispatch
+                .as_ref()
+                .map(|origin| origin.run_id.as_str()),
+            Some("run-original")
+        );
         assert!(queue.publish_child(&resumed, None, None).is_err());
+        queue
+            .claim_next(&resumed.id, None, Ok(()))
+            .unwrap()
+            .unwrap();
+        queue
+            .finish_turn(
+                &resumed.id,
+                &receipt.id,
+                AutomationTurnOutcome::Completed("result".into()),
+            )
+            .unwrap();
+        for index in 0..MAX_HISTORY_PER_THREAD {
+            let work = queue
+                .save_enqueued("parent", &resumed.id, &format!("later {index}"), None)
+                .unwrap();
+            queue
+                .claim_next(&resumed.id, None, Ok(()))
+                .unwrap()
+                .unwrap();
+            queue
+                .finish_turn(
+                    &resumed.id,
+                    &work.id,
+                    AutomationTurnOutcome::Completed("later result".into()),
+                )
+                .unwrap();
+        }
+        drop(queue);
+
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        let (_, children) = queue.delegation_projection("parent");
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].task_id, receipt.id);
+        assert_eq!(children[0].parent_message_id.as_deref(), Some("original"));
+        assert_eq!(children[0].status, QueueStatus::Completed);
+        assert_eq!(children[0].result.as_deref(), Some("result"));
+        let origin = queue.delegation_projection(&resumed.id).0.unwrap();
+        assert_eq!(origin.thread_id, "parent");
+        assert_eq!(origin.agent_id.as_deref(), Some("codex"));
     }
 
     fn queue_at(directory: &Path) -> OrchestrationQueue {

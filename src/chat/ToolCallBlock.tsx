@@ -5,6 +5,8 @@ import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { FileIcon } from '../components/FileIcon'
 import { Button } from '../components/Button'
 import { ExternalSubagentEvents, SubagentTimelineEvents } from './SubagentTimelineEvents'
+import { McpActionReceipt } from './McpActionReceipt'
+import { mcpActionReceipt } from './mcpActionReceipts'
 import { AlertCircle, Bot, Brain, CheckCircle2, ChevronDown, CircleSlash, Clock, Copy, Download, ExternalLink, Eye, Film, FileSearch, FolderInput, FolderPlus, ImageOff, ImagePlus, ListChecks, Loader2, MessageCircleQuestion, Plug, Save, ScrollText, Search, SquareTerminal, Trash2, Workflow, Wrench, XCircle } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
@@ -19,6 +21,7 @@ import { webSearchCardView, type WebCitationView } from './webSearchCitations'
 import { AskUserBlock } from './AskUserBlock'
 import { ChatMarkdown } from './ChatMarkdown'
 import { messageFromKivioTool } from './artifactPresentation'
+import { kivioMcpInvocation, kivioMcpResultText, kivioMcpWorkLabel, kivioMcpWorkTarget } from './kivioMcpTool'
 import { WebSearchIcon } from '../settings/public/icons'
 import { api } from '../api/tauri'
 import { HistoricalToolResult } from './HistoricalToolResult'
@@ -80,6 +83,8 @@ function previewValue(value: unknown, max = 220): string {
 }
 
 function parsedArguments(toolCall: ToolCallRecord): Record<string, unknown> | null {
+  const invocation = kivioMcpInvocation(toolCall)
+  if (invocation) return invocation.args
   const value = toolCall.arguments ?? toolCall.args ?? toolCall.input
   if (!value) return null
   if (typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
@@ -225,7 +230,8 @@ function isKivioServerToolName(name: unknown): boolean {
 }
 
 function isKivioServerToolCall(toolCall: ToolCallRecord): boolean {
-  if (/^(?:kivio-server|kivio)$/i.test(toolCall.server_name || toolCall.serverName || '')
+  if (kivioMcpInvocation(toolCall)
+    || /^(?:kivio-server|kivio)$/i.test(toolCall.server_name || toolCall.serverName || '')
     || isKivioServerToolName(toolRecordRawName(toolCall))) return true
   const input = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
   if (toolCall.source !== 'external_cli'
@@ -787,7 +793,8 @@ function KnowledgeHits({ hits }: { hits: KbHitView[] }) {
 }
 
 function isKnowledgeSearchRecord(toolCall: ToolCallRecord): boolean {
-  return toolCall.source === 'native' && toolRawName(toolCall) === 'knowledge_search'
+  return (toolCall.source === 'native' && toolRawName(toolCall) === 'knowledge_search')
+    || kivioMcpInvocation(toolCall)?.name === 'kivio_knowledge_search'
 }
 
 /** Dedicated card for a `knowledge_search` (RAG) consultation: same consult-card
@@ -904,7 +911,8 @@ function WebSearchCard({ toolCall }: ToolCallBlockProps) {
   const args = useMemo(() => parsedArguments(toolCall), [toolCall])
   const view = useMemo(() => webSearchCardView(toolCall), [toolCall])
 
-  const queries = view?.queries ?? (stringValue(args?.query) ? [stringValue(args?.query)] : [])
+  const query = stringValue(args?.query)
+  const queries = view?.queries.length ? view.queries : query ? [query] : []
   const citations = view?.citations ?? []
   const provider = view?.provider || ''
   const duration = formatDuration(getDuration(toolCall))
@@ -1234,6 +1242,10 @@ function getDuration(toolCall: ToolCallRecord): number | undefined {
 
 function getToolName(t: I18n, toolCall: ToolCallRecord): string {
   const raw = toolActionName(toolCall) || 'Tool'
+  const kivio = kivioMcpInvocation(toolCall)
+  if (kivio && !['web_search', 'web_fetch', 'knowledge_search', 'mixer_generate_image'].includes(raw)) {
+    return kivioMcpWorkLabel(kivio.name, kivio.args)
+  }
   // default 分支要回落的**原始**名（MCP 工具名大小写有意义，归一化后的名字不能拿来显示）。
   const displayName = toolRecordRawName(toolCall) || 'Tool'
 
@@ -1400,6 +1412,10 @@ function formatReadFilePreview(t: I18n, view: ReadFileView): string {
  *  Cursor 风格 —— 行内只呈现「动词 + 目标」，其余细节（结果、diff、错误）放展开区。 */
 function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
   const raw = toolActionName(toolCall)
+  const kivio = kivioMcpInvocation(toolCall)
+  if (kivio && !['web_search', 'web_fetch', 'knowledge_search', 'mixer_generate_image'].includes(raw)) {
+    return compactText(kivioMcpWorkTarget(kivio.args), 140)
+  }
   const args = parsedArguments(toolCall)
   const path = toolPathArgument(args)
   const primary = ((): string => {
@@ -1563,6 +1579,7 @@ function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
     const count = typeof args?.n === 'number' && Number.isFinite(args.n) ? countLabel(args.n, t.toolCardImageOne, t.toolCardImageMany) : ''
     return [prompt, size, quality, count].filter(Boolean).join(' · ')
   }
+  if (kivioMcpInvocation(toolCall)?.name === 'kivio_web_fetch') return stringValue(args?.url)
   return (
     toolCall.argument_preview ||
     toolCall.argumentPreview ||
@@ -1594,6 +1611,8 @@ function resultPreviewReader(t: I18n, toolCall: ToolCallRecord): (() => string) 
   if (readFile) {
     return readFile.content || readFile.notices.length ? () => formatReadFilePreview(t, readFile) : null
   }
+  const kivioText = kivioMcpInvocation(toolCall) ? kivioMcpResultText(toolCall) : undefined
+  if (kivioText?.trim()) return () => kivioText
   const stored = toolCall.result_preview || toolCall.resultPreview
   if (stored) return stored.trim() ? () => formatToolResultPreview(stored) : null
   const value = toolCall.result ?? toolCall.output
@@ -2099,6 +2118,8 @@ export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = fals
 }
 
 function ToolCallBlockComponent(props: ToolCallBlockProps) {
+  const actionReceipt = mcpActionReceipt(props.toolCall)
+  if (actionReceipt) return <McpActionReceipt receipt={actionReceipt} />
   const message = messageFromKivioTool(props.toolCall)
   if (message) {
     return <ChatMarkdown content={message} />

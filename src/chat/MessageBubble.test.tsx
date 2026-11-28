@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { api } from '../api/tauri'
@@ -209,7 +209,7 @@ describe('assistant body visibility', () => {
     expect(screen.getByText('项目用途已了解，等待子代理。')).toBeVisible()
   })
 
-  it('shows Codex subagents as lifecycle rows with their replies', () => {
+  it('groups Codex subagents and opens their replies', () => {
     HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
     HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
     const message: ChatMessage = {
@@ -233,16 +233,19 @@ describe('assistant body visibility', () => {
     }
     render(<MessageBubble message={message} conversationId="root" />)
     fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
-    const alphaStart = screen.getByRole('button', { name: 'TestAlpha 开始工作' })
-    expect(alphaStart.parentElement).toHaveTextContent('TestAlpha和TestBeta 开始工作')
+    const group = screen.getByRole('button', { name: '2 个子代理' })
+    expect(group).toHaveTextContent('1 运行中')
+    expect(group).toHaveTextContent('1 已完成')
+    fireEvent.click(group)
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'TestBeta 已完成' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'TestBeta 运行中' })).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'TestAlpha 已完成' }))
-    expect(screen.getByText('计算 17 × 23')).toBeInTheDocument()
-    expect(screen.getByText('391')).toBeInTheDocument()
+    const dialog = within(screen.getByRole('dialog'))
+    expect(dialog.getByText('计算 17 × 23')).toBeInTheDocument()
+    expect(dialog.getByText('391')).toBeInTheDocument()
   })
 
-  it('shows Claude Code subagents as lifecycle rows and keeps background ones running until they report', () => {
+  it('groups Claude Code subagents and identifies missing background results', () => {
     HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
     HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
     const message: ChatMessage = {
@@ -273,15 +276,18 @@ describe('assistant body visibility', () => {
     }
     render(<MessageBubble message={message} conversationId="root" />)
     fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
-    expect(screen.getByRole('button', { name: 'Agent A 开始工作' }).parentElement)
-      .toHaveTextContent('Agent A、Agent B和BTW 开始工作')
-    expect(screen.queryByRole('button', { name: 'Agent B 已完成' })).not.toBeInTheDocument()
+    const group = screen.getByRole('button', { name: '3 个子代理' })
+    expect(group).toHaveTextContent('2 已完成')
+    expect(group).toHaveTextContent('1 状态未知')
+    fireEvent.click(group)
+    expect(screen.getByRole('button', { name: 'Agent B 状态未知' })).toBeVisible()
     expect(screen.getByRole('button', { name: 'BTW 已完成' })).toBeVisible()
     expect(screen.queryByText('SUBAGENT')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Agent A 已完成' }))
-    expect(screen.getByText('Reply with exactly: A_FIRST')).toBeInTheDocument()
-    expect(screen.getByText('A_FIRST')).toBeInTheDocument()
-    expect(screen.getByText('haiku')).toBeInTheDocument()
+    const dialog = within(screen.getByRole('dialog'))
+    expect(dialog.getByText('Reply with exactly: A_FIRST')).toBeInTheDocument()
+    expect(dialog.getByText('A_FIRST')).toBeInTheDocument()
+    expect(dialog.getByText('haiku')).toBeInTheDocument()
   })
 
   it('folds recorded subagent events under Worked without changing their order around the answer', () => {

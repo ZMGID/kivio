@@ -24,10 +24,13 @@ interface AgentIconProps {
 }
 
 export function AgentIcon({ id, size = 20, className }: AgentIconProps) {
+  const cls = ['agent-icon', className].filter(Boolean).join(' ')
+  if (id === 'kivio') {
+    return <img src="/logo-mark.png" alt="" className={`${cls} dark:invert`} width={size} height={size} draggable={false} />
+  }
   if (id === 'antigravity') {
     return <Antigravity size={size} className={className} aria-hidden="true" />
   }
-  const cls = ['agent-icon', className].filter(Boolean).join(' ')
   const ext = ICON_EXT[id]
   if (ext === 'svg' && MONO_ICONS.has(id)) {
     const src = `/agent-icons/${id}.svg`
