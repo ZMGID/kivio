@@ -33,10 +33,11 @@ function connect() {
 
 function createEntry(agentId: string, target: CliAccountScope) {
   const listeners = new Set<() => void>()
-  const scope = (settings: Settings | null) => [
-    settings?.chat?.externalCliAgents?.[agentId],
-    settings?.chatTools?.nativeTools?.workingDirectory?.trim() || null,
-  ] as const
+  const scope = (settings: Settings | null) => ({
+    agent: settings?.chat?.externalCliAgents?.[agentId],
+    cwd: settings?.chatTools?.nativeTools?.workingDirectory?.trim() || null,
+    quotaEnabled: agentId !== 'antigravity' || settings === null || settings.chat?.antigravityQuotaEnabled === true,
+  })
   let configuration = scope(peekSettings())
   let view: View = EMPTY
   let cacheInvalidated = false
@@ -54,6 +55,7 @@ function createEntry(agentId: string, target: CliAccountScope) {
   }
 
   const load = (mode: AccountSnapshotMode): Promise<void> => {
+    if (!configuration.quotaEnabled) return Promise.resolve()
     if (mode !== 'cached' && pending) return pending
     if (mode === 'automatic' && Date.now() < nextCheckAt) return Promise.resolve()
     const request = ++sequence
@@ -124,7 +126,8 @@ function createEntry(agentId: string, target: CliAccountScope) {
     evictable: () => listeners.size === 0 && !pending,
     updateConfiguration(settings: Settings | null) {
       const next = scope(settings)
-      if (next[1] === configuration[1] && JSON.stringify(next[0]) === JSON.stringify(configuration[0])) return
+      if (next.quotaEnabled === configuration.quotaEnabled && next.cwd === configuration.cwd &&
+          JSON.stringify(next.agent) === JSON.stringify(configuration.agent)) return
       configuration = next
       cacheInvalidated = false
       scopeRevision += 1

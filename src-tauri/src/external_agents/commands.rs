@@ -706,6 +706,10 @@ pub async fn chat_external_cli_account(
     let mode = mode.unwrap_or_default();
     let def = get_agent_def(&agent_id).ok_or("未知 CLI")?;
     let probe = def.account.ok_or("此 CLI 未提供账号额度查询")?;
+    let quota_enabled = || {
+        probe.protocol != AccountProtocol::AntigravityUsage
+            || state.settings_read().chat.antigravity_quota_enabled
+    };
     // These two reports read the CLI profile's account, independent of the chat workspace.
     let (conversation, project) = match probe.protocol {
         AccountProtocol::KimiWeb | AccountProtocol::AntigravityUsage => (None, None),
@@ -720,6 +724,9 @@ pub async fn chat_external_cli_account(
         None
     };
     for _ in 0..2 {
+        if !quota_enabled() {
+            return Ok(None);
+        }
         let cwd = match (conversation, project) {
             (None, Some(id)) => crate::chat::storage::find_project_by_id(&app, id)
                 .and_then(super::workspace::project_cli_root),
@@ -762,7 +769,12 @@ pub async fn chat_external_cli_account(
                 (identity, scope),
                 mode,
                 requested,
-                |launch| launch.ensure_current(def, &bin),
+                |launch| {
+                    if !quota_enabled() {
+                        return Err("Antigravity quota fetching is disabled".into());
+                    }
+                    launch.ensure_current(def, &bin)
+                },
                 || async {
                     let _resource = super::session::live::ResourceLease::pending(def.id)?;
                     account::probe(def, probe, &bin, &cwd).await

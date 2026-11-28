@@ -15,6 +15,7 @@ import { externalCliSettingsApi, type DetectedExternalAgent } from '../../api/ex
 import { notifyError } from '../../components/appNoticeStore'
 import { Button, IconButton } from '../../components/Button'
 import { i18n, type Lang } from '../../components/i18n'
+import { Toggle } from '../public/controls'
 import { copyToClipboard } from '../../utils/clipboard'
 import { clearCliInstallJob } from '../cliInstallJobs'
 import {
@@ -30,6 +31,7 @@ import { Row } from './shared'
 import { useCliAccount } from '../../api/useCliAccount'
 
 type Strings = (typeof i18n)[Lang]
+export type QuotaControl = { enabled: boolean; onChange: (enabled: boolean) => void }
 
 const STATE_TONE: Record<CliMaintenanceState, '' | 'ok' | 'warn'> = {
   checking: '',
@@ -87,10 +89,12 @@ export function MaintenanceCard({
   agent,
   lang,
   reloadAgents,
+  quotaControl,
 }: {
   agent: DetectedExternalAgent
   lang: Lang
   reloadAgents: (force?: boolean) => Promise<void>
+  quotaControl?: QuotaControl
 }) {
   const t = i18n[lang]
   const entry = useCliInstallInfo(agent.id)
@@ -236,9 +240,16 @@ export function MaintenanceCard({
         </div>
       )}
 
+      {quotaControl && (
+        <Row label={t.externalAgentsFetchQuota} desc={t.externalAgentsFetchQuotaHint}>
+          <Toggle checked={quotaControl.enabled} onChange={quotaControl.onChange}
+            ariaLabel={t.externalAgentsFetchQuota} />
+        </Row>
+      )}
+
       {agent.available &&
         (agent.capabilities.account === 'native' ? (
-          <AccountRow agentId={agent.id} t={t} />
+          (!quotaControl || quotaControl.enabled) && <AccountRow agentId={agent.id} t={t} />
         ) : (
           authStatus && (
             <Row

@@ -58,6 +58,40 @@ it('reads quota on mount and ignores identity responses from a previous CLI', as
   expect(screen.getByText(/current@example\.test/)).toBeInTheDocument()
 })
 
+it('only fetches Antigravity quota after opt-in and discards replies after opt-out', async () => {
+  const settings = makeSettings()
+  vi.mocked(peekSettings).mockReturnValue(settings)
+  const agent = { id: 'antigravity', name: 'Antigravity CLI', capabilities }
+  const reading: Account = {
+    agentId: agent.id, account: null, credits: null, unavailable: null, checkedAt: 123,
+    windows: [{ name: 'Weekly', usedPercent: 40, resetsAt: null, windowDurationMins: 10080 }],
+  }
+  render(<ExternalCliAccount agent={agent} conversation={{ id: 'antigravity-chat' }} />)
+  await act(async () => { await refreshCliAccount(agent.id) })
+  expect(get).not.toHaveBeenCalled()
+
+  const listener = vi.mocked(subscribeSettings).mock.calls[0][0]
+  get.mockResolvedValue(reading)
+  act(() => listener({ ...settings, chat: { ...settings.chat, antigravityQuotaEnabled: true } }))
+  const indicator = await screen.findByRole('button', { name: 'CLI 账号与额度' })
+  expect(indicator).toHaveAttribute('title', '剩余 60%')
+
+  let reply!: (value: Account) => void
+  get.mockReturnValueOnce(new Promise<Account>(resolve => { reply = resolve }))
+  let refresh!: Promise<void>
+  await act(async () => { refresh = refreshCliAccount(agent.id) })
+  expect(get).toHaveBeenLastCalledWith(agent.id, null, 'refresh')
+  act(() => listener(settings))
+  await act(async () => { reply(reading); await refresh })
+  expect(screen.queryByRole('button', { name: 'CLI 账号与额度' })).not.toBeInTheDocument()
+  get.mockClear()
+  await act(async () => {
+    window.dispatchEvent(new Event('focus'))
+    await refreshCliAccount(agent.id)
+  })
+  expect(get).not.toHaveBeenCalled()
+})
+
 it('refreshes changed CLI settings and discards the previous account response', async () => {
   let stale!: (value: Account) => void
   get.mockReturnValueOnce(new Promise<Account>((resolve) => { stale = resolve }))

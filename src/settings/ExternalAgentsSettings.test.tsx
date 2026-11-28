@@ -178,9 +178,28 @@ describe('ExternalAgentsSettings', () => {
     expect(screen.getByText('可执行文件')).toBeInTheDocument()
     expect(screen.getByPlaceholderText('/usr/local/bin/claude')).toHaveValue('')
     expect(screen.getByText('环境变量')).toBeInTheDocument()
+    expect(screen.queryByRole('switch', { name: '获取额度' })).not.toBeInTheDocument()
     expect(await screen.findByText('/home/u/.claude')).toBeInTheDocument()
     expect(screen.queryByText('已检测到')).not.toBeInTheDocument()
     expect(mockDetect).toHaveBeenCalled()
+  })
+
+  it('lets Antigravity opt in to quota fetching from CLI management', async () => {
+    mockDetect.mockResolvedValue([
+      { id: 'antigravity', name: 'Antigravity CLI', available: true, models: [], capabilities },
+    ])
+    const { updateChat, rerender } = renderPanel()
+    const toggle = await screen.findByRole('switch', { name: '获取额度' })
+    expect(toggle).toHaveAttribute('aria-checked', 'false')
+    fireEvent.click(toggle)
+    expect(updateChat).toHaveBeenLastCalledWith({ antigravityQuotaEnabled: true })
+
+    const settings = makeSettings()
+    settings.chat = { ...settings.chat, antigravityQuotaEnabled: true }
+    rerender(<ExternalAgentsSettings lang="zh" settings={settings} updateChat={updateChat} />)
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(toggle)
+    expect(updateChat).toHaveBeenLastCalledWith({ antigravityQuotaEnabled: false })
   })
 
   it('flags a CLI that still needs a sign-in', async () => {

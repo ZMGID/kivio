@@ -5,7 +5,7 @@ import type { ExternalCliAgentConfig } from '../../api/tauri'
 import { i18n, type Lang } from '../../components/i18n'
 import { DshPluginsSettings } from '../DshPluginsSettings'
 import { deriveCliMaintenance, useCliInstallInfo } from './cliMaintenance'
-import { MaintenanceCard } from './MaintenanceCard'
+import { MaintenanceCard, type QuotaControl } from './MaintenanceCard'
 import { ModelsSection } from './ModelsSection'
 import { ProviderSection } from './ProviderSection'
 import { RuntimeSection } from './RuntimeSection'
@@ -56,6 +56,7 @@ export function AgentDetail({
   agent,
   lang,
   config,
+  quotaControl,
   onPatch,
   reloadAgents,
   onOpenPiExtensions,
@@ -64,6 +65,7 @@ export function AgentDetail({
   agent: DetectedExternalAgent
   lang: Lang
   config: ExternalCliAgentConfig
+  quotaControl?: QuotaControl
   onPatch: (patch: Partial<ExternalCliAgentConfig>) => void
   reloadAgents: (force?: boolean) => Promise<void>
   onOpenPiExtensions: () => void
@@ -100,7 +102,7 @@ export function AgentDetail({
         )}
       </header>
 
-      <MaintenanceCard agent={agent} lang={lang} reloadAgents={reloadAgents} />
+      <MaintenanceCard agent={agent} lang={lang} reloadAgents={reloadAgents} quotaControl={quotaControl} />
 
       {agent.available && (
         <ProviderSection

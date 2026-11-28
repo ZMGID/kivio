@@ -1013,6 +1013,8 @@ pub struct ChatConfig {
     /// 本地 CLI Agent 的用户覆盖，key = agent id（claude/codex/…）。缺省 = 全默认。
     #[serde(default)]
     pub external_cli_agents: std::collections::HashMap<String, ExternalCliAgentConfig>,
+    #[serde(default)]
+    pub antigravity_quota_enabled: bool,
     /// Kivio Chat 运行时专属设置（与 Kivio Agent 的工具/提示词分离）。
     #[serde(default)]
     pub chat_mode: ChatModeConfig,
@@ -1063,6 +1065,7 @@ impl Default for ChatConfig {
             user_avatar: String::new(),
             default_agent_runtime: crate::chat::AgentRuntimeConfig::default(),
             external_cli_agents: std::collections::HashMap::new(),
+            antigravity_quota_enabled: false,
             chat_mode: ChatModeConfig::default(),
         }
     }
@@ -4801,6 +4804,20 @@ mod tests {
         assert!(!Settings::default().chat_completion_notifications);
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert!(!settings.chat_completion_notifications);
+    }
+
+    #[test]
+    fn antigravity_quota_is_opt_in_and_persists() {
+        assert!(!ChatConfig::default().antigravity_quota_enabled);
+        let legacy: ChatConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.antigravity_quota_enabled);
+
+        let enabled: ChatConfig =
+            serde_json::from_str(r#"{"antigravityQuotaEnabled":true}"#).unwrap();
+        let saved = serde_json::to_value(enabled).unwrap();
+        assert_eq!(saved["antigravityQuotaEnabled"], true);
+        let reloaded: ChatConfig = serde_json::from_value(saved).unwrap();
+        assert!(reloaded.antigravity_quota_enabled);
     }
 
     #[test]

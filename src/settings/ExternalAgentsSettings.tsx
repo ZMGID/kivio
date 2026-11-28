@@ -180,6 +180,10 @@ export function ExternalAgentsSettings({ lang, settings, updateChat }: ExternalA
               agent={selected}
               lang={lang}
               config={overrides[selected.id] ?? EMPTY_CONFIG}
+              quotaControl={selected.id === 'antigravity' ? {
+                enabled: settings.chat?.antigravityQuotaEnabled === true,
+                onChange: (antigravityQuotaEnabled) => updateChat({ antigravityQuotaEnabled }),
+              } : undefined}
               onPatch={(patch) => patchOverride(selected.id, patch)}
               reloadAgents={loadAgents}
               onOpenPiExtensions={() => setSubpage('pi-extensions')}

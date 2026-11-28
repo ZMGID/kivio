@@ -587,6 +587,7 @@ export type ChatConfig = {
   defaultAgentRuntime?: AgentRuntimeConfig
   /** 本地 CLI Agent 的每-CLI 覆盖，key = agent id。 */
   externalCliAgents?: Record<string, ExternalCliAgentConfig>
+  antigravityQuotaEnabled?: boolean
   /** Kivio Chat 运行时专属设置（与 Agent 分离）。 */
   chatMode?: ChatModeConfig
 }
