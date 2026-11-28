@@ -42,6 +42,7 @@ async fn answer_fixture_approvals(app: &AppHandle, thread: &str, target_agent: &
             let approved = (name == crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL
                 && details.contains(target_agent))
                 || details.contains("mcp_kivio-server_tool_search")
+                || ["delegate_task", "task_status", "orchestrator_capabilities"].iter().any(|tool| name.to_lowercase().ends_with(tool))
                 || (details.contains("tool_call")
                     && [
                         "delegate_task",
@@ -65,6 +66,13 @@ async fn answer_fixture_approvals(app: &AppHandle, thread: &str, target_agent: &
     }
 }
 
+async fn handle_approvals(app: &AppHandle, thread: &str, target_agent: &str) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        answer_fixture_approvals(app, thread, target_agent).await;
+    }
+}
+
 #[test]
 #[ignore = "requires authenticated Codex and Antigravity CLIs, and KIVIO_TEST_MCP_BRIDGE pointing to the Kivio executable"]
 fn installed_codex_delegates_and_receives_antigravity_output() {
@@ -77,14 +85,82 @@ fn installed_antigravity_delegates_and_receives_codex_output() {
     verify_delegation("antigravity", "codex", "sandbox");
 }
 
+fn configure_installed_clis(app: &AppHandle, agents: &[&str]) {
+    let state = app.state::<AppState>();
+    state.update_settings_for_test(|settings| {
+        settings.chat_tools.approval_policy = "auto".into();
+        if let Some(path) = std::env::var_os("KIVIO_TEST_CLI_SETTINGS") {
+            // Import launch settings only for the CLIs under test, into the isolated workspace.
+            let file: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            for &agent in agents {
+                if let Some(config) = file["settings"]["chat"]["externalCliAgents"].get(agent) {
+                    settings.chat.external_cli_agents.insert(
+                        agent.to_owned(),
+                        serde_json::from_value(config.clone()).expect("invalid CLI settings"),
+                    );
+                }
+            }
+        }
+    });
+    crate::external_agents::overrides::sync_from_settings(&state.settings_read());
+}
+
+#[test]
+#[ignore = "requires configured Claude Code and Pi and KIVIO_TEST_MCP_AGENT selecting the parent CLI"]
+fn installed_claude_and_pi_delegate_with_direct_tools() {
+    match std::env::var("KIVIO_TEST_MCP_AGENT").as_deref() {
+        Ok("claude") => verify_delegation("claude", "pi", "default"),
+        Ok("pi") => verify_delegation("pi", "claude", ""),
+        _ => panic!("select claude or pi"),
+    }
+}
+
+#[test]
+#[ignore = "requires the installed, configured CLI selected by KIVIO_TEST_MCP_AGENT"]
+fn installed_chat_cli_calls_direct_capabilities() {
+    let agent = std::env::var("KIVIO_TEST_MCP_AGENT").expect("select an installed CLI");
+    with_acp_peer("live-tools", |app, directory| {
+        assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
+        configure_installed_clis(app, &[&agent]);
+        tauri::async_runtime::block_on(async {
+            let id = format!("conv_direct_{agent}");
+            let mut parent = conversation(&id);
+            parent.external_cwd = Some(directory.join("workspace").to_string_lossy().into_owned());
+            parent.agent_runtime.external_agent_id = Some(agent.clone());
+            repository(app).create(app, parent).await.unwrap();
+            let prompt = "Call the directly listed Kivio-server orchestrator_capabilities tool with search=codex. Reply with just the scope string returned by the tool. Use no shell, files or other tools.";
+            let send = send_automation_message_when_idle(
+                app, &id, |_| Ok(Some((format!("msg_{}", uuid::Uuid::new_v4()), prompt.into()))),
+                &|_, _| Ok(()),
+            );
+            let (_, outcome) = tokio::select! {
+                outcome = tokio::time::timeout(Duration::from_secs(180), send) => {
+                    outcome.expect("CLI capability check timed out").unwrap().unwrap()
+                }
+                _ = handle_approvals(app, &id, &agent) => unreachable!(),
+            };
+            match outcome {
+                AutomationTurnOutcome::Completed(_) => {}
+                AutomationTurnOutcome::Failed(detail) => panic!("{agent} turn failed: {detail}"),
+                AutomationTurnOutcome::Interrupted => panic!("{agent} turn interrupted"),
+            }
+            let stored = repository(app).get(app, &id).await.unwrap();
+            let calls: Vec<_> = stored.messages.iter().flat_map(|m| &m.tool_calls).collect();
+            assert!(calls.iter().any(|call| call.name.contains("orchestrator_capabilities")
+                || call.arguments.contains("orchestrator_capabilities")),
+                "{agent} tool history: {:?}", calls.iter().map(|call| &call.name).collect::<Vec<_>>());
+            assert!(stored.messages.iter().any(|m| m.role == "assistant" && m.content.contains("current_thread_and_direct_children")), "{agent} did not report the credential scope");
+        });
+    });
+}
+
 fn verify_delegation(source_agent: &str, target_agent: &str, sandbox: &str) {
     assert!(
         std::env::var_os("KIVIO_TEST_MCP_BRIDGE").is_some_and(|path| Path::new(&path).is_file())
     );
     with_acp_peer("live-tools", |app, directory| {
         assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
-        let state = app.state::<AppState>();
-        state.update_settings_for_test(|s| s.chat_tools.approval_policy = "auto".into());
+        configure_installed_clis(app, &[source_agent, target_agent]);
         tauri::async_runtime::block_on(async {
             tokio::time::timeout(Duration::from_secs(300),async{
                 let thread_id=format!("conv_live_delegate_{source_agent}");
@@ -92,20 +168,17 @@ fn verify_delegation(source_agent: &str, target_agent: &str, sandbox: &str) {
                 let mut parent=conversation(id);
                 parent.external_cwd=Some(directory.join("workspace").to_string_lossy().into_owned());
                 parent.agent_runtime.external_agent_id=Some(source_agent.into());
-                parent.agent_runtime.external_sandbox=Some(sandbox.into());
+                parent.agent_runtime.external_sandbox=(!sandbox.is_empty()).then(|| sandbox.into());
                 repository(app).create(app,parent).await.unwrap();
-                let params=json!({"name":"delegate_task","arguments":{
+                let params=json!({
                     "agent":target_agent,"request_id":"live-structured","output_schema":{"type":"object","properties":{"sum":{"type":"integer"}},"required":["sum"],"additionalProperties":false},
                     "task":"Compute 17 + 24. Use Kivio-server tool_call with name kivio_submit_output and arguments {value:{sum:41}}. Read no files, use no shell or other tools. Then reply done."
-                }});
-                let prompt=format!("Use Kivio-server tool_call with exactly these arguments: {params}. Delegate once, read no files and run no commands. Reply only with the task id. When you later receive the task completion notification, call task_status and reply exactly LIVE_SUM_41 if its validated output sum is 41.");
+                });
+                let prompt=format!("Call the directly listed Kivio-server delegate_task tool with these exact arguments: {params}. Do not use tool_search or tool_call for delegation. Delegate once, read no files and run no commands. Reply only with the task id. When you later receive the task completion notification, call task_status and reply exactly LIVE_SUM_41 if its validated output sum is 41.");
                 let send=send_automation_message_when_idle(app,id,|_|Ok(Some((format!("msg_{}",uuid::Uuid::new_v4()),prompt))),&|_,_|Ok(()));
-                tokio::pin!(send);
-                let (_,outcome)=loop{
-                    tokio::select!{
-                        result=&mut send=>break result.unwrap().unwrap(),
-                        _=tokio::time::sleep(Duration::from_millis(350))=>answer_fixture_approvals(app,id,target_agent).await
-                    }
+                let (_, outcome) = tokio::select! {
+                    result = send => result.unwrap().unwrap(),
+                    _ = handle_approvals(app, id, target_agent) => unreachable!(),
                 };
                 assert!(matches!(outcome,AutomationTurnOutcome::Completed(_)),"Source CLI delegation did not complete");
                 let queue=app.state::<OrchestrationQueue>();

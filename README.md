@@ -189,7 +189,7 @@ macOS 需要**辅助功能**与**屏幕录制**权限。启动后按引导填供
 
 Hermes 的选择题需要启用原生 `clarify` 工具。在 Hermes 配置的 `platform_toolsets.acp` 列表中保留原有工具集并加入 `clarify`。使用默认 ACP 工具集时，列表可写成 `[hermes-acp, clarify]`。本机 Gemini CLI 通过 Kivio 的本地 MCP 服务提问，Windows 运行 WSL 内的 Gemini 时，此服务暂不可用。
 
-在 Kivio 打开的本机 CLI 聊天里，直接对 Codex 说「让 Antigravity 审查当前工作区的改动，完成后告诉我结论」。CLI 通过 Kivio-server 的 `tool_search` 查询能力，使用 `delegate_task` 派工。要指定目标时，`kivio_thread_list` 的 `view="agents"` 会列出本机可用代理。子任务默认完成后通知父对话，`task_status` 可以读取文字或通过 JSON Schema 校验的结果。
+在 Kivio 打开的本机 CLI 聊天里，直接对 Codex 说「让 Antigravity 审查当前工作区的改动，完成后告诉我结论」。CLI 可以直接调用 Kivio-server 的 `delegate_task` 派工。需要确认目标时，先用 `orchestrator_capabilities` 查看本机可用代理和模型。子任务默认完成后通知父对话，`task_status` 可以读取文字或通过 JSON Schema 校验的结果。
 
 查看当前会话的完整按需目录，可向 `tool_search` 传入 `{"query":"","names_only":true}`，再用具体名称查询参数。可发现的能力还包括线程与消息队列、定时与工作流、项目与 Git 工作树、附件与用户交互、GitHub Issue/PR/CI、网页预览和本机设备。目录会随会话权限及启用的服务变化。
 

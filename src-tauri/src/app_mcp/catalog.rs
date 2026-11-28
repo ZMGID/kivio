@@ -1,10 +1,15 @@
 use serde_json::{json, Value};
 
 use super::{gemini_questions, ToolOutput, ToolScope};
-use crate::html_render;
+use crate::{chat::orchestration::Tool, html_render};
 
 pub(crate) const TOOL_SEARCH: &str = "tool_search";
 pub(crate) const TOOL_CALL: &str = "tool_call";
+pub(crate) const CHAT_ORCHESTRATION_TOOLS: [&str; 3] = [
+    Tool::Capabilities.name(),
+    Tool::Delegate.name(),
+    Tool::TaskStatus.name(),
+];
 const MAX_QUERY_LENGTH: usize = 256;
 const MAX_SEARCH_RESULTS: usize = 5;
 const MAX_SEARCH_ENTRY_BYTES: usize = 12 * 1024;
@@ -13,7 +18,7 @@ pub(super) fn discovery_definitions() -> [Value; 2] {
     [
         json!({
             "name": TOOL_SEARCH,
-            "description": "Find available Kivio tools. Use names_only with an empty query to list names cheaply, then search by name for parameters. For agent delegation look up delegate_task. Run deferred tools with tool_call.",
+            "description": "Find available Kivio tools. Use names_only with an empty query to list names cheaply, then search by name for parameters. Run deferred tools with tool_call.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"query": {"type": "string", "maxLength": MAX_QUERY_LENGTH},"names_only":{"type":"boolean","default":false}},
@@ -22,7 +27,7 @@ pub(super) fn discovery_definitions() -> [Value; 2] {
         }),
         json!({
             "name": TOOL_CALL,
-            "description": "Run a deferred Kivio tool by its exact name. Use tool_search for its inputSchema, then pass its parameters as arguments.",
+            "description": "Run a searchable Kivio tool by its exact name. Use tool_search for its inputSchema, then pass its parameters as arguments.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}},
@@ -34,8 +39,8 @@ pub(super) fn discovery_definitions() -> [Value; 2] {
 
 #[derive(Default)]
 pub(super) struct ToolCatalog {
-    pub(super) eager: Vec<Value>,
-    deferred: Vec<Value>,
+    direct_only: Vec<Value>,
+    searchable: Vec<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -46,7 +51,7 @@ pub(super) enum CatalogCall<'a> {
 }
 
 impl ToolCatalog {
-    pub(super) fn new(scope: ToolScope, deferred: Vec<Value>) -> Self {
+    pub(super) fn new(scope: ToolScope, searchable: Vec<Value>) -> Self {
         let mut catalog = Self::default();
         match scope {
             ToolScope::Chat | ToolScope::AntigravityChat | ToolScope::GeminiChat => {
@@ -55,10 +60,10 @@ impl ToolCatalog {
                         Some(html_render::HTML_RENDER_TOOL)
                             if !matches!(scope, ToolScope::AntigravityChat) =>
                         {
-                            catalog.eager.push(tool);
+                            catalog.direct_only.push(tool);
                         }
                         Some(html_render::HTML_RENDER_TOOL | html_render::HTML_PREVIEW_TOOL) => {
-                            catalog.deferred.push(tool);
+                            catalog.searchable.push(tool);
                         }
                         _ => {}
                     }
@@ -66,17 +71,27 @@ impl ToolCatalog {
             }
             ToolScope::Voice => {}
         }
-        catalog.eager.extend(discovery_definitions());
+        catalog.direct_only.extend(discovery_definitions());
         if matches!(scope, ToolScope::GeminiChat) {
             let ask = crate::chat::ask_user::ask_user_tool();
-            catalog.eager.push(json!({
+            catalog.direct_only.push(json!({
                 "name": gemini_questions::TOOL,
                 "description": ask.description,
                 "inputSchema": ask.input_schema,
             }));
         }
-        catalog.deferred.extend(deferred);
+        catalog.searchable.extend(searchable);
         catalog
+    }
+
+    pub(super) fn listed(&self, scope: ToolScope) -> Vec<&Value> {
+        let orchestration = self.searchable.iter().filter(|tool| {
+            !matches!(scope, ToolScope::Voice)
+                && tool["name"]
+                    .as_str()
+                    .is_some_and(|name| CHAT_ORCHESTRATION_TOOLS.contains(&name))
+        });
+        self.direct_only.iter().chain(orchestration).collect()
     }
 
     pub(super) fn resolve<'a>(
@@ -85,9 +100,9 @@ impl ToolCatalog {
         arguments: &'a Value,
     ) -> Result<CatalogCall<'a>, &'static str> {
         if !self
-            .eager
+            .direct_only
             .iter()
-            .chain(&self.deferred)
+            .chain(&self.searchable)
             .any(|tool| tool["name"] == name)
         {
             return Err("Unknown tool");
@@ -111,7 +126,7 @@ impl ToolCatalog {
             }
             TOOL_CALL => {
                 let name = arguments["name"].as_str().ok_or("Invalid tool_call name")?;
-                if !self.deferred.iter().any(|tool| tool["name"] == name) {
+                if !self.searchable.iter().any(|tool| tool["name"] == name) {
                     return Err("Unknown deferred tool");
                 }
                 let arguments = &arguments["arguments"];
@@ -128,7 +143,7 @@ impl ToolCatalog {
         let query = query.to_lowercase();
         let terms: Vec<_> = query.split_whitespace().collect();
         let mut matches = self
-            .deferred
+            .searchable
             .iter()
             .filter_map(|tool| {
                 let name = tool["name"].as_str().unwrap_or_default().to_lowercase();
@@ -171,7 +186,7 @@ impl ToolCatalog {
     pub(super) fn names(&self, query: &str) -> ToolOutput {
         let query = query.to_lowercase();
         let mut names = self
-            .deferred
+            .searchable
             .iter()
             .filter_map(|tool| {
                 let name = tool["name"].as_str()?;
@@ -197,13 +212,13 @@ mod tests {
     #[test]
     fn exact_name_wins_before_the_result_limit() {
         let mut catalog = ToolCatalog {
-            deferred: (1..=6)
+            searchable: (1..=6)
                 .map(|i| json!({"name": format!("preview_{i}"), "inputSchema":{"type":"object"}}))
                 .collect(),
             ..ToolCatalog::default()
         };
         catalog
-            .deferred
+            .searchable
             .push(json!({"name":"preview", "inputSchema":{"type":"object"}}));
         let result = catalog.search("PREVIEW").structured.unwrap();
         let names: Vec<_> = result["tools"]
@@ -230,7 +245,7 @@ mod tests {
         let large_schema = json!({"type":"object", "description":"x".repeat(7 * 1024)});
         let small_schema = json!({"type":"object"});
         let catalog = ToolCatalog {
-            deferred: vec![
+            searchable: vec![
                 json!({"name":"preview_a", "inputSchema":large_schema}),
                 json!({"name":"preview_b", "inputSchema":large_schema}),
                 json!({"name":"preview_c", "inputSchema":small_schema}),

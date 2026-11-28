@@ -189,7 +189,7 @@ impl Tool {
         Self::Schedule,
     ];
 
-    fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Capabilities => "orchestrator_capabilities",
             Self::CreateThreads => "create_threads",

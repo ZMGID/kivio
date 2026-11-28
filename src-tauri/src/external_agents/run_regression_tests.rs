@@ -348,13 +348,42 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
             for lease in [&owner, &other] {
                 mcp_initialize(&client, lease).await;
             }
-            let list = mcp_rpc(
-                &client,
-                &owner,
-                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-            )
-            .await;
-            assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+            fn tool_names(list: &Value) -> Vec<&str> {
+                list["result"]["tools"].as_array().unwrap().iter()
+                    .map(|tool| tool["name"].as_str().unwrap())
+                    .collect()
+            }
+
+            let list_request = json!({"jsonrpc":"2.0","id":2,"method":"tools/list"});
+            let list = mcp_rpc(&client, &owner, list_request.clone()).await;
+            let listed = list["result"]["tools"].as_array().unwrap();
+            let core = ["orchestrator_capabilities", "delegate_task", "task_status"];
+            for (kind, prefix) in [
+                (crate::app_mcp::ChatMcpClient::Standard, &["html_render", "tool_search", "tool_call"][..]),
+                (crate::app_mcp::ChatMcpClient::Antigravity, &["tool_search", "tool_call"][..]),
+                (crate::app_mcp::ChatMcpClient::Gemini(Default::default()), &["html_render", "tool_search", "tool_call", "kivio_ask_user"][..]),
+            ] {
+                let antigravity = matches!(kind, crate::app_mcp::ChatMcpClient::Antigravity);
+                let lease = crate::app_mcp::issue_chat_credential(app, OWNER, kind).await.unwrap();
+                mcp_initialize(&client, &lease).await;
+                let response = mcp_rpc(&client, &lease, list_request.clone()).await;
+                assert_eq!(tool_names(&response), [prefix, &core].concat());
+                if antigravity {
+                    let delegate = response["result"]["tools"].as_array().unwrap().iter()
+                        .find(|tool| tool["name"] == "delegate_task").unwrap();
+                    let schema = &delegate["inputSchema"];
+                    assert!(schema["properties"]["agent"].is_object());
+                    assert!(schema["properties"]["target"].is_object());
+                    assert!(schema.get("oneOf").is_none());
+                }
+            }
+            let read_only = mcp_rpc(&client, &other, list_request).await;
+            assert!(!tool_names(&read_only).contains(&"delegate_task"));
+            let unauthorized = mcp_rpc(&client, &other, json!({
+                "jsonrpc":"2.0", "id":3, "method":"tools/call",
+                "params":{"name":"delegate_task","arguments":{"task":"must be denied"}}
+            })).await;
+            assert_eq!(unauthorized["error"]["code"], -32602);
             let names = mcp_rpc(&client,&owner,json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"tool_search","arguments":{"query":"","names_only":true}}})).await;
             let names = names["result"]["structuredContent"]["names"]
                 .as_array()
@@ -369,8 +398,8 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
             ] {
                 assert!(names.iter().any(|listed| listed == name), "missing {name}");
             }
-            eprintln!("Standard local CLI catalog: {} eager tools ({} JSON bytes), {} deferred names ({} JSON bytes).",
-                list["result"]["tools"].as_array().unwrap().len(),list["result"]["tools"].to_string().len(),names.len(),serde_json::to_vec(names).unwrap().len());
+            eprintln!("Standard local CLI catalog: {} eager tools ({} JSON bytes), {} searchable names ({} JSON bytes).",
+                listed.len(), serde_json::to_vec(listed).unwrap().len(), names.len(), serde_json::to_vec(names).unwrap().len());
             // Every name the compact inventory advertises must have a recoverable input schema.
             for name in names {
                 let result=mcp_rpc(&client,&owner,json!({"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"tool_search","arguments":{"query":name}}})).await;
@@ -380,6 +409,9 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
                     "Deferred tool schema missing for {name}"
                 );
                 assert!(first["inputSchema"].is_object());
+                if let Some(direct) = listed.iter().find(|tool| &tool["name"] == name) {
+                    assert_eq!(direct, first, "direct and searchable schemas diverged for {name}");
+                }
             }
             let env = mcp_successful(&client, &owner, "kivio_environment", json!({})).await;
             assert_eq!(env["os"], std::env::consts::OS);
@@ -593,13 +625,13 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
             assert_eq!(waiting["timed_out"], true);
             drop(busy);
 
-            let task = mcp_successful(
-                &client,
-                &owner,
-                "delegate_task",
-                json!({"task":"delegated fixture marker","request_id":"delegate-one","wake_on_completion":false}),
-            )
-            .await;
+            let direct = mcp_rpc(&client, &owner, json!({
+                "jsonrpc":"2.0","id":25,"method":"tools/call","params":{
+                    "name":"delegate_task","arguments":{"task":"delegated fixture marker","request_id":"delegate-one","wake_on_completion":false}
+                }
+            })).await;
+            assert_eq!(direct["result"]["isError"], false);
+            let task = &direct["result"]["structuredContent"];
             let retried = mcp_successful(
                 &client,
                 &owner,

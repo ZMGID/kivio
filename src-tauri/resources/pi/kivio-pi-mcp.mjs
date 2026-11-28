@@ -49,7 +49,7 @@ export default async function kivioMcpExtension(pi) {
   const catalog = await request('tools/list', {}, startupSignal)
   if (!Array.isArray(catalog?.tools)) throw new Error('Invalid Kivio-server tool catalog')
   for (const tool of catalog.tools) {
-    if (!['html_render', 'tool_search', 'tool_call'].includes(tool.name) || !tool.inputSchema || tool.inputSchema.type !== 'object') {
+    if (typeof tool?.name !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(tool.name) || !tool.inputSchema || tool.inputSchema.type !== 'object') {
       throw new Error('Invalid Kivio-server chat tool')
     }
     pi.registerTool({

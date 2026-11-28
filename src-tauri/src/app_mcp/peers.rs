@@ -328,14 +328,24 @@ fn remote_delegation_schema() -> Value {
     })
 }
 
-pub(super) fn include_remote_delegation(mut definition: Value, can_link: bool) -> Value {
+pub(super) fn include_remote_delegation(
+    mut definition: Value,
+    can_link: bool,
+    client: &super::ChatMcpClient,
+) -> Value {
     if definition["name"] == "delegate_task" {
         if !can_link {
             return definition;
         }
-        let local = definition["inputSchema"].take();
-        definition["inputSchema"] =
-            json!({"type":"object","oneOf":[local,remote_delegation_schema()]});
+        let mut remote = remote_delegation_schema();
+        if matches!(client, super::ChatMcpClient::Antigravity) {
+            // Antigravity adds toolSummary to the root before validating direct calls.
+            // Nested closed object variants would reject the CLI's own field.
+            definition["inputSchema"]["properties"]["target"] = remote["properties"]["target"].take();
+        } else {
+            let local = definition["inputSchema"].take();
+            definition["inputSchema"] = json!({"type":"object","oneOf":[local,remote]});
+        }
         let local_help = definition["description"].as_str().unwrap_or_default();
         definition["description"]=json!(format!("{local_help} For a linked environment pass target.environment_id with task, optional title, request_id, wake_on_completion and output_schema. The target selects its workspace and runtime."));
     }

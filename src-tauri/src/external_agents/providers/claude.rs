@@ -105,6 +105,7 @@ pub(crate) fn append_chat_mcp_args(
         "mcpServers": {
             (crate::app_mcp::SERVER_NAME): {
                 "type": "http",
+                "alwaysLoad": true,
                 "url": url,
                 "headers": { "Authorization": authorization }
             }
@@ -135,7 +136,10 @@ pub(crate) fn append_chat_mcp_args(
             crate::app_mcp::TOOL_SEARCH,
             crate::app_mcp::TOOL_CALL,
         ]
+        .into_iter()
+        .chain(crate::app_mcp::CHAT_ORCHESTRATION_TOOLS)
         .map(|name| format!("mcp__{}__{name}", crate::app_mcp::SERVER_NAME))
+        .collect::<Vec<_>>()
         .join(" "),
     ]);
     Ok(file)
@@ -536,7 +540,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_mcp_args_preserve_other_servers_and_allow_html_and_discovery_tools() {
+    fn chat_mcp_args_preserve_other_servers_and_allow_direct_chat_tools() {
         let mut args = vec!["--permission-mode".to_string(), "plan".to_string()];
         let file =
             append_chat_mcp_args(&mut args, "http://127.0.0.1:1234/mcp", "Bearer secret").unwrap();
@@ -550,7 +554,7 @@ mod tests {
             value,
             serde_json::json!({
                 "mcpServers": {"Kivio-server": {
-                    "type": "http", "url": "http://127.0.0.1:1234/mcp",
+                    "type": "http", "alwaysLoad": true, "url": "http://127.0.0.1:1234/mcp",
                     "headers": {"Authorization": "Bearer secret"}
                 }}
             })
@@ -563,6 +567,9 @@ mod tests {
                 "mcp__Kivio-server__html_preview",
                 "mcp__Kivio-server__tool_search",
                 "mcp__Kivio-server__tool_call",
+                "mcp__Kivio-server__orchestrator_capabilities",
+                "mcp__Kivio-server__delegate_task",
+                "mcp__Kivio-server__task_status",
             ]
         );
         assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));

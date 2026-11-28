@@ -52,7 +52,7 @@ mod workspace;
 
 use crate::chat::orchestration::{Caller, Tool};
 use catalog::{CatalogCall, ToolCatalog};
-pub(crate) use catalog::{TOOL_CALL, TOOL_SEARCH};
+pub(crate) use catalog::{CHAT_ORCHESTRATION_TOOLS, TOOL_CALL, TOOL_SEARCH};
 
 pub(crate) const SERVER_NAME: &str = "Kivio-server";
 pub(crate) const MAX_BODY: usize = 256 * 1024;
@@ -446,7 +446,7 @@ impl Backend for AppBackend {
                     writable,
                 )
                 .filter(|_| readable)
-                .map(|definition| peers::include_remote_delegation(definition,can_link))
+                .map(|definition| peers::include_remote_delegation(definition, can_link, chat_client))
                 .chain(workspace::definitions(writable).filter(|_| readable))
                 .chain(developer::definitions(writable, can_link).filter(|_| readable))
                 .chain(
@@ -1272,7 +1272,7 @@ async fn handle_request<B: Backend>(
                 if params.and_then(|params| params.get("cursor")).is_some() {
                     return rpc_error(StatusCode::OK, id, -32602, "Invalid cursor");
                 }
-                return rpc_result(id, json!({"tools": session.catalog.eager}));
+                return rpc_result(id, json!({"tools": session.catalog.listed(session.scope)}));
             }
             let Some(name) = params
                 .and_then(|params| params.get("name"))
@@ -1413,6 +1413,7 @@ mod tests {
         conversation: &'static str,
         scope: ToolScope,
         started: Arc<Notify>,
+        workspace_tools: bool,
     }
 
     impl Backend for ScopedBackend {
@@ -1421,7 +1422,7 @@ mod tests {
         }
 
         fn deferred_tools(&self) -> Vec<Value> {
-            if matches!(self.scope, ToolScope::Voice) {
+            if self.workspace_tools || matches!(self.scope, ToolScope::Voice) {
                 Tool::definitions(false).collect()
             } else {
                 Vec::new()
@@ -1472,6 +1473,7 @@ mod tests {
             conversation,
             scope: ToolScope::Chat,
             started: Arc::new(Notify::new()),
+            workspace_tools: false,
         }
     }
 
@@ -1482,6 +1484,7 @@ mod tests {
         let credential = server
             .issue(ScopedBackend {
                 scope: ToolScope::AntigravityChat,
+                workspace_tools: true,
                 ..backend("antigravity chat")
             })
             .unwrap();
@@ -1494,7 +1497,9 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(listed_names(&listed), ["tool_search", "tool_call"]);
+        assert_eq!(listed_names(&listed), [
+            "tool_search", "tool_call", "orchestrator_capabilities", "delegate_task", "task_status",
+        ]);
         for name in [
             html_render::HTML_PREVIEW_TOOL,
             html_render::HTML_RENDER_TOOL,
@@ -1733,7 +1738,10 @@ mod tests {
         }
         let server = server().await;
         for conversation in ["pi-conversation-a", "pi-conversation-b"] {
-            let credential = server.issue(backend(conversation)).unwrap();
+            let credential = server.issue(ScopedBackend {
+                workspace_tools: true,
+                ..backend(conversation)
+            }).unwrap();
             let extension = crate::external_agents::providers::pi::chat_mcp_extension().unwrap();
             let output = tokio::time::timeout(
                 Duration::from_secs(30),
@@ -1752,7 +1760,10 @@ mod tests {
                         await extension({ on() {}, registerTool: tool => tools.set(tool.name, tool) });
                         assert.deepEqual([...tools.keys()], [
                           'mcp__Kivio-server__html_render', 'mcp__Kivio-server__tool_search', 'mcp__Kivio-server__tool_call',
+                          'mcp__Kivio-server__orchestrator_capabilities', 'mcp__Kivio-server__delegate_task', 'mcp__Kivio-server__task_status',
                         ]);
+                        const capabilities = await tools.get('mcp__Kivio-server__orchestrator_capabilities').execute('capabilities', {});
+                        assert.equal(capabilities.content[0].text, process.env.KIVIO_TEST_CONVERSATION);
                         const search = await tools.get('mcp__Kivio-server__tool_search').execute('search', { query: 'preview screenshot' });
                         const [tool] = JSON.parse(search.content[0].text).tools;
                         assert.equal(tool.name, 'html_preview');
