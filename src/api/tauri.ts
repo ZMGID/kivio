@@ -84,7 +84,7 @@ export type ChatStreamSegment = GeneratedChatSegmentPayload
 
 export type ChatStreamPayload = Extract<
   ChatRunEventEnvelope,
-  { type: 'run_started' | 'text_delta' | 'text_segment_replaced' | 'reasoning_delta' | 'stream_attempt_discarded' | 'run_completed' | 'run_cancelled' | 'run_failed' }
+  { type: 'run_started' | 'text_delta' | 'text_segment_replaced' | 'reasoning_delta' | 'stream_attempt_discarded' | 'cli_connection_updated' | 'run_completed' | 'run_cancelled' | 'run_failed' }
 > & {
   restoredFromSnapshot?: boolean
   snapshotPendingInteractions?: readonly ChatPendingInteractionSnapshot[]
@@ -2211,6 +2211,7 @@ export const api = {
         || event.type === 'text_segment_replaced'
         || event.type === 'reasoning_delta'
         || event.type === 'stream_attempt_discarded'
+        || event.type === 'cli_connection_updated'
         || event.type === 'run_completed'
         || event.type === 'run_cancelled'
         || event.type === 'run_failed'

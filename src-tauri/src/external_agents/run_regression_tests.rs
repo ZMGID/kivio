@@ -2182,6 +2182,15 @@ fn failed_or_cancelled_external_turn_preserves_partial_answer() {
                 {
                     use crate::chat::protocol::ChatRunEvent;
                     let events = events.lock().unwrap();
+                    let connection_steps: Vec<_> = events
+                        .iter()
+                        .take_while(|event| !matches!(event, ChatRunEvent::TextDelta { .. }))
+                        .filter_map(|event| match event {
+                            ChatRunEvent::CliConnectionUpdated { connecting } => Some(*connecting),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(connection_steps, [true, false]);
                     let terminals: Vec<_> = events
                         .iter()
                         .filter(|event| {

@@ -149,6 +149,7 @@ async fn dispatch(
         &control,
         &TurnDelivery::default(),
         &|| Ok(()),
+        || {},
         None,
         &app.state::<crate::state::AppState>(),
         &conversation.id,

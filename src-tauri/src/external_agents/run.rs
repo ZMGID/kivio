@@ -1043,6 +1043,7 @@ async fn run_external_cli_reply_owned(
                     .then(|| chrono::Utc::now().timestamp_millis());
                 let result = run_persistent_turn(
                     app,
+                    &run_id,
                     state,
                     lease,
                     run_generation,
@@ -1751,6 +1752,7 @@ struct PiRegenerateRequest {
 #[allow(clippy::too_many_arguments)]
 async fn run_persistent_turn<E, C>(
     app: &AppHandle,
+    run_id: &str,
     state: &State<'_, AppState>,
     lease: &Arc<SessionLease>,
     run_generation: u64,
@@ -1837,13 +1839,25 @@ where
     if cancel() {
         return Err("cancelled".into());
     }
-    let mut _busy = None;
-    let reusable_control = match state.external_live_sessions().claim_control(
+    let claimed_control = state.external_live_sessions().claim_control(
         conversation_id,
         agent_id,
         &cwd_str,
         launch_config,
-    )? {
+    )?;
+    let report_connection = |connecting| {
+        crate::chat::protocol::emit_run_event(
+            app,
+            run_id,
+            crate::chat::protocol::ChatRunEvent::CliConnectionUpdated { connecting },
+        );
+    };
+    let mut connecting = force_reconnect || !matches!(&claimed_control, Some((_, _, true)));
+    if connecting {
+        report_connection(true);
+    }
+    let mut _busy = None;
+    let reusable_control = match claimed_control {
         Some((control, claimed, true)) if !force_reconnect => {
             _busy = Some(claimed);
             Some(control)
@@ -2186,6 +2200,11 @@ where
                 ),
                 None => Ok(()),
             },
+            || {
+                if std::mem::take(&mut connecting) {
+                    report_connection(false);
+                }
+            },
             state
                 .chat_runtime()
                 .generation_cancellation(conversation_id, run_generation),
@@ -2265,15 +2284,13 @@ where
             // the conversation forever.
             PersistentFailureAction::RetryFresh => {
                 retried_after_failure = true;
-                emit(
-                    UnifiedAgentEvent::StatusNote {
-                        text: "reconnect".to_string(),
-                    },
-                    None,
-                );
             }
         }
 
+        if !connecting {
+            connecting = true;
+            report_connection(true);
+        }
         // Removing the registry entry does not close the actor while this local sender still
         // exists. dsh now enforces one writer per native session, so wait for the old process
         // before reopening that same id after a failed turn.
@@ -2865,6 +2882,7 @@ pub(crate) async fn drive_persistent_turn<E, C>(
     control: &crate::external_agents::session::live::SessionControl,
     delivery: &crate::external_agents::session::live::TurnDelivery,
     validate_launch: &impl Fn() -> Result<(), String>,
+    on_dispatched: impl FnOnce(),
     cancelled: Option<tokio_util::sync::CancellationToken>,
     state: &AppState,
     conversation_id: &str,
@@ -2964,6 +2982,7 @@ where
             })
         })
         .ok_or_else(|| "cancelled".to_string())?;
+    on_dispatched();
 
     // 在飞的审批（可以有多条：claude 会并行调工具）。放 `FuturesUnordered` 而不是 spawn：
     // 借用 `app`/`state` 就够，不需要 `'static`，而且本函数返回时它们自然被丢弃。
@@ -7493,6 +7512,7 @@ mod tests {
                         )
                     }
                 },
+                || {},
                 None,
                 &state,
                 "conversation",

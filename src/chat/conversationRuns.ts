@@ -21,6 +21,7 @@ export interface ConversationStreamSnapshot {
   /** 流状态行上的瞬态一行字（上游重试等，status_note_updated 事件）。正文一恢复流动就清。 */
   statusNote: string | null
   retryStatus: ChatRetryStatusPayload | null
+  cliConnecting?: boolean
 }
 
 /** Bind a display snapshot to its first identified run. Events from an older

@@ -900,6 +900,9 @@ pub enum ChatRunEvent {
         #[ts(optional)]
         retry: Option<ChatRetryStatusPayload>,
     },
+    CliConnectionUpdated {
+        connecting: bool,
+    },
     /// Pi `clear_queue` 在取消时退回的立刻引导 / follow-up 原文，前端写回输入框。
     /// 只在直播路径消费；快照回放忽略（避免打开旧对话时污染输入框）。
     QueuedTextsRestored {
@@ -948,6 +951,7 @@ impl ChatRunEvent {
                 | Self::TodoUpdated { .. }
                 | Self::PlanUpdated { .. }
                 | Self::StatusNoteUpdated { .. }
+                | Self::CliConnectionUpdated { .. }
                 | Self::QueuedTextsRestored { .. }
                 | Self::HookFailed { .. }
         )
@@ -1437,6 +1441,9 @@ pub struct ChatRunSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub retry_status: Option<ChatRetryStatusPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cli_connecting: Option<bool>,
     pub terminal: Option<ChatTerminalSnapshot>,
 }
 
@@ -1705,6 +1712,7 @@ impl ChatProtocolHub {
             warnings: Vec::new(),
             status_note: None,
             retry_status: None,
+            cli_connecting: None,
             terminal: None,
         };
         self.runs.insert(
@@ -2189,6 +2197,9 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             snapshot.status_note = note.clone();
             snapshot.retry_status = retry.clone();
         }
+        ChatRunEvent::CliConnectionUpdated { connecting } => {
+            snapshot.cli_connecting = connecting.then_some(true);
+        }
         ChatRunEvent::RunCompleted {
             full,
             conversation_revision,
@@ -2202,6 +2213,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             snapshot.pending_interactions.clear();
             snapshot.status_note = None;
             snapshot.retry_status = None;
+            snapshot.cli_connecting = None;
         }
         ChatRunEvent::RunFailed {
             error,
@@ -2218,6 +2230,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             snapshot.pending_interactions.clear();
             snapshot.status_note = None;
             snapshot.retry_status = None;
+            snapshot.cli_connecting = None;
         }
         ChatRunEvent::RunCancelled {
             full,
@@ -2232,6 +2245,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             snapshot.pending_interactions.clear();
             snapshot.status_note = None;
             snapshot.retry_status = None;
+            snapshot.cli_connecting = None;
         }
         _ => {}
     }

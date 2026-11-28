@@ -456,12 +456,15 @@ describe('chat protocol sequencing', () => {
     ))).toEqual(['reasoning', 'tool', 'text'])
   })
 
-  it('restores retry progress when returning to a running conversation', () => {
+  it('restores retry and CLI connection progress when returning to a running conversation', () => {
     const seen: ChatRunEventEnvelope[] = []
     chatProtocolTesting.subscribe((item) => { if (item.scope === 'run') seen.push(item) })
     const retry = { attempt: 2, maxRetries: 10, retryAtMs: 8000, reason: 'Server overloaded' }
-    chatProtocolTesting.applySnapshot(snapshot({ statusNote: 'retry 2/10', retryStatus: retry }))
-    expect(seen.at(-1)).toMatchObject({ type: 'status_note_updated', note: 'retry 2/10', retry })
+    chatProtocolTesting.applySnapshot(snapshot({ statusNote: 'retry 2/10', retryStatus: retry, cliConnecting: true }))
+    expect(seen.slice(1)).toMatchObject([
+      { type: 'status_note_updated', note: 'retry 2/10', retry },
+      { type: 'cli_connection_updated', connecting: true },
+    ])
   })
 
   it('marks snapshot events as restored deliveries', () => {

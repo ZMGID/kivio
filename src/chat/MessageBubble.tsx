@@ -103,6 +103,7 @@ interface MessageBubbleProps {
   reasoningStreaming?: boolean
   /** 这条消息整体是否在流式生成中（仅 streaming-assistant bubble 为 true） */
   messageStreaming?: boolean
+  cliConnecting?: boolean
   animateEntrance?: boolean
   readingAnchor?: ChatReadingBlock
   revealReasoning?: number
@@ -890,10 +891,10 @@ function TimelineWorkHeader({ generating, open, title, onToggle, children }: {
   )
 }
 
-function TurnWorkHeader({ work }: { work: TurnWorkDisclosure | undefined }) {
+function TurnWorkHeader({ work, connectingTitle }: { work: TurnWorkDisclosure | undefined; connectingTitle?: string }) {
   if (!work?.showHeader) return null
   return <TimelineWorkHeader generating={work.active} open={work.open}
-    title={workingGroupTitle(work.active)} onToggle={() => work.onOpenChange(!work.open)} />
+    title={connectingTitle ?? workingGroupTitle(work.active)} onToggle={() => work.onOpenChange(!work.open)} />
 }
 
 function TimelineGroupBlock({
@@ -1312,6 +1313,7 @@ function MessageBubbleComponent({
   reasoningDurationMsBySegmentId,
   reasoningStreaming = false,
   messageStreaming = false,
+  cliConnecting = false,
   animateEntrance = true,
   readingAnchor,
   revealReasoning,
@@ -1332,6 +1334,7 @@ function MessageBubbleComponent({
   onOutlineSourceChange,
 }: MessageBubbleProps) {
   const t = useT()
+  const connectingTitle = messageStreaming && cliConnecting ? t.chatMsgCliConnecting : undefined
   const isUser = message.role === 'user'
   const showAnswer = !turnWork?.foldAnswer || turnWork.open
   const streamOutcome = message.stream_outcome ?? message.streamOutcome
@@ -1630,9 +1633,9 @@ function MessageBubbleComponent({
       data-chat-outline-owner={outlineEligible ? message.id : undefined}
     >
       <div className="w-full min-w-0">
-        <TurnWorkHeader work={turnWork} />
+        <TurnWorkHeader work={turnWork} connectingTitle={connectingTitle} />
         {!turnWork && messageStreaming && !hasTimelineSegments && (
-          <TimelineWorkHeader generating open title={workingGroupTitle(true)} />
+          <TimelineWorkHeader generating open title={connectingTitle ?? workingGroupTitle(true)} />
         )}
         {toolCalls.length > 0 && !hasTimelineSegments && (
           <section
@@ -1695,7 +1698,7 @@ function MessageBubbleComponent({
               artifacts={renderArtifacts}
               conversationId={conversationId}
               messageStreaming={messageStreaming}
-              workTitle={workingGroupTitle(messageStreaming, message.run_duration_ms, estimatedWorkDurationMs)}
+              workTitle={connectingTitle ?? workingGroupTitle(messageStreaming, message.run_duration_ms, estimatedWorkDurationMs)}
               completed={completed}
               cancelled={cancelled}
               reasoningStreaming={reasoningStreaming}
