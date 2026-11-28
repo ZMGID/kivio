@@ -1,5 +1,24 @@
 use std::path::{Path, PathBuf};
 
+/// Preserve readable multiline terminal output without its display control sequences.
+pub(crate) fn strip_control_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI `ESC [ … final-byte`; other escapes drop just the next char.
+            if chars.next_if_eq(&'[').is_some() {
+                while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
+            } else {
+                chars.next();
+            }
+        } else if c == '\n' || c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
 /// Move an entry on the same filesystem without replacing its destination.
 pub(crate) fn rename_no_replace(source: &Path, target: &Path) -> std::io::Result<()> {
     #[cfg(unix)]

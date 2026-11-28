@@ -9,6 +9,7 @@ use crate::chat::attachments::{compose_text_attachments_for_api, TextAttachmentI
 use crate::chat::{AgentPlanState, ChatMessage, ChatMessageSegment, Conversation, ToolCallRecord};
 use crate::external_agents::types::CapabilitySupport;
 use crate::state::AppState;
+use crate::utils::strip_control_chars;
 
 use super::catalog::strip_transcripts_for_frontend;
 
@@ -1417,22 +1418,4 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             detail: lines.join("\n"),
         }
     }
-}
-
-fn strip_control_chars(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            // CSI `ESC [ … final-byte`; other escapes drop just the next char.
-            if chars.next_if_eq(&'[').is_some() {
-                while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
-            } else {
-                chars.next();
-            }
-        } else if c == '\n' || c == '\t' || !c.is_control() {
-            out.push(c);
-        }
-    }
-    out.trim().to_string()
 }
