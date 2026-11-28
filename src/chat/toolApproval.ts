@@ -81,7 +81,7 @@ export function ordinaryToolApprovalActions(
   const actions: ApprovalAction[] = [
     { label: '拒绝', disabled: submitting, onSelect: () => { void resolve(false) } },
   ]
-  if (!childGrant) {
+  if (!childGrant && payload.sensitivity !== 'once') {
     actions.push({ label: '总是允许', disabled: submitting, onSelect: () => { void resolve(true, true) } })
   }
   actions.push({

@@ -2823,7 +2823,7 @@ fn validate_native_auth(
 }
 
 /// 解析写入 CLI 原生配置的 provider id：显式 nativeProviderId → 显示名 slug → 内部 id slug。
-fn resolve_native_provider_id(provider: &ExternalCliProvider) -> Result<String, String> {
+pub(crate) fn resolve_native_provider_id(provider: &ExternalCliProvider) -> Result<String, String> {
     let configured = provider.native_provider_id.trim();
     if !configured.is_empty() {
         if !valid_explicit_native_provider_id(configured) {

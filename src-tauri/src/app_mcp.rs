@@ -37,10 +37,18 @@ use tokio::{
 use crate::html_render;
 
 mod catalog;
+mod client;
+mod developer;
+pub(crate) use developer::remove_thread_watches;
+pub(crate) use developer::device;
 pub(crate) mod gemini_questions;
+pub(crate) mod peers;
 pub(crate) mod stdio;
 #[cfg(test)]
 mod voice_tests;
+mod webhook;
+mod workflow_hooks;
+mod workspace;
 
 use crate::chat::orchestration::{Caller, Tool};
 use catalog::{CatalogCall, ToolCatalog};
@@ -174,6 +182,9 @@ struct Session<B> {
 }
 
 struct ServerState<B> {
+    peers: peers::Book,
+    webhooks: webhook::Webhooks,
+    workflow_hooks: workflow_hooks::WorkflowHooks,
     host: String,
     origin: String,
     sessions: Mutex<HashMap<String, Arc<Session<B>>>>,
@@ -277,6 +288,7 @@ impl<B: Backend> Server<B> {
     }
 
     fn shutdown(&self) {
+        self.owner.state.peers.close();
         let mut sessions = self
             .owner
             .state
@@ -284,6 +296,8 @@ impl<B: Backend> Server<B> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.owner.state.shutdown.send_replace(true);
+        self.owner.state.webhooks.clear();
+        self.owner.state.workflow_hooks.clear();
         self.owner.task.abort();
         for (_, session) in sessions.drain() {
             let _control = session.control.lock().unwrap_or_else(|e| e.into_inner());
@@ -304,6 +318,9 @@ async fn start_server<B: Backend>() -> Result<Server<B>, String> {
     let origin = format!("http://{host}");
     let (shutdown, _) = watch::channel(false);
     let state = Arc::new(ServerState {
+        peers: peers::Book::default(),
+        webhooks: Default::default(),
+        workflow_hooks: Default::default(),
         host,
         origin,
         sessions: Mutex::new(HashMap::new()),
@@ -339,6 +356,9 @@ pub(crate) enum AppBackend {
         app: AppHandle,
         conversation_id: String,
         client: ChatMcpClient,
+        files: client::SessionFiles,
+        links: peers::Outgoing,
+        previews: html_render::live::PreviewBook,
         orchestration_grant: Option<String>,
     },
     Voice {
@@ -395,13 +415,52 @@ impl Backend for AppBackend {
     fn deferred_tools(&self) -> Vec<Value> {
         match self {
             Self::Voice { app, .. } => voice_deferred_tools(app),
-            Self::Chat { app, .. }
-                if app
-                    .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
-                    .is_some() =>
+            Self::Chat {
+                app,
+                conversation_id,
+                orchestration_grant,
+                client: chat_client,
+                ..
+            } if app
+                .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+                .is_some() =>
             {
-                crate::chat::orchestration::Tool::definitions(
+                let writable = crate::chat::orchestration::workspace_source(
+                    app,
+                    conversation_id,
+                    orchestration_grant.as_deref(),
+                    true,
+                )
+                .is_ok();
+                let readable = writable
+                    || crate::chat::orchestration::workspace_source(
+                        app,
+                        conversation_id,
+                        orchestration_grant.as_deref(),
+                        false,
+                    )
+                    .is_ok();
+                let can_link = writable && app.state::<crate::chat::orchestration_queue::OrchestrationQueue>().owner(conversation_id).is_none();
+                crate::chat::orchestration::Tool::definitions_for_scope(
                     crate::scheduled_tasks::tools::mcp_enabled(app),
+                    writable,
+                )
+                .filter(|_| readable)
+                .map(|definition| peers::include_remote_delegation(definition,can_link))
+                .chain(workspace::definitions(writable).filter(|_| readable))
+                .chain(developer::definitions(writable, can_link).filter(|_| readable))
+                .chain(
+                    client::ClientTool::definitions(
+                        matches!(chat_client, ChatMcpClient::Gemini(_)),
+                        writable,
+                    )
+                    .filter(|_| readable),
+                )
+                .chain(peers::definitions().filter(|_| can_link))
+                .chain(readable.then(html_render::live::definition))
+                .chain(
+                    (writable && crate::scheduled_tasks::tools::mcp_enabled(app))
+                        .then(webhook::definition),
                 )
                 .collect()
             }
@@ -422,25 +481,77 @@ impl Backend for AppBackend {
                 app,
                 conversation_id,
                 orchestration_grant,
+                files,
+                links,
+                previews,
                 ..
-            } => match crate::chat::orchestration::Tool::find(name) {
-                Some(tool) => {
-                    let value = tool
-                        .call(
-                            app,
-                            Caller::Chat {
-                                source: conversation_id,
-                                grant: orchestration_grant.as_deref(),
-                            },
-                            arguments.clone(),
-                        )
-                        .await?;
-                    Ok(value.into())
+            } => {
+                let grant = orchestration_grant.as_deref();
+                if peers::handles(name, arguments) {
+                    return peers::call(app, conversation_id, grant, links, name, arguments)
+                        .await
+                        .map(Into::into);
                 }
-                None => html_render::call_tool(app, conversation_id, name, arguments)
-                    .await
-                    .map(Into::into),
-            },
+                if name == webhook::NAME {
+                    let owner = app.state::<KivioServer>();
+                    let server = owner.server.get().ok_or("MCP listener unavailable")?;
+                    let state = &server.owner.state;
+                    return Ok(state
+                        .webhooks
+                        .configure(&state.origin, app, conversation_id, grant, arguments)
+                        .await?
+                        .into());
+                }
+                if workflow_hooks::handles(name, arguments) {
+                    let owner = app.state::<KivioServer>();
+                    let server = owner.server.get().ok_or("MCP listener unavailable")?;
+                    let state = &server.owner.state;
+                    return state.workflow_hooks
+                        .configure(&state.origin, app, conversation_id, grant, arguments)
+                        .await.map(Into::into);
+                }
+                if name == html_render::live::NAME {
+                    crate::chat::orchestration::workspace_source(
+                        app,
+                        conversation_id,
+                        grant,
+                        false,
+                    )?;
+                    return previews.call(app, conversation_id, grant, arguments).await;
+                }
+                if let Some(tool) = client::ClientTool::find(name) {
+                    return Ok(tool
+                        .call(app, conversation_id, grant, files, arguments)
+                        .await?
+                        .into());
+                }
+                if let Some(tool) = developer::find(name) {
+                    return tool.call(app, conversation_id, grant, arguments).await;
+                }
+                if let Some(result) =
+                    workspace::call(app, conversation_id, grant, name, arguments.clone()).await
+                {
+                    return result.map(Into::into);
+                }
+                match crate::chat::orchestration::Tool::find(name) {
+                    Some(tool) => {
+                        let value = tool
+                            .call(
+                                app,
+                                Caller::Chat {
+                                    source: conversation_id,
+                                    grant: orchestration_grant.as_deref(),
+                                },
+                                arguments.clone(),
+                            )
+                            .await?;
+                        Ok(value.into())
+                    }
+                    None => html_render::call_tool(app, conversation_id, name, arguments)
+                        .await
+                        .map(Into::into),
+                }
+            }
             #[cfg(test)]
             Self::Test { .. } => Err("Test credential has no tool backend".to_string()),
             #[cfg(test)]
@@ -470,6 +581,17 @@ impl Backend for AppBackend {
     }
 
     fn revoke(&self) {
+        if let Self::Chat {
+            files,
+            previews,
+            links,
+            ..
+        } = self
+        {
+            links.close();
+            files.clear();
+            previews.revoke();
+        }
         if let Some(conversation_id) = self.conversation_id() {
             html_render::clear_pending_renders(conversation_id);
         }
@@ -523,7 +645,7 @@ fn complete_tool_call<B: Backend>(
         CatalogCall::Invoke { name, arguments } => {
             session.backend.complete(name, arguments, output)
         }
-        CatalogCall::Search(_) => Ok(output),
+        CatalogCall::Search(_) | CatalogCall::Names(_) => Ok(output),
     })
 }
 
@@ -531,10 +653,25 @@ fn complete_tool_call<B: Backend>(
 pub(crate) struct KivioServer {
     server: tokio::sync::OnceCell<Server<AppBackend>>,
     stopped: AtomicBool,
+    developer_worker: Mutex<Option<developer::WatchWorker>>,
 }
 
 impl KivioServer {
-    async fn issue(&self, backend: AppBackend) -> Result<McpCredential, String> {
+    pub(crate) fn resume_developer(&self, app: &AppHandle) {
+        let mut worker = self
+            .developer_worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if worker.is_some() || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        match developer::resume(app) {
+            Ok(current) => *worker = current,
+            Err(error) => eprintln!("Could not resume developer watches: {error}"),
+        }
+    }
+
+    async fn running(&self) -> Result<&Server<AppBackend>, String> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(format!("{SERVER_NAME} is shutting down"));
         }
@@ -543,11 +680,19 @@ impl KivioServer {
             server.shutdown();
             return Err(format!("{SERVER_NAME} is shutting down"));
         }
-        server.issue(backend)
+        Ok(server)
+    }
+
+    async fn issue(&self, backend: AppBackend) -> Result<McpCredential, String> {
+        self.running().await?.issue(backend)
     }
 
     pub(crate) fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.developer_worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         if let Some(server) = self.server.get() {
             server.shutdown();
         }
@@ -564,6 +709,9 @@ pub(crate) async fn issue_chat_credential(
             app: app.clone(),
             conversation_id: conversation_id.to_string(),
             client,
+            files: client::SessionFiles::default(),
+            links: peers::Outgoing::default(),
+            previews: html_render::live::PreviewBook::default(),
             orchestration_grant: crate::chat::orchestration::credential_grant(app, conversation_id),
         })
         .await
@@ -618,6 +766,7 @@ pub(crate) async fn call_native_voice_gateway(
     let catalog = ToolCatalog::new(ToolScope::Voice, voice_deferred_tools(app));
     match catalog.resolve(name, arguments)? {
         CatalogCall::Search(query) => Ok(catalog.search(query).text),
+        CatalogCall::Names(query) => Ok(catalog.names(query).text),
         CatalogCall::Invoke { name, arguments } => {
             Ok(execute_voice_tool(app, name, arguments).await?.text)
         }
@@ -812,10 +961,10 @@ pub(crate) fn same_secret(actual: &str, expected: &str) -> bool {
             == 0
 }
 
-fn authorize<B>(
+fn validate_request_origin<B>(
     state: &ServerState<B>,
     request: &Request<Body>,
-) -> Result<Arc<Session<B>>, StatusCode> {
+) -> Result<(), StatusCode> {
     let headers = request.headers();
     if one_header(headers, "host").ok().flatten() != Some(state.host.as_str())
         || request
@@ -826,10 +975,18 @@ fn authorize<B>(
         return Err(StatusCode::FORBIDDEN);
     }
     match one_header(headers, "origin") {
-        Ok(None) => {}
-        Ok(Some(origin)) if origin == state.origin => {}
-        _ => return Err(StatusCode::FORBIDDEN),
+        Ok(None) => Ok(()),
+        Ok(Some(origin)) if origin == state.origin => Ok(()),
+        _ => Err(StatusCode::FORBIDDEN),
     }
+}
+
+fn authorize<B>(
+    state: &ServerState<B>,
+    request: &Request<Body>,
+) -> Result<Arc<Session<B>>, StatusCode> {
+    let headers = request.headers();
+    validate_request_origin(state, request)?;
     let authorization = one_header(headers, "authorization")
         .ok()
         .flatten()
@@ -927,6 +1084,23 @@ async fn handle_request<B: Backend>(
     state: Arc<ServerState<B>>,
     request: Request<Body>,
 ) -> Response {
+    if request.uri().path() == peers::PATH {
+        return peers::endpoint(&state, request).await;
+    }
+    let workflow_hook = request.uri().path().starts_with(workflow_hooks::PREFIX);
+    if workflow_hook || request.uri().path().starts_with(webhook::PREFIX) {
+        if let Err(status) = validate_request_origin(&state, &request) {
+            return status.into_response();
+        }
+        if *state.shutdown.borrow() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        return if workflow_hook {
+            state.workflow_hooks.receive(request).await
+        } else {
+            state.webhooks.receive(request).await
+        };
+    }
     let session = match authorize(&state, &request) {
         Ok(session) => session,
         Err(status) => {
@@ -1141,6 +1315,7 @@ async fn handle_request<B: Backend>(
             let run = async {
                 match call {
                     CatalogCall::Search(query) => Ok(session.catalog.search(query)),
+                    CatalogCall::Names(query) => Ok(session.catalog.names(query)),
                     CatalogCall::Invoke { name, arguments } => {
                         session.backend.call(name, arguments).await
                     }
@@ -1396,6 +1571,13 @@ mod tests {
             assert_eq!(initialized["result"]["capabilities"]["tools"]["listChanged"], false);
             let catalog = recv(&mut replies).await;
             assert_eq!(listed_names(&catalog), CHAT_TOOL_NAMES);
+
+            send(&mut input_writer, json!({
+                "jsonrpc":"2.0","id":"names","method":"tools/call","params":{
+                    "name":"tool_search","arguments":{"query":"preview","names_only":true}}
+            })).await;
+            let directory = recv(&mut replies).await;
+            assert_eq!(directory["result"]["structuredContent"],json!({"names":["html_preview"]}));
 
             send(
                 &mut input_writer,

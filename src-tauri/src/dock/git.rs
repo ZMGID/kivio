@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -92,6 +92,8 @@ pub struct GitBranchItem {
     pub upstream: String,
     pub ahead: i32,
     pub behind: i32,
+    #[serde(skip)]
+    pub(crate) worktree_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -986,13 +988,22 @@ fn parse_upstream_track(value: &str) -> (i32, i32) {
 }
 
 fn git_branches_sync(workdir: &str) -> Result<GitBranchesResponse, String> {
+    git_branch_refs(workdir, false)
+}
+
+fn git_branch_refs(workdir: &str, worktree_paths: bool) -> Result<GitBranchesResponse, String> {
     let state = ensure_ready_state(workdir)?;
+    let format = if worktree_paths {
+        "--format=%(refname)%00%(upstream:short)%00%(HEAD)%00%(upstream:track)%00%(symref)%00%(worktreepath)"
+    } else {
+        "--format=%(refname)%00%(upstream:short)%00%(HEAD)%00%(upstream:track)%00%(symref)"
+    };
     let output = git_success(
         &state.repo_root,
         &[
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(refname)%00%(upstream:short)%00%(HEAD)%00%(upstream:track)%00%(symref)",
+            format,
             "refs/heads",
             "refs/remotes",
         ],
@@ -1013,6 +1024,10 @@ fn git_branches_sync(workdir: &str) -> Result<GitBranchesResponse, String> {
                 upstream: parts[1].trim().to_string(),
                 ahead,
                 behind,
+                worktree_path: parts
+                    .get(5)
+                    .filter(|part| !part.is_empty())
+                    .map(|part| (*part).to_owned()),
             });
         } else if let Some(name) = full.strip_prefix("refs/remotes/") {
             remote_refs.push(name.to_string());
@@ -1087,6 +1102,12 @@ pub async fn dock_git_branches(workdir: String) -> Result<GitBranchesResponse, S
     tauri::async_runtime::spawn_blocking(move || git_branches_sync(&workdir))
         .await
         .map_err(|e| format!("dock_git_branches join: {e}"))?
+}
+
+pub(crate) async fn worktree_branch_refs(workdir: String) -> Result<GitBranchesResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || git_branch_refs(&workdir, true))
+        .await
+        .map_err(|error| format!("list worktree branches: {error}"))?
 }
 
 // ---- 变更操作 ----
@@ -1387,8 +1408,19 @@ pub(crate) fn create_conversation_worktree(
     conversation_id: &str,
     base: Option<&str>,
 ) -> Result<(String, String), String> {
-    let state = ensure_ready_state(workdir)?;
-    let repo = Path::new(&state.repo_root);
+    create_project_worktree(workdir, conversation_id, base, None)
+}
+
+pub(crate) fn create_project_worktree(
+    workdir: &str,
+    conversation_id: &str,
+    base: Option<&str>,
+    requested_branch: Option<&str>,
+) -> Result<(String, String), String> {
+    prepare_project_worktree(workdir, conversation_id, base, requested_branch, false)
+}
+
+pub(crate) fn managed_worktree_path(repo: &Path, conversation_id: &str) -> Result<PathBuf, String> {
     let name = repo
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -1406,13 +1438,33 @@ pub(crate) fn create_conversation_worktree(
     if token.is_empty() {
         return Err("对话 id 无效。".to_string());
     }
-    let branch = format!("kivio/{token}");
-    let path = parent
+    Ok(parent
         .join(format!("{name}-worktrees"))
-        .join(format!("kivio-{token}"));
-    if path.exists() {
-        return Err(format!("worktree 目录已存在：{}", path.display()));
+        .join(format!("kivio-{token}")))
+}
+
+pub(crate) fn prepare_project_worktree(
+    workdir: &str,
+    conversation_id: &str,
+    base: Option<&str>,
+    requested_branch: Option<&str>,
+    recovering: bool,
+) -> Result<(String, String), String> {
+    let state = ensure_ready_state(workdir)?;
+    let repo = Path::new(&state.repo_root);
+    let path = managed_worktree_path(repo, conversation_id)?;
+    let container = path.parent().ok_or("Invalid worktree directory")?;
+    let parent = container.parent().ok_or("Invalid worktree directory")?;
+    let token = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("kivio-"))
+        .ok_or("Invalid worktree directory")?;
+    let branch = requested_branch.map_or_else(|| format!("kivio/{token}"), str::to_owned);
+    if branch.trim().is_empty() || branch.starts_with('-') || branch.contains('@') {
+        return Err("Invalid worktree branch name".into());
     }
+    git_success(&state.repo_root, &["check-ref-format", "--branch", &branch])?;
     let base = base
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -1421,13 +1473,50 @@ pub(crate) fn create_conversation_worktree(
             (!state.head.is_empty() && state.head != "(detached)").then(|| state.head.clone())
         })
         .unwrap_or_else(|| "HEAD".to_string());
-    if !ref_exists(&state.repo_root, &base) {
+    if base.starts_with('-') {
         return Err(format!("找不到起点分支：{base}"));
     }
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("无法创建 worktree 目录：{e}"))?;
+    git_success(
+        &state.repo_root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{base}^{{commit}}"),
+        ],
+    )?;
+    if let Err(error) = fs::create_dir(container) {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(format!("无法创建 worktree 目录：{error}"));
+        }
+    }
+    let actual = fs::canonicalize(container).map_err(|error| error.to_string())?;
+    let expected = fs::canonicalize(parent)
+        .map_err(|error| error.to_string())?
+        .join(container.file_name().ok_or("Invalid worktree directory")?);
+    if actual != expected {
+        return Err("The managed worktree folder points outside its approved location".into());
     }
     let path_text = path.to_string_lossy().to_string();
+    if path.exists() {
+        if recovering
+            && path.is_dir()
+            && fs::canonicalize(&path).ok().as_ref()
+                == Some(&actual.join(path.file_name().unwrap()))
+            && git_branch_refs(&state.repo_root, true)?
+                .branches
+                .iter()
+                .any(|item| {
+                    item.name == branch
+                        && item.worktree_path.as_deref().is_some_and(|linked| {
+                            crate::external_agents::import::paths_match(linked, &path_text)
+                        })
+                })
+        {
+            return Ok((path_text, branch));
+        }
+        return Err(format!("worktree 目录已存在：{}", path.display()));
+    }
     git_success(
         &state.repo_root,
         &[
@@ -1637,6 +1726,30 @@ fn git_init_sync(workdir: &str, branch: Option<String>) -> Result<GitOperationRe
 }
 
 dock_git_mutation!(dock_git_init, git_init_sync, (branch: Option<String>));
+
+pub(crate) async fn initialize_managed_project(
+    root: std::path::PathBuf,
+    name: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+
+        let workdir = root.to_string_lossy();
+        git_init_sync(&workdir, Some("main".into()))?;
+        let mut readme = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(root.join("README.md"))
+            .map_err(|error| format!("Create README: {error}"))?;
+        writeln!(readme, "# {name}").map_err(|error| format!("Write README: {error}"))?;
+        drop(readme);
+        git_success(&workdir, &["add", "--", "README.md"])?;
+        git_success(&workdir, &["commit", "-m", "Initial commit"])?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("Initialize project Git repository: {error}"))?
+}
 
 // ---- 查询命令（diff 统计） ----
 
@@ -2158,12 +2271,34 @@ mod tests {
             git_status_sync(path.to_str().unwrap()).unwrap().head,
             branch
         );
+        let listed = git_branch_refs(&root, true).expect("branch listing");
+        let linked = listed
+            .branches
+            .iter()
+            .find(|item| item.name == branch)
+            .expect("linked worktree branch");
+        assert_eq!(
+            fs::canonicalize(
+                linked
+                    .worktree_path
+                    .as_deref()
+                    .expect("linked worktree path")
+            )
+            .unwrap(),
+            fs::canonicalize(path).unwrap()
+        );
         // 同一对话不能重复建。
         assert!(create_conversation_worktree(&root, "conv_ABCdef12345678", None).is_err());
 
         fs::write(path.join("b.txt"), "b\n").expect("write b");
         let worktree = path.to_str().unwrap();
         git_success(worktree, &["add", "b.txt"]).expect("stage");
+        let (recovered_path, recovered_branch) =
+            prepare_project_worktree(&root, "conv_ABCdef12345678", None, None, true)
+                .expect("reopen the already prepared checkout");
+        assert_eq!(Path::new(&recovered_path), path);
+        assert_eq!(recovered_branch, branch);
+        assert_eq!(fs::read_to_string(path.join("b.txt")).unwrap(), "b\n");
         let (stat, patch) = staged_change_context(worktree)
             .expect("context")
             .expect("staged");

@@ -18,6 +18,7 @@ export function scheduleSummary(schedule: ScheduleRule, t: I18n, lang: Lang): st
     case 'once': return t.chatSchedulesSummaryOnce.replace('{time}', formatScheduleTime(schedule.at, lang))
     case 'interval': return t.chatSchedulesSummaryInterval.replace('{minutes}', String(schedule.minutes))
     case 'cron': return t.chatSchedulesSummaryCron.replace('{expr}', schedule.expr)
+    case 'webhook': return 'Webhook'
     case 'daily': return t.chatSchedulesSummaryDaily.replace('{time}', clockTime(schedule.hour, schedule.minute))
     case 'monthly': return t.chatSchedulesSummaryMonthly
       .replace('{days}', [...schedule.days].sort((a, b) => a - b).join(t.chatSchedulesWeekdaySeparator))

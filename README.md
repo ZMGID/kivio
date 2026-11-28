@@ -189,6 +189,12 @@ macOS 需要**辅助功能**与**屏幕录制**权限。启动后按引导填供
 
 Hermes 的选择题需要启用原生 `clarify` 工具。在 Hermes 配置的 `platform_toolsets.acp` 列表中保留原有工具集并加入 `clarify`。使用默认 ACP 工具集时，列表可写成 `[hermes-acp, clarify]`。本机 Gemini CLI 通过 Kivio 的本地 MCP 服务提问，Windows 运行 WSL 内的 Gemini 时，此服务暂不可用。
 
+在 Kivio 打开的本机 CLI 聊天里，直接对 Codex 说「让 Antigravity 审查当前工作区的改动，完成后告诉我结论」。CLI 通过 Kivio-server 的 `tool_search` 查询能力，使用 `delegate_task` 派工。要指定目标时，`kivio_thread_list` 的 `view="agents"` 会列出本机可用代理。子任务默认完成后通知父对话，`task_status` 可以读取文字或通过 JSON Schema 校验的结果。
+
+查看当前会话的完整按需目录，可向 `tool_search` 传入 `{"query":"","names_only":true}`，再用具体名称查询参数。可发现的能力还包括线程与消息队列、定时与工作流、项目与 Git 工作树、附件与用户交互、GitHub Issue/PR/CI、网页预览和本机设备。目录会随会话权限及启用的服务变化。
+
+跨设备委派时，在目标设备打开「设置 → Kivio Agent → 已连接的环境 → 管理连接」，选择一个可写对话并生成邀请。把源设备上的回环端口通过你管理的认证隧道转发到设置显示的目标回环端口。在源设备的 CLI 对话中要求连接另一台设备，再到同一设置页批准连接，填写邀请和本机转发端口。邀请五分钟内有效，请仅在连接设置的密码框中粘贴。配对后的任务继承目标对话的工作区和权限。可以逐个审阅，也可在签发邀请时预先授权一项重复任务。需要结构化结果时，将 `output_schema` 随任务提交，目标用户审阅完整结构后运行，发起方从 `task_status` 的 `output` 字段读取结果。
+
 </details>
 
 <details>

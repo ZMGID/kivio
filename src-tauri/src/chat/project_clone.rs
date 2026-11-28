@@ -104,6 +104,16 @@ pub(crate) async fn clone_project(
     parent_dir: &str,
     name: &str,
 ) -> Result<ChatProject, String> {
+    clone_project_checked(app, url, parent_dir, name, || Ok(())).await
+}
+
+pub(crate) async fn clone_project_checked(
+    app: &AppHandle,
+    url: &str,
+    parent_dir: &str,
+    name: &str,
+    authorize_publish: impl FnOnce() -> Result<(), String>,
+) -> Result<ChatProject, String> {
     let url = normalize_clone_url(url)?;
     let name = name.trim();
     validate_folder_name(name)?;
@@ -125,6 +135,7 @@ pub(crate) async fn clone_project(
         .map_err(|err| format!("创建临时克隆目录失败：{err}"))?;
     let staged = staging.path().join("repo");
     run_git_clone(&url, &staged).await?;
+    authorize_publish()?;
     let now = chrono::Local::now().timestamp();
     let project = ChatProject {
         id: format!("proj_{}", uuid::Uuid::new_v4()),

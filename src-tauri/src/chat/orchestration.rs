@@ -9,9 +9,9 @@ use crate::external_agents::{
 };
 use crate::state::AppState;
 
-use super::commands::catalog::create_chat_conversation_internal;
-use super::commands::interaction::{request_tool_approval, withdraw_tool_confirm};
-use super::orchestration_queue::{OrchestrationQueue, QueueStatus, QueuedMessage};
+use super::commands::catalog::{create_chat_conversation_configured, ConversationLaunch};
+use super::commands::interaction::{request_scoped_tool_approval, withdraw_tool_confirm};
+use super::orchestration_queue::{ChildTask, OrchestrationQueue, QueueStatus, QueuedMessage};
 use super::repository::{repository, repository_error};
 use super::storage::{load_conversation, resolve_conversation_project};
 use super::types::{
@@ -20,11 +20,23 @@ use super::types::{
 };
 
 static CREATE_CHILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) mod inputs;
+mod threads;
+pub(crate) mod workspace;
+use inputs::DeliveryInputs;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Tool {
+    Capabilities,
+    CreateThreads,
     List,
     Read,
+    Search,
+    Update,
+    Organize,
+    Configure,
+    Transfer,
+    Wait,
     Launch,
     Send,
     Interrupt,
@@ -36,6 +48,41 @@ pub(crate) enum Tool {
 }
 
 pub(crate) const VOICE_OWNER: &str = "@voice-orchestration";
+pub(super) const WORKSPACE_EVENT_OWNER: &str = "@workspace-event";
+
+pub(crate) async fn enqueue_workspace_event(
+    app: &AppHandle,
+    conversation_id: &str,
+    grant: &str,
+    text: &str,
+    request_id: &str,
+) -> Result<(), String> {
+    workspace_source(app, conversation_id, Some(grant), true)?;
+    let queue = app.state::<OrchestrationQueue>();
+    if !queue.contains_thread(conversation_id) {
+        queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+    }
+    let request = format!(
+        "event:{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&[conversation_id, request_id]).map_err(|e| e.to_string())?
+        )
+    );
+    queue.save_with_inputs(
+        WORKSPACE_EVENT_OWNER,
+        conversation_id,
+        text,
+        Some(&request),
+        Some(grant.to_owned()),
+        QueueStatus::Queued,
+        false,
+        None,
+        None,
+        Default::default(),
+    )?;
+    queue.start_worker(app, conversation_id);
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Caller<'a> {
@@ -77,23 +124,61 @@ impl Caller<'_> {
         id: &str,
         text: &str,
         request_id: Option<&str>,
+        mode: threads::SendMode,
+        delegation_options: Option<String>,
+        wake: bool,
+        inputs: DeliveryInputs,
     ) -> Result<QueuedMessage, String> {
         let target = self.target(app, queue, id)?;
-        match self {
-            Self::Chat { source, .. } => queue.enqueue(app, source, id, text, request_id),
+        let (voice_scope, wake_grant) = match self {
+            Self::Chat { grant, .. } => (None, if wake { grant.map(str::to_owned) } else { None }),
             Self::Voice => {
-                queue
-                    .enqueue_voice(app, id, text, request_id, target_scope_stamp(app, &target)?)
-                    .await
+                if !queue.contains_thread(id) {
+                    queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+                }
+                (Some(target_scope_stamp(app, &target)?), None)
             }
+        };
+        let status = if mode == threads::SendMode::Queue {
+            QueueStatus::Queued
+        } else {
+            QueueStatus::Steering
+        };
+        if mode != threads::SendMode::Queue && !inputs.empty() {
+            return Err("Attachments and structured output require queued delivery".into());
         }
+        let (entry, created) = queue.save_with_inputs(
+            self.owner(),
+            id,
+            text,
+            request_id,
+            voice_scope,
+            status,
+            delegation_options.is_some(),
+            wake_grant,
+            delegation_options,
+            inputs,
+        )?;
+        if created && mode != threads::SendMode::Queue {
+            return threads::send_now(app, entry, mode, false).await;
+        }
+        queue.start_worker(app, id);
+        Ok(entry)
     }
 }
 
 impl Tool {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 18] = [
+        Self::Capabilities,
+        Self::CreateThreads,
         Self::List,
         Self::Read,
+        Self::Search,
+        Self::Update,
+        Self::Organize,
+        Self::Configure,
+        Self::Transfer,
+        Self::Wait,
         Self::Launch,
         Self::Send,
         Self::Interrupt,
@@ -106,8 +191,16 @@ impl Tool {
 
     fn name(self) -> &'static str {
         match self {
+            Self::Capabilities => "orchestrator_capabilities",
+            Self::CreateThreads => "create_threads",
             Self::List => "kivio_thread_list",
             Self::Read => "kivio_thread_read",
+            Self::Search => "kivio_thread_search",
+            Self::Update => "kivio_thread_update",
+            Self::Organize => "kivio_thread_organize",
+            Self::Configure => "kivio_thread_configure",
+            Self::Transfer => "kivio_thread_transfer",
+            Self::Wait => "kivio_thread_wait",
             Self::Launch => "kivio_thread_launch",
             Self::Send => "kivio_thread_send",
             Self::Interrupt => "kivio_thread_interrupt",
@@ -124,9 +217,30 @@ impl Tool {
     }
 
     pub(crate) fn definitions(schedule_enabled: bool) -> impl Iterator<Item = Value> {
+        Self::definitions_for_scope(schedule_enabled, true)
+    }
+
+    pub(crate) fn definitions_for_scope(
+        schedule_enabled: bool,
+        writable: bool,
+    ) -> impl Iterator<Item = Value> {
         Self::ALL
             .into_iter()
             .filter(move |tool| schedule_enabled || !matches!(tool, Self::Schedule))
+            .filter(move |tool| {
+                writable
+                    || !matches!(
+                        tool,
+                        Self::Launch
+                            | Self::Delegate
+                            | Self::CreateThreads
+                            | Self::Update
+                            | Self::Organize
+                            | Self::Send
+                            | Self::Interrupt
+                            | Self::TaskCancel
+                    )
+            })
             .map(Self::definition)
     }
 
@@ -134,24 +248,38 @@ impl Tool {
         let string = || json!({"type":"string", "minLength":1});
         let page_size = || json!({"type":"integer","minimum":1,"maximum":20});
         let (description, mut properties, required) = match self {
+            Self::Capabilities => ("List available local agents, configured models, delegation depth and the current credential scope. Use search to filter agents and models.", json!({"search":string()}),json!([])),
+            Self::CreateThreads => ("Create up to 20 threads. Each item takes a title, optional agent and optional prompt. A prompt starts a queued turn. Keep request_id to resume the same batch and recover each result.",json!({"threads":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"title":string(),"prompt":string(),"agent":string(),"provider_id":string(),"model":string(),"project_id":string(),"workspace_strategy":workspace::strategy_schema()},"additionalProperties":false}},"request_id":string()}),json!(["threads"])),
             Self::List => ("List accessible threads, projects, or agents. The agents view shows the native mode and whether choosing it needs confirmation.", json!({"limit":page_size(),"offset":{"type":"integer","minimum":0},"view":{"type":"string","enum":["threads","projects","agents"]},"project_id":string()}), json!([])),
-            Self::Read => ("Read recent user and assistant messages from an accessible thread.", json!({"thread_id":string(),"limit":page_size()}), json!([])),
-            Self::Launch => ("Create a Kivio thread using an agent from the agents view. A conversation-bound caller inherits its workspace. Send the first message separately.", json!({"title":string()}), json!(["title"])),
-            Self::Send => ("Queue a text message for an accessible destination thread. It runs after the destination becomes idle. Use task_status with the returned id to read its result.", json!({"thread_id":string(),"text":string(),"request_id":string()}), json!(["thread_id","text"])),
-            Self::Interrupt => ("Stop the active reply in an accessible destination thread.", json!({"thread_id":string()}), json!(["thread_id"])),
-            Self::Queue => ("List, read, edit, cancel, or reorder messages in a destination thread's send queue. Only queued messages can change. Reorder before before_id, or omit before_id to move to the end.", json!({"action":{"type":"string","enum":["list","read","edit","cancel","reorder"]},"thread_id":string(),"id":string(),"text":string(),"before_id":string(),"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["action"])),
-            Self::Delegate => ("Create a thread and queue an independent task. Choose any available agent ID from the agents view of kivio_thread_list, or omit it to inherit the current runtime. Chat stays in the current workspace. Supply a self-contained task with no secrets. Use task_status with the returned id.", json!({"task":string(),"title":string(),"request_id":string()}), json!(["task"])),
+            Self::Read => ("Read thread messages in chronological order. Page backwards using before_id. For longer text, supply item_id and text_offset in characters.", json!({"thread_id":string(),"limit":page_size(),"before_id":string(),"item_id":string(),"text_offset":{"type":"integer","minimum":0},"view":{"enum":["messages","activity"]}}), json!([])),
+            Self::Search => ("Find accessible threads by title or message text. Continue using next_offset.", json!({"query":{"type":"string","minLength":1,"maxLength":256},"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["query"])),
+            Self::Update => ("Rename a thread or regenerate its title from the first turn.", json!({"thread_id":string(),"action":{"enum":["rename","regenerate_title"]},"title":{"type":"string","minLength":1,"maxLength":200}}), json!(["action"])),
+            Self::Organize => ("Pin, archive, snooze, settle, or mark a thread unread. snooze needs an RFC 3339 snoozed_until. Settling a running thread takes effect only when its turn succeeds with no queued work.", json!({"thread_id":string(),"action":{"enum":["pin","unpin","archive","unarchive","snooze","unsnooze","settle","unsettle","mark_unread","mark_read"]},"snoozed_until":string()}), json!(["action"])),
+            Self::Configure => ("Read the thread's current provider, model, and permission mode. Set model to change its model with the same runtime. For a built-in thread, provider_id may select a configured provider.", json!({"thread_id":string(),"model":string(),"provider_id":string()}), json!([])),
+            Self::Transfer => ("Fork a persisted thread at message_id (default latest saved message). merge_back attaches visible text since that fork to the original thread's next message, up to 16,000 characters. status shows transfers and delivery.", json!({"thread_id":string(),"action":{"enum":["fork","merge_back","status"]},"target_thread_id":string(),"message_id":string()}), json!(["action"])),
+            Self::Wait => ("Wait for an exact queue task_id, a retained run_id, or the currently running replies of a thread. Idle threads return immediately. Timeout returns timed_out and leaves work running.", json!({"thread_id":string(),"task_id":string(),"run_id":string(),"timeout_ms":{"type":"integer","minimum":1,"maximum":60000}}), json!([])),
+            Self::Launch => ("Create a Kivio thread using an agent from the agents view. The default inherits this thread's workspace. Select project_id or a root, existing_worktree or worktree workspace_strategy with one-time approval.", json!({"title":string()}), json!(["title"])),
+            Self::Send => ("Send text to an accessible thread. queue (default) starts a new turn when idle. steer requires a runtime accepting mid-turn input. auto tries steering, then queues. restart interrupts the active reply and queues a new turn. request_id deduplicates queued sends.", json!({"thread_id":string(),"text":string(),"request_id":string(),"mode":{"enum":["auto","queue","steer","restart"]}}), json!(["thread_id","text"])),
+            Self::Interrupt => ("Stop a specific run or all active replies in an accessible destination thread.", json!({"thread_id":string(),"run_id":string()}), json!(["thread_id"])),
+            Self::Queue => ("List, read, edit, cancel, promote_to_steer, or reorder messages in a destination thread's send queue. Only queued messages can change. Reorder before before_id, or omit before_id to move to the end.", json!({"action":{"type":"string","enum":["list","read","edit","cancel","reorder","promote_to_steer"]},"thread_id":string(),"id":string(),"text":string(),"before_id":string(),"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["action"])),
+            Self::Delegate => ("Create a child thread and queue an independent task. Chat callers receive a completion notice when idle unless wake_on_completion is false. Reading the finished task acknowledges it. Choose an available agent or inherit the current runtime. mode=wait waits up to 45 seconds and returns early when human input is needed.", json!({"task":string(),"title":string(),"request_id":string(),"wake_on_completion":{"type":"boolean"},"mode":{"enum":["async","wait"]},"timeout_ms":{"type":"integer","minimum":1,"maximum":45000}}), json!(["task"])),
             Self::TaskStatus => ("Get the state and result of an exact delegated task or queued message by its id.", json!({"task_id":string()}), json!(["task_id"])),
-            Self::TaskCancel => ("Cancel a delegated task that is still queued. Use kivio_thread_interrupt to stop an active reply.", json!({"task_id":string()}), json!(["task_id"])),
+            Self::TaskCancel => ("Cancel a queued or running task by id. For a delegation, also cancel work dispatched inside its child thread and descendants. Finished results are retained.", json!({"task_id":string()}), json!(["task_id"])),
             Self::Schedule => {
                 let tool = crate::scheduled_tasks::tools::tool_definition();
                 return json!({"name":tool.name,"description":tool.description,"inputSchema":tool.input_schema});
             }
         };
+        if matches!(self, Self::Send | Self::Delegate) {
+            properties["attachments"] =
+                json!({"type":"array","maxItems":4,"items":inputs::UploadedFile::schema()});
+            properties["output_schema"] = json!({"type":"object","description":"The recipient must submit JSON matching this schema using kivio_submit_output."});
+        }
         if matches!(self, Self::Launch | Self::Delegate) {
             for key in ["project_id", "agent", "provider_id", "model"] {
                 properties[key] = string();
             }
+            properties["workspace_strategy"] = workspace::strategy_schema();
         }
         json!({
             "name":self.name(),"description":description,
@@ -165,15 +293,109 @@ impl Tool {
         caller: Caller<'_>,
         arguments: Value,
     ) -> Result<Value, String> {
+        self.call_inner(app, caller, arguments, false).await
+    }
+
+    pub(crate) async fn call_approved_peer_task(
+        self,
+        app: &AppHandle,
+        source: &str,
+        grant: &str,
+        arguments: Value,
+    ) -> Result<Value, String> {
+        if !matches!(self, Self::Delegate | Self::TaskStatus | Self::TaskCancel) {
+            return Err("Unsupported peer task operation".into());
+        }
+        workspace_source(app, source, Some(grant), !matches!(self, Self::TaskStatus))?;
+        self.call_inner(
+            app,
+            Caller::Chat {
+                source,
+                grant: Some(grant),
+            },
+            arguments,
+            true,
+        )
+        .await
+    }
+
+    async fn call_inner(
+        self,
+        app: &AppHandle,
+        caller: Caller<'_>,
+        arguments: Value,
+        approved_peer_task: bool,
+    ) -> Result<Value, String> {
+        let wait = matches!(self, Self::Delegate) && arguments["mode"] == "wait";
+        if matches!(self, Self::Delegate) && !wait && arguments.get("timeout_ms").is_some() {
+            return Err("timeout_ms requires wait mode".into());
+        }
+        let timeout = std::time::Duration::from_millis(
+            arguments["timeout_ms"]
+                .as_u64()
+                .unwrap_or(10_000)
+                .min(45_000),
+        );
+        let receipt = self
+            .execute(app, caller, arguments, approved_peer_task)
+            .await?;
+        if !wait {
+            return Ok(receipt);
+        }
+        let queue = app.state::<OrchestrationQueue>();
+        let state = app.state::<AppState>();
+        let id = receipt["id"].as_str().ok_or("Missing task receipt")?;
+        let thread = receipt["thread_id"].as_str().ok_or("Missing task thread")?;
+        let (current, human) = tokio::select! {
+            result=queue.wait(caller.owner(),id,timeout) => (result?,false),
+            _=state.chat_protocol().wait_for_human_input(thread) => (queue.get(caller.owner(),id)?,true),
+        };
+        if let Caller::Chat { source, grant } = caller {
+            workspace_source(app, source, grant, false)?;
+        }
+        caller.target(app, &queue, thread)?;
+        let pending = current.status.is_pending();
+        let entry = if pending {
+            current
+        } else {
+            queue.acknowledge(caller.owner(), id)?
+        };
+        let mut result = crate::chat::orchestration::receipt(entry)?;
+        result["timed_out"] = json!(pending && !human);
+        result["awaiting_input"] = json!(pending && human);
+        Ok(result)
+    }
+
+    async fn execute(
+        self,
+        app: &AppHandle,
+        caller: Caller<'_>,
+        arguments: Value,
+        approved_peer_task: bool,
+    ) -> Result<Value, String> {
         let queue = app
             .try_state::<OrchestrationQueue>()
             .ok_or("Orchestration is unavailable")?;
         let definition = self.definition();
         super::tools::schema::validate_arguments(&definition["inputSchema"], &arguments)?;
+        if matches!(self, Self::Delegate) && arguments.get("target").is_some() {
+            return Err(
+                "A linked-environment delegation must be routed by the environment service".into(),
+            );
+        }
         let action = arguments.get("action").and_then(Value::as_str);
         let read_only = match self {
-            Self::List | Self::Read | Self::TaskStatus => true,
+            Self::Capabilities
+            | Self::List
+            | Self::Read
+            | Self::Search
+            | Self::Wait
+            | Self::TaskStatus => true,
             Self::Queue => matches!(action, Some("list" | "read")),
+            Self::Configure => {
+                arguments.get("model").is_none() && arguments.get("provider_id").is_none()
+            }
+            Self::Transfer => action == Some("status"),
             Self::Schedule => action == Some("list"),
             _ => false,
         };
@@ -181,20 +403,19 @@ impl Tool {
             return Err("The schedule tool is disabled".into());
         }
         let mut confirmed_route = None;
+        let mut confirmed_workspace = None;
+        let preview = if matches!(self, Self::Send | Self::Delegate) {
+            Some(DeliveryInputs::approval_arguments(&arguments)?)
+        } else {
+            None
+        };
+        let approval_arguments = preview.as_ref().unwrap_or(&arguments);
         let source = if let Caller::Chat { source, grant } = caller {
-            let thread = load_conversation(app, source)?;
-            if super::voice_orchestrator::is_brain_conversation(&thread) {
-                return Err("A chat credential cannot control the voice orchestrator".into());
-            }
-            if matches!(self, Self::Launch | Self::Delegate)
-                && ["project_id", "provider_id", "model"]
-                    .iter()
-                    .any(|key| arguments.get(key).is_some())
-            {
-                return Err("Chat-created threads inherit the current workspace and cannot override the provider or model".into());
+            let thread = workspace_source(app, source, grant, !read_only)?;
+            if matches!(self, Self::CreateThreads) {
+                return threads::batch(app, &queue, caller, arguments).await;
             }
             if !read_only {
-                check_grant(app, &thread, grant)?;
                 if matches!(self, Self::Schedule) {
                     if queue.owner(source).is_some() {
                         return Err("Managed child threads can only list scheduled tasks".into());
@@ -210,6 +431,11 @@ impl Tool {
                         if let Some(result) = existing_delegation(app, &queue, caller, &args)? {
                             return receipt(result);
                         }
+                        let request = args
+                            .request_id
+                            .as_deref()
+                            .map(|id| format!("delegate:{id}"));
+                        queue.preflight_child_task(source, request.as_deref(), &args.inputs)?;
                     }
                     if let Some(agent) = arguments
                         .get("agent")
@@ -223,7 +449,7 @@ impl Tool {
                         }
                         if route.requires_confirmation {
                             let stamp = delegation_context(app, &thread, route)?;
-                            let mut details = arguments.clone();
+                            let mut details = approval_arguments.clone();
                             details["agent"] = json!(route.def.name);
                             details["sandbox"] = json!(route.sandbox);
                             details["sandbox_label"] = json!(route
@@ -246,9 +472,32 @@ impl Tool {
                             confirmed_route = Some(stamp);
                         }
                     }
+                    let strategy: Option<workspace::Strategy> = arguments
+                        .get("workspace_strategy")
+                        .cloned()
+                        .map(parse)
+                        .transpose()?;
+                    if let Some(proposed) = workspace::prepare(
+                        app,
+                        &thread,
+                        arguments["project_id"].as_str(),
+                        strategy.as_ref(),
+                    )
+                    .await?
+                    {
+                        approve_once(
+                            app,
+                            source,
+                            self.name(),
+                            &proposed.approval(approval_arguments),
+                        )
+                        .await?;
+                        confirmed_workspace = Some(proposed);
+                    }
                 }
-                if confirmed_route.is_none() {
-                    approve(app, source, self.name(), &arguments).await?;
+                if confirmed_route.is_none() && confirmed_workspace.is_none() && !approved_peer_task
+                {
+                    approve(app, source, self.name(), approval_arguments).await?;
                 }
                 check_grant(app, &load_conversation(app, source)?, grant)?;
             }
@@ -258,6 +507,99 @@ impl Tool {
         };
         let owner = caller.owner();
         match self {
+            Self::CreateThreads => threads::batch(app, &queue, caller, arguments).await,
+            Self::Capabilities => {
+                let mut agents = Box::pin(Self::List.call(app, caller, json!({"view":"agents"})))
+                    .await?["agents"]
+                    .take();
+                let search = arguments["search"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_lowercase();
+                if let Some(rows) = agents.as_array_mut() {
+                    let mut matches = Vec::new();
+                    for mut agent in std::mem::take(rows) {
+                        let id = agent["id"].as_str().unwrap_or_default();
+                        let name_matches = search.is_empty()
+                            || id.to_lowercase().contains(&search)
+                            || agent["name"]
+                                .as_str()
+                                .is_some_and(|s| s.to_lowercase().contains(&search));
+                        if let Some(def) = registry::get_agent_def(id) {
+                            let catalog = threads::model_catalog(
+                                app,
+                                id,
+                                source.as_ref().map(|s| s.id.clone()),
+                            )
+                            .await?;
+                            let models: Vec<_> = catalog["models"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|m| m["id"].as_str())
+                                .filter(|model| {
+                                    name_matches || model.to_lowercase().contains(&search)
+                                })
+                                .take(32)
+                                .collect();
+                            if !name_matches && models.is_empty() {
+                                continue;
+                            }
+                            let config = overrides::agent_config(id).unwrap_or_default();
+                            agent["providers"] = json!(config.providers.iter().filter(|p| !p.disabled)
+                                .filter(|p| matches!(def.provider_profile, crate::external_agents::types::ProviderProfileStrategy::Dsh|crate::external_agents::types::ProviderProfileStrategy::Pi|crate::external_agents::types::ProviderProfileStrategy::OpenCode) || p.id == config.current_provider)
+                                .take(20).map(|p| json!({"id":p.id,"name":p.name})).collect::<Vec<_>>());
+                            agent["models"] = json!(models);
+                            agent["reasoning"] = json!(catalog["reasoningOptions"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|m| m["id"].as_str())
+                                .take(20)
+                                .collect::<Vec<_>>());
+                            agent["capabilities"] = json!(def.capabilities());
+                        } else if !name_matches {
+                            continue;
+                        }
+                        matches.push(agent);
+                    }
+                    *rows = matches;
+                }
+                let state = app.state::<AppState>();
+                let settings = state.settings_read();
+                let providers: Vec<_> = settings
+                    .providers
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .filter_map(|p| {
+                        let models: Vec<_> = p
+                            .enabled_models
+                            .iter()
+                            .filter(|m| {
+                                m.to_lowercase().contains(&search)
+                                    || p.name.to_lowercase().contains(&search)
+                            })
+                            .take(20)
+                            .collect();
+                        (!models.is_empty())
+                            .then(|| json!({"id":p.id,"name":p.name,"models":models}))
+                    })
+                    .take(20)
+                    .collect();
+                let max_depth = settings.chat_tools.task_max_recursion_depth;
+                drop(settings);
+                let depth = source
+                    .as_ref()
+                    .map(|s| queue.ancestor_grants(&s.id))
+                    .transpose()?
+                    .map(|v| v.len());
+                Ok(
+                    json!({"agents":agents,"providers":providers,"max_delegation_depth":max_depth,"depth":depth,
+                    "scope":if source.is_some() {"current_thread_and_direct_children"}else{"visible_active_threads"},
+                    "read_only":match (&source, caller) {(Some(s),Caller::Chat{grant,..})=>check_grant(app,s,grant).is_err(),_=>false}}),
+                )
+            }
             Self::List => {
                 let args: ThreadList = parse(arguments)?;
                 let limit = args.page.limit()?;
@@ -319,25 +661,38 @@ impl Tool {
                             .ok_or("thread_id is required for voice")?,
                     )?,
                 };
-                let limit = bounded_limit(args.limit)?;
-                let mut messages: Vec<_> = thread.messages.iter().rev()
-                    .filter(|item| matches!(item.role.as_str(), "user" | "assistant"))
-                    .take(limit)
-                    .map(|item| json!({"id":item.id,"role":item.role,"text":item.content.chars().take(2_000).collect::<String>()}))
-                    .collect();
-                messages.reverse();
-                Ok(json!({"thread":thread_info(app,&thread),"messages":messages}))
+                let mut result = threads::read(&thread, args)?;
+                result["thread"] = thread_info(app, &thread);
+                Ok(result)
+            }
+            Self::Search => threads::search(app, &queue, source.as_ref(), parse(arguments)?).await,
+            Self::Update => {
+                threads::update(app, &queue, caller, source.as_ref(), parse(arguments)?).await
+            }
+            Self::Organize => {
+                threads::organize(app, &queue, caller, source.as_ref(), parse(arguments)?).await
+            }
+            Self::Configure => {
+                threads::configure(app, &queue, caller, source.as_ref(), parse(arguments)?).await
+            }
+            Self::Transfer => {
+                threads::transfer(app, &queue, caller, source.as_ref(), parse(arguments)?).await
+            }
+            Self::Wait => {
+                threads::wait(app, &queue, caller, source.as_ref(), parse(arguments)?).await
             }
             Self::Launch => {
                 let args: Launch = parse(arguments)?;
                 let _creation = CREATE_CHILD.lock().await;
-                let id = launch(
+                let (id, _) = launch(
                     app,
                     &queue,
                     caller,
                     &args.title,
                     args.route,
                     confirmed_route.as_deref(),
+                    confirmed_workspace,
+                    None,
                 )
                 .await?;
                 Ok(json!({"thread_id":id}))
@@ -347,56 +702,130 @@ impl Tool {
                 let request = args.request_id.as_deref().map(|id| format!("send:{id}"));
                 receipt(
                     caller
-                        .enqueue(app, &queue, &args.thread_id, &args.text, request.as_deref())
+                        .enqueue(
+                            app,
+                            &queue,
+                            &args.thread_id,
+                            &args.text,
+                            request.as_deref(),
+                            args.mode,
+                            None,
+                            false,
+                            args.inputs,
+                        )
                         .await?,
                 )
             }
             Self::Interrupt => {
                 let args: Interrupt = parse(arguments)?;
                 caller.target(app, &queue, &args.thread_id)?;
+                let state = app.state::<AppState>();
+                let runtime = state.chat_runtime();
+                if let Some(run_id) = args.run_id {
+                    let interrupted = runtime.cancel_run(&args.thread_id, &run_id);
+                    return Ok(
+                        json!({"thread_id":args.thread_id,"run_id":run_id,"interrupted":interrupted}),
+                    );
+                }
+                if !runtime.has_active_generation(&args.thread_id)
+                    && !runtime.has_active_reply(&args.thread_id)
+                {
+                    return Ok(json!({"thread_id":args.thread_id,"interrupted":false}));
+                }
                 let outcome =
                     super::commands::interaction::cancel_stream(app, &args.thread_id).await?;
                 Ok(json!({"thread_id":args.thread_id,"interrupted":true,"warning":outcome.warning}))
             }
             Self::Delegate => {
                 let args: Delegate = parse(arguments)?;
+                args.inputs.validate()?;
                 let request = args
                     .request_id
                     .as_deref()
                     .map(|id| format!("delegate:{id}"));
                 OrchestrationQueue::validate_submission(&args.task, request.as_deref())?;
+                let options = args.options_digest();
                 let _creation = CREATE_CHILD.lock().await;
                 if let Some(existing) = existing_delegation(app, &queue, caller, &args)? {
                     return receipt(existing);
                 }
-                let id = launch(
+                let task = ChildTask {
+                    text: args.task,
+                    request_id: request,
+                    options,
+                    wake_grant: match caller {
+                        Caller::Chat { grant, .. } if args.wake_on_completion.unwrap_or(true) => {
+                            grant.map(str::to_owned)
+                        }
+                        _ => None,
+                    },
+                    inputs: args.inputs,
+                };
+                let (id, message) = launch(
                     app,
                     &queue,
                     caller,
                     args.title.as_deref().unwrap_or("Delegated task"),
                     args.route,
                     confirmed_route.as_deref(),
+                    confirmed_workspace,
+                    Some(task),
                 )
                 .await?;
-                receipt(
-                    caller
-                        .enqueue(app, &queue, &id, &args.task, request.as_deref())
-                        .await?,
-                )
+                queue.start_worker(app, &id);
+                receipt(message.ok_or("The delegated message was not published")?)
             }
             Self::TaskStatus | Self::TaskCancel => {
                 let args: Task = parse(arguments)?;
                 let mut entry = queue.get(owner, &args.task_id)?;
-                if caller.target(app, &queue, &entry.thread_id).is_err() {
-                    entry.response = None;
-                }
-                receipt(if matches!(self, Self::TaskCancel) {
-                    queue.cancel(owner, &args.task_id)?
+                if matches!(self, Self::TaskCancel) {
+                    let _creation = CREATE_CHILD.lock().await;
+                    let _steering = queue.steering_effects.write().await;
+                    if let Caller::Chat { source, grant } = caller {
+                        workspace_source(app, source, grant, true)?;
+                    }
+                    caller.target(app, &queue, &entry.thread_id)?;
+                    entry = queue.get(owner, &args.task_id)?;
+                    if !entry.status.is_pending() {
+                        return receipt(entry);
+                    }
+                    let mut links = Vec::new();
+                    if entry.is_delegation() {
+                        links = queue.subtree(&entry.thread_id)?;
+                        for (parent, child) in &links {
+                            verify_target(app, &queue, parent, child)?;
+                        }
+                    }
+                    let (result, reservations) = queue.cancel_task(owner, &args.task_id, &links)?;
+                    let state = app.state::<AppState>();
+                    for (thread, reservation) in reservations {
+                        state
+                            .chat_runtime()
+                            .cancel_reserved_turn(&thread, Some(&reservation));
+                    }
+                    let cancelled_delegation =
+                        result.status == QueueStatus::Cancelled && result.is_delegation();
+                    let mut result = receipt(result)?;
+                    if cancelled_delegation {
+                        let mut threads = vec![entry.thread_id];
+                        threads.extend(links.into_iter().map(|(_, child)| child));
+                        match crate::app_mcp::remove_thread_watches(app, &threads).await {
+                            Ok(count) => result["stopped_watches"] = json!(count),
+                            Err(error) => result["watch_cleanup_warning"] = json!(error),
+                        }
+                    }
+                    Ok(result)
                 } else {
-                    entry
-                })
+                    if caller.target(app, &queue, &entry.thread_id).is_err() {
+                        entry.response = None;
+                        entry.output = None;
+                    } else {
+                        entry = queue.acknowledge(owner, &entry.id)?;
+                    }
+                    receipt(entry)
+                }
             }
-            Self::Queue => queue_action(app, &queue, caller, parse(arguments)?),
+            Self::Queue => queue_action(app, &queue, caller, parse(arguments)?).await,
             Self::Schedule => {
                 let source = source.ok_or("Scheduled tasks require a conversation-bound caller")?;
                 let restricted = is_read_only(&source);
@@ -442,6 +871,11 @@ enum ThreadListView {
 struct Read {
     thread_id: Option<String>,
     limit: Option<usize>,
+    before_id: Option<String>,
+    item_id: Option<String>,
+    text_offset: Option<usize>,
+    #[serde(default)]
+    view: threads::ReadView,
 }
 
 #[derive(Deserialize)]
@@ -451,34 +885,58 @@ struct Launch {
     route: LaunchRoute,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub(super) struct LaunchRoute {
     pub(super) project_id: Option<String>,
     pub(super) agent: Option<String>,
     pub(super) provider_id: Option<String>,
     pub(super) model: Option<String>,
+    workspace_strategy: Option<workspace::Strategy>,
 }
 
 #[derive(Deserialize)]
 struct Interrupt {
     thread_id: String,
+    run_id: Option<String>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Send {
     thread_id: String,
     text: String,
     request_id: Option<String>,
+    #[serde(default)]
+    mode: threads::SendMode,
+    #[serde(flatten)]
+    inputs: DeliveryInputs,
 }
 
 #[derive(Deserialize)]
 struct Delegate {
     task: String,
+    #[serde(flatten)]
+    inputs: DeliveryInputs,
     title: Option<String>,
     request_id: Option<String>,
+    wake_on_completion: Option<bool>,
     #[serde(flatten)]
     route: LaunchRoute,
+}
+
+impl Delegate {
+    fn options_digest(&self) -> String {
+        format!(
+            "{:x}",
+            Sha256::digest(
+                json!([
+                    self.route,
+                    self.title,
+                    self.wake_on_completion.unwrap_or(true)
+                ])
+                .to_string()
+            )
+        )
+    }
 }
 
 fn existing_delegation(
@@ -501,13 +959,17 @@ fn existing_delegation(
         .as_deref()
         .unwrap_or("kivio");
     if !entry.matches_original_text(&args.task)
+        || !entry.matches_inputs(&args.inputs)
+        || entry
+            .delegation_options()
+            .is_some_and(|previous| previous != args.options_digest())
         || args
             .route
             .agent
             .as_deref()
             .is_some_and(|requested| requested.trim() != agent)
     {
-        return Err("request_id was already used for a different task or agent".into());
+        return Err("request_id was already used with different delegation arguments".into());
     }
     Ok(Some(entry))
 }
@@ -537,6 +999,9 @@ enum QueueAction {
     Cancel {
         id: String,
     },
+    PromoteToSteer {
+        id: String,
+    },
     Reorder {
         id: String,
         before_id: Option<String>,
@@ -556,20 +1021,30 @@ fn bounded_limit(limit: Option<usize>) -> Result<usize, String> {
 }
 
 fn thread_info(app: &AppHandle, thread: &Conversation) -> Value {
+    let running = app
+        .state::<AppState>()
+        .chat_runtime()
+        .has_active_reply(&thread.id);
     json!({
         "id":thread.id,"title":thread.title,"project_id":thread.project_id,
-        "running":app.state::<AppState>().chat_runtime().has_active_reply(&thread.id),
+        "running":running,"triage":app.state::<OrchestrationQueue>().triage_status(thread,running),
         "runtime":thread.agent_runtime.external_agent_id.as_deref().unwrap_or("kivio"),
+        "run_id":app.state::<AppState>().chat_protocol().single_running_id(&thread.id),
     })
 }
 
 fn receipt(entry: QueuedMessage) -> Result<Value, String> {
+    let work_state = match entry.status {
+        QueueStatus::WaitingForChildren => "waiting_for_children",
+        status if status.is_pending() => "working",
+        _ => "result_available",
+    };
     Ok(
-        json!({"id":entry.id,"thread_id":entry.thread_id,"status":entry.status,"response":entry.response,"response_truncated":entry.response_truncated,"error":entry.error}),
+        json!({"id":entry.id,"thread_id":entry.thread_id,"status":entry.status,"work_state":work_state,"response":entry.response,"response_truncated":entry.response_truncated,"output_submitted":entry.output.is_some(),"output":entry.output.map(|o|o.value),"error":entry.error}),
     )
 }
 
-fn queue_action(
+async fn queue_action(
     app: &AppHandle,
     queue: &OrchestrationQueue,
     caller: Caller<'_>,
@@ -599,6 +1074,7 @@ fn queue_action(
         QueueAction::Read { id }
         | QueueAction::Edit { id, .. }
         | QueueAction::Cancel { id }
+        | QueueAction::PromoteToSteer { id }
         | QueueAction::Reorder { id, .. } => id,
     };
     let entry = queue.get(source, id)?;
@@ -609,7 +1085,15 @@ fn queue_action(
             json!({"id":entry.id,"thread_id":entry.thread_id,"text":entry.text,"status":entry.status}),
         ),
         QueueAction::Edit { id, text } => receipt(queue.edit(source, &id, &text)?),
-        QueueAction::Cancel { id } => receipt(queue.cancel(source, &id)?),
+        QueueAction::Cancel { id } => {
+            let cancelled = queue.cancel(source, &id)?;
+            queue.wake_parents(app);
+            receipt(cancelled)
+        }
+        QueueAction::PromoteToSteer { id } => {
+            let entry = queue.reserve_steer(source, &id)?;
+            receipt(threads::send_now(app, entry, threads::SendMode::Steer, true).await?)
+        }
         QueueAction::Reorder { id, before_id } => {
             receipt(queue.reorder(source, &id, before_id.as_deref())?)
         }
@@ -650,20 +1134,71 @@ fn scope_key(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
 
 pub(crate) fn credential_grant(app: &AppHandle, id: &str) -> Option<String> {
     let thread = load_conversation(app, id).ok()?;
-    if is_read_only(&thread) || thread.archived {
+    if thread.archived || super::voice_orchestrator::is_brain_conversation(&thread) {
         return None;
     }
-    scope_key(app, &thread).ok()
+    credential_stamp(app, &thread).ok()
+}
+
+pub(super) fn credential_stamp(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
+    let scope = json!([
+        target_scope_stamp(app, thread)?,
+        thread.folder,
+        is_read_only(thread)
+    ]);
+    Ok(format!("{:x}", Sha256::digest(scope.to_string())))
+}
+
+pub(crate) fn workspace_source(
+    app: &AppHandle,
+    source: &str,
+    grant: Option<&str>,
+    write: bool,
+) -> Result<Conversation, String> {
+    let thread = load_conversation(app, source)?;
+    if thread.archived || super::voice_orchestrator::is_brain_conversation(&thread) {
+        return Err("The conversation cannot access workspace tools".into());
+    }
+    if write {
+        check_grant(app, &thread, grant)?;
+    } else {
+        if Some(credential_stamp(app, &thread)?.as_str()) != grant {
+            return Err("The thread's workspace changed. Reopen the CLI session".into());
+        }
+        let queue = app
+            .try_state::<OrchestrationQueue>()
+            .ok_or("Orchestration is unavailable")?;
+        check_ancestor_grants(app, &queue, &thread)?;
+    }
+    Ok(thread)
 }
 
 fn check_grant(app: &AppHandle, thread: &Conversation, grant: Option<&str>) -> Result<(), String> {
     if is_read_only(thread) || thread.archived || grant.is_none() {
         return Err("The current thread is read-only".into());
     }
-    if Some(scope_key(app, thread)?.as_str()) != grant {
+    if Some(credential_stamp(app, thread)?.as_str()) != grant {
         return Err("The thread's orchestration scope changed. Reopen the CLI session".into());
     }
-    check_ancestor_grants(app, &app.state::<OrchestrationQueue>(), thread)
+    let queue = app
+        .try_state::<OrchestrationQueue>()
+        .ok_or("Orchestration is unavailable")?;
+    check_ancestor_grants(app, &queue, thread)
+}
+
+fn registration_scope(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
+    Ok(format!("v2:{}", credential_stamp(app, thread)?))
+}
+
+fn matches_registration(
+    app: &AppHandle,
+    thread: &Conversation,
+    stamp: &str,
+) -> Result<bool, String> {
+    if let Some(bound) = stamp.strip_prefix("v2:") {
+        return Ok(bound == credential_stamp(app, thread)?);
+    }
+    Ok(stamp == scope_key(app, thread)?)
 }
 
 fn check_ancestor_grants(
@@ -684,7 +1219,7 @@ fn check_ancestor_grants(
         if disabled
             || is_read_only(&parent)
             || is_read_only(&child)
-            || scope != scope_key(app, &parent)?
+            || !matches_registration(app, &parent, &scope)?
         {
             return Err("An ancestor's orchestration scope changed".into());
         }
@@ -703,13 +1238,13 @@ fn check_scope(
     if queue.owner(thread).as_deref() != Some(caller.id.as_str()) {
         return Err("Thread is outside the current orchestration scope".into());
     }
-    if queue.scope(thread).as_deref() != Some(scope_key(app, caller)?.as_str()) {
+    if !matches_registration(app, caller, &queue.scope(thread).unwrap_or_default())? {
         return Err("The thread's orchestration scope changed".into());
     }
     Ok(())
 }
 
-fn accessible_thread(
+pub(crate) fn accessible_thread(
     app: &AppHandle,
     queue: &OrchestrationQueue,
     source: &Conversation,
@@ -721,7 +1256,7 @@ fn accessible_thread(
     verify_target(app, queue, &source.id, thread)
 }
 
-fn verify_target(
+pub(super) fn verify_target(
     app: &AppHandle,
     queue: &OrchestrationQueue,
     source: &str,
@@ -741,20 +1276,33 @@ fn verify_workspace(
     target: &Conversation,
     target_scope: Option<&str>,
 ) -> Result<(), String> {
+    let workspace_grant = target_scope
+        .and_then(|scope| scope.strip_prefix("workspace:"))
+        .and_then(|scope| scope.split_once(':'));
+    let runtime_grant = match workspace_grant {
+        Some((bound, runtime)) => {
+            if target_scope_stamp(app, target)? != bound {
+                return Err("The approved child workspace or runtime has changed".into());
+            }
+            (!runtime.is_empty()).then_some(runtime)
+        }
+        None => target_scope,
+    };
     let caller_project = resolve_conversation_project(app, caller)?.map(|project| project.id);
     let target_project = resolve_conversation_project(app, target)?.map(|project| project.id);
     if caller.archived
         || target.archived
-        || caller_project != target_project
-        || caller.set_id != target.set_id
-        || (caller_project.is_none() && caller.folder != target.folder)
-        || caller.worktree != target.worktree
+        || (workspace_grant.is_none()
+            && (caller_project != target_project
+                || caller.set_id != target.set_id
+                || (caller_project.is_none() && caller.folder != target.folder)
+                || caller.worktree != target.worktree))
         || !target.additional_directories.is_empty()
         || super::voice_orchestrator::is_brain_conversation(target)
     {
         return Err("The child thread's workspace or runtime has changed".into());
     }
-    if let Some(expected) = target_scope {
+    if let Some(expected) = runtime_grant {
         let agent = target
             .agent_runtime
             .external_agent_id
@@ -776,7 +1324,7 @@ fn verify_workspace(
     {
         return Err("The child thread's runtime has changed".into());
     }
-    if caller.agent_runtime.is_external() {
+    if caller.agent_runtime.is_external() && workspace_grant.is_none() {
         let caller_cwd = crate::external_agents::workspace::resolve_loaded_cwd(app, caller)?;
         let target_cwd = crate::external_agents::workspace::resolve_loaded_cwd(app, target)?;
         if !crate::external_agents::import::paths_match(
@@ -814,6 +1362,17 @@ pub(super) fn authorize_delivery_target(
     expected_voice_scope: Option<&str>,
     target: &Conversation,
 ) -> Result<(), String> {
+    if owner == WORKSPACE_EVENT_OWNER {
+        if app
+            .state::<OrchestrationQueue>()
+            .owner(&target.id)
+            .is_some()
+        {
+            return Err("A delegated conversation cannot receive a pull request watch".into());
+        }
+        workspace_source(app, &target.id, expected_voice_scope, true)?;
+        return Ok(());
+    }
     if let Some(expected) = expected_voice_scope {
         check_voice_target(target)?;
         if target_scope_stamp(app, target)? != expected {
@@ -823,7 +1382,7 @@ pub(super) fn authorize_delivery_target(
     }
     let caller = load_conversation(app, owner)?;
     check_ancestor_grants(app, &app.state::<OrchestrationQueue>(), &caller)?;
-    if registration_scope != scope_key(app, &caller)? {
+    if !matches_registration(app, &caller, registration_scope)? {
         return Err("The thread's orchestration scope changed".into());
     }
     verify_workspace(app, &caller, target, target_scope)?;
@@ -842,9 +1401,13 @@ fn granting_callers(
         .ancestor_grants(&parent.id)?
         .into_iter()
         .filter(|(_, _, stamp)| {
-            stamp
-                .as_deref()
-                .is_some_and(|stamp| stamp.starts_with("confirmed:"))
+            stamp.as_deref().is_some_and(|stamp| {
+                stamp.starts_with("confirmed:")
+                    || stamp
+                        .strip_prefix("workspace:")
+                        .and_then(|s| s.split_once(':'))
+                        .is_some_and(|(_, runtime)| runtime.starts_with("confirmed:"))
+            })
         })
         .map(|(owner, _, _)| load_conversation(app, &owner).map(|ancestor| ancestor.agent_runtime))
         .collect()
@@ -979,26 +1542,69 @@ async fn launch(
     title: &str,
     route: LaunchRoute,
     confirmed_route: Option<&str>,
-) -> Result<String, String> {
+    confirmed_workspace: Option<workspace::LaunchWorkspace>,
+    task: Option<ChildTask>,
+) -> Result<(String, Option<QueuedMessage>), String> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 200 {
         return Err("title must contain 1 to 200 characters".into());
     }
     let Caller::Chat { source, grant } = caller else {
-        return super::voice_orchestrator::create_thread(app, title, route).await;
+        if route.workspace_strategy.is_some() {
+            return Err("Explicit worktree strategies require a local CLI conversation".into());
+        }
+        let Some(task) = task else {
+            return super::voice_orchestrator::create_thread(app, title, route, None)
+                .await
+                .map(|id| (id, None));
+        };
+        if !queue.has_child_admission(VOICE_OWNER, task.request_id.as_deref()) {
+            queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+        }
+        let admission = queue.admit_child(VOICE_OWNER, "", None, Some(task))?;
+        let result = async {
+            let id =
+                super::voice_orchestrator::create_thread(app, title, route, Some(&admission.id))
+                    .await?;
+            let target = load_conversation(app, &id)?;
+            check_voice_target(&target)?;
+            let scope = target_scope_stamp(app, &target)?;
+            let task = queue.publish_child(&admission, None, Some(scope))?;
+            Ok((id, task))
+        }
+        .await;
+        if result.is_err() && conversation_absent(app, &admission.id) {
+            queue.discard_child_admission(&admission)?;
+        }
+        return result;
     };
     queue.check_delegation_depth(app, source)?;
-    queue.reclaim_thread_capacity(app, source).await?;
+    if !queue.has_child_admission(
+        source,
+        task.as_ref().and_then(|task| task.request_id.as_deref()),
+    ) {
+        queue.reclaim_thread_capacity(app, source).await?;
+    }
     let parent = load_conversation(app, source)?;
     check_grant(app, &parent, grant)?;
-    let scope = scope_key(app, &parent)?;
+    let approved_workspace = workspace::prepare(
+        app,
+        &parent,
+        route.project_id.as_deref(),
+        route.workspace_strategy.as_ref(),
+    )
+    .await?;
+    if approved_workspace != confirmed_workspace {
+        return Err("The approved child workspace changed".into());
+    }
+    let scope = registration_scope(app, &parent)?;
     let selected = route
         .agent
         .as_deref()
         .or(parent.agent_runtime.external_agent_id.as_deref())
         .map(|id| delegated_agent(&parent, id, &granting_callers(app, queue, &parent)?))
         .transpose()?;
-    let runtime = if let Some(route) = selected {
+    let mut runtime = if let Some(route) = selected {
         if !external_agent_available(route.def, true).await {
             return Err(format!(
                 "External CLI agent is unavailable: {}",
@@ -1023,6 +1629,24 @@ async fn launch(
     } else {
         parent.agent_runtime.clone()
     };
+    let mut provider = parent.provider_id.clone();
+    let mut model = parent.model.clone();
+    if let Some((selected_provider, selected_model)) = threads::select_model(
+        app,
+        &parent,
+        &runtime,
+        route.provider_id.as_deref(),
+        route.model.as_deref(),
+    )
+    .await?
+    {
+        if runtime.is_external() {
+            runtime.external_model = Some(selected_model);
+        } else {
+            provider = selected_provider;
+            model = selected_model;
+        }
+    }
     let cwd = parent
         .agent_runtime
         .is_external()
@@ -1031,46 +1655,119 @@ async fn launch(
                 .map(|path| path.to_string_lossy().into_owned())
         })
         .transpose()?;
-    let project = resolve_conversation_project(app, &parent)?;
-    let state = app.state::<AppState>();
-    let thread = create_chat_conversation_internal(
-        app,
-        state.inner(),
-        Some(parent.provider_id.clone()),
-        Some(parent.model.clone()),
-        parent.folder.clone(),
-        project.map(|project| project.id),
-        parent.set_id.clone(),
-        None,
-        false,
-    )
-    .await?;
-    let child = repository(app)
-        .mutate(app, &thread.id, |child| {
-            child.title = title.into();
-            child.agent_runtime = runtime;
-            child.external_cwd = cwd;
-            child.worktree = parent.worktree.clone();
-            Ok(())
-        })
-        .await
-        .map_err(repository_error)?;
-    let target_scope = selected
-        .filter(|route| !route.inherit || route.requires_confirmation)
-        .map(|route| {
-            let scope = target_scope_stamp(app, &child)?;
-            Ok::<_, String>(
-                match confirmed_route.filter(|_| route.requires_confirmation) {
-                    Some(grant) => format!("confirmed:{grant}:{scope}"),
-                    None => scope,
+    let project_id = match &approved_workspace {
+        Some(workspace) => Some(workspace.project_id.clone()),
+        None => resolve_conversation_project(app, &parent)?.map(|project| project.id),
+    };
+    let changed_workspace = approved_workspace.is_some();
+    check_grant(app, &load_conversation(app, source)?, grant)?;
+    let workspace_identity = approved_workspace
+        .as_ref()
+        .map(|workspace| workspace.approval(&json!({})).to_string());
+    let admission = queue.admit_child(source, &scope, workspace_identity, task)?;
+    let result = async {
+        let (cwd, worktree) = match &approved_workspace {
+            Some(proposed) => {
+                proposed.ensure_registered(app)?;
+                let (cwd, worktree) = proposed
+                    .checkout_for_admission(&admission.id, admission.recovering)
+                    .await?;
+                proposed.ensure_registered(app)?;
+                (runtime.is_external().then_some(cwd), worktree)
+            }
+            None => (cwd, parent.worktree.clone()),
+        };
+        check_grant(app, &load_conversation(app, source)?, grant)?;
+        let state = app.state::<AppState>();
+        let child = if admission.recovering && !conversation_absent(app, &admission.id) {
+            let child = load_conversation(app, &admission.id)?;
+            if child.project_id != project_id
+                || child.worktree != worktree
+                || child.external_cwd != cwd
+                || child.provider_id != provider
+                || child.model != model
+                || serde_json::to_value(&child.agent_runtime).map_err(|error| error.to_string())?
+                    != serde_json::to_value(&runtime).map_err(|error| error.to_string())?
+            {
+                return Err("The prepared conversation has changed; its data was preserved".into());
+            }
+            child
+        } else {
+            create_chat_conversation_configured(
+                app,
+                state.inner(),
+                Some(provider),
+                Some(model),
+                if changed_workspace {
+                    None
+                } else {
+                    parent.folder.clone()
                 },
+                project_id,
+                if changed_workspace {
+                    None
+                } else {
+                    parent.set_id.clone()
+                },
+                None,
+                false,
+                Some(ConversationLaunch {
+                    id: admission.id.clone(),
+                    title: title.into(),
+                    runtime,
+                    cwd,
+                    worktree,
+                }),
             )
-        })
-        .transpose()?;
-    verify_workspace(app, &parent, &child, target_scope.as_deref())?;
-    queue.register_scoped_thread(source, &thread.id, &scope, target_scope)?;
-    let _ = app.emit("chat-conversations-changed", ());
-    Ok(thread.id)
+            .await?
+        };
+        if let Some(workspace) = &approved_workspace {
+            workspace.ensure_registered(app)?;
+        }
+        let runtime_scope = selected
+            .filter(|route| !route.inherit || route.requires_confirmation)
+            .map(|route| {
+                let scope = target_scope_stamp(app, &child)?;
+                Ok::<_, String>(
+                    match confirmed_route.filter(|_| route.requires_confirmation) {
+                        Some(grant) => format!("confirmed:{grant}:{scope}"),
+                        None => scope,
+                    },
+                )
+            })
+            .transpose()?;
+        let target_scope = if changed_workspace {
+            Some(format!(
+                "workspace:{}:{}",
+                target_scope_stamp(app, &child)?,
+                runtime_scope.as_deref().unwrap_or_default()
+            ))
+        } else {
+            runtime_scope
+        };
+        check_grant(app, &load_conversation(app, source)?, grant)?;
+        verify_workspace(app, &parent, &child, target_scope.as_deref())?;
+        let task = queue.publish_child(&admission, target_scope, None)?;
+        let _ = app.emit("chat-conversations-changed", ());
+        Ok((child.id, task))
+    }
+    .await;
+    if result.is_err()
+        && conversation_absent(app, &admission.id)
+        && approved_workspace
+            .as_ref()
+            .is_none_or(|workspace| !workspace.has_created_checkout(&admission.id))
+    {
+        queue.discard_child_admission(&admission)?;
+    }
+    result
+}
+
+fn conversation_absent(app: &AppHandle, id: &str) -> bool {
+    super::storage::conversation_file_path(app, id)
+        .ok()
+        .and_then(|path| path.try_exists().ok())
+        == Some(false)
 }
 
 struct Approval<'a> {
@@ -1091,18 +1788,37 @@ impl Drop for Approval<'_> {
     }
 }
 
-async fn approve(
+pub(crate) async fn approve(
     app: &AppHandle,
     thread: &str,
     tool: &str,
     arguments: &Value,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
-    if tool != super::interaction_state::DELEGATED_RUNTIME_APPROVAL
-        && state.settings_read().chat_tools.approval_policy == "auto"
-    {
+    let remember = tool != super::interaction_state::DELEGATED_RUNTIME_APPROVAL;
+    if remember && state.settings_read().chat_tools.approval_policy == "auto" {
         return Ok(());
     }
+    prompt_approval(app, thread, tool, arguments, remember).await
+}
+
+pub(crate) async fn approve_once(
+    app: &AppHandle,
+    thread: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<(), String> {
+    prompt_approval(app, thread, tool, arguments, false).await
+}
+
+async fn prompt_approval(
+    app: &AppHandle,
+    thread: &str,
+    tool: &str,
+    arguments: &Value,
+    remember: bool,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
     let run = state
         .chat_protocol()
         .single_running_id(thread)
@@ -1119,7 +1835,7 @@ async fn approve(
         "id":approval.id,"name":tool,"source":"mcp","server_id":crate::app_mcp::SERVER_NAME,
         "arguments":arguments.to_string(),"status":ToolCallStatus::Running,"sensitive":true,
     }))?;
-    if !request_tool_approval(
+    if !request_scoped_tool_approval(
         app,
         &state,
         thread,
@@ -1127,8 +1843,10 @@ async fn approve(
         *generation,
         &record,
         &approval.id,
+        remember,
     )
     .await
+    .approved
         || !state
             .chat_runtime()
             .is_generation_active(thread, *generation)

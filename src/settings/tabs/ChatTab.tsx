@@ -9,6 +9,7 @@ import { Button } from '../../components/Button'
 import { PromptField } from '../ScreenshotTranslationSettings'
 import type { I18n, Lang } from '../../components/i18n'
 import { AvatarField } from './AvatarField'
+import { LinkedEnvironments } from '../LinkedEnvironments'
 import type {
   Settings as SettingsData,
   ChatToolsConfig,
@@ -121,6 +122,8 @@ export function ChatTab({
           />
         </SettingRow>
       </SettingsGroup>
+
+      <LinkedEnvironments zh={lang === 'zh'} />
 
       {/* ─── Kivio Agent ─── */}
       <SettingsGroup title={t.kivioAgentSection} description={t.kivioAgentSectionHint || undefined}>

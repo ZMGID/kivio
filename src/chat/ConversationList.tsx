@@ -1,5 +1,5 @@
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Archive, Clock, GitBranch, Layers, Pin } from 'lucide-react'
+import { Archive, Check, Clock, GitBranch, Layers, Moon, Pin } from 'lucide-react'
 import type { ChatProject, ChatSet, ConversationListItem } from './types'
 import { i18n, type I18n, type Lang } from '../components/i18n'
 import { chatApi, normalizeAgentRuntime } from './api'
@@ -154,6 +154,19 @@ export const ConversationList = memo(function ConversationList({
   const exitingRef = useRef<Map<string, ExitingRow>>(new Map())
   const exitTimersRef = useRef<Map<string, number>>(new Map())
   const [exitingIds, setExitingIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [snoozeClock, setSnoozeClock] = useState(Date.now)
+  useEffect(() => {
+    const now = Date.now()
+    let next = Infinity
+    for (const item of conversations) {
+      const until = item.triage?.snoozed_until
+      if (until && until > now) next = Math.min(next, until)
+    }
+    if (next < Infinity) {
+      const timer = window.setTimeout(() => setSnoozeClock(Date.now()), Math.min(next - now, 2_147_483_647))
+      return () => window.clearTimeout(timer)
+    }
+  }, [conversations, snoozeClock])
 
   const finishExit = useCallback((id: string) => {
     const timer = exitTimersRef.current.get(id)
@@ -299,7 +312,12 @@ export const ConversationList = memo(function ConversationList({
         {displayedConversations.map((conv, index) => {
           const active = currentConversationId === conv.id
           const isGenerating = generatingConversationIds.has(conv.id)
-          const runMark = isGenerating ? undefined : conversationRunMarks?.get(conv.id)
+          const runMark = isGenerating ? undefined : conversationRunMarks?.get(conv.id) ?? (conv.triage?.unread && !active ? 'unread' : undefined)
+          const snoozedUntil = conv.triage?.snoozed_until
+          const snoozed = snoozedUntil && snoozedUntil > Date.now()
+          const triageLabel = snoozed
+            ? (lang === 'zh' ? '稍后处理' : 'Snoozed until') + ' ' + new Date(snoozedUntil).toLocaleString(lang)
+            : conv.triage?.settled ? (lang === 'zh' ? '已处理' : 'Settled') : ''
           const runMarkLabel = runMark === 'unread' ? t.chatReplyUnread
             : runMark === 'failed' ? t.chatReplyFailed
               : undefined
@@ -345,6 +363,7 @@ export const ConversationList = memo(function ConversationList({
               : fullTitle,
             !cardLayout ? folderLabel : '',
             runMarkLabel,
+            triageLabel,
             scheduledTasksTitle,
             formatRelativeTime(updatedAt, t),
           ].filter(Boolean).join('\n')
@@ -518,6 +537,9 @@ export const ConversationList = memo(function ConversationList({
               >
                 <span className={`kv-conv-meta pointer-events-none flex items-center gap-1.5 pr-0.5 ${cardLayout ? 'text-neutral-500' : 'text-neutral-400 dark:text-neutral-500'}`}>
                   {conv.pinned && !groupPinned && <Pin size={12} strokeWidth={2} className="shrink-0" aria-hidden="true" />}
+                  {triageLabel && (snoozed
+                    ? <Moon size={12} aria-label={triageLabel} />
+                    : <Check size={12} aria-label={triageLabel} />)}
                   {scheduledTasksTitle && (
                     <Clock size={13} strokeWidth={1.75} className="shrink-0" aria-label={scheduledTasksTitle} />
                   )}

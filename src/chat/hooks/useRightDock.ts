@@ -4,6 +4,7 @@ import { notifyError } from '../../components/appNoticeStore'
 import { useT } from '../../components/i18n'
 import type { AgentRuntimeConfig } from '../api'
 import { dockApi } from '../dock/api'
+import { deviceApi } from '../dock/deviceApi'
 import {
   onDockDiffPreviewRequest,
   onDockMarkdownPreviewRequest,
@@ -73,6 +74,10 @@ export function useRightDock({
     setOpen(true)
     rememberDockOpen(true)
   }, [])
+
+  useEffect(() => deviceApi.subscribe(({ conversationId: changed, kind }) => {
+    if (kind === 'opened' && changed === conversationId) showTab('devices')
+  }), [conversationId, showTab])
 
   // 按请求对象身份确认，避免旧请求的确认清除更新的请求。
   const onOpenTabRequestHandled = useCallback((request: DockOpenTabRequest) => {

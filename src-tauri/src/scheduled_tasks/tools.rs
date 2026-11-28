@@ -13,8 +13,10 @@ use crate::mcp::registry::NativeToolContext;
 use crate::mcp::types::{ChatToolDefinition, McpToolCallResult};
 use crate::state::AppState;
 
-use super::types::{ScheduleRule, ScheduledTask, ScheduledTaskInput, TaskSource, TaskTarget};
-use super::{emit_changed, now_secs, service, TASK_NOT_BOUND};
+use super::types::{
+    RunTrigger, ScheduleRule, ScheduledTask, ScheduledTaskInput, TaskRun, TaskSource, TaskTarget,
+};
+use super::{emit_changed, now_secs, service, start_run, TASK_NOT_BOUND};
 
 pub const TOOL_NAME: &str = "schedule";
 
@@ -32,7 +34,7 @@ fn schedule_schema() -> Value {
         "type": "object",
         "description": "When to run. Times are the user's local time.",
         "properties": {
-            "kind": { "type": "string", "enum": ["once", "interval", "daily", "weekly", "monthly", "yearly", "cron"] },
+            "kind": { "type": "string", "enum": ["once", "interval", "daily", "weekly", "monthly", "yearly", "cron","webhook"],"description":"A webhook-only task has no timer. Use kivio_schedule_webhook to enable its POST URL." },
             "at": { "type": "string", "description": "once: local date-time `YYYY-MM-DD HH:MM`." },
             "minutes": { "type": "integer", "minimum": 1, "description": "interval: every N minutes." },
             "time": { "type": "string", "description": "daily/weekly/monthly/yearly: local time `HH:MM`." },
@@ -49,11 +51,11 @@ fn schedule_schema() -> Value {
 pub fn tool_definition() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__schedule".into(), name: TOOL_NAME.into(),
-        description: "Manage 定时任务: prompts sent into THIS conversation later. Default for reminders and recurring requests; use automation only for explicit workflows. create needs a self-contained prompt and schedule or delay_minutes (relative minutes). list shows next run times; report them to the user. update/delete need id; update changes only given fields, enabled=false pauses. delete removes run history.".into(),
+        description: "Manage 定时任务: prompts sent into THIS conversation later. Default for reminders and recurring requests; use automation for explicit workflows. create needs a self-contained prompt and schedule or delay_minutes. list shows next run times; report them to the user. update/delete/run_now need id. update patches fields, enabled=false pauses. run_now queues one run without changing the schedule. delete removes run history.".into(),
         source: "native".into(), server_id: None, server_name: Some("Kivio".into()),
         input_schema: json!({
             "type":"object", "properties": {
-                "action": {"type":"string", "enum":["create","list","update","delete"]},
+                "action": {"type":"string", "enum":["create","list","update","delete","run_now"]},
                 "name": {"type":"string"}, "prompt": {"type":"string"},
                 "schedule": schedule_schema(),
                 "delay_minutes": {"type":"integer", "minimum":1},
@@ -111,6 +113,7 @@ enum ScheduleAction {
     List,
     Update(UpdateArgs),
     Delete(IdArgs),
+    RunNow(IdArgs),
 }
 
 #[derive(PartialEq, Eq)]
@@ -132,7 +135,9 @@ pub fn handle_conversation_tool_call<'a>(
         } else {
             ScheduleAccess::NativeWrite
         };
-        let dispatched = dispatch(app, &ctx.conversation_id, access, arguments);
+        let dispatched = dispatch(app, &ctx.conversation_id, access, arguments, |task| {
+            start_run(app, task, RunTrigger::Manual, None)
+        });
         Ok(match dispatched {
             Ok(value) => result(value, false),
             Err(message) => result(json!({ "error": message }), true),
@@ -148,11 +153,23 @@ pub(crate) fn mcp_enabled<R: Runtime>(app: &AppHandle<R>) -> bool {
         .scheduled_tasks
 }
 
-pub(crate) fn call_mcp<R: Runtime>(
+pub(crate) fn call_mcp(
+    app: &AppHandle,
+    conversation_id: &str,
+    read_only: bool,
+    arguments: Value,
+) -> Result<Value, String> {
+    dispatch_mcp(app, conversation_id, read_only, arguments, |task| {
+        start_run(app, task, RunTrigger::Manual, None)
+    })
+}
+
+fn dispatch_mcp<R: Runtime>(
     app: &AppHandle<R>,
     conversation_id: &str,
     read_only: bool,
     arguments: Value,
+    start: impl FnOnce(ScheduledTask) -> Result<TaskRun, String>,
 ) -> Result<Value, String> {
     if !mcp_enabled(app) {
         return Err("定时任务工具已关闭".into());
@@ -162,7 +179,7 @@ pub(crate) fn call_mcp<R: Runtime>(
     } else {
         ScheduleAccess::McpWrite
     };
-    dispatch(app, conversation_id, access, arguments)
+    dispatch(app, conversation_id, access, arguments, start)
 }
 
 fn dispatch<R: Runtime>(
@@ -170,6 +187,7 @@ fn dispatch<R: Runtime>(
     conversation_id: &str,
     access: ScheduleAccess,
     arguments: Value,
+    start: impl FnOnce(ScheduledTask) -> Result<TaskRun, String>,
 ) -> Result<Value, String> {
     let action: ScheduleAction =
         serde_json::from_value(arguments).map_err(|err| format!("参数无效：{err}"))?;
@@ -256,6 +274,15 @@ fn dispatch<R: Runtime>(
             emit_changed(app, &args.id, None);
             Ok(json!({ "deleted": args.id }))
         }
+        ScheduleAction::RunNow(args) => {
+            let task = svc
+                .get(&args.id)
+                .ok()
+                .filter(|task| task.conversation_id == conversation_id)
+                .ok_or(TASK_NOT_BOUND)?;
+            validate_automation_prompt(&task.prompt)?;
+            Ok(json!({ "run": start(task)? }))
+        }
     }
 }
 
@@ -327,6 +354,7 @@ fn rule_from_args(args: ScheduleArgs) -> Result<ScheduleRule, String> {
                 minute,
             })
         }
+        "webhook" => Ok(ScheduleRule::Webhook),
         "cron" => Ok(ScheduleRule::Cron {
             expr: args.expr.ok_or("cron 需要 expr")?,
         }),
@@ -376,7 +404,7 @@ fn result(value: Value, is_error: bool) -> McpToolCallResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduled_tasks::{types::RunTrigger, ScheduledTasks};
+    use crate::scheduled_tasks::ScheduledTasks;
     use crate::settings::Settings;
 
     fn test_app(dir: &std::path::Path, enabled: bool) -> tauri::App<tauri::test::MockRuntime> {
@@ -386,6 +414,18 @@ mod tests {
         app.manage(AppState::new_headless(settings, dir.join("usage")));
         app.manage(ScheduledTasks::load(dir.join("schedules")).unwrap());
         app
+    }
+
+    fn call_mcp(
+        app: &AppHandle<tauri::test::MockRuntime>,
+        conversation_id: &str,
+        read_only: bool,
+        arguments: Value,
+    ) -> Result<Value, String> {
+        dispatch_mcp(app, conversation_id, read_only, arguments, |task| {
+            let (run, _) = service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
+            Ok(run)
+        })
     }
 
     #[test]
@@ -426,13 +466,14 @@ mod tests {
         );
         let update = json!({ "action": "update", "id": id, "prompt": "Count the supplies" });
         let delete = json!({ "action": "delete", "id": id });
-        for request in [&update, &delete] {
+        let run_now = json!({ "action": "run_now", "id": id });
+        for request in [&update, &delete, &run_now] {
             assert_eq!(
                 call("other", false, request.clone()).unwrap_err(),
                 TASK_NOT_BOUND
             );
         }
-        for request in [&create, &update, &delete] {
+        for request in [&create, &update, &delete, &run_now] {
             assert!(call("caller", true, request.clone())
                 .unwrap_err()
                 .contains("action=list"));
@@ -462,6 +503,9 @@ mod tests {
         assert!(call("caller", false, create)
             .unwrap_err()
             .contains("定时任务触发"));
+        assert!(call("caller", false, run_now)
+            .unwrap_err()
+            .contains("定时任务触发"));
         assert!(call("caller", false, json!({ "action": "list" })).is_ok());
         svc.end_send(&run.id);
         assert_eq!(call("caller", false, delete).unwrap()["deleted"], id);
@@ -469,6 +513,42 @@ mod tests {
             call("caller", false, json!({ "action": "list" })).unwrap()["tasks"][0]["id"],
             other_task_id
         );
+    }
+
+    #[test]
+    fn run_now_records_a_manual_run_without_advancing_the_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path(), true);
+        let app = app.handle();
+        let created = call_mcp(
+            app,
+            "caller",
+            false,
+            json!({
+                "action": "create", "prompt": "Check the supply cabinet", "delay_minutes": 20,
+            }),
+        )
+        .unwrap();
+        let id = created["created"]["id"].as_str().unwrap();
+        let service = service(app);
+        let original = service.get(id).unwrap();
+        let result = call_mcp(
+            app,
+            "caller",
+            false,
+            json!({ "action": "run_now", "id": id }),
+        )
+        .unwrap();
+        let run_id = result["run"]["id"].as_str().unwrap();
+        assert_eq!(service.get(id).unwrap().next_run_at, original.next_run_at);
+        let recorded = service
+            .runs(id)
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .unwrap();
+        assert_eq!(recorded.trigger, RunTrigger::Manual);
+        assert_eq!(recorded.conversation_id.as_deref(), Some("caller"));
     }
 
     #[test]

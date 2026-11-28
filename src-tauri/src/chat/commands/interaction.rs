@@ -441,7 +441,13 @@ pub(crate) fn chat_list_background_tasks(
     state: State<AppState>,
     conversation_id: Option<String>,
 ) -> Vec<serde_json::Value> {
-    let wanted = conversation_id.as_deref();
+    background_task_rows(&state, conversation_id.as_deref())
+}
+
+pub(crate) fn background_task_rows(
+    state: &AppState,
+    wanted: Option<&str>,
+) -> Vec<serde_json::Value> {
     let mut out: Vec<(std::time::SystemTime, serde_json::Value)> = Vec::new();
 
     {
@@ -526,29 +532,42 @@ pub(crate) async fn chat_stop_external_background_task(
     conversation_id: String,
     task_id: String,
 ) -> Result<(), String> {
+    request_external_background_stop(&state, &conversation_id, &task_id, None).await?;
+    Ok(())
+}
+
+pub(crate) async fn request_external_background_stop(
+    state: &AppState,
+    conversation_id: &str,
+    task_id: &str,
+    required_kind: Option<&str>,
+) -> Result<bool, String> {
     let tasks = state.external_background_tasks();
-    let Some(target) = tasks.lookup_stop(&conversation_id, &task_id) else {
-        return Ok(());
+    let Some(target) = tasks.lookup_stop(conversation_id, task_id) else {
+        return Ok(false);
     };
-    if target.status != "running" {
-        return Ok(());
+    if target.status != "running" || required_kind.is_some_and(|kind| target.kind != kind) {
+        return Ok(false);
     }
     if state
         .external_live_sessions()
-        .is_identity_current(&conversation_id, &target.owner)
+        .is_identity_current(conversation_id, &target.owner)
     {
         if let Some(control) = target.owner.sender() {
-            let _ = control
+            control
                 .send(
                     crate::external_agents::session::live::SessionCommand::StopTask {
                         task_id: target.native_task_id,
                     },
                 )
-                .await;
+                .await
+                .map_err(|_| "The external CLI session closed before accepting the stop request")?;
+            tasks.mark_stopped(conversation_id, task_id);
+            return Ok(true);
         }
     }
-    tasks.mark_stopped(&conversation_id, &task_id);
-    Ok(())
+    tasks.mark_stopped(conversation_id, task_id);
+    Ok(false)
 }
 
 /// 从 UI 终止一个后台命令。复用 agent 的 `kill_background`（整组杀 + 标记 Killed）。
@@ -1002,11 +1021,35 @@ pub(crate) async fn request_tool_approval_outcome<R: tauri::Runtime>(
     record: &ToolCallRecord,
     interaction_id: &str,
 ) -> crate::chat::interaction_state::ToolApprovalOutcome {
+    request_scoped_tool_approval(
+        app,
+        state,
+        conversation_id,
+        run_id,
+        generation,
+        record,
+        interaction_id,
+        true,
+    )
+    .await
+}
+
+pub(crate) async fn request_scoped_tool_approval<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    conversation_id: &str,
+    run_id: &str,
+    generation: u64,
+    record: &ToolCallRecord,
+    interaction_id: &str,
+    remember: bool,
+) -> crate::chat::interaction_state::ToolApprovalOutcome {
     // 用户此前对该工具按过「总是允许」→ 本对话内直接放行，不弹卡、不占挂起表。
     // 内置 agent 与外部 CLI 都走这个函数，所以一处判断两条路同时生效。
-    if state
-        .chat_interactions()
-        .has_tool_always_allow(conversation_id, &record.name)
+    if remember
+        && state
+            .chat_interactions()
+            .has_tool_always_allow(conversation_id, &record.name)
     {
         return crate::chat::interaction_state::ToolApprovalOutcome {
             approved: true,
@@ -1014,10 +1057,11 @@ pub(crate) async fn request_tool_approval_outcome<R: tauri::Runtime>(
             always: true,
         };
     }
-    let rx = state.chat_interactions().begin_tool_approval(
+    let rx = state.chat_interactions().begin_scoped_tool_approval(
         interaction_id,
         conversation_id,
         &record.name,
+        remember,
     );
     let summary = format_tool_approval_summary(record);
     crate::chat::protocol::emit_run_event(
@@ -1031,7 +1075,7 @@ pub(crate) async fn request_tool_approval_outcome<R: tauri::Runtime>(
             server_id: record.server_id.clone(),
             target: summary.target,
             arguments_preview: summary.detail,
-            sensitivity: "sensitive".to_string(),
+            sensitivity: if remember {"sensitive"} else {"once"}.to_string(),
         },
     );
     // 墙钟超时会把晚到的「允许」变成 Codex 的 `Rejected("rejected by user")`：卡片撤了，

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { subscribeSettings } from '../../api/settingsCache'
 import type { Settings } from '../../api/tauri'
 import { dockApi } from '../dock/api'
+import { deviceApi } from '../dock/deviceApi'
 import {
   requestDockDiffPreview,
   requestDockMarkdownPreview,
@@ -43,6 +44,29 @@ beforeEach(() => {
   window.localStorage.clear()
   mockResolveCwd.mockReset()
   mockResolveCwd.mockResolvedValue('C:/work/proj')
+})
+
+describe('useRightDock: device events', () => {
+  it('shows the Devices tab only when this conversation opens a device', async () => {
+    let notify: Parameters<typeof deviceApi.subscribe>[0] = () => {}
+    const subscription = vi.spyOn(deviceApi, 'subscribe').mockImplementation(listener => {
+      notify = listener
+      return () => {}
+    })
+    try {
+      const { result } = setup()
+      await act(async () => { notify({ conversationId: 'unrelated', kind: 'opened' }) })
+      expect(result.current.open).toBe(false)
+      expect(result.current.openTabRequest).toBeNull()
+
+      act(() => { notify({ conversationId: 'c1', kind: 'opened' }) })
+      expect(result.current.open).toBe(true)
+      expect(result.current.tab).toBe('devices')
+      expect(result.current.openTabRequest).toEqual({ tab: 'devices' })
+    } finally {
+      subscription.mockRestore()
+    }
+  })
 })
 
 describe('useRightDock: workdir', () => {

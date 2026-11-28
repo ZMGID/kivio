@@ -2,7 +2,7 @@
 // 宽度通过 CSS 变量 --chat-dock-width 直写（拖拽过程不触发 React 重渲），松手才持久化。
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, FolderTree, GitBranch, GitPullRequest, Plus, Terminal, X } from 'lucide-react'
+import { Activity, FolderTree, GitBranch, GitPullRequest, Plus, Smartphone, Terminal, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
@@ -11,11 +11,12 @@ import { FileTreePanel } from './FileTreePanel'
 import { GitPanel } from './GitPanel'
 import { PullRequestsPanel } from './PullRequestsPanel'
 import { BackgroundTasksPanel } from './BackgroundTasksPanel'
+import { DevicePanel } from './DevicePanel'
 import { SidebarToggleIcon } from '../SidebarToggleIcon'
 import { SubagentSidebar } from '../AgentHub'
 import type { DockSubagent } from './dockPreview'
 
-export type DockTab = 'files' | 'git' | 'pulls' | 'terminal' | 'tasks'
+export type DockTab = 'files' | 'git' | 'pulls' | 'terminal' | 'tasks' | 'devices'
 export type DockOpenTabRequest = { tab: DockTab }
 
 // 启动页入口：单键直达（仅启动页可见时生效，输入框内不拦截）。
@@ -25,6 +26,7 @@ const DOCK_ENTRIES = [
   { tab: 'pulls', key: 'p', icon: GitPullRequest, label: 'dockTabPullRequests' },
   { tab: 'terminal', key: 't', icon: Terminal, label: 'dockTabTerminal' },
   { tab: 'tasks', key: 'k', icon: Activity, label: 'dockTabTasks' },
+  { tab: 'devices', key: 'd', icon: Smartphone, label: 'dockTabDevices' },
 ] as const
 
 export const DOCK_MIN_WIDTH = 320
@@ -356,6 +358,7 @@ export const RightDock = memo(function RightDock({
           conversationId={conversationId}
         />}
       </div>
+      {open && shown === 'devices' && <DevicePanel conversationId={conversationId} lang={lang} />}
     </aside>
   )
 })

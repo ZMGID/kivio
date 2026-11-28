@@ -130,7 +130,7 @@ import {
 } from '../api/tauri'
 import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../api/settingsCache'
 import { knownChatConversationRevision, recordChatConversationRevision, setExclusiveConversationIds } from '../api/chatProtocol'
-import { notifyError } from '../components/appNoticeStore'
+import { notifyError, publishNotice } from '../components/appNoticeStore'
 import { OnboardingShell } from '../onboarding/public/shell'
 import type { SettingsShellHandle, SettingsTab } from '../settings/public/shell'
 import { AppDialogHost } from '../components/AppDialog'
@@ -1405,6 +1405,17 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       },
     }), [clearStreamSnapshot, finishStreamingRun, finishStreamingRunWithConversation, freezeStreamSnapshot, queueCommands, recordRunOutcome, wakeAfterRun])
 
+  useTauriEvent(api.onPeerReview, kind => {
+    const zh = uiLangRef.current === 'zh'
+    publishNotice({
+      id: 'peer-review',
+      tone: 'info',
+      message: kind === 'link' ? (zh ? '有设备连接请求待处理' : 'A device connection needs your approval')
+        : (zh ? '有跨设备任务待审阅' : 'A task from a linked device needs your review'),
+      actionLabel: zh ? '连接设置' : 'Connection settings',
+      onAction: handleOpenChatSettings,
+    })
+  }, [handleOpenChatSettings])
   useTauriEvent(api.onChatProtocolIssue, ({ issue, conversationId }) => {
     if (issue === 'version_mismatch') {
       setProtocolVersionMismatch(true)

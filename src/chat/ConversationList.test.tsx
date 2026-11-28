@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { chatApi } from './api'
@@ -292,6 +292,20 @@ describe('ConversationList folder marker', () => {
 })
 
 describe('ConversationList trailing status', () => {
+  it('shows a snoozed thread and its settled state when the snooze expires', () => {
+    vi.useFakeTimers()
+    try {
+      const triage = { unread: false, settled: true, snoozed_until: Date.now() + 60_000 }
+      render(<ConversationList {...listProps} conversations={[{ ...conversation, triage }]} />)
+      expect(screen.getByLabelText(/稍后处理/)).toBeInTheDocument()
+      act(() => vi.advanceTimersByTime(60_000))
+      expect(screen.getByLabelText('已处理')).toBeInTheDocument()
+      expect(screen.queryByLabelText(/稍后处理/)).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('shows no age in the row and puts the relative time into the row tooltip', () => {
     const nowSec = Math.floor(Date.now() / 1000)
     const { container } = render(

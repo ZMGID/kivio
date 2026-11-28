@@ -1901,7 +1901,21 @@ export type VoiceCodexEvent = { sessionId: string } & (
 )
 
 
+export const peerSettingsApi = {
+    list: () => invoke<{
+      requests: { id: string; hint: string; thread: string }[]
+      incoming: { id: string; name: string; paired: boolean; repeatable_task: string | null; tasks: { id: string; title: string | null; text: string; output_schema: Record<string, unknown> | null }[] }[]
+    }>('kivio_peer_settings', { action: { action: 'list' } }),
+    targets: () => invoke<{ targets: { id: string; name: string }[] }>('kivio_peer_settings', { action: { action: 'targets' } }),
+    invite: (thread: string, repeatableTask: string | null) => invoke<{ invitation: string; port: string; id: string }>('kivio_peer_settings', { action: { action: 'invite', thread, repeatable_task: repeatableTask } }),
+    connect: (requestId: string, invitation: string, port: number | null) => invoke<{ linked: string; notified: boolean }>('kivio_peer_settings', { action: { action: 'connect', request_id: requestId, invitation, port } }),
+    dismiss: (requestId: string) => invoke('kivio_peer_settings', { action: { action: 'dismiss', request_id: requestId } }),
+    revoke: (id: string) => invoke('kivio_peer_settings', { action: { action: 'revoke', id } }),
+    decide: (linkId: string, taskId: string, approve: boolean) => invoke('kivio_peer_settings', { action: { action: 'decide', link_id: linkId, task_id: taskId, approve } }),
+}
+
 export const api = {
+  onPeerReview: (listener: (kind: 'link' | 'task') => void) => on('kivio-peer-review', listener),
   voiceLiveStart: (args: { offerSdp: string; providerId?: string | null; model?: string | null }) =>
     invoke<VoiceLiveStart>('voice_live_start', args),
   voiceDelegate: (args: { conversationId: string; request: string }) =>

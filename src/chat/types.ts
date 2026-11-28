@@ -705,6 +705,7 @@ export type WebSearchMode = 'off' | 'builtin' | 'third_party'
 
 export interface ConversationListItem {
   id: string
+  triage?: { settled: boolean; unread: boolean; snoozed_until: number | null }
   revision?: number
   title: string
   preview: string

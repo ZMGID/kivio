@@ -961,6 +961,19 @@ async fn fork_conversation_owned(
     else {
         return Ok(serde_json::json!({ "success": false, "error": CHAT_REPLY_BUSY_ERROR }));
     };
+    fork_conversation_snapshot(app, state, source, message_id, exclude_anchor).await
+}
+
+/// Clone the already-authorized, persisted conversation prefix. This reads assets
+/// by content ID and creates a separate conversation without changing the source.
+pub(crate) async fn fork_conversation_snapshot(
+    app: &AppHandle,
+    state: State<'_, AppState>,
+    mut source: Conversation,
+    message_id: String,
+    exclude_anchor: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let conversation_id = source.id.clone();
     crate::chat::session_history::ensure_migrated(&mut source)?;
     let anchor_idx = find_message_index(&source, &message_id)?;
 

@@ -21,6 +21,7 @@ function defaultSchedule(kind: ScheduledTaskSchedule['kind']): ScheduledTaskSche
     case 'monthly': return { kind, days: [1], hour: 9, minute: 0 }
     case 'yearly': return { kind, month: 1, day: 1, hour: 9, minute: 0 }
     case 'cron': return { kind, expr: '0 9 * * 1-5' }
+    case 'webhook': return { kind }
   }
 }
 
@@ -82,7 +83,7 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
         const duration = run.startedAt !== null && run.finishedAt !== null ? Math.max(0, run.finishedAt - run.startedAt) : null
         return <article key={run.id} className="rounded-lg border border-[var(--color-border)] p-3">
           <div className="flex items-center justify-between gap-3"><span className="flex items-center gap-2 text-sm font-medium"><span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${statusDot[run.status]}`} />{labels[run.status]}</span>
-            <span className="text-xs text-[var(--color-muted-foreground)]">{run.trigger === 'manual' ? t.chatSchedulesTriggerManual : t.chatSchedulesTriggerSchedule}</span></div>
+            <span className="text-xs text-[var(--color-muted-foreground)]">{run.trigger === 'webhook' ? 'Webhook' : run.trigger === 'manual' ? t.chatSchedulesTriggerManual : t.chatSchedulesTriggerSchedule}</span></div>
           <p className="mt-2 text-xs tabular-nums text-[var(--color-muted-foreground)]" title={`${t.chatSchedulesScheduledAt}: ${formatScheduleTime(run.scheduledAt, lang)}`}>
             {formatScheduleTime(run.startedAt ?? run.createdAt, lang)}{duration !== null && <> · {duration}{t.chatSchedulesSeconds}</>}</p>
           {run.error && <p className="mt-2 break-words text-xs text-[var(--danger)]">{run.error}</p>}
@@ -244,6 +245,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     { kind: 'weekly', label: t.chatSchedulesWeekly }, { kind: 'monthly', label: t.chatSchedulesMonthly },
     { kind: 'yearly', label: t.chatSchedulesYearly }, { kind: 'interval', label: t.chatSchedulesInterval },
     { kind: 'cron', label: t.chatSchedulesCron },
+    ...(schedule.kind === 'webhook' ? [{ kind: 'webhook' as const, label: 'Webhook' }] : []),
   ]
   const conversationLocation = (conversation: ConversationChoice) => {
     const projectId = conversation.project_id ?? conversation.projectId

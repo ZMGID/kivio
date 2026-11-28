@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::commands::send::{
     send_automation_message_when_idle, validate_automation_prompt, AutomationTurnOutcome,
 };
+use super::orchestration::inputs::DeliveryInputs;
 use super::orchestration::VOICE_OWNER;
 use super::storage::atomic_write;
 
@@ -30,6 +31,8 @@ const MAX_REQUEST_ID_BYTES: usize = 128;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum QueueStatus {
     Queued,
+    Steering,
+    WaitingForChildren,
     Running,
     Completed,
     Failed,
@@ -38,8 +41,11 @@ pub(crate) enum QueueStatus {
 }
 
 impl QueueStatus {
-    fn is_pending(self) -> bool {
-        matches!(self, Self::Queued | Self::Running)
+    pub(super) fn is_pending(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Steering | Self::Running | Self::WaitingForChildren
+        )
     }
 }
 
@@ -50,6 +56,10 @@ pub(crate) struct QueuedMessage {
     pub(crate) thread_id: String,
     pub(crate) text: String,
     pub(crate) status: QueueStatus,
+    #[serde(default, skip_serializing_if = "DeliveryInputs::empty")]
+    inputs: DeliveryInputs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) output: Option<SubmittedOutput>,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,15 +76,109 @@ pub(crate) struct QueuedMessage {
     request: Option<Request>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voice_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    delegated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wake_grant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    delivering_notice: bool,
+    #[serde(skip)]
+    reservation: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Request {
     id: String,
     text_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inputs_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegation_options: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct SubmittedOutput {
+    pub(crate) value: serde_json::Value,
+}
+
+impl SubmittedOutput {
+    fn validated(schema: &serde_json::Value, value: serde_json::Value) -> Result<Self, String> {
+        if value.to_string().len() > 32768 {
+            return Err("Structured output exceeds 32 KiB".into());
+        }
+        crate::chat::tools::schema::validate_arguments(schema, &value)?;
+        Ok(Self { value })
+    }
 }
 
 impl QueuedMessage {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        snapshot: &Snapshot,
+        owner: &str,
+        thread: &str,
+        text: &str,
+        request_id: Option<&str>,
+        voice_scope: Option<String>,
+        status: QueueStatus,
+        delegated: bool,
+        wake_grant: Option<String>,
+        delegation_options: Option<String>,
+        inputs: DeliveryInputs,
+    ) -> Self {
+        let now = now_ms();
+        Self {
+            id: format!("msg_{}", Uuid::new_v4()),
+            owner: owner.into(),
+            thread_id: thread.into(),
+            text: text.into(),
+            output: None,
+            status,
+            created_at: now,
+            updated_at: now,
+            started_at: None,
+            finished_at: None,
+            response: None,
+            response_truncated: false,
+            error: None,
+            voice_scope,
+            delegated,
+            parent_task_id: wake_grant
+                .as_ref()
+                .and_then(|_| snapshot.active_task(owner)),
+            wake_grant,
+            delivering_notice: false,
+            reservation: None,
+            request: request_id.map(|id| Request {
+                id: id.into(),
+                text_sha256: text_sha256(text),
+                inputs_sha256: inputs.digest(),
+                delegation_options,
+            }),
+            inputs,
+        }
+    }
+
+    pub(super) fn delegation_options(&self) -> Option<&str> {
+        self.request.as_ref()?.delegation_options.as_deref()
+    }
+
+    pub(super) fn matches_inputs(&self, inputs: &DeliveryInputs) -> bool {
+        self.request
+            .as_ref()
+            .and_then(|request| request.inputs_sha256.as_ref())
+            == inputs.digest().as_ref()
+    }
+    pub(super) fn is_delegation(&self) -> bool {
+        self.delegated
+            || self
+                .request
+                .as_ref()
+                .is_some_and(|r| r.id.starts_with("delegate:"))
+    }
+
     pub(crate) fn matches_original_text(&self, text: &str) -> bool {
         self.request
             .as_ref()
@@ -89,7 +193,39 @@ impl QueuedMessage {
         }
     }
 
+    fn finish_reply(&mut self, text: String, waiting: bool) {
+        let schema = self.inputs.output_schema.take();
+        if let Some(schema) = schema
+            .as_ref()
+            .filter(|_| !waiting && self.output.is_none())
+        {
+            let parsed = serde_json::from_str(&text)
+                .map_err(|_| "The final reply must be a single JSON value".to_owned())
+                .and_then(|value| SubmittedOutput::validated(schema, value));
+            match parsed {
+                Ok(output) => self.output = Some(output),
+                Err(error) => {
+                    self.finish(
+                        QueueStatus::Failed,
+                        Some(format!(
+                            "The requested structured output was not delivered: {error}"
+                        )),
+                    );
+                    return;
+                }
+            }
+        }
+        let (text, truncated) = bounded_text(text, MAX_RESPONSE_BYTES);
+        self.response = Some(text);
+        self.response_truncated = truncated;
+        self.finish(QueueStatus::Completed, None);
+        if waiting {
+            self.inputs.output_schema = schema;
+        }
+    }
+
     fn finish(&mut self, status: QueueStatus, error: Option<String>) {
+        self.inputs = DeliveryInputs::default();
         let now = now_ms();
         self.status = status;
         self.error = error.map(|text| bounded_text(text, MAX_ERROR_BYTES).0);
@@ -109,11 +245,15 @@ struct ThreadQueue {
 }
 
 impl ThreadQueue {
-    fn oldest_finished(&self) -> Option<(usize, Option<i64>)> {
+    fn oldest_finished(&self, snapshot: &Snapshot) -> Option<(usize, Option<i64>)> {
         self.messages
             .iter()
             .enumerate()
-            .filter(|(_, message)| !message.status.is_pending())
+            .filter(|(_, message)| {
+                !message.status.is_pending()
+                    && message.wake_grant.is_none()
+                    && !snapshot.waiting_for_children(message)
+            })
             .map(|(index, message)| (index, message.finished_at))
             .min_by_key(|(_, finished_at)| *finished_at)
     }
@@ -122,9 +262,132 @@ impl ThreadQueue {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Snapshot {
     threads: BTreeMap<String, ThreadQueue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    child_admissions: BTreeMap<String, ChildAdmission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    transfers: Vec<ContextTransfer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    batches: Vec<CreationBatch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    triage: BTreeMap<String, ThreadTriage>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ChildAdmission {
+    owner: String,
+    scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
+    task: Option<QueuedMessage>,
+}
+
+pub(super) struct ChildTask {
+    pub text: String,
+    pub request_id: Option<String>,
+    pub options: String,
+    pub wake_grant: Option<String>,
+    pub inputs: DeliveryInputs,
+}
+
+pub(super) struct AdmittedChild {
+    pub id: String,
+    pub recovering: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct ThreadTriage {
+    pub(super) unread: bool,
+    pub(super) snoozed_until: Option<i64>,
+    settled: Option<Settlement>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Settlement {
+    user: Option<String>,
+    after_turn: bool,
+}
+
+impl ThreadTriage {
+    pub(super) fn set_settled(&mut self, thread: &super::types::Conversation, after_turn: bool) {
+        self.settled = Some(Settlement {
+            user: thread
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .map(|m| m.id.clone()),
+            after_turn,
+        });
+    }
+    pub(super) fn unsettle(&mut self) {
+        self.settled = None;
+    }
+    fn empty(&self) -> bool {
+        !self.unread && self.snoozed_until.is_none() && self.settled.is_none()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CreationBatch {
+    owner: String,
+    request: String,
+    digest: String,
+    items: Vec<Option<serde_json::Value>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct ContextTransfer {
+    pub(super) id: String,
+    pub(super) source: String,
+    pub(super) target: String,
+    pub(super) message_id: String,
+    pub(super) text: String,
+    pub(super) target_scope: String,
+    pub(super) delivered_to: Option<String>,
+}
+
+impl ContextTransfer {
+    pub(super) fn filename(&self) -> String {
+        format!("Kivio context {}.txt", self.id)
+    }
 }
 
 impl Snapshot {
+    fn waiting_for_children(&self, job: &QueuedMessage) -> bool {
+        job.status == QueueStatus::Completed && self.pending_children(&job.id)
+    }
+
+    fn pending_children(&self, id: &str) -> bool {
+        self.threads
+            .values()
+            .flat_map(|q| &q.messages)
+            .any(|child| child.parent_task_id.as_deref() == Some(id) && child.wake_grant.is_some())
+    }
+
+    fn reported(&self, job: &QueuedMessage) -> QueuedMessage {
+        let mut result = job.clone();
+        if self.waiting_for_children(job) {
+            result.status = QueueStatus::WaitingForChildren;
+            result.response = None;
+            result.output = None;
+            result.finished_at = None;
+        }
+        result
+    }
+
+    fn active_task(&self, thread: &str) -> Option<String> {
+        self.threads
+            .get(thread)
+            .and_then(|q| q.messages.iter().find(|m| m.status == QueueStatus::Running))
+            .map(|m| m.id.clone())
+            .or_else(|| {
+                self.threads
+                    .values()
+                    .flat_map(|q| &q.messages)
+                    .find(|m| m.owner == thread && m.delivering_notice)
+                    .and_then(|m| m.parent_task_id.clone())
+            })
+    }
     fn ancestors(&self, thread: &str) -> Result<Vec<&ThreadQueue>, String> {
         let mut current = thread;
         let mut ancestors = Vec::new();
@@ -151,19 +414,79 @@ impl Snapshot {
 
     fn check_thread_capacity(&self, parent: &str) -> Result<(), String> {
         let root = self.root(parent)?;
-        if self.threads.len() >= MAX_THREADS
+        if self.threads.len() + self.child_admissions.len() >= MAX_THREADS
             || (parent != VOICE_OWNER
                 && self
                     .threads
                     .keys()
                     .filter(|id| id.as_str() != root && self.root(id) == Ok(root))
-                    .take(MAX_DESCENDANTS_PER_ROOT)
                     .count()
+                    + self
+                        .child_admissions
+                        .values()
+                        .filter(|entry| self.root(&entry.owner) == Ok(root))
+                        .count()
                     >= MAX_DESCENDANTS_PER_ROOT)
         {
             return Err("The orchestration thread limit has been reached".into());
         }
         Ok(())
+    }
+
+    fn check_attachment_capacity(&self, bytes: usize) -> Result<(), String> {
+        if bytes > 0
+            && bytes
+                + self
+                    .threads
+                    .values()
+                    .flat_map(|queue| &queue.messages)
+                    .chain(
+                        self.child_admissions
+                            .values()
+                            .filter_map(|entry| entry.task.as_ref()),
+                    )
+                    .map(|message| message.inputs.bytes())
+                    .sum::<usize>()
+                > 8 * 1024 * 1024
+        {
+            return Err("Queued attachments have reached the 8 MiB limit".into());
+        }
+        Ok(())
+    }
+
+    fn global_eviction(&self) -> Result<Option<(String, usize)>, String> {
+        let total = self
+            .threads
+            .values()
+            .map(|queue| queue.messages.len())
+            .sum::<usize>()
+            + self
+                .child_admissions
+                .values()
+                .filter(|entry| entry.task.is_some())
+                .count();
+        if total < MAX_RECORDS {
+            return Ok(None);
+        }
+        self.threads
+            .iter()
+            .filter_map(|(id, queue)| {
+                let (index, finished_at) = queue.oldest_finished(self)?;
+                Some((id, index, finished_at))
+            })
+            .min_by_key(|(_, _, finished_at)| *finished_at)
+            .map(|(id, index, _)| Some((id.clone(), index)))
+            .ok_or_else(|| "The orchestration queue is full".into())
+    }
+
+    fn evict(&mut self, eviction: Option<(String, usize)>) {
+        if let Some((thread, index)) = eviction {
+            self.threads
+                .get_mut(&thread)
+                .unwrap()
+                .messages
+                .remove(index);
+        }
     }
 
     fn thread(&self, owner: &str, thread: &str) -> Result<&ThreadQueue, String> {
@@ -217,9 +540,201 @@ struct QueueState {
 pub(crate) struct OrchestrationQueue {
     path: PathBuf,
     state: Mutex<QueueState>,
+    changed: tokio::sync::Notify,
+    // Order a subtree cancellation against in-flight native steering receipts.
+    pub(super) steering_effects: tokio::sync::RwLock<()>,
 }
 
 impl OrchestrationQueue {
+    pub(super) fn update_triage(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut ThreadTriage),
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.snapshot.triage.contains_key(id) && state.snapshot.triage.len() >= MAX_THREADS * 4
+        {
+            return Err("Too many organized threads".into());
+        }
+        self.commit(&mut state, |snapshot| {
+            let marks = snapshot.triage.entry(id.to_owned()).or_default();
+            edit(marks);
+            if marks.empty() {
+                snapshot.triage.remove(id);
+            }
+        })
+    }
+
+    pub(super) fn has_triage(&self, id: &str) -> bool {
+        self.state.lock().unwrap().snapshot.triage.contains_key(id)
+    }
+
+    pub(super) fn mark_viewed(&self, id: &str) -> Result<bool, String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.snapshot.triage.get(id).is_some_and(|m| m.unread) {
+            return Ok(false);
+        }
+        self.commit(&mut state, |snapshot| {
+            let marks = snapshot.triage.get_mut(id).unwrap();
+            marks.unread = false;
+            if marks.empty() {
+                snapshot.triage.remove(id);
+            }
+            true
+        })
+    }
+
+    pub(super) fn triage_status(
+        &self,
+        thread: &super::types::Conversation,
+        active: bool,
+    ) -> serde_json::Value {
+        let state = self.state.lock().unwrap();
+        let marks = state.snapshot.triage.get(&thread.id);
+        let settled = marks
+            .and_then(|m| m.settled.as_ref())
+            .is_some_and(|settled| {
+                let last = thread.messages.iter().rposition(|m| m.role == "user");
+                let pending = state.snapshot.threads.get(&thread.id).is_some_and(|q| {
+                    q.messages
+                        .iter()
+                        .any(|m| m.status.is_pending() || state.snapshot.waiting_for_children(m))
+                });
+                !active
+                    && !pending
+                    && last.map(|i| &thread.messages[i].id) == settled.user.as_ref()
+                    && (!settled.after_turn
+                        || last.is_some_and(|i| {
+                            thread.messages[i + 1..].iter().any(|m| {
+                                m.role == "assistant"
+                                    && m.stream_outcome.as_deref() == Some("completed")
+                            })
+                        }))
+            });
+        serde_json::json!({"settled":settled,"unread":marks.is_some_and(|m|m.unread),"snoozed_until":marks.and_then(|m|m.snoozed_until).filter(|t|*t>now_ms())})
+    }
+    pub(super) fn batch_item(
+        &self,
+        owner: &str,
+        request: &str,
+        digest: &str,
+        count: usize,
+        index: usize,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let mut state = self.state.lock().unwrap();
+        let existing = state
+            .snapshot
+            .batches
+            .iter()
+            .position(|b| b.owner == owner && b.request == request);
+        if let Some(at) = existing {
+            let batch = &state.snapshot.batches[at];
+            if batch.digest != digest || batch.items.len() != count {
+                return Err("request_id already refers to a different creation batch".into());
+            }
+            if let Some(result) = &batch.items[index] {
+                return Ok(Some(result.clone()));
+            }
+        }
+        self.commit(&mut state,|snapshot|{
+            let at=existing.unwrap_or_else(||{
+                if snapshot.batches.len()>=64 {snapshot.batches.remove(0);}
+                snapshot.batches.push(CreationBatch{owner:owner.into(),request:request.into(),digest:digest.into(),items:vec![None;count]});
+                snapshot.batches.len()-1
+            });
+            snapshot.batches[at].items[index]=Some(serde_json::json!({"index":index,"status":"interrupted","error":"The outcome of this creation was not recorded. Check the thread list before retrying this item."}));
+            None
+        })
+    }
+
+    pub(super) fn finish_batch_item(
+        &self,
+        owner: &str,
+        request: &str,
+        index: usize,
+        result: &serde_json::Value,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let at = state
+            .snapshot
+            .batches
+            .iter()
+            .position(|b| b.owner == owner && b.request == request)
+            .ok_or("Creation batch missing")?;
+        self.commit(&mut state, |snapshot| {
+            snapshot.batches[at].items[index] = Some(result.clone())
+        })
+    }
+    pub(super) fn transfers(&self, thread: &str) -> Vec<ContextTransfer> {
+        self.state
+            .lock()
+            .unwrap()
+            .snapshot
+            .transfers
+            .iter()
+            .filter(|t| t.source == thread || t.target == thread)
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn store_transfer(
+        &self,
+        transfer: ContextTransfer,
+    ) -> Result<ContextTransfer, String> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(existing) = state
+            .snapshot
+            .transfers
+            .iter()
+            .find(|t| t.id == transfer.id)
+        {
+            return Ok(existing.clone());
+        }
+        if state
+            .snapshot
+            .transfers
+            .iter()
+            .any(|t| t.target == transfer.target && t.delivered_to.is_none())
+        {
+            return Err("The destination already has pending context to consume".into());
+        }
+        if state.snapshot.transfers.len() >= MAX_THREADS
+            && !state
+                .snapshot
+                .transfers
+                .iter()
+                .any(|t| t.delivered_to.is_some())
+        {
+            return Err("Too many pending context transfers".into());
+        }
+        self.commit(&mut state, |snapshot| {
+            if snapshot.transfers.len() >= MAX_THREADS {
+                if let Some(index) = snapshot
+                    .transfers
+                    .iter()
+                    .position(|t| t.delivered_to.is_some())
+                {
+                    snapshot.transfers.remove(index);
+                }
+            }
+            snapshot.transfers.push(transfer.clone());
+            transfer
+        })
+    }
+
+    pub(super) fn consume_transfer(&self, id: &str, message_id: &str) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        self.commit(&mut state, |snapshot| {
+            if let Some(entry) = snapshot
+                .transfers
+                .iter_mut()
+                .find(|t| t.id == id && t.delivered_to.is_none())
+            {
+                entry.delivered_to = Some(message_id.to_owned());
+                entry.text.clear();
+            }
+        })
+    }
     pub(crate) fn load(directory: &Path) -> Result<Self, String> {
         let path = directory.join(FILE_NAME);
         let mut snapshot: Snapshot = match fs::read(&path) {
@@ -233,7 +748,9 @@ impl OrchestrationQueue {
             .threads
             .values_mut()
             .flat_map(|thread| thread.messages.iter_mut())
-            .filter(|message| message.status == QueueStatus::Running)
+            .filter(|message| {
+                matches!(message.status, QueueStatus::Running | QueueStatus::Steering)
+            })
         {
             message.finish(
                 QueueStatus::Interrupted,
@@ -246,6 +763,8 @@ impl OrchestrationQueue {
         }
         Ok(Self {
             path,
+            changed: Default::default(),
+            steering_effects: Default::default(),
             state: Mutex::new(QueueState {
                 snapshot,
                 workers: HashSet::new(),
@@ -267,6 +786,7 @@ impl OrchestrationQueue {
         let result = update(&mut candidate);
         Self::persist(&self.path, &candidate)?;
         state.snapshot = candidate;
+        self.changed.notify_waiters();
         Ok(result)
     }
 
@@ -283,6 +803,9 @@ impl OrchestrationQueue {
         target_scope: Option<String>,
     ) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
+        if state.snapshot.child_admissions.contains_key(child) {
+            return Err("This thread has an active creation admission".into());
+        }
         let threads = &state.snapshot.threads;
         if let Some(existing) = threads.get(child) {
             return if existing.owner == parent
@@ -317,6 +840,203 @@ impl OrchestrationQueue {
         })
     }
 
+    pub(super) fn preflight_child_task(
+        &self,
+        owner: &str,
+        request_id: Option<&str>,
+        inputs: &DeliveryInputs,
+    ) -> Result<(), String> {
+        inputs.validate()?;
+        let state = self.state.lock().unwrap();
+        if request_id.is_some_and(|id| {
+            state.snapshot.child_admissions.values().any(|entry| {
+                entry.owner == owner
+                    && entry
+                        .task
+                        .as_ref()
+                        .and_then(|task| task.request.as_ref())
+                        .is_some_and(|request| request.id == id)
+            })
+        }) {
+            return Ok(());
+        }
+        state.snapshot.check_attachment_capacity(inputs.bytes())?;
+        state.snapshot.global_eviction()?;
+        Ok(())
+    }
+
+    pub(super) fn has_child_admission(&self, owner: &str, request_id: Option<&str>) -> bool {
+        let state = self.state.lock().unwrap();
+        request_id.is_some_and(|id| {
+            state.snapshot.child_admissions.values().any(|entry| {
+                entry.owner == owner
+                    && entry
+                        .task
+                        .as_ref()
+                        .and_then(|task| task.request.as_ref())
+                        .is_some_and(|request| request.id == id)
+            })
+        })
+    }
+
+    pub(super) fn admit_child(
+        &self,
+        owner: &str,
+        scope: &str,
+        workspace: Option<String>,
+        task: Option<ChildTask>,
+    ) -> Result<AdmittedChild, String> {
+        if let Some(task) = &task {
+            Self::validate_submission(&task.text, task.request_id.as_deref())?;
+            task.inputs.validate()?;
+        }
+        let mut state = self.state.lock().unwrap();
+        if let Some((task, request_id)) = task
+            .as_ref()
+            .and_then(|task| task.request_id.as_deref().map(|id| (task, id)))
+        {
+            if let Some((id, admission, previous)) = state
+                .snapshot
+                .child_admissions
+                .iter()
+                .filter(|(_, admission)| admission.owner == owner)
+                .filter_map(|(id, admission)| Some((id, admission, admission.task.as_ref()?)))
+                .find(|(_, _, message)| {
+                    message
+                        .request
+                        .as_ref()
+                        .is_some_and(|request| request.id == request_id)
+                })
+            {
+                if admission.scope != scope
+                    || admission.workspace != workspace
+                    || !previous.matches_original_text(&task.text)
+                    || !previous.matches_inputs(&task.inputs)
+                    || previous.delegation_options() != Some(task.options.as_str())
+                {
+                    return Err("request_id already refers to a different child preparation".into());
+                }
+                return Ok(AdmittedChild {
+                    id: id.clone(),
+                    recovering: true,
+                });
+            }
+        }
+        state.snapshot.check_thread_capacity(owner)?;
+        let id = format!("conv_{}", Uuid::new_v4());
+        let eviction = match &task {
+            Some(task) => {
+                state
+                    .snapshot
+                    .check_attachment_capacity(task.inputs.bytes())?;
+                state.snapshot.global_eviction()?
+            }
+            None => None,
+        };
+        let message = task.map(|task| {
+            QueuedMessage::new(
+                &state.snapshot,
+                owner,
+                &id,
+                &task.text,
+                task.request_id.as_deref(),
+                None,
+                QueueStatus::Queued,
+                true,
+                task.wake_grant,
+                Some(task.options),
+                task.inputs,
+            )
+        });
+        self.commit(&mut state, |snapshot| {
+            snapshot.evict(eviction);
+            snapshot.child_admissions.insert(
+                id.clone(),
+                ChildAdmission {
+                    owner: owner.to_owned(),
+                    scope: scope.to_owned(),
+                    workspace,
+                    task: message,
+                },
+            );
+        })?;
+        Ok(AdmittedChild {
+            id,
+            recovering: false,
+        })
+    }
+
+    pub(super) fn publish_child(
+        &self,
+        admission: &AdmittedChild,
+        target_scope: Option<String>,
+        voice_scope: Option<String>,
+    ) -> Result<Option<QueuedMessage>, String> {
+        let mut state = self.state.lock().unwrap();
+        if state.snapshot.threads.contains_key(&admission.id)
+            || !state.snapshot.child_admissions.contains_key(&admission.id)
+        {
+            return Err("The child preparation changed before delivery".into());
+        }
+        self.commit(&mut state, |snapshot| {
+            let mut entry = snapshot.child_admissions.remove(&admission.id).unwrap();
+            if let Some(message) = &mut entry.task {
+                message.voice_scope = voice_scope;
+            }
+            let result = entry.task.clone();
+            snapshot.threads.insert(
+                admission.id.clone(),
+                ThreadQueue {
+                    owner: entry.owner,
+                    scope: entry.scope,
+                    target_scope,
+                    messages: entry.task.into_iter().collect(),
+                },
+            );
+            result
+        })
+    }
+
+    pub(super) fn discard_child_admission(&self, admission: &AdmittedChild) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        self.commit(&mut state, |snapshot| {
+            snapshot.child_admissions.remove(&admission.id);
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fill_attachment_quota_for_test(&self) {
+        use super::orchestration::inputs::UploadedFile;
+
+        let owner = "conv_quota_fixture_owner";
+        let child = "conv_quota_fixture_child";
+        self.register_scoped_thread(owner, child, "", None).unwrap();
+        let inputs = DeliveryInputs {
+            attachments: (0..4)
+                .map(|index| UploadedFile {
+                    name: format!("attachment-{index}.txt"),
+                    data_base64: "A".repeat(512 * 1024),
+                })
+                .collect(),
+            output_schema: None,
+        };
+        for _ in 0..4 {
+            self.save_with_inputs(
+                owner,
+                child,
+                "Fill test capacity",
+                None,
+                None,
+                QueueStatus::Queued,
+                false,
+                None,
+                None,
+                inputs.clone(),
+            )
+            .unwrap();
+        }
+    }
+
     pub(crate) async fn reclaim_thread_capacity(
         &self,
         app: &AppHandle,
@@ -347,7 +1067,10 @@ impl OrchestrationQueue {
             let threads = &state.snapshot.threads;
             threads
                 .keys()
-                .filter(|id| threads.len() >= MAX_THREADS || state.snapshot.root(id) == Ok(root))
+                .filter(|id| {
+                    threads.len() + state.snapshot.child_admissions.len() >= MAX_THREADS
+                        || state.snapshot.root(id) == Ok(root)
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -394,7 +1117,61 @@ impl OrchestrationQueue {
             .collect()
     }
 
-    pub(super) fn check_delegation_depth(
+    pub(super) fn contains_thread(&self, thread: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .snapshot
+            .threads
+            .contains_key(thread)
+    }
+
+    pub(super) fn reserve_steer(&self, owner: &str, id: &str) -> Result<QueuedMessage, String> {
+        let mut state = self.state.lock().unwrap();
+        let (thread, index) = state.snapshot.message_location(owner, id)?;
+        state.snapshot.threads[&thread].messages[index].require_queued()?;
+        if !state.snapshot.threads[&thread].messages[index]
+            .inputs
+            .empty()
+        {
+            return Err(
+                "A message carrying files or an output schema must run as a new turn".into(),
+            );
+        }
+        self.commit(&mut state, |snapshot| {
+            let message = &mut snapshot.threads.get_mut(&thread).unwrap().messages[index];
+            message.status = QueueStatus::Steering;
+            message.updated_at = now_ms();
+            message.clone()
+        })
+    }
+
+    pub(super) fn settle_steer(
+        &self,
+        owner: &str,
+        id: &str,
+        status: QueueStatus,
+        error: Option<String>,
+    ) -> Result<QueuedMessage, String> {
+        let mut state = self.state.lock().unwrap();
+        let (thread, index) = state.snapshot.message_location(owner, id)?;
+        let message = &state.snapshot.threads[&thread].messages[index];
+        if message.status != QueueStatus::Steering {
+            return Ok(message.clone());
+        }
+        self.commit(&mut state, |snapshot| {
+            let message = &mut snapshot.threads.get_mut(&thread).unwrap().messages[index];
+            if status == QueueStatus::Queued {
+                message.status = status;
+                message.updated_at = now_ms();
+            } else {
+                message.finish(status, error);
+            }
+            message.clone()
+        })
+    }
+
+    pub(crate) fn check_delegation_depth(
         &self,
         app: &AppHandle,
         parent: &str,
@@ -475,19 +1252,7 @@ impl OrchestrationQueue {
             .cloned()
     }
 
-    pub(crate) fn enqueue(
-        &self,
-        app: &AppHandle,
-        owner: &str,
-        thread: &str,
-        text: &str,
-        request_id: Option<&str>,
-    ) -> Result<QueuedMessage, String> {
-        let message = self.save_enqueued(owner, thread, text, request_id)?;
-        self.start_worker(app, thread);
-        Ok(message)
-    }
-
+    #[cfg(test)]
     fn save_enqueued(
         &self,
         owner: &str,
@@ -495,59 +1260,85 @@ impl OrchestrationQueue {
         text: &str,
         request_id: Option<&str>,
     ) -> Result<QueuedMessage, String> {
-        self.save_submission(owner, thread, text, request_id, None)
+        self.save_submission(
+            owner,
+            thread,
+            text,
+            request_id,
+            None,
+            QueueStatus::Queued,
+            false,
+            None,
+        )
+        .map(|(message, _)| message)
     }
 
-    pub(crate) async fn enqueue_voice(
-        &self,
-        app: &AppHandle,
-        thread: &str,
-        text: &str,
-        request_id: Option<&str>,
-        scope: String,
-    ) -> Result<QueuedMessage, String> {
-        let owner = VOICE_OWNER;
-        let registered = self
-            .state
-            .lock()
-            .unwrap()
-            .snapshot
-            .threads
-            .contains_key(thread);
-        if !registered {
-            self.reclaim_thread_capacity(app, owner).await?;
-        }
-        let message = self.save_submission(owner, thread, text, request_id, Some(scope))?;
-        self.start_worker(app, thread);
-        Ok(message)
-    }
-
-    fn save_submission(
+    #[cfg(test)]
+    pub(super) fn save_submission(
         &self,
         owner: &str,
         thread: &str,
         text: &str,
         request_id: Option<&str>,
         voice_scope: Option<String>,
-    ) -> Result<QueuedMessage, String> {
+        initial_status: QueueStatus,
+        delegated: bool,
+        wake_grant: Option<String>,
+    ) -> Result<(QueuedMessage, bool), String> {
+        self.save_with_inputs(
+            owner,
+            thread,
+            text,
+            request_id,
+            voice_scope,
+            initial_status,
+            delegated,
+            wake_grant,
+            None,
+            DeliveryInputs::default(),
+        )
+    }
+
+    pub(super) fn save_with_inputs(
+        &self,
+        owner: &str,
+        thread: &str,
+        text: &str,
+        request_id: Option<&str>,
+        voice_scope: Option<String>,
+        initial_status: QueueStatus,
+        delegated: bool,
+        wake_grant: Option<String>,
+        delegation_options: Option<String>,
+        inputs: DeliveryInputs,
+    ) -> Result<(QueuedMessage, bool), String> {
         Self::validate_submission(text, request_id)?;
+        inputs.validate()?;
         let mut state = self.state.lock().unwrap();
+        if state.snapshot.child_admissions.contains_key(thread) {
+            return Err("The thread workspace is still being prepared".into());
+        }
         let queue = if voice_scope.is_some() {
             let queue = state.snapshot.threads.get(thread);
             if queue.is_none() {
-                state.snapshot.check_thread_capacity(owner)?;
+                state.snapshot.check_thread_capacity(VOICE_OWNER)?;
             }
             queue
         } else {
             Some(state.snapshot.thread(owner, thread)?)
         };
         if let Some(existing) = request_id.and_then(|id| state.snapshot.request(owner, id)) {
-            return if existing.thread_id == thread && existing.matches_original_text(text) {
-                Ok(existing.clone())
+            return if existing.thread_id == thread
+                && existing.matches_original_text(text)
+                && existing.matches_inputs(&inputs)
+                && existing.delegation_options() == delegation_options.as_deref()
+            {
+                Ok((existing.clone(), false))
             } else {
                 Err("request_id already refers to a different message".into())
             };
         }
+        state.snapshot.check_attachment_capacity(inputs.bytes())?;
         let pending = queue
             .into_iter()
             .flat_map(|queue| &queue.messages)
@@ -558,76 +1349,45 @@ impl OrchestrationQueue {
                 "A thread can hold {MAX_PENDING_PER_THREAD} pending messages"
             ));
         }
-        let total: usize = state
-            .snapshot
-            .threads
-            .values()
-            .map(|queue| queue.messages.len())
-            .sum();
         let evict = if let Some(queue) =
             queue.filter(|queue| queue.messages.len() - pending >= MAX_HISTORY_PER_THREAD)
         {
-            queue
-                .oldest_finished()
-                .map(|(index, _)| (thread.to_string(), index))
-        } else if total >= MAX_RECORDS {
             Some(
-                state
-                    .snapshot
-                    .threads
-                    .iter()
-                    .filter_map(|(id, queue)| {
-                        let (index, finished_at) = queue.oldest_finished()?;
-                        Some((id, index, finished_at))
-                    })
-                    .min_by_key(|(_, _, finished_at)| *finished_at)
-                    .map(|(id, index, _)| (id.clone(), index))
-                    .ok_or("The orchestration queue is full")?,
+                queue
+                    .oldest_finished(&state.snapshot)
+                    .map(|(index, _)| (thread.to_string(), index))
+                    .ok_or("Pending completion notifications fill the thread history")?,
             )
         } else {
-            None
+            state.snapshot.global_eviction()?
         };
-        let now = now_ms();
-        let message = QueuedMessage {
-            id: format!("msg_{}", Uuid::new_v4()),
-            owner: owner.to_string(),
-            thread_id: thread.to_string(),
-            text: text.to_string(),
-            status: QueueStatus::Queued,
-            created_at: now,
-            updated_at: now,
-            started_at: None,
-            finished_at: None,
-            response: None,
-            response_truncated: false,
-            error: None,
+        let message = QueuedMessage::new(
+            &state.snapshot,
+            owner,
+            thread,
+            text,
+            request_id,
             voice_scope,
-            request: request_id.map(|id| Request {
-                id: id.to_string(),
-                text_sha256: text_sha256(text),
-            }),
-        };
+            initial_status,
+            delegated,
+            wake_grant,
+            delegation_options,
+            inputs,
+        );
         self.commit(&mut state, |snapshot| {
-            if let Some((evicted_thread, index)) = evict {
-                snapshot
-                    .threads
-                    .get_mut(&evicted_thread)
-                    .unwrap()
-                    .messages
-                    .remove(index);
-            }
+            snapshot.evict(evict);
             snapshot
                 .threads
                 .entry(thread.into())
                 .or_insert_with(|| ThreadQueue {
-                    owner: owner.into(),
+                    owner: VOICE_OWNER.into(),
                     scope: String::new(),
                     target_scope: None,
                     messages: Vec::new(),
                 })
                 .messages
                 .push(message.clone());
-            message
+            (message, true)
         })
     }
 
@@ -659,7 +1419,66 @@ impl OrchestrationQueue {
     pub(crate) fn get(&self, owner: &str, id: &str) -> Result<QueuedMessage, String> {
         let state = self.state.lock().unwrap();
         let (thread, index) = state.snapshot.message_location(owner, id)?;
-        Ok(state.snapshot.threads[&thread].messages[index].clone())
+        Ok(state
+            .snapshot
+            .reported(&state.snapshot.threads[&thread].messages[index]))
+    }
+
+    pub(crate) async fn wait(
+        &self,
+        owner: &str,
+        id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<QueuedMessage, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let message = self.get(owner, id)?;
+            if !message.status.is_pending() {
+                return Ok(message);
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                return self.get(owner, id);
+            }
+        }
+    }
+
+    pub(super) fn acknowledge(&self, owner: &str, id: &str) -> Result<QueuedMessage, String> {
+        let mut state = self.state.lock().unwrap();
+        let (thread, index) = state.snapshot.message_location(owner, id)?;
+        let message = &state.snapshot.threads[&thread].messages[index];
+        if message.status.is_pending()
+            || message.wake_grant.is_none()
+            || message.delivering_notice
+            || state.snapshot.waiting_for_children(message)
+        {
+            return Ok(state.snapshot.reported(message));
+        }
+        self.commit(&mut state, |snapshot| {
+            let message = &mut snapshot.threads.get_mut(&thread).unwrap().messages[index];
+            message.wake_grant = None;
+            let result = message.clone();
+            // Another turn may explicitly collect the last child instead of receiving a notice.
+            if let Some(parent_id) = result
+                .parent_task_id
+                .as_deref()
+                .filter(|id| !snapshot.pending_children(id))
+            {
+                if let Some(parent) = snapshot.threads.get_mut(owner).and_then(|q| {
+                    q.messages.iter_mut().find(|m| {
+                        m.id == parent_id
+                            && m.status == QueueStatus::Completed
+                            && m.inputs.output_schema.is_some()
+                    })
+                }) {
+                    let text = parent.response.take().unwrap_or_default();
+                    parent.finish_reply(text, false);
+                }
+            }
+            result
+        })
     }
 
     pub(crate) fn edit(&self, owner: &str, id: &str, text: &str) -> Result<QueuedMessage, String> {
@@ -691,6 +1510,79 @@ impl OrchestrationQueue {
             let message = &mut snapshot.threads.get_mut(&thread).unwrap().messages[index];
             message.finish(QueueStatus::Cancelled, None);
             message.clone()
+        })
+    }
+
+    pub(super) fn subtree(&self, root: &str) -> Result<Vec<(String, String)>, String> {
+        let state = self.state.lock().unwrap();
+        let mut links = vec![];
+        for (id, q) in &state.snapshot.threads {
+            if state
+                .snapshot
+                .ancestors(id)?
+                .iter()
+                .any(|ancestor| ancestor.owner == root)
+            {
+                links.push((q.owner.clone(), id.clone()));
+            }
+        }
+        Ok(links)
+    }
+
+    pub(super) fn cancel_task(
+        &self,
+        owner: &str,
+        id: &str,
+        links: &[(String, String)],
+    ) -> Result<(QueuedMessage, Vec<(String, String)>), String> {
+        let mut state = self.state.lock().unwrap();
+        let (thread, index) = state.snapshot.message_location(owner, id)?;
+        let requested = &state.snapshot.threads[&thread].messages[index];
+        if !requested.status.is_pending() && !state.snapshot.waiting_for_children(requested) {
+            return Ok((requested.clone(), Vec::new()));
+        }
+        let delegated = state.snapshot.threads[&thread].messages[index].is_delegation();
+        let cancel_thread = |m: &QueuedMessage| {
+            m.id == id
+                || (delegated
+                    && ((m.owner == owner && m.thread_id == thread)
+                        || links
+                            .iter()
+                            .any(|(parent, child)| m.owner == *parent && m.thread_id == *child)))
+        };
+        self.commit(&mut state, |snapshot| {
+            let mut reservations = vec![];
+            let waiting: HashSet<_> = snapshot
+                .threads
+                .values()
+                .flat_map(|q| &q.messages)
+                .filter(|m| m.wake_grant.is_some())
+                .filter_map(|m| m.parent_task_id.clone())
+                .collect();
+            for message in snapshot
+                .threads
+                .values_mut()
+                .flat_map(|q| &mut q.messages)
+                .filter(|m| cancel_thread(m))
+            {
+                message.wake_grant = None;
+                if message.delivering_notice {
+                    if let Some(token) = message.reservation.take() {
+                        reservations.push((message.owner.clone(), token));
+                    }
+                    message.delivering_notice = false;
+                }
+                if message.status.is_pending() || waiting.contains(&message.id) {
+                    message.finish(QueueStatus::Cancelled, None);
+                    if let Some(reservation) = message.reservation.take() {
+                        reservations.push((message.thread_id.clone(), reservation));
+                    }
+                }
+            }
+            (
+                snapshot.threads[&thread].messages[index].clone(),
+                reservations,
+            )
         })
     }
 
@@ -742,9 +1634,158 @@ impl OrchestrationQueue {
         for thread in threads {
             self.start_worker(app, &thread);
         }
+        self.wake_parents(app);
     }
 
-    fn start_worker(&self, app: &AppHandle, thread: &str) {
+    pub(super) fn wake_parents(&self, app: &AppHandle) {
+        let mut state = self.state.lock().unwrap();
+        let due: Vec<_> = state
+            .snapshot
+            .threads
+            .values()
+            .flat_map(|q| &q.messages)
+            .filter(|m| {
+                !m.status.is_pending()
+                    && m.wake_grant.is_some()
+                    && !state.snapshot.waiting_for_children(m)
+            })
+            .map(|m| (m.owner.clone(), m.id.clone()))
+            .collect();
+        for (parent, id) in due {
+            let worker = format!("wake:{id}");
+            if !state.workers.insert(worker.clone()) {
+                continue;
+            }
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let queue = app.state::<OrchestrationQueue>();
+                let result = queue.deliver_notice(&app, &parent, &id).await;
+                queue.state.lock().unwrap().workers.remove(&worker);
+                if let Err(error) = result {
+                    eprintln!("Cannot deliver orchestration completion {id}: {error}");
+                } else {
+                    queue.wake_parents(&app);
+                }
+            });
+        }
+    }
+
+    async fn deliver_notice(&self, app: &AppHandle, parent: &str, id: &str) -> Result<(), String> {
+        let wake_id = completion_message_id(id);
+        let check = |target: &super::types::Conversation| -> Result<(), String> {
+            let job = self.get(parent, id)?;
+            let grant = job
+                .wake_grant
+                .as_deref()
+                .ok_or("Completion was acknowledged")?;
+            super::orchestration::workspace_source(app, parent, Some(grant), true)?;
+            super::orchestration::verify_target(app, self, parent, &job.thread_id)?;
+            if app
+                .state::<crate::state::AppState>()
+                .sub_agents
+                .user_interrupted(parent)
+                || target
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "user")
+                    .map(|m| super::draft_journal::stop_fences_user_turn(app, parent, &m.id))
+                    .transpose()?
+                    .unwrap_or(false)
+            {
+                return Err("The user stopped the parent turn".into());
+            }
+            Ok(())
+        };
+        // The stable notice id closes the crash window between saving the parent
+        // turn and acknowledging the child. A restarted app sees the saved notice.
+        let mut recovered = None;
+        let result = send_automation_message_when_idle(app,parent,|reservation| {
+            let target = super::storage::load_conversation(app,parent)?;
+            if target.messages.iter().any(|m| m.id == wake_id) {
+                let reply = serde_json::json!({"conversation":target});
+                recovered = Some(super::commands::send::automation_turn_outcome(&reply,&wake_id).unwrap_or(AutomationTurnOutcome::Interrupted));
+                return Ok(None);
+            }
+            if check(&target).is_err() {
+                return Ok(None);
+            }
+            if !self.begin_notice(parent,id,reservation)? {return Ok(None);}
+            let mut prompt = format!("Kivio task completion notification. Delegated task {id} has ended. Read task_status for the result.");
+            let state = self.state.lock().unwrap();
+            if let Some(parent_task) = state.snapshot.active_task(parent).and_then(|task|
+                state.snapshot.threads.get(parent)?.messages.iter().find(|m|m.id==task && m.output.is_none())) {
+                prompt=parent_task.inputs.prompt(prompt);
+            }
+            Ok(Some((wake_id.clone(),prompt)))
+        }, &|_,target| check(target)).await?;
+        self.settle_notice(parent, id, result.map(|(_, outcome)| outcome).or(recovered))
+    }
+
+    fn begin_notice(&self, owner: &str, id: &str, reservation: &str) -> Result<bool, String> {
+        let mut state = self.state.lock().unwrap();
+        let (thread, index) = state.snapshot.message_location(owner, id)?;
+        if state.snapshot.threads[&thread].messages[index]
+            .wake_grant
+            .is_none()
+        {
+            return Ok(false);
+        }
+        self.commit(&mut state, |snapshot| {
+            let child = &mut snapshot.threads.get_mut(&thread).unwrap().messages[index];
+            child.delivering_notice = true;
+            child.reservation = Some(reservation.to_owned());
+            true
+        })
+    }
+
+    fn settle_notice(
+        &self,
+        owner: &str,
+        id: &str,
+        outcome: Option<AutomationTurnOutcome>,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let (thread, index) = state.snapshot.message_location(owner, id)?;
+        self.commit(&mut state, |snapshot| {
+            let child = &mut snapshot.threads.get_mut(&thread).unwrap().messages[index];
+            if child.wake_grant.is_none() {
+                return;
+            }
+            let parent_task = child.parent_task_id.clone();
+            let delivered = child.delivering_notice && child.wake_grant.is_some();
+            child.wake_grant = None;
+            child.delivering_notice = false;
+            child.reservation = None;
+            let Some(parent_id) = parent_task else {
+                return;
+            };
+            let waiting = snapshot.pending_children(&parent_id);
+            if let Some(parent) = snapshot.threads.get_mut(owner).and_then(|q| {
+                q.messages
+                    .iter_mut()
+                    .find(|m| m.id == parent_id && m.status == QueueStatus::Completed)
+            }) {
+                if !delivered && waiting {
+                    return;
+                }
+                match outcome {
+                    Some(AutomationTurnOutcome::Completed(text)) => {
+                        parent.finish_reply(text, waiting)
+                    }
+                    Some(AutomationTurnOutcome::Failed(error)) => {
+                        parent.finish(QueueStatus::Failed, Some(error))
+                    }
+                    _ => parent.finish(
+                        QueueStatus::Interrupted,
+                        Some("The task completion turn stopped".into()),
+                    ),
+                }
+            }
+        })
+    }
+
+    pub(super) fn start_worker(&self, app: &AppHandle, thread: &str) {
         let mut state = self.state.lock().unwrap();
         if !state.snapshot.pending_in_thread(thread) || !state.workers.insert(thread.to_string()) {
             return;
@@ -769,10 +1810,10 @@ impl OrchestrationQueue {
                     return Ok(());
                 }
             }
-            let sent = send_automation_message_when_idle(
+            let sent = super::commands::send::send_automation_with_inputs(
                 app,
                 thread,
-                || {
+                |reservation| {
                     let id = {
                         let state = self.state.lock().unwrap();
                         state
@@ -790,14 +1831,30 @@ impl OrchestrationQueue {
                     let Some(id) = id else { return Ok(None) };
                     let authorized = super::storage::load_conversation(app, thread)
                         .and_then(|target| self.check_delivery(app, &id, &target));
-                    self.claim_next(thread, Some(&id), authorized)
+                    self.claim_for_reservation(thread, Some(&id), authorized, Some(reservation))
                 },
                 &|id, target| self.check_delivery(app, id, target),
+                |id| {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .snapshot
+                        .threads
+                        .get(thread)
+                        .and_then(|q| {
+                            q.messages
+                                .iter()
+                                .find(|m| m.id == id && m.status == QueueStatus::Running)
+                        })
+                        .map(|m| m.inputs.clone())
+                        .ok_or_else(|| "Message is no longer running".into())
+                },
             )
             .await?;
             if let Some((id, outcome)) = sent {
                 self.finish_turn(thread, &id, outcome)?;
             }
+            self.wake_parents(app);
         }
     }
 
@@ -827,7 +1884,10 @@ impl OrchestrationQueue {
                         .iter()
                         .find(|job| job.status == QueueStatus::Running && job.id == message.id)
                 })
-                .map(|job| job.voice_scope.is_none());
+                .map(|job| {
+                    job.voice_scope.is_none()
+                        || job.owner == super::orchestration::WORKSPACE_EVENT_OWNER
+                });
             let workspace_only = queued_by_chat == Some(true)
                 && state
                     .snapshot
@@ -853,7 +1913,59 @@ impl OrchestrationQueue {
         Ok(workspace_only)
     }
 
-    fn check_delivery(
+    pub(crate) fn submit_output(
+        &self,
+        thread: &str,
+        message_id: &str,
+        value: serde_json::Value,
+    ) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        // The notice turn is a continuation of its parent task. Only that notice's
+        // live user-message ID can submit against the original output contract.
+        let parent = state
+            .snapshot
+            .threads
+            .values()
+            .flat_map(|q| &q.messages)
+            .find(|m| {
+                m.owner == thread
+                    && m.delivering_notice
+                    && m.wake_grant.is_some()
+                    && completion_message_id(&m.id) == message_id
+            })
+            .and_then(|m| m.parent_task_id.as_deref());
+        let index = state
+            .snapshot
+            .threads
+            .get(thread)
+            .and_then(|q| {
+                q.messages.iter().position(|m| {
+                    (m.id == message_id && m.status == QueueStatus::Running)
+                        || (Some(m.id.as_str()) == parent && m.status == QueueStatus::Completed)
+                })
+            })
+            .ok_or("This turn has no running task requesting an output")?;
+        let message = &state.snapshot.threads[thread].messages[index];
+        let id = message.id.clone();
+        let schema = message
+            .inputs
+            .output_schema
+            .as_ref()
+            .ok_or("This task did not request structured output")?;
+        let output = SubmittedOutput::validated(schema, value)?;
+        if let Some(previous) = &message.output {
+            if previous.value == output.value {
+                return Ok(id);
+            }
+            return Err("This task already submitted a different output".into());
+        }
+        self.commit(&mut state, |snapshot| {
+            snapshot.threads.get_mut(thread).unwrap().messages[index].output = Some(output);
+            id
+        })
+    }
+
+    pub(super) fn check_delivery(
         &self,
         app: &AppHandle,
         id: &str,
@@ -871,6 +1983,9 @@ impl OrchestrationQueue {
                 .iter()
                 .find(|message| message.id == id)
                 .ok_or("The queued message was removed")?;
+            if !message.status.is_pending() {
+                return Err("The message is no longer pending".into());
+            }
             if message.voice_scope.is_none() && message.owner != queue.owner {
                 return Err("The queued message has lost its orchestration owner".into());
             }
@@ -891,11 +2006,22 @@ impl OrchestrationQueue {
         )
     }
 
+    #[cfg(test)]
     fn claim_next(
         &self,
         thread: &str,
         expected_id: Option<&str>,
         authorized: Result<(), String>,
+    ) -> Result<Option<(String, String)>, String> {
+        self.claim_for_reservation(thread, expected_id, authorized, None)
+    }
+
+    fn claim_for_reservation(
+        &self,
+        thread: &str,
+        expected_id: Option<&str>,
+        authorized: Result<(), String>,
+        reservation: Option<&str>,
     ) -> Result<Option<(String, String)>, String> {
         let mut state = self.state.lock().unwrap();
         let Some(index) = state.snapshot.threads.get(thread).and_then(|queue| {
@@ -917,6 +2043,7 @@ impl OrchestrationQueue {
             }
             let now = now_ms();
             message.status = QueueStatus::Running;
+            message.reservation = reservation.map(str::to_owned);
             message.started_at = Some(now);
             message.updated_at = now;
             Some((message.id.clone(), message.text.clone()))
@@ -933,22 +2060,20 @@ impl OrchestrationQueue {
         let Some(queue) = state.snapshot.threads.get(thread) else {
             return Ok(());
         };
-        let Some(index) = queue
-            .messages
-            .iter()
-            .position(|message| message.id == id && message.status == QueueStatus::Running)
-        else {
+        let Some(index) = queue.messages.iter().position(|message| message.id == id) else {
             return Err("The running message could not be found".into());
         };
+        if queue.messages[index].status == QueueStatus::Cancelled {
+            return Ok(());
+        }
+        if queue.messages[index].status != QueueStatus::Running {
+            return Err("The message was not running".into());
+        }
         let saved = self.commit(&mut state, |snapshot| {
+            let waiting = snapshot.pending_children(id);
             let message = &mut snapshot.threads.get_mut(thread).unwrap().messages[index];
             match outcome {
-                AutomationTurnOutcome::Completed(text) => {
-                    let (response, truncated) = bounded_text(text, MAX_RESPONSE_BYTES);
-                    message.response = Some(response);
-                    message.response_truncated = truncated;
-                    message.finish(QueueStatus::Completed, None);
-                }
+                AutomationTurnOutcome::Completed(text) => message.finish_reply(text, waiting),
                 AutomationTurnOutcome::Failed(error) => {
                     message.finish(QueueStatus::Failed, Some(error));
                 }
@@ -972,6 +2097,13 @@ impl OrchestrationQueue {
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+pub(crate) fn completion_message_id(task_id: &str) -> String {
+    let digest = Sha256::digest(format!("kivio-completion:{task_id}"));
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    format!("msg_{}", Uuid::from_bytes(bytes))
 }
 
 fn validate_text(text: &str) -> Result<(), String> {
@@ -1001,6 +2133,59 @@ fn bounded_text(mut text: String, limit: usize) -> (String, bool) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn child_admission_resumes_with_one_identity_and_publishes_its_task_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        let task = |options: &str| ChildTask {
+            text: "Keep the same task".into(),
+            request_id: Some("delegate:once".into()),
+            options: options.into(),
+            wake_grant: None,
+            inputs: DeliveryInputs::default(),
+        };
+        let first = queue
+            .admit_child("parent", "scope", Some("repo".into()), Some(task("opts")))
+            .unwrap();
+        assert!(!first.recovering);
+        assert!(queue.children("parent").is_empty());
+        assert!(queue.lookup_request("parent", "delegate:once").is_none());
+        drop(queue);
+
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        assert!(queue
+            .admit_child(
+                "parent",
+                "scope",
+                Some("repo".into()),
+                Some(task("changed"))
+            )
+            .is_err());
+        assert!(queue
+            .admit_child(
+                "parent",
+                "scope",
+                Some("another repo".into()),
+                Some(task("opts"))
+            )
+            .is_err());
+        let resumed = queue
+            .admit_child("parent", "scope", Some("repo".into()), Some(task("opts")))
+            .unwrap();
+        assert!(resumed.recovering);
+        assert_eq!(resumed.id, first.id);
+        let receipt = queue
+            .publish_child(&resumed, Some("target scope".into()), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue.children("parent"), vec![first.id]);
+        assert_eq!(
+            queue.lookup_request("parent", "delegate:once").unwrap().id,
+            receipt.id
+        );
+        assert!(queue.publish_child(&resumed, None, None).is_err());
+    }
+
     fn queue_at(directory: &Path) -> OrchestrationQueue {
         let queue = OrchestrationQueue::load(directory).unwrap();
         queue.register_thread("parent", "child").unwrap();
@@ -1009,6 +2194,479 @@ mod tests {
 
     fn enqueue(queue: &OrchestrationQueue, text: &str) -> QueuedMessage {
         queue.save_enqueued("parent", "child", text, None).unwrap()
+    }
+
+    #[test]
+    fn scoped_output_is_validated_once_and_survives_restart() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let queue = queue_at(dir.path());
+        let inputs = DeliveryInputs {
+            attachments: Vec::new(),
+            output_schema: Some(
+                json!({"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}}),
+            ),
+        };
+        let (task, _) = queue
+            .save_with_inputs(
+                "parent",
+                "child",
+                "count",
+                Some("count-job"),
+                None,
+                QueueStatus::Queued,
+                false,
+                None,
+                None,
+                inputs.clone(),
+            )
+            .unwrap();
+        assert!(queue
+            .submit_output("child", &task.id, json!({"count":3}))
+            .is_err());
+        queue.claim_next("child", None, Ok(())).unwrap();
+        assert!(queue
+            .submit_output("other", &task.id, json!({"count":3}))
+            .is_err());
+        assert!(queue
+            .submit_output("child", &task.id, json!({"count":"three"}))
+            .is_err());
+        queue
+            .submit_output("child", &task.id, json!({"count":3}))
+            .unwrap();
+        queue
+            .submit_output("child", &task.id, json!({"count":3}))
+            .unwrap();
+        assert!(queue
+            .submit_output("child", &task.id, json!({"count":4}))
+            .is_err());
+        queue
+            .finish_turn(
+                "child",
+                &task.id,
+                AutomationTurnOutcome::Completed("done".into()),
+            )
+            .unwrap();
+        drop(queue);
+        let restored = OrchestrationQueue::load(dir.path()).unwrap();
+        let done = restored.get("parent", &task.id).unwrap();
+        assert_eq!(done.output.as_ref().unwrap().value, json!({"count":3}));
+        assert!(done.matches_inputs(&inputs));
+        assert!(restored
+            .save_enqueued("parent", "child", "count", Some("count-job"))
+            .is_err());
+    }
+
+    #[test]
+    fn structured_fallback_validates_ordered_replies_and_retains_null_after_restart() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let queue = queue_at(dir.path());
+        let mut ids = Vec::new();
+        let oversized = format!("\"{}\"", "a".repeat(32768));
+        for (schema, body, accepted) in [
+            (json!({"type":"null"}), "null", true),
+            (json!({"type":"integer"}), "text and 5", false),
+            (json!({"type":"integer"}), "true", false),
+            (json!({"type":"string"}), oversized.as_str(), false),
+            (json!({"type":"integer"}), "  5  ", true),
+        ] {
+            let inputs = DeliveryInputs {
+                output_schema: Some(schema),
+                ..Default::default()
+            };
+            let (entry, _) = queue
+                .save_with_inputs(
+                    "parent",
+                    "child",
+                    "reply",
+                    None,
+                    None,
+                    QueueStatus::Queued,
+                    false,
+                    None,
+                    None,
+                    inputs,
+                )
+                .unwrap();
+            ids.push((entry.id, body.to_owned(), accepted));
+        }
+        for (id, body, _) in &ids {
+            assert_eq!(
+                queue.claim_next("child", None, Ok(())).unwrap().unwrap().0,
+                *id
+            );
+            queue
+                .finish_turn("child", id, AutomationTurnOutcome::Completed(body.clone()))
+                .unwrap();
+        }
+        let restored = OrchestrationQueue::load(dir.path()).unwrap();
+        for (id, body, accepted) in &ids {
+            let job = restored.get("parent", id).unwrap();
+            if *accepted {
+                assert_eq!(job.status, QueueStatus::Completed);
+                assert_eq!(
+                    job.output.unwrap().value,
+                    serde_json::from_str::<serde_json::Value>(body).unwrap()
+                );
+            } else {
+                assert_eq!(job.status, QueueStatus::Failed);
+                assert!(job.output.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn structured_parent_contract_survives_child_continuation_and_restart() {
+        use serde_json::json;
+        for explicit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let queue = queue_at(dir.path());
+            queue.register_thread("child", "nested").unwrap();
+            let schema = json!({"type":"integer"});
+            let (outer, _) = queue
+                .save_with_inputs(
+                    "parent",
+                    "child",
+                    "outer",
+                    None,
+                    None,
+                    QueueStatus::Queued,
+                    true,
+                    None,
+                    None,
+                    DeliveryInputs {
+                        output_schema: Some(schema),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            queue.claim_next("child", None, Ok(())).unwrap();
+            let (inner, _) = queue
+                .save_submission(
+                    "child",
+                    "nested",
+                    "inner",
+                    None,
+                    None,
+                    QueueStatus::Queued,
+                    true,
+                    Some("grant".into()),
+                )
+                .unwrap();
+            queue
+                .finish_turn(
+                    "child",
+                    &outer.id,
+                    AutomationTurnOutcome::Completed("Delegated".into()),
+                )
+                .unwrap();
+            queue.claim_next("nested", None, Ok(())).unwrap();
+            queue
+                .finish_turn(
+                    "nested",
+                    &inner.id,
+                    AutomationTurnOutcome::Completed("Ready".into()),
+                )
+                .unwrap();
+            drop(queue);
+            let queue = OrchestrationQueue::load(dir.path()).unwrap();
+            assert_eq!(
+                queue.get("parent", &outer.id).unwrap().status,
+                QueueStatus::WaitingForChildren
+            );
+            let notice = completion_message_id(&inner.id);
+            assert!(queue.submit_output("child", &notice, json!(2)).is_err());
+            queue
+                .begin_notice("child", &inner.id, "reservation")
+                .unwrap();
+            if explicit {
+                assert!(queue
+                    .submit_output("child", &notice, json!("wrong"))
+                    .is_err());
+                assert_eq!(
+                    queue.submit_output("child", &notice, json!(2)).unwrap(),
+                    outer.id
+                );
+            }
+            queue
+                .settle_notice(
+                    "child",
+                    &inner.id,
+                    Some(AutomationTurnOutcome::Completed("3".into())),
+                )
+                .unwrap();
+            let queue = OrchestrationQueue::load(dir.path()).unwrap();
+            let result = queue.get("parent", &outer.id).unwrap();
+            assert_eq!(result.status, QueueStatus::Completed);
+            assert_eq!(
+                result.output.unwrap().value,
+                if explicit { json!(2) } else { json!(3) }
+            );
+        }
+    }
+
+    #[test]
+    fn finished_delegation_cancel_never_cancels_later_work_in_the_same_thread() {
+        for completed in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let queue = queue_at(dir.path());
+            let (first, _) = queue
+                .save_submission(
+                    "parent",
+                    "child",
+                    "first",
+                    None,
+                    None,
+                    QueueStatus::Queued,
+                    true,
+                    None,
+                )
+                .unwrap();
+            if completed {
+                queue.claim_next("child", None, Ok(())).unwrap();
+                queue
+                    .finish_turn(
+                        "child",
+                        &first.id,
+                        AutomationTurnOutcome::Completed("done".into()),
+                    )
+                    .unwrap();
+            } else {
+                queue.cancel_task("parent", &first.id, &[]).unwrap();
+            }
+            let next = enqueue(&queue, "next");
+            queue
+                .claim_for_reservation("child", Some(&next.id), Ok(()), Some("next-run"))
+                .unwrap();
+            let (original, reservations) = queue.cancel_task("parent", &first.id, &[]).unwrap();
+            assert_eq!(
+                original.status,
+                if completed {
+                    QueueStatus::Completed
+                } else {
+                    QueueStatus::Cancelled
+                }
+            );
+            assert!(reservations.is_empty());
+            assert_eq!(
+                queue.get("parent", &next.id).unwrap().status,
+                QueueStatus::Running
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_wait_wakes_for_completion_and_preserves_completion_ack_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = queue_at(dir.path());
+        let (task, _) = queue
+            .save_submission(
+                "parent",
+                "child",
+                "work",
+                None,
+                None,
+                QueueStatus::Queued,
+                true,
+                Some("grant".into()),
+            )
+            .unwrap();
+        let timeout = std::time::Duration::from_millis(1);
+        assert_eq!(
+            queue
+                .wait("parent", &task.id, timeout)
+                .await
+                .unwrap()
+                .status,
+            QueueStatus::Queued
+        );
+        assert!(queue.wait("stranger", &task.id, timeout).await.is_err());
+        queue.claim_next("child", None, Ok(())).unwrap();
+        let (result, ()) = tokio::join!(
+            queue.wait("parent", &task.id, std::time::Duration::from_secs(2)),
+            async {
+                tokio::task::yield_now().await;
+                queue
+                    .finish_turn(
+                        "child",
+                        &task.id,
+                        AutomationTurnOutcome::Completed("final answer".into()),
+                    )
+                    .unwrap();
+            }
+        );
+        assert_eq!(result.unwrap().response.as_deref(), Some("final answer"));
+        let reopened = OrchestrationQueue::load(dir.path()).unwrap();
+        assert_eq!(
+            reopened
+                .get("parent", &task.id)
+                .unwrap()
+                .wake_grant
+                .as_deref(),
+            Some("grant")
+        );
+        reopened.acknowledge("parent", &task.id).unwrap();
+        assert!(OrchestrationQueue::load(dir.path())
+            .unwrap()
+            .get("parent", &task.id)
+            .unwrap()
+            .wake_grant
+            .is_none());
+    }
+
+    #[test]
+    fn cancelling_a_delegation_preserves_foreign_queue_entries_and_sibling_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = queue_at(dir.path());
+        queue.register_thread("child", "nested").unwrap();
+        queue.register_thread("parent", "sibling").unwrap();
+        let (task, _) = queue
+            .save_submission(
+                "parent",
+                "child",
+                "task",
+                None,
+                None,
+                QueueStatus::Queued,
+                true,
+                Some("grant".into()),
+            )
+            .unwrap();
+        queue
+            .claim_for_reservation("child", Some(&task.id), Ok(()), Some("this-run"))
+            .unwrap();
+        let nested = queue
+            .save_enqueued("child", "nested", "nested", None)
+            .unwrap();
+        let sibling = queue
+            .save_enqueued("parent", "sibling", "separate", None)
+            .unwrap();
+        let (voice, _) = queue
+            .save_submission(
+                VOICE_OWNER,
+                "child",
+                "different issuer",
+                None,
+                Some("v".into()),
+                QueueStatus::Queued,
+                false,
+                None,
+            )
+            .unwrap();
+        let links = queue.subtree("child").unwrap();
+        let (cancelled, runs) = queue.cancel_task("parent", &task.id, &links).unwrap();
+        assert_eq!(runs, vec![("child".to_owned(), "this-run".to_owned())]);
+        assert_eq!(cancelled.status, QueueStatus::Cancelled);
+        assert!(cancelled.wake_grant.is_none());
+        queue
+            .finish_turn(
+                "child",
+                &task.id,
+                AutomationTurnOutcome::Completed("late".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            queue.get("child", &nested.id).unwrap().status,
+            QueueStatus::Cancelled
+        );
+        assert_eq!(
+            queue.get("parent", &sibling.id).unwrap().status,
+            QueueStatus::Queued
+        );
+        assert_eq!(
+            queue.get(VOICE_OWNER, &voice.id).unwrap().status,
+            QueueStatus::Queued
+        );
+        assert!(queue
+            .cancel_task("parent", &task.id, &links)
+            .unwrap()
+            .1
+            .is_empty());
+    }
+
+    #[test]
+    fn a_steer_reservation_prevents_double_delivery_and_survives_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = queue_at(dir.path());
+        let entry = enqueue(&queue, "guide");
+        queue.reserve_steer("parent", &entry.id).unwrap();
+        assert!(queue.claim_next("child", None, Ok(())).unwrap().is_none());
+        queue
+            .settle_steer("parent", &entry.id, QueueStatus::Queued, None)
+            .unwrap();
+        queue.reserve_steer("parent", &entry.id).unwrap();
+        assert_eq!(
+            OrchestrationQueue::load(dir.path())
+                .unwrap()
+                .get("parent", &entry.id)
+                .unwrap()
+                .status,
+            QueueStatus::Interrupted
+        );
+    }
+
+    #[test]
+    fn delegated_result_waits_for_nested_work_and_uses_the_woken_turns_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = queue_at(dir.path());
+        queue.register_thread("child", "nested").unwrap();
+        let outer = enqueue(&queue, "outer");
+        queue.claim_next("child", None, Ok(())).unwrap();
+        let (inner, _) = queue
+            .save_submission(
+                "child",
+                "nested",
+                "inner",
+                None,
+                None,
+                QueueStatus::Queued,
+                true,
+                Some("grant".into()),
+            )
+            .unwrap();
+        queue
+            .finish_turn(
+                "child",
+                &outer.id,
+                AutomationTurnOutcome::Completed("started child".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            queue.get("parent", &outer.id).unwrap().status,
+            QueueStatus::WaitingForChildren
+        );
+        assert!(queue.get("parent", &outer.id).unwrap().response.is_none());
+        queue.claim_next("nested", None, Ok(())).unwrap();
+        queue
+            .finish_turn(
+                "nested",
+                &inner.id,
+                AutomationTurnOutcome::Completed("child answer".into()),
+            )
+            .unwrap();
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        assert_eq!(
+            queue.get("parent", &outer.id).unwrap().status,
+            QueueStatus::WaitingForChildren
+        );
+        assert!(queue.begin_notice("child", &inner.id, "wake-run").unwrap());
+        queue.acknowledge("child", &inner.id).unwrap();
+        assert_eq!(
+            queue.get("parent", &outer.id).unwrap().status,
+            QueueStatus::WaitingForChildren
+        );
+        queue
+            .settle_notice(
+                "child",
+                &inner.id,
+                Some(AutomationTurnOutcome::Completed("combined answer".into())),
+            )
+            .unwrap();
+        assert_eq!(
+            queue.get("parent", &outer.id).unwrap().response.as_deref(),
+            Some("combined answer")
+        );
     }
 
     #[test]

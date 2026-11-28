@@ -18,6 +18,7 @@ import { knowledgeSearchHits, type KbHitView } from './knowledgeBaseHits'
 import { webSearchCardView, type WebCitationView } from './webSearchCitations'
 import { AskUserBlock } from './AskUserBlock'
 import { ChatMarkdown } from './ChatMarkdown'
+import { messageFromKivioTool } from './artifactPresentation'
 import { WebSearchIcon } from '../settings/public/icons'
 import { api } from '../api/tauri'
 import { HistoricalToolResult } from './HistoricalToolResult'
@@ -2098,6 +2099,10 @@ export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = fals
 }
 
 function ToolCallBlockComponent(props: ToolCallBlockProps) {
+  const message = messageFromKivioTool(props.toolCall)
+  if (message) {
+    return <ChatMarkdown content={message} />
+  }
   if (isNativeWaitToolCall(props.toolCall) || isExternalChildToolCall(props.toolCall)) return null
   if (isNativeTaskToolCall(props.toolCall)) {
     return <SubagentTimelineEvents toolCall={props.toolCall} conversationId={props.conversationId} />

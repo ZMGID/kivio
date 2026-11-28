@@ -1937,7 +1937,7 @@ impl Default for ScreenshotAnnotateConfig {
     }
 }
 
-const BUILTIN_THEME_IDS: &[&str] = &[
+pub(crate) const BUILTIN_THEME_IDS: &[&str] = &[
     "neutral",
     "warm",
     "cool",
@@ -2109,6 +2109,21 @@ fn sanitize_custom_themes(themes: &mut Vec<ThemeDefinition>) {
         });
     }
     *themes = accepted;
+}
+
+pub(crate) fn publish_custom_theme(
+    settings: &mut Settings,
+    theme: ThemeDefinition,
+) -> Result<(), String> {
+    let mut candidate = vec![theme];
+    sanitize_custom_themes(&mut candidate);
+    let theme = candidate.pop().ok_or(
+        "Invalid custom theme: supply a UUID, a name and all 17 hex colors for both palettes",
+    )?;
+    settings.custom_themes.retain(|saved| saved.id != theme.id);
+    settings.theme_color = theme.id.clone();
+    settings.custom_themes.push(theme);
+    Ok(())
 }
 
 fn canonicalize_theme_color(raw: &str, themes: &[ThemeDefinition]) -> String {

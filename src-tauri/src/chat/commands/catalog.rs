@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::ShellExt;
 use uuid::Uuid;
 
@@ -10,7 +10,8 @@ use crate::chat::attachments::{save_message_attachments, title_source_for_user_m
 use crate::chat::storage::{
     archive_assistant, assistant_snapshot, create_assistant, create_set, delete_project,
     delete_set, duplicate_assistant, find_project_by_id, find_project_by_name, find_set_by_id,
-    get_assistants, get_projects, get_sets, update_assistant, update_project, update_set,
+    get_assistants, get_projects, get_sets, load_conversation, update_assistant, update_project,
+    update_set,
 };
 use crate::chat::{
     AgentPlanState, AgentTodoState, Attachment, ChatAssistant, ChatMessage, Conversation,
@@ -75,6 +76,24 @@ pub(crate) async fn chat_get_conversations(
         .list(&app, offset, limit, folder, project_id, set_id)
         .await
         .map_err(crate::chat::repository::repository_error)?;
+    let mut conversations = serde_json::to_value(conversations).map_err(|e| e.to_string())?;
+    if let (Some(queue), Some(items)) = (
+        app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>(),
+        conversations.as_array_mut(),
+    ) {
+        for item in items {
+            if let Some(id) = item["id"].as_str().filter(|id| queue.has_triage(id)) {
+                if let Ok(thread) = load_conversation(&app, id) {
+                    item["triage"] = queue.triage_status(
+                        &thread,
+                        app.state::<AppState>()
+                            .chat_runtime()
+                            .has_active_reply(&thread.id),
+                    );
+                }
+            }
+        }
+    }
     Ok(serde_json::json!({
         "success": true,
         "conversations": conversations,
@@ -212,6 +231,15 @@ pub(crate) async fn chat_get_conversation(
         }
     };
     reconcile_conversation_orphan_tool_segments(&mut conversation);
+    if let Some(queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>() {
+        match queue.mark_viewed(&conversation_id) {
+            Ok(true) => {
+                let _ = app.emit("chat-conversations-changed", ());
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("mark conversation viewed ({conversation_id}): {error}"),
+        }
+    }
     strip_transcripts_for_frontend(&mut conversation);
     Ok(serde_json::json!({
         "success": true,
@@ -595,6 +623,32 @@ pub(crate) async fn create_chat_conversation_internal(
     assistant_id: Option<String>,
     reuse_blank: bool,
 ) -> Result<Conversation, String> {
+    create_chat_conversation_configured(
+        app, state, provider_id, model, folder, project_id, set_id, assistant_id, reuse_blank, None,
+    ).await
+}
+
+pub(crate) struct ConversationLaunch {
+    pub id: String,
+    pub title: String,
+    pub runtime: crate::chat::types::AgentRuntimeConfig,
+    pub cwd: Option<String>,
+    pub worktree: Option<crate::chat::types::ConversationWorktree>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_chat_conversation_configured(
+    app: &AppHandle,
+    state: &AppState,
+    provider_id: Option<String>,
+    model: Option<String>,
+    folder: Option<String>,
+    project_id: Option<String>,
+    set_id: Option<String>,
+    assistant_id: Option<String>,
+    reuse_blank: bool,
+    launch: Option<ConversationLaunch>,
+) -> Result<Conversation, String> {
     let settings = state.settings_read().clone();
     let set_id = set_id.and_then(non_empty_string);
     // 归属互斥：集与项目至多一个。在创建边界强制（防直连 API 同时传两者）——集优先，清掉项目/文件夹。
@@ -670,7 +724,7 @@ pub(crate) async fn create_chat_conversation_internal(
         .or(folder);
     let conversation = {
         let _create_guard = state.chat_runtime().lock_conversation_creation().await;
-        let reusable = if reuse_blank {
+        let reusable = if reuse_blank && launch.is_none() {
             crate::chat::repository::repository(app)
                 .find_reusable_blank(
                     app,
@@ -730,6 +784,13 @@ pub(crate) async fn create_chat_conversation_internal(
             };
 
             conversation.apply_assistant(assistant_snapshot);
+            if let Some(launch) = launch {
+                conversation.id = launch.id;
+                conversation.title = launch.title;
+                conversation.agent_runtime = launch.runtime;
+                conversation.external_cwd = launch.cwd;
+                conversation.worktree = launch.worktree;
+            }
             crate::chat::repository::repository(app)
                 .create(app, conversation)
                 .await

@@ -347,6 +347,7 @@ pub(super) async fn create_thread(
     app: &AppHandle,
     title: &str,
     route: LaunchRoute,
+    admitted_id: Option<&str>,
 ) -> Result<String, String> {
     let agent = nonempty(route.agent.as_deref()).unwrap_or_else(|| "kivio".into());
     let provider_id = nonempty(route.provider_id.as_deref());
@@ -359,37 +360,74 @@ pub(super) async fn create_thread(
             return Err(format!("外部 CLI 代理不可用：{agent}"));
         }
     }
-    let state = app.state::<AppState>();
-    let conversation = crate::chat::commands::catalog::create_chat_conversation_internal(
-        app,
-        state.inner(),
-        provider_id,
-        model.clone(),
-        None,
-        project_id,
-        None,
-        None,
-        false,
-    )
-    .await?;
     let runtime = if agent == "kivio" {
         AgentRuntimeConfig::default()
     } else {
         AgentRuntimeConfig {
             kind: AgentRuntimeKind::External,
             external_agent_id: Some(agent),
-            external_model: model,
+            external_model: model.clone(),
             ..Default::default()
         }
     };
-    crate::external_agents::commands::set_agent_runtime(app, &conversation.id, runtime).await?;
-    repository(app)
-        .mutate(app, &conversation.id, |conversation| {
-            conversation.title = title.into();
-            Ok(())
-        })
-        .await
-        .map_err(repository_error)?;
+    if let Some(id) = admitted_id {
+        if repository(app)
+            .revision(app, id)
+            .await
+            .map_err(repository_error)?
+            .is_some()
+        {
+            let existing = repository(app)
+                .get(app, id)
+                .await
+                .map_err(repository_error)?;
+            if existing.project_id != project_id
+                || existing.worktree.is_some()
+                || provider_id
+                    .as_ref()
+                    .is_some_and(|id| id != &existing.provider_id)
+                || model.as_ref().is_some_and(|name| name != &existing.model)
+                || serde_json::to_value(&existing.agent_runtime)
+                    .map_err(|error| error.to_string())?
+                    != serde_json::to_value(&runtime).map_err(|error| error.to_string())?
+            {
+                return Err("The prepared conversation has changed; its data was preserved".into());
+            }
+            return Ok(existing.id);
+        }
+    }
+    use crate::chat::commands::catalog::{create_chat_conversation_configured, ConversationLaunch};
+    let state = app.state::<AppState>();
+    let conversation = create_chat_conversation_configured(
+        app,
+        state.inner(),
+        provider_id,
+        model,
+        None,
+        project_id,
+        None,
+        None,
+        false,
+        Some(ConversationLaunch {
+            id: admitted_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("conv_{}", uuid::Uuid::new_v4())),
+            title: title.into(),
+            runtime,
+            cwd: None,
+            worktree: None,
+        }),
+    )
+    .await?;
+    if let Some(agent_id) = conversation.agent_runtime.external_agent_id.as_deref() {
+        if let Err(error) = crate::external_agents::provider_profile::persist_selected_model(
+            agent_id,
+            conversation.agent_runtime.external_model.as_deref(),
+            None,
+        ) {
+            eprintln!("[external-agent] 模型落盘失败（{agent_id}）：{error}");
+        }
+    }
     let _ = app.emit(REFRESH_EVENT, ());
     Ok(conversation.id)
 }

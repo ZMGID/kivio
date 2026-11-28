@@ -13,7 +13,7 @@ pub const MAX_INTERVAL_MINUTES: u32 = 525_600;
 
 pub fn validate(rule: &ScheduleRule) -> Result<(), String> {
     match rule {
-        ScheduleRule::Once { .. } => Ok(()),
+        ScheduleRule::Webhook | ScheduleRule::Once { .. } => Ok(()),
         ScheduleRule::Interval { minutes, .. } => {
             if (1..=MAX_INTERVAL_MINUTES).contains(minutes) {
                 Ok(())
@@ -72,6 +72,7 @@ fn next_after_in<Tz: TimeZone>(
     validate(rule)?;
     Ok(match rule {
         ScheduleRule::Once { at } => (*at > after).then_some(*at),
+        ScheduleRule::Webhook => None,
         ScheduleRule::Interval { minutes, anchor_at } => {
             let step = i64::from(*minutes) * 60;
             let anchor = anchor_at.unwrap_or(after + step);

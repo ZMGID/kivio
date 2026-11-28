@@ -192,6 +192,7 @@ pub(crate) async fn send_user_message_when_idle(
         conversation_id,
         content,
         &user_message_id,
+        Vec::new(),
         &send_reservation,
         on_user_message_saved,
         None,
@@ -203,8 +204,23 @@ pub(crate) async fn send_user_message_when_idle(
 pub(crate) async fn send_automation_message_when_idle(
     app: &AppHandle,
     conversation_id: &str,
-    claim: impl FnOnce() -> Result<Option<(String, String)>, String>,
+    claim: impl FnOnce(&str) -> Result<Option<(String, String)>, String>,
     check_target: &(dyn Fn(&str, &Conversation) -> Result<(), String> + Send + Sync),
+) -> Result<Option<(String, AutomationTurnOutcome)>, String> {
+    send_automation_with_inputs(app, conversation_id, claim, check_target, |_| {
+        Ok(Default::default())
+    })
+    .await
+}
+
+pub(crate) async fn send_automation_with_inputs(
+    app: &AppHandle,
+    conversation_id: &str,
+    claim: impl FnOnce(&str) -> Result<Option<(String, String)>, String>,
+    check_target: &(dyn Fn(&str, &Conversation) -> Result<(), String> + Send + Sync),
+    load_inputs: impl FnOnce(
+        &str,
+    ) -> Result<super::super::orchestration::inputs::DeliveryInputs, String>,
 ) -> Result<Option<(String, AutomationTurnOutcome)>, String> {
     let state = app.state::<AppState>();
     let Some((reservation, id, content)) =
@@ -212,20 +228,34 @@ pub(crate) async fn send_automation_message_when_idle(
     else {
         return Ok(None);
     };
-    let outcome = match validate_automation_prompt(&content) {
-        Ok(()) => send_backend_user_message(
+    let outcome = async {
+        validate_automation_prompt(&content)?;
+        let inputs = load_inputs(&id)?;
+        let directory = if inputs.attachments.is_empty() {
+            None
+        } else {
+            Some(tempfile::tempdir().map_err(|e| e.to_string())?)
+        };
+        let paths = directory
+            .as_ref()
+            .map(|dir| inputs.materialize(dir.path()))
+            .transpose()?
+            .unwrap_or_default();
+        let content = inputs.prompt(content);
+        send_backend_user_message(
             app,
             conversation_id,
             content,
             &id,
+            paths,
             &reservation,
             &|| {},
             Some(&|target| check_target(&id, target)),
         )
         .await
-        .and_then(|reply| automation_turn_outcome(&reply, &id)),
-        Err(error) => Err(error),
+        .and_then(|reply| automation_turn_outcome(&reply, &id))
     }
+    .await
     .unwrap_or_else(|error| match error.as_str() {
         "cancelled" => AutomationTurnOutcome::Interrupted,
         _ => AutomationTurnOutcome::Failed(error),
@@ -236,10 +266,10 @@ pub(crate) async fn send_automation_message_when_idle(
 async fn claim_automation_message_when_idle<'a>(
     state: &'a AppState,
     conversation_id: &str,
-    claim: impl FnOnce() -> Result<Option<(String, String)>, String>,
+    claim: impl FnOnce(&str) -> Result<Option<(String, String)>, String>,
 ) -> Result<Option<(ChatSendReservation<'a>, String, String)>, String> {
     let reservation = ChatSendReservation::acquire_when_idle(state, conversation_id).await;
-    Ok(claim()?.map(|(id, text)| (reservation, id, text)))
+    Ok(claim(reservation.id())?.map(|(id, text)| (reservation, id, text)))
 }
 
 async fn send_backend_user_message(
@@ -247,6 +277,7 @@ async fn send_backend_user_message(
     conversation_id: &str,
     content: String,
     user_message_id: &str,
+    attachments: Vec<String>,
     reservation: &ChatSendReservation<'_>,
     on_user_message_saved: &(dyn Fn() + Send + Sync),
     check_target: Option<SendTargetCheck<'_>>,
@@ -256,7 +287,7 @@ async fn send_backend_user_message(
         app.state::<AppState>(),
         conversation_id.to_string(),
         content,
-        Vec::new(),
+        attachments,
         None,
         None,
         None,
@@ -277,7 +308,7 @@ async fn send_backend_user_message(
     }
 }
 
-fn automation_turn_outcome(
+pub(crate) fn automation_turn_outcome(
     outcome: &serde_json::Value,
     user_id: &str,
 ) -> Result<AutomationTurnOutcome, String> {
@@ -729,7 +760,7 @@ mod automation_send_tests {
         let conversation_id = "queued-thread";
         let busy = ChatSendReservation::try_acquire(&state, conversation_id).unwrap();
         let head = std::sync::Mutex::new(("first".to_string(), "old head".to_string()));
-        let waiting = claim_automation_message_when_idle(&state, conversation_id, || {
+        let waiting = claim_automation_message_when_idle(&state, conversation_id, |_| {
             Ok(Some(head.lock().unwrap().clone()))
         });
         tokio::pin!(waiting);
@@ -993,6 +1024,34 @@ async fn send_reserved(
     // Keep the user's command and task verbatim. Skill instructions are resolved
     // in reply preparation, so send, retry and edit all use the same path.
 
+    let queue = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>();
+    let mut context_transfer = None;
+    if let Some(queue) = queue.as_ref() {
+        if let Some(transfer) = queue
+            .transfers(&conversation_id)
+            .into_iter()
+            .find(|t| t.target == conversation_id && t.delivered_to.is_none())
+        {
+            let name = transfer.filename();
+            if let Some(previous) = conversation.messages.iter().find(|m| {
+                m.attachments
+                    .iter()
+                    .any(|a| a.name == name && a.content.as_deref() == Some(&transfer.text))
+            }) {
+                queue.consume_transfer(&transfer.id, &previous.id)?;
+            } else if transfer.target_scope
+                == crate::chat::orchestration::credential_stamp(&app, &conversation)?
+            {
+                text_attachments.push(TextAttachmentInput {
+                    name,
+                    content: transfer.text.clone(),
+                });
+                context_transfer = Some(transfer);
+            } else {
+                queue.consume_transfer(&transfer.id, "scope_changed")?;
+            }
+        }
+    }
     let mut message_attachments = save_message_attachments(&app, &conversation_id, attachments)?;
     // 虚拟文本附件（memory:// 标记、不落盘）：持久化附件记录（含正文，随对话消息保存，
     // 不生成独立磁盘文件），使回复完成后已发送消息的气泡仍能展示并可点击查看内容。
@@ -1091,7 +1150,13 @@ async fn send_reserved(
             let waiting_goal_guard = waiting_goal_guard.clone();
             let selected_plan = selected_plan.clone();
             let plan_message_id = plan_message_id.clone();
+            let transfer_scope = context_transfer.as_ref().map(|t|t.target_scope.clone());
             move |latest| {
+                if let Some(expected)=transfer_scope.as_deref() {
+                    if crate::chat::orchestration::credential_stamp(&app,latest)? != expected {
+                        return Err("The context transfer destination changed".into());
+                    }
+                }
                 if let Some(check) = check_target {
                     check(latest)?;
                 }
@@ -1161,6 +1226,14 @@ async fn send_reserved(
         }
         Err(error) => return Err(crate::chat::repository::repository_error(error)),
     };
+    if let (Some(queue), Some(transfer)) = (queue, context_transfer) {
+        if let Err(error) = queue.consume_transfer(&transfer.id, &user_message.id) {
+            eprintln!(
+                "Cannot acknowledge context transfer {}: {error}",
+                transfer.id
+            );
+        }
+    }
     if let Some(message) = conversation.messages.last().filter(|m| {
         m.turn_model
             .as_ref()

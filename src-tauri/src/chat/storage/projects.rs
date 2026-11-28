@@ -130,6 +130,7 @@ pub fn create_project(app: &AppHandle, project: ChatProject) -> Result<ChatProje
 
 pub(crate) enum ProjectRoot<'a> {
     Existing,
+    UniqueExisting,
     NewFolder,
     Cloned(&'a Path),
 }
@@ -160,7 +161,9 @@ pub(crate) fn register_project(
         return Err("项目名称已存在".into());
     }
     project.root_path = match root {
-        ProjectRoot::Existing => normalize_project_root_path(project.root_path)?,
+        ProjectRoot::Existing | ProjectRoot::UniqueExisting => {
+            normalize_project_root_path(project.root_path)?
+        }
         ProjectRoot::NewFolder | ProjectRoot::Cloned(_) => {
             validate_folder_name(&project.name)?;
             let raw = project
@@ -193,6 +196,17 @@ pub(crate) fn register_project(
             )
         }
     };
+    if matches!(root, ProjectRoot::UniqueExisting)
+        && project.root_path.as_deref().is_some_and(|root| {
+            index.projects.iter().any(|item| {
+                item.root_path
+                    .as_deref()
+                    .is_some_and(|existing| paths_equal(existing, root))
+            })
+        })
+    {
+        return Err("This workspace is already registered as a project".into());
+    }
     index.projects.insert(0, project.clone());
     if let Err(err) = write_project_index(index_path, &index) {
         if let Some(path) = &project.root_path {
@@ -203,7 +217,7 @@ pub(crate) fn register_project(
                 ProjectRoot::Cloned(_) => {
                     return Err(format!("项目登记失败，已克隆的文件保存在 {path}：{err}"))
                 }
-                ProjectRoot::Existing => {}
+                ProjectRoot::Existing | ProjectRoot::UniqueExisting => {}
             }
         }
         return Err(err);

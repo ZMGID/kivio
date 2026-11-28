@@ -52,6 +52,13 @@ function toolIndex(...calls: ToolCallRecord[]): ReadonlyMap<string, ToolCallReco
   return new Map(calls.map(call => [call.id, call]))
 }
 
+it('shows the Kivio mid-turn message as Markdown', () => {
+  render(<ToolCallBlock toolCall={buildToolCall({ serverId: 'Kivio-server', toolName: 'send_to_user',
+    structuredContent: { kivioMessage: '**Draft before confirmation**' } })} />)
+  expect(screen.getByText('Draft before confirmation')).toBeVisible()
+  expect(screen.queryByText('**Draft before confirmation**')).toBeNull()
+})
+
 describe('file tool icons', () => {
   it.each([
     ['read_file', 'main.py', 'python'],

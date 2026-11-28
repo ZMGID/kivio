@@ -97,8 +97,12 @@ impl<'a> ChatSendReservation<'a> {
         self.interruption_epoch
     }
 
+    pub(super) fn id(&self) -> &str {
+        &self.run_id
+    }
+
     /// Queued variant: waits while the conversation is replying, then reserves.
-    pub(super) async fn acquire_when_idle(state: &'a AppState, conversation_id: &str) -> Self {
+    pub(crate) async fn acquire_when_idle(state: &'a AppState, conversation_id: &str) -> Self {
         let run_id = format!("chat-send-reservation-{}", Uuid::new_v4());
         let interruption_epoch = state
             .chat_runtime()
@@ -141,7 +145,7 @@ impl<'a> ChatReplyGuard<'a> {
     ) -> Option<Self> {
         if !state
             .chat_runtime()
-            .try_begin_reply(conversation_id, run_id)
+            .try_register_reply(conversation_id, run_id, Some(generation))
         {
             return None;
         }

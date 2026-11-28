@@ -260,7 +260,7 @@ impl ScheduledTasks {
                 .ok_or("定时任务不存在")?;
             if enabled && !task.enabled {
                 let next = rule::next_after(&task.schedule, now)?;
-                if next.is_none() {
+                if next.is_none() && task.schedule != ScheduleRule::Webhook {
                     return Err("计划时间已过，请编辑任务选择新的时间".into());
                 }
                 task.status = TaskStatus::Active;
@@ -407,7 +407,7 @@ impl ScheduledTasks {
             .iter_mut()
             .find(|latest| latest.id == task.id)
             .ok_or("定时任务不存在")?;
-        if !same_execution(latest, task) || (trigger == RunTrigger::Schedule && !latest.enabled) {
+        if !same_execution(latest, task) || (trigger != RunTrigger::Manual && !latest.enabled) {
             return Err(CANCELLED_REASON.into());
         }
         let mut active = self.lock_active();
@@ -601,7 +601,7 @@ fn validate_input(input: &ScheduledTaskInput, now: i64) -> Result<ValidInput, St
     let schedule = normalize_schedule(input.schedule.clone(), now)?;
     let enabled = input.enabled.unwrap_or(true);
     let next_run_at = rule::next_after(&schedule, now)?;
-    if next_run_at.is_none() && enabled {
+    if next_run_at.is_none() && enabled && schedule != ScheduleRule::Webhook {
         return Err("计划时间已过，请选择将来的时间".into());
     }
     Ok(ValidInput {

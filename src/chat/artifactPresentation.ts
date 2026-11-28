@@ -51,6 +51,14 @@ export interface HtmlRenderReference {
   height: number
 }
 
+export function messageFromKivioTool(tool: ToolCallRecord): string | undefined {
+  if ((tool.server_id ?? tool.serverId) !== 'Kivio-server') return
+  const output = tool.structured_content ?? tool.structuredContent
+  if (output && typeof output === 'object' && 'kivioMessage' in output && typeof output.kivioMessage === 'string') {
+    return output.kivioMessage
+  }
+}
+
 export function htmlRenderReferenceFromToolCall(toolCall: ToolCallRecord): HtmlRenderReference | null {
   if (normalizeToolCallStatus(toolCall.status) !== 'completed') return null
   const structured = toolCall.structured_content ?? toolCall.structuredContent

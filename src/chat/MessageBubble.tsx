@@ -25,7 +25,7 @@ import { HtmlFrame } from './HtmlFrame'
 import { GeneratedFileArtifacts } from './GeneratedFileArtifacts'
 import { MarkdownStreamingContext } from './markdownStreaming'
 import { LiveRevealContext } from './streamReveal'
-import { artifactId, artifactPresentationFromToolCall, htmlRenderReferenceFromToolCall, isPresentationToolCall, isVisiblePresentation } from './artifactPresentation'
+import { artifactId, artifactPresentationFromToolCall, htmlRenderReferenceFromToolCall, isPresentationToolCall, isVisiblePresentation, messageFromKivioTool } from './artifactPresentation'
 import { referencedArtifactIds } from './artifactReferences'
 import { hasAgentPlanText } from './agentPlan'
 import { artifactDataUrl, isImageArtifact } from './artifacts'
@@ -766,7 +766,7 @@ function renderProcessSegments({
     return !isAskUserToolName(toolRecordRawName(tool))
       && !hasAskUserStructuredContent(tool.structured_content ?? tool.structuredContent)
       && !tool.requires_confirmation && !tool.requiresConfirmation
-      && !isPresentationToolCall(tool)
+      && !isPresentationToolCall(tool) && !messageFromKivioTool(tool)
       && !lifecycleSubagentProvider(tool)
       && !(tool.source === 'external_cli' && canonicalToolName(tool) === 'agent')
       && !isNativeTaskToolCall(tool)
@@ -1101,7 +1101,7 @@ function TimelineSegments({
       (segment, afterReply) => {
         const tool = toolCallById.get(segmentToolCallId(segment))
         if (!tool) return
-        if (isVisiblePresentation(tool) || isUserInjectedToolCall(tool)
+        if (messageFromKivioTool(tool) || isVisiblePresentation(tool) || isUserInjectedToolCall(tool)
           || isAwaitingAskUser(tool) || isPendingPermissionTool(tool)) return 'presentation'
         if (afterReply && tool.status) {
           const status = normalizeToolCallStatus(tool.status)

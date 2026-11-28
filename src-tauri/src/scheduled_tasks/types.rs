@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ScheduleRule {
+    Webhook,
     /// Fire once at a unix timestamp (seconds).
     Once {
         at: i64,
@@ -134,6 +135,7 @@ pub struct ScheduledTaskInput {
 pub enum RunTrigger {
     Schedule,
     Manual,
+    Webhook,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

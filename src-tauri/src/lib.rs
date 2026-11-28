@@ -451,6 +451,7 @@ pub fn run() {
             crate::scheduled_tasks::spawn_scheduler(app.handle().clone());
             if let Some(queue) = app.try_state::<chat::orchestration_queue::OrchestrationQueue>() {
                 queue.resume(app.handle());
+                app.state::<app_mcp::KivioServer>().resume_developer(app.handle());
             }
             if let Err(err) = setup_tray(&app.handle()) {
                 eprintln!("Failed to setup tray: {err}");
@@ -656,6 +657,7 @@ pub fn run() {
             chat::popout::chat_list_conversation_popouts,
             // Chat 模块命令
             chat::commands::catalog::chat_get_conversations,
+            app_mcp::peers::kivio_peer_settings,
             chat::commands::interaction::chat_list_background_tasks,
             chat::commands::interaction::chat_clear_finished_background_tasks,
             chat::commands::interaction::chat_stop_external_background_task,
@@ -934,6 +936,7 @@ pub fn run() {
             dock::pull_requests::dock_pr_detail,
             dock::pull_requests::dock_pr_checkout,
             dock::pull_requests::dock_pr_create,
+            app_mcp::device::dock_device_control,
             dock::watch::dock_workspace_watch_set,
             dock::terminal::dock_terminal_create,
             dock::terminal::dock_terminal_write,

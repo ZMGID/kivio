@@ -13,10 +13,10 @@ pub(super) fn discovery_definitions() -> [Value; 2] {
     [
         json!({
             "name": TOOL_SEARCH,
-            "description": "Find Kivio tools by name or keyword. For agent delegation, look up kivio_thread_list and delegate_task. Search for html_preview to preview HTML. Call the selected tool with tool_call.",
+            "description": "Find available Kivio tools. Use names_only with an empty query to list names cheaply, then search by name for parameters. For agent delegation look up delegate_task. Run deferred tools with tool_call.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"query": {"type": "string", "maxLength": MAX_QUERY_LENGTH}},
+                "properties": {"query": {"type": "string", "maxLength": MAX_QUERY_LENGTH},"names_only":{"type":"boolean","default":false}},
                 "required": ["query"],
             },
         }),
@@ -40,6 +40,7 @@ pub(super) struct ToolCatalog {
 
 #[derive(Clone, Copy)]
 pub(super) enum CatalogCall<'a> {
+    Names(&'a str),
     Search(&'a str),
     Invoke { name: &'a str, arguments: &'a Value },
 }
@@ -102,7 +103,11 @@ impl ToolCatalog {
                         query.chars().take(MAX_QUERY_LENGTH + 1).count() <= MAX_QUERY_LENGTH
                     })
                     .ok_or("Invalid tool_search query")?;
-                Ok(CatalogCall::Search(query.trim()))
+                match arguments.get("names_only") {
+                    None | Some(Value::Bool(false)) => Ok(CatalogCall::Search(query.trim())),
+                    Some(Value::Bool(true)) => Ok(CatalogCall::Names(query.trim())),
+                    _ => Err("names_only must be a boolean"),
+                }
             }
             TOOL_CALL => {
                 let name = arguments["name"].as_str().ok_or("Invalid tool_call name")?;
@@ -161,6 +166,27 @@ impl ToolCatalog {
             structured: Some(structured),
             image_png_base64: None,
         }
+    }
+
+    pub(super) fn names(&self, query: &str) -> ToolOutput {
+        let query = query.to_lowercase();
+        let mut names = self
+            .deferred
+            .iter()
+            .filter_map(|tool| {
+                let name = tool["name"].as_str()?;
+                let description = tool["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase();
+                query
+                    .split_whitespace()
+                    .all(|term| name.contains(term) || description.contains(term))
+                    .then_some(name)
+            })
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        json!({"names":names}).into()
     }
 }
 

@@ -1,4 +1,5 @@
 export type ScheduleRule =
+  | { kind: 'webhook' }
   | { kind: 'once'; at: number }
   | { kind: 'interval'; minutes: number; anchorAt?: number | null }
   | { kind: 'daily'; hour: number; minute: number }
@@ -43,7 +44,7 @@ export interface ScheduledTaskInput {
 export interface ScheduledTaskRun {
   id: string
   taskId: string
-  trigger: 'schedule' | 'manual'
+  trigger: 'schedule' | 'manual' | 'webhook'
   scheduledAt: number | null
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'interrupted'
   conversationId: string | null

@@ -65,6 +65,10 @@ fn kivio_mcp_servers(
         })]);
     }
     let executable = std::env::current_exe().map_err(|e| format!("Find MCP bridge: {e}"))?;
+    #[cfg(test)]
+    let executable = std::env::var_os("KIVIO_TEST_MCP_BRIDGE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or(executable);
     let command = executable
         .to_str()
         .ok_or("MCP bridge executable path is not valid UTF-8")?;

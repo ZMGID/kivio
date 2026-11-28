@@ -110,4 +110,9 @@ describe('buildToolApprovalActions', () => {
     expect(p.resolve).toHaveBeenCalledWith(true)
     expect(p.persistSandbox).not.toHaveBeenCalled()
   })
+
+  it('offers a single approval for a one-time external operation', () => {
+    const actions = buildToolApprovalActions({ ...payload('create_pull_request'), sensitivity: 'once' }, false, ports())
+    expect(actions.map(({ label }) => label)).toEqual(['拒绝', '允许一次'])
+  })
 })

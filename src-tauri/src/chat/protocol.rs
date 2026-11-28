@@ -1075,6 +1075,7 @@ pub struct ChatProtocolSubscriber {
 #[derive(Default)]
 pub(crate) struct ChatProtocolState {
     hub: Mutex<ChatProtocolHub>,
+    wait_changed: tokio::sync::Notify,
     subscribers: Mutex<HashMap<String, ChatProtocolSubscriber>>,
 }
 
@@ -1097,6 +1098,52 @@ impl ChatProtocolState {
         });
         let run_id = &runs.next()?.snapshot.run_id;
         runs.next().is_none().then(|| run_id.clone())
+    }
+
+    pub(crate) fn run_status(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+    ) -> Option<(ChatRunStatus, String)> {
+        let hub = self.hub();
+        let snapshot = &hub.runs.get(run_id)?.snapshot;
+        (snapshot.conversation_id == conversation_id)
+            .then(|| (snapshot.status.clone(), snapshot.message_id.clone()))
+    }
+
+    pub(crate) async fn wait_for_human_input(&self, thread: &str) {
+        loop {
+            let changed = self.wait_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.hub().runs.values().any(|r| {
+                r.snapshot.conversation_id == thread
+                    && r.snapshot.status == ChatRunStatus::Running
+                    && !r.snapshot.pending_interactions.is_empty()
+            }) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) async fn wait_run(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+    ) -> Result<(ChatRunStatus, String), String> {
+        loop {
+            let done = self.wait_changed.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            let result = self
+                .run_status(conversation_id, run_id)
+                .ok_or("The run is not retained in this thread")?;
+            if result.0 != ChatRunStatus::Running {
+                return Ok(result);
+            }
+            done.await;
+        }
     }
 
     pub(crate) fn running_snapshot(
@@ -2470,6 +2517,13 @@ fn schedule_delta_flush<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str) {
 
 pub fn emit_run_event<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str, event: ChatRunEvent) {
     let state = app.state::<AppState>();
+    let wait_changed = event.is_terminal()
+        || matches!(
+            event,
+            ChatRunEvent::SessionConsentRequested
+                | ChatRunEvent::ToolApprovalRequested { .. }
+                | ChatRunEvent::UserPromptRequested { .. }
+        );
     let mut schedule = false;
     {
         // emit 留在锁内：入库（拿 seq）与发出必须是同一个临界区，否则与
@@ -2504,6 +2558,9 @@ pub fn emit_run_event<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str, event
     }
     if schedule {
         schedule_delta_flush(app, run_id);
+    }
+    if wait_changed {
+        state.chat_protocol().wait_changed.notify_waiters();
     }
 }
 

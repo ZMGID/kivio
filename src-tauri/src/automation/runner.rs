@@ -51,7 +51,56 @@ fn enqueue_mode(
     input: Option<NodeOutput>,
     single_node_id: Option<String>,
 ) -> Result<AutomationRunStarted, String> {
-    let automation = storage::get(&app, &id)?;
+    let mut automation = storage::get(&app, &id)?;
+    automation.id = id;
+    enqueue_graph(
+        app,
+        automation,
+        origin,
+        until_node_id,
+        input,
+        single_node_id,
+        Uuid::new_v4().to_string(),
+        Vec::new(),
+    )
+}
+
+pub(super) fn enqueue_workflow(
+    app: AppHandle,
+    automation: Automation,
+    run_id: String,
+    input: NodeOutput,
+    completed: Vec<AutomationRunNode>,
+) -> Result<AutomationRunStarted, String> {
+    if completed
+        .iter()
+        .any(|checkpoint| checkpoint.result.is_none())
+    {
+        return Err("A completed workflow step has no durable result to resume from".into());
+    }
+    enqueue_graph(
+        app,
+        automation,
+        RunOrigin::Agent,
+        None,
+        Some(input),
+        None,
+        run_id,
+        completed,
+    )
+}
+
+fn enqueue_graph(
+    app: AppHandle,
+    automation: Automation,
+    origin: RunOrigin,
+    until_node_id: Option<String>,
+    input: Option<NodeOutput>,
+    single_node_id: Option<String>,
+    run_id: String,
+    completed: Vec<AutomationRunNode>,
+) -> Result<AutomationRunStarted, String> {
+    let id = automation.id.clone();
     if single_node_id.is_none() {
         super::validate::ensure_runnable(&automation)?;
     }
@@ -62,7 +111,6 @@ fn enqueue_mode(
     if automation.nodes.is_empty() {
         return Err("automation has no nodes".to_string());
     }
-    let run_id = Uuid::new_v4().to_string();
     application::begin_run(&app, &id, &run_id)?;
 
     let mut record = AutomationRun {
@@ -77,7 +125,7 @@ fn enqueue_mode(
         started_at: now_iso(),
         finished_at: None,
         error: None,
-        nodes: Vec::new(),
+        nodes: completed,
     };
     let cleanup = RunCleanup {
         app: app.clone(),
@@ -219,6 +267,7 @@ async fn execute_graph(
     let mut queue = VecDeque::from([(trigger.id.clone(), incoming.clone())]);
     let mut visited = HashSet::new();
     let mut hit_until = until_node_id.is_none();
+    let recovered = record.nodes.len();
 
     while let Some((current_id, prev)) = queue.pop_front() {
         if !visited.insert(current_id.clone()) {
@@ -231,57 +280,75 @@ async fn execute_graph(
             return finish_run(app, record, "error", Some("missing node".into()));
         };
 
-        record.nodes.push(AutomationRunNode {
-            node_id: node.id.clone(),
-            node_type: node.node_type.clone(),
-            status: "running".into(),
-            input: snapshot(&prev),
-            result: None,
-            output: None,
-            error: None,
-        });
-        let node_index = record.nodes.len() - 1;
-        let _ = history::write_run(app, record);
-        events::node_started(app, &automation.id, run_id, &node.id);
-        let result = execute_node(app, &automation, run_id, node, &prev, origin).await;
-        let handle_hint = match result {
-            Ok((mut output, next_handle)) => {
-                record.nodes[node_index] = success_node_record(
-                    &node.id,
-                    &node.node_type,
-                    node_disabled(&node.data),
-                    &prev,
-                    &mut output,
-                );
-                let preview = record.nodes[node_index].output.clone();
-                let status = record.nodes[node_index].status.as_str();
-                let _ = history::write_run(app, record);
-                events::node_finished(app, &automation.id, run_id, &node.id, status, preview, None);
-                incoming = output;
-                next_handle
+        let handle_hint = if visited.len() <= recovered {
+            match restore_checkpoint(node, &record.nodes[visited.len() - 1]) {
+                Ok((output, handle)) => {
+                    incoming = output;
+                    handle
+                }
+                Err(error) => return finish_run(app, record, "error", Some(error)),
             }
-            Err(err) => {
-                let cancelled = err == "cancelled" || is_cancelled(app, run_id);
-                let status = if cancelled { "cancelled" } else { "error" };
-                record.nodes[node_index] = AutomationRunNode {
-                    node_id: node.id.clone(),
-                    node_type: node.node_type.clone(),
-                    status: status.into(),
-                    input: snapshot(&prev),
-                    result: None,
-                    output: None,
-                    error: Some(err.clone()),
-                };
-                events::node_finished(
-                    app,
-                    &automation.id,
-                    run_id,
-                    &node.id,
-                    status,
-                    None,
-                    Some(err.clone()),
-                );
-                return finish_run(app, record, status, Some(err));
+        } else {
+            record.nodes.push(AutomationRunNode {
+                node_id: node.id.clone(),
+                node_type: node.node_type.clone(),
+                status: "running".into(),
+                input: snapshot(&prev),
+                result: None,
+                output: None,
+                error: None,
+            });
+            let node_index = record.nodes.len() - 1;
+            let _ = history::write_run(app, record);
+            events::node_started(app, &automation.id, run_id, &node.id);
+            let result = execute_node(app, &automation, run_id, node, &prev, origin).await;
+            match result {
+                Ok((mut output, next_handle)) => {
+                    record.nodes[node_index] = success_node_record(
+                        &node.id,
+                        &node.node_type,
+                        node_disabled(&node.data),
+                        &prev,
+                        &mut output,
+                    );
+                    let preview = record.nodes[node_index].output.clone();
+                    let status = record.nodes[node_index].status.as_str();
+                    let _ = history::write_run(app, record);
+                    events::node_finished(
+                        app,
+                        &automation.id,
+                        run_id,
+                        &node.id,
+                        status,
+                        preview,
+                        None,
+                    );
+                    incoming = output;
+                    next_handle
+                }
+                Err(err) => {
+                    let cancelled = err == "cancelled" || is_cancelled(app, run_id);
+                    let status = if cancelled { "cancelled" } else { "error" };
+                    record.nodes[node_index] = AutomationRunNode {
+                        node_id: node.id.clone(),
+                        node_type: node.node_type.clone(),
+                        status: status.into(),
+                        input: snapshot(&prev),
+                        result: None,
+                        output: None,
+                        error: Some(err.clone()),
+                    };
+                    events::node_finished(
+                        app,
+                        &automation.id,
+                        run_id,
+                        &node.id,
+                        status,
+                        None,
+                        Some(err.clone()),
+                    );
+                    return finish_run(app, record, status, Some(err));
+                }
             }
         };
 
@@ -299,6 +366,14 @@ async fn execute_graph(
         }
     }
 
+    if visited.len() < recovered {
+        return finish_run(
+            app,
+            record,
+            "error",
+            Some("Workflow history does not match the saved graph".into()),
+        );
+    }
     if !hit_until {
         return finish_run(
             app,
@@ -309,6 +384,37 @@ async fn execute_graph(
     }
 
     finish_run(app, record, "success", None)
+}
+
+fn restore_checkpoint(
+    node: &FlowNode,
+    checkpoint: &AutomationRunNode,
+) -> Result<(NodeOutput, Option<String>), String> {
+    if checkpoint.node_id != node.id || checkpoint.node_type != node.node_type {
+        return Err("Workflow history does not match the saved graph".into());
+    }
+    let output = checkpoint
+        .result
+        .clone()
+        .ok_or("The workflow step has no stored result")?;
+    let handle = match node.node_type.as_str() {
+        "logic.if" if checkpoint.status == "skipped" => Some("true".to_owned()),
+        "logic.switch" if checkpoint.status == "skipped" => Some("default".to_owned()),
+        "logic.if" => Some(
+            output.json["result"]
+                .as_bool()
+                .ok_or("The workflow decision has no stored result")?
+                .to_string(),
+        ),
+        "logic.switch" => Some(
+            output.json["result"]
+                .as_str()
+                .ok_or("The workflow selection has no stored result")?
+                .to_owned(),
+        ),
+        _ => None,
+    };
+    Ok((output, handle))
 }
 
 pub(super) fn success_node_record(
@@ -1081,6 +1187,27 @@ pub(crate) fn clip_bytes(text: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_recovery_uses_the_recorded_branch_and_output() {
+        let node: FlowNode = serde_json::from_value(json!({
+            "id":"choose","type":"logic.if","data":{"if":{"op":"equals","value":"changed"}},
+        }))
+        .unwrap();
+        let output = NodeOutput::with_json("true", json!({"result":true}));
+        let checkpoint = AutomationRunNode {
+            node_id: "choose".into(),
+            node_type: "logic.if".into(),
+            status: "success".into(),
+            input: None,
+            result: Some(output),
+            output: None,
+            error: None,
+        };
+        let (restored, branch) = restore_checkpoint(&node, &checkpoint).unwrap();
+        assert_eq!(branch.as_deref(), Some("true"));
+        assert_eq!(restored.json["result"], true);
+    }
     use crate::automation::types::{FlowEdge, Vec2, Viewport, SCHEMA_VERSION};
 
     async fn streaming_server(body: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
