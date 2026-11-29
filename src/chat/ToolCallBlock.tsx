@@ -13,7 +13,7 @@ import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment
 import { normalizeToolCallStatus } from './toolStatus'
 import { formatToolResultPreview } from './toolResultPreview'
 import { hasAskUserStructuredContent, isAskUserToolName } from './askUserTools'
-import { canonicalToolName, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, summarizeToolGroup, toolCallDiffStats, toolRecordRawName, toolRecordId } from './segments'
+import { antigravitySchedule, canonicalToolName, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, summarizeToolGroup, toolCallDiffStats, toolRecordRawName, toolRecordId } from './segments'
 import { requestDockDiffPreview, requestDockPreview } from './dock/dockPreview'
 import { DiffView } from './dock/DiffView'
 import { knowledgeSearchHits, type KbHitView } from './knowledgeBaseHits'
@@ -141,6 +141,7 @@ function toolPathArgument(args: Record<string, unknown> | null): string {
 }
 
 function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?: number; strokeWidth?: number; className?: string }> {
+  if (antigravitySchedule(toolCall)) return Clock
   const raw = toolRawName(toolCall)
   switch (raw) {
     case 'bash':
@@ -1242,6 +1243,7 @@ function getDuration(toolCall: ToolCallRecord): number | undefined {
 }
 
 function getToolName(t: I18n, toolCall: ToolCallRecord): string {
+  if (antigravitySchedule(toolCall)) return t.chatNativeSchedule
   const raw = toolActionName(toolCall) || 'Tool'
   const kivio = kivioMcpInvocation(toolCall)
   if (kivio && !['web_search', 'web_fetch', 'knowledge_search', 'mixer_generate_image'].includes(raw)) {
@@ -1412,6 +1414,11 @@ function formatReadFilePreview(t: I18n, view: ReadFileView): string {
 /** 折叠行的「目标」：以输入参数为主（文件名 / 命令 / pattern / url），不含动词、不含结果。
  *  Cursor 风格 —— 行内只呈现「动词 + 目标」，其余细节（结果、diff、错误）放展开区。 */
 function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
+  const schedule = antigravitySchedule(toolCall)
+  if (schedule) {
+    const delay = schedule.seconds === undefined ? '' : fill(t.chatNativeScheduleDelay, 'n', schedule.seconds)
+    return [delay, compactText(schedule.prompt, 120)].filter(Boolean).join(' · ')
+  }
   const raw = toolActionName(toolCall)
   const kivio = kivioMcpInvocation(toolCall)
   if (kivio && !['web_search', 'web_fetch', 'knowledge_search', 'mixer_generate_image'].includes(raw)) {
@@ -1533,6 +1540,8 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
 }
 
 function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
+  const schedule = antigravitySchedule(toolCall)
+  if (schedule) return schedule.prompt
   if (isKivioToolDraft(toolCall)) return ''
   const rawName = toolRawName(toolCall)
   const args = parsedArguments(toolCall)

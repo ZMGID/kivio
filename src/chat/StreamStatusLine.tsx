@@ -3,11 +3,11 @@ import { KivioBlob, type BlobMood } from './KivioBlob'
 import { getCoarse, getSnapshot } from './streamingStore'
 import { resolveBlobMood } from './kivioBlobSim'
 import { isAskUserToolName } from './askUserTools'
-import { isNativeWaitToolCall } from './segments'
+import { antigravitySchedule, isNativeWaitToolCall } from './segments'
 import { useStatusQuip } from './blobQuips'
 import { useConversationTransition } from './conversationTransitionStore'
 import { IrcStatus } from './IrcStatus'
-import type { Lang } from '../components/i18n'
+import { i18n, type Lang } from '../components/i18n'
 import type { ChatRetryStatusPayload } from '../generated/chatProtocol'
 
 export const StreamStatusLogo = memo(function StreamStatusLogo({
@@ -84,6 +84,7 @@ interface LiveStats {
   tokens: number
   running: number
   waitingForJobs: boolean
+  waitingForWake: boolean
   statusNote: string | null
   retryStatus: ChatRetryStatusPayload | null
   now: number
@@ -122,11 +123,13 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
       }
       const snapshot = getSnapshot()
       const runningTools = snapshot.toolCalls.filter(tool => tool.status === 'running')
+      const scheduledWakes = runningTools.filter(antigravitySchedule).length
       setStats({
         elapsedMs: snapshot.startedAt != null ? now - snapshot.startedAt : 0,
         tokens: estimateTokens(snapshot.content) + estimateTokens(snapshot.reasoning),
-        running: runningTools.filter(tool => !isNativeWaitToolCall(tool)).length,
+        running: runningTools.filter(tool => !isNativeWaitToolCall(tool)).length - scheduledWakes,
         waitingForJobs: runningTools.some(isNativeWaitToolCall),
+        waitingForWake: scheduledWakes > 0,
         statusNote: snapshot.statusNote,
         retryStatus: snapshot.retryStatus,
         now,
@@ -155,9 +158,10 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
       const seconds = Math.max(0, Math.ceil((retry.retryAtMs - stats.now) / 1000))
       parts.push(`${retry.reason} · retry ${retry.attempt}/${retry.maxRetries} · ${seconds > 0 ? `in ${seconds}s` : 'Retrying…'}`)
     } else if (stats.statusNote) parts.push(stats.statusNote)
+    else if (stats.waitingForWake) parts.push(i18n[lang].chatWaitingForScheduledWake)
   }
   // 后端的状态一行字优先，墨团别抢话。
-  const showQuip = quip && !waitingInBackground && !stats?.statusNote && !stats?.retryStatus && !stats?.waitingForJobs
+  const showQuip = quip && !waitingInBackground && !stats?.statusNote && !stats?.retryStatus && !stats?.waitingForJobs && !stats?.waitingForWake
 
   return (
     <div
@@ -165,7 +169,7 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
     >
       {/* 贴行底：状态说明换成多行时墨墨不随行高居中而上下移动（生成中它固定在底部槽位）。 */}
       <span className="flex self-end">
-        <StreamStatusLogo mood={waitingInBackground ? 'wait' : mood} paused={loading} />
+        <StreamStatusLogo mood={waitingInBackground || (active && stats?.waitingForWake && stats.running === 0) ? 'wait' : mood} paused={loading} />
       </span>
       {(waitingInBackground || (active && stats?.waitingForJobs)) && (
         <span className="sr-only" role="status">

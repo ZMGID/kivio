@@ -3,6 +3,53 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-timeline.html'
 const viewport = '.chat-scroll-viewport'
 
+test('shows Antigravity scheduled wakes as waiting and keeps the prompt readable', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await open(page)
+  const prompt = '检查 Kivio Dev 是否编译完成。'
+  const name = 'Run schedule'
+  const input = { DurationSeconds: 90, Prompt: prompt }
+  const argumentsPreview = JSON.stringify({ title: name, rawInput: input, args: input })
+  await page.evaluate(tool => chatTimeline.beginTool(tool), { name, argumentsPreview })
+
+  const waiting = page.getByRole('button', { name: 'Waiting for scheduled wake', exact: true })
+  await expect(waiting).toBeInViewport()
+  await expect(page.getByText('In 90s', { exact: false })).toBeInViewport()
+  await expect(page.getByText('DurationSeconds', { exact: false })).toHaveCount(0)
+  await page.locator('[data-tool-call-cluster] > button').click()
+  await page.getByRole('button', { name: /Scheduled wake In 90s/ }).click()
+  await expect(page.getByText(prompt, { exact: true })).toBeVisible()
+
+  await page.evaluate(() => chatTimeline.updateTool({ status: 'success' }))
+  await expect(waiting).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Working' })).toBeVisible()
+})
+
+test('reopens a stopped Antigravity timer without showing it as running', async ({ page }) => {
+  await open(page)
+  await page.evaluate(() => chatTimeline.showConversation({
+    id: 'alpha', title: 'Reopened', created_at: 1, updated_at: 2, messages: [
+      { id: 'question', role: 'user', timestamp: 1, content: 'Check the build later.' },
+      { id: 'stopped', role: 'assistant', timestamp: 2, content: 'Timer set.',
+        stream_outcome: 'cancelled', run_duration_ms: 22000,
+        tool_calls: [{ id: 'timer', name: 'Run schedule', source: 'external_cli', status: 'running',
+          arguments: JSON.stringify({ rawInput: { DurationSeconds: 60, Prompt: 'Check the build.' } }) }],
+        segments: [
+          { id: 'timer-segment', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'timer' },
+          { id: 'answer', kind: 'text', phase: 'answer', order: 1, text: 'Timer set.' },
+        ] },
+    ],
+  }))
+  const work = page.getByRole('button', { name: /Worked for 22s/ })
+  await expect(work).toBeVisible()
+  if (await work.getAttribute('aria-expanded') === 'false') await work.click()
+  const activity = page.locator('[data-tool-call-cluster] > button')
+  if (await activity.getAttribute('aria-expanded') === 'false') await activity.click()
+  const timer = page.getByRole('button', { name: /Scheduled wake In 60s/ })
+  await expect(timer.locator('svg.lucide-circle-x')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Waiting for scheduled wake', exact: true })).toHaveCount(0)
+})
+
 test('shows an agent message once during delivery and after reopening its turn', async ({ page }) => {
   await open(page)
   const name = 'mcp__Kivio-server__tool_call'

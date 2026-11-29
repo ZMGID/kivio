@@ -2,6 +2,12 @@ import { createContext, useContext } from 'react'
 
 export type Lang = 'zh' | 'en'
 
+const scheduledWakeLabels = {
+  chatNativeSchedule: 'Scheduled wake',
+  chatNativeScheduleDelay: 'In {n}s',
+  chatWaitingForScheduledWake: 'Waiting for scheduled wake',
+}
+
 export const i18n = {
   zh: {
     settings: '设置',
@@ -2101,6 +2107,7 @@ export const i18n = {
     chatToolWarnings: '警告',
     chatToolDiagnostics: '诊断',
     chatToolActivitiesCount: '{n} 项活动',
+    ...scheduledWakeLabels,
     chatToolStoppedCount: '{n} 项已停止',
     chatMdErrorDetails: '错误详情',
     chatMdCopyCode: '复制代码',
@@ -4855,6 +4862,7 @@ export const i18n = {
     chatToolWarnings: 'Warnings',
     chatToolDiagnostics: 'Diagnostics',
     chatToolActivitiesCount: '{n} activities',
+    ...scheduledWakeLabels,
     chatToolStoppedCount: '{n} stopped',
     chatMdErrorDetails: 'Error details',
     chatMdCopyCode: 'Copy code',

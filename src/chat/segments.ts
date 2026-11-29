@@ -101,6 +101,18 @@ function parsedToolArguments(toolCall: ToolCallRecord): Record<string, unknown> 
   }
 }
 
+export function antigravitySchedule(toolCall: ToolCallRecord): { seconds?: number; prompt: string } | null {
+  const name = toolRecordRawName(toolCall)
+  if (toolCall.source !== 'external_cli' || (name !== 'Run schedule' && name !== 'Running schedule')) return null
+  const args = parsedToolArguments(toolCall) ?? recordObject(toolCall.structured_content ?? toolCall.structuredContent)
+  const input = recordObject(args?.rawInput) ?? recordObject(args?.args) ?? args
+  const seconds = input?.DurationSeconds
+  return {
+    seconds: typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined,
+    prompt: toolCall.sensitive ? '' : recordString(input?.Prompt).trim(),
+  }
+}
+
 export interface DiffStats {
   additions: number
   removals: number

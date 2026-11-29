@@ -1791,7 +1791,7 @@ pub struct AcpSession {
     stdin: AgentStdin,
     reader: Lines<BufReader<AgentStdout>>,
     session_id: String,
-    trailing_usage_update: bool,
+    prompt_tail: AcpPromptTail,
     permission_fallback: Option<PermissionFallback>,
     pub(crate) supports_load: bool,
     next_id: u64,
@@ -2253,7 +2253,13 @@ impl AcpSession {
                     stdin,
                     reader,
                     session_id,
-                    trailing_usage_update,
+                    prompt_tail: if antigravity {
+                        AcpPromptTail::AntigravityWake
+                    } else if trailing_usage_update {
+                        AcpPromptTail::KimiUsage
+                    } else {
+                        AcpPromptTail::None
+                    },
                     permission_fallback: PermissionFallback::for_agent(agent_id),
                     supports_load,
                     next_id,
@@ -2391,7 +2397,7 @@ impl AcpSession {
             self.terminals.as_mut(),
             prompt_id,
             &self.session_id,
-            self.trailing_usage_update,
+            self.prompt_tail,
             self.permission_fallback,
             &mut self.model_catalog,
             events,
@@ -2414,13 +2420,103 @@ impl AcpSession {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcpPromptTail {
+    None,
+    KimiUsage,
+    AntigravityWake,
+}
+
+const ANTIGRAVITY_WAKE_QUIET_LIMIT: Duration = Duration::from_secs(120);
+const ANTIGRAVITY_WAKE_SETTLE: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct AntigravityWake {
+    timers: HashMap<String, (tokio::time::Instant, Option<Duration>)>,
+    settle_at: Option<tokio::time::Instant>,
+}
+
+impl AntigravityWake {
+    fn observe(&mut self, update: &serde_json::Map<String, Value>) {
+        if is_acp_child_update(update) {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        let mut cancelled_timer = false;
+        if matches!(kind, Some("tool_call" | "tool_call_update")) {
+            if let Some(id) = acp_tool_call_id(update) {
+                let status = acp_update_status(update);
+                let failed = status.as_deref().is_some_and(acp_is_terminal_failure);
+                if failed || status.as_deref().is_some_and(acp_is_terminal_success) {
+                    cancelled_timer = self.timers.remove(&id).is_some() && failed;
+                } else if (self.timers.contains_key(&id)
+                    || matches!(
+                        acp_tool_name(update).as_str(),
+                        "Run schedule" | "Running schedule"
+                    ))
+                    && matches!(status.as_deref(), Some("in_progress" | "running") | None)
+                {
+                    let (_, duration) = self.timers.entry(id).or_insert((now, None));
+                    *duration = duration.or_else(|| {
+                        update
+                            .get("rawInput")?
+                            .get("DurationSeconds")?
+                            .as_u64()
+                            .map(Duration::from_secs)
+                    });
+                }
+            }
+        }
+        if self.settle_at.is_some() {
+            let quiet_limit = match kind {
+                Some("tool_call_update") if cancelled_timer => ANTIGRAVITY_WAKE_SETTLE,
+                Some("usage_update") if self.timers.is_empty() => ANTIGRAVITY_WAKE_SETTLE,
+                Some(
+                    "agent_message_chunk"
+                    | "agent_thought_chunk"
+                    | "tool_call"
+                    | "tool_call_update",
+                ) => ANTIGRAVITY_WAKE_QUIET_LIMIT,
+                _ => return,
+            };
+            self.settle_at = Some(now + quiet_limit);
+        }
+    }
+
+    fn begin_tail(&mut self) -> bool {
+        if self.timers.is_empty() {
+            return false;
+        }
+        self.settle_at = Some(tokio::time::Instant::now() + ANTIGRAVITY_WAKE_QUIET_LIMIT);
+        true
+    }
+
+    fn settled(&self) -> Result<bool, String> {
+        let Some(settle_at) = self.settle_at else {
+            return Ok(false);
+        };
+        let now = tokio::time::Instant::now();
+        if self.timers.values().any(|(started, duration)| {
+            let wait = duration.unwrap_or(ANTIGRAVITY_WAKE_QUIET_LIMIT);
+            started
+                .checked_add(wait.saturating_add(ANTIGRAVITY_WAKE_QUIET_LIMIT))
+                .unwrap_or(*started + ANTIGRAVITY_WAKE_QUIET_LIMIT)
+                <= now
+        }) {
+            return Err("Antigravity did not report completion of its scheduled wake".to_string());
+        }
+        Ok(self.timers.is_empty() && now >= settle_at)
+    }
+}
+
 async fn acp_read_prompt(
     reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
     stdin: &mut (impl AsyncWrite + Unpin),
     mut terminals: Option<&mut AcpTerminalHost>,
     prompt_id: u64,
     session_id: &str,
-    trailing_usage_update: bool,
+    prompt_tail: AcpPromptTail,
     permission_fallback: Option<PermissionFallback>,
     model_catalog: &mut AcpModelCatalog,
     events: &mpsc::Sender<UnifiedAgentEvent>,
@@ -2431,6 +2527,8 @@ async fn acp_read_prompt(
     let mut hermes_questions = matches!(permission_fallback, Some(PermissionFallback::Hermes))
         .then(hermes_questions::PendingClarifications::default);
     let mut usage_deadline = None;
+    let mut scheduled_wake =
+        (prompt_tail == AcpPromptTail::AntigravityWake).then(AntigravityWake::default);
     loop {
         match control.try_recv() {
             Ok(SessionCommand::Cancel) => {
@@ -2451,6 +2549,11 @@ async fn acp_read_prompt(
         }
         if let Some(host) = terminals.as_deref_mut() {
             flush_terminal_side_effects(stdin, host).await?;
+        }
+        if let Some(wake) = &scheduled_wake {
+            if wake.settled()? {
+                return Ok(());
+            }
         }
         let next = if let Some(deadline) = usage_deadline {
             // The prompt already succeeded. Missing optional telemetry must not fail it.
@@ -2542,6 +2645,9 @@ async fn acp_read_prompt(
                             {
                                 continue;
                             }
+                            if let Some(wake) = &mut scheduled_wake {
+                                wake.observe(update);
+                            }
                             let mut buffer = Vec::new();
                             acp_apply_session_update_ex(
                                 update,
@@ -2582,7 +2688,8 @@ async fn acp_read_prompt(
             }
             AcpNext::Frame(AcpFrame::Response { id, result }) if id.as_u64() == Some(prompt_id) => {
                 let result = result?;
-                let outcome = match result.get("stopReason").and_then(Value::as_str) {
+                let stop_reason = result.get("stopReason").and_then(Value::as_str);
+                let outcome = match stop_reason {
                     Some("cancelled") => Err("cancelled".to_string()),
                     Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => Ok(()),
                     _ => {
@@ -2604,9 +2711,19 @@ async fn acp_read_prompt(
                     let _ = events.send(UnifiedAgentEvent::Usage { usage }).await;
                 }
                 // Kimi computes usage asynchronously after sending PromptResponse.
-                if trailing_usage_update && outcome.is_ok() && usage_deadline.is_none() {
+                if prompt_tail == AcpPromptTail::KimiUsage
+                    && outcome.is_ok()
+                    && usage_deadline.is_none()
+                {
                     update_state.context_tokens = None;
                     usage_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
+                    continue;
+                }
+                if stop_reason == Some("end_turn")
+                    && scheduled_wake
+                        .as_mut()
+                        .is_some_and(AntigravityWake::begin_tail)
+                {
                     continue;
                 }
                 return outcome;
@@ -3570,7 +3687,7 @@ mod tests {
                 Some(&mut terminals),
                 3,
                 "ours",
-                false,
+                AcpPromptTail::None,
                 None,
                 &mut catalog,
                 &events,
@@ -3611,7 +3728,7 @@ mod tests {
             None,
             7,
             "ours",
-            true,
+            AcpPromptTail::KimiUsage,
             None,
             &mut catalog,
             &events,
@@ -3818,7 +3935,7 @@ mod tests {
                     Some(&mut terminals),
                     7,
                     "ours",
-                    false,
+                    AcpPromptTail::None,
                     None,
                     &mut AcpModelCatalog::default(),
                     &events,
@@ -3850,7 +3967,7 @@ mod tests {
                 Some(&mut terminals),
                 7,
                 "ours",
-                false,
+                AcpPromptTail::None,
                 None,
                 &mut AcpModelCatalog::default(),
                 &events,
@@ -3867,6 +3984,86 @@ mod tests {
                 "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "ours"}
             })
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn antigravity_scheduled_wake_stays_in_its_turn_and_can_be_cancelled() {
+        for cancel in [false, true] {
+            let (host, agent) = tokio::io::duplex(4096);
+            let (host_read, mut host_write) = tokio::io::split(host);
+            let mut reader = BufReader::new(host_read).lines();
+            let (commands, mut control) = mpsc::channel(1);
+            let (events, mut output) = mpsc::channel(16);
+            let mut catalog = AcpModelCatalog::default();
+            let live = acp_read_prompt(
+                &mut reader,
+                &mut host_write,
+                None,
+                7,
+                "ours",
+                AcpPromptTail::AntigravityWake,
+                None,
+                &mut catalog,
+                &events,
+                &mut control,
+                None,
+            );
+            let peer = async {
+                let (peer_read, mut peer_write) = tokio::io::split(agent);
+                write_rpc_line(&mut peer_write, json!({
+                    "jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":{
+                        "sessionUpdate":"tool_call","toolCallId":"timer","kind":"other",
+                        "title":"Run schedule","status":"in_progress",
+                        "rawInput":{"DurationSeconds":3600,"Prompt":"Check the build"}
+                    }}
+                })).await.unwrap();
+                write_rpc_result(&mut peer_write, &json!(7), json!({"stopReason":"end_turn"}))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_secs(3660)).await;
+                if cancel {
+                    commands.send(SessionCommand::Cancel).await.unwrap();
+                    let mut responses = BufReader::new(peer_read).lines();
+                    assert_eq!(
+                        read_peer_frame(&mut responses).await["method"],
+                        "session/cancel"
+                    );
+                } else {
+                    for update in [
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"timer","status":"completed"}),
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Build finished."}}),
+                        json!({"sessionUpdate":"usage_update","used":12,"size":128000}),
+                    ] {
+                        write_rpc_line(&mut peer_write, json!({
+                            "jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":update}
+                        })).await.unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(3670), async {
+                tokio::join!(live, peer)
+            })
+            .await
+            .unwrap();
+            let updates: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+            if cancel {
+                assert_eq!(result, Err("cancelled".to_string()));
+                assert_eq!(updates.len(), 1);
+            } else {
+                assert_eq!(result, Ok(()));
+                assert!(updates.iter().any(|event| matches!(event,
+                    UnifiedAgentEvent::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == "timer")));
+                assert_eq!(
+                    updates
+                        .iter()
+                        .filter(|event| matches!(event,
+                    UnifiedAgentEvent::TextDelta { delta } if delta == "Build finished."))
+                        .count(),
+                    1
+                );
+            }
+        }
     }
 
     async fn read_peer_frame(reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>) -> Value {
@@ -4108,7 +4305,7 @@ mod tests {
                 Some(&mut terminal),
                 7,
                 "ours",
-                false,
+                AcpPromptTail::None,
                 PermissionFallback::for_agent(agent),
                 &mut catalog,
                 &events,

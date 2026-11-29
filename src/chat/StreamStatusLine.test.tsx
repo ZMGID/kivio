@@ -125,6 +125,19 @@ describe('StreamStatusLine', () => {
     expect(screen.queryByText(/等待任务结果/)).not.toBeInTheDocument()
   })
 
+  it('shows a native Antigravity timer as waiting and counts only active tools', () => {
+    const timer = { ...tool('Running schedule', 'running'), source: 'external_cli' }
+    patchSnapshot({ startedAt: Date.now(), toolCalls: [timer] })
+    render(<StreamStatusLine active lang="zh" />)
+    expect(screen.getByText('0s · Waiting for scheduled wake')).toBeVisible()
+    expect(screen.getByTestId('blob')).toHaveAttribute('data-mood', 'wait')
+
+    patchSnapshot({ toolCalls: [{ ...timer, status: 'success' }, tool('run_command', 'running')] })
+    act(() => { vi.advanceTimersByTime(250) })
+    expect(screen.queryByText(/Waiting for scheduled wake/)).not.toBeInTheDocument()
+    expect(screen.getByText(/1 running/)).toBeVisible()
+  })
+
   it('shows idle background waiting only for the current conversation', async () => {
     let activity: (id: string) => void = () => {}
     vi.spyOn(api, 'onChatSubagentActivity').mockImplementation(async listener => {

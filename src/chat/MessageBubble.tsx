@@ -50,6 +50,7 @@ import type { AgentPlanState, ChatMessage, ChatMessageSegment, ChatToolArtifact,
 import { asyncReplyDisplayText } from './asyncQuestionReply'
 import { buildCitationMap, citationMapsEqual, type CitationKey, type CitationView } from './citations'
 import {
+  antigravitySchedule,
   canonicalToolName,
   clusterToolCallsForDisplay,
   formatWorkDuration,
@@ -899,10 +900,10 @@ function TimelineWorkHeader({ generating, open, title, onToggle, children }: {
   )
 }
 
-function TurnWorkHeader({ work, connectingTitle }: { work: TurnWorkDisclosure | undefined; connectingTitle?: string }) {
+function TurnWorkHeader({ work, title }: { work: TurnWorkDisclosure | undefined; title?: string }) {
   if (!work?.showHeader) return null
   return <TimelineWorkHeader generating={work.active} open={work.open}
-    title={connectingTitle ?? workingGroupTitle(work.active)} onToggle={() => work.onOpenChange(!work.open)} />
+    title={title ?? workingGroupTitle(work.active)} onToggle={() => work.onOpenChange(!work.open)} />
 }
 
 function TimelineGroupBlock({
@@ -1401,7 +1402,12 @@ function MessageBubbleComponent({
       if (agentIds) agentIds.push(agentId)
       else lifecycleAgentsByCall.set(parentToolCallId, [agentId])
     }
-    const toolCalls = lifecycleAgentsByCall.size ? visibleCalls.map(tool => {
+    const stopped = cancelled && !messageStreaming
+    const toolCalls = lifecycleAgentsByCall.size || stopped ? visibleCalls.map((tool): ToolCallRecord => {
+      // ACP can end the prompt on Stop before its native timer sends a terminal update.
+      if (stopped && (tool.status === 'running' || tool.status === 'pending') && antigravitySchedule(tool)) {
+        return { ...tool, status: 'cancelled' }
+      }
       if (!isNativeTaskToolCall(tool)) return tool
       const agentIds = lifecycleAgentsByCall.get(toolRecordId(tool))
       if (!agentIds) return tool
@@ -1501,7 +1507,7 @@ function MessageBubbleComponent({
       hasGeneratedImages,
       hasGeneratedFiles,
     }
-  }, [bodyText, conversationArtifactsById, delegations, isUser, message, messageStreaming])
+  }, [bodyText, cancelled, conversationArtifactsById, delegations, isUser, message, messageStreaming])
   const {
     delegated,
     delegationAnchorId,
@@ -1517,6 +1523,9 @@ function MessageBubbleComponent({
     hasGeneratedImages,
     hasGeneratedFiles,
   } = prepared
+  const runningTools = messageStreaming ? toolCalls.filter(tool => normalizeToolCallStatus(tool.status) === 'running') : []
+  const waitingForWake = runningTools.length > 0 && runningTools.every(antigravitySchedule)
+  const activeWorkTitle = connectingTitle ?? (waitingForWake ? t.chatWaitingForScheduledWake : undefined)
   const outlineSource = useMemo<ChatMarkdownOutlineSource | undefined>(() => {
     if (!outlineEligible || messageStreaming || !onOutlineSourceChange) return undefined
     return {
@@ -1678,9 +1687,9 @@ function MessageBubbleComponent({
       data-chat-outline-owner={outlineEligible ? message.id : undefined}
     >
       <div className="w-full min-w-0">
-        <TurnWorkHeader work={turnWork} connectingTitle={connectingTitle} />
+        <TurnWorkHeader work={turnWork} title={activeWorkTitle} />
         {!turnWork && messageStreaming && !hasTimelineSegments && (
-          <TimelineWorkHeader generating open title={connectingTitle ?? workingGroupTitle(true)} />
+          <TimelineWorkHeader generating open title={activeWorkTitle ?? workingGroupTitle(true)} />
         )}
         {!hasTimelineSegments && delegationRow}
         {toolCalls.length > 0 && !hasTimelineSegments && (
@@ -1749,7 +1758,7 @@ function MessageBubbleComponent({
               artifacts={renderArtifacts}
               conversationId={conversationId}
               messageStreaming={messageStreaming}
-              workTitle={connectingTitle ?? workingGroupTitle(messageStreaming, message.run_duration_ms, estimatedWorkDurationMs)}
+              workTitle={activeWorkTitle ?? workingGroupTitle(messageStreaming, message.run_duration_ms, estimatedWorkDurationMs)}
               completed={completed}
               cancelled={cancelled}
               reasoningStreaming={reasoningStreaming}
