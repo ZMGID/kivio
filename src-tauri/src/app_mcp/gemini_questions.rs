@@ -41,6 +41,7 @@ impl QuestionReceipts {
                 tool_use_id,
                 content,
                 is_error: false,
+                ..
             } if self.native_calls.remove(tool_use_id) => {
                 let echo: Value = serde_json::from_str(content).ok()?;
                 let card = self
@@ -130,6 +131,7 @@ mod tests {
         let mut unrelated = UnifiedAgentEvent::ToolResult {
             tool_use_id: "some-other-tool".into(),
             content: echoes[1].clone(),
+            structured_content: None,
             is_error: false,
         };
         assert!(receipts.observe(&mut unrelated).is_none());
@@ -137,6 +139,7 @@ mod tests {
             let mut end = UnifiedAgentEvent::ToolResult {
                 tool_use_id: format!("native-{id}"),
                 content: echo.clone(),
+                structured_content: None,
                 is_error: false,
             };
             assert_eq!(

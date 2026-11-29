@@ -113,29 +113,32 @@ function DeviceSession({ conversationId, t }: { conversationId: string; t: I18n 
 
 function DeviceScreen({ conversationId, device, t }: { conversationId: string; device: LocalDevice; t: I18n }) {
   const [image, setImage] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const ticket = useRef(0)
-  const capture = useCallback(async (manual: boolean) => {
+  const capture = useCallback(async () => {
     const next = ++ticket.current
     setLoading(true)
+    setError(null)
     try {
       const png = await deviceApi.screenshot(conversationId, device.id)
       if (next === ticket.current) setImage(png)
     } catch (cause) {
-      if (manual && next === ticket.current) notifyError(errorText(cause))
+      if (next === ticket.current) setError(errorText(cause))
     } finally {
       if (next === ticket.current) setLoading(false)
     }
   }, [conversationId, device.id])
   useEffect(() => {
-    void capture(false)
+    void capture()
     return () => { ticket.current += 1 }
   }, [capture])
   return (
     <div className="flex flex-col items-center gap-2 border-t border-neutral-500/20 p-2">
+      <ErrorNotice message={error} />
       {image && <img alt={t.dockDevicePicture.replace('{name}', device.name)} src={image} className="max-h-[48vh] max-w-full rounded-md object-contain" />}
-      <Button size="sm" variant="ghost" disabled={loading} onClick={() => void capture(true)}>
-        {loading ? t.dockDeviceCapturing : t.dockDeviceRefreshScreen}
+      <Button size="sm" variant="ghost" disabled={loading} onClick={() => void capture()}>
+        {loading ? t.dockDeviceCapturing : error ? t.dockDeviceRetryCapture : t.dockDeviceRefreshScreen}
       </Button>
     </div>
   )

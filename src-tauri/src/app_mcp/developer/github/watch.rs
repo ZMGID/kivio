@@ -7,7 +7,7 @@ use tauri::{AppHandle, Manager};
 
 use super::{executable, links, load_json, save_json, Context, DeveloperTool, Repository, PULLS};
 use crate::{
-    app_mcp::developer::state_directory,
+    app_mcp::developer::{emit_pull_requests_changed, state_directory},
     chat::{
         orchestration::{enqueue_workspace_event, workspace_source},
         orchestration_queue::OrchestrationQueue,
@@ -226,13 +226,17 @@ pub(in crate::app_mcp::developer) async fn change(
     Ok(result)
 }
 
-pub(super) fn numbers(context: &Context<'_>, repo: &Repository) -> Result<Vec<u64>, String> {
-    let watches: Vec<Watch> = load_json(&context.state_dir.join(WATCH_FILE))?;
+pub(super) fn numbers(
+    state_dir: &Path,
+    conversation: &str,
+    repository: &str,
+) -> Result<Vec<u64>, String> {
+    let watches: Vec<Watch> = load_json(&state_dir.join(WATCH_FILE))?;
     Ok(watches
         .into_iter()
         .filter(|watch| {
-            watch.conversation == context.conversation_id
-                && watch.repository.eq_ignore_ascii_case(&repo.slug)
+            watch.conversation == conversation
+                && watch.repository.eq_ignore_ascii_case(repository)
         })
         .map(|watch| watch.number)
         .collect())
@@ -258,9 +262,15 @@ pub(super) async fn stop(
     Ok(())
 }
 
-pub(crate) async fn remove_thread_watches(app:&AppHandle, thread_ids:&[String]) -> Result<usize,String> {
-    let _edit=WATCHES.lock().await;
-    remove_watches_at(&state_directory(app)?.join(WATCH_FILE),thread_ids)
+pub(crate) async fn remove_thread_watches(app: &AppHandle, thread_ids: &[String]) -> Result<usize, String> {
+    let _edit = WATCHES.lock().await;
+    let removed = remove_watches_at(&state_directory(app)?.join(WATCH_FILE), thread_ids)?;
+    if removed > 0 {
+        for thread_id in thread_ids {
+            emit_pull_requests_changed(app, thread_id);
+        }
+    }
+    Ok(removed)
 }
 
 fn remove_watches_at(path:&Path,thread_ids:&[String])->Result<usize,String> {
@@ -363,7 +373,9 @@ async fn poll(app: &AppHandle, path: &Path, old: Watch) -> Result<(), String> {
         watches[index].previous = current;
         watches[index].revision = old.revision.saturating_add(1);
     }
-    save_json(path, &watches)
+    save_json(path, &watches)?;
+    emit_pull_requests_changed(app, &old.conversation);
+    Ok(())
 }
 
 #[cfg(test)]

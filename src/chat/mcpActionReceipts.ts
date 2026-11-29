@@ -7,7 +7,8 @@ type ConversationReceiptRow = {
   index: number
   title: string
 } & (
-  | { kind: 'created' | 'forked'; conversationId: string; warning?: string }
+  | { kind: 'created'; conversationId: string; taskId?: string; warning?: string }
+  | { kind: 'forked'; conversationId: string; warning?: string }
   | { kind: 'failed'; error: string }
 )
 
@@ -49,13 +50,13 @@ export function mcpActionReceipt(tool: ToolCallRecord): McpActionReceiptData | n
     const requested: unknown[] = Array.isArray(call.args.threads) ? call.args.threads : []
     const rows: ConversationReceiptRow[] = []
     for (const [position, item] of result.threads.entries()) {
-      const { index: itemIndex, thread_id, error: issue } = record(item)
+      const { index: itemIndex, id, thread_id, error: issue } = record(item)
       const index = typeof itemIndex === 'number' && Number.isInteger(itemIndex) && itemIndex >= 0
         ? itemIndex : position
       const title = nonempty(record(requested[index]).title) ?? ''
       const conversationId = localConversationId(thread_id)
       const error = nonempty(issue)
-      if (conversationId) rows.push({ kind: 'created', index, title, conversationId, warning: error })
+      if (conversationId) rows.push({ kind: 'created', index, title, conversationId, taskId: nonempty(id), warning: error })
       else if (error) rows.push({ kind: 'failed', index, title, error })
     }
     return rows.length ? { resource: 'conversation', rows } : null

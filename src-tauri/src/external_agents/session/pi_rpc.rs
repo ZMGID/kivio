@@ -573,6 +573,7 @@ fn pi_btw_entry_events(
         UnifiedAgentEvent::ToolResult {
             tool_use_id: tool_id,
             content: answer.to_string(),
+            structured_content: None,
             is_error: false,
         },
     ))
@@ -786,11 +787,15 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let content = obj
-                .get("result")
-                .and_then(|result| result.get("content"))
+            let result = &obj["result"];
+            let content = result
+                .get("content")
                 .map(flatten_pi_tool_content)
                 .unwrap_or_default();
+            let structured_content = result
+                .get("structuredContent")
+                .filter(|value| value.is_object())
+                .cloned();
             let is_error = obj
                 .get("isError")
                 .and_then(|v| v.as_bool())
@@ -799,6 +804,7 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
                 sink(UnifiedAgentEvent::ToolResult {
                     tool_use_id,
                     content,
+                    structured_content,
                     is_error,
                 });
             }
@@ -3430,6 +3436,7 @@ mod tests {
             [UnifiedAgentEvent::ToolResult {
                 tool_use_id,
                 content,
+                structured_content: None,
                 is_error
             }] if tool_use_id == "call_1" && content == "total 48\nfile.txt" && !*is_error
         ));
@@ -3446,6 +3453,7 @@ mod tests {
             [UnifiedAgentEvent::ToolResult {
                 tool_use_id,
                 content,
+                structured_content: None,
                 is_error
             }] if tool_use_id == "call_2" && content == "plain" && *is_error
         ));
@@ -3625,6 +3633,7 @@ mod tests {
                 tool_use_id,
                 content,
                 is_error: false,
+                ..
             } if tool_use_id == "pi_btw_entry-7" && content == "A is safer; B is faster."
         ));
     }

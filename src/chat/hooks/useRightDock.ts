@@ -5,6 +5,7 @@ import { useT } from '../../components/i18n'
 import type { AgentRuntimeConfig } from '../api'
 import { dockApi } from '../dock/api'
 import { deviceApi } from '../dock/deviceApi'
+import { previewApi } from '../dock/previewApi'
 import {
   onDockDiffPreviewRequest,
   onDockMarkdownPreviewRequest,
@@ -25,6 +26,7 @@ import {
 import { formatComposerFileMention } from '../slashCommands'
 import { insertTextIntoComposer } from '../composerInsert'
 import { useDockSubagent } from './useDockSubagent'
+import { useTauriEvent } from './useTauriEvent'
 
 export interface UseRightDockOptions {
   conversationId: string | null
@@ -78,6 +80,10 @@ export function useRightDock({
   useEffect(() => deviceApi.subscribe(({ conversationId: changed, kind }) => {
     if (kind === 'opened' && changed === conversationId) showTab('devices')
   }), [conversationId, showTab])
+
+  useTauriEvent(previewApi.subscribe, ({ conversationId: changed, kind }) => {
+    if (kind === 'opened' && changed === conversationId) showTab('preview')
+  }, [conversationId, showTab])
 
   // 按请求对象身份确认，避免旧请求的确认清除更新的请求。
   const onOpenTabRequestHandled = useCallback((request: DockOpenTabRequest) => {

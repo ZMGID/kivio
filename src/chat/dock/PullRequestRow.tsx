@@ -12,7 +12,7 @@ import { dockApi } from './api'
 import { relativeTime } from './gitReviewModel'
 import { formatCount } from './pullRequestModel'
 import { Avatar, ChecksIcon, Collapse, DiffBlocks, Highlighted, StateIcon } from './PullRequestParts'
-import type { PullRequestDetail, PullRequestItem } from '../../api/dockContracts'
+import type { LinkedPullRequest, PullRequestDetail, PullRequestItem } from '../../api/dockContracts'
 
 const detailCache = new Map<string, PullRequestDetail>()
 const CHECKS_PREVIEW = 5
@@ -22,14 +22,19 @@ function openLink(url: string) {
   void api.openExternal(url).catch((err) => notifyError(String(err)))
 }
 
-function PullRequestDetailView({ item, workdir, onBranch, t, onCheckedOut }: {
-  item: PullRequestItem
+type PullRequestDetailProps = {
   workdir: string
-  onBranch: boolean
   t: I18n
-  onCheckedOut: () => void
-}) {
-  const cacheKey = `${workdir}#${item.number}@${item.updatedAt}`
+} & (
+  | { item: PullRequestItem; linked?: never; onBranch: boolean; onCheckedOut: () => void }
+  | { item: LinkedPullRequest; linked: { conversationId: string; revision: number }; onBranch?: never; onCheckedOut?: never }
+)
+
+export function PullRequestDetailView({ item, workdir, onBranch, t, onCheckedOut, linked }: PullRequestDetailProps) {
+  const repositoryItem = linked ? null : item
+  const linkedId = linked?.conversationId
+  const revision = linked?.revision
+  const cacheKey = repositoryItem ? `${workdir}#${item.number}@${repositoryItem.updatedAt}` : `${linkedId}:${item.url}`
   const [loaded, setLoaded] = useState<{ key: string; detail: PullRequestDetail } | null>(null)
   const [failedKey, setFailedKey] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
@@ -43,12 +48,16 @@ function PullRequestDetailView({ item, workdir, onBranch, t, onCheckedOut }: {
   const failed = failedKey === cacheKey
 
   useEffect(() => {
-    if (detailCache.has(cacheKey)) return
+    if (!linkedId && detailCache.has(cacheKey)) return
     let cancelled = false
-    dockApi.pullRequestDetail(workdir, item.number)
+    const request = linkedId ? dockApi.pullRequestDetail(workdir, item.number, linkedId) : dockApi.pullRequestDetail(workdir, item.number)
+    void request
       .then((next) => {
-        detailCache.set(cacheKey, next)
-        if (!cancelled) setLoaded({ key: cacheKey, detail: next })
+        if (!linkedId) detailCache.set(cacheKey, next)
+        if (!cancelled) {
+          setFailedKey(null)
+          setLoaded({ key: cacheKey, detail: next })
+        }
       })
       .catch((err) => {
         if (cancelled) return
@@ -56,7 +65,7 @@ function PullRequestDetailView({ item, workdir, onBranch, t, onCheckedOut }: {
         notifyError(String(err))
       })
     return () => { cancelled = true }
-  }, [cacheKey, workdir, item.number, attempt])
+  }, [cacheKey, workdir, item.number, linkedId, revision, attempt])
 
   useEffect(() => {
     if (!copied) return
@@ -73,7 +82,7 @@ function PullRequestDetailView({ item, workdir, onBranch, t, onCheckedOut }: {
     setCheckingOut(true)
     try {
       const result = await dockApi.pullRequestCheckout(workdir, item.number)
-      if (result.ok) onCheckedOut()
+      if (result.ok) onCheckedOut?.()
       else notifyError(result.message)
     } catch (err) {
       notifyError(String(err))
@@ -96,8 +105,8 @@ function PullRequestDetailView({ item, workdir, onBranch, t, onCheckedOut }: {
     changes_requested: { label: t.prReviewChanges, tone: 'is-danger' },
     review_required: { label: t.prReviewRequired, tone: 'is-warning' },
     '': null,
-  }[item.reviewDecision]
-  const canCheckout = item.state === 'open' || item.state === 'draft'
+  }[repositoryItem?.reviewDecision ?? '']
+  const canCheckout = repositoryItem?.state === 'open' || repositoryItem?.state === 'draft'
 
   return (
     <div className="chat-pr-detail">
@@ -118,26 +127,26 @@ function PullRequestDetailView({ item, workdir, onBranch, t, onCheckedOut }: {
         </Button>
       </div>
 
-      <div className="chat-pr-chips">
-        <span className="chat-pr-chip" title={`${item.baseRef} ← ${item.headRef}`}>
+      {repositoryItem && <div className="chat-pr-chips">
+        <span className="chat-pr-chip" title={`${repositoryItem.baseRef} ← ${repositoryItem.headRef}`}>
           <GitBranch size={10} />
-          <span className="max-w-[180px] truncate font-mono">{item.baseRef} ← {item.headRef}</span>
+          <span className="max-w-[180px] truncate font-mono">{repositoryItem.baseRef} ← {repositoryItem.headRef}</span>
         </span>
-        <span className="chat-pr-chip tabular-nums" title={t.prFilesChanged.replace('{n}', String(item.changedFiles))}>
+        <span className="chat-pr-chip tabular-nums" title={t.prFilesChanged.replace('{n}', String(repositoryItem.changedFiles))}>
           <FileDiff size={10} aria-hidden="true" />
-          <span aria-hidden="true">{item.changedFiles}</span>
-          <span className="sr-only">{t.prFilesChanged.replace('{n}', String(item.changedFiles))}</span>
+          <span aria-hidden="true">{repositoryItem.changedFiles}</span>
+          <span className="sr-only">{t.prFilesChanged.replace('{n}', String(repositoryItem.changedFiles))}</span>
         </span>
-        {item.comments > 0 && (
-          <span className="chat-pr-chip tabular-nums" title={t.prComments.replace('{n}', String(item.comments))}>
+        {repositoryItem.comments > 0 && (
+          <span className="chat-pr-chip tabular-nums" title={t.prComments.replace('{n}', String(repositoryItem.comments))}>
             <MessageSquare size={10} aria-hidden="true" />
-            <span aria-hidden="true">{item.comments}</span>
-            <span className="sr-only">{t.prComments.replace('{n}', String(item.comments))}</span>
+            <span aria-hidden="true">{repositoryItem.comments}</span>
+            <span className="sr-only">{t.prComments.replace('{n}', String(repositoryItem.comments))}</span>
           </span>
         )}
         {reviewChip && <span className={`chat-pr-chip ${reviewChip.tone}`}>{reviewChip.label}</span>}
-        {item.conflicting && <span className="chat-pr-chip is-danger"><TriangleAlert size={10} />{t.prConflicting}</span>}
-      </div>
+        {repositoryItem.conflicting && <span className="chat-pr-chip is-danger"><TriangleAlert size={10} />{t.prConflicting}</span>}
+      </div>}
 
       {!detail && !failed && (
         <div className="flex flex-col gap-1.5" aria-busy="true">

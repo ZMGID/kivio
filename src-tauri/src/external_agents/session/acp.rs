@@ -1385,6 +1385,7 @@ fn apply_acp_session_update_ex(
                     tool_use_id: id,
                     content: acp_result_content(update, terminals)
                         .unwrap_or_else(|| acp_tool_name(update)),
+                    structured_content: None,
                     is_error,
                 });
             } else if let Some(output) = acp_result_content(update, terminals) {
@@ -2921,6 +2922,7 @@ fn cursor_extension_events(method: &str, params: &Value) -> Vec<UnifiedAgentEven
                 events.push(UnifiedAgentEvent::ToolResult {
                     tool_use_id: id,
                     content: path.to_string(),
+                    structured_content: None,
                     is_error: false,
                 });
             }
@@ -4917,7 +4919,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error }
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. }
                 if tool_use_id == "acp-1" && content == "done" && !*is_error
         )));
     }
@@ -4964,7 +4966,7 @@ mod tests {
             UnifiedAgentEvent::ToolUse { id, .. },
             UnifiedAgentEvent::ToolUse { input, .. },
             UnifiedAgentEvent::ToolUse { input: receipt, .. },
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false },
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false, .. },
         ] if id == "worker" && tool_use_id == id
             && input["rawInput"]["agent"] == "explore"
             && receipt["rawOutput"]["metadata"]["status"] == "running"
@@ -5052,7 +5054,7 @@ mod tests {
         ));
         assert!(matches!(
             events.last(),
-            Some(UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error })
+            Some(UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. })
                 if tool_use_id == "acp-1" && content == "done" && !*is_error
         ));
     }
@@ -5126,7 +5128,7 @@ mod tests {
         ));
         assert!(events.iter().any(|event| matches!(
             event,
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error }
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. }
                 if tool_use_id == "bash-1"
                     && content.contains("KIVIO_ACP_TERMINAL_OK")
                     && !*is_error
@@ -5163,6 +5165,7 @@ mod tests {
                 tool_use_id,
                 content,
                 is_error,
+                ..
             } if tool_use_id == "glob-1" && *is_error => Some(content.clone()),
             _ => None,
         });

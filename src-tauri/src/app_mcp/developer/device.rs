@@ -777,6 +777,7 @@ fn screenshot_result(device: &Device, bytes: &[u8]) -> Result<ToolOutput, String
         text: result.to_string(),
         structured: Some(result),
         image_png_base64: Some(STANDARD.encode(bytes)),
+        pending_image: None,
     })
 }
 

@@ -1,6 +1,7 @@
 // Right Dock API 调用封装。模式镜像 src/chat/api.ts：
 // Tauri 运行时走 invoke，纯浏览器（npm run dev:ui）返回空树 / not_repo mock，保证预览不炸。
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { api } from '../../api/tauri'
 import { isTauriRuntime } from '../utils'
 import {
@@ -12,6 +13,7 @@ import {
   normalizeGitLogResult,
   normalizeGitMutationResult,
   normalizeGitRepoState,
+  normalizeLinkedPullRequests,
   normalizePullRequestDetail,
   normalizePullRequestList,
   type DockFsEntryKind,
@@ -26,6 +28,7 @@ import {
   type GitMutationResult,
   type GitRepoState,
   type GitSnapshot,
+  type LinkedPullRequest,
   type PullRequestDetail,
   type PullRequestList,
   type PullRequestStateFilter,
@@ -334,9 +337,21 @@ export const dockApi = {
     return normalizePullRequestList(await invoke('dock_pr_list', { workdir, state, after: after ?? null }))
   },
 
-  async pullRequestDetail(workdir: string, number: number): Promise<PullRequestDetail> {
+  async linkedPullRequests(conversationId: string): Promise<LinkedPullRequest[]> {
+    if (!isTauriRuntime()) return []
+    return normalizeLinkedPullRequests(await invoke('dock_pr_links', { conversationId }))
+  },
+
+  async onLinkedPullRequestsChanged(handler: (conversationId: string) => void): Promise<() => void> {
+    if (!isTauriRuntime()) return () => {}
+    return listen<unknown>('dock-pr-links-changed', ({ payload }) => {
+      if (typeof payload === 'string') handler(payload)
+    })
+  },
+
+  async pullRequestDetail(workdir: string, number: number, conversationId?: string): Promise<PullRequestDetail> {
     if (!isTauriRuntime()) throw new Error('Pull requests require the desktop app')
-    return normalizePullRequestDetail(await invoke('dock_pr_detail', { workdir, number }))
+    return normalizePullRequestDetail(await invoke('dock_pr_detail', { workdir, number, conversationId }))
   },
 
   async pullRequestCheckout(workdir: string, number: number): Promise<GitMutationResult> {

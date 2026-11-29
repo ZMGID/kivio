@@ -23,7 +23,7 @@ if mode == 'cross-agent':
 native = 'fixture-native'
 def send(value):
     print(json.dumps(dict(jsonrpc='2.0', **value)), flush=True)
-def submit_peer_result(server):
+def connect_mcp(server):
     import urllib.request
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     headers = {h['name']: h['value'] for h in server['headers']}
@@ -36,21 +36,24 @@ def submit_peer_result(server):
             return json.loads(response.read() or b'{}')
     rpc('initialize', dict(protocolVersion='2025-11-25',capabilities={},clientInfo=dict(name='fixture',version='1')))
     rpc('notifications/initialized', {}, None)
+    return rpc
+def submit_peer_result(server):
+    rpc = connect_mcp(server)
     def submit(value):
         return rpc('tools/call', dict(name='tool_call', arguments=dict(name='kivio_submit_output',arguments=dict(value=value))), 2)['result']
     assert submit(dict(count='invalid'))['isError']
     assert not submit(dict(count=42))['isError']
 for line in sys.stdin:
     request = json.loads(line)
-    if mode != 'peer-output':
+    if mode not in ('peer-output', 'user-message'):
         with (root / 'wire.jsonl').open('a', encoding='utf-8') as log:
             log.write(json.dumps(request) + '\n')
     method = request.get('method')
     rid = request.get('id')
     if method == 'initialize':
-        send(dict(id=rid, result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=True,mcpCapabilities=dict(http=mode=='peer-output')))))
+        send(dict(id=rid, result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=True,mcpCapabilities=dict(http=mode in ('peer-output', 'user-message'))))))
     elif method in ('session/new', 'session/load'):
-        if mode == 'peer-output': mcp = next(iter(request['params']['mcpServers']), None)
+        if mode in ('peer-output', 'user-message'): mcp = next(iter(request['params']['mcpServers']), None)
         result = dict(sessionId=native, configOptions=[dict(id='effort', category='reasoning')],
             models=dict(currentModelId='fixture-model', availableModels=[dict(modelId='fixture-model', name='Fixture')]))
         send(dict(id=rid, result=result))
@@ -63,6 +66,21 @@ for line in sys.stdin:
     elif method == 'session/prompt':
         if mode == 'peer-output' and 'Return the typed peer fixture result' in json.dumps(request) and 'this JSON Schema using kivio_submit_output' in json.dumps(request):
             submit_peer_result(mcp)
+        if mode == 'user-message':
+            rpc = connect_mcp(mcp)
+            for index, text in enumerate(['**Report** with provider receipt', '**Report** without provider receipt']):
+                args = dict(message=text)
+                name = 'mcp__Kivio-server__send_to_user'
+                if index == 0:
+                    send(dict(method='session/update', params=dict(sessionId=native, update=dict(
+                        sessionUpdate='tool_call', toolCallId='message-1', name=name, title=name,
+                        rawInput=args, status='in_progress'))))
+                result = rpc('tools/call', dict(name='tool_call',arguments=dict(name='send_to_user',arguments=args)), 2 + index)['result']
+                assert not result['isError'] and result['structuredContent']['sent'], result
+                if index == 0:
+                    send(dict(method='session/update', params=dict(sessionId=native, update=dict(
+                        sessionUpdate='tool_call_update', toolCallId='message-1', status='completed',
+                        content=[dict(type='content', content=dict(type='text', text=json.dumps(result['structuredContent'])))]))))
         if mode == 'orchestration-before-restart' and 'admitted hold marker' in json.dumps(request):
             continue
         send(dict(method='session/update', params=dict(sessionId=native,
@@ -287,6 +305,46 @@ pub(crate) async fn mcp_initialize(
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
     )
     .await;
+}
+
+#[test]
+fn kivio_user_messages_are_saved_with_or_without_an_acp_receipt() {
+    use crate::chat::commands::send::{send_automation_message_when_idle, AutomationTurnOutcome};
+    use crate::chat::orchestration_queue::OrchestrationQueue;
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("user-message", |app, directory| {
+        assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
+        run_peer(async {
+            let source = "conv_mcp_user_message";
+            let mut chat = conversation(source);
+            chat.external_cwd = Some(directory.join("workspace").to_string_lossy().into_owned());
+            repository(app).create(app, chat).await.unwrap();
+            let (_, outcome) = send_automation_message_when_idle(
+                app,
+                source,
+                |_| Ok(Some((format!("msg_{}", uuid::Uuid::new_v4()), "Deliver both messages".into()))),
+                &|_, _| Ok(()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            match outcome {
+                AutomationTurnOutcome::Completed(_) => {}
+                AutomationTurnOutcome::Failed(error) => panic!("MCP fixture turn failed: {error}"),
+                AutomationTurnOutcome::Interrupted => panic!("MCP fixture turn was interrupted"),
+            }
+            let reloaded = crate::chat::repository::ConversationRepository::default()
+                .get(app, source).await.unwrap();
+            let answer = reloaded.messages.last().unwrap();
+            let messages = answer.tool_calls.iter().map(|record| {
+                record.structured_content.as_ref().unwrap()["kivioMessage"].as_str().unwrap()
+            }).collect::<Vec<_>>();
+            assert_eq!(messages, ["**Report** with provider receipt", "**Report** without provider receipt"]);
+            assert!(answer.segments.iter().any(|segment| segment.tool_call_id.as_deref() == Some("message-1")));
+        });
+    });
 }
 
 #[test]
@@ -2268,11 +2326,11 @@ fn failed_or_cancelled_external_turn_preserves_partial_answer() {
                         .iter()
                         .take_while(|event| !matches!(event, ChatRunEvent::TextDelta { .. }))
                         .filter_map(|event| match event {
-                            ChatRunEvent::CliConnectionUpdated { connecting } => Some(*connecting),
+                            ChatRunEvent::CliConnectionUpdated { agent } => Some(agent.as_deref()),
                             _ => None,
                         })
                         .collect();
-                    assert_eq!(connection_steps, [true, false]);
+                    assert_eq!(connection_steps, [Some("Grok CLI"), None]);
                     let terminals: Vec<_> = events
                         .iter()
                         .filter(|event| {

@@ -60,6 +60,9 @@ vi.mock('../../api/settingsCache', () => ({
 vi.mock('../../api/tauri', () => ({ api: {
   openLocalFile: vi.fn(async () => {}),
   chatListBackgroundTasks: vi.fn(),
+  chatWorkflowRuns: vi.fn(async () => ({ runs: [] })),
+  onThreadWorkflowsChanged: vi.fn(async () => () => {}),
+  onAutomationRun: vi.fn(async () => () => {}),
   chatKillBackgroundCommand: vi.fn(),
   chatStopExternalBackgroundTask: vi.fn(),
   chatClearFinishedBackgroundTasks: vi.fn(),

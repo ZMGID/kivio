@@ -751,6 +751,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             &resources.agents,
             chat_mode,
             builder_mode,
+            arm.is_some(),
         );
         if settings.chat_tools.native_tools.scheduled_tasks
             && !plan_mode
@@ -1515,9 +1516,15 @@ fn append_main_subagent_tools(
     agents: &[crate::agents::AgentDefinition],
     chat_mode: bool,
     builder_mode: bool,
+    parallel_answer: bool,
 ) {
     if !chat_mode && !builder_mode {
         crate::chat::sub_agent::append_tool_definitions(tools, settings, agents);
+        if parallel_answer {
+            tools.retain(|tool| {
+                tool.source != "native" || tool.name != crate::chat::sub_agent::TASK_TOOL_NAME
+            });
+        }
     }
 }
 
@@ -1561,16 +1568,19 @@ mod tests {
             ..Default::default()
         };
         let mut settings = crate::settings::Settings::default();
-        for (chat_mode, builder_mode, depth, expected_task, expected_wait) in [
-            (false, false, 2, true, true),
-            (false, false, 0, false, true),
-            (false, false, -1, true, true),
-            (true, false, 2, false, false),
-            (false, true, 2, false, false),
+        for (chat_mode, builder_mode, parallel_answer, depth, expected_task, expected_wait) in [
+            (false, false, false, 2, true, true),
+            (false, false, false, 0, false, true),
+            (false, false, false, -1, true, true),
+            (true, false, false, 2, false, false),
+            (false, true, false, 2, false, false),
+            (false, false, true, 2, false, true),
         ] {
             settings.chat_tools.task_max_recursion_depth = depth;
             let mut tools = Vec::new();
-            append_main_subagent_tools(&mut tools, &settings, &[], chat_mode, builder_mode);
+            append_main_subagent_tools(
+                &mut tools, &settings, &[], chat_mode, builder_mode, parallel_answer,
+            );
             let task = tools
                 .iter()
                 .any(|tool| tool.name == crate::chat::sub_agent::TASK_TOOL_NAME);
@@ -1579,6 +1589,13 @@ mod tests {
                 .any(|tool| tool.name == crate::chat::sub_agent::WAIT_TOOL_NAME);
             assert_eq!(task, expected_task);
             assert_eq!(wait, expected_wait);
+            assert_eq!(
+                crate::chat::sub_agent::task::require_task_tool(&tools).is_ok(),
+                expected_task,
+            );
+            if parallel_answer {
+                assert!(tools.iter().any(|tool| tool.name == "eval"));
+            }
             assert_eq!(
                 crate::chat::plan::format_prompt(&plan, task.then_some("# Delegation"))
                     .contains("read-only planning investigations"),

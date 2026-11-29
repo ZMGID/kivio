@@ -370,7 +370,25 @@ mod tests {
 
     impl Profile {
         fn new(agent: &str) -> Self {
-            let directory = tempfile::tempdir().unwrap();
+            let temporary = std::env::temp_dir();
+            let directory = if agent == "codex" {
+                [
+                    Some(temporary),
+                    std::env::current_dir().ok(),
+                    std::env::var_os("PUBLIC")
+                        .map(|public| PathBuf::from(public).join("Documents")),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|path| {
+                    path.ancestors()
+                        .all(|ancestor| file_absent(&ancestor.join(".codex/config.toml")))
+                })
+                .find_map(|path| tempfile::tempdir_in(path).ok())
+                .expect("a writable quota fixture directory outside Codex project config")
+            } else {
+                tempfile::tempdir_in(temporary).unwrap()
+            };
             let home = directory.path().join("home");
             let workspace = directory.path().join("workspace");
             fs::create_dir(&home).unwrap();

@@ -3162,6 +3162,7 @@ fn map_tool_results(
         sink(UnifiedAgentEvent::ToolResult {
             tool_use_id,
             content,
+            structured_content: None,
             is_error,
         });
         if let Some(id) = child_id {
@@ -4152,7 +4153,7 @@ mod tests {
             );
             assert!(matches!(
                 emitted.as_slice(),
-                [UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: actual_error }]
+                [UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: actual_error, .. }]
                     if tool_use_id == "call_native" && content == "actual output"
                         && *actual_error == is_error
             ));
@@ -4191,7 +4192,7 @@ mod tests {
         ));
         assert!(matches!(
             &emitted[1],
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error }
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. }
                 if tool_use_id == "call_1" && content == "ok\n" && !is_error
         ));
     }

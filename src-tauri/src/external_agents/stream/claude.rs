@@ -1594,6 +1594,7 @@ impl ClaudeStreamState {
                                 sink(UnifiedAgentEvent::ToolResult {
                                     tool_use_id,
                                     content,
+                                    structured_content: None,
                                     is_error: block
                                         .get("is_error")
                                         .and_then(|v| v.as_bool())

@@ -3,7 +3,7 @@
 // 列表缓存见 pullRequestCache.ts：重启后先显示上次的列表，超过 STALE_MS 在后台刷新；
 // 首页到达后预取其他状态，切换状态时顶部控件始终保留。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDownUp, ExternalLink, FolderGit2, GitBranch, GitPullRequest, KeyRound, ListFilter, Loader2, RefreshCw, Search, SquareTerminal, Unplug, X } from 'lucide-react'
+import { ArrowDownUp, Bell, ExternalLink, FolderGit2, GitBranch, GitPullRequest, KeyRound, ListFilter, Loader2, RefreshCw, Search, SquareTerminal, Unplug, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { Button, IconButton } from '../../components/Button'
 import { ErrorNotice } from '../../components/AppNotice'
@@ -23,11 +23,11 @@ import {
   type PullRequestGroupKey,
   type PullRequestSort,
 } from './pullRequestModel'
-import { EmptyState, FiltersMenu, SkeletonRows, StateSegment } from './PullRequestParts'
-import { PullRequestRow } from './PullRequestRow'
+import { Collapse, EmptyState, FiltersMenu, SkeletonRows, StateSegment } from './PullRequestParts'
+import { PullRequestDetailView, PullRequestRow } from './PullRequestRow'
 import { PullRequestBranchCard } from './PullRequestBranchCard'
 import { PR_STATES, cacheKey, fetchFirstPage, isFetching, placeholderList, readCache, writeCache } from './pullRequestCache'
-import type { PullRequestStateFilter } from '../../api/dockContracts'
+import type { LinkedPullRequest, PullRequestStateFilter } from '../../api/dockContracts'
 
 const STALE_MS = 60_000
 const GH_INSTALL_URL = 'https://cli.github.com/'
@@ -122,11 +122,54 @@ function usePullRequestList(workdir: string, state: PullRequestStateFilter, acti
 
 type PullRequestsPanelProps = {
   workdir: string
+  conversationId?: string | null
   active: boolean
   lang: Lang
 }
 
-export function PullRequestsPanel({ workdir, active, lang }: PullRequestsPanelProps) {
+function useLinkedPullRequests(conversationId: string | null, workdir: string, active: boolean) {
+  const key = JSON.stringify([conversationId, workdir])
+  const [attempt, setAttempt] = useState(0)
+  const [snapshot, setSnapshot] = useState<{ key: string; links: LinkedPullRequest[]; revision: number; error: string } | null>(null)
+  const retry = useCallback(() => setAttempt((value) => value + 1), [])
+
+  useEffect(() => {
+    if (!conversationId || !active) return
+    let cancelled = false
+    let request = 0
+    let unlisten: (() => void) | undefined
+    const read = () => {
+      const reading = ++request
+      void dockApi.linkedPullRequests(conversationId).then(
+        (links) => {
+          if (cancelled || request !== reading) return
+          setSnapshot((prev) => ({ key, links, revision: (prev?.revision ?? 0) + 1, error: '' }))
+        },
+        (error: unknown) => {
+          if (cancelled || request !== reading) return
+          setSnapshot((prev) => ({ key, links: prev?.key === key ? prev.links : [], revision: prev?.revision ?? 0, error: String(error) }))
+        },
+      )
+    }
+
+    void dockApi.onLinkedPullRequestsChanged((changedId) => {
+      if (!cancelled && changedId === conversationId) read()
+    }).then((dispose) => {
+      if (cancelled) return dispose()
+      unlisten = dispose
+      read()
+    }, () => { if (!cancelled) read() })
+
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [conversationId, key, active, attempt])
+
+  return { snapshot: snapshot?.key === key ? snapshot : null, retry }
+}
+
+export function PullRequestsPanel({ workdir, conversationId = null, active, lang }: PullRequestsPanelProps) {
   const t = i18n[lang]
   const [stateFilter, setStateFilter] = useState<PullRequestStateFilter>('open')
   const [search, setSearch] = useState('')
@@ -138,6 +181,7 @@ export function PullRequestsPanel({ workdir, active, lang }: PullRequestsPanelPr
   const searchRef = useRef<HTMLInputElement>(null)
   const filtersPresence = usePresence(filtersOpen)
   const { data, placeholder, loading, loadingMore, error, refresh, loadMore } = usePullRequestList(workdir, stateFilter, active)
+  const { snapshot: linked, retry: retryLinked } = useLinkedPullRequests(conversationId, workdir, active)
   // 没有该状态的数据时，用其他状态的缓存占位（变淡显示），控件不动。
   const view = data ?? placeholder
   const pending = !data
@@ -152,7 +196,10 @@ export function PullRequestsPanel({ workdir, active, lang }: PullRequestsPanelPr
   const expandedKey = expanded?.workdir === workdir ? expanded.key : null
   const toggle = (key: string) => setExpanded(expandedKey === key ? null : { workdir, key })
   const closeFilters = useCallback(() => setFiltersOpen(false), [])
-  const reload = useCallback(() => { void refresh() }, [refresh])
+  const reload = useCallback(() => {
+    void refresh()
+    retryLinked()
+  }, [refresh, retryLinked])
 
   // 「/」聚焦搜索框（已在输入框内时不拦截）。
   useEffect(() => {
@@ -169,10 +216,41 @@ export function PullRequestsPanel({ workdir, active, lang }: PullRequestsPanelPr
     return () => window.removeEventListener('keydown', onKey)
   }, [active])
 
-  if (!workdir) return <EmptyState icon={<GitBranch size={18} strokeWidth={1.6} />} title={t.dockNoWorkdir} />
+  const linkedSection = linked && conversationId && (linked.links.length > 0 || linked.error) ? (
+    <section aria-label={t.prLinked}>
+      <ErrorNotice message={linked.error} actionLabel={t.prRetry} onAction={retryLinked} />
+      {linked.links.length > 0 && <div className="chat-pr-group-head">{t.prLinked}</div>}
+      {linked.links.map((item) => {
+        const key = `linked:${conversationId}:${item.url}`
+        const open = expandedKey === key
+        return (
+          <div key={item.url} className="px-2">
+            <Button size="sm" variant="ghost" fullWidth aria-expanded={open} onClick={() => toggle(key)}>
+              <GitPullRequest size={14} className="shrink-0" />
+              <span className="shrink-0 tabular-nums">#{item.number}</span>
+              <span className="min-w-0 flex-1 truncate text-left">{item.title}</span>
+              {item.watching && <span className="inline-flex shrink-0 items-center gap-1"><Bell size={12} />{t.prWatching}</span>}
+            </Button>
+            <Collapse open={open}>
+              {open && <PullRequestDetailView item={item} workdir={workdir} t={t} linked={{ conversationId, revision: linked.revision }} />}
+            </Collapse>
+          </div>
+        )
+      })}
+    </section>
+  ) : null
+
+  const withLinkedSection = (empty: React.ReactNode) => linkedSection ? (
+    <div className="chat-pr-panel custom-scrollbar overflow-y-auto">
+      {linkedSection}
+      {empty}
+    </div>
+  ) : empty
+
+  if (!workdir) return withLinkedSection(<EmptyState icon={<GitBranch size={18} strokeWidth={1.6} />} title={t.dockNoWorkdir} />)
 
   if (!view && error) {
-    return (
+    return withLinkedSection(
       <div className="chat-pr-panel">
         <ErrorNotice message={error} actionLabel={t.prRetry} onAction={reload} />
         <EmptyState icon={<GitPullRequest size={18} strokeWidth={1.6} />} title={t.prEmptyState}>
@@ -190,7 +268,7 @@ export function PullRequestsPanel({ workdir, active, lang }: PullRequestsPanelPr
       </Button>
     )
     if (data.status === 'gh_missing') {
-      return (
+      return withLinkedSection(
         <EmptyState icon={<SquareTerminal size={18} strokeWidth={1.6} />} title={t.prGhMissing} hint={t.prGhMissingHint}>
           <Button size="sm" variant="primary" onClick={() => openLink(GH_INSTALL_URL)}>
             <ExternalLink size={12} />
@@ -201,12 +279,12 @@ export function PullRequestsPanel({ workdir, active, lang }: PullRequestsPanelPr
       )
     }
     if (data.status === 'gh_unauthenticated') {
-      return <EmptyState icon={<KeyRound size={18} strokeWidth={1.6} />} title={t.prGhUnauth} hint={t.prGhUnauthHint}>{retry}</EmptyState>
+      return withLinkedSection(<EmptyState icon={<KeyRound size={18} strokeWidth={1.6} />} title={t.prGhUnauth} hint={t.prGhUnauthHint}>{retry}</EmptyState>)
     }
     if (data.status === 'no_github_remote') {
-      return <EmptyState icon={<Unplug size={18} strokeWidth={1.6} />} title={t.prNoGithub} hint={t.prNoGithubHint}>{retry}</EmptyState>
+      return withLinkedSection(<EmptyState icon={<Unplug size={18} strokeWidth={1.6} />} title={t.prNoGithub} hint={t.prNoGithubHint}>{retry}</EmptyState>)
     }
-    return <EmptyState icon={<GitBranch size={18} strokeWidth={1.6} />} title={t.dockGitNotRepo} />
+    return withLinkedSection(<EmptyState icon={<GitBranch size={18} strokeWidth={1.6} />} title={t.dockGitNotRepo} />)
   }
 
   const filterCount = activeFilterCount(filters)
@@ -290,6 +368,7 @@ export function PullRequestsPanel({ workdir, active, lang }: PullRequestsPanelPr
         className={`custom-scrollbar min-h-0 flex-1 overflow-y-auto pb-3 chat-pr-list${pending ? ' is-pending' : ''}`}
         aria-busy={pending || undefined}
       >
+        {linkedSection}
         {view && (
           <PullRequestBranchCard
             key={`${workdir}\n${view.currentBranch}`}

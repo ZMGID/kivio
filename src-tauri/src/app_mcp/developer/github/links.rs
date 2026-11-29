@@ -1,27 +1,78 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    issue_summary, load_json, parse_number, pull_request, save_json, watch, Context, DeveloperTool,
-    DeveloperTool::*, Repository, ISSUES, PULLS,
+    issue_summary, load_json, parse_number, pull_request, repository_url, save_json, watch, Context,
+    DeveloperTool, DeveloperTool::*, Repository, ISSUES, PULLS,
 };
 
 static LINKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const PAGE_SIZE: usize = 30;
 const MAX_LINKS: usize = 200;
 
-fn links_path(context: &Context<'_>, repo: &Repository) -> PathBuf {
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LinkedPullRequest {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub watching: bool,
+}
+
+fn links_path(state_dir: &Path, conversation: &str, repository: &str) -> PathBuf {
     let key = format!(
         "{:x}",
-        Sha256::digest(format!(
-            "{}\0{}",
-            context.conversation_id,
-            repo.slug.to_ascii_lowercase()
-        ))
+        Sha256::digest(format!("{conversation}\0{}", repository.to_ascii_lowercase()))
     );
-    context.state_dir.join(format!("links-{key}.json"))
+    state_dir.join(format!("links-{key}.json"))
+}
+
+fn load_links(
+    state_dir: &Path,
+    conversation: &str,
+    repository: &str,
+) -> Result<BTreeMap<String, Value>, String> {
+    load_json(&links_path(state_dir, conversation, repository))
+}
+
+fn pull_request_entries(
+    state_dir: &Path,
+    conversation: &str,
+    repository: &str,
+) -> Result<Vec<(u64, Value)>, String> {
+    let mut entries = load_links(state_dir, conversation, repository)?
+        .into_values()
+        .filter_map(|item| Some((item["number"].as_u64().filter(|number| *number > 0)?, item)))
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|(number, _)| *number);
+    Ok(entries)
+}
+
+pub(in crate::app_mcp::developer) fn pull_requests_for_dock(
+    state_dir: &Path,
+    conversation: &str,
+    repository: &str,
+) -> Result<Vec<LinkedPullRequest>, String> {
+    let entries = pull_request_entries(state_dir, conversation, repository)?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let watching = watch::numbers(state_dir, conversation, repository)?;
+    Ok(entries
+        .into_iter()
+        .map(|(number, item)| LinkedPullRequest {
+            number,
+            title: item["title"].as_str().unwrap_or_default().to_owned(),
+            url: repository_url(repository, PULLS, number),
+            watching: watching.contains(&number),
+        })
+        .collect())
 }
 
 async fn edit<T>(
@@ -30,7 +81,7 @@ async fn edit<T>(
     change: impl FnOnce(&mut BTreeMap<String, Value>) -> T,
 ) -> Result<T, String> {
     let _guard = LINKS.lock().await;
-    let path = links_path(ctx, repo);
+    let path = links_path(ctx.state_dir, ctx.conversation_id, &repo.slug);
     let mut current = load_json(&path)?;
     let result = change(&mut current);
     if current.len() > MAX_LINKS {
@@ -89,29 +140,23 @@ pub(super) async fn call(
                 json!({"url":url,"number":number,"key":number.to_string(),"repository":repo.slug,"wasLinked":removed}),
             )
         }
-        IssueLinks | PullRequestLinks => {
-            let links: BTreeMap<String, Value> = load_json(&links_path(ctx, repo))?;
-            let entries = links.values().filter(|item| {
-                if tool == IssueLinks {
-                    item.get("key").is_some()
-                } else {
-                    item.get("number").is_some() && in_state(item, args)
-                }
-            });
-            if tool == IssueLinks {
-                return Ok(json!({"issues":entries.collect::<Vec<_>>()}));
-            }
-            let watching = watch::numbers(ctx, repo)?;
-            let mut entries = entries
-                .cloned()
-                .map(|mut entry| {
-                    entry["watching"] =
-                        json!(watching.contains(&entry["number"].as_u64().unwrap_or_default()));
+        IssueLinks => {
+            let links = load_links(ctx.state_dir, ctx.conversation_id, &repo.slug)?;
+            let entries = links.values().filter(|item| item.get("key").is_some());
+            Ok(json!({"issues":entries.collect::<Vec<_>>()}))
+        }
+        PullRequestLinks => {
+            let entries = pull_request_entries(ctx.state_dir, ctx.conversation_id, &repo.slug)?;
+            let watching = watch::numbers(ctx.state_dir, ctx.conversation_id, &repo.slug)?;
+            let entries = entries
+                .into_iter()
+                .filter(|(_, entry)| in_state(entry, args))
+                .map(|(number, mut entry)| {
+                    entry["watching"] = json!(watching.contains(&number));
                     entry["stack"] = Value::Null;
                     entry
                 })
                 .collect::<Vec<_>>();
-            entries.sort_by_key(|value| value["number"].as_u64());
             let offset = args["cursor"]
                 .as_str()
                 .map(parse_number)
@@ -181,7 +226,7 @@ pub(super) async fn call(
             if args["states"].as_array().is_none_or(Vec::is_empty) {
                 return Err("Pass at least one pull request state".into());
             }
-            let current: BTreeMap<String, Value> = load_json(&links_path(ctx, repo))?;
+            let current = load_links(ctx.state_dir, ctx.conversation_id, &repo.slug)?;
             let numbers = current
                 .values()
                 .filter(|entry| in_state(entry, args))

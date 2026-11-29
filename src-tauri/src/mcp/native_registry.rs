@@ -25,7 +25,7 @@ use tauri::{AppHandle, Manager};
 use crate::chat::tools::{call_typed, ArgumentPolicy, ToolTimeout};
 use crate::native_tools::{
     build_delivery_artifact_for_path, resolve_tool_read_path, FileMutationResult,
-    NativeToolWorkspace,
+    NativeToolWorkspace, ShellToolOutcome,
 };
 use crate::settings::{ChatNativeToolsConfig, Settings};
 use crate::state::AppState;
@@ -733,6 +733,13 @@ pub fn text_tool_result(content: String) -> McpToolCallResult {
         structured_content: None,
         follow_up_user_messages: Vec::new(),
     }
+}
+
+fn shell_tool_result(content: String, outcome: ShellToolOutcome) -> Result<McpToolCallResult, String> {
+    let mut result = text_tool_result(content);
+    result.structured_content =
+        Some(serde_json::to_value(outcome).map_err(|error| error.to_string())?);
+    Ok(result)
 }
 
 fn call_html_tool<'a>(
@@ -1511,14 +1518,17 @@ fn call_run_command(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
                 &context.run_id,
             )
         });
-        let content = crate::native_tools::run_command(
+        let workspace_busy_at_start = ctx.native_ctx.filter(|context| context.depth == 0)
+            .map(|context| crate::chat::goal::workspace_busy(ctx.state, &context.conversation_id));
+        let (content, mut outcome) = crate::native_tools::run_command_with_outcome(
             ctx.workspace,
             ctx.arguments,
             Some(ctx.state),
             owner.as_deref(),
         )
         .await?;
-        Ok(text_tool_result(content))
+        outcome.workspace_busy_at_start = workspace_busy_at_start;
+        shell_tool_result(content, outcome)
     })
 }
 
@@ -1539,12 +1549,19 @@ fn call_bash_output(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
             )
         });
         let conversation_id = owner.as_deref();
-        let content = if has_job {
-            crate::native_tools::bash_output(ctx.state, ctx.arguments, conversation_id).await?
+        if has_job {
+            let (content, outcome) = crate::native_tools::bash_output_with_outcome(
+                ctx.state,
+                ctx.arguments,
+                conversation_id,
+            )
+            .await?;
+            shell_tool_result(content, outcome)
         } else {
-            crate::native_tools::list_background(ctx.state, ctx.arguments, conversation_id)?
-        };
-        Ok(text_tool_result(content))
+            let content =
+                crate::native_tools::list_background(ctx.state, ctx.arguments, conversation_id)?;
+            Ok(text_tool_result(content))
+        }
     })
 }
 
@@ -1762,6 +1779,86 @@ fn call_present_artifacts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn native_shell_results_distinguish_launch_from_process_exit() {
+        use super::super::registry::call_tool;
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut context = tauri::generate_context!();
+        context.config_mut().identifier = directory.path().to_string_lossy().into_owned();
+        context.config_mut().app.windows.clear();
+        let application = tauri::Builder::default()
+            .any_thread()
+            .manage(crate::state::test_app_state())
+            .build(context)
+            .unwrap();
+        let app = application.handle();
+        tauri::async_runtime::block_on(async {
+            let state = app.state::<AppState>();
+            let bash = native_run_command_tool();
+            let output = native_bash_output_tool();
+            let direct = call_tool(
+                app,
+                &state,
+                &bash,
+                json!({"command":"echo KIVIO_FG_STATUS", "cwd":directory.path()}),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(direct.content.contains("KIVIO_FG_STATUS"));
+            assert_eq!(
+                direct.structured_content,
+                Some(json!({"status":"exited","code":0})),
+            );
+            let projected = crate::chat::tool_output::from_mcp(&bash, direct).unwrap();
+            assert!(projected.content.contains("exit_code: 0"));
+            assert_eq!(
+                projected.structured_content,
+                Some(json!({"status":"exited","code":0})),
+            );
+
+            for code in [0, 7] {
+                let started = call_tool(
+                    app,
+                    &state,
+                    &bash,
+                    json!({
+                        "command":format!("exit {code}"), "cwd":directory.path(), "background":true
+                    }),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                let started = started.structured_content.unwrap();
+                let job_id = started["job_id"].as_str().unwrap();
+                assert_eq!(started, json!({"status":"running","job_id":job_id}));
+                let finished = call_tool(
+                    app,
+                    &state,
+                    &output,
+                    json!({"job_id":job_id,"wait_ms":5000}),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(finished.content.contains(&format!("exit_code: {code}")));
+                assert_eq!(
+                    finished.structured_content,
+                    Some(json!({"status":"exited","code":code,"job_id":job_id})),
+                );
+            }
+            let jobs = call_tool(app, &state, &output, json!({}), None, None).await.unwrap();
+            assert!(jobs.structured_content.is_none());
+            state.background_commands_handle().kill_all();
+        });
+    }
 
     #[test]
     fn adr_0008_load_modes_are_explicit() {

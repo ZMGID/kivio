@@ -2188,13 +2188,16 @@
         {
           "additionalProperties": false,
           "properties": {
+            "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "baseRevision": {
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
-            },
-            "connecting": {
-              "type": "boolean"
             },
             "conversationId": {
               "type": "string"
@@ -2225,7 +2228,6 @@
           },
           "required": [
             "type",
-            "connecting",
             "protocolVersion",
             "scope",
             "conversationId",

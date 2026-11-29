@@ -901,7 +901,7 @@ pub enum ChatRunEvent {
         retry: Option<ChatRetryStatusPayload>,
     },
     CliConnectionUpdated {
-        connecting: bool,
+        agent: Option<String>,
     },
     /// Pi `clear_queue` 在取消时退回的立刻引导 / follow-up 原文，前端写回输入框。
     /// 只在直播路径消费；快照回放忽略（避免打开旧对话时污染输入框）。
@@ -1098,7 +1098,7 @@ impl ChatProtocolState {
         self.single_running(conversation_id, |run| run.run_id.clone())
     }
 
-    pub(super) fn single_running<T>(
+    pub(crate) fn single_running<T>(
         &self,
         conversation_id: &str,
         read: impl FnOnce(&ChatRunSnapshot) -> T,
@@ -1114,12 +1114,12 @@ impl ChatProtocolState {
 
     /// Images from the shared MCP server are delivered with the owning CLI reply,
     /// including when the CLI omits tool results from its event stream.
-    pub(crate) fn add_cli_artifacts(
+    pub(crate) fn publish_cli_artifacts(
         &self,
         conversation: &str,
         run_id: &str,
-        files: Vec<crate::mcp::types::ChatToolArtifact>,
-    ) -> Result<(), String> {
+        publish: impl FnOnce() -> Result<Vec<crate::mcp::types::ChatToolArtifact>, String>,
+    ) -> Result<Vec<crate::mcp::types::ChatToolArtifact>, String> {
         let mut hub = self.hub();
         let pending = hub.runs.get_mut(run_id)
             .filter(|run| {
@@ -1128,8 +1128,9 @@ impl ChatProtocolState {
             })
             .and_then(|run| run.cli_artifacts.as_mut())
             .ok_or("The Kivio turn ended before image delivery")?;
-        pending.extend(files);
-        Ok(())
+        let files = publish()?;
+        pending.extend(files.iter().cloned());
+        Ok(files)
     }
 
     pub(crate) fn take_cli_artifacts(
@@ -1138,6 +1139,30 @@ impl ChatProtocolState {
     ) -> Vec<crate::mcp::types::ChatToolArtifact> {
         self.hub().runs.get_mut(run_id)
             .and_then(|run| run.cli_artifacts.take())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn stage_cli_message(
+        &self,
+        conversation: &str,
+        run_id: &str,
+        record: super::ToolCallRecord,
+    ) -> Result<(), String> {
+        let mut hub = self.hub();
+        let messages = hub.runs.get_mut(run_id)
+            .filter(|run| {
+                run.snapshot.conversation_id == conversation
+                    && run.snapshot.status == ChatRunStatus::Running
+            })
+            .and_then(|run| run.cli_messages.as_mut())
+            .ok_or("The Kivio turn ended before message delivery")?;
+        messages.push(record);
+        Ok(())
+    }
+
+    pub(crate) fn take_cli_messages(&self, run_id: &str) -> Vec<super::ToolCallRecord> {
+        self.hub().runs.get_mut(run_id)
+            .and_then(|run| run.cli_messages.take())
             .unwrap_or_default()
     }
 
@@ -1484,7 +1509,7 @@ pub struct ChatRunSnapshot {
     pub retry_status: Option<ChatRetryStatusPayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub cli_connecting: Option<bool>,
+    pub cli_connecting_agent: Option<String>,
     pub terminal: Option<ChatTerminalSnapshot>,
 }
 
@@ -1602,6 +1627,7 @@ impl PendingDelta {
 
 struct RunState {
     cli_artifacts: Option<Vec<crate::mcp::types::ChatToolArtifact>>,
+    cli_messages: Option<Vec<super::ToolCallRecord>>,
     snapshot: ChatRunSnapshot,
     replay: VecDeque<(usize, ChatRunEventEnvelope)>,
     replay_bytes: usize,
@@ -1754,13 +1780,14 @@ impl ChatProtocolHub {
             warnings: Vec::new(),
             status_note: None,
             retry_status: None,
-            cli_connecting: None,
+            cli_connecting_agent: None,
             terminal: None,
         };
         self.runs.insert(
             run_id.to_string(),
             RunState {
                 cli_artifacts: Some(Vec::new()),
+                cli_messages: Some(Vec::new()),
                 snapshot,
                 replay: VecDeque::new(),
                 replay_bytes: 0,
@@ -2240,8 +2267,8 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             snapshot.status_note = note.clone();
             snapshot.retry_status = retry.clone();
         }
-        ChatRunEvent::CliConnectionUpdated { connecting } => {
-            snapshot.cli_connecting = connecting.then_some(true);
+        ChatRunEvent::CliConnectionUpdated { agent } => {
+            snapshot.cli_connecting_agent.clone_from(agent);
         }
         ChatRunEvent::RunCompleted {
             full,
@@ -2256,7 +2283,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             snapshot.pending_interactions.clear();
             snapshot.status_note = None;
             snapshot.retry_status = None;
-            snapshot.cli_connecting = None;
+            snapshot.cli_connecting_agent = None;
         }
         ChatRunEvent::RunFailed {
             error,
@@ -2273,7 +2300,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             snapshot.pending_interactions.clear();
             snapshot.status_note = None;
             snapshot.retry_status = None;
-            snapshot.cli_connecting = None;
+            snapshot.cli_connecting_agent = None;
         }
         ChatRunEvent::RunCancelled {
             full,
@@ -2288,7 +2315,7 @@ fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent) {
             snapshot.pending_interactions.clear();
             snapshot.status_note = None;
             snapshot.retry_status = None;
-            snapshot.cli_connecting = None;
+            snapshot.cli_connecting_agent = None;
         }
         _ => {}
     }

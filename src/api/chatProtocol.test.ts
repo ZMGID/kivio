@@ -460,10 +460,10 @@ describe('chat protocol sequencing', () => {
     const seen: ChatRunEventEnvelope[] = []
     chatProtocolTesting.subscribe((item) => { if (item.scope === 'run') seen.push(item) })
     const retry = { attempt: 2, maxRetries: 10, retryAtMs: 8000, reason: 'Server overloaded' }
-    chatProtocolTesting.applySnapshot(snapshot({ statusNote: 'retry 2/10', retryStatus: retry, cliConnecting: true }))
+    chatProtocolTesting.applySnapshot(snapshot({ statusNote: 'retry 2/10', retryStatus: retry, cliConnectingAgent: 'Codex CLI' }))
     expect(seen.slice(1)).toMatchObject([
       { type: 'status_note_updated', note: 'retry 2/10', retry },
-      { type: 'cli_connection_updated', connecting: true },
+      { type: 'cli_connection_updated', agent: 'Codex CLI' },
     ])
   })
 

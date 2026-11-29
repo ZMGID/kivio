@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use super::commands::send::{
@@ -583,6 +583,7 @@ pub(crate) struct OrchestrationQueue {
     path: PathBuf,
     state: Mutex<QueueState>,
     changed: tokio::sync::Notify,
+    projection_changed: tokio::sync::watch::Sender<()>,
     // Order a subtree cancellation against in-flight native steering receipts.
     pub(super) steering_effects: tokio::sync::RwLock<()>,
 }
@@ -806,6 +807,7 @@ impl OrchestrationQueue {
         Ok(Self {
             path,
             changed: Default::default(),
+            projection_changed: tokio::sync::watch::channel(()).0,
             steering_effects: Default::default(),
             state: Mutex::new(QueueState {
                 snapshot,
@@ -829,6 +831,7 @@ impl OrchestrationQueue {
         Self::persist(&self.path, &candidate)?;
         state.snapshot = candidate;
         self.changed.notify_waiters();
+        self.projection_changed.send_replace(());
         Ok(result)
     }
 
@@ -1728,6 +1731,13 @@ impl OrchestrationQueue {
     }
 
     pub(crate) fn resume(&self, app: &AppHandle) {
+        let mut projection_changed = self.projection_changed.subscribe();
+        let app_for_projection = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while projection_changed.changed().await.is_ok() {
+                let _ = app_for_projection.emit("chat-delegation-changed", ());
+            }
+        });
         let threads: Vec<String> = self
             .state
             .lock()
@@ -1741,6 +1751,14 @@ impl OrchestrationQueue {
             self.start_worker(app, &thread);
         }
         self.wake_parents(app);
+    }
+
+    pub(super) fn notify_conversation_metadata_changed(&self, id: &str) {
+        let state = self.state.lock().unwrap();
+        let threads = &state.snapshot.threads;
+        if threads.contains_key(id) || threads.values().any(|thread| thread.owner == id) {
+            self.projection_changed.send_replace(());
+        }
     }
 
     pub(super) fn wake_parents(&self, app: &AppHandle) {

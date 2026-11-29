@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { DevicePanel } from './DevicePanel'
 import { deviceApi, type DeviceInventory, type LocalDevice } from './deviceApi'
+import { AppNoticeHost } from '../../components/AppNotice'
 
 vi.mock('./deviceApi', () => ({
   deviceApi: {
@@ -62,5 +63,27 @@ describe('Devices dock', () => {
     await screen.findByRole('button', { name: 'Open Pixel' })
     await act(async () => { finish(first) })
     expect(screen.queryByRole('img')).not.toBeInTheDocument()
+  })
+
+  it('reports a failed initial capture, retries, and keeps the last image on a later failure', async () => {
+    vi.mocked(deviceApi.list).mockResolvedValue(inventory(true))
+    vi.mocked(deviceApi.screenshot).mockRejectedValueOnce(new Error('Initial screenshot failed'))
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new Error('Screen refresh failed'))
+      .mockResolvedValueOnce(second)
+    render(<><AppNoticeHost lang="en" /><DevicePanel conversationId="conv-first" lang="en" /></>)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Initial screenshot failed')
+    expect(screen.queryByRole('img')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry capture' }))
+    const image = await screen.findByRole('img', { name: 'Pixel screenshot' })
+    expect(image).toHaveAttribute('src', first)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh screen' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Screen refresh failed')
+    expect(image).toHaveAttribute('src', first)
+    fireEvent.click(screen.getByRole('button', { name: 'Retry capture' }))
+    await waitFor(() => expect(image).toHaveAttribute('src', second))
   })
 })

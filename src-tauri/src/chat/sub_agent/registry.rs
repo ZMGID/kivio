@@ -47,6 +47,7 @@ pub struct AgentRecord {
 #[derive(Default)]
 pub struct AgentRegistry {
     inner: Mutex<Inner>,
+    published_changed: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -128,7 +129,27 @@ impl AgentRegistry {
         )?;
         record.published = true;
         record.last_activity = now_ms();
+        self.published_changed.notify_waiters();
         Ok(record.clone())
+    }
+
+    pub(crate) async fn wait_for_acceptance(&self, record: &AgentRecord) -> Result<(), String> {
+        loop {
+            let changed = self.published_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let current = self
+                .get(&record.root, &record.id)
+                .filter(|current| {
+                    current.generation == record.generation
+                        && current.status != AgentStatus::Aborted
+                })
+                .ok_or("Subagent changed before task acceptance")?;
+            if current.published {
+                return Ok(());
+            }
+            changed.await;
+        }
     }
 
     pub(crate) fn accepted_lineage(&self, record: &AgentRecord) -> Result<bool, String> {
@@ -413,6 +434,31 @@ mod tests {
         let b = registry.register(b);
         assert!(registry.publish("root", "B", b.generation).is_err());
         assert!(!registry.get("root", "B").unwrap().published);
+    }
+
+    #[tokio::test]
+    async fn speculative_waiter_only_proceeds_after_durable_acceptance() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = AgentRegistry::default();
+        let mut worker = record("root", "A");
+        worker.published = false;
+        let blocked = directory.path().join("blocked");
+        std::fs::write(&blocked, "file").unwrap();
+        worker.session_file = blocked.join("A.jsonl");
+        let worker = registry.register(worker);
+        let acceptance = registry.wait_for_acceptance(&worker);
+        tokio::pin!(acceptance);
+        assert!(futures::poll!(acceptance.as_mut()).is_pending());
+        assert!(registry.publish("root", "A", worker.generation).is_err());
+        assert!(futures::poll!(acceptance.as_mut()).is_pending());
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        registry.publish("root", "A", worker.generation).unwrap();
+        assert_eq!(
+            futures::poll!(acceptance.as_mut()),
+            std::task::Poll::Ready(Ok(())),
+        );
+        assert!(is_accepted(&worker.session_file, "root", "A").unwrap());
     }
 
     #[test]

@@ -828,7 +828,8 @@ impl Tool {
             Self::TaskStatus | Self::TaskCancel => {
                 let args: Task = parse(arguments)?;
                 if matches!(self, Self::TaskCancel) {
-                    return cancel_task(app, &queue, caller, &args.task_id).await;
+                    return cancel_task(app, &queue, TaskCancellation::Tool(caller), &args.task_id)
+                        .await;
                 }
                 let mut entry = queue.get(owner, &args.task_id)?;
                 if caller.target(app, &queue, &entry.thread_id).is_err() {
@@ -1205,44 +1206,60 @@ pub(crate) async fn chat_cancel_delegated_task(
     conversation_id: String,
     task_id: String,
 ) -> Result<(), String> {
-    let queue = app.state::<OrchestrationQueue>();
-    if !queue.get(&conversation_id, &task_id)?.is_delegation() {
-        return Err("The task is not a delegation".into());
-    }
-    let grant = credential_grant(&app, &conversation_id);
-    let caller = Caller::Chat {
-        source: &conversation_id,
-        grant: grant.as_deref(),
-    };
-    cancel_task(&app, &queue, caller, &task_id)
-        .await
-        .map(|_| ())
+    let queue = app
+        .try_state::<OrchestrationQueue>()
+        .ok_or("Orchestration is unavailable")?;
+    cancel_task(
+        &app,
+        &queue,
+        TaskCancellation::Desktop(&conversation_id),
+        &task_id,
+    )
+    .await
+    .map(|_| ())
+}
+
+enum TaskCancellation<'a> {
+    Desktop(&'a str),
+    Tool(Caller<'a>),
 }
 
 async fn cancel_task(
     app: &AppHandle,
     queue: &OrchestrationQueue,
-    caller: Caller<'_>,
+    authority: TaskCancellation<'_>,
     task_id: &str,
 ) -> Result<Value, String> {
     let _creation = CREATE_CHILD.lock().await;
     let _steering = queue.steering_effects.write().await;
-    if let Caller::Chat { source, grant } = caller {
+    let (owner, tool_caller) = match &authority {
+        TaskCancellation::Desktop(owner) => (*owner, None),
+        TaskCancellation::Tool(caller) => (caller.owner(), Some(caller)),
+    };
+    if let Some(Caller::Chat { source, grant }) = tool_caller {
+        let grant = *grant;
         workspace_source(app, source, grant, true)?;
     }
-    let entry = queue.get(caller.owner(), task_id)?;
-    caller.target(app, queue, &entry.thread_id)?;
+    let entry = queue.get(owner, task_id)?;
+    if let Some(caller) = tool_caller {
+        caller.target(app, queue, &entry.thread_id)?;
+    } else if !entry.is_delegation() {
+        return Err("The task is not a delegation".into());
+    }
     if !entry.status.is_pending() {
         return receipt(entry);
     }
-    let mut links = Vec::new();
-    if entry.is_delegation() {
-        links = queue.subtree(&entry.thread_id)?;
+    let links = if entry.is_delegation() {
+        queue.subtree(&entry.thread_id)?
+    } else {
+        Vec::new()
+    };
+    if tool_caller.is_some() {
         for (parent, child) in &links {
             verify_target(app, queue, parent, child)?;
         }
     }
-    let (result, reservations) = queue.cancel_task(caller.owner(), task_id, &links)?;
+    let (result, reservations) = queue.cancel_task(owner, task_id, &links)?;
     let state = app.state::<AppState>();
     for (thread, reservation) in reservations {
         state
@@ -2131,6 +2148,81 @@ mod tests {
     use crate::external_agents::run::regression_tests::{
         conversation, isolated_peer_test, mcp_call, mcp_initialize, run_peer, with_acp_peer,
     };
+
+    #[test]
+    fn desktop_stops_a_delegated_branch_after_the_parent_permission_changes() {
+        if isolated_peer_test() {
+            return;
+        }
+        with_acp_peer("cancel-delegation", |app, directory| {
+            assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
+            run_peer(async {
+                let mut parent = conversation("conv_stop_parent");
+                parent.agent_runtime.external_sandbox = Some("ask".into());
+                parent.external_cwd = Some(directory.join("workspace").to_string_lossy().into());
+                let mut child = conversation("conv_stop_child");
+                child.agent_runtime = parent.agent_runtime.clone();
+                child.external_cwd = parent.external_cwd.clone();
+                let mut nested = child.clone();
+                nested.id = "conv_stop_nested".into();
+                for conversation in [&parent, &child, &nested] {
+                    repository(app).create(app, conversation.clone()).await.unwrap();
+                }
+
+                let queue = app.state::<OrchestrationQueue>();
+                let enqueue = |source: &Conversation, target: &Conversation| {
+                    queue
+                        .register_scoped_thread(
+                            &source.id,
+                            &target.id,
+                            &registration_scope(app, source).unwrap(),
+                            None,
+                        )
+                        .unwrap();
+                    queue
+                        .save_submission(
+                            &source.id,
+                            &target.id,
+                            "Controlled task",
+                            None,
+                            None,
+                            QueueStatus::Running,
+                            true,
+                            None,
+                        )
+                        .unwrap()
+                        .0
+                };
+                let task = enqueue(&parent, &child);
+                let nested_task = enqueue(&child, &nested);
+                repository(app)
+                    .mutate(app, &parent.id, |thread| {
+                        thread.agent_runtime.external_sandbox = Some("full".into());
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+
+                let grant = credential_grant(app, &parent.id);
+                let tool = TaskCancellation::Tool(Caller::Chat {
+                    source: &parent.id,
+                    grant: grant.as_deref(),
+                });
+                assert!(cancel_task(app, &queue, tool, &task.id)
+                    .await
+                    .unwrap_err()
+                    .contains("scope changed"));
+                assert!(chat_cancel_delegated_task(app.clone(), child.id.clone(), task.id.clone())
+                    .await
+                    .is_err());
+                chat_cancel_delegated_task(app.clone(), parent.id.clone(), task.id.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(queue.get(&parent.id, &task.id).unwrap().status, QueueStatus::Cancelled);
+                assert_eq!(queue.get(&child.id, &nested_task.id).unwrap().status, QueueStatus::Cancelled);
+            });
+        });
+    }
 
     #[test]
     fn kivio_server_keeps_earlier_cross_cli_grants_after_full_access_inheritance() {

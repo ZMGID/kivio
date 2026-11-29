@@ -23,7 +23,10 @@ pub use sandbox_exports::{
     SandboxExportContext,
 };
 pub use shell::run_command;
-pub(crate) use shell::{apply_plugin_bin_path, build_shell_command};
+pub(crate) use shell::{
+    apply_plugin_bin_path, bash_output_with_outcome, build_shell_command, run_command_with_outcome,
+    ShellToolOutcome,
+};
 pub use shell::{
     bash_foreground_timeout_ms, bash_output, kill_background, kill_process_group, list_background,
     run_captured_command, run_command_shell_hint, BackgroundCommand, BackgroundCommandStatus,

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
@@ -401,6 +401,17 @@ pub async fn run_command(
     state: Option<&AppState>,
     conversation_id: Option<&str>,
 ) -> Result<String, String> {
+    run_command_with_outcome(workspace, arguments, state, conversation_id)
+        .await
+        .map(|(content, _)| content)
+}
+
+pub(crate) async fn run_command_with_outcome(
+    workspace: &NativeToolWorkspace,
+    arguments: &Value,
+    state: Option<&AppState>,
+    conversation_id: Option<&str>,
+) -> Result<(String, ShellToolOutcome), String> {
     let command = arguments
         .get("command")
         .and_then(|v| v.as_str())
@@ -451,12 +462,19 @@ pub async fn run_command(
     } else {
         offload_large_output(formatted)
     };
-    if let Some(code) = output.status_code {
-        if code != 0 {
-            return Err(formatted);
-        }
+    if output.status_code.is_some_and(|code| code != 0) {
+        return Err(formatted);
     }
-    Ok(formatted)
+    Ok((
+        formatted,
+        ShellToolOutcome {
+            status: BackgroundCommandStatus::Exited {
+                code: output.status_code,
+            },
+            job_id: None,
+            workspace_busy_at_start: None,
+        },
+    ))
 }
 
 /// Above this size, a command's full output is written to a temp file and the
@@ -630,6 +648,7 @@ fn is_long_running_dev_command(command: &str) -> bool {
     lowered.split(['&', ';', '|']).any(|part| {
         let mut words = part.split_whitespace();
         let mut command = words.next();
+        let mut npm_separator_pending = false;
         match command {
             Some("npx" | "yarn" | "bunx") => command = words.next(),
             Some("pnpm") => {
@@ -643,10 +662,22 @@ fn is_long_running_dev_command(command: &str) -> bool {
                     return false;
                 }
                 command = words.next();
+                if command == Some("--") {
+                    command = words.next();
+                } else {
+                    npm_separator_pending = true;
+                }
             }
             _ => {}
         }
-        command == Some("vite") && !matches!(words.next(), Some("build" | "preview" | "optimize"))
+        if command != Some("vite") {
+            return false;
+        }
+        let mut subcommand = words.next();
+        if npm_separator_pending && subcommand == Some("--") {
+            subcommand = words.next();
+        }
+        !matches!(subcommand, Some("build" | "preview" | "optimize"))
     })
 }
 
@@ -656,7 +687,7 @@ pub const BG_CMD_LOG_PREFIX: &str = "kivio-bgcmd-";
 
 /// Lifecycle of a tracked background command. Mirrors the MCP Tasks status
 /// vocabulary (running/completed/failed/cancelled) in Kivio terms.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case", tag = "status")]
 pub enum BackgroundCommandStatus {
     /// Process still alive (or we have not yet observed it exit).
@@ -673,6 +704,16 @@ impl BackgroundCommandStatus {
     fn is_terminal(&self) -> bool {
         !matches!(self, BackgroundCommandStatus::Running)
     }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct ShellToolOutcome {
+    #[serde(flatten)]
+    pub(crate) status: BackgroundCommandStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_busy_at_start: Option<bool>,
 }
 
 /// A registered background command. Holds the leader pid (for process-group
@@ -768,7 +809,7 @@ async fn run_shell_command_background(
     cwd: PathBuf,
     state: Option<&AppState>,
     conversation_id: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(String, ShellToolOutcome), String> {
     let job_id = uuid::Uuid::new_v4().to_string();
     let log_path = std::env::temp_dir().join(format!("{BG_CMD_LOG_PREFIX}{job_id}.log"));
 
@@ -826,9 +867,17 @@ async fn run_shell_command_background(
             .id()
             .map(|id| id.to_string())
             .unwrap_or_else(|| "unknown".to_string());
-        return Ok(format!(
+        let content = format!(
             "background: true\npid: {pid_text}\ncwd: {}\ncommand: {command}\n\nStarted in the background. (No job registry available in this context; the process keeps running and is not tracked.)\n",
             cwd.display()
+        );
+        return Ok((
+            content,
+            ShellToolOutcome {
+                status: BackgroundCommandStatus::Running,
+                job_id: None,
+                workspace_busy_at_start: None,
+            },
         ));
     };
 
@@ -903,9 +952,17 @@ async fn run_shell_command_background(
         }
     });
 
-    Ok(format!(
+    let content = format!(
         "background: true\njob_id: {job_id}\npid: {pid_text}\ncwd: {}\ncommand: {command}\n\nStarted in the background (never-ending server). It keeps running after this tool returns until kill_background or the app exits. Check logs with bash_output (job_id: {job_id}, default wait ~30s). Finite commands that will exit should stay in the foreground — omit background and let bash wait until they finish. List jobs with bash_output (no job_id). Do not start the same dev server twice.\n",
         cwd.display()
+    );
+    Ok((
+        content,
+        ShellToolOutcome {
+            status: BackgroundCommandStatus::Running,
+            job_id: Some(job_id),
+            workspace_busy_at_start: None,
+        },
     ))
 }
 
@@ -1045,6 +1102,16 @@ pub async fn bash_output(
     arguments: &Value,
     conversation_id: Option<&str>,
 ) -> Result<String, String> {
+    bash_output_with_outcome(state, arguments, conversation_id)
+        .await
+        .map(|(content, _)| content)
+}
+
+pub(crate) async fn bash_output_with_outcome(
+    state: &AppState,
+    arguments: &Value,
+    conversation_id: Option<&str>,
+) -> Result<(String, ShellToolOutcome), String> {
     let job_id = arguments
         .get("job_id")
         .and_then(|v| v.as_str())
@@ -1061,22 +1128,21 @@ pub async fn bash_output(
     loop {
         let (status, new_text, new_offset, command) =
             snapshot_bash_output(state, job_id, since_offset, conversation_id)?;
-        let ready = status.is_terminal() || wait_ms == 0 || tokio::time::Instant::now() >= deadline;
-        if ready {
-            return Ok(format_bash_output(
-                job_id, &command, &status, new_text, new_offset,
-            ));
-        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let slice = remaining.min(std::time::Duration::from_millis(
-            BASH_OUTPUT_POLL_INTERVAL_MS,
-        ));
-        if slice.is_zero() {
-            return Ok(format_bash_output(
-                job_id, &command, &status, new_text, new_offset,
+        if status.is_terminal() || remaining.is_zero() {
+            return Ok((
+                format_bash_output(job_id, &command, &status, new_text, new_offset),
+                ShellToolOutcome {
+                    status,
+                    job_id: Some(job_id.to_owned()),
+                    workspace_busy_at_start: None,
+                },
             ));
         }
-        tokio::time::sleep(slice).await;
+        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(
+            BASH_OUTPUT_POLL_INTERVAL_MS,
+        )))
+        .await;
     }
 }
 
@@ -2741,6 +2807,8 @@ mod tests {
             "vitest",
             "vite preview",
             "vite optimize",
+            "npm exec vite -- build",
+            "npm exec -- vite build",
             "pnpm exec vitest run",
             "npm exec vitest run",
             "echo text,vite",
@@ -2757,6 +2825,8 @@ mod tests {
             "yarn vite",
             "bunx vite",
             "npm exec vite -- --port 5173",
+            "npm exec -- vite --port 5173",
+            "npm exec -- vite -- build",
             "echo ok; vite",
             "echo ok || vite",
             "echo ok | vite",

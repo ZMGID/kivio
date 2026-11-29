@@ -348,7 +348,7 @@ const MessageRowBubble = memo(function MessageRowBubble({
         {...bubbleProps}
         message={liveMessage}
         messageStreaming={live.messageStreaming}
-        cliConnecting={snapshot.cliConnecting}
+        cliConnectingAgent={snapshot.cliConnectingAgent}
         markdownStreaming={live.markdownStreaming}
         reasoningStreaming={live.reasoningLive && snapshot.reasoningStreaming}
         reasoningDurationMs={snapshot.reasoningDurationMs}

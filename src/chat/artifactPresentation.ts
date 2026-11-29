@@ -71,6 +71,12 @@ export function messageFromKivioTool(tool: ToolCallRecord): string | undefined {
   }
 }
 
+export function kivioMessageReceiptId(tool: ToolCallRecord): string | undefined {
+  if (normalizeToolCallStatus(tool.status) !== 'completed' || kivioMcpInvocation(tool)?.name !== 'send_to_user') return
+  const result = kivioMcpResult(tool)
+  if (result?.sent === true && typeof result.message_id === 'string') return result.message_id
+}
+
 export function htmlRenderReferenceFromToolCall(toolCall: ToolCallRecord): HtmlRenderReference | null {
   if (normalizeToolCallStatus(toolCall.status) !== 'completed') return null
   const structured = toolCall.structured_content ?? toolCall.structuredContent

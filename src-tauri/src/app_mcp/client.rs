@@ -371,9 +371,22 @@ impl ClientTool {
                     .chat_protocol()
                     .single_running_id(source)
                     .ok_or("No active turn for this message")?;
-                let record = serde_json::from_value(json!({"id":uuid::Uuid::new_v4().to_string(),"name":self.name(),"source":"mcp","server_id":super::SERVER_NAME,"arguments":"{}","status":"success","structured_content":{"kivioMessage":args["message"]}})).map_err(|e|e.to_string())?;
-                crate::chat::commands::interaction::emit_chat_tool_record(app, &run, &record);
-                Ok(json!({"sent":true}))
+                let generations = state.chat_runtime().active_generation_ids(source);
+                let [generation] = generations.as_slice() else {
+                    return Err("No unique active turn for message delivery".into());
+                };
+                let id = uuid::Uuid::new_v4().to_string();
+                let record: crate::chat::ToolCallRecord = serde_json::from_value(json!({
+                    "id": id, "name": self.name(), "source": "mcp", "server_id": super::SERVER_NAME,
+                    "arguments": "{}", "status": "success", "started_at": chrono::Utc::now().timestamp_millis(),
+                    "structured_content": {"kivioMessage": args["message"]},
+                })).map_err(|e| e.to_string())?;
+                state.chat_runtime().while_generation_active(source, *generation, || {
+                    state.chat_protocol().stage_cli_message(source, &run, record.clone())?;
+                    crate::chat::commands::interaction::emit_chat_tool_record(app, &run, &record);
+                    Ok::<_, String>(())
+                }).ok_or("The Kivio turn ended before message delivery")??;
+                Ok(json!({"sent":true,"message_id":id}))
             }
             Self::Ask | Self::Secret => {
                 let prompt = if self == Self::Secret {

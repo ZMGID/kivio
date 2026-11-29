@@ -1,6 +1,9 @@
 import { createContext, useCallback, useSyncExternalStore } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { record, text } from '../api/subagents'
 import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
+import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
 import { normalizeToolCallStatus } from './toolStatus'
 import type { ToolCallRecord } from './types'
 import type { SharedSubagentMember } from './SharedSubagentGroup'
@@ -18,9 +21,19 @@ const statuses = {
   interrupted: ['已中断', 'Interrupted'],
 }
 type Status = keyof typeof statuses
+const peerStatuses = {
+  awaiting_approval: ['等待远端确认', 'Awaiting approval in linked environment'],
+  submitted: ['已提交到远端', 'Submitted to linked environment'],
+  declined: ['远端已拒绝', 'Declined in linked environment'],
+}
+type PeerStatus = keyof typeof peerStatuses
 
 function isStatus(value: unknown): value is Status {
   return typeof value === 'string' && Object.hasOwn(statuses, value)
+}
+
+function isPeerStatus(value: unknown): value is PeerStatus {
+  return typeof value === 'string' && Object.hasOwn(peerStatuses, value)
 }
 
 export function isDelegationPending(status: Status): boolean {
@@ -29,30 +42,31 @@ export function isDelegationPending(status: Status): boolean {
 
 type TaskIdentity = { taskId: string; threadId: string }
 type Receipt = TaskIdentity & {
-  status: Status
   title: string
   runtime: string
-  remote: boolean
   error?: string
-}
+} & ({ remote: true; status: Status | PeerStatus } | { remote: false; status: Status })
+type PeerReceipt = Extract<Receipt, { remote: true }>
 
 export function delegationReceipt(tool: ToolCallRecord): Receipt | null {
-  if (normalizeToolCallStatus(tool.status) !== 'completed') return null
+  const toolStatus = normalizeToolCallStatus(tool.status)
+  if (toolStatus !== 'running' && toolStatus !== 'completed') return null
   const call = kivioMcpInvocation(tool)
   if (call?.name !== 'delegate_task') return null
   const result = kivioMcpResult(tool)
-  if (!result || typeof result.id !== 'string' || !result.id || typeof result.thread_id !== 'string'
-    || !result.thread_id || !isStatus(result.status)) return null
-  return {
-    taskId: result.id,
-    threadId: result.thread_id,
-    status: result.status,
-    remote: result.thread_id.startsWith('peer:'),
+  if (!result) return null
+  const { id: taskId, thread_id: threadId, status } = result
+  if (typeof taskId !== 'string' || !taskId || typeof threadId !== 'string' || !threadId) return null
+  const receipt = {
+    taskId,
+    threadId,
     title: typeof call.args.title === 'string' ? call.args.title
-      : typeof call.args.task === 'string' ? call.args.task.slice(0, 120) : '',
-    runtime: typeof call.args.agent === 'string' ? call.args.agent : '',
-    error: typeof result.error === 'string' ? result.error : undefined,
+      : text(call.args.task).slice(0, 120),
+    runtime: text(record(call.args.target).agent) || text(call.args.agent),
+    error: text(result.error) || undefined,
   }
+  if (threadId.startsWith('peer:')) return isPeerStatus(status) || isStatus(status) ? { ...receipt, remote: true, status } : null
+  return isStatus(status) ? { ...receipt, remote: false, status } : null
 }
 
 export type DelegationChild = TaskIdentity & {
@@ -85,6 +99,20 @@ type Subscription = {
 }
 const subscriptions = new Map<string, Subscription>()
 const pendingStops = new Map<string, Promise<void>>()
+let projectionEvents: Promise<UnlistenFn | undefined> | undefined
+
+function listenForProjectionChanges() {
+  if (projectionEvents) return projectionEvents
+  const events = listen('chat-delegation-changed', () => {
+    if (projectionEvents !== events) return
+    subscriptions.forEach(entry => entry.refresh())
+  }).catch(() => {
+    if (projectionEvents === events) projectionEvents = undefined
+    return undefined
+  })
+  projectionEvents = events
+  return events
+}
 
 function subscribe(conversationId: string, listener: () => void) {
   let subscription = subscriptions.get(conversationId)
@@ -109,14 +137,15 @@ function subscribe(conversationId: string, listener: () => void) {
         // Keep the last queue snapshot through transient desktop IPC errors.
       } finally {
         loading = false
+        const refresh = refreshRequested
+        refreshRequested = false
         if (entry.listeners.size && !document.hidden && subscriptions.get(conversationId) === entry) {
-          const delay = refreshRequested ? 0 : entry.snapshot.children.some(child => isDelegationPending(child.status)) ? 500 : 2000
-          refreshRequested = false
-          timer = setTimeout(update, delay)
+          if (refresh) timer = setTimeout(update, 0)
+          else if (entry.snapshot.children.some(child => isDelegationPending(child.status))) timer = setTimeout(update, 500)
         }
       }
     }
-    const onVisibility = () => { if (document.hidden) clearTimeout(timer); else void update() }
+    const onVisibility = () => { if (document.hidden) clearTimeout(timer); else entry.refresh() }
     const entry: Subscription = {
       snapshot: empty,
       fingerprint: JSON.stringify(empty),
@@ -127,16 +156,24 @@ function subscribe(conversationId: string, listener: () => void) {
     document.addEventListener('visibilitychange', onVisibility)
     subscriptions.set(conversationId, entry)
     subscription = entry
+    // Register before reading so a child created during initial load cannot be missed.
+    void listenForProjectionChanges().then(() => {
+      if (entry.listeners.size) entry.refresh()
+    })
   }
   const entry = subscription
   entry.listeners.add(listener)
-  if (entry.listeners.size === 1) entry.refresh()
   return () => {
     entry.listeners.delete(listener)
     queueMicrotask(() => {
       if (entry.listeners.size || subscriptions.get(conversationId) !== entry) return
       entry.dispose()
       subscriptions.delete(conversationId)
+      if (!subscriptions.size && projectionEvents) {
+        const events = projectionEvents
+        projectionEvents = undefined
+        void events.then(unlisten => unlisten?.()).catch(() => {})
+      }
     })
   }
 }
@@ -189,30 +226,73 @@ export function asSubagentMember(child: DelegationChild, openConversation?: (id:
 
 export const DelegationProjectionContext = createContext<DelegationProjection>(empty)
 
-export function delegationForMessage(children: readonly DelegationChild[], messageId: string, tools: readonly ToolCallRecord[]) {
+export function delegationForMessage(children: readonly DelegationChild[], messageId: string, tools: readonly ToolCallRecord[], live: boolean) {
+  const localTasks = new Map<string, string>()
+  const batchReceipts = new Map<ToolCallRecord, Extract<McpActionReceiptData, { resource: 'conversation' }>>()
+  const remote = new Map<string, PeerReceipt>()
   const calls = tools.flatMap(tool => {
     const receipt = delegationReceipt(tool)
-    return receipt ? [{ tool, receipt }] : []
+    if (receipt) {
+      if (receipt.remote) remote.set(receipt.taskId, receipt)
+      else localTasks.set(receipt.taskId, receipt.threadId)
+      return [{ tool, receipt }]
+    }
+    if (!children.length) return []
+    const batch = mcpActionReceipt(tool)
+    if (batch?.resource === 'conversation' && batch.rows.some(row => row.kind === 'created' && row.taskId)) {
+      batchReceipts.set(tool, batch)
+      for (const row of batch.rows) {
+        if (row.kind === 'created' && row.taskId) localTasks.set(row.taskId, row.conversationId)
+      }
+    }
+    return []
   })
   const owned = children.filter(child => child.parentMessageId === messageId
-    || (child.parentMessageId === null && calls.some(({ receipt }) => receipt.taskId === child.taskId && receipt.threadId === child.threadId)))
-  const remote = new Map(calls.filter(({ receipt }) => receipt.remote)
-    .map(({ receipt }) => [receipt.taskId, receipt]))
-  const represented = new Set(calls.filter(({ receipt }) => remote.has(receipt.taskId)
-    || owned.some(child => child.taskId === receipt.taskId && child.threadId === receipt.threadId))
-    .map(({ tool }) => tool))
-  return { owned, remote: [...remote.values()], represented }
+    || (child.parentMessageId === null && localTasks.get(child.taskId) === child.threadId))
+  const ownedTasks = new Map(owned.map(child => [child.taskId, child.threadId]))
+  const matchedCalls = calls.filter(({ receipt }) => receipt.remote || ownedTasks.get(receipt.taskId) === receipt.threadId)
+  const represented = new Set(matchedCalls.map(({ tool }) => tool))
+  const remainingReceipts = new Map<ToolCallRecord, McpActionReceiptData>()
+  for (const [tool, batch] of batchReceipts) {
+    const rows = batch.rows.filter(row => row.kind !== 'created' || !row.taskId
+      || ownedTasks.get(row.taskId) !== row.conversationId)
+    if (!rows.length) represented.add(tool)
+    else if (rows.length < batch.rows.length) remainingReceipts.set(tool, { ...batch, rows })
+  }
+  if (live && owned.length) {
+    // A queue update can arrive before the CLI receipt. Only replace an unambiguous
+    // pending dispatch in this reply. Completed calls reconcile by task ID above.
+    const titles = tools.flatMap(tool => {
+      const call = kivioMcpInvocation(tool)
+      const title = text(call?.args.title).trim()
+      return call?.name === 'delegate_task' && title ? [{ tool, title, args: call.args }] : []
+    })
+    for (const { tool, title, args } of titles) {
+      if (tool.requires_confirmation || tool.requiresConfirmation) continue
+      const status = normalizeToolCallStatus(tool.status)
+      if (status !== 'pending' && status !== 'running') continue
+      const target = record(args.target)
+      if (args.environment_id || target.environment_id || kivioMcpResult(tool)) continue
+      if (titles.filter(call => call.title === title).length !== 1) continue
+      const matches = owned.filter(child => child.title === title && !localTasks.has(child.taskId))
+      const agent = text(target.agent) || text(args.agent)
+      if (matches.length === 1 && (!agent || matches[0].runtime === agent)) represented.add(tool)
+    }
+  }
+  return { owned, remote: [...remote.values()], represented, remainingReceipts }
 }
 
-export function asRemoteSubagentMember(receipt: Receipt, zh: boolean): SharedSubagentMember {
-  const terminal = !isDelegationPending(receipt.status)
+export function asRemoteSubagentMember(receipt: PeerReceipt, zh: boolean): SharedSubagentMember {
+  const status = receipt.status
   return {
     id: receipt.taskId,
     name: receipt.title || (zh ? '远端子代理' : 'Remote subagent'),
     provider: receipt.runtime,
-    state: !terminal ? 'unknown'
-      : receipt.status === 'completed' || receipt.status === 'failed' ? receipt.status : 'cancelled',
-    statusLabel: delegationStatusLabel(receipt.status, zh, false, true),
+    state: status === 'completed' || status === 'failed' ? status
+      : status === 'cancelled' || status === 'interrupted' || status === 'declined' ? 'cancelled'
+        : status === 'awaiting_approval' ? 'queued' : 'unknown',
+    statusLabel: isPeerStatus(status) ? peerStatuses[status][zh ? 0 : 1]
+      : delegationStatusLabel(status, zh, false, true),
     error: receipt.error,
   }
 }

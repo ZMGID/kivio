@@ -1048,8 +1048,7 @@ async fn run_external_cli_reply_owned(
                     lease,
                     run_generation,
                     conversation,
-                    &agent_id,
-                    def.stream_format,
+                    def,
                     &resolved_bin,
                     &args,
                     &cwd,
@@ -1337,6 +1336,7 @@ async fn run_external_cli_reply_owned(
             record.structured_content = Some(answer);
         }
     }
+    merge_cli_messages(&mut tool_calls, state.chat_protocol().take_cli_messages(&run_id));
     push_assistant_message(
         app,
         state,
@@ -1757,8 +1757,7 @@ async fn run_persistent_turn<E, C>(
     lease: &Arc<SessionLease>,
     run_generation: u64,
     conversation: &Conversation,
-    agent_id: &str,
-    protocol: StreamFormat,
+    def: &RuntimeAgentDef,
     resolved_bin: &std::path::Path,
     args: &[String],
     cwd: &std::path::Path,
@@ -1793,6 +1792,8 @@ where
     use crate::external_agents::session::{load_live_handle, LiveSessionHandle};
 
     let conversation_id = conversation.id.as_str();
+    let agent_id = def.id;
+    let protocol = def.stream_format;
     let cwd_str = cwd.to_string_lossy().to_string();
     let protocol_tag = persistent_protocol_tag(protocol);
 
@@ -1845,11 +1846,13 @@ where
         &cwd_str,
         launch_config,
     )?;
-    let report_connection = |connecting| {
-        crate::chat::protocol::emit_run_event(
+    let report_connection = |connecting: bool| {
+        emit_run_event(
             app,
             run_id,
-            crate::chat::protocol::ChatRunEvent::CliConnectionUpdated { connecting },
+            ChatRunEvent::CliConnectionUpdated {
+                agent: connecting.then(|| def.name.to_owned()),
+            },
         );
     };
     let mut connecting = force_reconnect || !matches!(&claimed_control, Some((_, _, true)));
@@ -2194,10 +2197,7 @@ where
             &control,
             &delivery,
             &|| match launch_config.identity.as_ref() {
-                Some(identity) => identity.owner().ensure_current(
-                    get_agent_def(agent_id).ok_or("unknown external CLI")?,
-                    resolved_bin,
-                ),
+                Some(identity) => identity.owner().ensure_current(def, resolved_bin),
                 None => Ok(()),
             },
             || {
@@ -3136,6 +3136,7 @@ where
                 UnifiedAgentEvent::ToolResult {
                     tool_use_id: id,
                     content: String::new(),
+                    structured_content: None,
                     is_error: false,
                 },
                 actor_id,
@@ -4968,6 +4969,7 @@ fn apply_unified_event(
         UnifiedAgentEvent::ToolResult {
             tool_use_id,
             content: result_content,
+            structured_content,
             is_error,
         } => {
             if let Some(idx) = tool_map.get(&tool_use_id).copied() {
@@ -4975,7 +4977,7 @@ fn apply_unified_event(
                     apply_external_tool_result(record, &result_content, is_error, now);
                     attach_external_html_render(record, conversation_id, &result_content, is_error);
                     if !is_error {
-                        preserve_kivio_mcp_result(record, &result_content);
+                        preserve_kivio_mcp_result(record, &result_content, structured_content);
                     }
                     // 问用户答完时留下的 `askUser` 载荷（问题 + 用户选的答案）在这里落进记录，
                     // 覆盖流解析层塞的原始入参 —— 否则消息流里那块刷新一次就只剩一行灰字。
@@ -5535,7 +5537,32 @@ fn apply_external_tool_result(
     record.completed_at = Some(now);
 }
 
-fn preserve_kivio_mcp_result(record: &mut ToolCallRecord, content: &str) {
+fn merge_cli_messages(tool_calls: &mut Vec<ToolCallRecord>, messages: Vec<ToolCallRecord>) {
+    for mut message in messages {
+        if let Some(call) = tool_calls.iter_mut().find(|call| {
+            call.structured_content.as_ref().is_some_and(|value| {
+                let receipt = &value["kivioMcpResult"];
+                receipt["sent"].as_bool() == Some(true)
+                    && receipt["message_id"].as_str() == Some(message.id.as_str())
+            })
+        }) {
+            // Keep the CLI segment's position when the adapter returned the delivery receipt.
+            message.id = std::mem::take(&mut call.id);
+            message.started_at = call.started_at.or(message.started_at);
+            message.completed_at = call.completed_at;
+            message.round = call.round;
+            *call = message;
+        } else {
+            tool_calls.push(message);
+        }
+    }
+}
+
+fn preserve_kivio_mcp_result(
+    record: &mut ToolCallRecord,
+    content: &str,
+    structured_content: Option<serde_json::Value>,
+) {
     let Some(input) = record.structured_content.as_mut() else {
         return;
     };
@@ -5573,12 +5600,16 @@ fn preserve_kivio_mcp_result(record: &mut ToolCallRecord, content: &str) {
                 | "kivio_web_fetch"
                 | "kivio_knowledge_search"
                 | "kivio_generate_image"
+                | "send_to_user"
         )
     ) {
         return;
     }
-    let envelope: serde_json::Value =
-        serde_json::from_str(content).unwrap_or(serde_json::Value::Null);
+    let envelope: serde_json::Value = if structured_content.is_none() {
+        serde_json::from_str(content).unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::Value::Null
+    };
     let blocks = envelope.as_array().or_else(|| envelope["content"].as_array());
     let text = blocks.map(|blocks| {
         blocks.iter()
@@ -5588,10 +5619,12 @@ fn preserve_kivio_mcp_result(record: &mut ToolCallRecord, content: &str) {
             .join("\n")
     });
     let text = text.as_deref().unwrap_or(content);
-    let structured = envelope
-        .get("structuredContent")
-        .filter(|value| value.is_object())
-        .cloned()
+    let structured = structured_content
+        .or_else(|| {
+            envelope.get("structuredContent")
+                .filter(|value| value.is_object())
+                .cloned()
+        })
         .or_else(|| {
             serde_json::from_str::<serde_json::Value>(text)
                 .ok()
@@ -6015,6 +6048,33 @@ mod tests {
             trace_id: None,
             span_id: None,
             structured_content: Some(input),
+        }
+    }
+
+    #[test]
+    fn pi_mcp_image_results_keep_the_plain_preview_and_structured_links() {
+        let result = serde_json::json!({"images":[{"id":"art_pi_image","url":"artifact://art_pi_image"}]});
+        let text = "Generated 1 image.\n[image.png](artifact://art_pi_image)";
+        for (tool, arguments) in [
+            ("kivio_generate_image", serde_json::json!({"prompt":"a marigold"})),
+            ("tool_call", serde_json::json!({"name":"kivio_generate_image","arguments":{"prompt":"a marigold"}})),
+        ] {
+            let name = format!("mcp__Kivio-server__{tool}");
+            let frame = serde_json::json!({
+                "type":"tool_execution_end","toolCallId":"tool-1","toolName":name,
+                "result":{"content":[{"type":"text","text":text}],"structuredContent":result},
+                "isError":false,
+            });
+            let mut events = Vec::new();
+            crate::external_agents::session::pi_rpc::map_pi_rpc_event(&frame, &mut |event| events.push(event));
+            let Some(UnifiedAgentEvent::ToolResult { content, structured_content, is_error, .. }) = events.pop() else {
+                panic!("expected Pi tool result");
+            };
+            let mut record = render_test_record(&name, arguments);
+            apply_external_tool_result(&mut record, &content, is_error, 3);
+            preserve_kivio_mcp_result(&mut record, &content, structured_content);
+            assert_eq!(record.result_preview.as_deref(), Some(text));
+            assert_eq!(record.structured_content.as_ref().unwrap()["kivioMcpResult"], result);
         }
     }
 

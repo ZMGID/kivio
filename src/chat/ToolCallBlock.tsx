@@ -6,7 +6,7 @@ import { FileIcon } from '../components/FileIcon'
 import { Button } from '../components/Button'
 import { ExternalSubagentEvents, SubagentTimelineEvents } from './SubagentTimelineEvents'
 import { McpActionReceipt } from './McpActionReceipt'
-import { mcpActionReceipt } from './mcpActionReceipts'
+import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
 import { AlertCircle, Bot, Brain, CheckCircle2, ChevronDown, CircleSlash, Clock, Copy, Download, ExternalLink, Eye, Film, FileSearch, FolderInput, FolderPlus, ImageOff, ImagePlus, ListChecks, Loader2, MessageCircleQuestion, Plug, Save, ScrollText, Search, SquareTerminal, Trash2, Workflow, Wrench, XCircle } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
@@ -36,6 +36,7 @@ export interface ToolCallBlockProps {
   toolCall: ToolCallRecord
   defaultOpen?: boolean
   conversationId?: string | null
+  actionReceipt?: McpActionReceiptData
 }
 
 interface FileMutationFile {
@@ -1414,7 +1415,7 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
   const raw = toolActionName(toolCall)
   const kivio = kivioMcpInvocation(toolCall)
   if (kivio && !['web_search', 'web_fetch', 'knowledge_search', 'mixer_generate_image'].includes(raw)) {
-    return compactText(kivioMcpWorkTarget(kivio.args), 140)
+    return compactText(kivioMcpWorkTarget(kivio.name, kivio.args), 140)
   }
   const args = parsedArguments(toolCall)
   const path = toolPathArgument(args)
@@ -2118,7 +2119,7 @@ export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = fals
 }
 
 function ToolCallBlockComponent(props: ToolCallBlockProps) {
-  const actionReceipt = mcpActionReceipt(props.toolCall)
+  const actionReceipt = props.actionReceipt ?? mcpActionReceipt(props.toolCall)
   if (actionReceipt) return <McpActionReceipt receipt={actionReceipt} />
   const message = messageFromKivioTool(props.toolCall)
   if (message) {

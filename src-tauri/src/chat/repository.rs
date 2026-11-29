@@ -1134,16 +1134,36 @@ impl ConversationRepository {
             Self::spawn_storage(
                 move || {
                     let mut index = super::storage::load_index_or_scan(&app_for_index)?;
+                    let mut delegation_metadata_changed = None;
                     if let Some(position) = index
                         .conversations
                         .iter()
                         .position(|candidate| candidate.id == item.id)
                     {
+                        let current = &index.conversations[position];
+                        if current.title != item.title
+                            || current.model != item.model
+                            || current.agent_runtime.kind != item.agent_runtime.kind
+                            || current.agent_runtime.external_agent_id
+                                != item.agent_runtime.external_agent_id
+                            || current.agent_runtime.external_model
+                                != item.agent_runtime.external_model
+                        {
+                            delegation_metadata_changed = Some(item.id.clone());
+                        }
                         index.conversations[position] = item;
                     } else {
                         index.conversations.insert(0, item);
                     }
-                    super::storage::save_index(&app_for_index, &index)
+                    super::storage::save_index(&app_for_index, &index)?;
+                    if let Some(id) = delegation_metadata_changed {
+                        if let Some(queue) = app_for_index
+                            .try_state::<super::orchestration_queue::OrchestrationQueue>()
+                        {
+                            queue.notify_conversation_metadata_changed(&id);
+                        }
+                    }
+                    Ok(())
                 },
                 "save conversation index",
             )

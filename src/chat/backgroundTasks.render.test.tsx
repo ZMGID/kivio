@@ -15,6 +15,9 @@ vi.mock('../api/tauri', () => ({ api: {
   chatKillBackgroundCommand: vi.fn(),
   chatStopExternalBackgroundTask: vi.fn(),
   chatClearFinishedBackgroundTasks: vi.fn(),
+  chatWorkflowRuns: vi.fn(),
+  onThreadWorkflowsChanged: vi.fn(),
+  onAutomationRun: vi.fn(),
 } }))
 
 function TaskSubscriber({ conversationId }: { conversationId: string }) {
@@ -26,6 +29,9 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
   vi.mocked(api.chatListBackgroundTasks).mockResolvedValue([])
+  vi.mocked(api.chatWorkflowRuns).mockResolvedValue({ runs: [] })
+  vi.mocked(api.onThreadWorkflowsChanged).mockResolvedValue(() => {})
+  vi.mocked(api.onAutomationRun).mockResolvedValue(() => {})
   vi.mocked(invoke).mockReset().mockImplementation(async command => {
     if (command === 'chat_subagent_snapshot') return { agents: [], runningCount: 0 }
     if (command === 'chat_get_delegation_projection') return { children: [], parent: null }
@@ -46,6 +52,27 @@ const running: BackgroundTaskInfo = {
 }
 
 describe('background task consumers', () => {
+  it('shows the current conversation workflow, then refreshes its completion and clears it on switch', async () => {
+    const workflow = { id: 'workflow-1', workflow: 'Release checklist', status: 'waiting',
+      wait: { name: 'approval', question: { prompt: 'Ready to publish?' } }, error: null } satisfies import('../api/tauri').ThreadWorkflowRun
+    vi.mocked(api.chatWorkflowRuns).mockResolvedValueOnce({ runs: [workflow] })
+    const view = render(<BackgroundTasksPanel active lang="en" conversationId="release" />)
+    await act(async () => {})
+    expect(screen.getByRole('region', { name: 'Conversation workflows' })).toBeVisible()
+    expect(screen.getByText('Ready to publish?')).toBeVisible()
+    const changed = vi.mocked(api.onThreadWorkflowsChanged).mock.calls.at(-1)?.[0]
+    if (!changed) throw new Error('Workflow change listener is missing')
+    await act(async () => { changed('unrelated') })
+    expect(api.chatWorkflowRuns).toHaveBeenCalledTimes(1)
+    vi.mocked(api.chatWorkflowRuns).mockResolvedValueOnce({ runs: [{ ...workflow, status: 'succeeded', wait: null }] })
+    await act(async () => { changed('release') })
+    expect(screen.getByText('Completed')).toBeVisible()
+    expect(screen.queryByText('Ready to publish?')).not.toBeInTheDocument()
+    view.rerender(<BackgroundTasksPanel active lang="en" conversationId="other" />)
+    await act(async () => {})
+    expect(screen.queryByText('Release checklist')).not.toBeInTheDocument()
+  })
+
   it('opens a delegated child, cancels its branch, and follows the parent link', async () => {
     let child: DelegationChild = {
       taskId: 'job-1', threadId: 'child', parentMessageId: 'message', title: 'Review tests',

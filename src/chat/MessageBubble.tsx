@@ -1,5 +1,5 @@
 import { requestDockPreview } from './dock/dockPreview'
-import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
+import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import {
   AlertCircle,
   Check,
@@ -25,7 +25,7 @@ import { HtmlFrame } from './HtmlFrame'
 import { GeneratedFileArtifacts } from './GeneratedFileArtifacts'
 import { MarkdownStreamingContext } from './markdownStreaming'
 import { LiveRevealContext } from './streamReveal'
-import { artifactId, artifactPresentationFromToolCall, htmlRenderReferenceFromToolCall, isPresentationToolCall, isVisiblePresentation, messageFromKivioTool } from './artifactPresentation'
+import { artifactId, artifactPresentationFromToolCall, htmlRenderReferenceFromToolCall, isPresentationToolCall, isVisiblePresentation, kivioMessageReceiptId, messageFromKivioTool } from './artifactPresentation'
 import { referencedArtifactIds } from './artifactReferences'
 import { hasAgentPlanText } from './agentPlan'
 import { artifactDataUrl, isImageArtifact } from './artifacts'
@@ -42,7 +42,7 @@ import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { SubagentLifecycleEvent, ExternalSubagentEvents } from './SubagentTimelineEvents'
 import { asRemoteSubagentMember, asSubagentMember, delegationForMessage, DelegationProjectionContext, OpenDelegatedConversation } from './delegation'
 import { SharedSubagentGroup } from './SharedSubagentGroup'
-import { mcpActionReceipt } from './mcpActionReceipts'
+import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
 import { ModelIcon } from '../components/ModelIcon'
 import { ToolCallBlock, ToolCallCluster, ImageReadCluster } from './ToolCallBlock'
 import { ToolCallErrorBoundary } from './ToolCallErrorBoundary'
@@ -106,7 +106,7 @@ interface MessageBubbleProps {
   reasoningStreaming?: boolean
   /** 这条消息整体是否在流式生成中（仅 streaming-assistant bubble 为 true） */
   messageStreaming?: boolean
-  cliConnecting?: boolean
+  cliConnectingAgent?: string
   animateEntrance?: boolean
   readingAnchor?: ChatReadingBlock
   revealReasoning?: number
@@ -486,11 +486,13 @@ function isUserInjectedToolCall(toolCall: ToolCallRecord): boolean {
 
 function ClusteredToolCalls({
   toolCalls,
+  actionReceipts,
   artifacts,
   conversationId,
   itemClassName,
 }: {
   toolCalls: ToolCallRecord[]
+  actionReceipts: ReadonlyMap<ToolCallRecord, McpActionReceiptData>
   artifacts: ChatToolArtifact[]
   conversationId?: string | null
   itemClassName?: string
@@ -523,7 +525,7 @@ function ClusteredToolCalls({
               />
             ) : (
               <ToolCallErrorBoundary>
-                <ToolCallBlock toolCall={toolCall} conversationId={conversationId} />
+                <ToolCallBlock toolCall={toolCall} conversationId={conversationId} actionReceipt={actionReceipts.get(toolCall)} />
               </ToolCallErrorBoundary>
             )}
           </div>
@@ -536,12 +538,14 @@ function ClusteredToolCalls({
 function TimelineToolSegment({
   segment,
   toolCall,
+  actionReceipt,
   artifacts,
   conversationId,
   excludedArtifactIds,
 }: {
   segment: ChatMessageSegment
   toolCall?: ToolCallRecord
+  actionReceipt?: McpActionReceiptData
   artifacts: ChatToolArtifact[]
   conversationId?: string | null
   excludedArtifactIds?: ReadonlySet<string>
@@ -565,7 +569,7 @@ function TimelineToolSegment({
   }
   return (
     <ToolCallErrorBoundary>
-      <ToolCallBlock toolCall={toolCall} conversationId={conversationId} />
+      <ToolCallBlock toolCall={toolCall} conversationId={conversationId} actionReceipt={actionReceipt} />
     </ToolCallErrorBoundary>
   )
 }
@@ -1020,6 +1024,9 @@ function isPendingPermissionTool(tool: ToolCallRecord): boolean {
 function TimelineSegments({
   segments,
   toolCalls,
+  actionReceipts,
+  delegationAnchorId,
+  delegationRow,
   artifacts,
   conversationId,
   messageStreaming,
@@ -1038,6 +1045,9 @@ function TimelineSegments({
 }: {
   segments: ChatMessageSegment[]
   toolCalls: ToolCallRecord[]
+  actionReceipts?: ReadonlyMap<ToolCallRecord, McpActionReceiptData>
+  delegationAnchorId?: string
+  delegationRow?: ReactElement
   artifacts: ChatToolArtifact[]
   conversationId?: string | null
   messageStreaming: boolean
@@ -1104,6 +1114,7 @@ function TimelineSegments({
       [...orphanSegments, ...ordered],
       messageStreaming ? 'running' : completed ? 'completed' : 'stopped',
       (segment, afterReply) => {
+        if (segment.id === delegationAnchorId) return 'presentation'
         const tool = toolCallById.get(segmentToolCallId(segment))
         if (!tool) return
         if (mcpActionReceipt(tool) || messageFromKivioTool(tool) || isVisiblePresentation(tool) || isUserInjectedToolCall(tool)
@@ -1136,7 +1147,7 @@ function TimelineSegments({
       return presentation?.mode === 'prepare' ? presentation.artifactIds : []
     }))].filter(id => !referencedIds.has(id) && !presentedIds.has(id))
     return { reasoningSegmentCount, groupItems, processGroups, allProcessSegments, presentationExclusions, fallbackIds }
-  }, [segments, toolCalls, toolCallById, completed, messageStreaming])
+  }, [segments, toolCalls, toolCallById, completed, messageStreaming, delegationAnchorId])
 
   const { reasoningSegmentCount, groupItems, processGroups, allProcessSegments, presentationExclusions, fallbackIds } = prepared
   const readingWork = !messageStreaming && Boolean(readingAnchor && (readingAnchor.inWork
@@ -1176,7 +1187,7 @@ function TimelineSegments({
     return () => onOutlineSourceChange({ ownerMessageId, sourceId, items: null })
   }, [timelineOutline, onOutlineSourceChange, ownerMessageId])
   const showFallbackFiles = !messageStreaming && completed && fallbackIds.length > 0
-  if (turnWork && !turnWork.open && !showFallbackFiles
+  if (turnWork && !turnWork.open && !showFallbackFiles && !delegationRow
     && groupItems.every(item => item.type === 'group' || (item.type === 'text' && !showAnswer))) return null
   const artifactById = new Map(artifacts.map(artifact => [artifactId(artifact), artifact]))
   const deferredKeys = new Set<string>()
@@ -1218,14 +1229,18 @@ function TimelineSegments({
   }
   const rows = groupItems.map((item: TimelineGroupItem, index) => {
     if (item.type === 'presentation') {
-      return <TimelineToolSegment
+      const tool = toolCallById.get(segmentToolCallId(item.segment))
+      const receipt = tool ? <TimelineToolSegment
         key={item.segment.id}
         segment={item.segment}
-        toolCall={toolCallById.get(segmentToolCallId(item.segment))}
+        toolCall={tool}
+        actionReceipt={actionReceipts?.get(tool)}
         artifacts={artifacts}
         conversationId={conversationId}
         excludedArtifactIds={presentationExclusions.get(item.segment.id)}
-      />
+      /> : null
+      if (item.segment.id !== delegationAnchorId) return receipt
+      return receipt ? <Fragment key={item.segment.id}>{delegationRow}{receipt}</Fragment> : delegationRow ?? null
     }
     if (item.type === 'text') {
       if (!showAnswer) return null
@@ -1267,6 +1282,7 @@ function TimelineSegments({
     if (!firstGroup) deferredKeys.add(key)
     return renderWorkGroup(item.segments, key, false)
   }).filter(row => row !== null)
+  if (delegationRow && !delegationAnchorId) rows.unshift(delegationRow)
   return (
     <section aria-label={t.chatMsgAnswerTimeline} className="space-y-1.5">
       {showWorkHeader && renderWorkGroup(leadingGroup?.segments ?? [], `work-${ownerMessageId}`, true)}
@@ -1320,7 +1336,7 @@ function MessageBubbleComponent({
   reasoningDurationMsBySegmentId,
   reasoningStreaming = false,
   messageStreaming = false,
-  cliConnecting = false,
+  cliConnectingAgent,
   animateEntrance = true,
   readingAnchor,
   revealReasoning,
@@ -1341,7 +1357,9 @@ function MessageBubbleComponent({
   onOutlineSourceChange,
 }: MessageBubbleProps) {
   const t = useT()
-  const connectingTitle = messageStreaming && cliConnecting ? t.chatMsgCliConnecting : undefined
+  const connectingTitle = messageStreaming && cliConnectingAgent
+    ? `Connecting ${cliConnectingAgent.replace(/ CLI$/, '')}`
+    : undefined
   const isUser = message.role === 'user'
   const zh = useLang() === 'zh'
   const { children: delegations } = useContext(DelegationProjectionContext)
@@ -1368,8 +1386,10 @@ function MessageBubbleComponent({
   const prepared = useMemo(() => {
     const attachments = message.attachments ?? []
     const recordedCalls = message.tool_calls ?? message.toolCalls ?? EMPTY_TOOL_CALLS
-    const delegated = delegationForMessage(delegations, message.id, recordedCalls)
+    const delegated = delegationForMessage(delegations, message.id, recordedCalls, messageStreaming)
+    const deliveredMessageIds = new Set(recordedCalls.filter(messageFromKivioTool).map(toolRecordId))
     const hiddenCalls = new Set(recordedCalls.filter(tool => delegated.represented.has(tool)
+      || (deliveredMessageIds.size > 0 && deliveredMessageIds.has(kivioMessageReceiptId(tool) ?? ''))
       || isNativeWaitToolCall(tool) || isNativeIrcToolCall(tool) || isExternalChildToolCall(tool)))
     const hiddenCallIds = new Set([...hiddenCalls].map(toolRecordId).filter(Boolean))
     const visibleCalls = hiddenCalls.size ? recordedCalls.filter(tool => !hiddenCalls.has(tool)) : recordedCalls
@@ -1394,9 +1414,12 @@ function MessageBubbleComponent({
     const bodySegments = messageBodySegments(message).filter(
       segment => !degradedText || segment.kind !== 'text' || segmentText(segment).trim() !== degradedText,
     )
+    const delegationCallIds = new Set([...delegated.represented, ...delegated.remainingReceipts.keys()].map(toolRecordId).filter(Boolean))
+    const delegationAnchorId = bodySegments.find(segment => segment.kind === 'tool'
+      && delegationCallIds.has(segmentToolCallId(segment)))?.id
     // 旧消息只有 reasoning/tool_calls/content 时也投影为同一个 Work。
     const visibleBody = bodySegments.some(segment => !isSubagentTimelineSegment(segment)
-      && (segment.kind !== 'tool' || !hiddenCallIds.has(segmentToolCallId(segment))))
+      && (segment.kind !== 'tool' || segment.id === delegationAnchorId || !hiddenCallIds.has(segmentToolCallId(segment))))
     if (!isUser && (!visibleBody || message.segments?.every(isSubagentTimelineSegment))
       && (message.reasoning?.trim() || toolCalls.length)) {
       const lifecycleSegments = bodySegments.filter(isSubagentTimelineSegment)
@@ -1414,7 +1437,7 @@ function MessageBubbleComponent({
       bodySegments.push(...lifecycleSegments)
     }
     const timelineSegments = positionSubagentTimeline(bodySegments).filter(
-      segment => segment.kind !== 'tool' || !hiddenCallIds.has(segmentToolCallId(segment)),
+      segment => segment.kind !== 'tool' || segment.id === delegationAnchorId || !hiddenCallIds.has(segmentToolCallId(segment)),
     )
     const hasTimelineSegments = timelineSegments.length > 0
     const messageArtifacts = message.artifacts ?? []
@@ -1465,6 +1488,7 @@ function MessageBubbleComponent({
 
     return {
       delegated,
+      delegationAnchorId,
       attachments,
       toolCalls,
       timelineSegments,
@@ -1477,9 +1501,10 @@ function MessageBubbleComponent({
       hasGeneratedImages,
       hasGeneratedFiles,
     }
-  }, [bodyText, conversationArtifactsById, delegations, isUser, message])
+  }, [bodyText, conversationArtifactsById, delegations, isUser, message, messageStreaming])
   const {
     delegated,
+    delegationAnchorId,
     attachments,
     toolCalls,
     timelineSegments,
@@ -1635,6 +1660,11 @@ function MessageBubbleComponent({
   }
 
   const hasDelegations = delegated.owned.length + delegated.remote.length > 0
+  const delegationRow = hasDelegations ? <SharedSubagentGroup key="delegations" live={messageStreaming}
+    disclosureId="delegations" members={[
+      ...delegated.owned.map(child => asSubagentMember(child, openDelegatedConversation, zh)),
+      ...delegated.remote.map(receipt => asRemoteSubagentMember(receipt, zh)),
+    ]} /> : undefined
   if (message.degraded && !hasAnswerContent && !hasTimelineSegments && !toolCalls.length && !hasDelegations
     && !message.reasoning && !hasGeneratedImages && !hasGeneratedFiles && !isAgentPlanMessage) return null
 
@@ -1652,10 +1682,7 @@ function MessageBubbleComponent({
         {!turnWork && messageStreaming && !hasTimelineSegments && (
           <TimelineWorkHeader generating open title={connectingTitle ?? workingGroupTitle(true)} />
         )}
-        {hasDelegations && <SharedSubagentGroup live={messageStreaming} members={[
-          ...delegated.owned.map(child => asSubagentMember(child, openDelegatedConversation, zh)),
-          ...delegated.remote.map(receipt => asRemoteSubagentMember(receipt, zh)),
-        ]} />}
+        {!hasTimelineSegments && delegationRow}
         {toolCalls.length > 0 && !hasTimelineSegments && (
           <section
             aria-label={t.chatMsgToolCalls}
@@ -1683,6 +1710,7 @@ function MessageBubbleComponent({
               <ChatDisclosureBody open={toolsExpanded}>
                 <ClusteredToolCalls
                   toolCalls={toolCalls}
+                  actionReceipts={delegated.remainingReceipts}
                   artifacts={renderArtifacts}
                   conversationId={conversationId}
                 />
@@ -1691,6 +1719,7 @@ function MessageBubbleComponent({
             {!toolsCollapsible && (
               <ClusteredToolCalls
                 toolCalls={toolCalls}
+                actionReceipts={delegated.remainingReceipts}
                 artifacts={renderArtifacts}
                 conversationId={conversationId}
               />
@@ -1714,6 +1743,9 @@ function MessageBubbleComponent({
             <TimelineSegments
               segments={timelineSegments}
               toolCalls={toolCalls}
+              actionReceipts={delegated.remainingReceipts}
+              delegationAnchorId={delegationAnchorId}
+              delegationRow={delegationRow}
               artifacts={renderArtifacts}
               conversationId={conversationId}
               messageStreaming={messageStreaming}

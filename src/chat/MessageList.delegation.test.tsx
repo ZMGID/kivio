@@ -1,8 +1,10 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { StrictMode } from 'react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { LangContext } from '../components/i18n'
-import type { DelegationChild } from './delegation'
+import { delegationForMessage, type DelegationChild } from './delegation'
 import { MessageList } from './MessageList'
 import type { ChatMessage, ToolCallRecord } from './types'
 
@@ -10,6 +12,7 @@ vi.mock('@tauri-apps/api/core', async importOriginal => ({
   ...await importOriginal<typeof import('@tauri-apps/api/core')>(),
   invoke: vi.fn(),
 }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }))
 
 const tool: ToolCallRecord = {
   id: 'call', name: 'mcp__Kivio-server__tool_call', source: 'external_cli', status: 'success',
@@ -27,7 +30,11 @@ function savedHistory(toolCall?: ToolCallRecord): ChatMessage[] {
   ]
 }
 
-afterEach(() => { vi.useRealTimers(); vi.clearAllMocks() })
+afterEach(() => {
+  vi.useRealTimers()
+  vi.clearAllMocks()
+  vi.mocked(listen).mockResolvedValue(() => {})
+})
 
 const task: DelegationChild = {
   taskId: 'job',
@@ -50,6 +57,16 @@ function projection(children: () => DelegationChild[]) {
   vi.mocked(invoke).mockImplementation(async command =>
     command === 'chat_get_delegation_projection' ? { children: children(), parent: null } : undefined)
 }
+
+it('leaves same-title dispatches inspectable until their task identities are known', () => {
+  const pending: ToolCallRecord = { ...tool, status: 'running', result_preview: undefined }
+  const repeated = { ...pending, id: 'second-call' }
+  expect(delegationForMessage([task], 'reply', [pending, repeated], true).represented.size).toBe(0)
+
+  const differentTask = { ...task, taskId: 'second', threadId: 'conv-second' }
+  expect(delegationForMessage([task, differentTask], 'reply', [pending], true).represented.size).toBe(0)
+  expect([...delegationForMessage([task, differentTask], 'reply', [tool, repeated], true).represented]).toEqual([tool])
+})
 
 it('displays and opens a child before the parent CLI reports a tool result, then restores its completed output', async () => {
   vi.useFakeTimers()
@@ -92,11 +109,84 @@ it('groups only children attached to the original reply, even if a task receipt 
   expect(container.querySelector('[data-message-id="later"] [data-subagent-group]')).toBeNull()
 })
 
-it('exposes a remote receipt without navigating to a fabricated local conversation', async () => {
+it.each([
+  { status: 'awaiting_approval', label: 'Awaiting approval in linked environment' },
+  { status: 'submitted', label: 'Submitted to linked environment' },
+  { status: 'queued', label: 'Submitted to linked environment' },
+])('shows a peer receipt with status $status and its target CLI', async ({ status, label }) => {
   projection(() => [])
-  const remote = { ...tool, result_preview: JSON.stringify({ id: 'peer:e:j', thread_id: 'peer:e:j', status: 'queued' }) }
+  const remote: ToolCallRecord = {
+    ...tool, name: 'mcp__Kivio-server__delegate_task',
+    arguments: JSON.stringify({ title: 'Check formatting', task: 'Review formatting', target: { environment_id: 'e', agent: 'grok' } }),
+    result_preview: JSON.stringify({ id: 'peer:e:j', thread_id: 'peer:e:j', status }),
+  }
   render(<LangContext.Provider value="en"><MessageList conversationId="conv-parent" messages={savedHistory(remote)} onOpenConversation={vi.fn()} /></LangContext.Provider>)
-  expect(await screen.findByText('Submitted to linked environment')).toBeVisible()
-  const row = screen.getByText('Submitted to linked environment').closest('button')
+  const row = await screen.findByRole('button', { name: new RegExp(label) })
+  expect(within(row).getByTitle('grok')).toBeVisible()
   expect(row).toHaveAttribute('aria-haspopup', 'dialog')
+})
+
+it('reads idle and completed projections once, then refreshes when delegation changes', async () => {
+  vi.useFakeTimers()
+  const unlisten = vi.fn()
+  let notify: () => void = () => { throw new Error('Delegation listener was not registered') }
+  let ready: () => void = () => { throw new Error('Delegation listener was not registered') }
+  vi.mocked(listen).mockImplementation((event, callback) => {
+    if (event !== 'chat-delegation-changed') return Promise.resolve(() => {})
+    notify = () => callback({ event, id: 1, payload: null })
+    return new Promise(resolve => { ready = () => resolve(unlisten) })
+  })
+  let children: DelegationChild[] = []
+  projection(() => children)
+  const pane = render(<StrictMode><LangContext.Provider value="en">
+    <MessageList conversationId="event-parent" messages={savedHistory()} />
+  </LangContext.Provider></StrictMode>)
+  expect(invoke).not.toHaveBeenCalled()
+  ready()
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+  expect(invoke).toHaveBeenCalledTimes(1)
+
+  children = [task]
+  await act(async () => { notify() })
+  expect(screen.getByText('Reading source files')).toBeVisible()
+
+  children = [{ ...task, status: 'completed', activity: null, result: 'Formatting verified.' }]
+  await act(async () => { notify() })
+  expect(screen.getByText('Formatting verified.')).toBeVisible()
+  expect(invoke).toHaveBeenCalledTimes(3)
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+  expect(invoke).toHaveBeenCalledTimes(3)
+
+  pane.unmount()
+  await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+  expect(unlisten).toHaveBeenCalledOnce()
+})
+
+it('shows each prompted batch child once and preserves failures and promptless receipts', async () => {
+  projection(() => [{ ...task, parentMessageId: null }])
+  const batch: ToolCallRecord = {
+    ...tool, name: 'mcp__Kivio-server__create_threads',
+    arguments: JSON.stringify({ threads: [
+      { title: task.title, prompt: 'Review formatting' },
+      { title: 'Draft notes' },
+      { title: 'Try another project', prompt: 'Check files' },
+      { title: 'Older child', prompt: 'Read history' },
+    ] }),
+    result_preview: JSON.stringify({ structuredContent: { threads: [
+      { index: 0, id: task.taskId, thread_id: task.threadId, status: 'queued' },
+      { index: 1, thread_id: 'notes', status: 'idle' },
+      { index: 2, status: 'failed', error: 'Project unavailable' },
+      { index: 3, id: 'older-task', thread_id: 'older-child', status: 'queued' },
+    ] } }),
+  }
+  const open = vi.fn()
+  render(<LangContext.Provider value="en">
+    <MessageList conversationId="batch-parent" messages={savedHistory(batch)} onOpenConversation={open} />
+  </LangContext.Provider>)
+  fireEvent.click(await screen.findByRole('button', { name: task.title }))
+  expect(screen.getAllByText(task.title, { exact: true })).toHaveLength(1)
+  fireEvent.click(screen.getByRole('button', { name: 'Open Draft notes' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Open Older child' }))
+  expect(screen.getByText('Project unavailable')).toBeVisible()
+  expect(open.mock.calls).toEqual([[task.threadId], ['notes'], ['older-child']])
 })

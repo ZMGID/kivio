@@ -265,6 +265,41 @@ struct Journal {
 }
 
 impl Journal {
+    async fn dispatch_record(
+        &mut self,
+        path: &std::path::Path,
+        entry: Value,
+    ) -> Result<(), String> {
+        if self.failed {
+            return Err("Subagent transcript append previously failed".into());
+        }
+        let result = session::append_record(path, &entry).await;
+        self.failed = result.is_err();
+        result
+    }
+
+    async fn checkpoint_dispatch(
+        &mut self,
+        path: &std::path::Path,
+        history: &[RuntimeMessage],
+        records: &[ToolCallRecord],
+    ) -> Result<(), String> {
+        let (pending, completed) = history.split_last().ok_or("Missing tool dispatch intent")?;
+        let mut intent = export_history(std::slice::from_ref(pending))
+            .pop()
+            .ok_or("Missing tool call")?;
+        if intent["role"] != "assistant"
+            || intent["tool_calls"].as_array().is_none_or(Vec::is_empty)
+        {
+            return Err("Invalid tool dispatch intent".into());
+        }
+        self.save_history(path, completed, records).await?;
+        intent["type"] = json!("dispatch_intent");
+        self.dispatch_record(path, intent).await?;
+        self.history.push(pending.clone());
+        Ok(())
+    }
+
     async fn save_history(
         &mut self,
         path: &std::path::Path,
@@ -306,7 +341,10 @@ async fn append_journal(path: &std::path::Path, entries: &[Value]) -> Result<(),
         .map_err(|error| format!("Cannot open subagent transcript: {error}"))?;
     file.write_all(&data)
         .await
-        .map_err(|error| format!("Cannot append subagent transcript: {error}"))
+        .map_err(|error| format!("Cannot append subagent transcript: {error}"))?;
+    file.flush()
+        .await
+        .map_err(|error| format!("Cannot finish subagent transcript append: {error}"))
 }
 
 impl Host {
@@ -348,6 +386,15 @@ impl Host {
             result = future => Ok(result),
             _ = self.wait_inactive() => Err("cancelled".into()),
         }
+    }
+
+    async fn wait_for_task_acceptance(&self) -> Result<(), String> {
+        if self.record.published {
+            return Ok(());
+        }
+        let state = self.app.state::<AppState>();
+        self.until_inactive(state.sub_agents.registry.wait_for_acceptance(&self.record))
+            .await?
     }
 
     fn begin_request(&self) -> bool {
@@ -984,6 +1031,26 @@ impl AgentHost for Host {
         })
     }
 
+    fn checkpoint_tool_dispatch<'a>(
+        &'a self,
+        checkpoint: kivio_agent_sdk::agent::host::ToolDispatchCheckpoint<'a>,
+    ) -> AgentHostFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut journal = self.journal.lock().await;
+            if !self.owns_turn() {
+                return Err("cancelled".into());
+            }
+            let records = self.lock().records.clone();
+            journal
+                .checkpoint_dispatch(
+                    &self.record.session_file,
+                    checkpoint.history.context(),
+                    &records,
+                )
+                .await
+        })
+    }
+
     fn wait_for_child_results<'a>(
         &'a self,
         conversation: &'a str,
@@ -1094,6 +1161,16 @@ impl crate::chat::tool_runtime::ApplicationHost for Host {
         tools: &[crate::mcp::ChatToolDefinition],
         context: &crate::chat::tool_runtime::ToolExecutionContext<'_>,
     ) -> Option<Box<dyn crate::chat::agent::host::SpeculativeTaskScope>> {
+        if !self.record.published
+            && !self
+                .app
+                .state::<AppState>()
+                .sub_agents
+                .registry
+                .is_published(&self.record.root, &self.record.id)
+        {
+            return None;
+        }
         super::speculative::start(&self.app, self, settings, tools, context)
     }
 
@@ -1239,6 +1316,19 @@ impl ToolExecutor for Executor {
                     return Err(
                         "Request budget crossed; tools are disabled for the final report".into(),
                     );
+                }
+                if tool.source != "native" || !tool.is_read_only_call(&args) {
+                    self.host.wait_for_task_acceptance().await?;
+                }
+                if tool.source == "native" && tool.name == super::TASK_TOOL_NAME {
+                    let mut journal = self.host.journal.lock().await;
+                    if !self.host.owns_turn() {
+                        return Err("Cannot start task dispatch in an inactive journal".into());
+                    }
+                    let started = json!({"type":"dispatch_started","callId":ctx.tool_call_id});
+                    journal
+                        .dispatch_record(&self.host.record.session_file, started)
+                        .await?;
                 }
                 if tool.source == "native" && crate::chat::todo::is_agent_todo_tool_name(&tool.name)
                 {
@@ -2718,6 +2808,7 @@ async fn prepare(
             )
         })?;
     let isolation = if let super::spawn::WorkspacePolicy::Isolated { .. } = host.options.workspace {
+        host.wait_for_task_acceptance().await?;
         if worker.contract.is_some() {
             return Err("An isolated worker cannot be cold-revived after its lease ended".into());
         }
@@ -3288,6 +3379,13 @@ async fn execute(
         config.runtime_context.take().unwrap_or_default()
     ));
     let outcome = async {
+        if host
+            .workflow_hooks
+            .get()
+            .is_some_and(|runtime| !runtime.hooks.is_empty())
+        {
+            host.wait_for_task_acceptance().await?;
+        }
         loop {
             config.todo_state = worker.policies.lock().await.todo_state.clone();
             let metered = Metered {
@@ -4917,6 +5015,93 @@ mod tests {
             tokio::fs::read_to_string(&output).await.unwrap(),
             "new output"
         );
+    }
+
+    #[tokio::test]
+    async fn worker_dispatch_checkpoint_resumes_before_during_and_after_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A.jsonl");
+        let start = json!({"type":"turn_start","jobId":"job","ownerId":"Main","runId":"run"});
+        tokio::fs::File::create(&path).await.unwrap();
+        session::append_record(&path, &session::test_contract(dir.path()))
+            .await
+            .unwrap();
+        session::append_record(&path, &start).await.unwrap();
+        let mut history = import_history(vec![
+            json!({"role":"system","content":"system"}),
+            json!({"role":"user","content":"delegate"}),
+            json!({"role":"assistant","tool_calls":[
+                {"type":"function","id":"a","function":{"name":"task","arguments":"{}"}},
+                {"type":"function","id":"b","function":{"name":"task","arguments":"{}"}}
+            ]}),
+        ]);
+        let mut journal = Journal::default();
+        journal
+            .checkpoint_dispatch(&path, &history, &[])
+            .await
+            .unwrap();
+        let replay = |bytes: &[u8]| session::replay(bytes, "r", "A").unwrap().history;
+        let before = replay(&tokio::fs::read(&path).await.unwrap());
+        assert!(before[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("before execution"));
+        assert_eq!(before[4]["tool_call_id"], "b");
+
+        journal
+            .dispatch_record(&path, json!({"type":"dispatch_started","callId":"a"}))
+            .await
+            .unwrap();
+        let interrupted = tokio::fs::read(&path).await.unwrap();
+        let recovered = replay(&interrupted);
+        assert!(recovered[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Do not repeat"));
+        assert!(recovered[4]["content"]
+            .as_str()
+            .unwrap()
+            .contains("before execution"));
+        let mut resumed = interrupted;
+        resumed.extend(format!("{start}\n").as_bytes());
+        assert_eq!(replay(&resumed), recovered);
+
+        history.extend(import_history(vec![
+            json!({"role":"tool","tool_call_id":"a","content":"accepted A"}),
+        ]));
+        journal.save_history(&path, &history, &[]).await.unwrap();
+        let partial = replay(&tokio::fs::read(&path).await.unwrap());
+        assert_eq!(partial[3]["content"], "accepted A");
+        assert_eq!(partial[4]["tool_call_id"], "b");
+        history.extend(import_history(vec![
+            json!({"role":"tool","tool_call_id":"b","content":"rejected B"}),
+        ]));
+        journal.save_history(&path, &history, &[]).await.unwrap();
+        assert_eq!(
+            replay(&tokio::fs::read(&path).await.unwrap()),
+            export_history(&history)
+        );
+
+        history.extend(import_history(vec![
+            json!({"role":"assistant","tool_calls":[
+                {"type":"function","id":"a","function":{"name":"task","arguments":"{}"}},
+                {"type":"function","id":"sibling","function":{"name":"edit","arguments":"{}"}}
+            ]}),
+        ]));
+        journal
+            .checkpoint_dispatch(&path, &history, &[])
+            .await
+            .unwrap();
+        let next = replay(&tokio::fs::read(&path).await.unwrap());
+        assert!(next[6]["content"]
+            .as_str()
+            .unwrap()
+            .contains("before execution"));
+        assert!(next[7]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Do not repeat"));
+        assert_eq!(next[7]["tool_call_id"], "sibling");
     }
 
     #[test]

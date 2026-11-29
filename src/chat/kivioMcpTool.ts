@@ -87,7 +87,18 @@ const actionLabels: Record<string, Record<string, string>> = {
 
 const suffixAction = /^(.+)_(list|read|search|create|update|delete|clone|launch|configure|organize|transfer|send|wait|interrupt|cancel|status|stop|open|close|screenshot|discard|link|unlink|handoff|review|respond|merge|rerun)$/
 
+function pullRequestNumber(name: string, args: Record<string, unknown>): number | undefined {
+  const number = args.number
+  if (/(^|_)pull_request(?:_|$)/.test(name) && typeof number === 'number' && Number.isSafeInteger(number) && number > 0) {
+    return number
+  }
+}
+
 export function kivioMcpWorkLabel(name: string, args: Record<string, unknown>): string {
+  if (name === 'kivio_theme') {
+    if (Object.hasOwn(args, 'publish')) return 'Publish Kivio theme'
+    if (Object.hasOwn(args, 'appearance') || Object.hasOwn(args, 'color')) return 'Update Kivio theme'
+  }
   const action = text(args.action)
   const actions = Object.hasOwn(actionLabels, name) ? actionLabels[name] : undefined
   const known = actions && Object.hasOwn(actions, action) ? actions[action]
@@ -95,12 +106,15 @@ export function kivioMcpWorkLabel(name: string, args: Record<string, unknown>): 
   if (known) return known
   const raw = name.replace(/^kivio_/, '')
   const match = suffixAction.exec(raw)
-  const words = (match ? `${match[2]}_${match[1]}` : raw).replaceAll('_', ' ')
+  const verbAndObject = (match ? `${match[2]}_${match[1]}` : raw).replaceAll('_', ' ')
+  const words = (pullRequestNumber(name, args) ? verbAndObject.replace(/\bpull request\b/g, 'PR') : verbAndObject)
     .replace(/\bpr\b/g, 'PR').replace(/\bci\b/g, 'CI').replace(/\bhtml\b/g, 'HTML')
   return words.charAt(0).toUpperCase() + words.slice(1)
 }
 
-export function kivioMcpWorkTarget(args: Record<string, unknown>): string {
+export function kivioMcpWorkTarget(name: string, args: Record<string, unknown>): string {
+  const number = pullRequestNumber(name, args)
+  if (number) return `#${number}`
   return [args.title, args.name, args.query, args.url, args.workflow, args.key]
     .map(text).find(value => value.trim()) ?? ''
 }

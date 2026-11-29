@@ -41,6 +41,7 @@ mod services;
 mod client;
 mod developer;
 pub(crate) use developer::remove_thread_watches;
+pub(crate) use developer::{load_linked_pull_requests, LinkedPullRequest};
 pub(crate) use developer::device;
 pub(crate) mod gemini_questions;
 pub(crate) mod peers;
@@ -110,6 +111,7 @@ pub(crate) struct ToolOutput {
     pub text: String,
     pub structured: Option<Value>,
     pub image_png_base64: Option<String>,
+    pub(crate) pending_image: Option<services::PendingImage>,
 }
 
 impl From<String> for ToolOutput {
@@ -118,6 +120,7 @@ impl From<String> for ToolOutput {
             text,
             structured: None,
             image_png_base64: None,
+            pending_image: None,
         }
     }
 }
@@ -127,6 +130,7 @@ impl From<Value> for ToolOutput {
             text: value.to_string(),
             structured: Some(value),
             image_png_base64: None,
+            pending_image: None,
         }
     }
 }
@@ -137,6 +141,7 @@ impl From<html_render::HtmlToolResult> for ToolOutput {
             text: result.text,
             structured: result.structured,
             image_png_base64: result.image_png_base64,
+            pending_image: None,
         }
     }
 }
@@ -159,6 +164,7 @@ pub(crate) trait Backend: Clone + Send + Sync + 'static {
         _name: &str,
         _arguments: &Value,
         output: ToolOutput,
+        _deadline: Instant,
     ) -> Result<ToolOutput, String> {
         Ok(output)
     }
@@ -599,8 +605,20 @@ impl Backend for AppBackend {
         &self,
         name: &str,
         arguments: &Value,
-        output: ToolOutput,
+        mut output: ToolOutput,
+        deadline: Instant,
     ) -> Result<ToolOutput, String> {
+        if let Self::Chat {
+            app,
+            conversation_id,
+            orchestration_grant,
+            ..
+        } = self
+        {
+            if let Some(image) = output.pending_image.take() {
+                return image.publish(app, conversation_id, orchestration_grant.as_deref(), output, deadline);
+            }
+        }
         match self.conversation_id() {
             Some(conversation_id) => chat_tool_output(conversation_id, name, arguments, output),
             None => Ok(output),
@@ -658,19 +676,27 @@ fn chat_tool_output(
 
 fn complete_tool_call<B: Backend>(
     session: &Session<B>,
+    key: &str,
     call: CatalogCall<'_>,
     output: ToolOutput,
-) -> Option<Result<ToolOutput, String>> {
-    let _control = session
+    deadline: Instant,
+) -> Result<Result<ToolOutput, String>, StatusCode> {
+    let control = session
         .control
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if *session.shutdown.borrow() {
-        return None;
+        return Err(StatusCode::UNAUTHORIZED);
     }
-    Some(match call {
+    if !control.calls.get(key).is_some_and(Option::is_some) {
+        return Err(StatusCode::ACCEPTED);
+    }
+    if Instant::now() >= deadline {
+        return Ok(Err(session.scope.timeout_message().into()));
+    }
+    Ok(match call {
         CatalogCall::Invoke { name, arguments } => {
-            session.backend.complete(name, arguments, output)
+            session.backend.complete(name, arguments, output, deadline)
         }
         CatalogCall::Search(_) | CatalogCall::Names(_) => Ok(output),
     })
@@ -684,6 +710,22 @@ pub(crate) struct KivioServer {
 }
 
 impl KivioServer {
+    pub(crate) fn preview_books(&self, conversation_id: &str) -> Vec<html_render::live::PreviewBook> {
+        let Some(server) = self.server.get() else {
+            return Vec::new();
+        };
+        let sessions = server.owner.state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions
+            .values()
+            .filter_map(|session| match &session.backend {
+                AppBackend::Chat { conversation_id: id, previews, .. } if id == conversation_id => {
+                    Some(previews.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn resume_developer(&self, app: &AppHandle) {
         let mut worker = self
             .developer_worker
@@ -1353,7 +1395,7 @@ async fn handle_request<B: Backend>(
                 control.calls.insert(key.clone(), Some(cancel));
                 session.backend.working(control.calls.len());
             }
-            let _call = PendingCall {
+            let pending_call = PendingCall {
                 session: session.clone(),
                 key,
                 _permit: permit,
@@ -1381,20 +1423,21 @@ async fn handle_request<B: Backend>(
                     }
                 }
             };
+            let deadline = Instant::now() + TOOL_TIMEOUT;
             let result = tokio::select! {
                 biased;
                 _ = stopped(state.shutdown.subscribe()) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 _ = stopped(session.shutdown.subscribe()) => return StatusCode::UNAUTHORIZED.into_response(),
                 _ = cancelled => return StatusCode::ACCEPTED.into_response(),
-                result = tokio::time::timeout(TOOL_TIMEOUT, run) => match result {
+                result = tokio::time::timeout_at(deadline, run) => match result {
                     Ok(result) => result,
                     Err(_) => Err(session.scope.timeout_message().to_string()),
                 },
             };
             let result = match result {
-                Ok(output) => match complete_tool_call(&session, call, output) {
-                    Some(result) => result,
-                    None => return StatusCode::UNAUTHORIZED.into_response(),
+                Ok(output) => match complete_tool_call(&session, &pending_call.key, call, output, deadline) {
+                    Ok(result) => result,
+                    Err(status) => return status.into_response(),
                 },
                 Err(error) => Err(error),
             };
@@ -1540,6 +1583,7 @@ mod tests {
                 }),
                 image_png_base64: (name == html_render::HTML_PREVIEW_TOOL)
                     .then(|| "aGVsbG8=".to_string()),
+                pending_image: None,
             })
         }
 
@@ -1548,6 +1592,7 @@ mod tests {
             name: &str,
             _arguments: &Value,
             output: ToolOutput,
+            _deadline: Instant,
         ) -> Result<ToolOutput, String> {
             if output.image_png_base64.is_some() && name != html_render::HTML_PREVIEW_TOOL {
                 return Err("Preview completed under the wrong tool name".into());
@@ -1849,7 +1894,16 @@ mod tests {
                           return fetch(url, options);
                         };
                         const tools = new Map();
-                        await extension({ on() {}, registerTool: tool => tools.set(tool.name, tool) });
+                        const dynamic = process.env.KIVIO_TEST_CONVERSATION.endsWith('-a');
+                        let activeTools = [];
+                        await extension({
+                          on() {},
+                          registerTool: tool => tools.set(tool.name, tool),
+                          ...(dynamic ? {
+                            getActiveTools: () => activeTools,
+                            setActiveTools: names => { activeTools = names; },
+                          } : {}),
+                        });
                         assert.deepEqual([...tools.keys()], [
                           'mcp__Kivio-server__html_render', 'mcp__Kivio-server__tool_search', 'mcp__Kivio-server__tool_call',
                           'mcp__Kivio-server__orchestrator_capabilities', 'mcp__Kivio-server__delegate_task', 'mcp__Kivio-server__task_status',
@@ -1859,16 +1913,26 @@ mod tests {
                         const search = await tools.get('mcp__Kivio-server__tool_search').execute('search', { query: 'preview screenshot' });
                         const [tool] = JSON.parse(search.content[0].text).tools;
                         assert.equal(tool.name, 'html_preview');
-                        assert.equal(tool.inputSchema, undefined);
-                        assert.deepEqual(tools.get('mcp__Kivio-server__html_preview').parameters.required, ['html']);
-                        const preview = await tools.get('mcp__Kivio-server__html_preview').execute('preview', { html: '<p>preview</p>' });
+                        let preview;
+                        if (dynamic) {
+                          assert.equal(tool.inputSchema, undefined);
+                          assert.deepEqual(tools.get('mcp__Kivio-server__html_preview').parameters.required, ['html']);
+                          assert.deepEqual(activeTools, ['mcp__Kivio-server__html_preview']);
+                          preview = await tools.get('mcp__Kivio-server__html_preview').execute('preview', { html: '<p>preview</p>' });
+                        } else {
+                          assert.deepEqual(tool.inputSchema.required, ['html']);
+                          assert.equal(tools.has('mcp__Kivio-server__html_preview'), false);
+                          preview = await tools.get('mcp__Kivio-server__tool_call').execute('preview', {
+                            name: 'html_preview', arguments: { html: '<p>preview</p>' },
+                          });
+                        }
                         await tools.get('mcp__Kivio-server__tool_search').execute('again', { query: 'html_preview' });
                         assert.equal(preview.content[0].text, process.env.KIVIO_TEST_CONVERSATION);
                         assert.equal(preview.content[1].type, 'image');
                         assert.equal(preview.content[1].data, 'aGVsbG8=');
                         const render = await tools.get('mcp__Kivio-server__html_render').execute('render', {});
-                        assert.equal(render.structuredContent.structuredContent.type, 'html_render');
-                        assert.equal(listRequests, 2);
+                        assert.equal(render.structuredContent.type, 'html_render');
+                        assert.equal(listRequests, dynamic ? 2 : 1);
                     "#])
                     .env("KIVIO_TEST_EXTENSION", extension.path())
                     .env("KIVIO_TEST_CONVERSATION", conversation)
@@ -2715,6 +2779,7 @@ mod tests {
             text: format!("Rendered page {id}."),
             structured: Some(reference.clone()),
             image_png_base64: None,
+            pending_image: None,
         };
         let output = chat_tool_output(
             conversation,
@@ -2734,6 +2799,7 @@ mod tests {
             text: "preview".to_string(),
             structured: Some(reference),
             image_png_base64: Some("aGVsbG8=".to_string()),
+            pending_image: None,
         };
         assert!(chat_tool_output(
             conversation,
@@ -2747,6 +2813,7 @@ mod tests {
             text: "bad render".to_string(),
             structured: None,
             image_png_base64: None,
+            pending_image: None,
         };
         assert!(chat_tool_output(
             conversation,
@@ -2788,11 +2855,13 @@ mod tests {
             release.await.unwrap();
             complete_tool_call(
                 &old_session,
+                "1",
                 CatalogCall::Invoke {
                     name: html_render::HTML_RENDER_TOOL,
                     arguments: &arguments,
                 },
                 output,
+                Instant::now() + TOOL_TIMEOUT,
             )
         });
         let old_id = tokio::time::timeout(Duration::from_secs(3), published)
@@ -2821,19 +2890,23 @@ mod tests {
         assert!(output
             .text
             .starts_with(&format!("Rendered page {current_id}.")));
+        let (cancel, _cancelled) = oneshot::channel();
+        current._lease.session.control.lock().unwrap().calls.insert("1".into(), Some(cancel));
         complete_tool_call(
             &current._lease.session,
+            "1",
             CatalogCall::Invoke {
                 name: html_render::HTML_RENDER_TOOL,
                 arguments: &arguments,
             },
             output,
+            Instant::now() + TOOL_TIMEOUT,
         )
         .unwrap()
         .unwrap();
 
         resume.send(()).unwrap();
-        assert!(late.await.unwrap().is_none());
+        assert!(matches!(late.await.unwrap(), Err(StatusCode::UNAUTHORIZED)));
         assert!(html_render::take_pending_render(&conversation, &old_id).is_none());
         assert_eq!(
             serde_json::to_value(

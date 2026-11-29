@@ -229,6 +229,24 @@ impl AgentHost for TestHost {
             .push((tool_records.to_vec(), export_history(api_messages)));
         Box::pin(async {})
     }
+
+    fn checkpoint_tool_dispatch<'a>(
+        &'a self,
+        draft: kivio_agent_sdk::agent::host::ToolDispatchCheckpoint<'a>,
+    ) -> super::super::host::AgentHostFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.persist_partial_assistant(
+                draft.conversation_id,
+                draft.message_id,
+                draft.tool_records,
+                draft.segments,
+                draft.completed_messages,
+                draft.history,
+            )
+            .await;
+            Ok(())
+        })
+    }
 }
 
 impl crate::chat::tool_runtime::ApplicationHost for TestHost {

@@ -1011,6 +1011,7 @@ fn emit_thread_item(
             sink(UnifiedAgentEvent::ToolResult {
                 tool_use_id: id,
                 content: String::new(),
+                structured_content: None,
                 is_error: false,
             });
         }
@@ -1394,6 +1395,7 @@ fn emit_named_tool(
     sink(UnifiedAgentEvent::ToolResult {
         tool_use_id: id,
         content: result,
+        structured_content: None,
         is_error: item_failed(item),
     });
 }
@@ -1522,6 +1524,7 @@ fn register_codex_subagent(
     sink(UnifiedAgentEvent::ToolResult {
         tool_use_id: card_id.to_string(),
         content: format!("started subagent {thread_id}"),
+        structured_content: None,
         is_error: false,
     });
     sink(UnifiedAgentEvent::BackgroundTask {
@@ -1612,6 +1615,7 @@ fn emit_collab_tool_call(
                 sink(UnifiedAgentEvent::ToolResult {
                     tool_use_id: id,
                     content: "Codex did not start a subagent thread.".to_string(),
+                    structured_content: None,
                     is_error: true,
                 });
             }
@@ -1786,6 +1790,7 @@ fn emit_command_execution(
     sink(UnifiedAgentEvent::ToolResult {
         tool_use_id: id,
         content,
+        structured_content: None,
         is_error,
     });
 }
@@ -5160,7 +5165,7 @@ mod tests {
         ));
         assert!(events.iter().any(|event| matches!(
             event,
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error }
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. }
                 if tool_use_id == "cmd-1" && content.contains("ok") && !*is_error
         )));
     }
@@ -6856,7 +6861,7 @@ mod tests {
         assert_eq!(cards[0]["prompt"], "Compute 17 x 23");
         assert!(events.iter().any(|event| matches!(
             event,
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false }
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false, .. }
                 if tool_use_id == "call_spawn" && content == "started subagent thr_a"
         )));
         assert_eq!(

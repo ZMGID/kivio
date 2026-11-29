@@ -217,11 +217,7 @@ impl ToolCatalog {
             tools.push(tool);
         }
         let structured = json!({"tools": tools, "truncated": truncated});
-        ToolOutput {
-            text: structured.to_string(),
-            structured: Some(structured),
-            image_png_base64: None,
-        }
+        structured.into()
     }
 
     pub(super) fn names(&self, query: &str) -> ToolOutput {

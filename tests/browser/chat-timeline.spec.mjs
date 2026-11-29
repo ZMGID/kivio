@@ -3,6 +3,96 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-timeline.html'
 const viewport = '.chat-scroll-viewport'
 
+test('shows an agent message once during delivery and after reopening its turn', async ({ page }) => {
+  await open(page)
+  const name = 'mcp__Kivio-server__tool_call'
+  const text = 'Read the **full report** before continuing.'
+  const rich = { id: 'deliver-1', name: 'send_to_user', source: 'mcp', server_id: 'Kivio-server',
+    status: 'success', arguments: '{}', structured_content: { kivioMessage: text } }
+  await page.evaluate(({ name, text, rich }) => {
+    const args = JSON.stringify({ name: 'send_to_user', arguments: { message: text } })
+    chatTimeline.beginTool({ name, argumentsPreview: args })
+    chatTimeline.updateTool({ id: rich.id, toolCallId: rich.id, name: rich.name, source: rich.source,
+      serverId: rich.server_id, status: rich.status, structuredContent: rich.structured_content })
+    chatTimeline.updateTool({ name, argumentsPreview: args, status: 'success',
+      structuredContent: { kivioMcpResult: { sent: true, message_id: rich.id } } })
+  }, { name, text, rich })
+  const markdown = page.getByText('full report', { exact: true })
+  await expect(markdown).toHaveCount(1)
+  await expect(markdown).toBeVisible()
+  await expect(page.getByText('Send to user', { exact: true })).toHaveCount(0)
+
+  await page.reload()
+  await page.waitForFunction(() => window.chatTimeline)
+  await page.evaluate(rich => chatTimeline.showConversation({
+    id: 'alpha', title: 'Reopened', created_at: 1, updated_at: 2,
+    messages: [{ id: 'prompt', role: 'user', content: 'Send the report', timestamp: 1 }, {
+      id: 'saved', role: 'assistant', content: 'Final answer.', timestamp: 2, stream_outcome: 'completed',
+      tool_calls: [{ ...rich, id: 'tool-1' }], segments: [
+        { id: 'before-answer', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'tool-1' },
+        { id: 'after-delivery', kind: 'text', phase: 'answer', order: 1, text: 'Final answer.' },
+      ],
+    }],
+  }), rich)
+  const answer = page.getByText('Final answer.', { exact: true })
+  await expect(markdown).toHaveCount(1)
+  await expect(markdown).toBeVisible()
+  await expect(answer).toBeVisible()
+  expect((await markdown.boundingBox()).y).toBeLessThan((await answer.boundingBox()).y)
+})
+
+test('places a live delegation under Working and replaces its tool row', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 952, height: 439 })
+  await page.addInitScript(() => {
+    window.delegatedChildren = []
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: callback => { window.delegationChanged = callback; return 1 },
+      invoke: async command => command === 'chat_get_delegation_projection'
+        ? { children: structuredClone(window.delegatedChildren), parent: null } : null,
+    }
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
+  })
+  await open(page)
+  await page.evaluate(() => chatTimeline.showConversation({
+    id: 'alpha', title: 'Parent', created_at: 1, updated_at: 2,
+    messages: [{ id: 'question', role: 'user', content: '你派codex去查一下最新的ai新闻', timestamp: 1 }],
+  }))
+  const dispatch = {
+    name: 'mcp__Kivio-server__delegate_task',
+    argumentsPreview: JSON.stringify({ agent: 'codex', title: '查询最新AI新闻', task: '查询最新AI新闻' }),
+  }
+  await page.evaluate(tool => chatTimeline.beginTool(tool), dispatch)
+  const working = page.getByRole('button', { name: 'Working', exact: true })
+  const rawCall = page.getByText('Delegate task', { exact: true })
+  await expect(rawCall).toBeVisible()
+  await page.evaluate(() => {
+    window.delegatedChildren = [{
+      taskId: 'news-task', threadId: 'news-chat', parentMessageId: 'active-assistant',
+      title: '查询最新AI新闻', runtime: 'codex', model: null, status: 'running', waitingForInput: false,
+      activity: null, result: null, error: null, createdAt: Date.now(), startedAt: Date.now(), finishedAt: null,
+    }]
+    window.delegationChanged({ event: 'chat-delegation-changed', id: 1, payload: null })
+  })
+  const child = page.locator('[data-subagent-group]').getByRole('button', { name: '查询最新AI新闻', exact: true })
+  await expect(child).toBeVisible()
+  await expect(working).toBeVisible()
+  expect((await child.boundingBox()).y).toBeGreaterThan((await working.boundingBox()).y)
+  await expect(rawCall).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath('live-delegation.png'), animations: 'disabled' })
+
+  await page.evaluate(tool => {
+    chatTimeline.updateTool({ ...tool, status: 'success', structuredContent: {
+      kivioMcpResult: { id: 'news-task', thread_id: 'news-chat', status: 'running' },
+    } })
+    chatTimeline.updateTool({ ...tool, id: 'rejected', toolCallId: 'rejected', status: 'error',
+      resultPreview: 'Target rejected a separate dispatch' })
+  }, dispatch)
+  await expect(rawCall).toHaveCount(1)
+  await expect(child).toHaveCount(1)
+  expect((await rawCall.boundingBox()).y).toBeGreaterThan((await child.boundingBox()).y)
+  await expect(rawCall).toBeVisible()
+})
+
 test('groups parallel Kivio subagents before any CLI tool receipt arrives', async ({ page }) => {
   await page.addInitScript(() => {
     const child = {
@@ -61,6 +151,61 @@ test('groups parallel Kivio subagents before any CLI tool receipt arrives', asyn
     })
   })
   await expect(origin.getByText('Pi verified the sources.')).toBeVisible()
+})
+
+test('keeps a batch delegation expanded after its message is recycled', async ({ page }) => {
+  await page.addInitScript(() => {
+    const children = ['Review with Pi', 'Verify with Codex'].map((title, index) => ({
+      taskId: `task-${index}`, threadId: `child-${index}`, parentMessageId: 'dispatch',
+      title, status: 'completed', waitingForInput: false, activity: null, result: 'Task complete',
+      error: null, model: null, runtime: index === 0 ? 'pi' : 'codex', createdAt: 1, startedAt: 1, finishedAt: 2,
+    }))
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: async command => command === 'chat_get_delegation_projection' ? { children, parent: null } : null,
+    }
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
+  })
+  await page.goto(fixture)
+  await page.waitForFunction(() => window.chatTimeline)
+  await page.evaluate(() => {
+    const batch = {
+      id: 'batch', name: 'mcp__Kivio-server__create_threads', source: 'external_cli', status: 'success',
+      arguments: JSON.stringify({ threads: [
+        { title: 'Review with Pi', prompt: 'Review' }, { title: 'Verify with Codex', prompt: 'Verify' },
+      ] }),
+      result_preview: JSON.stringify({ structuredContent: { threads: [0, 1].map(index => ({
+        id: `task-${index}`, thread_id: `child-${index}`, status: 'queued', index,
+      })) } }),
+    }
+    const history = Array.from({ length: 48 }, (_, index) => ({
+      id: `history-${index}`, role: index % 2 === 0 ? 'user' : 'assistant', timestamp: index + 20,
+      content: Array.from({ length: 10 }, (_, line) => `Historical paragraph ${index}-${line}`).join('\n\n'),
+    }))
+    window.chatTimeline.showConversation({ id: 'alpha', title: 'Parent', created_at: 1, updated_at: 2, messages: [
+      { id: 'question', role: 'user', content: 'Review and verify in parallel', timestamp: 1 },
+      { id: 'dispatch', role: 'assistant', content: 'Both checks have started.', timestamp: 2,
+        stream_outcome: 'completed', tool_calls: [batch], segments: [
+          { id: 'batch-step', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'batch' },
+          { id: 'final', kind: 'text', phase: 'answer', order: 1, text: 'Both checks have started.' },
+        ],
+      },
+      ...history,
+    ] })
+  })
+  await page.locator(viewport).evaluate(node => { node.scrollTop = 0 })
+  const origin = page.locator('[data-message-id="dispatch"]')
+  const group = origin.getByRole('button', { name: /2 subagents|2 个子代理/ })
+  await expect(group).toHaveAttribute('aria-expanded', 'false')
+  await group.click()
+  await expect(group).toHaveAttribute('aria-expanded', 'true')
+  await expect(origin.getByText('Review with Pi', { exact: true })).toHaveCount(1)
+  await expect(origin.getByText('Verify with Codex', { exact: true })).toHaveCount(1)
+  await page.getByRole('button', { name: /第 25 轮|Turn 25\b/ }).click()
+  await expect(origin).toHaveCount(0)
+  await page.getByRole('button', { name: /第 1 轮|Turn 1\b/ }).click()
+  await expect(group).toHaveAttribute('aria-expanded', 'true')
+  await expect(origin.getByText('Review with Pi', { exact: true })).toBeVisible()
 })
 
 test('opens a child conversation from its Kivio MCP receipt in the chat timeline', async ({ page }) => {

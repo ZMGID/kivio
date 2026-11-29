@@ -118,6 +118,7 @@ mod tests {
             pending.observe(&UnifiedAgentEvent::ToolResult {
                 tool_use_id: id.into(),
                 content: String::new(),
+                structured_content: None,
                 is_error: false,
             });
         }

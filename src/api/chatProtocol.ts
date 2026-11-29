@@ -364,8 +364,8 @@ function applySnapshot(snapshot: ChatRunSnapshot) {
   if (snapshot.statusNote || snapshot.retryStatus) {
     dispatch(syntheticEnvelope(snapshot, { type: 'status_note_updated', note: snapshot.statusNote, retry: snapshot.retryStatus }), restored)
   }
-  if (snapshot.cliConnecting) {
-    dispatch(syntheticEnvelope(snapshot, { type: 'cli_connection_updated', connecting: true }), restored)
+  if (snapshot.cliConnectingAgent) {
+    dispatch(syntheticEnvelope(snapshot, { type: 'cli_connection_updated', agent: snapshot.cliConnectingAgent }), restored)
   }
   if (snapshot.terminal) dispatch(syntheticEnvelope(snapshot, snapshot.terminal), restored)
 }

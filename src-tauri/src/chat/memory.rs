@@ -833,6 +833,7 @@ fn markdown_blocks(content: &str) -> Vec<MarkdownBlock> {
         let continues = indented || (list && next_list) || (quote && next_quote);
         if (next_heading.is_some() || (after_blank && !continues) || heading.is_some())
             && start < line_start
+            && !content[start..line_start].trim().is_empty()
         {
             blocks.push(MarkdownBlock {
                 bytes: start..line_start,
@@ -1238,6 +1239,28 @@ mod tests {
         let prompt = l1_prompt_block_at(&dir).unwrap().unwrap();
         assert!(prompt.contains(&addition));
         assert!(!prompt.contains("Earlier experiments"));
+    }
+
+    #[test]
+    fn overflow_with_a_leading_blank_line_keeps_the_title_and_recent_preference() {
+        let (_temp, dir) = memory_test_dir();
+        let old = "old".repeat(1_400);
+        let previous = format!("\n# L1 Online Memory\n\n{old}\n\nRecent preference\n");
+        save_layer_at(&dir, MemoryLayer::L1, &previous).unwrap();
+        let addition = "new".repeat(300);
+        tool_modify_at(
+            &dir,
+            &json!({"layer": "l1", "operation": "append", "content": addition}),
+        )
+        .unwrap();
+
+        let l1 = read_layer_at(&dir, MemoryLayer::L1).unwrap().content;
+        let l2 = read_layer_at(&dir, MemoryLayer::L2).unwrap().content;
+        assert!(l1.contains("# L1 Online Memory"));
+        assert!(l1.contains("Recent preference"));
+        assert!(l1.contains(&addition));
+        assert!(l2.contains(&old));
+        assert!(!l2.contains("Recent preference"));
     }
 
     #[test]

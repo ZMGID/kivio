@@ -8,7 +8,7 @@ use super::{
 };
 
 mod guides;
-mod links;
+pub(super) mod links;
 mod pull_request;
 #[cfg(test)]
 mod tests;
@@ -37,13 +37,7 @@ impl Repository {
     pub(super) async fn resolve(cwd: &Path) -> Result<Self, String> {
         let gh = executable("gh").ok_or("GitHub CLI (gh) is required")?;
         let git = executable("git").ok_or("Git is required")?;
-        let remote = git_text(cwd, &git, &["remote", "get-url", "origin"])
-            .await
-            .map_err(|error| {
-                format!("The current workspace needs a GitHub origin remote: {error}")
-            })?;
-        let slug =
-            remote_slug(&remote).ok_or("The current workspace's origin must be on github.com")?;
+        let (remote, slug) = resolve_origin(cwd, &git).await?;
         let branch = git_text(cwd, &git, &["symbolic-ref", "--quiet", "--short", "HEAD"])
             .await
             .ok();
@@ -184,7 +178,7 @@ impl Repository {
     }
 
     fn url(&self, kind: &str, number: u64) -> String {
-        format!("https://github.com/{}/{kind}/{number}", self.slug)
+        repository_url(&self.slug, kind, number)
     }
 
     fn number_from_url(&self, value: &str, kind: &str) -> Result<u64, String> {
@@ -254,6 +248,10 @@ impl Repository {
         }
         Ok(result["data"].clone())
     }
+}
+
+fn repository_url(repository: &str, kind: &str, number: u64) -> String {
+    format!("https://github.com/{repository}/{kind}/{number}")
 }
 
 async fn git_text(cwd: &Path, git: &Path, args: &[&str]) -> Result<String, String> {
@@ -331,14 +329,22 @@ pub(super) fn issue_url_slug(value: &str) -> Result<String, String> {
 }
 
 pub(super) async fn origin_matches(cwd: &Path, slug: &str) -> bool {
-    let Some(git) = executable("git") else {
-        return false;
-    };
-    git_text(cwd, &git, &["remote", "get-url", "origin"])
+    origin_slug(cwd)
         .await
-        .ok()
-        .and_then(|url| remote_slug(&url))
         .is_some_and(|origin| origin.eq_ignore_ascii_case(slug))
+}
+
+pub(super) async fn origin_slug(cwd: &Path) -> Option<String> {
+    let git = executable("git")?;
+    resolve_origin(cwd, &git).await.ok().map(|(_, slug)| slug)
+}
+
+async fn resolve_origin(cwd: &Path, git: &Path) -> Result<(String, String), String> {
+    let remote = git_text(cwd, git, &["remote", "get-url", "origin"])
+        .await
+        .map_err(|error| format!("The current workspace needs a GitHub origin remote: {error}"))?;
+    let slug = remote_slug(&remote).ok_or("The current workspace's origin must be on github.com")?;
+    Ok((remote, slug))
 }
 
 fn remote_slug(remote: &str) -> Option<String> {

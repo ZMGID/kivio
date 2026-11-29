@@ -621,14 +621,17 @@ impl ChatRuntimeState {
     }
 
     pub(crate) fn cancel_run(&self, conversation_id: &str, run_id: &str) -> bool {
-        let generation = self
-            .indexes()
+        self.reply_generation(conversation_id, run_id)
+            .is_some_and(|generation| self.cancel_generation(conversation_id, generation))
+    }
+
+    pub(crate) fn reply_generation(&self, conversation_id: &str, run_id: &str) -> Option<u64> {
+        self.indexes()
             .active_replies
             .get(conversation_id)
             .and_then(|runs| runs.get(run_id))
             .copied()
-            .flatten();
-        generation.is_some_and(|generation| self.cancel_generation(conversation_id, generation))
+            .flatten()
     }
 
     pub(crate) fn try_reserve_send(&self, conversation_id: &str, run_id: &str) -> bool {

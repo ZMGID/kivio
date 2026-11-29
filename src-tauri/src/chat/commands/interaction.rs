@@ -1227,6 +1227,30 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                 .map(str::to_string)
         })
     };
+    if record.server_id.as_deref() == Some(crate::app_mcp::SERVER_NAME) {
+        match record.name.as_str() {
+            "kivio_feedback" => {
+                let title = parsed.as_ref().and_then(|value| value["title"].as_str());
+                let body = parsed.as_ref().and_then(|value| value["body"].as_str());
+                if let (Some(title), Some(body)) = (title, body) {
+                    return ToolApprovalSummary {
+                        target: Some(title.to_owned()),
+                        detail: format!("{title}\n\n{body}"),
+                    };
+                }
+            }
+            "kivio_environment" | "kivio_theme" => {
+                return ToolApprovalSummary {
+                    target: None,
+                    detail: parsed
+                        .as_ref()
+                        .and_then(|value| serde_json::to_string_pretty(value).ok())
+                        .unwrap_or_else(|| record.arguments.clone()),
+                };
+            }
+            _ => {}
+        }
+    }
     let mut target = None;
     let mut lines = Vec::new();
     // 工具名归一化：内置 agent 用小写 snake_case（`bash` / `write`），而**外部 CLI 报的是

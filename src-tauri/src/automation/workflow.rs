@@ -8,7 +8,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use super::{
@@ -211,8 +211,12 @@ fn save(path: &Path, workflows: &Workflows) -> Result<(), String> {
 }
 
 pub(crate) fn dispatch(app: &AppHandle, source: &str, arguments: Value) -> Result<Value, String> {
-    let path = workflow_path(app, source)?;
-    dispatch_at(app, &path, arguments)
+    let changed = writes(&arguments);
+    let result = dispatch_at(app, &workflow_path(app, source)?, arguments)?;
+    if changed {
+        let _ = app.emit("thread-workflows-changed", source);
+    }
+    Ok(result)
 }
 
 fn workflow_path(app: &AppHandle, source: &str) -> Result<PathBuf, String> {
@@ -247,14 +251,16 @@ pub(crate) fn start_from_hook(
     input: Value,
 ) -> Result<Value, String> {
     check_name(idempotency_key)?;
-    dispatch_checked(
+    let result = dispatch_checked(
         app,
         &workflow_path(app, source)?,
         json!({
             "action":"start","workflow":workflow,"idempotency_key":idempotency_key,"input":input,
         }),
         Some((workflow, revision)),
-    )
+    )?;
+    let _ = app.emit("thread-workflows-changed", source);
+    Ok(result)
 }
 
 trait WorkflowExecution {

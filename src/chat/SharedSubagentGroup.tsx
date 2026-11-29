@@ -7,6 +7,7 @@ import { useLang } from '../components/i18n'
 import { SubagentDialog } from './AgentHub'
 import { AgentOutput, AgentProgress, AgentStatus } from './AgentProgress'
 import { formatWorkDuration } from './segments'
+import { useWorkDisclosure } from './workDisclosure'
 import './AgentHub.css'
 
 type MemberState = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown'
@@ -87,9 +88,11 @@ function Elapsed({ duration, decorative }: { duration?: number; decorative?: boo
   return <span className="kv-subagent-elapsed" aria-hidden={decorative}>{duration < 1000 ? '<1s' : formatWorkDuration(duration)}</span>
 }
 
-export function SharedSubagentGroup({ members, live = false }: { members: readonly SharedSubagentMember[]; live?: boolean }) {
+export function SharedSubagentGroup({ members, live = false, disclosureId }: {
+  members: readonly SharedSubagentMember[]; live?: boolean; disclosureId?: string
+}) {
   const zh = useLang() === 'zh'
-  const [expanded, setExpanded] = useState(false)
+  const [expanded, setExpanded] = useWorkDisclosure('subagent-group', disclosureId)
   const [openId, setOpenId] = useState<string | null>(null)
   const [hoverId, setHoverId] = useState<string | null>(null)
   const [now, setNow] = useState(Date.now)
@@ -121,7 +124,7 @@ export function SharedSubagentGroup({ members, live = false }: { members: readon
   return <section data-subagent-group="" data-has-details={members.some(member => member.onOpen)}
     className={`not-prose min-w-0${live ? ' chat-motion-bubble-in' : ''}`}>
     {grouped && <button type="button" className="kv-subagent-line kv-subagent-heading" aria-label={title} aria-describedby={summaryId}
-      aria-controls={bodyId} aria-expanded={expanded}
+      aria-controls={bodyId} aria-expanded={expanded} data-chat-disclosure
       data-active={members.some(member => member.state === 'running' || member.state === 'queued')}
       onClick={() => {
         setExpanded(!expanded)

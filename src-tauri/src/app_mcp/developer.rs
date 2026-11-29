@@ -1,7 +1,11 @@
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::ToolOutput;
@@ -208,7 +212,7 @@ impl DeveloperTool {
                 }
             }
         }
-        match repo {
+        let result = match repo {
             Some(repo) if matches!(self, Self::PullRequestWatch | Self::PullRequestUnwatch) => {
                 let result =
                     github::watch::change(app, self, &context, &repo, grant, arguments).await?;
@@ -221,12 +225,45 @@ impl DeveloperTool {
                 .await
                 .map(Into::into),
             None => device::call(app, self, &context, arguments).await,
+        };
+        if result.is_ok()
+            && matches!(
+                self,
+                Self::PullRequestLink
+                    | Self::PullRequestLinksAdd
+                    | Self::PullRequestUnlink
+                    | Self::PullRequestLinksRemove
+                    | Self::PullRequestWatch
+                    | Self::PullRequestUnwatch
+            )
+        {
+            emit_pull_requests_changed(app, conversation_id);
         }
+        result
     }
 }
 
-pub(super) use github::watch::{resume, WatchWorker};
+pub(crate) use github::links::LinkedPullRequest;
 pub(crate) use github::watch::remove_thread_watches;
+pub(super) use github::watch::{resume, WatchWorker};
+
+pub(crate) async fn load_linked_pull_requests(
+    app: &AppHandle,
+    conversation_id: &str,
+) -> Result<(PathBuf, Vec<LinkedPullRequest>), String> {
+    let conversation = storage::load_conversation(app, conversation_id)?;
+    let cwd = resolve_loaded_cwd(app, &conversation)?;
+    let Some(repository) = github::origin_slug(&cwd).await else {
+        return Ok((cwd, Vec::new()));
+    };
+    let links =
+        github::links::pull_requests_for_dock(&state_directory(app)?, conversation_id, &repository)?;
+    Ok((cwd, links))
+}
+
+fn emit_pull_requests_changed(app: &AppHandle, conversation_id: &str) {
+    let _ = app.emit("dock-pr-links-changed", conversation_id);
+}
 
 struct Context<'a> {
     cwd: &'a Path,

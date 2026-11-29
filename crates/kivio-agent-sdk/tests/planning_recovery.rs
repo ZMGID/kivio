@@ -12,7 +12,7 @@ use kivio_agent_sdk::{
         run_agent_loop,
         session::{NoSessionPolicy, PolicyFuture, RunSnapshot, SessionPolicy, TurnDecision},
         types::{AgentRunResult, AgentRunStatus},
-        InjectionSources,
+        AgentRunError, InjectionSources,
     },
     model::{
         FinishReason, GenerateOutput, ModelError, ModelErrorKind, ModelUsage, PendingToolCall,
@@ -73,6 +73,74 @@ fn tool() -> GenerateOutput {
 async fn run(model: &Model, policy: &mut dyn SessionPolicy) -> AgentRunResult {
     run_observed(model, policy).await.0
 }
+
+#[tokio::test]
+async fn tool_requiring_a_checkpoint_cannot_run_without_one() {
+    let model = Model::new(vec![Ok(tool()), Ok(text("unexpected answer"))]);
+    let mut config = support::config(&model, support::initial_history());
+    config.tools[0].checkpoint_before_dispatch = true;
+    let executor = Arc::new(support::EchoTool::new(true));
+    let control = Arc::new(support::Control::default());
+    let result = run_agent_loop(
+        config,
+        &support::Host,
+        executor.clone(),
+        &mut NoSessionPolicy,
+        &mut InjectionSources::new(),
+        &|_: &AgentEvent<'_>| EventDelivery::Accepted,
+        support::handle(&control),
+    )
+    .await;
+
+    assert_eq!(executor.call_count(), 0);
+    let Err(AgentRunError::Failed { partial, .. }) = result else {
+        panic!("a required checkpoint failure must end the run");
+    };
+    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    partial.history.snapshot().unwrap();
+}
+#[tokio::test]
+async fn successful_checkpoint_sees_the_pending_call_before_execution() {
+    use kivio_agent_sdk::agent::{host::ToolDispatchCheckpoint, AgentHost, AgentHostFuture};
+    struct Checkpoint(Arc<support::EchoTool>, AtomicUsize);
+    impl AgentHost for Checkpoint {
+        fn checkpoint_tool_dispatch<'a>(
+            &'a self,
+            checkpoint: ToolDispatchCheckpoint<'a>,
+        ) -> AgentHostFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                assert_eq!(self.0.call_count(), 0);
+                assert_eq!(checkpoint.tool_records.last().unwrap().id, "echo-1");
+                assert!(checkpoint.completed_messages.is_empty());
+                let history =
+                    kivio_agent_sdk::agent::history::export_history(checkpoint.history.context());
+                assert_eq!(history.last().unwrap()["tool_calls"][0]["id"], "echo-1");
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+    let model = Model::new(vec![Ok(tool()), Ok(text("complete"))]);
+    let mut config = support::config(&model, support::initial_history());
+    config.tools[0].checkpoint_before_dispatch = true;
+    let executor = Arc::new(support::EchoTool::new(true));
+    let checkpoint = Checkpoint(executor.clone(), AtomicUsize::new(0));
+    let result = run_agent_loop(
+        config,
+        &checkpoint,
+        executor.clone(),
+        &mut NoSessionPolicy,
+        &mut InjectionSources::new(),
+        &|_: &AgentEvent<'_>| EventDelivery::Accepted,
+        support::handle(&Arc::new(support::Control::default())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.status, AgentRunStatus::Completed);
+    assert_eq!(checkpoint.1.load(Ordering::SeqCst), 1);
+    assert_eq!(executor.call_count(), 1);
+}
+
 async fn run_observed(
     model: &Model,
     policy: &mut dyn SessionPolicy,

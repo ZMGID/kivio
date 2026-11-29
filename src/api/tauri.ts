@@ -763,6 +763,14 @@ export type SkillDetail = SkillMeta & {
 }
 
 /** Background tasks 面板的一条任务：内置后台命令或外部 CLI 后台任务（后台 Bash / 后台子代理）。 */
+export type ThreadWorkflowRun = {
+  id: string
+  workflow: string
+  status: 'waiting' | 'running' | 'succeeded' | 'paused' | 'cancelled'
+  wait: { name: string; question: { prompt: string } | null } | null
+  error: string | null
+}
+
 export type BackgroundTaskInfo = {
   id: string
   source: 'builtin' | 'external'
@@ -2116,6 +2124,8 @@ export const api = {
     invoke<void>('automation_export', { id, path }),
   automationImport: (path: string) => invoke<Automation>('automation_import', { path }),
   automationRunsList: (id: string) => invoke<AutomationRunSummary[]>('automation_runs_list', { id }),
+  chatWorkflowRuns: (conversationId: string) => invoke<{ runs: ThreadWorkflowRun[] }>('chat_workflow_runs', { conversationId }),
+  onThreadWorkflowsChanged: (listener: (conversationId: string) => void) => on<string>('thread-workflows-changed', listener),
   automationActiveRun: (id: string) => invoke<AutomationRun | null>('automation_active_run', { id }),
   automationRunGet: (id: string, runId: string) => invoke<AutomationRun>('automation_run_get', { id, runId }),
   automationTestNode: (id: string, nodeId: string, input: NodeOutput) =>

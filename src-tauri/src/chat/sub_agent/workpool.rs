@@ -683,6 +683,9 @@ pub(crate) async fn handle_host(
     arguments: Value,
 ) -> Result<Value, String> {
     validate_origin(&context)?;
+    if matches!(method, "agent" | "pool.create" | "pool.push") {
+        super::task::require_task_tool(&context.run_tools)?;
+    }
     if method == "agent" {
         return agent(&context, arguments, None).await;
     }

@@ -2,9 +2,9 @@ use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{mpsc, oneshot, Semaphore},
@@ -12,9 +12,10 @@ use tokio::{
 };
 
 use super::browser::{self, Capture, Cdp, PreviewStep};
-use crate::app_mcp::ToolOutput;
+use crate::app_mcp::{KivioServer, ToolOutput};
 
 pub(crate) const NAME: &str = "kivio_preview";
+const DOCK_EVENT: &str = "dock-preview-changed";
 const IDLE: Duration = Duration::from_secs(120);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 static LIVE_SLOTS: Semaphore = Semaphore::const_new(2);
@@ -81,14 +82,15 @@ fn show_by_default() -> bool {
     true
 }
 pub(super) struct LiveSession {
-    pub(super) requests: mpsc::Receiver<Request>,
+    requests: mpsc::Receiver<Request>,
     pub(super) visible: bool,
+    notifications: Option<PageNotifications>,
 }
 
 pub(crate) fn definition() -> Value {
     let mut schema = json!(schemars::schema_for!(Action));
     schema["type"] = json!("object");
-    json!({"name":NAME,"description":"Control isolated live HTML previews in this CLI session. Open a visible browser window (show=false keeps it in the background). Open or navigate with self-contained HTML, or use open_url/navigate_url for a user-approved loopback development server. Snapshot returns an accessibility tree. Use its aria-ref values or CSS selectors to interact. Take a new snapshot after navigation. Actions include click, fill, press, hover, select, scroll, drag, upload, read_text, wait_for and evaluate. Dialog sets how the next dialog is answered. Record up to 16 seconds of sampled viewport frames and save an animated GIF. Previews expire after two idle minutes.","inputSchema":schema})
+    json!({"name":NAME,"description":"Control isolated live HTML previews in this CLI session. By default, open a browser window and show its screen in the conversation's Preview dock. Use show=false for a background-only preview. Open or navigate with self-contained HTML, or use open_url/navigate_url for a user-approved loopback development server. Snapshot returns an accessibility tree. Use its aria-ref values or CSS selectors to interact. Take a new snapshot after navigation. Actions include click, fill, press, hover, select, scroll, drag, upload, read_text, wait_for and evaluate. Dialog sets how the next dialog is answered. Record up to 16 seconds of sampled viewport frames and save an animated GIF. Previews expire after two idle minutes.","inputSchema":schema})
 }
 
 #[derive(Default, Clone)]
@@ -96,17 +98,189 @@ pub(crate) struct PreviewBook(Arc<Mutex<BookState>>);
 #[derive(Default)]
 struct BookState {
     closed: bool,
-    pages: BTreeMap<String, mpsc::Sender<Request>>,
+    pages: BTreeMap<String, LivePage>,
 }
 
-pub(super) struct Request {
-    action: Action,
+struct LivePage {
+    sender: mpsc::Sender<Request>,
+    dock: Option<(Instant, DockConversation)>,
+}
+
+#[derive(Clone)]
+struct DockConversation {
+    app: AppHandle,
+    id: String,
+}
+
+struct PageNotifications {
+    book: std::sync::Weak<Mutex<BookState>>,
+    id: String,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DockChange {
+    Opened,
+    Updated,
+    Closed,
+}
+
+impl DockConversation {
+    fn notify(&self, id: &str, kind: DockChange) {
+        let _ = self.app.emit(
+            DOCK_EVENT,
+            json!({"conversationId":self.id,"id":id,"kind":kind}),
+        );
+    }
+}
+
+impl PageNotifications {
+    fn updated(&self) {
+        if let Some(book) = self.book.upgrade() {
+            if let Some((_, dock)) = book
+                .lock()
+                .pages
+                .get(&self.id)
+                .and_then(|page| page.dock.as_ref())
+            {
+                dock.notify(&self.id, DockChange::Updated);
+            }
+        }
+    }
+}
+
+impl BookState {
+    fn remove(&mut self, id: &str) -> bool {
+        let Some(page) = self.pages.remove(id) else {
+            return false;
+        };
+        page.notify(id, DockChange::Closed);
+        true
+    }
+}
+
+impl LivePage {
+    fn notify(&self, id: &str, kind: DockChange) {
+        if let Some((_, dock)) = &self.dock {
+            dock.notify(id, kind);
+        }
+    }
+}
+
+struct Request {
+    action: RequestAction,
     done: oneshot::Sender<Result<Reply, String>>,
 }
+
+async fn dock_frame<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    cdp: &mut Cdp<R, W>,
+) -> Result<DockFrame, String> {
+    let info = cdp.call("Target.getTargetInfo", json!({}), true).await?;
+    let url = info["targetInfo"]["url"].as_str().unwrap_or_default();
+    let mut capture = cdp
+        .call(
+            "Page.captureScreenshot",
+            json!({"format":"png","captureBeyondViewport":false}),
+            true,
+        )
+        .await?;
+    let Value::String(image_png_base64) = capture["data"].take() else {
+        return Err("Browser returned an empty screenshot".into());
+    };
+    Ok(DockFrame {
+        title: info["targetInfo"]["title"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(super::MAX_TITLE)
+            .collect(),
+        url: if url == browser::PAGE_URL {
+            String::new()
+        } else {
+            url.chars().take(2048).collect()
+        },
+        image_png_base64,
+    })
+}
+
+enum RequestAction {
+    Tool(Action),
+    Frame,
+    Focus,
+}
+
 enum Reply {
     Snapshot(Capture),
     Info(Value),
     Recording(Vec<u8>),
+    Frame(DockFrame),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum DockAction {
+    List,
+    Frame { id: String },
+    Focus { id: String },
+    Close { id: String },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum DockReply {
+    Sessions { ids: Vec<String> },
+    Frame { frame: DockFrame },
+    Done,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DockFrame {
+    title: String,
+    url: String,
+    image_png_base64: String,
+}
+
+#[tauri::command]
+pub(crate) async fn dock_preview_control(
+    app: AppHandle,
+    window: WebviewWindow,
+    conversation_id: String,
+    action: DockAction,
+) -> Result<DockReply, String> {
+    if window.label() != "chat"
+        && crate::chat::popout::conversation_id_from_label(window.label())
+            != Some(conversation_id.as_str())
+    {
+        return Err("This window cannot access this conversation's previews".into());
+    }
+    let books = app.state::<KivioServer>().preview_books(&conversation_id);
+    let (id, request) = match action {
+        DockAction::List => {
+            let mut sessions: Vec<_> = books.iter().flat_map(PreviewBook::dock_pages).collect();
+            sessions.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            return Ok(DockReply::Sessions {
+                ids: sessions.into_iter().map(|(_, id)| id).collect(),
+            });
+        }
+        DockAction::Frame { id } => (id, Some(RequestAction::Frame)),
+        DockAction::Focus { id } => (id, Some(RequestAction::Focus)),
+        DockAction::Close { id } => (id, None),
+    };
+    let book = books
+        .iter()
+        .find(|book| book.has_dock_page(&id))
+        .ok_or("This preview has closed")?;
+    match request {
+        Some(request) => match book.send(&id, request).await? {
+            Reply::Frame(frame) => Ok(DockReply::Frame { frame }),
+            _ => Ok(DockReply::Done),
+        },
+        None => {
+            book.0.lock().remove(&id);
+            Ok(DockReply::Done)
+        }
+    }
 }
 
 fn development_url(value: &str) -> Result<url::Url, String> {
@@ -129,10 +303,31 @@ fn development_url(value: &str) -> Result<url::Url, String> {
 
 impl PreviewBook {
     pub(crate) fn revoke(&self) {
-        *self.0.lock() = BookState {
-            closed: true,
-            ..Default::default()
-        };
+        let mut book = self.0.lock();
+        book.closed = true;
+        for (id, page) in std::mem::take(&mut book.pages) {
+            page.notify(&id, DockChange::Closed);
+        }
+    }
+
+    fn dock_pages(&self) -> Vec<(Instant, String)> {
+        self.0
+            .lock()
+            .pages
+            .iter()
+            .filter_map(|(id, page)| {
+                let (opened, _) = page.dock.as_ref()?;
+                (!page.sender.is_closed()).then(|| (*opened, id.clone()))
+            })
+            .collect()
+    }
+
+    fn has_dock_page(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .pages
+            .get(id)
+            .is_some_and(|page| page.dock.is_some())
     }
 
     pub(crate) async fn call(
@@ -155,16 +350,21 @@ impl PreviewBook {
             crate::chat::orchestration::approve_once(app,source,NAME,&json!({"development_origin":url.origin().ascii_serialization(),"access":"Open and interact with this local development server"})).await?;
             crate::chat::orchestration::workspace_source(app, source, grant, true)?;
         }
-        let opening = matches!(&action, Action::Open { .. } | Action::OpenUrl { .. });
+        let opening = match &action {
+            Action::Open { show, .. } | Action::OpenUrl { show, .. } => Some(*show),
+            _ => None,
+        };
         let (id, action) = match action {
             Action::List => {
-                let mut book = self.0.lock();
-                book.pages.retain(|_, page| !page.is_closed());
-                return Ok(json!({"ids":book.pages.keys().collect::<Vec<_>>()} ).into());
+                let book = self.0.lock();
+                let ids: Vec<_> = book
+                    .pages
+                    .iter()
+                    .filter_map(|(id, page)| (!page.sender.is_closed()).then_some(id))
+                    .collect();
+                return Ok(json!({"ids":ids}).into());
             }
-            Action::Close { id } => {
-                return Ok(json!({"closed":self.0.lock().pages.remove(&id).is_some()}).into())
-            }
+            Action::Close { id } => return Ok(json!({"closed":self.0.lock().remove(&id)}).into()),
             Action::OpenUrl { url, show } => {
                 let exe = browser::executable(app).await?;
                 let id = self
@@ -205,8 +405,21 @@ impl PreviewBook {
             }
         };
         let reply = self.request(&id, action).await;
-        if opening && reply.is_err() {
-            self.0.lock().pages.remove(&id);
+        if let Some(visible) = opening {
+            let mut book = self.0.lock();
+            if reply.is_err() {
+                book.remove(&id);
+            } else if visible {
+                let page = book.pages.get_mut(&id).ok_or("This preview has closed")?;
+                page.dock = Some((
+                    Instant::now(),
+                    DockConversation {
+                        app: app.clone(),
+                        id: source.into(),
+                    },
+                ));
+                page.notify(&id, DockChange::Opened);
+            }
         }
         match reply? {
             Reply::Snapshot(s) => {
@@ -218,6 +431,7 @@ impl PreviewBook {
                     text: metadata.to_string(),
                     structured: Some(metadata),
                     image_png_base64: Some(s.png_base64),
+                    pending_image: None,
                 })
             }
             Reply::Info(value) => Ok(value.into()),
@@ -228,6 +442,7 @@ impl PreviewBook {
                 std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
                 Ok(json!({"path":path,"mime_type":"image/gif"}).into())
             }
+            Reply::Frame(_) => unreachable!("Tool requests do not return dock frames"),
         }
     }
 
@@ -242,8 +457,13 @@ impl PreviewBook {
             if book.closed {
                 return Err("Preview session was revoked".into());
             }
-            book.pages.retain(|_, page| !page.is_closed());
-            book.pages.insert(id.clone(), tx);
+            book.pages.insert(
+                id.clone(),
+                LivePage {
+                    sender: tx,
+                    dock: None,
+                },
+            );
         }
         let exe = exe.to_owned();
         let owner = Arc::downgrade(&self.0);
@@ -260,26 +480,33 @@ impl PreviewBook {
                 Some(LiveSession {
                     requests: rx,
                     visible,
+                    notifications: visible.then(|| PageNotifications {
+                        book: owner.clone(),
+                        id: key.clone(),
+                    }),
                 }),
             )
             .await;
             if let Some(book) = owner.upgrade() {
-                book.lock().pages.remove(&key);
+                book.lock().remove(&key);
             }
         });
         Ok(id)
     }
 
     async fn request(&self, id: &str, action: Action) -> Result<Reply, String> {
-        let page = self
-            .0
+        self.send(id, RequestAction::Tool(action)).await
+    }
+
+    async fn send(&self, id: &str, action: RequestAction) -> Result<Reply, String> {
+        let (done, rx) = oneshot::channel();
+        self.0
             .lock()
             .pages
             .get(id)
-            .cloned()
-            .ok_or("Unknown or expired preview in this session")?;
-        let (done, rx) = oneshot::channel();
-        page.try_send(Request { action, done })
+            .ok_or("Unknown or expired preview in this session")?
+            .sender
+            .try_send(Request { action, done })
             .map_err(|_| "Preview is closed or busy")?;
         timeout(COMMAND_TIMEOUT + Duration::from_secs(2), rx)
             .await
@@ -343,7 +570,11 @@ impl Recording {
 
 pub(super) async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     cdp: &mut Cdp<R, W>,
-    mut requests: mpsc::Receiver<Request>,
+    LiveSession {
+        mut requests,
+        notifications,
+        ..
+    }: LiveSession,
     mut width: u32,
     mut dark: bool,
 ) -> Result<(), String> {
@@ -357,24 +588,56 @@ pub(super) async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut recording: Option<Recording> = None;
     let mut last = Instant::now();
     loop {
+        if requests.is_closed() || !cdp.has_page() {
+            return Ok(());
+        }
         let next = recording
             .as_ref()
             .filter(|r| r.frames.len() < 40)
             .map(|r| r.next);
         let request = tokio::select! {
-            value=requests.recv()=>match value{Some(value)=>value,None=>return Ok(())},
+            biased;
             _=tokio::time::sleep_until(last+IDLE)=>return Ok(()),
             _=tokio::time::sleep_until(next.unwrap_or(last+IDLE)),if next.is_some()=>{
                 timeout(COMMAND_TIMEOUT,recording.as_mut().unwrap().sample(cdp)).await.map_err(|_|"Browser recording timed out")??;
                 continue;
-            }
+            },
+            value=requests.recv()=>match value{Some(value)=>value,None=>return Ok(())},
+            event=cdp.read_message()=>{
+                let event = event?;
+                timeout(COMMAND_TIMEOUT,cdp.handle_message(&event)).await.map_err(|_|"Browser event timed out")??;
+                if let Some(notify) = &notifications {
+                    if matches!(event["method"].as_str(), Some("Page.loadEventFired" | "Page.navigatedWithinDocument")) {
+                        notify.updated();
+                    }
+                }
+                continue;
+            },
         };
-        if request.done.is_closed() {
+        if request.done.is_closed() || requests.is_closed() {
             continue;
         }
-        last = Instant::now();
+        if !matches!(&request.action, RequestAction::Frame) {
+            last = Instant::now();
+        }
+        let changed = matches!(
+            &request.action,
+            RequestAction::Tool(
+                Action::Interact { .. }
+                    | Action::Navigate { .. }
+                    | Action::NavigateUrl { .. }
+                    | Action::Resize { .. }
+                    | Action::SetAppearance { .. }
+            )
+        );
         let result=timeout(COMMAND_TIMEOUT,async {
             match request.action {
+                RequestAction::Frame => dock_frame(cdp).await.map(Reply::Frame),
+                RequestAction::Focus => {
+                    cdp.call("Page.bringToFront", json!({}), true).await?;
+                    Ok(Reply::Info(Value::Null))
+                }
+                RequestAction::Tool(action) => match action {
                 Action::Status{..}=>{
                     let info=cdp.call("Runtime.evaluate",json!({"expression":"({url:location.href,title:document.title,loading:document.readyState!=='complete',text:(document.body?.innerText??'').slice(0,12000)})","returnByValue":true}),true).await?;
                     Ok(Reply::Info(json!({"width":width,"height":height,"dark":dark,"recording":recording.is_some(),"page":info["result"]["value"]})))
@@ -387,7 +650,6 @@ pub(super) async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 Action::Interact{steps,..}=>browser::capture_page(cdp,width,&steps).await.map(Reply::Snapshot),
                 Action::Navigate{html,..}=>{
                     cdp.navigate_html(&html).await?;
-                    apply_appearance(cdp,dark).await?;
                     browser::capture_page(cdp,width,&[]).await.map(Reply::Snapshot)
                 }
                 Action::NavigateUrl{url,..}=>{
@@ -400,7 +662,7 @@ pub(super) async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     Ok(Reply::Info(json!({"width":width,"height":height})))
                 }
                 Action::SetAppearance{dark:value,..}=>{
-                    apply_appearance(cdp,value).await?;
+                    cdp.set_color_scheme(value).await?;
                     dark=value;
                     Ok(Reply::Info(json!({"dark":dark})))
                 }
@@ -417,12 +679,18 @@ pub(super) async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     let frames=recording.take().ok_or("No active recording")?;
                     tokio::task::spawn_blocking(move ||frames.encode()).await.map_err(|e|e.to_string())?.map(Reply::Recording)
                 }
-                _=>Err("Unsupported live preview action".into()),
+                    _=>Err("Unsupported live preview action".into()),
+                },
             }
         }).await;
         match result {
             Ok(value) => {
                 let _ = request.done.send(value);
+                if changed {
+                    if let Some(notify) = &notifications {
+                        notify.updated();
+                    }
+                }
             }
             Err(_) => {
                 let _ = request
@@ -432,18 +700,6 @@ pub(super) async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
         }
     }
-}
-
-async fn apply_appearance<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    cdp: &mut Cdp<R, W>,
-    dark: bool,
-) -> Result<(), String> {
-    cdp.call("Emulation.setEmulatedMedia",json!({"features":[{"name":"prefers-color-scheme","value":if dark {"dark"} else {"light"}}]}),true).await?;
-    let css = json!(browser::theme_css(dark)).to_string();
-    let apply=format!("(()=>{{const style=document.getElementById('kivio-live-appearance')??document.createElement('style');style.id='kivio-live-appearance';style.textContent={css};document.head.append(style)}})()");
-    cdp.call("Runtime.evaluate", json!({"expression":apply}), true)
-        .await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -457,7 +713,7 @@ mod tests {
         let id = book
             .open(
                 &exe,
-                "<button onclick='this.textContent=prompt(\"value\")'>Edit</button>".into(),
+                "<title>Live edit</title><button onclick='this.textContent=prompt(\"value\")'>Edit</button>".into(),
                 false,
             )
             .await
@@ -466,6 +722,22 @@ mod tests {
         let Reply::Snapshot(first) = req(Action::Snapshot { id: id.clone() }).await.unwrap() else {
             panic!("expected accessibility snapshot")
         };
+        assert!(book.dock_pages().is_empty());
+        let Reply::Frame(initial_frame) = book.send(&id, RequestAction::Frame).await.unwrap()
+        else {
+            panic!("expected a dock frame")
+        };
+        assert_eq!(initial_frame.title, "Live edit");
+        assert!(initial_frame.url.is_empty());
+        let frame_pixels = |frame: &DockFrame| {
+            let bytes = STANDARD.decode(&frame.image_png_base64).unwrap();
+            image::load_from_memory(&bytes).unwrap().into_rgba8()
+        };
+        let pixels = frame_pixels(&initial_frame);
+        assert_eq!(pixels.height(), 600);
+        let [red, green, blue, alpha] = pixels.get_pixel(300, 100).0;
+        assert_eq!(alpha, 255, "the dark canvas must fill the dock frame");
+        assert!(red < 64 && green < 64 && blue < 64);
         let tree = first.accessibility_tree.unwrap();
         let button = tree["nodes"]
             .as_array()
@@ -502,6 +774,13 @@ mod tests {
             panic!("snapshot")
         };
         assert_eq!(s.observations, ["saved"]);
+        let Reply::Frame(edited_frame) = book.send(&id, RequestAction::Frame).await.unwrap() else {
+            panic!("expected a dock frame after editing")
+        };
+        assert_ne!(
+            initial_frame.image_png_base64,
+            edited_frame.image_png_base64
+        );
         req(Action::Snapshot { id: id.clone() }).await.unwrap();
         assert!(req(Action::Interact {
             id: id.clone(),
@@ -509,6 +788,16 @@ mod tests {
         })
         .await
         .is_err());
+        req(Action::SetAppearance {
+            id: id.clone(),
+            dark: false,
+        })
+        .await
+        .unwrap();
+        let Reply::Frame(light_frame) = book.send(&id, RequestAction::Frame).await.unwrap() else {
+            panic!("expected a light dock frame");
+        };
+        assert_eq!(frame_pixels(&light_frame).get_pixel(300, 100).0, [255; 4]);
         req(Action::RecordingStart { id: id.clone() })
             .await
             .unwrap();
@@ -547,7 +836,7 @@ mod tests {
         let listener = tokio::spawn(async move { axum::serve(server, page).await.unwrap() });
         req(Action::NavigateUrl {
             id: id.clone(),
-            url,
+            url: url.clone(),
         })
         .await
         .unwrap();
@@ -562,6 +851,17 @@ mod tests {
             panic!("snapshot")
         };
         assert_eq!(local.observations, ["hello"]);
+        let Reply::Frame(development_frame) = book.send(&id, RequestAction::Frame).await.unwrap()
+        else {
+            panic!("expected a development server frame")
+        };
+        assert_eq!(development_frame.title, "Local development");
+        assert_eq!(development_frame.url, url);
+        assert_eq!(
+            frame_pixels(&development_frame).get_pixel(600, 100).0,
+            [255; 4],
+            "the selected appearance must survive navigation"
+        );
         let Reply::Snapshot(framed) = req(Action::Snapshot { id: id.clone() }).await.unwrap()
         else {
             panic!("missing frame snapshot")

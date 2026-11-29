@@ -1,7 +1,7 @@
 use super::*;
-use crate::app_mcp::{issue_chat_credential, ChatMcpClient};
+use crate::app_mcp::{complete_tool_call, issue_chat_credential, CatalogCall, ChatMcpClient};
 use crate::chat::{
-    knowledge_base as kb, orchestration_queue::OrchestrationQueue, protocol::register_run,
+    knowledge_base as kb, orchestration_queue::OrchestrationQueue, protocol::{finish_run, register_run},
     repository::repository,
 };
 use crate::external_agents::run::regression_tests::{
@@ -9,6 +9,8 @@ use crate::external_agents::run::regression_tests::{
 };
 use crate::settings::WebSearchProvider;
 use axum::{routing::post, Json, Router};
+use reqwest::StatusCode;
+use tokio::sync::oneshot;
 
 fn indexed_library(app: &AppHandle) -> String {
     let library = kb::create_library(app, "Manual", "fixture", "embed").unwrap();
@@ -76,6 +78,9 @@ fn configured_kivio_services_are_discovered_and_called_over_mcp() {
             chat.knowledge_base_ids.push(indexed_library(app));
             repository(app).create(app, chat).await.unwrap();
             register_run(app, source, "service_run", "image_message", 0);
+            let runtime = state.chat_runtime();
+            let generation = runtime.begin_generation(source);
+            assert!(runtime.try_register_reply(source, "service_run", Some(generation)));
             let lease = issue_chat_credential(app, source, ChatMcpClient::Standard)
                 .await
                 .unwrap();
@@ -179,6 +184,73 @@ fn configured_kivio_services_are_discovered_and_called_over_mcp() {
             let attached = state.chat_protocol().take_cli_artifacts("service_run");
             assert_eq!(attached.len(), 1);
             assert_eq!(attached[0].id.as_deref(), Some(id));
+            host.abort();
+        });
+    });
+}
+
+#[test]
+fn staged_mcp_images_are_discarded_when_the_request_or_turn_ends() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("late-kivio-images", |app, dir| {
+        app.manage(OrchestrationQueue::load(&dir.join("queue")).unwrap());
+        run_peer(async {
+            use crate::app_mcp::Backend;
+
+            let host = configure_services(app).await;
+            let source = "conv_late_images";
+            let mut chat = conversation(source);
+            chat.external_cwd = Some(dir.join("workspace").to_string_lossy().into_owned());
+            repository(app).create(app, chat).await.unwrap();
+            let state = app.state::<AppState>();
+            let protocol = state.chat_protocol();
+            let runtime = state.chat_runtime();
+            let attachment_dir = crate::chat::storage::conversation_attachments_path(app, source).unwrap();
+            let works_dir = app.path().app_data_dir().unwrap().join("artifacts");
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let name = Service::GenerateImage.name();
+            let arguments = json!({"prompt":"a marigold"});
+            for run in ["cancel-request", "revoke", "stop-generation", "drain-reply", "timeout"] {
+                let generation = runtime.begin_generation(source);
+                assert!(runtime.try_register_reply(source, run, Some(generation)));
+                register_run(app, source, run, "image_message", 0);
+                let credential = issue_chat_credential(app, source, ChatMcpClient::Standard).await.unwrap();
+                mcp_initialize(&client, &credential).await;
+                let session = credential._lease.session.clone();
+                let (cancel, cancelled) = oneshot::channel();
+                session.control.lock().unwrap().calls.insert("42".into(), Some(cancel));
+                let staged = session.backend.call(name, &arguments).await.unwrap();
+                assert_eq!(std::fs::read_dir(&attachment_dir).unwrap().count(), 0);
+                assert_eq!(std::fs::read_dir(works_dir.join("records")).unwrap().count(), 0);
+
+                match run {
+                    "cancel-request" => {
+                        assert!(mcp_rpc(&client, &credential, json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42}})).await.is_null());
+                        cancelled.await.unwrap();
+                    }
+                    "revoke" => drop(credential),
+                    "stop-generation" => assert!(runtime.cancel_run(source, run)),
+                    "drain-reply" => assert!(protocol.take_cli_artifacts(run).is_empty()),
+                    "timeout" => {},
+                    _ => unreachable!(),
+                }
+                let deadline = if run == "timeout" { Instant::now() } else { Instant::now() + std::time::Duration::from_secs(1) };
+                let result = complete_tool_call(&session, "42", CatalogCall::Invoke { name, arguments: &arguments }, staged, deadline);
+                match run {
+                    "cancel-request" => assert!(matches!(result, Err(StatusCode::ACCEPTED))),
+                    "revoke" => assert!(matches!(result, Err(StatusCode::UNAUTHORIZED))),
+                    "timeout" => assert!(matches!(result, Ok(Err(error)) if error.contains("timed out"))),
+                    _ => assert!(matches!(result, Ok(Err(error)) if error.contains("ended before image delivery"))),
+                }
+                assert!(protocol.take_cli_artifacts(run).is_empty());
+                assert_eq!(std::fs::read_dir(&attachment_dir).unwrap().count(), 0);
+                assert_eq!(std::fs::read_dir(works_dir.join("records")).unwrap().count(), 0);
+                assert!(!std::fs::read_dir(&works_dir).unwrap().flatten().any(|entry| entry.path().is_file()));
+                finish_run(app, run, "done", "", 0);
+                runtime.finish_reply_generation(source, run, generation);
+            }
             host.abort();
         });
     });

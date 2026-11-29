@@ -292,6 +292,8 @@ pub enum GoalStatus {
 pub struct GoalCriterion {
     pub id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_evidence_kind: Option<GoalEvidenceKind>,
     #[serde(default)]
     pub verified: bool,
     #[serde(default)]
@@ -300,6 +302,26 @@ pub struct GoalCriterion {
     pub evidence_kind: Option<String>,
     #[serde(default)]
     pub evidence_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalEvidenceKind {
+    ToolResult,
+    Artifact,
+    Source,
+    ModelSelfCheck,
+}
+
+impl GoalEvidenceKind {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolResult => "tool_result",
+            Self::Artifact => "artifact",
+            Self::Source => "source",
+            Self::ModelSelfCheck => "model_self_check",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

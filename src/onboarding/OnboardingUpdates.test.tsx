@@ -26,6 +26,33 @@ vi.mock('../api/tauri', async () => {
 afterEach(() => { vi.useRealTimers(); vi.clearAllMocks() })
 
 describe('onboarding matches current capabilities', () => {
+  it.each([[0], [0, 1]].map(disabledKeyIndices => ({ disabledKeyIndices })))(
+    'tests the replacement key while preserving other key choices ($disabledKeyIndices)',
+    async ({ disabledKeyIndices }) => {
+      let latest = makeSettings({ providers: [makeProvider({
+        apiKeys: ['sk-disabled', 'sk-backup'], disabledKeyIndices,
+      })] })
+      function Setup() {
+        const [settings, setSettings] = useState(latest)
+        return <ProviderSetupPanel t={i18n.zh} lang="zh" settings={settings} onChange={next => {
+          latest = next
+          setSettings(next)
+        }} />
+      }
+      render(<Setup />)
+      const test = screen.getByRole('button', { name: '测试连接' })
+      expect(test).toBeDisabled()
+      fireEvent.change(screen.getByPlaceholderText('sk-...'), { target: { value: 'sk-replacement' } })
+      expect(test).toBeEnabled()
+      expect(latest.providers[0].apiKeys).toEqual(['sk-replacement', 'sk-backup'])
+      expect(latest.providers[0].disabledKeyIndices).toEqual(disabledKeyIndices.filter(index => index !== 0))
+      await act(async () => { fireEvent.click(test) })
+      expect(api.testProviderConnection).toHaveBeenCalledWith('p1', expect.objectContaining({
+        apiKeys: ['sk-replacement'], disabledKeyIndices: [],
+      }))
+    },
+  )
+
   it('authorizes an OAuth preset and tests with the unsaved credential reference', async () => {
     vi.useFakeTimers()
     vi.mocked(api.providerOAuthChatGPTAccounts).mockResolvedValueOnce([]).mockResolvedValue([

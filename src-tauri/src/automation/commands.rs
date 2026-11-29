@@ -24,6 +24,25 @@ pub async fn automation_get(app: AppHandle, id: String) -> Result<Automation, St
 }
 
 #[tauri::command]
+pub async fn chat_workflow_runs(
+    app: AppHandle,
+    conversation_id: String,
+) -> Result<serde_json::Value, String> {
+    let revision = crate::chat::repository::repository(&app)
+        .revision(&app, &conversation_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if revision.is_none() {
+        return Err("Conversation no longer exists".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        super::workflow::dispatch(&app, &conversation_id, serde_json::json!({"action":"list"}))
+    })
+    .await
+    .map_err(|error| format!("Could not list conversation workflows: {error}"))?
+}
+
+#[tauri::command]
 pub fn automation_save(app: AppHandle, automation: Automation) -> Result<Automation, String> {
     mutations::save(&app, automation)
 }

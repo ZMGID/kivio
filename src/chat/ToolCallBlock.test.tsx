@@ -115,6 +115,26 @@ describe('HTML tool labels', () => {
   })
 })
 
+describe('Kivio-server tool labels', () => {
+  it.each([
+    [{ read_id: 'paper' }, 'Read Kivio theme'],
+    [{ appearance: 'dark' }, 'Update Kivio theme'],
+    [{ color: 'paper' }, 'Update Kivio theme'],
+    [{ publish: { name: 'Paper' } }, 'Publish Kivio theme'],
+  ])('uses the appropriate theme action for %j', (args, label) => {
+    render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'mcp__Kivio-server__kivio_theme', arguments: args })} />)
+    expect(screen.getByText(label)).toBeInTheDocument()
+  })
+
+  it('shows the number for a failed PR operation through tool_call', () => {
+    render(<ToolCallBlock toolCall={buildToolCall({
+      toolName: 'mcp__Kivio-server__tool_call', arguments: { name: 'link_pull_request', arguments: { number: 26 } },
+      status: 'error',
+    })} />)
+    expect(screen.getByRole('button', { name: 'Link PR #26' })).toBeInTheDocument()
+  })
+})
+
 describe('Kivio-server tool icons', () => {
   it.each([
     'mcp__Kivio-server__html_render', 'Kivio-server.html_preview',

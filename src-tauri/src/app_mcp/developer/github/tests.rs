@@ -2,6 +2,72 @@ use super::*;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+#[tokio::test]
+async fn dock_projects_only_pull_requests_for_conversation_origin() {
+    let directory = tempfile::tempdir().unwrap();
+    let context = Context {
+        cwd: directory.path(),
+        state_dir: directory.path(),
+        conversation_id: "first-thread",
+        project_id: None,
+    };
+    let sibling = Context {
+        conversation_id: "second-thread",
+        ..context
+    };
+    let repo = Repository {
+        slug: "owner/project".into(),
+        remote_url: "https://github.com/owner/project.git".into(),
+        branch: None,
+        head: None,
+        gh: PathBuf::new(),
+    };
+    let other_repo = Repository {
+        slug: "upstream/project".into(),
+        ..repo.clone()
+    };
+    for (thread, repository, title) in [
+        (&context, &repo, "Current PR"),
+        (&sibling, &repo, "Sibling PR"),
+        (&context, &other_repo, "Upstream PR"),
+    ] {
+        let url = repository.url(PULLS, 42);
+        links::record(
+            thread,
+            repository,
+            json!({"number":42,"title":title,"url":url}),
+        )
+        .await
+        .unwrap();
+    }
+    let issue_url = repo.url(ISSUES, 7);
+    links::record(
+        &context,
+        &repo,
+        json!({"key":"7","title":"Issue","url":issue_url}),
+    )
+    .await
+    .unwrap();
+
+    let read = |thread: &Context<'_>, slug| {
+        links::pull_requests_for_dock(thread.state_dir, thread.conversation_id, slug).unwrap()
+    };
+    let current = read(&context, "OWNER/PROJECT");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].title, "Current PR");
+    assert_eq!(current[0].number, 42);
+    assert_eq!(current[0].url, "https://github.com/OWNER/PROJECT/pull/42");
+    assert!(!current[0].watching);
+    assert_eq!(read(&sibling, &repo.slug)[0].title, "Sibling PR");
+    assert_eq!(read(&context, &other_repo.slug)[0].title, "Upstream PR");
+
+    links::call(PullRequestUnlink, &context, &repo, &json!({"number":42}))
+        .await
+        .unwrap();
+    assert!(read(&context, &repo.slug).is_empty());
+    assert_eq!(read(&sibling, &repo.slug).len(), 1);
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     repository: Repository,

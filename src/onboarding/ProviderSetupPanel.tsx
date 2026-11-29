@@ -218,13 +218,15 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
     apply: (id, patch) => onChange(updateProviderInSettings(settings, id, patch)),
   })
   const [testing, setTesting] = useState(false)
-  const [testFeedback, setTestFeedback] = useState<{ ok: boolean; message: string } | null>(null)
+  const [testFeedback, setTestFeedback] = useState<{ provider: ModelProvider; ok: boolean; message: string } | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
 
   const provider = useMemo(
     () => settings.providers.find((item) => item.id === activeProviderId),
     [activeProviderId, settings.providers],
   )
+  const primaryKey = provider?.apiKeys[0]?.trim()
+  const primaryKeyDisabled = Boolean(primaryKey && !provider?.request.oauth && provider?.disabledKeyIndices?.includes(0))
 
   useEffect(() => {
     if (initializedRef.current) return
@@ -273,30 +275,31 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
   }, [onChange, provider, settings])
 
   const handleTestConnection = async () => {
-    if (!provider) return
+    if (!provider || primaryKeyDisabled) return
     setTesting(true)
     setTestFeedback(null)
     try {
       const result = await api.testProviderConnection(provider.id, {
         id: provider.id,
         baseUrl: provider.baseUrl,
-        apiKeys: provider.apiKeys,
-        disabledKeyIndices: provider.disabledKeyIndices,
+        apiKeys: primaryKey ? [primaryKey] : [],
+        disabledKeyIndices: [],
         apiFormat: provider.apiFormat,
         request: provider.request,
         model: provider.enabledModels[0] ?? provider.availableModels[0],
       })
       if (result.success) {
-        setTestFeedback({ ok: true, message: t.connectionOk })
+        setTestFeedback({ provider, ok: true, message: t.connectionOk })
       } else {
         setTestFeedback({
+          provider,
           ok: false,
           message: `${t.connectionFailed}${result.error || 'Unknown error'}`,
         })
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      setTestFeedback({ ok: false, message: `${t.connectionFailed}${message}` })
+      setTestFeedback({ provider, ok: false, message: `${t.connectionFailed}${message}` })
     } finally {
       setTesting(false)
     }
@@ -427,10 +430,21 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
             <Input
               type="password"
               value={provider.apiKeys[0] || ''}
-              onChange={(value) => updateProvider({ apiKeys: [value.trim(), ...provider.apiKeys.slice(1)] })}
+              onChange={(value) => {
+                const key = value.trim()
+                updateProvider({
+                  apiKeys: [key, ...provider.apiKeys.slice(1)],
+                  disabledKeyIndices: key && key !== primaryKey
+                    ? provider.disabledKeyIndices?.filter(index => index !== 0)
+                    : provider.disabledKeyIndices,
+                })
+              }}
               placeholder="sk-..."
               mono
             />
+            {primaryKeyDisabled && <Button variant="ghost" size="sm" onClick={() => updateProvider({
+              disabledKeyIndices: provider.disabledKeyIndices?.filter(index => index !== 0),
+            })}>{lang === 'zh' ? '启用此密钥' : 'Enable this key'}</Button>}
             <p className="onboarding-field-hint">{t.onboardingProviderKeyHint}</p>
             {(() => {
               // 命中快速预设 baseUrl 时，给出「获取 API Key」外链引导申请（与设置页一致）。
@@ -454,7 +468,7 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
           <div className="onboarding-action-row">
             <Button
               onClick={() => void handleTestConnection()}
-              disabled={testing || !providerAuthenticationReady(provider)}
+              disabled={testing || primaryKeyDisabled || !providerAuthenticationReady(provider)}
               data-tauri-drag-region="false"
             >
               {testing ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
@@ -469,7 +483,7 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
               {t.onboardingProviderManageModels}
               {provider.enabledModels.length > 0 ? ` · ${provider.enabledModels.length}` : ''}
             </Button>
-            {testFeedback ? (
+            {testFeedback?.provider === provider ? (
               <span className={`kv-tag ${testFeedback.ok ? 'ok' : 'danger'}`}>{testFeedback.message}</span>
             ) : null}
             <IconButton

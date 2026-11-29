@@ -74,7 +74,7 @@ export function ExternalSubagentEvents({ toolCalls, live = false }: { toolCalls:
     const provider = lifecycleSubagentProvider(toolCall)
     return provider ? [externalSubagentMember({ toolCall, provider, zh })] : []
   }).filter(agent => agent.id)
-  return <SharedSubagentGroup members={members} live={live} />
+  return <SharedSubagentGroup members={members} live={live} disclosureId={members[0] ? `external:${members[0].id}` : undefined} />
 }
 
 function taskRows(structured: Record<string, unknown>): AgentRow[] {

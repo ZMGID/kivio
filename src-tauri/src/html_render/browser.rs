@@ -29,7 +29,7 @@ use super::{MAX_HEIGHT, MIN_HEIGHT};
 use pipe_process::{spawn_browser, stop_browser};
 
 const MANIFEST: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
-const PAGE_URL: &str = "https://kivio-preview.invalid/render";
+pub(super) const PAGE_URL: &str = "https://kivio-preview.invalid/render";
 use crate::html_preview::PREVIEW_CSP;
 const INSTALLING: &str = "The preview browser is installing; call again in a minute.";
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -745,6 +745,7 @@ fn console_event(method: &str, params: &Value) -> Option<ConsoleMessage> {
 
 pub(super) struct Cdp<R, W> {
     reader: BufReader<R>,
+    read_frame: Vec<u8>,
     writer: W,
     next_id: u64,
     element_refs: HashMap<String, i64>,
@@ -759,6 +760,22 @@ pub(super) struct Cdp<R, W> {
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
+    pub(super) fn has_page(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub(super) async fn set_color_scheme(&mut self, dark: bool) -> Result<(), String> {
+        self.call(
+            "Emulation.setEmulatedMedia",
+            json!({"features":[{
+                "name":"prefers-color-scheme", "value":if dark { "dark" } else { "light" }
+            }]}),
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(super) async fn accessibility_snapshot(&mut self) -> Result<Value, String> {
         self.element_refs.clear();
         let frame_tree = self.call("Page.getFrameTree", json!({}), true).await?;
@@ -891,7 +908,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
     }
 
     async fn receive(&mut self) -> Result<Value, String> {
-        let mut frame = Vec::new();
+        let value = self.read_message().await?;
+        self.handle_message(&value).await?;
+        Ok(value)
+    }
+
+    pub(super) async fn read_message(&mut self) -> Result<Value, String> {
         loop {
             let chunk = self
                 .reader
@@ -903,17 +925,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
             }
             let end = chunk.iter().position(|byte| *byte == 0);
             let length = end.unwrap_or(chunk.len());
-            if frame.len() + length > MAX_CDP_MESSAGE {
+            if self.read_frame.len() + length > MAX_CDP_MESSAGE {
                 return Err("Browser response exceeds 64 MiB".into());
             }
-            frame.extend_from_slice(&chunk[..length]);
+            self.read_frame.extend_from_slice(&chunk[..length]);
             self.reader.consume(length + usize::from(end.is_some()));
             if end.is_some() {
                 break;
             }
         }
-        let value: Value =
-            serde_json::from_slice(&frame).map_err(|e| format!("Invalid browser response: {e}"))?;
+        serde_json::from_slice(&std::mem::take(&mut self.read_frame))
+            .map_err(|e| format!("Invalid browser response: {e}"))
+    }
+
+    pub(super) async fn handle_message(&mut self, value: &Value) -> Result<(), String> {
         if value["id"].as_u64() == self.fulfill_id && self.fulfill_id.is_some() {
             self.fulfill_id = None;
             if !value["error"].is_null() {
@@ -922,7 +947,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
         }
         if let Some(method) = value["method"].as_str() {
             let params = &value["params"];
-            if method == "Fetch.requestPaused" {
+            if method == "Target.detachedFromTarget"
+                && self
+                    .session
+                    .as_deref()
+                    .is_some_and(|session| params["sessionId"] == session)
+            {
+                self.session = None;
+                return Err("The preview tab was closed".into());
+            } else if method == "Fetch.requestPaused" {
                 let id = params["requestId"]
                     .as_str()
                     .ok_or("Invalid paused browser request")?
@@ -987,7 +1020,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
                 }
             }
         }
-        Ok(value)
+        Ok(())
     }
 
     pub(super) async fn navigate_html(&mut self, html: &str) -> Result<(), String> {
@@ -1048,6 +1081,7 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> Result<Option<Capture>, String> {
     let mut cdp = Cdp {
         reader: BufReader::new(reader),
+        read_frame: Vec::new(),
         writer,
         next_id: 0,
         element_refs: HashMap::new(),
@@ -1095,21 +1129,23 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         true,
     )
     .await?;
-    cdp.call(
-        "Emulation.setEmulatedMedia",
-        json!({"features":[{
-            "name":"prefers-color-scheme", "value":if dark { "dark" } else { "light" }
-        }]}),
-        true,
-    )
-    .await?;
-    cdp.call(
-        "Emulation.setDefaultBackgroundColorOverride",
-        json!({"color":{"r":0,"g":0,"b":0,"a":0}}),
-        true,
-    )
-    .await?;
-    let css = serde_json::to_string(&theme_css(dark)).map_err(|e| e.to_string())?;
+    cdp.set_color_scheme(dark).await?;
+    let css = if live.is_some() {
+        format!(
+            "@media (prefers-color-scheme: dark){{{}}}@media (prefers-color-scheme: light){{{}}}",
+            theme_css(true),
+            theme_css(false),
+        )
+    } else {
+        cdp.call(
+            "Emulation.setDefaultBackgroundColorOverride",
+            json!({"color":{"r":0,"g":0,"b":0,"a":0}}),
+            true,
+        )
+        .await?;
+        theme_css(dark)
+    };
+    let css = serde_json::to_string(&css).map_err(|e| e.to_string())?;
     let source = format!(
         r#"(() => {{ const css = {css}; const install = () => {{ if (!document.documentElement) return false; const style = document.createElement('style'); style.textContent = css; document.documentElement.prepend(style); return true; }}; if (!install()) {{ const observer = new MutationObserver(() => {{ if (install()) observer.disconnect(); }}); observer.observe(document, {{childList:true,subtree:true}}); }} }})()"#
     );
@@ -1130,7 +1166,7 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if session.visible {
             cdp.call("Page.bringToFront", json!({}), true).await?;
         }
-        super::live::serve(&mut cdp, session.requests, width, dark).await?;
+        super::live::serve(&mut cdp, session, width, dark).await?;
         return Ok(None);
     }
     capture_page(&mut cdp, width, steps).await.map(Some)
@@ -1629,6 +1665,7 @@ mod tests {
         });
         let mut cdp = Cdp {
             reader: BufReader::new(reader),
+            read_frame: Vec::new(),
             writer,
             next_id: 0,
             element_refs: HashMap::new(),
@@ -1756,6 +1793,7 @@ mod tests {
         let (child, reader, writer, _stderr) = spawn_browser(&exe, &args).unwrap();
         let mut cdp = Cdp {
             reader: BufReader::new(reader),
+            read_frame: Vec::new(),
             writer,
             next_id: 0,
             element_refs: HashMap::new(),

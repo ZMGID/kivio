@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { peerSettingsApi as peers } from '../api/tauri'
 import { Button } from '../components/Button'
 import { notifyError } from '../components/appNoticeStore'
@@ -20,9 +20,22 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
   const [busy, setBusy] = useState(false)
   const [requestId, setRequestId] = useState('')
   const [status, setStatus] = useState('')
+  const [pollFailed, setPollFailed] = useState(false)
+  const managementSession = useRef(0)
 
   useEffect(() => {
     if (!open) return
+    const session = managementSession.current
+    void peers.targets().then(result => {
+      if (session === managementSession.current) setTargets(result.targets)
+    }).catch(error => {
+      if (session === managementSession.current) notifyError(String(error))
+    })
+    return () => { managementSession.current += 1 }
+  }, [open])
+
+  useEffect(() => {
+    if (!open || busy) return
     let active = true
     let timer: ReturnType<typeof setTimeout>
     async function refresh() {
@@ -30,25 +43,31 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
         const next = await peers.list()
         if (active) {
           setSnapshot(next)
+          setPollFailed(false)
           setIssued(current => current && next.incoming.some(link => link.id === current.id && !link.paired) ? current : null)
         }
-      } catch (error) {
-        if (active) notifyError(String(error))
-        return
+      } catch {
+        if (active) setPollFailed(true)
+      } finally {
+        if (active) timer = setTimeout(refresh, 3000)
       }
-      if (active) timer = setTimeout(refresh, 3000)
     }
     void refresh()
-    void peers.targets().then(result => { if (active) setTargets(result.targets) }).catch(error => { if (active) notifyError(String(error)) })
     return () => { active = false; clearTimeout(timer) }
-  }, [open])
+  }, [open, busy])
 
-  async function run(operation: () => Promise<unknown>) {
+  async function run<T>(operation: () => Promise<T>, onSuccess?: (result: T) => void) {
+    const session = managementSession.current
     setBusy(true)
     setStatus('')
-    try { await operation(); setSnapshot(await peers.list()) }
-    catch (error) { notifyError(String(error)) }
-    finally { setBusy(false) }
+    try {
+      const result = await operation()
+      if (session === managementSession.current) onSuccess?.(result)
+    } catch (error) {
+      if (session === managementSession.current) notifyError(String(error))
+    } finally {
+      setBusy(false)
+    }
   }
 
   const requested = snapshot.requests.find(item => item.id === requestId)
@@ -62,11 +81,14 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
     <SettingRow label={zh ? '跨设备任务' : 'Tasks between devices'} description={zh
       ? '通过已认证的本机端口转发连接另一台 Kivio，由接收方授权任务。'
       : 'Connect through your own authenticated local port forward. The receiving user authorizes incoming tasks.'}>
-      <Button onClick={() => { setOpen(!open); setInvitation(''); setIssued(null); setRequestId('') }}>
+      <Button onClick={() => {
+        setOpen(!open); setInvitation(''); setIssued(null); setRequestId(''); setStatus(''); setPollFailed(false)
+      }}>
         {open ? (zh ? '收起' : 'Close') : (zh ? '管理连接' : 'Manage links')}
       </Button>
     </SettingRow>
     {open && <>
+      {pollFailed && <p role="status" className="kv-row-desc">{zh ? '暂时无法刷新连接，正在重试。' : 'Could not refresh links. Retrying…'}</p>}
       <SettingRow label={zh ? '允许接收任务的对话' : 'Conversation for incoming tasks'} stack
         description={zh ? '对方可查询本机项目和代理目录。任务默认继承此对话的工作区与运行时，指定目标的任务会单独请求批准。邀请五分钟有效，连接一小时有效。' : 'The sender can read project and agent catalogs. Tasks inherit this workspace and runtime by default. Explicit targets require review. Invitations last five minutes and links last one hour.'}>
         <div className="flex flex-wrap gap-2">
@@ -76,7 +98,7 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
         <TextArea aria-label={zh ? '预先授权的任务' : 'Preapproved task'} value={repeatableTask} onChange={setRepeatableTask}
           placeholder={zh ? '可选：填写允许对方重复运行的完整任务。其他任务逐次审阅。' : 'Optional exact task the sender can run repeatedly. Other tasks require review.'} />
         <div>
-          <Button disabled={!thread || busy} onClick={() => void run(async () => setIssued(await peers.invite(thread,repeatableTask.trim() ? repeatableTask : null)))}>
+          <Button disabled={!thread || busy} onClick={() => void run(() => peers.invite(thread, repeatableTask.trim() ? repeatableTask : null), setIssued)}>
             {zh ? '生成邀请' : 'Create invitation'}
           </Button>
         </div>
@@ -85,7 +107,8 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
         ? `将源设备上的回环端口通过已认证的隧道转发到本机 127.0.0.1:${issued.port}。仅在源设备的连接设置中粘贴邀请。`
         : `Forward a loopback port on the source device through an authenticated tunnel to 127.0.0.1:${issued.port} here. Paste the invitation in connection settings on the source device.`}>
         <Input readOnly type="password" value={issued.invitation} aria-label={zh ? '私人邀请' : 'Private invitation'} onChange={() => {}} onFocus={event => event.target.select()} autoComplete="off" />
-        <Button onClick={() => void run(async () => { await navigator.clipboard.writeText(issued.invitation); setStatus(zh ? '邀请已复制' : 'Invitation copied') })}>
+        <Button disabled={busy} onClick={() => void run(() => navigator.clipboard.writeText(issued.invitation),
+          () => setStatus(zh ? '邀请已复制' : 'Invitation copied'))}>
           {zh ? '复制邀请' : 'Copy invitation'}
         </Button>
       </SettingRow>}
@@ -100,8 +123,7 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
         <Input aria-label={zh ? '目标邀请' : 'Target invitation'} type="password" autoComplete="off" value={invitation} onChange={setInvitation} />
         <Input aria-label={zh ? '本机转发端口' : 'Local forwarded port'} placeholder={zh ? '本机转发端口（选填）' : 'Local forwarded port (optional)'} type="number" min={1} max={65535} value={port} onChange={setPort} />
         <Button disabled={busy || !invitation.trim() || Boolean(port && (!Number.isInteger(Number(port)) || +port < 1 || +port > 65535))}
-          onClick={() => void run(async () => {
-            const result = await peers.connect(requested.id, invitation, port ? Number(port) : null)
+          onClick={() => void run(() => peers.connect(requested.id, invitation, port ? Number(port) : null), result => {
             setInvitation(''); setRequestId('')
             setStatus(result.notified ? (zh ? '已连接并通知发起对话' : 'Connected and notified the requesting conversation')
               : (zh ? '已连接。发起对话可查询环境列表。' : 'Connected. The requesting conversation can list its environments.'))
@@ -109,7 +131,9 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
       </SettingRow>}
       {snapshot.incoming.map(link => <div key={link.id}>
         <SettingRow label={link.name} description={link.paired ? (zh ? '已连接，可提交任务' : 'Connected and may submit tasks') : (zh ? '等待配对' : 'Waiting for pairing')}>
-          <Button disabled={busy} onClick={() => void run(async () => { await peers.revoke(link.id); if (issued?.id === link.id) setIssued(null) })}>
+          <Button disabled={busy} onClick={() => void run(() => peers.revoke(link.id), () => {
+            if (issued?.id === link.id) setIssued(null)
+          })}>
             {zh ? '撤销' : 'Revoke'}
           </Button>
         </SettingRow>

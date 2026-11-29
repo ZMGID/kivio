@@ -10,6 +10,7 @@ export default async function kivioMcpExtension(pi) {
   }
   let nextId = 1
   let sessionId
+  const dynamicTools = typeof pi.getActiveTools === 'function' && typeof pi.setActiveTools === 'function'
   const shutdown = new AbortController()
   const post = async (message, signal) => {
     const response = await fetch(url, {
@@ -30,7 +31,7 @@ export default async function kivioMcpExtension(pi) {
       const events = (await response.text()).split(/\r?\n\r?\n/).filter(Boolean).map(event =>
         JSON.parse(event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n')))
       reply = events.find(event => event.id === message.id)
-      if (events.some(event => event.method === 'notifications/tools/list_changed')) {
+      if (dynamicTools && events.some(event => event.method === 'notifications/tools/list_changed')) {
         await loadTools(signal, true)
       }
     } else {
@@ -54,8 +55,12 @@ export default async function kivioMcpExtension(pi) {
   pi.on('session_shutdown', () => shutdown.abort())
   const startupSignal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(10_000)])
   const initialized = await request('initialize', {
-    protocolVersion: PROTOCOL, capabilities: { experimental: { 'kivio.dynamicToolList': {} } }, clientInfo: { name: 'kivio-pi', version: '1.0.0' },
+    protocolVersion: PROTOCOL, capabilities: dynamicTools ? { experimental: { 'kivio.dynamicToolList': {} } } : {},
+    clientInfo: { name: 'kivio-pi', version: '1.0.0' },
   }, startupSignal)
+  if (initialized?.serverInfo?.name !== 'Kivio-server' || initialized.protocolVersion !== PROTOCOL) {
+    throw new Error('Invalid Kivio-server initialization')
+  }
   await post({ method: 'notifications/initialized' }, startupSignal)
   const registered = new Set()
   async function loadTools(signal, activate = false) {
@@ -73,20 +78,22 @@ export default async function kivioMcpExtension(pi) {
         async execute(_id, args, signal) {
           const result = await request('tools/call', { name: tool.name, arguments: args },
             AbortSignal.any([shutdown.signal, ...(signal ? [signal] : []), AbortSignal.timeout(630_000)]))
-          if (initialized.capabilities?.tools?.listChanged && tool.name === 'tool_search' && result?.structuredContent?.tools?.some(found => !registered.has(found.name))) {
+          if (dynamicTools && initialized.capabilities?.tools?.listChanged && tool.name === 'tool_search'
+            && Array.isArray(result?.structuredContent?.tools)
+            && result.structuredContent.tools.some(found => !registered.has(found?.name))) {
             await loadTools(AbortSignal.any([shutdown.signal, AbortSignal.timeout(10_000)]), true)
           }
           if (!Array.isArray(result?.content)) throw new Error('Invalid Kivio-server tool result')
           const content = result.content.filter(part => part?.type === 'text' && typeof part.text === 'string'
             || part?.type === 'image' && typeof part.data === 'string' && typeof part.mimeType === 'string')
           if (result.isError) throw new Error(content.filter(part => part.type === 'text').map(part => part.text).join('\n') || 'Kivio-server tool failed')
-          return { content, structuredContent: result, details: { server: 'Kivio-server', tool: tool.name } }
+          return { content, structuredContent: result.structuredContent, details: { server: 'Kivio-server', tool: tool.name } }
         },
       })
       registered.add(tool.name)
       added.push(`mcp__Kivio-server__${tool.name}`)
     }
-    if (activate && added.length && pi.getActiveTools && pi.setActiveTools) {
+    if (activate && added.length) {
       const active = pi.getActiveTools()
       const missing = added.filter(name => !active.includes(name))
       if (missing.length) pi.setActiveTools([...active, ...missing])

@@ -658,6 +658,8 @@ pub enum UnifiedAgentEvent {
     ToolResult {
         tool_use_id: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structured_content: Option<Value>,
         is_error: bool,
     },
     Usage {

@@ -49,30 +49,31 @@ async function mount() {
 }
 
 describe('MessageList disclosure scroll anchoring', () => {
-  it('shows CLI connection progress on the live work header until dispatch', async () => {
+  it.each([
+    { lang: 'zh', agent: 'Codex CLI', label: 'Connecting Codex' },
+    { lang: 'en', agent: 'Claude Code', label: 'Connecting Claude Code' },
+  ] as const)('shows $label in the $lang UI until dispatch', async ({ lang, agent, label }) => {
     const preview = createStreamPreviewOwner()
     const owner = createChatStreamLifecycleOwner(createChatExecutionOwner(), preview)
     const identity = { scope: 'run', protocolVersion: CHAT_PROTOCOL_VERSION, conversationId: 'cli', runId: 'run', messageId: 'reply', seq: 1, baseRevision: 0 } as const
     preview.activate(identity.conversationId)
     owner.receive({ ...identity, type: 'run_started', recovery: null })
-    render(<LangContext.Provider value="en">
-      <MessageList conversationId={identity.conversationId} messages={[]} lang="en" />
+    render(<LangContext.Provider value={lang}>
+      <MessageList conversationId={identity.conversationId} messages={[]} lang={lang} />
     </LangContext.Provider>)
-    const update = async (connecting: boolean) => {
-      act(() => owner.receive({ ...identity, type: 'cli_connection_updated', connecting }))
-      await screen.findByRole('button', { name: connecting ? 'Connecting…' : 'Working' })
-    }
     try {
       expect(screen.getByRole('button', { name: 'Working' })).toBeVisible()
-      await update(true)
+      act(() => owner.receive({ ...identity, type: 'cli_connection_updated', agent }))
+      await screen.findByRole('button', { name: label })
       expect(screen.queryByRole('button', { name: 'Working' })).toBeNull()
       act(() => {
-        expect(owner.receive({ ...identity, runId: 'old-run', type: 'cli_connection_updated', connecting: false }))
+        expect(owner.receive({ ...identity, runId: 'old-run', type: 'cli_connection_updated', agent: null }))
           .toMatchObject({ kind: 'ignored' })
       })
-      expect(screen.getByRole('button', { name: 'Connecting…' })).toBeVisible()
-      await update(false)
-      expect(screen.queryByRole('button', { name: 'Connecting…' })).toBeNull()
+      expect(screen.getByRole('button', { name: label })).toBeVisible()
+      act(() => owner.receive({ ...identity, type: 'cli_connection_updated', agent: null }))
+      await screen.findByRole('button', { name: 'Working' })
+      expect(screen.queryByRole('button', { name: label })).toBeNull()
     } finally {
       preview.dispose()
     }
