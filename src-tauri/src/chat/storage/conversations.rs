@@ -443,11 +443,7 @@ pub fn get_conversations(
         .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
     // 分页
-    if offset >= index.conversations.len() {
-        return Ok(vec![]);
-    }
-    let end = (offset + limit).min(index.conversations.len());
-    Ok(index.conversations[offset..end].to_vec())
+    Ok(index.conversations.into_iter().skip(offset).take(limit).collect())
 }
 
 pub(super) fn reusable_blank_index_matches(

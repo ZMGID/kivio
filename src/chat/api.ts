@@ -1213,7 +1213,25 @@ const mockChatApi = {
   },
 }
 
+export interface SidebarConversations {
+  conversations: ConversationListItem[]
+  delegatedParents: Record<string, ConversationListItem>
+}
+
 export const chatApi = {
+  async getSidebarConversations(): Promise<SidebarConversations> {
+    const limit = 80
+    if (!isTauriRuntime()) {
+      return { conversations: await chatApi.getConversations(0, limit), delegatedParents: {} }
+    }
+    const result = await invoke<SidebarConversations & { success: boolean }>(
+      'chat_get_conversations',
+      { offset: 0, limit, sidebar: true },
+    )
+    if (!result.success) throw new Error('Failed to get sidebar conversations')
+    return { conversations: result.conversations, delegatedParents: result.delegatedParents ?? {} }
+  },
+
   // 获取对话列表
   async getConversations(
     offset = 0,

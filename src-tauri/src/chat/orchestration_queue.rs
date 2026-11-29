@@ -1164,6 +1164,27 @@ impl OrchestrationQueue {
             .collect()
     }
 
+    pub(crate) fn delegation_owners(&self) -> BTreeMap<String, String> {
+        let state = self.state.lock().unwrap();
+        let snapshot = &state.snapshot;
+        snapshot
+            .threads
+            .iter()
+            .filter(|(_, thread)| thread.owner != VOICE_OWNER && thread.delegation().is_some())
+            .map(|(child, thread)| (child.clone(), thread.owner.clone()))
+            .chain(
+                snapshot
+                    .child_admissions
+                    .iter()
+                    .filter(|(_, admission)| {
+                        admission.owner != VOICE_OWNER
+                            && admission.task.as_ref().is_some_and(QueuedMessage::is_delegation)
+                    })
+                    .map(|(child, admission)| (child.clone(), admission.owner.clone())),
+            )
+            .collect()
+    }
+
     pub(super) fn delegation_projection(
         &self,
         conversation: &str,
@@ -2283,6 +2304,7 @@ mod tests {
             .unwrap();
         assert!(!first.recovering);
         assert!(queue.children("parent").is_empty());
+        assert_eq!(queue.delegation_owners()[&first.id], "parent");
         assert!(queue.lookup_request("parent", "delegate:once").is_none());
         drop(queue);
 
@@ -2317,6 +2339,7 @@ mod tests {
             .publish_child(&resumed, Some("target scope".into()), None)
             .unwrap()
             .unwrap();
+        assert_eq!(queue.delegation_owners()[&first.id], "parent");
         assert_eq!(queue.children("parent"), vec![first.id]);
         assert_eq!(
             queue.lookup_request("parent", "delegate:once").unwrap().id,

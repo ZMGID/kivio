@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::Value;
@@ -15,7 +16,7 @@ use crate::chat::storage::{
 };
 use crate::chat::{
     AgentPlanState, AgentTodoState, Attachment, ChatAssistant, ChatMessage, Conversation,
-    ConversationContextState,
+    ConversationContextState, ConversationListItem,
 };
 use crate::settings::Settings;
 use crate::skills;
@@ -71,16 +72,33 @@ pub(crate) async fn chat_get_conversations(
     folder: Option<String>,
     project_id: Option<String>,
     set_id: Option<String>,
+    sidebar: Option<bool>,
 ) -> Result<serde_json::Value, String> {
-    let conversations = crate::chat::repository::repository(&app)
-        .list(&app, offset, limit, folder, project_id, set_id)
+    let sidebar = sidebar.unwrap_or(false);
+    let (read_offset, read_limit) = if sidebar { (0, usize::MAX) } else { (offset, limit) };
+    let mut conversations = crate::chat::repository::repository(&app)
+        .list(&app, read_offset, read_limit, folder, project_id, set_id)
         .await
         .map_err(crate::chat::repository::repository_error)?;
+    let queue = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>();
+    let delegated_parents = if sidebar {
+        let owners = queue
+            .as_ref()
+            .map(|queue| queue.delegation_owners())
+            .unwrap_or_default();
+        let parents = sidebar_delegated_parents(&conversations, &owners);
+        conversations = conversations
+            .into_iter()
+            .filter(|item| !parents.contains_key(&item.id))
+            .skip(offset)
+            .take(limit)
+            .collect();
+        parents
+    } else {
+        BTreeMap::new()
+    };
     let mut conversations = serde_json::to_value(conversations).map_err(|e| e.to_string())?;
-    if let (Some(queue), Some(items)) = (
-        app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>(),
-        conversations.as_array_mut(),
-    ) {
+    if let (Some(queue), Some(items)) = (queue, conversations.as_array_mut()) {
         for item in items {
             if let Some(id) = item["id"].as_str().filter(|id| queue.has_triage(id)) {
                 if let Ok(thread) = load_conversation(&app, id) {
@@ -97,7 +115,68 @@ pub(crate) async fn chat_get_conversations(
     Ok(serde_json::json!({
         "success": true,
         "conversations": conversations,
+        "delegatedParents": delegated_parents,
     }))
+}
+
+fn sidebar_delegated_parents(
+    conversations: &[ConversationListItem],
+    owners: &BTreeMap<String, String>,
+) -> BTreeMap<String, ConversationListItem> {
+    let by_id: HashMap<_, _> = conversations
+        .iter()
+        .map(|conversation| (conversation.id.as_str(), conversation))
+        .collect();
+    owners
+        .keys()
+        .filter_map(|child| {
+            let mut ancestor = child.as_str();
+            let mut visited = HashSet::from([ancestor]);
+            while let Some(parent) = owners
+                .get(ancestor)
+                .map(String::as_str)
+                .filter(|parent| by_id.contains_key(parent))
+            {
+                if !visited.insert(parent) {
+                    return None;
+                }
+                ancestor = parent;
+            }
+            (ancestor != child.as_str()).then(|| (child.clone(), by_id[ancestor].clone()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_delegations_follow_the_visible_ancestor_and_keep_orphans() {
+        let conversations: Vec<ConversationListItem> = ["parent", "child", "grandchild", "orphan"]
+            .into_iter()
+            .map(|id| {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "title": id, "preview": "", "provider_id": "", "model": "",
+                    "message_count": 0, "created_at": 0, "updated_at": 0
+                }))
+                .unwrap()
+            })
+            .collect();
+        let owners = BTreeMap::from([
+            ("child".into(), "parent".into()),
+            ("grandchild".into(), "child".into()),
+            ("orphan".into(), "archived-parent".into()),
+            ("archived-child".into(), "parent".into()),
+        ]);
+        let parents = sidebar_delegated_parents(&conversations, &owners);
+
+        assert_eq!(parents.len(), 3);
+        assert_eq!(parents["child"].id, "parent");
+        assert_eq!(parents["grandchild"].id, "parent");
+        assert_eq!(parents["archived-child"].id, "parent");
+        assert!(!parents.contains_key("orphan"));
+    }
 }
 
 /// 全量搜索对话（不止侧栏默认加载的前 N 个）。先按标题/预览/文件夹匹配元数据，

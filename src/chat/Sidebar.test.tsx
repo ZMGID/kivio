@@ -248,6 +248,52 @@ describe('Sidebar open archived conversation', () => {
   })
 })
 
+describe('Sidebar delegated conversations', () => {
+  it('highlights an older parent without adding the selected or running children to the list', async () => {
+    const parent = conversation('root', '父对话', project1)
+    const child = conversation('worker', '正在打开的子对话', project1)
+    const running = conversation('running-worker', '后台运行的子对话', project1)
+    const ordinary = conversation('ordinary', '普通对话', project1)
+    vi.spyOn(chatApi, 'getSidebarConversations').mockResolvedValue({
+      conversations: [ordinary],
+      delegatedParents: { [child.id]: parent, [running.id]: parent },
+    })
+    vi.spyOn(chatApi, 'getProjects').mockResolvedValue([project1])
+    vi.spyOn(chatApi, 'getSets').mockResolvedValue([])
+    vi.spyOn(chatApi, 'getAssistants').mockResolvedValue([])
+    vi.spyOn(chatApi, 'getConversationPins').mockResolvedValue({})
+
+    render(
+      <Sidebar
+        lang="zh"
+        currentConversationId={child.id}
+        openConversation={child}
+        optimisticConversations={[running]}
+        generatingConversationIds={new Set([running.id])}
+        onSelectProject={vi.fn()}
+        onSelectSet={vi.fn()}
+        onSelectConversation={vi.fn()}
+        onNewConversation={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenExtensionsItem={vi.fn()}
+        onSelectLang={vi.fn()}
+        onOpenUsage={vi.fn()}
+        collapsed={false}
+        onToggleCollapsed={vi.fn()}
+        refreshKey={0}
+        searchOpen={false}
+        onSearchOpenChange={vi.fn()}
+      />,
+    )
+
+    const row = await screen.findByRole('button', { name: parent.title })
+    expect(row.closest('.kv-conv-row')).toHaveClass('is-active')
+    expect(screen.getByRole('button', { name: ordinary.title })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: child.title })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: running.title })).not.toBeInTheDocument()
+  })
+})
+
 describe('Sidebar archive race', () => {
   it('does not flash an archived row back when a refresh races persist', async () => {
     const user = userEvent.setup()
