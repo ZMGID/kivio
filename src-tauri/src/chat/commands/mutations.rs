@@ -1174,16 +1174,22 @@ fn copy_forked_conversation_files(
     copy_forked_files(&src_dir, &dst_dir, &names);
 }
 
-// A render filename is copied only from a validated structured tool reference.
+// A render or turn-diff filename is copied only from a validated structured reference.
 fn is_ordinary_fork_attachment(path: &str) -> bool {
     let bytes = path.as_bytes();
-    !path.is_empty()
-        && !(bytes
-            .get(..11)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"htmlrender-"))
-            && bytes
-                .get(bytes.len().saturating_sub(5)..)
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".html")))
+    let is_html_render = bytes
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"htmlrender-"))
+        && bytes
+            .get(bytes.len().saturating_sub(5)..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".html"));
+    let is_turn_diff = bytes
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"turndiff-"))
+        && bytes
+            .get(bytes.len().saturating_sub(6)..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".patch"));
+    !path.is_empty() && !is_html_render && !is_turn_diff
 }
 
 fn forked_conversation_file_names(messages: &[ChatMessage]) -> Vec<Cow<'_, str>> {
@@ -1217,6 +1223,14 @@ fn forked_conversation_file_names(messages: &[ChatMessage]) -> Vec<Cow<'_, str>>
             if let Some(name) = super::super::gc::html_render_attachment_name(tool_call) {
                 names.push(name.into());
             }
+        }
+        if let Some(diff_id) = message
+            .turn_diff
+            .as_ref()
+            .and_then(|diff| diff.diff_id.as_deref())
+            .filter(|id| crate::chat::turn_diff::is_valid_turn_diff_id(id))
+        {
+            names.push(format!("{diff_id}.patch").into());
         }
     }
     names.sort_unstable();

@@ -182,11 +182,12 @@ export function useRightDock({
     return () => { active = false; unsubscribe() }
   }, [conversationId, projectId, scope, worktreePath, showTab, t.chatMsgOpenLinkFailed])
 
-  // 工具卡片点 +N -N 徽标 → dock 侧栏渲染整份带色 diff。
+  // 工具卡片点 +N -N 徽标或轮次更改卡点审查 → dock 侧栏渲染整份带色 diff。
   useEffect(() => onDockDiffPreviewRequest((payload) => {
+    if (payload.conversationId && payload.conversationId !== conversationId) return
     showTab('files')
     setPreview((prev) => ({ kind: 'diff', ...payload, nonce: (prev?.nonce ?? 0) + 1 }))
-  }), [showTab])
+  }), [conversationId, showTab])
 
   // claude 交计划（ExitPlanMode）→ dock 侧栏渲染整份计划。审批卡里那块 `max-h-40` 的
   // 灰框只够扫一眼，而「批不批这个计划」是要读完才能决定的。

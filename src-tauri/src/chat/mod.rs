@@ -50,6 +50,7 @@ pub mod sub_agent;
 pub mod todo;
 pub(crate) mod tool_output;
 pub mod tools;
+pub mod turn_diff;
 pub mod types;
 pub(crate) mod video;
 mod video_analysis;

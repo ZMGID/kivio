@@ -18,6 +18,8 @@ import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
 import { messageBodySegments, messageBodyText } from './messageBody'
 import { AssistantMessageMeta } from './AssistantMessageMeta'
+import { TurnChangesCard } from './TurnChangesCard'
+import { resolveTurnChanges } from './turnChanges'
 import { ChatAttachments } from './ChatAttachments'
 import { ChatDotGridBackground } from './ChatDotGridBackground'
 import { ChatMarkdown, type ChatMarkdownOutlineSource, type MarkdownOutlineSourceUpdate } from './ChatMarkdown'
@@ -1591,6 +1593,16 @@ function MessageBubbleComponent({
   const toolsCollapsible = toolCalls.length > 4
   const agentPlan = message.agent_plan ?? message.agentPlan ?? agentPlanOverride
   const isAgentPlanMessage = Boolean(agentPlan?.document) || hasAgentPlanText(agentPlan?.plan)
+  const turnSettledForChanges = !isUser
+    && !messageStreaming
+    && !markdownStreaming
+    && !turnWork?.active
+    && !turnWork?.foldAnswer
+    && !isDirectImageGenerationPending
+  const turnChanges = useMemo(
+    () => (turnSettledForChanges ? resolveTurnChanges(message) : null),
+    [message, turnSettledForChanges],
+  )
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(message.content)
@@ -1680,7 +1692,7 @@ function MessageBubbleComponent({
       ...delegated.remote.map(receipt => asRemoteSubagentMember(receipt, zh)),
     ]} /> : undefined
   if (message.degraded && !hasAnswerContent && !hasTimelineSegments && !toolCalls.length && !hasDelegations
-    && !message.reasoning && !hasGeneratedImages && !hasGeneratedFiles && !isAgentPlanMessage) return null
+    && !message.reasoning && !hasGeneratedImages && !hasGeneratedFiles && !isAgentPlanMessage && !turnChanges) return null
 
   return (
     <MarkdownStreamingContext.Provider value={markdownStreaming}>
@@ -1818,6 +1830,14 @@ function MessageBubbleComponent({
             planState={agentPlan}
             disabled={messageStreaming}
             onExecute={onExecuteAgentPlan}
+          />
+        )}
+
+        {turnChanges && (
+          <TurnChangesCard
+            messageId={message.id}
+            conversationId={conversationId}
+            changes={turnChanges}
           />
         )}
 

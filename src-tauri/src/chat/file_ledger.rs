@@ -251,6 +251,7 @@ mod tests {
     fn msg(calls: Vec<ToolCallRecord>) -> ChatMessage {
         ChatMessage {
             turn_model: None,
+            turn_diff: None,
             irc_message: None,
             id: "m1".to_string(),
             role: "assistant".to_string(),

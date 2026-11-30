@@ -89,6 +89,7 @@ function readingBodyRevision(message: ChatMessage): string {
     ].join(':')).join(','),
   ].join(':')).join('|')
   const agentPlan = message.agent_plan ?? message.agentPlan
+  const turnDiff = message.turn_diff ?? message.turnDiff
   const degraded = message.degraded
   // Timeline segments replace top-level content/reasoning; degraded answers may fall back to them.
   const hasTimeline = (message.segments?.length ?? 0) > 0 && !degraded
@@ -122,6 +123,7 @@ function readingBodyRevision(message: ChatMessage): string {
     ].join(':')).join('|'),
     toolRevision,
     agentPlan ? [agentPlan.mode, agentPlan.status, contentRevision(agentPlan.plan)].join(':') : '',
+    turnDiff ? [turnDiff.totalFiles, turnDiff.additions, turnDiff.deletions, turnDiff.diffId ?? ''].join(':') : '',
     degraded ? [
       degraded.kind,
       contentRevision(degraded.reason),

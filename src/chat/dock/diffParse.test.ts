@@ -107,6 +107,20 @@ index 1111111..2222222 100644
     const files = parseDiff(patch)
     expect(files[0].oldPath).toBe('before.ts')
     expect(files[0].newPath).toBe('after.ts')
+    expect(files[0].isRenamed).toBe(true)
+  })
+
+  it('keeps pure 100% rename entries without hunks', () => {
+    const patch = `diff --git a/old-name.ts b/new-name.ts
+similarity index 100%
+rename from old-name.ts
+rename to new-name.ts
+`
+    const files = parseDiff(patch)
+    expect(files).toHaveLength(1)
+    expect(files[0].oldPath).toBe('old-name.ts')
+    expect(files[0].newPath).toBe('new-name.ts')
+    expect(files[0].isRenamed).toBe(true)
   })
 
   it('parses a bare patch without diff --git header (synthesized untracked)', () => {

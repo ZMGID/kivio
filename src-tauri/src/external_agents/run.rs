@@ -857,6 +857,9 @@ async fn run_external_cli_reply_owned(
         return Err("external CLI configuration changed; retry".into());
     }
     launch_identity.owner().ensure_current(def, &resolved_bin)?;
+    let turn_diff_baseline = (!is_slash)
+        .then(|| crate::chat::turn_diff::spawn_baseline(Some(cwd.clone())))
+        .flatten();
     let mut spawned_opt = if persistent {
         None
     } else {
@@ -1360,6 +1363,13 @@ async fn run_external_cli_reply_owned(
         &mut tool_calls,
         state.chat_protocol().take_cli_messages(&run_id),
     );
+    let turn_diff = crate::chat::turn_diff::finish_turn_diff(
+        app,
+        &conversation.id,
+        turn_diff_baseline,
+        crate::chat::turn_diff::has_file_mutation_tool_calls(&tool_calls),
+    )
+    .await;
     push_assistant_message(
         app,
         state,
@@ -1391,6 +1401,7 @@ async fn run_external_cli_reply_owned(
         None,
         history_attempt.as_ref(),
         None,
+        turn_diff,
     )
     .await?;
 

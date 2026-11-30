@@ -77,6 +77,8 @@ fn typescript() -> String {
         ChatContextSummaryPayload::decl(&config),
         kivio::chat::types::TurnModelSelection::decl(&config),
         kivio::chat::types::TurnModel::decl(&config),
+        kivio::chat::turn_diff::TurnDiffFile::decl(&config),
+        kivio::chat::turn_diff::TurnDiffSummary::decl(&config),
         ChatContextStatePayload::decl(&config),
         ChatAskUserOptionPayload::decl(&config),
         ChatAskUserQuestionPayload::decl(&config),

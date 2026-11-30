@@ -483,6 +483,8 @@ where
 pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_model: Option<Box<TurnModel>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_diff: Option<crate::chat::turn_diff::TurnDiffSummary>,
     pub id: String,
     pub role: String, // "user" | "assistant"
     pub content: String,

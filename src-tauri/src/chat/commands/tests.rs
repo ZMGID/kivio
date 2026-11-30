@@ -1803,6 +1803,7 @@ fn editing_assistant_reply_replaces_final_text_segments_only() {
     let tool_call = test_tool_record("call_blocked", "native", 1, ToolCallStatus::Skipped);
     let mut message = ChatMessage {
         turn_model: None,
+        turn_diff: None,
         irc_message: None,
         id: "msg_assistant".to_string(),
         role: "assistant".to_string(),
@@ -1903,6 +1904,7 @@ fn editing_assistant_reply_replaces_final_text_segments_only() {
 fn editing_assistant_reply_rewrites_replay_to_edited_final_answer() {
     let mut message = ChatMessage {
         turn_model: None,
+        turn_diff: None,
         irc_message: None,
         id: "msg_assistant".to_string(),
         role: "assistant".to_string(),
@@ -1994,6 +1996,7 @@ fn editing_assistant_reply_rewrites_replay_to_edited_final_answer() {
 fn test_chat_message(id: &str, role: &str, content: &str, timestamp: i64) -> ChatMessage {
     ChatMessage {
         turn_model: None,
+        turn_diff: None,
         irc_message: None,
         id: id.to_string(),
         role: role.to_string(),
@@ -3371,6 +3374,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
         messages: vec![
             ChatMessage {
                 turn_model: None,
+                turn_diff: None,
                 irc_message: None,
                 id: "msg_user_1".to_string(),
                 role: "user".to_string(),
@@ -3399,6 +3403,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
             },
             ChatMessage {
                 turn_model: None,
+                turn_diff: None,
                 irc_message: None,
                 id: "msg_assistant_1".to_string(),
                 role: "assistant".to_string(),
@@ -3553,6 +3558,7 @@ fn build_chat_api_messages_sanitizes_image_payloads_in_replayed_history() {
                 test_chat_message("msg_user_1", "user", "make an image", 1),
                 ChatMessage {
             turn_model: None,
+            turn_diff: None,
             irc_message: None,
                     id: "msg_assistant_1".to_string(),
                     role: "assistant".to_string(),

@@ -45,7 +45,7 @@ export type DockRevealRequest = {
  *  文件用其所在目录）；点 +N -N 徽标预览整份带色 diff；claude 提交计划时预览整份计划。 */
 export type DockPreviewRequest =
   | { kind: 'file'; workdir: string; path: string; line?: number; readOnly?: boolean; nonce: number }
-  | { kind: 'diff'; title: string; patch: string; nonce: number }
+  | { kind: 'diff'; title: string; patch: string; truncated?: boolean; focusPath?: string; nonce: number }
   | { kind: 'markdown'; title: string; text: string; nonce: number }
   | null
 

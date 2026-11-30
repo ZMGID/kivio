@@ -183,6 +183,8 @@ struct ReplyCompletion<'a> {
     skill_id: Option<String>,
     plan_mode: bool,
     auxiliary_tool_records: Vec<crate::chat::ToolCallRecord>,
+    turn_diff_baseline:
+        Option<tauri::async_runtime::JoinHandle<Option<crate::chat::turn_diff::TurnDiffBaseline>>>,
     protocol_guard: crate::chat::protocol::RegisteredRunGuard,
     _reply_guard: ChatReplyGuard<'a>,
 }
@@ -1097,6 +1099,11 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             initial_anchor_total_tokens,
             initial_anchor_trailing_estimate,
         });
+        let turn_diff_baseline = (!runtime_prompts.is_chat_runtime && arm.is_none())
+            .then(|| {
+                crate::chat::turn_diff::spawn_baseline(workbench_dir.as_deref().map(PathBuf::from))
+            })
+            .flatten();
         Ok(PreparedReply::Session(Box::new(PreparedReplySession {
             config,
             host,
@@ -1115,6 +1122,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 skill_id,
                 plan_mode,
                 auxiliary_tool_records,
+                turn_diff_baseline,
                 protocol_guard,
                 _reply_guard,
             }),
@@ -1183,6 +1191,7 @@ fn finish_prepared_reply<'a, 'state: 'a>(
             skill_id,
             plan_mode,
             auxiliary_tool_records,
+            turn_diff_baseline,
             mut protocol_guard,
             _reply_guard,
         } = *completion;
@@ -1358,6 +1367,13 @@ fn finish_prepared_reply<'a, 'state: 'a>(
         };
         let goal_usage = result.usage.clone();
         let run_plan_update = message_plan.clone();
+        let turn_diff = crate::chat::turn_diff::finish_turn_diff(
+            app,
+            &conversation.id,
+            turn_diff_baseline,
+            crate::chat::turn_diff::has_file_mutation_tool_calls(&tool_records),
+        )
+        .await;
         push_assistant_message(
             app,
             state,
@@ -1381,6 +1397,7 @@ fn finish_prepared_reply<'a, 'state: 'a>(
             result.degraded,
             None,
             Some(history_commit),
+            turn_diff,
         )
         .await?;
         if let Some((goal_id, content)) = goal_run {

@@ -201,9 +201,13 @@ export interface ChatMessageSegment {
 }
 
 export type TurnModel = import('../generated/chatProtocol').TurnModel
+export type TurnDiffFile = import('../generated/chatProtocol').TurnDiffFile
+export type TurnDiffSummary = import('../generated/chatProtocol').TurnDiffSummary
 
 export interface ChatMessage {
   turn_model?: TurnModel | null
+  turn_diff?: TurnDiffSummary | null
+  turnDiff?: TurnDiffSummary | null
   id: string
   role: 'user' | 'assistant'
   content: string

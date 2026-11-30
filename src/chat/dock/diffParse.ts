@@ -25,6 +25,7 @@ export type DiffFile = {
   isBinary: boolean
   isNew: boolean
   isDeleted: boolean
+  isRenamed?: boolean
 }
 
 /** 去掉 git 路径的 a/ b/ 前缀与引号。 */
@@ -99,6 +100,16 @@ export function parseDiff(patch: string): DiffFile[] {
       file.isDeleted = true
       continue
     }
+    if (line.startsWith('rename from ')) {
+      file.oldPath = stripGitPathPrefix(line.slice('rename from '.length))
+      file.isRenamed = true
+      continue
+    }
+    if (line.startsWith('rename to ')) {
+      file.newPath = stripGitPathPrefix(line.slice('rename to '.length))
+      file.isRenamed = true
+      continue
+    }
     if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) {
       file.isBinary = true
       continue
@@ -149,7 +160,7 @@ export function parseDiff(patch: string): DiffFile[] {
   }
 
   // 丢弃完全没有内容的空文件条目（例如仅有 diff --git 头、其余被截掉）。
-  return files.filter((file) => file.hunks.length > 0 || file.isBinary || file.isNew || file.isDeleted)
+  return files.filter((file) => file.hunks.length > 0 || file.isBinary || file.isNew || file.isDeleted || file.isRenamed)
 }
 
 /** 从 hunks 数出 +adds/−dels（stat 解析不可靠时的主口径）。 */
