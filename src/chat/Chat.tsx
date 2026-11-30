@@ -344,6 +344,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   useChatPerfLongTaskProbe()
   const extensions = useExtensions()
   const [dockToolbarHost, setDockToolbarHost] = useState<HTMLDivElement | null>(null)
+  const [imageViewerToolbarHost, setImageViewerToolbarHost] = useState<HTMLDivElement | null>(null)
   const extensionId = extensionIdForPath(useExtensionPath())
   useEffect(() => { void initializeExtensions().catch(() => {}) }, [])
   const [chatView, setChatView] = useState<ChatView>(() => {
@@ -499,7 +500,14 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   // 堆一个可滚动的失败列表没有对应的用户动作。
   const [hookWarning, setHookWarning] = useState<ChatHookPayload | null>(null)
   const [protocolVersionMismatch, setProtocolVersionMismatch] = useState(false)
-  const [imageViewerItem, setImageViewerItem] = useState<ChatImageViewerItem | null>(null)
+  const [imageViewer, setImageViewer] = useState<{ item: ChatImageViewerItem; conversationId: string | null } | null>(null)
+  const activeImageViewerItem =
+    chatView === 'conversation'
+    && !conversationOccupied
+    && imageViewer
+    && imageViewer.conversationId === (currentConversation?.id ?? null)
+      ? imageViewer.item
+      : null
   // 导入的对话：CLI 那边是否已经有新内容（ADR-0002）。只提示，不同步。
   const [importedHistoryStale, setImportedHistoryStale] = useState(false)
   const currentConversationIdRef = useRef<string | null>(null)
@@ -557,7 +565,18 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   // A 合帧（render coalescing）：高频 stream/tool/subagent/userprompt 事件不再每条都同步
   // setState 重渲，而是把"待显示的快照"记到 ref，用 requestAnimationFrame 每帧最多 flush 一次。
 
-  useEffect(() => onChatImageViewerOpen(setImageViewerItem), [])
+  useEffect(() => onChatImageViewerOpen((item) => {
+    setImageViewer({ item, conversationId: currentConversationRef.current?.id ?? null })
+  }), [])
+
+  useEffect(() => {
+    const activeId = currentConversation?.id ?? null
+    setImageViewer((current) => {
+      if (!current) return null
+      if (chatView !== 'conversation' || conversationOccupied || current.conversationId !== activeId) return null
+      return current
+    })
+  }, [chatView, conversationOccupied, currentConversation?.id])
 
   const generatingConversationIdsRef = useRef<Set<string>>(new Set())
   const syncGeneratingConversationIds = useCallback(() => {
@@ -806,6 +825,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     resumingIdRef.current = null
     setResumingId(null)
     currentConversationIdRef.current = null
+    setImageViewer(null)
     applyConversation(null)
     restoreStreamingPreview(null)
   }, [applyConversation, restoreStreamingPreview])
@@ -1057,6 +1077,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     focusPopout: (conversationId) => { void chatApi.focusConversationPopout(conversationId) },
     occupyPopout: (conversationId) => occupyConversationInMain(conversationId, currentConversationRef.current),
     prepareSelection: (focusMessageId, fresh, focusReasoning) => {
+      setImageViewer(null)
       if (fresh) {
         setAssistantStreamStatsByMessageId({})
         setHookWarning(null)
@@ -2733,7 +2754,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     runAfterLeavingEditors(() => void handleNewConversation())
   }, [handleNewConversation, runAfterLeavingEditors])
   const handleDismissHookWarning = useCallback(() => setHookWarning(null), [])
-  const handleCloseImageViewer = useCallback(() => setImageViewerItem(null), [])
+  const handleCloseImageViewer = useCallback(() => setImageViewer(null), [])
 
   const inputBarProps = useMemo<InputBarProps>(() => resuming ? {
     conversationId: currentConversation?.id, usesExternalRuntime, autoFocus: true,
@@ -2980,7 +3001,11 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           dockToolbarRef={setDockToolbarHost}
           onToggleDock={showConversationDock ? handleToggleDock : undefined}
         >
-          {chatView === 'conversation' ? conversationTitlebarControls : null}
+          {chatView === 'conversation'
+            ? (activeImageViewerItem
+              ? <div ref={setImageViewerToolbarHost} className="flex min-w-0 flex-1 items-center gap-2 pr-2" data-tauri-drag-region />
+              : conversationTitlebarControls)
+            : null}
         </ChatTitlebar>
       )}
       {/* relative：收起中的侧面板以绝对定位浮在这一行上层淡出。 */}
@@ -3207,7 +3232,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
             onRemoveQueuedMessage={handleRemoveQueuedMessage}
             onRestoreQueuedMessage={handleRestoreQueuedMessage}
             lang={uiLang}
-            imageViewerItem={imageViewerItem}
+            imageViewerItem={activeImageViewerItem}
+            imageViewerToolbarInTitlebar={!usesNativeTitlebar}
+            imageViewerToolbarHost={usesNativeTitlebar ? null : imageViewerToolbarHost}
             onCloseImageViewer={handleCloseImageViewer}
             onRender={onChatPerfProfiler}
           />

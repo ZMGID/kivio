@@ -114,6 +114,8 @@ export interface ChatConversationPaneProps {
   onRestoreQueuedMessage: (messageId: string) => void
   lang: Lang
   imageViewerItem: ChatImageViewerItem | null
+  imageViewerToolbarInTitlebar?: boolean
+  imageViewerToolbarHost?: HTMLDivElement | null
   onCloseImageViewer: () => void
   onRender: ProfilerOnRenderCallback
 }
@@ -153,6 +155,8 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   onRestoreQueuedMessage,
   lang,
   imageViewerItem,
+  imageViewerToolbarInTitlebar = false,
+  imageViewerToolbarHost = null,
   onCloseImageViewer,
   onRender,
 }: ChatConversationPaneProps) {
@@ -273,7 +277,15 @@ export const ChatConversationPane = memo(function ChatConversationPane({
 
       {imageViewerItem && (
         <div className="absolute inset-0 z-40 flex flex-col">
-          <ChatImageViewer item={imageViewerItem} onClose={onCloseImageViewer} />
+          <ChatImageViewer
+            item={imageViewerItem}
+            onClose={onCloseImageViewer}
+            toolbarInTitlebar={imageViewerToolbarInTitlebar}
+            toolbarHost={imageViewerToolbarHost}
+            usesNativeTitlebar={usesNativeTitlebar}
+            sidebarCollapsed={sidebarCollapsed}
+            titlebarMacInsetClass={titlebarMacInsetClass}
+          />
         </div>
       )}
     </div>

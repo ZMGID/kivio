@@ -7,6 +7,7 @@ import { CHAT_PROTOCOL_VERSION, type ChatHistoryCursor } from '../generated/chat
 import { chatApi } from './api'
 import { recordChatConversationRevision } from '../api/chatProtocol'
 import Chat from './Chat'
+import { openChatImageViewer } from './imageViewer'
 import { LAST_AGENT_RUNTIME_KEY } from './lastAgentRuntime'
 import { draftKey, updateComposerDraft } from './composerDraft'
 import { getSnapshot, reset } from './streamingStore'
@@ -346,4 +347,57 @@ it('keeps sidebar reads idle while the open conversation receives context update
   expect(reads.mock.calls.length).toBe(loaded)
   expect(window.location.hash).toBe('#chat/conv_loading_test')
   view.unmount()
+})
+
+it('closes the image preview when switching conversations or starting a new chat and portals its bar into the titlebar', async () => {
+  const { conversations } = mockConversationPair()
+  conversations[0] = { ...conversations[0], id: 'viewer-a', title: 'viewer-a', messages: [{ id: 'viewer-a-q', role: 'user', content: 'viewer-a question', timestamp: 1 }] }
+  conversations[1] = { ...conversations[1], id: 'viewer-b', title: 'viewer-b', messages: [{ id: 'viewer-b-q', role: 'user', content: 'viewer-b question', timestamp: 1 }] }
+  vi.mocked(chatApi.getConversations).mockResolvedValue(conversations.map(({ id, title }) => ({
+    id, title, preview: '', provider_id: '', model: '', message_count: 1, created_at: 1, updated_at: 1,
+  })))
+  window.history.replaceState(null, '', '#chat/viewer-a')
+  const view = render(<Chat onSettingsChange={() => {}} />)
+  try {
+    await act(async () => { await vi.dynamicImportSettled() })
+    await screen.findByText('viewer-a question')
+
+    act(() => {
+      openChatImageViewer({
+        src: 'data:image/png;base64,VEhVTUI=',
+        name: 'preview-a.png',
+        conversationId: 'viewer-a',
+      })
+    })
+    const viewer = await screen.findByRole('region', { name: '图片查看' })
+    expect(viewer.querySelector('header')).toBeNull()
+    const titlebar = view.container.querySelector('.chat-titlebar-strip')
+    expect(titlebar).not.toBeNull()
+    expect(titlebar?.textContent).toContain('preview-a.png')
+
+    // 切换到另一条对话后预览立即关闭，不再停留在旧图
+    fireEvent.click(await screen.findByRole('button', { name: 'viewer-b' }))
+    await screen.findByText('viewer-b question')
+    expect(screen.queryByRole('region', { name: '图片查看' })).toBeNull()
+
+    // 切回原对话后旧预览不会重新弹出
+    fireEvent.click(await screen.findByRole('button', { name: 'viewer-a' }))
+    await screen.findByText('viewer-a question')
+    expect(screen.queryByRole('region', { name: '图片查看' })).toBeNull()
+
+    // 新建对话同样关闭图片预览
+    act(() => {
+      openChatImageViewer({
+        src: 'data:image/png;base64,VEhVTUI=',
+        name: 'preview-new.png',
+        conversationId: 'viewer-a',
+      })
+    })
+    await screen.findByRole('region', { name: '图片查看' })
+    fireEvent.keyDown(window, { key: 'n', metaKey: true })
+    await waitFor(() => expect(window.location.hash).toBe('#chat'))
+    expect(screen.queryByRole('region', { name: '图片查看' })).toBeNull()
+  } finally {
+    view.unmount()
+  }
 })
