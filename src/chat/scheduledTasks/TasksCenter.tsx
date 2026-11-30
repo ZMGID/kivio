@@ -14,11 +14,12 @@ import { useScheduledTasks } from './useScheduledTasks'
 import '../market/market.css'
 import './tasks.css'
 
-export function TasksCenter({ tab, onOpenConversation, onCreateByChat, registerLeaveGuard }: {
+export function TasksCenter({ tab, onOpenConversation, onCreateByChat, registerLeaveGuard, titlebarHost = null }: {
   tab: 'schedules' | 'automations'
   onOpenConversation: (id: string) => void
   onCreateByChat: (prompt: string) => void
   registerLeaveGuard?: RegisterTaskLeaveGuard
+  titlebarHost?: HTMLDivElement | null
 }) {
   const t = useT()
   const { tasks } = useScheduledTasks()
@@ -100,7 +101,7 @@ export function TasksCenter({ tab, onOpenConversation, onCreateByChat, registerL
   )
 
   return tab === 'automations'
-    ? <AutomationCenter items={automations} loading={loading} listError={error} onReload={reloadAutomations} onCreateByChat={createByChatPrompt}
+    ? <AutomationCenter items={automations} loading={loading} listError={error} onReload={reloadAutomations} onCreateByChat={createByChatPrompt} titlebarHost={titlebarHost}
       renderList={(body, actions) => shell(body, <>
         <Button variant="ghost" onClick={actions.onImport}><Upload size={14} strokeWidth={1.75} />{t.chatAutomationImport}</Button>
         <Button onClick={actions.onCreate}><Plus size={14} strokeWidth={1.75} />{t.chatTasksCreateManually}</Button>

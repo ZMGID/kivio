@@ -51,13 +51,14 @@ function draftReadMoved(baseline: DraftReadBaseline) {
     || latest.savedEpoch !== baseline.savedEpoch
 }
 
-export function AutomationCenter({ items, loading, listError, onReload, onCreateByChat, renderList }: {
+export function AutomationCenter({ items, loading, listError, onReload, onCreateByChat, renderList, titlebarHost = null }: {
   items: AutomationMeta[]
   loading: boolean
   listError: string
   onReload: () => Promise<void>
   onCreateByChat: () => void
   renderList: (body: ReactNode, actions: { onCreate: () => void; onImport: () => void }) => ReactNode
+  titlebarHost?: HTMLDivElement | null
 }) {
   const t = useT()
   const [draftState] = useWindowStore(automationDraftStore)
@@ -281,6 +282,7 @@ export function AutomationCenter({ items, loading, listError, onReload, onCreate
           onBack={backToList}
           onFlushSave={flushAutomationDraft}
           saveStatus={saveStatus}
+          titlebarHost={titlebarHost}
         />
       </div>
     )

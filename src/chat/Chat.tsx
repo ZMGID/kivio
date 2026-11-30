@@ -345,6 +345,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   const extensions = useExtensions()
   const [dockToolbarHost, setDockToolbarHost] = useState<HTMLDivElement | null>(null)
   const [imageViewerToolbarHost, setImageViewerToolbarHost] = useState<HTMLDivElement | null>(null)
+  const [automationToolbarHost, setAutomationToolbarHost] = useState<HTMLDivElement | null>(null)
   const extensionId = extensionIdForPath(useExtensionPath())
   useEffect(() => { void initializeExtensions().catch(() => {}) }, [])
   const [chatView, setChatView] = useState<ChatView>(() => {
@@ -3009,7 +3010,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
             ? (activeImageViewerItem
               ? <div ref={setImageViewerToolbarHost} className="flex min-w-0 flex-1 items-center gap-2 pr-2" data-tauri-drag-region />
               : conversationTitlebarControls)
-            : null}
+            : chatView === 'automations'
+              ? <div ref={setAutomationToolbarHost} className="flex min-w-0 flex-1 items-center pr-2" data-tauri-drag-region />
+              : null}
         </ChatTitlebar>
       )}
       {/* relative：收起中的侧面板以绝对定位浮在这一行上层淡出。 */}
@@ -3162,6 +3165,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
                 onOpenConversation={handleSidebarSelectConversation}
                 registerLeaveGuard={registerTasksLeaveGuard}
                 onCreateByChat={handleCreateTaskByChat}
+                titlebarHost={usesNativeTitlebar ? null : automationToolbarHost}
               />
             </Suspense>
           </div>

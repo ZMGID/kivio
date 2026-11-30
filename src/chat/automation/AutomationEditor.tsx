@@ -1,6 +1,7 @@
 import { ErrorNotice } from '../../components/AppNotice'
 import { notifyError } from '../../components/appNoticeStore'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   Background,
   BackgroundVariant,
@@ -263,12 +264,14 @@ function EditorInner({
   onBack,
   onFlushSave,
   saveStatus,
+  titlebarHost = null,
 }: {
   automation: Automation
   onChange: (next: Automation) => void
   onBack: () => void
   onFlushSave: () => Promise<void>
   saveStatus?: AutomationEditorSaveStatus
+  titlebarHost?: HTMLDivElement | null
 }) {
   const t = useT()
   const dark = useDocumentDark()
@@ -282,7 +285,9 @@ function EditorInner({
   const [historyRunId, setHistoryRunId] = useState<string | null>(null)
   const [picker, setPicker] = useState<'trigger' | 'action' | null>(null)
   const [checksOpen, setChecksOpen] = useState(false)
+  const [checksPos, setChecksPos] = useState<{ top: number; right: number }>({ top: 52, right: 16 })
   const checksRef = useRef<HTMLDivElement>(null)
+  const checksPopoverRef = useRef<HTMLDivElement>(null)
   const { running, setRunning, runError, setRunError, nodeStatus, nodeOutput, runs, liveStartedAt, runData } = useAutomationRunState(automation.id)
   const localIssues = useMemo(() => workflowIssues(automation, english), [automation, english])
   const [serverValidation, setServerValidation] = useState<{
@@ -317,17 +322,30 @@ function EditorInner({
 
   useEffect(() => {
     if (!checksOpen) return
+    const updatePos = () => {
+      const rect = checksRef.current?.getBoundingClientRect()
+      if (!rect) return
+      setChecksPos({
+        top: rect.bottom + 8,
+        right: Math.max(12, window.innerWidth - rect.right),
+      })
+    }
+    updatePos()
     const onPointerDown = (event: MouseEvent) => {
-      if (!checksRef.current?.contains(event.target as Node)) setChecksOpen(false)
+      const target = event.target as Node
+      if (checksRef.current?.contains(target) || checksPopoverRef.current?.contains(target)) return
+      setChecksOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setChecksOpen(false)
     }
     window.addEventListener('mousedown', onPointerDown)
     window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('resize', updatePos)
     return () => {
       window.removeEventListener('mousedown', onPointerDown)
       window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', updatePos)
     }
   }, [checksOpen])
 
@@ -778,163 +796,203 @@ function EditorInner({
       : say('保存失败 · 草稿已保留', 'Save failed · draft retained')
     : ''
 
+  const dockedInTitlebar = Boolean(titlebarHost)
+
+  const leftControls = (
+    <>
+      <Button variant="ghost" size="sm" onClick={onBack} data-tauri-drag-region="false">
+        <ArrowLeft size={14} />
+        {t.chatAutomationBack}
+      </Button>
+      <span className="kv-automation-pill-rule" aria-hidden />
+      <div className="kv-automation-title-sizer-wrap" data-tauri-drag-region="false">
+        <span className="kv-automation-title-sizer" aria-hidden>
+          {automation.name || t.chatAutomationUntitled}
+        </span>
+        <input
+          type="text"
+          size={1}
+          className="kv-automation-title-input"
+          value={automation.name}
+          placeholder={t.chatAutomationUntitled}
+          aria-label={t.chatAutomationUntitled}
+          data-tauri-drag-region="false"
+          onChange={(event) =>
+            onChange(persist(
+              { ...automation, name: event.target.value },
+              nodesRef.current,
+              edgesRef.current,
+              viewportRef.current,
+            ))
+          }
+        />
+      </div>
+      {isTauriRuntime() && saveStatus ? (
+        <div
+          className={`kv-automation-save-status is-${saveStatus.status}`}
+          role="status"
+          aria-live="polite"
+        >
+          {saveStatus.status === 'saving' ? (
+            <Loader2 size={11} strokeWidth={2.25} className="kv-automation-spin" aria-hidden />
+          ) : (
+            <span className="kv-automation-save-dot" aria-hidden />
+          )}
+          <span>{saveLabel}</span>
+        </div>
+      ) : null}
+      {isTauriRuntime() && saveStatus?.status === 'error' ? (
+        <Button size="sm" onClick={saveStatus.onRetry} data-tauri-drag-region="false">
+          {say('重试保存', 'Retry save')}
+        </Button>
+      ) : null}
+    </>
+  )
+
+  const rightControls = (
+    <>
+      {showChecksButton ? (
+        <div ref={checksRef} className="kv-automation-checks-wrap" data-tauri-drag-region="false">
+          <button
+            type="button"
+            className={`kv-automation-checks-trigger${hasErrorIssue ? ' has-error' : ''}`}
+            aria-expanded={checksOpen}
+            data-tauri-drag-region="false"
+            onClick={() => setChecksOpen((open) => !open)}
+          >
+            {hasErrorIssue ? (
+              <AlertCircle size={12} strokeWidth={2.2} aria-hidden />
+            ) : (
+              <AlertTriangle size={12} strokeWidth={2.2} aria-hidden />
+            )}
+            <span>{say('配置检查', 'Checks')} · {issues.length}</span>
+          </button>
+        </div>
+      ) : null}
+
+      <div className={`kv-automation-enable${automation.enabled ? ' is-on' : ''}`} data-tauri-drag-region="false">
+        <Toggle
+          checked={automation.enabled}
+          onChange={(enabled) => void changeEnabled(enabled)}
+          ariaLabel={t.chatAutomationEnabled}
+        />
+        <span>{automation.enabled ? t.chatAutomationEnabled : t.chatAutomationDisabled}</span>
+      </div>
+
+      <span className="kv-automation-pill-rule" aria-hidden />
+
+      {running ? (
+        <Button size="sm" variant="danger" onClick={() => void cancelRun()} data-tauri-drag-region="false">
+          <Square size={13} />
+          {t.chatAutomationStop}
+        </Button>
+      ) : (
+        <Button
+          size="sm"
+          variant="primary"
+          onClick={() => void runGraph()}
+          disabled={!hasTrigger}
+          data-tauri-drag-region="false"
+        >
+          <Play size={13} />
+          {t.chatAutomationExecute}
+        </Button>
+      )}
+
+      <Button
+        size="sm"
+        variant="ghost"
+        onClick={() => openPicker(hasTrigger ? 'action' : 'trigger')}
+        data-tauri-drag-region="false"
+      >
+        <Plus size={13} />
+        {hasTrigger ? t.chatAutomationAddStep : t.chatAutomationAddTrigger}
+      </Button>
+
+      {isTauriRuntime() ? (
+        <IconButton
+          size="sm"
+          variant="ghost"
+          label={t.chatAutomationExport}
+          onClick={() => void exportJson()}
+          data-tauri-drag-region="false"
+        >
+          <Download size={14} />
+        </IconButton>
+      ) : null}
+    </>
+  )
+
   return (
-    <div className="kv-automation-editor">
+    <div className={`kv-automation-editor${dockedInTitlebar ? ' is-titlebar-docked' : ''}`}>
+      {titlebarHost ? createPortal(
+        <div className="kv-automation-titlebar" data-tauri-drag-region>
+          <div className="kv-automation-titlebar-group kv-automation-titlebar-left">
+            {leftControls}
+          </div>
+          <div className="kv-automation-titlebar-drag" data-tauri-drag-region />
+          <div className="kv-automation-titlebar-group kv-automation-titlebar-right">
+            {rightControls}
+          </div>
+        </div>,
+        titlebarHost,
+      ) : null}
+
+      {checksOpen && showChecksButton ? createPortal(
+        <div
+          ref={checksPopoverRef}
+          className="kv-automation-checks-popover chat-motion-popover"
+          style={{ top: checksPos.top, right: checksPos.right }}
+          role="dialog"
+          aria-label={say('配置检查', 'Configuration checks')}
+        >
+          <div className="kv-automation-checks-popover-head">
+            <span>{say('配置检查', 'Configuration checks')}</span>
+            <span className="kv-automation-node-pill">{issues.length}</span>
+          </div>
+          <div className="kv-automation-checks-popover-list custom-scrollbar">
+            {issues.map((issue, index) => {
+              const targetNode = automation.nodes.find((node) => node.id === issue.nodeId)
+              return (
+                <button
+                  key={index}
+                  type="button"
+                  className="kv-automation-check-row"
+                  data-severity={issue.severity}
+                  onClick={() => {
+                    if (issue.nodeId) focusNode(issue.nodeId)
+                    setChecksOpen(false)
+                  }}
+                >
+                  <span className="kv-automation-check-row-icon" aria-hidden>
+                    {issue.severity === 'error' ? <AlertCircle size={13} /> : <AlertTriangle size={13} />}
+                  </span>
+                  <span className="kv-automation-check-row-body">
+                    {targetNode ? (
+                      <span className="kv-automation-check-row-node">{targetNode.data.label}</span>
+                    ) : null}
+                    <span className="kv-automation-check-row-msg">{issue.message}</span>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </div>,
+        document.body,
+      ) : null}
+
       <div className={`kv-automation-editor-body${sheetOpen ? ' has-side-open' : ''}`}>
         <div className="kv-automation-canvas">
-          <header className="kv-automation-topbar-float">
-            <div className="kv-automation-float-pill kv-automation-float-left">
-              <Button variant="ghost" size="sm" onClick={onBack}>
-                <ArrowLeft size={14} />
-                {t.chatAutomationBack}
-              </Button>
-              <span className="kv-automation-pill-rule" aria-hidden />
-              <div className="kv-automation-title-sizer-wrap">
-                <span className="kv-automation-title-sizer" aria-hidden>
-                  {automation.name || t.chatAutomationUntitled}
-                </span>
-                <input
-                  type="text"
-                  size={1}
-                  className="kv-automation-title-input"
-                  value={automation.name}
-                  placeholder={t.chatAutomationUntitled}
-                  aria-label={t.chatAutomationUntitled}
-                  data-tauri-drag-region="false"
-                  onChange={(event) =>
-                    onChange(persist(
-                      { ...automation, name: event.target.value },
-                      nodesRef.current,
-                      edgesRef.current,
-                      viewportRef.current,
-                    ))
-                  }
-                />
+          {!dockedInTitlebar ? (
+            <header className="kv-automation-topbar-float">
+              <div className="kv-automation-float-pill kv-automation-float-left">
+                {leftControls}
               </div>
-              {isTauriRuntime() && saveStatus ? (
-                <div
-                  className={`kv-automation-save-status is-${saveStatus.status}`}
-                  role="status"
-                  aria-live="polite"
-                >
-                  {saveStatus.status === 'saving' ? (
-                    <Loader2 size={11} strokeWidth={2.25} className="kv-automation-spin" aria-hidden />
-                  ) : (
-                    <span className="kv-automation-save-dot" aria-hidden />
-                  )}
-                  <span>{saveLabel}</span>
-                </div>
-              ) : null}
-              {isTauriRuntime() && saveStatus?.status === 'error' ? (
-                <Button size="sm" onClick={saveStatus.onRetry}>
-                  {say('重试保存', 'Retry save')}
-                </Button>
-              ) : null}
-            </div>
-
-            <div className="kv-automation-float-pill kv-automation-float-right">
-              {showChecksButton ? (
-                <div ref={checksRef} className="kv-automation-checks-wrap">
-                  <button
-                    type="button"
-                    className={`kv-automation-checks-trigger${hasErrorIssue ? ' has-error' : ''}`}
-                    aria-expanded={checksOpen}
-                    onClick={() => setChecksOpen((open) => !open)}
-                  >
-                    {hasErrorIssue ? (
-                      <AlertCircle size={12} strokeWidth={2.2} aria-hidden />
-                    ) : (
-                      <AlertTriangle size={12} strokeWidth={2.2} aria-hidden />
-                    )}
-                    <span>{say('配置检查', 'Checks')} · {issues.length}</span>
-                  </button>
-                  {checksOpen ? (
-                    <div className="kv-automation-checks-popover chat-motion-popover" role="dialog" aria-label={say('配置检查', 'Configuration checks')}>
-                      <div className="kv-automation-checks-popover-head">
-                        <span>{say('配置检查', 'Configuration checks')}</span>
-                        <span className="kv-automation-node-pill">{issues.length}</span>
-                      </div>
-                      <div className="kv-automation-checks-popover-list custom-scrollbar">
-                        {issues.map((issue, index) => {
-                          const targetNode = automation.nodes.find((node) => node.id === issue.nodeId)
-                          return (
-                            <button
-                              key={index}
-                              type="button"
-                              className="kv-automation-check-row"
-                              data-severity={issue.severity}
-                              onClick={() => {
-                                if (issue.nodeId) focusNode(issue.nodeId)
-                                setChecksOpen(false)
-                              }}
-                            >
-                              <span className="kv-automation-check-row-icon" aria-hidden>
-                                {issue.severity === 'error' ? <AlertCircle size={13} /> : <AlertTriangle size={13} />}
-                              </span>
-                              <span className="kv-automation-check-row-body">
-                                {targetNode ? (
-                                  <span className="kv-automation-check-row-node">{targetNode.data.label}</span>
-                                ) : null}
-                                <span className="kv-automation-check-row-msg">{issue.message}</span>
-                              </span>
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-
-              <div className={`kv-automation-enable${automation.enabled ? ' is-on' : ''}`}>
-                <Toggle
-                  checked={automation.enabled}
-                  onChange={(enabled) => void changeEnabled(enabled)}
-                  ariaLabel={t.chatAutomationEnabled}
-                />
-                <span>{automation.enabled ? t.chatAutomationEnabled : t.chatAutomationDisabled}</span>
+              <div className="kv-automation-float-pill kv-automation-float-right">
+                {rightControls}
               </div>
-
-              <span className="kv-automation-pill-rule" aria-hidden />
-
-              {running ? (
-                <Button size="sm" variant="danger" onClick={() => void cancelRun()}>
-                  <Square size={13} />
-                  {t.chatAutomationStop}
-                </Button>
-              ) : (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => void runGraph()}
-                  disabled={!hasTrigger}
-                >
-                  <Play size={13} />
-                  {t.chatAutomationExecute}
-                </Button>
-              )}
-
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => openPicker(hasTrigger ? 'action' : 'trigger')}
-              >
-                <Plus size={13} />
-                {hasTrigger ? t.chatAutomationAddStep : t.chatAutomationAddTrigger}
-              </Button>
-
-              {isTauriRuntime() ? (
-                <IconButton
-                  size="sm"
-                  variant="ghost"
-                  label={t.chatAutomationExport}
-                  onClick={() => void exportJson()}
-                >
-                  <Download size={14} />
-                </IconButton>
-              ) : null}
-            </div>
-          </header>
+            </header>
+          ) : null}
 
           {saveStatus?.error || saveStatus?.remoteHint ? (
             <div className="kv-automation-banner-stack">
@@ -1140,6 +1198,7 @@ export function AutomationEditor(props: {
   onBack: () => void
   onFlushSave: () => Promise<void>
   saveStatus?: AutomationEditorSaveStatus
+  titlebarHost?: HTMLDivElement | null
 }) {
   return (
     <ReactFlowProvider>

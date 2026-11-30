@@ -19,7 +19,53 @@
   --bg-input-subtle: var(--theme-surface-muted);
 }
 
-/* ── Floating Topbar Clusters over Full-Bleed Canvas ───────────────────── */
+/* ── Native Window Titlebar Integration (Windows / Linux) ──────────────── */
+
+.kv-automation-titlebar {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+.kv-automation-titlebar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.kv-automation-titlebar-left {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.kv-automation-titlebar-drag {
+  flex: 1 1 16px;
+  min-width: 12px;
+  height: 100%;
+}
+
+.kv-automation-titlebar-right {
+  flex-shrink: 0;
+}
+
+.kv-automation-editor.is-titlebar-docked .kv-automation-canvas {
+  border-top: 1px solid color-mix(in srgb, var(--theme-surface-border) 75%, transparent);
+}
+
+.kv-automation-editor.is-titlebar-docked .kv-automation-side {
+  top: 12px;
+}
+
+.kv-automation-editor.is-titlebar-docked .kv-automation-banner-stack {
+  top: 12px;
+}
+
+/* ── Floating Topbar Clusters over Full-Bleed Canvas (macOS / standalone) ── */
 
 .kv-automation-topbar-float {
   position: absolute;
@@ -226,11 +272,9 @@
 }
 
 .kv-automation-checks-popover {
-  position: absolute;
-  top: calc(100% + 10px);
-  right: 0;
-  z-index: 40;
-  width: min(320px, calc(100vw - 32px));
+  position: fixed;
+  z-index: 1000;
+  width: min(320px, calc(100vw - 24px));
   max-height: 320px;
   display: flex;
   flex-direction: column;
