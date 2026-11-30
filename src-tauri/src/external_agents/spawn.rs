@@ -725,6 +725,27 @@ pub(super) async fn try_resolve_binary(
             }
         }
     }
+    if def.id == "claude" {
+        let launcher = if cfg!(windows) {
+            ".local/bin/claude.exe"
+        } else {
+            ".local/bin/claude"
+        };
+        let native = directories::UserDirs::new().map(|dirs| dirs.home_dir().join(launcher));
+        if let Some(path) = native.filter(|path| path.is_file()) {
+            if probe_executable_cached(&path, def.version_args).await? {
+                return Ok(Some(path));
+            }
+        }
+        // The npm install plan can succeed before its prefix appears on the desktop process's PATH.
+        if let Some(path) =
+            super::installer::find_global_npm_agent(def, &std::env::vars_os().collect()).await
+        {
+            if probe_executable_cached(&path, def.version_args).await? {
+                return Ok(Some(path));
+            }
+        }
+    }
     // Desktop ships a CLI even when the user has not registered its command on PATH.
     #[cfg(any(windows, target_os = "macos"))]
     if def.id == "dsh" {

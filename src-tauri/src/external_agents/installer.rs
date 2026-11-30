@@ -312,30 +312,17 @@ async fn prepare_npm_install(
     let version = version
         .filter(|value| extract_semver(value).as_deref() == Some(*value))
         .ok_or("无法确定准确目标版本，请刷新后重试")?;
-    let npm = find_npm(&environment).ok_or("请先按官方文档安装 Node.js/npm")?;
+    let npm = find_npm(&environment).ok_or(if def.id == "claude" && binary.is_none() {
+        "未找到 npm。可按官方文档安装 Claude Code 原生版，然后重新扫描"
+    } else {
+        "请先按官方文档安装 Node.js/npm"
+    })?;
     let prefix = if let Some((_, prefix)) = installed {
         prefix
     } else if binary.is_some() {
         return Err("未识别此路径的安装方式，请用原安装方式更新".into());
     } else {
-        let mut command = super::spawn::cli_command(&npm);
-        command
-            .env_clear()
-            .envs(&environment)
-            .args(["prefix", "-g"])
-            .current_dir(isolated_npm_cwd());
-        let output = tokio::time::timeout(Duration::from_secs(10), command.group_output())
-            .await
-            .map_err(|_| "npm prefix 查询超时")?
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err("无法确认 npm 安装目录".into());
-        }
-        let prefix = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-        if !prefix.is_absolute() {
-            return Err("npm 返回了非绝对安装目录".into());
-        }
-        prefix
+        npm_global_prefix(&npm, &environment).await?
     };
     let command_name = if binary.is_none() {
         let manifest: serde_json::Value = http
@@ -358,13 +345,9 @@ async fn prepare_npm_install(
     } else {
         def.bin.to_string()
     };
-    let target = binary.map(Path::to_path_buf).unwrap_or_else(|| {
-        if cfg!(windows) {
-            prefix.join(format!("{command_name}.cmd"))
-        } else {
-            prefix.join("bin").join(command_name)
-        }
-    });
+    let target = binary
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| npm_global_command(&prefix, &command_name));
     if binary.is_none() && target.exists() {
         return Err("安装目录已存在未知来源的命令，请手动检查".into());
     }
@@ -423,6 +406,50 @@ fn find_npm(environment: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
     std::env::split_paths(environment_value(environment, "PATH")?)
         .map(|path| path.join(name))
         .find(|path| path.is_absolute() && path.is_file())
+}
+
+async fn npm_global_prefix(
+    npm: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Result<PathBuf, String> {
+    let mut command = super::spawn::cli_command(npm);
+    command
+        .env_clear()
+        .envs(environment)
+        .args(["prefix", "-g"])
+        .current_dir(isolated_npm_cwd());
+    let output = tokio::time::timeout(Duration::from_secs(10), command.group_output())
+        .await
+        .map_err(|_| "npm prefix 查询超时")?
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("无法确认 npm 安装目录".into());
+    }
+    let prefix = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if !prefix.is_absolute() {
+        return Err("npm 返回了非绝对安装目录".into());
+    }
+    Ok(prefix)
+}
+
+fn npm_global_command(prefix: &Path, command: &str) -> PathBuf {
+    if cfg!(windows) {
+        prefix.join(format!("{command}.cmd"))
+    } else {
+        prefix.join("bin").join(command)
+    }
+}
+
+pub(super) async fn find_global_npm_agent(
+    def: &RuntimeAgentDef,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Option<PathBuf> {
+    let package = def.install.npm_package?;
+    let npm = find_npm(environment)?;
+    let prefix = npm_global_prefix(&npm, environment).await.ok()?;
+    let binary = npm_global_command(&prefix, def.bin);
+    proven_npm_prefix(&binary, package)?;
+    Some(binary)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2006,6 +2033,42 @@ wire_api = "responses"
         assert!(!npm_shim_matches(&exe.replace("   %*", "& %*"), exe_target));
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn claude_npm_discovery_finds_verified_shim_outside_path() {
+        let root = tempfile::tempdir().unwrap();
+        let npm_dir = root.path().join("npm-bin");
+        let prefix = root.path().join("global prefix");
+        let package = prefix.join("node_modules/@anthropic-ai/claude-code");
+        std::fs::create_dir_all(&npm_dir).unwrap();
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(
+            npm_dir.join("npm.cmd"),
+            "@echo off\r\necho %KIVIO_FIXTURE_PREFIX%\r\n",
+        )
+        .unwrap();
+        std::fs::write(package.join("bin/claude.exe"), b"fixture").unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","bin":{"claude":"bin/claude.exe"}}"#,
+        )
+        .unwrap();
+        let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        env.retain(|name, _| !environment_key_matches(name, std::ffi::OsStr::new("PATH")));
+        env.insert("PATH".into(), npm_dir.into_os_string());
+        env.insert("KIVIO_FIXTURE_PREFIX".into(), prefix.as_os_str().into());
+        let def = get_agent_def("claude").unwrap();
+        let shim = prefix.join("claude.cmd");
+        std::fs::write(&shim, "@echo off\r\necho unrelated\r\n").unwrap();
+        assert_eq!(find_global_npm_agent(def, &env).await, None);
+        std::fs::write(
+            &shim,
+            "@echo off\r\ngoto start\r\n:find_dp0\r\nset dp0=%~dp0\r\nexit /b\r\n:start\r\nsetlocal\r\ncall :find_dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n",
+        )
+        .unwrap();
+        assert_eq!(find_global_npm_agent(def, &env).await, Some(shim));
+    }
+
     #[test]
     fn hermes_redirect_only_accepts_the_repositories_cli_version_tags() {
         let base = "https://github.com/NousResearch/hermes-agent/releases/tag/";
@@ -2331,16 +2394,20 @@ endlocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             .args
             .contains(&"--@deepseek-ai:registry=https://registry.npmjs.org/".to_string()));
 
+        let spec = &get_agent_def("claude").unwrap().install;
         let claude = npm_install_plan(
             Path::new("npm"),
             Path::new("global"),
-            "@anthropic-ai/claude-code",
+            spec.npm_package.unwrap(),
             "1.2.3",
-            &[],
+            spec.npm_install_args,
         );
         assert!(claude
             .args
             .contains(&"--registry=https://registry.npmjs.org/".to_string()));
+        assert!(claude
+            .args
+            .contains(&"--allow-scripts=@anthropic-ai/claude-code".to_string()));
         assert!(!claude
             .args
             .iter()

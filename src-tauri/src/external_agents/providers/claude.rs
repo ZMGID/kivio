@@ -473,7 +473,7 @@ pub const CLAUDE_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     compact_prompt: Some("/compact"),
     install: super::super::types::AgentInstallSpec {
         npm_package: Some("@anthropic-ai/claude-code"),
-        npm_install_args: &[],
+        npm_install_args: &["--allow-scripts=@anthropic-ai/claude-code"],
         pypi_package: None,
         script_unix: Some("curl -fsSL https://claude.ai/install.sh | bash"),
         script_windows: Some("irm https://claude.ai/install.ps1 | iex"),

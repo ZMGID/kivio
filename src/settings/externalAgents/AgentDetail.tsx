@@ -109,6 +109,7 @@ export function AgentDetail({
           lang={lang}
           agentId={agent.id}
           agentName={agent.name}
+          authStatus={agent.authStatus ?? agent.auth_status}
           providers={config.providers ?? []}
           nativeProviders={agent.nativeProviders ?? []}
           current={config.currentProvider ?? ''}

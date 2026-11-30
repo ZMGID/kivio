@@ -299,6 +299,35 @@ describe('ExternalAgentsSettings', () => {
     expect(screen.queryByText('安装日志')).not.toBeInTheDocument()
   })
 
+  it('offers Claude provider setup after retrying a failed first install', async () => {
+    const agent = { id: 'claude', name: 'Claude Code', capabilities, models: [] }
+    const preview: ExternalCliInstallInfo = {
+      agentId: 'claude', localVersion: null, latestVersion: '1.1.0', updateAvailable: false,
+      command: 'npm install', docsUrl: 'https://code.claude.com/docs/en/setup', configDir: null,
+      ...preparedInstall,
+    }
+    mockDetect.mockResolvedValue([{ ...agent, available: false }])
+    mockInstallInfo.mockResolvedValue({ ...preview, planId: 'retry-plan' }).mockResolvedValueOnce(preview)
+    mockInstall.mockRejectedValueOnce(new Error('download interrupted'))
+    mockInstall.mockImplementationOnce(async () => {
+      mockDetect.mockResolvedValue([{ ...agent, available: true, version: '1.1.0', authStatus: 'auth_required' }])
+      mockInstallInfo.mockResolvedValue({ ...preview, localVersion: '1.1.0', planId: null })
+    })
+    renderPanel()
+
+    fireEvent.click(await screen.findByRole('button', { name: '安装' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('安装失败')
+    expect(screen.getByText('Error: download interrupted')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '添加供应商' })).not.toBeInTheDocument()
+    fireEvent.click(await screen.findByRole('button', { name: '安装' }))
+
+    fireEvent.click(await screen.findByRole('button', { name: '添加供应商' }))
+    const dialog = screen.getByRole('dialog', { name: '添加 Claude Code 供应商' })
+    expect(within(dialog).getByRole('button', { name: '添加并使用' })).toBeInTheDocument()
+    expect(mockInstall).toHaveBeenLastCalledWith('claude', 'retry-plan')
+    expect(mockDetect).toHaveBeenCalledWith(true)
+  })
+
   it('does not resubmit completed batch updates while refreshing their plans', async () => {
     const agents = [
       { id: 'claude', name: 'Claude Code', available: true, capabilities, models: [], version: '1.0.0' },
@@ -757,6 +786,32 @@ describe('ExternalAgentsSettings', () => {
         }),
       }),
     )
+  })
+
+  it.each([
+    { authStatus: 'auth_required', button: '添加并使用', activates: true },
+    { authStatus: 'ok', button: '添加', activates: false },
+  ])('adds the first Claude provider with CLI auth status $authStatus', async ({ authStatus, button, activates }) => {
+    mockDetect.mockResolvedValue([
+      { id: 'claude', name: 'Claude Code', available: true, capabilities, models: [], authStatus },
+    ])
+    const { updateChat } = renderPanel()
+    fireEvent.click(await screen.findByRole('button', { name: '添加供应商' }))
+    const dialog = within(screen.getByRole('dialog', { name: '添加 Claude Code 供应商' }))
+    fireEvent.change(dialog.getByPlaceholderText('例如：我的中转站'), { target: { value: 'First relay' } })
+    fireEvent.change(dialog.getByPlaceholderText('https://example.com/anthropic'), {
+      target: { value: 'https://relay.example/anthropic' },
+    })
+    fireEvent.change(dialog.getByPlaceholderText('sk-…'), { target: { value: 'sk-test' } })
+    fireEvent.click(dialog.getByRole('button', { name: button }))
+
+    expect(updateChat).toHaveBeenCalledTimes(1)
+    const config = updateChat.mock.calls[0][0].externalCliAgents.claude
+    expect(config.providers).toEqual([expect.objectContaining({
+      name: 'First relay',
+      env: expect.arrayContaining([{ key: 'ANTHROPIC_AUTH_TOKEN', value: 'sk-test' }]),
+    })])
+    expect(config.currentProvider).toBe(activates ? config.providers[0].id : undefined)
   })
 
   it('keeps Pi providers independent while allowing one default', async () => {

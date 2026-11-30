@@ -245,6 +245,7 @@ export function CliProviderModal({
   agentId,
   agentName,
   initial,
+  saveLabel,
   onSave,
   onClose,
 }: {
@@ -252,6 +253,7 @@ export function CliProviderModal({
   agentId: string
   agentName: string
   initial?: ExternalCliProvider | null
+  saveLabel?: string
   onSave: (provider: ExternalCliProvider) => void
   onClose: () => void
 }) {
@@ -2215,7 +2217,7 @@ export function CliProviderModal({
             disabled={!name.trim()}
             data-tauri-drag-region="false"
           >
-            {initial ? t.save : t.externalAgentsProviderConfirmAdd}
+            {saveLabel ?? (initial ? t.save : t.externalAgentsProviderConfirmAdd)}
           </Button>
         </div>
       </div>
