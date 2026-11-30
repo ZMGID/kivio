@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { MessageNavigator } from './ChatMessageNavigator'
 import type { MessageNavigatorNode } from './messageNavigator'
@@ -48,6 +48,7 @@ describe('MessageNavigator', () => {
     }))
     const navigate = vi.fn()
     const height = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(110)
+    vi.useFakeTimers()
     try {
       const navigator = (activeNodeId: string) => (
         <MessageNavigator nodes={turns} activeNodeId={activeNodeId} visibleNodeIds={[]} onNavigate={navigate} />
@@ -57,6 +58,7 @@ describe('MessageNavigator', () => {
       expect(screen.queryByRole('button', { name: '第 251 轮：问题 251' })).toBeNull()
       fireEvent.wheel(rail, { deltaY: 250 * 11 })
       fireEvent.scroll(rail)
+      act(() => vi.runOnlyPendingTimers())
       // A new active turn in the transcript must not move the rail out from under the pointer.
       view.rerender(navigator('1'))
       expect(rail.scrollTop).toBe(250 * 11)
@@ -69,6 +71,7 @@ describe('MessageNavigator', () => {
       expect(rail.scrollTop).toBe(2 * 11)
     } finally {
       height.mockRestore()
+      vi.useRealTimers()
     }
   })
 

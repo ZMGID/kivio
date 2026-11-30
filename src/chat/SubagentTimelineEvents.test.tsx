@@ -40,7 +40,7 @@ it('explains missing historical results without claiming the child is running or
     result_preview: 'Async agent launched successfully. agentId: old-child',
   }} />)
   fireEvent.click(screen.getByRole('button', { name: 'Old worker 状态未知' }))
-  expect(receiptDialog().getByText('这条旧记录没有保存后台子代理的结果，无法确认完成状态。')).toBeVisible()
+  expect(receiptDialog().getByText('此记录只有派发回执，子代理的最终状态未知。')).toBeVisible()
   expect(receiptDialog().queryByText(/运行中|已完成|Async agent launched/)).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Old worker 已完成' })).not.toBeInTheDocument()
 })
