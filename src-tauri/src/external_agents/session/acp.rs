@@ -1375,6 +1375,7 @@ fn apply_acp_session_update_ex(
             };
             if emitted_tool_ids.insert(id.clone())
                 || update.get("rawInput").is_some_and(|input| !input.is_null())
+                || update.get("args").is_some_and(|input| !input.is_null())
                 || update
                     .get("rawOutput")
                     .and_then(|output| output.get("metadata"))
@@ -1639,6 +1640,102 @@ fn map_acp_plan_entries(raw: Option<&Value>) -> Vec<Value> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// ACP 工具调用载荷 → Kivio 对话 Todo 快照。
+///
+/// 部分 ACP CLI 不发标准 `sessionUpdate: "plan"`，而是走普通 `tool_call` / `tool_call_update`：
+/// - Antigravity：`name: "update_steps"`, `rawInput.steps`（`{ title, status: pending|in_progress|done|skipped|failed }`）
+/// - OpenCode：`title: "todowrite"`, `rawInput.todos` / `rawOutput.metadata.todos`（`{ id?, content, status }`）
+/// - Grok / 通用 ACP：`name`/`toolName`/`title` 为 `todo_write` / `TodoWrite`，`rawInput.todos`
+pub(crate) fn todo_state_from_acp_tool(
+    input: &Value,
+) -> Option<crate::chat::types::AgentTodoState> {
+    let tool_name = input
+        .get("name")
+        .or_else(|| input.get("toolName"))
+        .or_else(|| input.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase);
+    let args = input
+        .get("rawInput")
+        .filter(|value| !value.is_null())
+        .or_else(|| input.get("args"));
+
+    let (raw_items, id_prefix) = match tool_name.as_deref() {
+        Some("update_steps") => (
+            args.and_then(|value| value.get("steps"))
+                .and_then(Value::as_array)?,
+            "acp-step",
+        ),
+        Some("todowrite" | "todo_write") => (
+            input
+                .pointer("/rawOutput/metadata/todos")
+                .and_then(Value::as_array)
+                .or_else(|| {
+                    args.and_then(|value| value.get("todos"))
+                        .and_then(Value::as_array)
+                })?,
+            "acp-todo",
+        ),
+        _ => (
+            input
+                .pointer("/rawOutput/metadata/todos")
+                .and_then(Value::as_array)?,
+            "acp-todo",
+        ),
+    };
+
+    let mut items = Vec::with_capacity(raw_items.len());
+    let mut seen = HashSet::with_capacity(raw_items.len());
+    for (index, entry) in raw_items.iter().enumerate() {
+        let Some(text) = entry
+            .get("title")
+            .or_else(|| entry.get("content"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        let content = if text.is_empty() {
+            format!("Step {}", index + 1)
+        } else {
+            text.to_string()
+        };
+        let mut id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{id_prefix}-{}", index + 1));
+        if !seen.insert(id.clone()) {
+            id = format!("{id_prefix}-{}", index + 1);
+            seen.insert(id.clone());
+        }
+        let status = match entry.get("status").and_then(Value::as_str) {
+            Some("in_progress") => crate::chat::types::AgentTodoStatus::InProgress,
+            Some("done" | "completed") => crate::chat::types::AgentTodoStatus::Completed,
+            Some("skipped" | "cancelled" | "canceled" | "failed") => {
+                crate::chat::types::AgentTodoStatus::Cancelled
+            }
+            _ => crate::chat::types::AgentTodoStatus::Pending,
+        };
+        items.push(crate::chat::types::AgentTodoItem {
+            id,
+            content,
+            status,
+            ..Default::default()
+        });
+    }
+    if items.is_empty() && !raw_items.is_empty() {
+        return None;
+    }
+    Some(crate::chat::types::AgentTodoState {
+        items,
+        updated_at: chrono::Local::now().timestamp(),
+    })
 }
 
 /// 把一条 ACP `session/update` 映射为事件并维护本轮去重与上下文状态。
@@ -4932,6 +5029,158 @@ mod tests {
         let state = crate::external_agents::session::dsh_jsonrpc::todo_state_from_write(todos)
             .expect("empty plan must clear todo state");
         assert!(state.items.is_empty());
+    }
+
+    #[test]
+    fn antigravity_update_steps_tool_maps_to_todo_state() {
+        let frame = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_1",
+            "name": "update_steps",
+            "title": "Run update_steps",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": {
+                "steps": [
+                    {"title": " Inspect schema ", "status": "done"},
+                    {"title": "Wire ACP todo", "status": "in_progress"},
+                    {"title": "Old attempt", "status": "skipped"},
+                    {"title": "Broken branch", "status": "failed"},
+                    {"title": "  ", "status": "pending"},
+                    null
+                ]
+            }
+        });
+        let state = todo_state_from_acp_tool(&frame).expect("update_steps must map to todo state");
+        assert_eq!(state.items.len(), 5);
+        assert_eq!(state.items[0].id, "acp-step-1");
+        assert_eq!(state.items[0].content, "Inspect schema");
+        assert_eq!(
+            state.items[0].status,
+            crate::chat::types::AgentTodoStatus::Completed
+        );
+        assert_eq!(
+            state.items[1].status,
+            crate::chat::types::AgentTodoStatus::InProgress
+        );
+        assert_eq!(
+            state.items[2].status,
+            crate::chat::types::AgentTodoStatus::Cancelled
+        );
+        assert_eq!(
+            state.items[3].status,
+            crate::chat::types::AgentTodoStatus::Cancelled
+        );
+        assert_eq!(state.items[4].content, "Step 5");
+        assert_eq!(
+            state.items[4].status,
+            crate::chat::types::AgentTodoStatus::Pending
+        );
+
+        let via_args = json!({
+            "toolName": "update_steps",
+            "args": {"steps": [{"title": "Ship", "status": "completed"}]}
+        });
+        let mapped = todo_state_from_acp_tool(&via_args).expect("args fallback must work");
+        assert_eq!(mapped.items.len(), 1);
+        assert_eq!(
+            mapped.items[0].status,
+            crate::chat::types::AgentTodoStatus::Completed
+        );
+
+        let cleared = json!({"name": "update_steps", "rawInput": {"steps": []}});
+        assert!(todo_state_from_acp_tool(&cleared)
+            .expect("empty steps must clear todo state")
+            .items
+            .is_empty());
+
+        assert!(todo_state_from_acp_tool(&json!({
+            "name": "update_steps",
+            "rawInput": {"steps": [null]}
+        }))
+        .is_none());
+        assert!(todo_state_from_acp_tool(&json!({
+            "name": "run_command",
+            "rawInput": {"steps": [{"title": "Nope", "status": "pending"}]}
+        }))
+        .is_none());
+    }
+
+    #[test]
+    fn opencode_and_grok_acp_todo_tools_map_to_todo_state() {
+        // OpenCode `tool_call` carries `title: "todowrite"` + `rawInput.todos`, and its
+        // `tool_call_update` appends `rawOutput.metadata.todos` (authoritative final list).
+        let opencode = json!({
+            "sessionUpdate": "tool_call",
+            "title": "todowrite",
+            "kind": "other",
+            "rawInput": {
+                "todos": [
+                    {"id": "1", "content": "Stale input", "status": "pending"}
+                ]
+            },
+            "rawOutput": {
+                "metadata": {
+                    "todos": [
+                        {"id": "1", "content": "Inspect ACP", "status": "completed", "priority": "high"},
+                        {"id": "2", "content": "Wire todowrite", "status": "in_progress", "priority": "medium"},
+                        {"id": "3", "content": "Old step", "status": "cancelled", "priority": "low"}
+                    ]
+                }
+            }
+        });
+        let state = todo_state_from_acp_tool(&opencode).expect("opencode todowrite must map");
+        assert_eq!(state.items.len(), 3);
+        assert_eq!(state.items[0].id, "1");
+        assert_eq!(state.items[0].content, "Inspect ACP");
+        assert_eq!(
+            state.items[0].status,
+            crate::chat::types::AgentTodoStatus::Completed
+        );
+        assert_eq!(
+            state.items[1].status,
+            crate::chat::types::AgentTodoStatus::InProgress
+        );
+        assert_eq!(
+            state.items[2].status,
+            crate::chat::types::AgentTodoStatus::Cancelled
+        );
+
+        // OpenCode late `completed` frame where `title` was replaced by `"2 todos"`.
+        let opencode_late = json!({
+            "sessionUpdate": "tool_call_update",
+            "title": "2 todos",
+            "rawOutput": {
+                "metadata": {
+                    "todos": [
+                        {"content": "Verify", "status": "pending"}
+                    ]
+                }
+            }
+        });
+        let late = todo_state_from_acp_tool(&opencode_late).expect("metadata.todos must map");
+        assert_eq!(late.items[0].id, "acp-todo-1");
+        assert_eq!(late.items[0].content, "Verify");
+
+        // Grok / generic ACP `todo_write` / `TodoWrite` tool call.
+        let grok = json!({
+            "sessionUpdate": "tool_call",
+            "name": "todo_write",
+            "title": "TodoWrite",
+            "rawInput": {
+                "todos": [
+                    {"content": "Step one", "status": "completed"},
+                    {"content": "Step two", "status": "pending"}
+                ]
+            }
+        });
+        let grok_state = todo_state_from_acp_tool(&grok).expect("grok todo_write must map");
+        assert_eq!(grok_state.items.len(), 2);
+        assert_eq!(grok_state.items[0].content, "Step one");
+        assert_eq!(
+            grok_state.items[1].status,
+            crate::chat::types::AgentTodoStatus::Pending
+        );
     }
 
     /// grok 上游 503 时的静默重试必须变成一行可见状态。样本取自本机 grok 1.0.3

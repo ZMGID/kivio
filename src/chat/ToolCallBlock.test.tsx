@@ -1458,6 +1458,99 @@ describe('ToolCallBlock', () => {
     expect(within(button).getByText('0/2')).toBeInTheDocument()
   })
 
+  it('renders antigravity update_steps as the shared todo card while running and after completion', () => {
+    const frame = {
+      sessionUpdate: 'tool_call',
+      name: 'update_steps',
+      title: 'Run update_steps',
+      kind: 'other',
+      rawInput: {
+        steps: [
+          { title: 'Inspect adapter', status: 'done' },
+          { title: 'Wire todo bar', status: 'in_progress' },
+          { title: 'Skip old path', status: 'skipped' },
+        ],
+      },
+    }
+    const { rerender } = render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'Run update_steps',
+          source: 'external_cli',
+          status: 'running',
+          arguments: JSON.stringify(frame),
+          structured_content: frame,
+        })}
+      />,
+    )
+    let button = screen.getByRole('button')
+    expect(within(button).getByText('Update todos')).toBeInTheDocument()
+    expect(within(button).getByText('1/2')).toBeInTheDocument()
+
+    rerender(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'Run update_steps',
+          source: 'external_cli',
+          status: 'success',
+          arguments: JSON.stringify(frame),
+          structured_content: {
+            ...frame,
+            todoState: {
+              items: [
+                { id: 'acp-step-1', content: 'Inspect adapter', status: 'completed' },
+                { id: 'acp-step-2', content: 'Wire todo bar', status: 'completed' },
+                { id: 'acp-step-3', content: 'Skip old path', status: 'cancelled' },
+              ],
+              updated_at: 2,
+            },
+          },
+        })}
+      />,
+    )
+    button = screen.getByRole('button')
+    expect(within(button).getByText('Update todos')).toBeInTheDocument()
+    expect(within(button).getByText('2/2')).toBeInTheDocument()
+  })
+
+  it('renders opencode todowrite with late title replacement as the shared todo card', () => {
+    render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: '1 todos',
+          source: 'external_cli',
+          status: 'success',
+          arguments: JSON.stringify({
+            sessionUpdate: 'tool_call_update',
+            title: '1 todos',
+            rawOutput: {
+              metadata: {
+                todos: [
+                  { id: '1', content: 'Inspect ACP', status: 'completed' },
+                  { id: '2', content: 'Wire todowrite', status: 'in_progress' },
+                ],
+              },
+            },
+          }),
+          structured_content: {
+            sessionUpdate: 'tool_call_update',
+            title: '1 todos',
+            todoState: {
+              items: [
+                { id: '1', content: 'Inspect ACP', status: 'completed' },
+                { id: '2', content: 'Wire todowrite', status: 'in_progress' },
+              ],
+              updated_at: 3,
+            },
+          },
+        })}
+      />,
+    )
+    const button = screen.getByRole('button')
+    expect(within(button).getByText('Update todos')).toBeInTheDocument()
+    expect(within(button).getByText('1/2')).toBeInTheDocument()
+  })
+
   it('keeps MCP tool names verbatim (normalization must not lowercase the display name)', () => {
     // 归一化只用于 switch 匹配。MCP 工具名的大小写有意义，把它小写化会改坏显示。
     render(

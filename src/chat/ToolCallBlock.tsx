@@ -247,6 +247,7 @@ function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?
     case 'schedule_delete':
       return Clock
   }
+  if (structuredTodoState(toolCall)) return ListChecks
 }
 
 function isKivioServerToolName(name: unknown): boolean {
@@ -295,16 +296,26 @@ function normalizeTodoItem(value: unknown): AgentTodoItem | null {
   const item = objectValue(value)
   if (!item) return null
   const id = typeof item.id === 'string' ? item.id.trim() : ''
-  const content = typeof item.content === 'string' ? item.content.trim() : ''
-  const status = typeof item.status === 'string' ? item.status : ''
+  const content = typeof item.content === 'string'
+    ? item.content.trim()
+    : typeof item.title === 'string'
+      ? item.title.trim()
+      : ''
+  const rawStatus = typeof item.status === 'string' ? item.status : ''
   if (!id && !content) return null
+  const status: AgentTodoStatus =
+    rawStatus === 'completed' || rawStatus === 'done'
+      ? 'completed'
+      : rawStatus === 'in_progress'
+        ? 'in_progress'
+        : rawStatus === 'cancelled' || rawStatus === 'canceled' || rawStatus === 'skipped' || rawStatus === 'failed'
+          ? 'cancelled'
+          : 'pending'
   return {
     // dsh 的 todo_write 没有 id，官方用 content 当身份。
     id: id || content,
     content,
-    status: (status === 'completed' || status === 'in_progress' || status === 'pending' || status === 'cancelled'
-      ? status
-      : 'pending') as AgentTodoStatus,
+    status,
   }
 }
 
@@ -1187,7 +1198,7 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'todo_write': {
         // 清单被清空（全部完成）时结构化快照是空表，计数改看本次写入的参数。
         const snapshot = structuredTodoState(toolCall)?.items
-        const counts = formatTodoCounts(snapshot?.length ? snapshot : normalizeTodoItems(args?.todos))
+        const counts = formatTodoCounts(snapshot?.length ? snapshot : normalizeTodoItems(args?.todos ?? args?.steps))
         return counts || compactText(firstString(args?.objective, args?.content), 140)
       }
       case 'taskcreate': {
@@ -1216,7 +1227,7 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'mixer_generate_image':
         return compactText(firstString(args?.prompt), 140)
       default:
-        return ''
+        return formatTodoCounts(structuredTodoState(toolCall)?.items)
     }
   })()
   return primary || (isAcpToolCall(toolCall) ? '' : getArgumentPreview(t, toolCall))
@@ -1245,7 +1256,7 @@ function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
     }
   }
   if (rawName === 'todo_write') {
-    const todos = normalizeTodoItems(args?.todos)
+    const todos = normalizeTodoItems(args?.todos ?? args?.steps)
     const counts = formatTodoCounts(todos)
     return counts
       ? fill(t.toolCardTodoList, 'counts', counts)

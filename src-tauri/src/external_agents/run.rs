@@ -5058,6 +5058,17 @@ fn apply_unified_event(
                         } else {
                             emit_chat_tool_record(app, run_id, record);
                         }
+                    } else if let Some(next) = (!is_error)
+                        .then(|| {
+                            record.structured_content.as_ref().and_then(
+                                crate::external_agents::session::acp::todo_state_from_acp_tool,
+                            )
+                        })
+                        .flatten()
+                    {
+                        *todo_state = next.clone();
+                        publish_todo_state(app, run_id, record, todo_state);
+                        persist_todo_snapshot(app, conversation_id, next);
                     } else {
                         emit_chat_tool_record(app, run_id, record);
                     }
@@ -5302,24 +5313,7 @@ fn apply_unified_event(
                     },
                 );
             }
-            let app = app.clone();
-            let conversation_id = conversation_id.to_string();
-            tauri::async_runtime::spawn(async move {
-                match crate::chat::repository::repository(&app)
-                    .update_todo(&app, &conversation_id, state)
-                    .await
-                {
-                    Ok(persisted) => crate::chat::todo::emit_chat_todo_state(
-                        &app,
-                        &conversation_id,
-                        persisted.revision,
-                        &persisted.agent_todo_state,
-                    ),
-                    Err(err) => {
-                        eprintln!("[external-agent] persist dsh todo failed: {err}");
-                    }
-                }
-            });
+            persist_todo_snapshot(app, conversation_id, state);
         }
         _ => {}
     }
@@ -5391,7 +5385,7 @@ fn update_existing_acp_tool(
         .and_then(serde_json::Value::as_object_mut)
     {
         let mut changed = false;
-        for key in ["rawInput", "name", "toolName", "kind"] {
+        for key in ["rawInput", "args", "name", "toolName", "kind"] {
             if let Some(value) = input.get(key).filter(|value| !value.is_null()) {
                 payload.insert(key.to_string(), value.clone());
                 changed = true;
@@ -5900,7 +5894,7 @@ fn find_dsh_subagent_record<'a>(
     None
 }
 
-/// 立刻把对话 Todo 条和工具卡接到同一份快照上（DSH 整表 / Claude 补丁共用）。
+/// 立刻把对话 Todo 条和工具卡接到同一份快照上（DSH / ACP 整表、Claude 补丁共用）。
 fn publish_todo_state(
     app: &AppHandle,
     run_id: &str,
@@ -5914,6 +5908,11 @@ fn publish_todo_state(
             todo_state: state.into(),
         },
     );
+    attach_todo_state(record, state);
+    emit_chat_tool_record(app, run_id, record);
+}
+
+fn attach_todo_state(record: &mut ToolCallRecord, state: &AgentTodoState) {
     let mut payload = record
         .structured_content
         .clone()
@@ -5925,7 +5924,27 @@ fn publish_todo_state(
         }
     }
     record.structured_content = Some(payload);
-    emit_chat_tool_record(app, run_id, record);
+}
+
+fn persist_todo_snapshot(app: &AppHandle, conversation_id: &str, state: AgentTodoState) {
+    let app = app.clone();
+    let conversation_id = conversation_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        match crate::chat::repository::repository(&app)
+            .update_todo(&app, &conversation_id, state)
+            .await
+        {
+            Ok(persisted) => crate::chat::todo::emit_chat_todo_state(
+                &app,
+                &conversation_id,
+                persisted.revision,
+                &persisted.agent_todo_state,
+            ),
+            Err(err) => {
+                eprintln!("[external-agent] persist todo failed: {err}");
+            }
+        }
+    });
 }
 
 /// Claude Code 的 Task / 旧 TodoWrite 成功之后，在对话锁里补丁列表再发协议事件。
@@ -6558,6 +6577,111 @@ mod tests {
             false,
         );
         assert_eq!(record.structured_content, Some(reference));
+    }
+
+    #[test]
+    fn antigravity_update_steps_attaches_restorable_todo_state() {
+        let mut record = render_test_record(
+            "Run update_steps",
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "name": "update_steps",
+                "title": "Run update_steps",
+                "kind": "other",
+                "rawInput": {
+                    "steps": [
+                        {"title": "Read protocol", "status": "in_progress"},
+                        {"title": "Wire adapter", "status": "pending"}
+                    ]
+                }
+            }),
+        );
+        assert!(update_existing_acp_tool(
+            &mut record,
+            "Run update_steps",
+            &serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "name": "update_steps",
+                "title": "Run update_steps",
+                "rawInput": {
+                    "steps": [
+                        {"title": "Read protocol", "status": "done"},
+                        {"title": "Wire adapter", "status": "in_progress"}
+                    ]
+                }
+            })
+        ));
+        apply_external_tool_result(&mut record, "Run update_steps", false, 100);
+        let state = record
+            .structured_content
+            .as_ref()
+            .and_then(crate::external_agents::session::acp::todo_state_from_acp_tool)
+            .expect("update_steps record must map to todo state");
+        attach_todo_state(&mut record, &state);
+        let restored = crate::chat::todo::latest_recorded_state(&[record])
+            .expect("history restore must read todoState from update_steps card");
+        assert_eq!(restored.items.len(), 2);
+        assert_eq!(restored.items[0].content, "Read protocol");
+        assert_eq!(
+            restored.items[0].status,
+            crate::chat::types::AgentTodoStatus::Completed
+        );
+        assert_eq!(restored.items[1].content, "Wire adapter");
+        assert_eq!(
+            restored.items[1].status,
+            crate::chat::types::AgentTodoStatus::InProgress
+        );
+    }
+
+    #[test]
+    fn opencode_todowrite_merges_metadata_todos_and_restores_state() {
+        let mut record = render_test_record(
+            "todowrite",
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "title": "todowrite",
+                "kind": "other",
+                "rawInput": {
+                    "todos": [{"id": "1", "content": "Inspect", "status": "in_progress"}]
+                }
+            }),
+        );
+        assert!(update_existing_acp_tool(
+            &mut record,
+            "1 todos",
+            &serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "title": "1 todos",
+                "rawOutput": {
+                    "metadata": {
+                        "todos": [
+                            {"id": "1", "content": "Inspect", "status": "completed"},
+                            {"id": "2", "content": "Ship", "status": "in_progress"}
+                        ]
+                    }
+                }
+            })
+        ));
+        apply_external_tool_result(&mut record, "[]", false, 100);
+        let state = record
+            .structured_content
+            .as_ref()
+            .and_then(crate::external_agents::session::acp::todo_state_from_acp_tool)
+            .expect("opencode todowrite must map to todo state");
+        attach_todo_state(&mut record, &state);
+        let restored = crate::chat::todo::latest_recorded_state(&[record])
+            .expect("history restore must read todoState from opencode todowrite card");
+        assert_eq!(restored.items.len(), 2);
+        assert_eq!(restored.items[0].id, "1");
+        assert_eq!(
+            restored.items[0].status,
+            crate::chat::types::AgentTodoStatus::Completed
+        );
+        assert_eq!(restored.items[1].content, "Ship");
+        assert_eq!(
+            restored.items[1].status,
+            crate::chat::types::AgentTodoStatus::InProgress
+        );
     }
 
     #[test]

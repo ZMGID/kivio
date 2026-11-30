@@ -2992,6 +2992,7 @@ pub(crate) fn todo_state_from_write(data: &Value) -> Option<crate::chat::types::
             Some("in_progress") => crate::chat::types::AgentTodoStatus::InProgress,
             Some("completed") => crate::chat::types::AgentTodoStatus::Completed,
             Some("pending") => crate::chat::types::AgentTodoStatus::Pending,
+            Some("cancelled") => crate::chat::types::AgentTodoStatus::Cancelled,
             _ => continue,
         };
         items.push(crate::chat::types::AgentTodoItem {

@@ -22,6 +22,7 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   webfetch: 'web_fetch',
   websearch: 'web_search',
   todowrite: 'todo_write',
+  updatesteps: 'todo_write',
   multiedit: 'edit',
   notebookedit: 'edit',
   askuserquestion: 'ask_user',

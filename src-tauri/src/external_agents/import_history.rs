@@ -937,14 +937,21 @@ pub fn parse_acp_updates(updates: &[Value]) -> Vec<ImportedMessage> {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "{}".to_string());
                 pending.push_tool(id, name, arguments);
-                if let (Some(record), Some(kind)) = (
-                    pending.tool_calls.last_mut(),
-                    update.get("kind").and_then(Value::as_str),
-                ) {
-                    record.structured_content = Some(serde_json::json!({
-                        "sessionUpdate": "tool_call",
-                        "kind": kind,
-                    }));
+                if let Some(record) = pending.tool_calls.last_mut() {
+                    let mut meta = serde_json::Map::new();
+                    if let Some(kind) = update.get("kind").and_then(Value::as_str) {
+                        meta.insert("kind".into(), Value::String(kind.to_string()));
+                    }
+                    if let Some(name) = update.get("name").and_then(Value::as_str) {
+                        meta.insert("name".into(), Value::String(name.to_string()));
+                    }
+                    if let Some(tool_name) = update.get("toolName").and_then(Value::as_str) {
+                        meta.insert("toolName".into(), Value::String(tool_name.to_string()));
+                    }
+                    if !meta.is_empty() {
+                        meta.insert("sessionUpdate".into(), Value::String("tool_call".into()));
+                        record.structured_content = Some(Value::Object(meta));
+                    }
                 }
                 apply_acp_tool_status(&mut pending, &mut out, update);
             }
