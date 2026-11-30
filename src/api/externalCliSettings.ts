@@ -3,6 +3,22 @@ import { invoke } from '@tauri-apps/api/core'
 import type { ProviderCapabilities } from '../generated/chatProtocol'
 import { isTauriRuntime } from './tauri'
 
+export interface AgentRuntimeConfig {
+  kind: 'builtin' | 'chat' | 'external'
+  externalAgentId?: string | null
+  external_agent_id?: string | null
+  externalModel?: string | null
+  external_model?: string | null
+  externalReasoning?: string | null
+  external_reasoning?: string | null
+  externalServiceTier?: string | null
+  external_service_tier?: string | null
+  externalSandbox?: string | null
+  external_sandbox?: string | null
+  externalAgentPreset?: string | null
+  external_agent_preset?: string | null
+}
+
 export interface NativeProviderSummary {
   id: string
   name: string
@@ -311,17 +327,18 @@ export const externalCliSettingsApi = {
     return request
   },
 
-  async detectExternalAgentModels(agentId: string, conversationId?: string | null, force = false, onSnapshot?: (result: ExternalAgentModels) => void): Promise<ExternalAgentModels> {
+  async detectExternalAgentModels(agentId: string, target?: string | { projectId: string } | null, force = false, onSnapshot?: (result: ExternalAgentModels) => void): Promise<ExternalAgentModels> {
     if (!isTauriRuntime()) {
       return { models: [], reasoningOptions: [], reasoningByModel: {}, source: 'probed' }
     }
-    const key = JSON.stringify([agentId, conversationId ?? null, force])
+    const scope = target && typeof target === 'object' ? { projectId: target.projectId } : { conversationId: target ?? null }
+    const key = JSON.stringify([agentId, scope, force])
     let pending = pendingModelProbes.get(key)
     if (!pending) {
       let snapshotRead: Promise<ExternalAgentModels> | undefined
       const request: PendingModelProbe = {
         readSnapshot: () => snapshotRead ??= invoke<Partial<ExternalAgentModels>>(
-          'chat_detect_external_agent_models', { agentId, conversationId, force, snapshotOnly: true },
+          'chat_detect_external_agent_models', { agentId, ...scope, force, snapshotOnly: true },
         ).then(modelResult),
         result: Promise.resolve().then(async () => {
           if (snapshotRead) {
@@ -329,7 +346,7 @@ export const externalCliSettingsApi = {
             if (saved && !saved.refreshing) return saved
           }
           return modelResult(await invoke<Partial<ExternalAgentModels>>(
-            'chat_detect_external_agent_models', { agentId, conversationId, force },
+            'chat_detect_external_agent_models', { agentId, ...scope, force },
           ))
         }).finally(() => {
           if (pendingModelProbes.get(key) === request) pendingModelProbes.delete(key)

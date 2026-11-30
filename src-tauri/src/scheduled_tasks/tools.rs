@@ -19,6 +19,7 @@ use super::types::{
 use super::{emit_changed, now_secs, service, start_run, TASK_NOT_BOUND};
 
 pub const TOOL_NAME: &str = "schedule";
+pub(crate) const CLI_INSTRUCTIONS: &str = "For a user's request to schedule future or recurring work in this chat, use Kivio-server's tool_search with query `schedule`, then tool_call with name `schedule` and arguments containing action `create`, the timing and a self-contained prompt. For a daily request without a time, omit time to use 09:00 local. When asked only to schedule, leave the work for the scheduled turn. Confirm creation and the next local run time from the tool result. Read-only, delegated and scheduled turns may only list tasks.";
 
 /// Appends the tools unless this conversation is itself running a scheduled
 /// prompt (a scheduled turn must not reschedule itself).
@@ -37,7 +38,7 @@ fn schedule_schema() -> Value {
             "kind": { "type": "string", "enum": ["once", "interval", "daily", "weekly", "monthly", "yearly", "cron","webhook"],"description":"A webhook-only task has no timer. Use kivio_schedule_webhook to enable its POST URL." },
             "at": { "type": "string", "description": "once: local date-time `YYYY-MM-DD HH:MM`." },
             "minutes": { "type": "integer", "minimum": 1, "description": "interval: every N minutes." },
-            "time": { "type": "string", "description": "daily/weekly/monthly/yearly: local time `HH:MM`." },
+            "time": { "type": "string", "description": "daily/weekly/monthly/yearly: local time `HH:MM`. Daily defaults to 09:00 when omitted." },
             "weekdays": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 6 }, "description": "weekly: 0=Sunday … 6=Saturday." },
             "days": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 31 }, "description": "monthly: days of month; months without that day are skipped." },
             "month": { "type": "integer", "minimum": 1, "maximum": 12, "description": "yearly: month." },
@@ -51,7 +52,7 @@ fn schedule_schema() -> Value {
 pub fn tool_definition() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__schedule".into(), name: TOOL_NAME.into(),
-        description: "Manage 定时任务: prompts sent into THIS conversation later. Default for reminders and recurring requests; use automation for explicit workflows. create needs a self-contained prompt and schedule or delay_minutes. list shows next run times; report them to the user. update/delete/run_now need id. update patches fields, enabled=false pauses. run_now queues one run without changing the schedule. delete removes run history.".into(),
+        description: "Schedule future or recurring work and reminders (定时任务) in this conversation. create saves a self-contained prompt and schedule or delay_minutes. When asked only to schedule, leave the work for the scheduled turn and report the returned nextRunAt. list shows this conversation's tasks. update/delete/run_now need id. update patches fields, enabled=false pauses. run_now queues one run without changing the schedule. delete removes run history.".into(),
         source: "native".into(), server_id: None, server_name: Some("Kivio".into()),
         input_schema: json!({
             "type":"object", "properties": {
@@ -326,7 +327,10 @@ fn rule_from_args(args: ScheduleArgs) -> Result<ScheduleRule, String> {
             anchor_at: None,
         }),
         "daily" => {
-            let (hour, minute) = parse_time(args.time.as_deref())?;
+            let (hour, minute) = match args.time {
+                Some(ref time) => parse_time(Some(time))?,
+                None => (9, 0),
+            };
             Ok(ScheduleRule::Daily { hour, minute })
         }
         "weekly" => {
@@ -373,7 +377,7 @@ fn parse_time(time: Option<&str>) -> Result<(u8, u8), String> {
 fn format_local(timestamp: Option<i64>) -> Value {
     timestamp
         .and_then(|ts| Local.timestamp_opt(ts, 0).single())
-        .map(|time| Value::String(time.format("%Y-%m-%d %H:%M (%a)").to_string()))
+        .map(|time| Value::String(time.format("%Y-%m-%d %H:%M %:z (%a)").to_string()))
         .unwrap_or(Value::Null)
 }
 
@@ -513,6 +517,30 @@ mod tests {
             call("caller", false, json!({ "action": "list" })).unwrap()["tasks"][0]["id"],
             other_task_id
         );
+    }
+
+    #[test]
+    fn daily_request_creates_a_local_schedule_without_starting_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path(), true);
+        let app = app.handle();
+        let created = call_mcp(app, "caller", false, json!({
+            "action": "create", "name": "每日简报", "prompt": "收集当天的 AI 新闻",
+            "schedule": { "kind": "daily" }
+        })).unwrap();
+        let receipt = &created["created"];
+        let svc = service(app);
+        let task = svc.get(receipt["id"].as_str().unwrap()).unwrap();
+        assert_eq!(task.conversation_id, "caller");
+        assert_eq!(task.schedule, ScheduleRule::Daily { hour: 9, minute: 0 });
+        assert!(svc.runs(&task.id).unwrap().is_empty());
+        let next = Local.timestamp_opt(task.next_run_at.unwrap(), 0).single().unwrap();
+        assert_eq!(receipt["nextRunAt"], next.format("%Y-%m-%d 09:00 %:z (%a)").to_string());
+
+        let updated = call_mcp(app, "caller", false, json!({
+            "action": "update", "id": task.id, "schedule": { "kind": "daily", "time": "17:45" }
+        })).unwrap();
+        assert_eq!(updated["updated"]["schedule"], json!({"kind":"daily","hour":17,"minute":45}));
     }
 
     #[test]

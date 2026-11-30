@@ -63,7 +63,6 @@ it.each([
   ['tool_search', { query: 'project catalog' }, 'Find Kivio tools', 'project catalog'],
   ['kivio_thread_queue', { action: 'reorder' }, 'Reorder queued messages', ''],
   ['kivio_project_clone', { url: 'https://example.com/repo' }, 'Clone project', 'https://example.com/repo'],
-  ['schedule', { action: 'run_now', name: 'Weekly report' }, 'Run scheduled task', 'Weekly report'],
   ['kivio_workflow_stop', {}, 'Stop workflow', ''],
   ['pull_request_review', { url: 'https://example.com/pull/1' }, 'Review pull request', 'https://example.com/pull/1'],
   ['device_screenshot', {}, 'Screenshot device', ''],
@@ -736,8 +735,8 @@ describe('ToolCallBlock', () => {
   it.each([
     ['automation', 'get', 'Get automation'],
     ['automation_get', undefined, 'Get automation'],
-    ['schedule', 'update', '更新定时任务'],
-    ['schedule_update', undefined, '更新定时任务'],
+    ['schedule', 'update', '更新定时任务 · 调用已结束'],
+    ['schedule_update', undefined, '更新定时任务 · 调用已结束'],
   ])('renders %s action %s with its label and target', (toolName, action, label) => {
     render(<ToolCallBlock toolCall={buildToolCall({ toolName, source: 'native', arguments: { action, id: 'task-17' } })} />)
     expect(screen.getByText(label)).toBeInTheDocument()

@@ -624,6 +624,7 @@ pub async fn save_task(
     let valid = validate_input(&input, now)?;
     let conversation_id = match &input.target {
         TaskTarget::NewConversation {
+            agent_runtime,
             provider_id,
             model,
             project_id,
@@ -647,15 +648,48 @@ pub async fn save_task(
             {
                 return Err("思考等级无效".into());
             }
-            create_task_conversation(
+            use crate::chat::commands::catalog::{
+                create_chat_conversation_configured, ConversationLaunch,
+            };
+            use crate::chat::types::{AgentRuntimeConfig, AgentRuntimeKind};
+            let runtime = agent_runtime
+                .clone()
+                .or_else(|| provider_id.as_ref().map(|_| AgentRuntimeConfig::default()));
+            if let Some(runtime) = runtime
+                .as_ref()
+                .filter(|r| r.kind == AgentRuntimeKind::External)
+            {
+                if provider_id.is_some() || thinking_level.is_some() {
+                    return Err("外部 CLI 的模型和思考等级应在代理配置中指定".into());
+                }
+                let id = runtime.external_agent_id.as_deref().unwrap_or_default();
+                let def = crate::external_agents::registry::get_agent_def(id)
+                    .ok_or_else(|| format!("未知外部 CLI：{id}"))?;
+                if !crate::external_agents::spawn::external_agent_available(def, false).await {
+                    return Err(format!("{} 已停用、未安装或不可用", def.name));
+                }
+            }
+            create_chat_conversation_configured(
                 app,
-                &valid.name,
+                app.state::<crate::state::AppState>().inner(),
                 provider_id,
                 model,
+                None,
                 clean(project_id),
-                thinking_level,
+                None,
+                None,
+                false,
+                Some(ConversationLaunch {
+                    id: format!("conv_{}", Uuid::new_v4()),
+                    title: valid.name.clone(),
+                    runtime,
+                    thinking_level,
+                    cwd: None,
+                    worktree: None,
+                }),
             )
             .await?
+            .id
         }
         TaskTarget::Conversation { conversation_id } => {
             let conversation_id = conversation_id.trim().to_string();
@@ -773,6 +807,7 @@ pub fn start_run(
         let outcome = execute(&app, &task, &run.id, receiver).await;
         let (status, error, disable) = match outcome {
             Ok(QueuedSendOutcome::Sent { .. }) => (RunStatus::Succeeded, None, false),
+            Ok(QueuedSendOutcome::Interrupted) => (RunStatus::Interrupted, None, false),
             Ok(QueuedSendOutcome::Cancelled) => {
                 (RunStatus::Skipped, Some(CANCELLED_REASON.into()), false)
             }
@@ -822,44 +857,6 @@ async fn execute(
         disable: crate::chat::storage::load_conversation(app, &task.conversation_id).is_err(),
         message,
     })
-}
-
-/// Creates the conversation a new task is bound to, named after the task.
-async fn create_task_conversation(
-    app: &AppHandle,
-    name: &str,
-    provider_id: Option<String>,
-    model: Option<String>,
-    project_id: Option<String>,
-    thinking_level: Option<String>,
-) -> Result<String, String> {
-    let state = app.state::<crate::state::AppState>();
-    let pinned_model = provider_id.is_some() && model.is_some();
-    let conversation = crate::chat::commands::catalog::create_chat_conversation_internal(
-        app,
-        state.inner(),
-        provider_id,
-        model,
-        None,
-        project_id,
-        None,
-        None,
-        false,
-    )
-    .await?;
-    let title = name.to_string();
-    crate::chat::repository::repository(app)
-        .mutate(app, &conversation.id, move |latest| {
-            latest.title = title;
-            latest.thinking_level = thinking_level;
-            if pinned_model {
-                latest.agent_runtime = crate::chat::types::AgentRuntimeConfig::default();
-            }
-            Ok(())
-        })
-        .await
-        .map_err(crate::chat::repository::repository_error)?;
-    Ok(conversation.id)
 }
 
 #[cfg(test)]
@@ -1034,11 +1031,21 @@ mod tests {
     }
 
     #[test]
+    fn user_authored_schedules_keep_path_and_cli_prompts() {
+        let mut draft = input(ScheduleRule::Webhook);
+        for prompt in ["/var/log/app.log 里今天有哪些错误？", "请执行 /review"] {
+            draft.prompt = prompt.into();
+            assert_eq!(validate_input(&draft, 1_000).unwrap().prompt, prompt);
+        }
+    }
+
+    #[test]
     fn service_only_saves_tasks_bound_to_a_conversation() {
         let dir = tempfile::tempdir().unwrap();
         let svc = service_in(dir.path());
         let mut unresolved = input(ScheduleRule::Daily { hour: 9, minute: 0 });
         unresolved.target = TaskTarget::NewConversation {
+            agent_runtime: None,
             provider_id: None,
             model: None,
             project_id: None,

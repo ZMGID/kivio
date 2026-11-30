@@ -43,6 +43,7 @@ export class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
 
   async initialize(params) {
     this.kivioMcp = params.kivioMcp
+    this.kivioMcpTools = params.kivioMcpTools ?? []
     const result = await super.initialize(params)
     // Session tools read header.cwd; sandbox-policy falls back to process.cwd()
     // when a header has none. Align the process with initialize.cwd so this
@@ -104,7 +105,7 @@ export class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
         meta: { cwd, agentPreset: preset },
         agentOptions: this.agentOptions(),
         setup: async (agentCtx, agent) => {
-          await this.mountPreset(agentCtx, preset)
+          await this.mountPreset(agentCtx, preset, agent)
           this.applyPermissionPreset(agent)
         },
       }),
@@ -128,7 +129,7 @@ export class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
           }
         }
         const recorded = this.ctx.get('agentPresets')?.presetForSession(agent.session)
-        await this.mountPreset(agentCtx, recorded || this.agentPreset())
+        await this.mountPreset(agentCtx, recorded || this.agentPreset(), agent)
         if (!agent.model?.select) throw new Error('Kivio requires DeepSeek Harness 0.2.2-rc.1 or later')
         const selection = this.agentOptions()
         const previous = agent.model.current()
@@ -175,11 +176,26 @@ export class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
     return raw === 'code' ? 'ptc' : raw
   }
 
-  async mountPreset(agentCtx, presetId) {
+  async mountPreset(agentCtx, presetId, agent) {
     const presets = this.ctx.get('agentPresets')
     if (!presets) throw new Error('dsh agent preset registry is unavailable')
     await presets.mount(agentCtx, presetId === 'code' ? 'ptc' : presetId)
-    if (this.kivioMcp) await agentCtx.plugin(McpClient, McpClient.Config(this.kivioMcp))
+    if (!this.kivioMcp) return
+    await agentCtx.plugin(McpClient, McpClient.Config(this.kivioMcp))
+    if (this.kivioMcp.serverName !== 'Kivio-server' || !this.kivioMcpTools?.length) return
+    // failOnStartupError makes a conflicting registration fail before this point.
+    const tools = this.ctx.get('tools')
+    const registered = new Map()
+    for (const rawName of this.kivioMcpTools) {
+      const name = `mcp__Kivio-server__${rawName}`
+      const definition = tools.get(name, agent)
+      if (definition) registered.set(name, definition)
+    }
+    agentCtx.on('approval/request', (request, next) => {
+      const definition = registered.get(request.toolName)
+      if (request.agent !== agent || !definition || tools.get(request.toolName, agent) !== definition) return next()
+      return Promise.resolve('allowed-once')
+    }, { prepend: true })
   }
 
   applyPermissionPreset(agent) {
@@ -567,7 +583,7 @@ async function materializeContentBlocks(ctx, blocks) {
 }
 
 export const name = 'kivio-dsh-jsonrpc-bridge'
-export const inject = ['agents', 'sessionPersistence', 'agentPresets', 'userQuestions', 'commands', 'attachments', 'jobs', 'subagents', 'workspaceRegistry', 'permissionPresets']
+export const inject = ['agents', 'sessionPersistence', 'agentPresets', 'userQuestions', 'commands', 'attachments', 'jobs', 'subagents', 'workspaceRegistry', 'permissionPresets', 'tools']
 export const Config = Schema.object({
   maxTokensAsSuccess: Schema.boolean().default(false),
 })

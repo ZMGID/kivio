@@ -62,6 +62,10 @@ pub(crate) struct ProbeRequest {
     /// Writes models-result.json instead of creating a chat turn.
     #[serde(default)]
     pub(crate) probe_models: bool,
+    #[serde(default)]
+    pub(crate) project_id: Option<String>,
+    #[serde(default)]
+    pub(crate) snapshot_only: bool,
     /// Invoke chat_send_message in a real WebView, including its IPC wrapper and send reservation.
     #[serde(default)]
     pub(crate) send_through_ipc: bool,
@@ -300,8 +304,9 @@ pub async fn run_probe_watcher(app: AppHandle) {
                 app.state::<AppState>(),
                 req.external_agent_id.clone().unwrap_or_default(),
                 req.conversation_id.clone(),
+                req.project_id.clone(),
                 Some(true),
-                Some(false),
+                Some(req.snapshot_only),
             )
             .await;
             let value = match result {

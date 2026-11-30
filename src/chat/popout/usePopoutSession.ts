@@ -1,4 +1,5 @@
 import { createChatHistoryReader } from '../chatHistoryReader'
+import { DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
 import { mergeConversationMetadata } from '../conversationHistoryWindow'
 import { readingWindowAnchor } from '../chatReadingPosition'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
@@ -48,7 +49,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   const [historyError, setHistoryError] = useState<string | null>(null)
   const [focusMessageId, setFocusMessageId] = useState<string | null>(null)
   const [hookWarning, setHookWarning] = useState<ChatHookPayload | null>(null)
-  const [approvalPolicy, setApprovalPolicy] = useState('readonly_auto_sensitive_confirm')
+  const [approvalPolicy, setApprovalPolicy] = useState<string>(DEFAULT_APPROVAL_POLICY)
 
   const conversationIdRef = useRef(conversationId)
   conversationIdRef.current = conversationId

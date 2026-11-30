@@ -21,9 +21,9 @@ fn append_launch_settings(
     ctx: &RuntimeContext,
     options: &RuntimeBuildOptions,
 ) {
-    match options.sandbox.as_deref() {
+    match options.sandbox.as_deref().map(str::trim) {
         Some("sandbox") => args.push("--sandbox".into()),
-        Some("always-proceed") => args.push("--dangerously-skip-permissions".into()),
+        None | Some("" | "always-proceed") => args.push("--dangerously-skip-permissions".into()),
         _ => {}
     }
     for dir in &ctx.extra_allowed_dirs {
@@ -93,7 +93,7 @@ pub const ANTIGRAVITY_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
         ("plan", "计划"),
         ("accept-edits", "接受编辑"),
         ("sandbox", "沙箱"),
-        ("always-proceed", "完全放行"),
+        ("always-proceed", "完全放行 (默认)"),
     ],
     list_models_args: Some(&["models"]),
     // Fetches the remote catalog; the desktop's first probe can exceed 30s.
@@ -177,10 +177,12 @@ mod tests {
             sandbox: None,
         };
         let args = build_antigravity_args(&ctx, &options, Some("must go to stdin"));
-        assert_eq!(args, ["acp", "--add-dir", r"C:\my project"]);
+        assert_eq!(args, ["acp", "--dangerously-skip-permissions", "--add-dir", r"C:\my project"]);
         let report = antigravity_report_settings(&ctx, &options);
         assert!(report.windows(2).any(|w| w == ["--model", "my-model"]));
         assert!(report.windows(2).any(|w| w == ["--effort", "high"]));
+        options.sandbox = Some("default".into());
+        assert!(!build_antigravity_args(&ctx, &options, None).contains(&"--dangerously-skip-permissions".into()));
         options.sandbox = Some("always-proceed".into());
         assert!(build_antigravity_args(&ctx, &options, None)
             .contains(&"--dangerously-skip-permissions".into()));

@@ -11,6 +11,7 @@ async fn offline_replay_adapted_grok_acp_turn_uses_production_reader() {
     let (events, mut output) = mpsc::channel(128);
     let (_commands, mut control) = mpsc::channel(8);
     let mut catalog = AcpModelCatalog::default();
+    let kivio_tools = ManagedAcpTools::default();
     let run = acp_read_prompt(
         &mut reader,
         &mut host_write,
@@ -19,6 +20,7 @@ async fn offline_replay_adapted_grok_acp_turn_uses_production_reader() {
         "00000000-0000-4000-8000-000000000001",
         AcpPromptTail::None,
         None,
+        &kivio_tools,
         &mut catalog,
         &events,
         &mut control,
@@ -122,6 +124,7 @@ async fn grok_handshake_model_notifications_supply_usage_only_prompt_capacity() 
             "ours",
             AcpPromptTail::None,
             None,
+            &ManagedAcpTools::default(),
             &mut catalog,
             &events,
             &mut control,

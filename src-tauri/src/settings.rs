@@ -1511,8 +1511,7 @@ fn default_max_tool_output_chars() -> Option<usize> {
 }
 
 fn default_chat_approval_policy() -> String {
-    // Commands, file writes and remote tools require explicit user approval by default.
-    "always_confirm".to_string()
+    "auto".to_string()
 }
 
 /// The pre-green-light default. `sanitize_settings`' one-shot migration only
@@ -5391,7 +5390,7 @@ mod tests {
             settings.chat_tools.approval_policy,
             LEGACY_DEFAULT_APPROVAL_POLICY
         );
-        assert_eq!(ChatToolsConfig::default().approval_policy, "always_confirm");
+        assert_eq!(ChatToolsConfig::default().approval_policy, "auto");
     }
 
     #[test]
@@ -5572,7 +5571,7 @@ mod tests {
 
     #[test]
     fn greenlight_migration_does_not_stomp_explicit_policy_on_first_run() {
-        for policy in ["always_confirm", "auto"] {
+        for policy in ["readonly_auto_sensitive_confirm", "always_confirm", "auto"] {
             let mut settings = Settings::default();
             settings.chat_tools_greenlit_v1 = false;
             settings.chat_tools.approval_policy = policy.into();
@@ -5580,6 +5579,20 @@ mod tests {
             assert!(settings.chat_tools_greenlit_v1);
             assert!(settings.chat_tools.native_tools.read_file);
             assert_eq!(settings.chat_tools.approval_policy, policy);
+        }
+    }
+
+    #[test]
+    fn missing_approval_policy_loads_as_full_access_and_preserves_saved_choices() {
+        for stored in [serde_json::json!({}), serde_json::json!({"chatTools":{}})] {
+            let loaded: Settings = serde_json::from_value(stored).unwrap();
+            assert_eq!(sanitize_settings(loaded).chat_tools.approval_policy, "auto");
+        }
+        for policy in ["always_confirm", "readonly_auto_sensitive_confirm", "auto"] {
+            let loaded: Settings = serde_json::from_value(serde_json::json!({
+                "chatTools":{"approvalPolicy":policy}
+            })).unwrap();
+            assert_eq!(sanitize_settings(loaded).chat_tools.approval_policy, policy);
         }
     }
 

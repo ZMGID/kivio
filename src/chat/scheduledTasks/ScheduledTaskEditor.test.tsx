@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
 import { confirmDialog } from '../../components/dialogQueue'
 import type { ScheduledTask } from '../../api/scheduledTaskContracts'
+import type { DetectedExternalAgent, ExternalAgentModels } from '../../api/externalCliSettings'
 import { chatApi } from '../api'
 import { ScheduledTaskEditor } from './ScheduledTaskEditor'
 
@@ -10,7 +11,13 @@ vi.mock('../../api/tauri', () => ({ api: {
   scheduledTaskPreview: vi.fn(), scheduledTaskSave: vi.fn(), scheduledTaskRunNow: vi.fn(),
   scheduledTaskRuns: vi.fn(), onScheduledTasksChanged: vi.fn(),
 } }))
-vi.mock('../api', () => ({ chatApi: { getProjects: vi.fn().mockResolvedValue([]), getConversation: vi.fn(), getConversations: vi.fn().mockResolvedValue([]) } }))
+vi.mock('../api', async importOriginal => ({
+  ...await importOriginal<typeof import('../api')>(),
+  chatApi: {
+    getProjects: vi.fn().mockResolvedValue([]), getConversationSummaries: vi.fn(), getConversations: vi.fn().mockResolvedValue([]),
+    detectExternalAgents: vi.fn().mockResolvedValue([]), detectExternalAgentModels: vi.fn(),
+  },
+}))
 vi.mock('../ModelSelector', () => ({ ModelSelector: () => null }))
 vi.mock('../../components/dialogQueue', () => ({ confirmDialog: vi.fn() }))
 
@@ -18,6 +25,11 @@ const task: ScheduledTask = {
   id: 'task', name: 'Research', prompt: 'Summarize research', schedule: { kind: 'interval', minutes: 90, anchorAt: 1234567890 },
   conversationId: 'bound-conversation', enabled: true, status: 'active', nextRunAt: 2000000000, lastRunAt: null,
   runCount: 0, lastError: null, source: 'user', createdAt: 1, updatedAt: 1,
+}
+const codex: DetectedExternalAgent = {
+  id: 'codex', name: 'Codex', available: true, models: [],
+  sandboxOptions: [{ id: 'read-only', label: 'Read only' }, { id: 'danger-full-access', label: '完全 (默认)' }],
+  capabilities: { steering: 'native', followUp: 'fallback', imageInput: 'native', rewind: 'native', conversationBranch: 'native', importHistory: 'native', account: 'native' },
 }
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal ??= function showModal(this: HTMLDialogElement) { this.setAttribute('open', '') }
@@ -27,10 +39,10 @@ beforeEach(() => {
   vi.mocked(api.scheduledTaskPreview).mockResolvedValue([2000000000])
   vi.mocked(api.scheduledTaskRuns).mockResolvedValue([])
   vi.mocked(api.onScheduledTasksChanged).mockResolvedValue(() => undefined)
-  vi.mocked(chatApi.getConversation).mockResolvedValue({
+  vi.mocked(chatApi.getConversationSummaries).mockResolvedValue([{
     id: task.conversationId, title: 'Research conversation', revision: 0, provider_id: 'provider', model: 'model',
-    messages: [], created_at: 1, updated_at: 1,
-  })
+    preview: '', message_count: 0, created_at: 1, updated_at: 1,
+  }])
   vi.mocked(chatApi.getConversations).mockResolvedValue([{
     id: 'picked', title: 'Picked conversation', preview: '', provider_id: 'provider', model: 'model',
     message_count: 0, created_at: 1, updated_at: 1,
@@ -49,6 +61,103 @@ async function ready() {
 }
 
 describe('ScheduledTaskEditor', () => {
+  it('saves a detected CLI with its own model, effort and permission in a new project conversation', async () => {
+    vi.mocked(chatApi.detectExternalAgents).mockResolvedValueOnce([
+      codex, { ...codex, id: 'claude', name: 'Claude Code', disabled: true }, { ...codex, id: 'kimi', name: 'Kimi', available: false },
+    ])
+    vi.mocked(chatApi.detectExternalAgentModels).mockResolvedValue({
+      source: 'probed', currentModel: 'codex-default', models: [{ id: 'codex-test', label: 'Codex test' }],
+      reasoningOptions: [{ id: 'xhigh', label: 'XHigh' }], reasoningByModel: {},
+    })
+    vi.mocked(chatApi.getProjects).mockResolvedValueOnce([{ id: 'project', name: 'Workspace', root_path: 'C:/Workspace', created_at: 1, updated_at: 1 }])
+    render(<ScheduledTaskEditor task={null} template={{ name: 'Run locally', prompt: 'Review changes', schedule: { kind: 'daily', hour: 9, minute: 0 } }}
+      onClose={() => undefined} onSaved={() => undefined} />)
+    fireEvent.click(screen.getByRole('button', { name: '项目（可选）' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Workspace' }))
+    fireEvent.click(screen.getByRole('button', { name: '代理' }))
+    const codexOption = await screen.findByRole('option', { name: 'Codex' })
+    expect(screen.queryByRole('option', { name: 'Claude Code' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Kimi' })).not.toBeInTheDocument()
+    fireEvent.click(codexOption)
+    fireEvent.click(screen.getByRole('button', { name: '模型（可选）' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Codex test' }))
+    fireEvent.click(screen.getByRole('button', { name: '思考等级' }))
+    fireEvent.click(screen.getByRole('option', { name: 'XHigh' }))
+    expect(screen.getByRole('button', { name: '权限' })).toHaveTextContent('完全 (默认)')
+    fireEvent.click(screen.getByRole('button', { name: '权限' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Read only' }))
+    expect(chatApi.detectExternalAgentModels).toHaveBeenCalledWith('codex', { projectId: 'project' }, undefined, expect.any(Function))
+    fireEvent.click(screen.getByRole('button', { name: '代理' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Codex' }))
+    await ready()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(api.scheduledTaskSave).toHaveBeenCalledWith(expect.objectContaining({
+      target: { kind: 'newConversation', projectId: 'project', agentRuntime: {
+        kind: 'external', externalAgentId: 'codex', externalModel: 'codex-test', externalReasoning: 'xhigh',
+        externalSandbox: 'read-only', externalServiceTier: null,
+      } },
+    })))
+  })
+
+  it('changes project catalogs and clears the old model while retaining read-only permission', async () => {
+    vi.mocked(chatApi.detectExternalAgents).mockResolvedValueOnce([codex])
+    vi.mocked(chatApi.getProjects).mockResolvedValueOnce([{ id: 'p', name: 'Workspace', created_at: 1, updated_at: 1 }])
+    let finishOldProbe: (() => void) | undefined
+    vi.mocked(chatApi.detectExternalAgentModels).mockImplementation(async (_agent, scope, _force, onSnapshot) => {
+      const id = scope ? 'project-model' : 'global-model'
+      const catalog: ExternalAgentModels = { source: 'probed', models: [{ id, label: id }], reasoningByModel: {}, reasoningOptions: [] }
+      if (scope) return catalog
+      onSnapshot?.({ ...catalog, refreshing: true })
+      return new Promise(resolve => { finishOldProbe = () => resolve(catalog) })
+    })
+    render(<ScheduledTaskEditor task={null} template={{ name: 'Change project', prompt: 'Review changes', schedule: { kind: 'daily', hour: 9, minute: 0 } }}
+      onClose={() => undefined} onSaved={() => undefined} />)
+    fireEvent.click(screen.getByRole('button', { name: '代理' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Codex' }))
+    fireEvent.click(screen.getByRole('button', { name: '模型（可选）' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'global-model' }))
+    fireEvent.click(screen.getByRole('button', { name: '权限' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Read only' }))
+    fireEvent.click(screen.getByRole('button', { name: '项目（可选）' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Workspace' }))
+    const model = screen.getByRole('button', { name: '模型（可选）' })
+    expect(model).toHaveTextContent('CLI 默认')
+    fireEvent.click(model)
+    expect(await screen.findByRole('option', { name: 'project-model' })).toBeVisible()
+    await act(async () => { finishOldProbe?.() })
+    expect(screen.getByRole('option', { name: 'project-model' })).toBeVisible()
+    expect(screen.queryByRole('option', { name: 'global-model' })).not.toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await ready()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(api.scheduledTaskSave).toHaveBeenCalledWith(expect.objectContaining({
+      target: { kind: 'newConversation', projectId: 'p', agentRuntime: {
+        kind: 'external', externalAgentId: 'codex', externalModel: null, externalReasoning: null,
+        externalServiceTier: null, externalSandbox: 'read-only',
+      } },
+    })))
+  })
+
+  it('keeps CLI defaults after retrying discovery even when the probe reports a current model', async () => {
+    vi.mocked(chatApi.detectExternalAgents).mockRejectedValueOnce(new Error('Discovery failed')).mockResolvedValueOnce([codex])
+    vi.mocked(chatApi.detectExternalAgentModels).mockResolvedValueOnce({
+      source: 'probed', currentModel: 'cli-current', models: [{ id: 'cli-current', label: 'Current' }],
+      currentReasoning: 'high', reasoningOptions: [{ id: 'high', label: 'High' }], reasoningByModel: {},
+    })
+    render(<ScheduledTaskEditor task={null} template={{ name: 'Use defaults', prompt: 'Review changes', schedule: { kind: 'daily', hour: 9, minute: 0 } }}
+      onClose={() => undefined} onSaved={() => undefined} />)
+    fireEvent.click(await screen.findByRole('button', { name: '重试' }))
+    fireEvent.click(screen.getByRole('button', { name: '代理' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Codex' }))
+    await screen.findByRole('button', { name: '思考等级' })
+    expect(screen.getByRole('button', { name: '模型（可选）' })).toHaveTextContent('CLI 默认')
+    await ready()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(api.scheduledTaskSave).toHaveBeenCalledWith(expect.objectContaining({
+      target: { kind: 'newConversation', agentRuntime: { kind: 'external', externalAgentId: 'codex' } },
+    })))
+  })
+
   it('allows unchanged close but keeps changes to the selected new-conversation settings when discard is canceled', async () => {
     const close = vi.fn()
     const view = render(<ScheduledTaskEditor task={null} onClose={close} onSaved={() => undefined} />)
@@ -57,6 +166,8 @@ describe('ScheduledTaskEditor', () => {
     view.unmount()
     close.mockClear()
     render(<ScheduledTaskEditor task={null} onClose={close} onSaved={() => undefined} />)
+    fireEvent.click(screen.getByRole('button', { name: '代理' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Kivio Agent' }))
     fireEvent.click(screen.getByRole('button', { name: '思考等级' }))
     fireEvent.click(screen.getByRole('option', { name: '高' }))
     fireEvent.click(screen.getByRole('button', { name: /已有对话/ }))

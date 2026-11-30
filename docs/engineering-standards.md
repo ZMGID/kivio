@@ -45,6 +45,7 @@ Kivio 向外部 CLI 代理和 Codex 语音编排提供工具的 MCP 服务统一
 
 - 每个 Kivio 应用实例只持有一个 `Kivio-server`，首次使用时启动，监听 `127.0.0.1` 的随机端口，通过 `/mcp` 提供服务，应用退出时关闭。正式版与开发版各自持有服务和凭据。MCP 初始化返回的服务名与注入客户端配置的服务名均使用 `Kivio-server`。
 - 服务统一负责监听、协议处理、鉴权、凭据签发与撤销。工具的业务规则和数据仍归原领域负责人，MCP 只做适配。内置运行时直接调用同一份工具实现，不绕行本机 HTTP。
+- 本地 CLI 自动放行由 Kivio 为当前会话注入的第一方 MCP 工具。宿主对凭据作用域内的普通操作直接执行。识别工具时以注入的服务器和协议工具标识为准，第三方 MCP 与终端命令沿用各自的审批策略。申请新工作区、提升委派权限或提供凭据等交互仍由相应领域处理。
 - 每份凭据绑定所属对话或语音通话，并保存获准使用的常驻和按需工具。`tools/list` 首次返回常驻工具。聊天凭据常驻提供 `tool_search` 和 `tool_call`，并直接列出凭据获准使用的 `orchestrator_capabilities`、`delegate_task` 和 `task_status`。这三项也可通过原有搜索和代理调用入口使用，各入口共用同一份参数定义和授权。普通聊天额外常驻 `html_render`。Claude Code 通过其 MCP 服务器配置的 `alwaysLoad` 加载这份首屏清单。Antigravity 的两项 HTML 工具均按需发现和调用，委派参数在根对象列出，以兼容 CLI 自动添加的调用摘要；本地和远端参数仍由各自的执行入口校验。`tool_search` 按名称及描述的词项相关度查询获准工具。声明动态目录能力的 Pi 客户端搜索后会收到 `notifications/tools/list_changed`，重新列举并启用本次发现的工具；名称枚举不改变目录。固定目录客户端的搜索返回完整参数定义，`tool_call` 按名称执行其中的工具。`html_preview` 是首个按需工具，已知工具名的客户端仍可直接调用。
 - `tools/call` 对直接调用和按需调用校验同一份凭据授权。新增工具须明确授权范围。需要用户确认的操作由对应领域的调用入口确认。本机 Gemini CLI 的聊天凭据还常驻提供 `kivio_ask_user`，问题由发起调用的活动轮次接收。语音编排常驻使用相同的 `tool_search` 与 `tool_call`，Codex 经 MCP 调用，GPT-Live 在进程内调用同一目录与执行入口。
 - 本地聊天 CLI 通过按需工具 `kivio_web_search`、`kivio_web_fetch`、`kivio_knowledge_search` 和 `kivio_generate_image` 调用 Kivio 配置的服务。服务端沿用当前对话的搜索模式、知识库挂载和 Mixer 图像模型，在实际调用时重新核对配置。生成图片沿用当前对话的作品存储和引用。

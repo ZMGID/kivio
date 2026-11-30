@@ -92,8 +92,8 @@ pub const DSH_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     delegation: crate::external_agents::delegation::DSH,
     sandbox_options: &[
         ("read-only", "只读"),
-        ("workspace-write", "工作区写 (默认)"),
-        ("danger-full-access", "完全"),
+        ("workspace-write", "工作区写"),
+        ("danger-full-access", "完全 (默认)"),
     ],
     // 模型列表读配置文件，不起进程（见 `detection::probe_models` 的 dsh 分支）。
     list_models_args: None,

@@ -505,11 +505,11 @@ fn needs_deepseek_scope_registry(package: &str, extra_args: &[&str]) -> bool {
             .any(|arg| arg.starts_with("@deepseek-ai/"))
 }
 
-fn prepend_path_dirs(dirs: &[PathBuf]) {
-    let current = std::env::var("PATH").unwrap_or_default();
+pub(crate) fn node_install_path() -> String {
+    let current = crate::path_env::refreshed_path();
     let sep = if cfg!(windows) { ';' } else { ':' };
     let mut extra = Vec::new();
-    for dir in dirs {
+    for dir in known_node_dirs() {
         if !dir.is_dir() {
             continue;
         }
@@ -520,15 +520,10 @@ fn prepend_path_dirs(dirs: &[PathBuf]) {
             extra.push(value);
         }
     }
-    if extra.is_empty() {
-        return;
-    }
-    if current.is_empty() {
-        std::env::set_var("PATH", extra.join(&sep.to_string()));
-    } else {
+    if !current.is_empty() {
         extra.push(current);
-        std::env::set_var("PATH", extra.join(&sep.to_string()));
     }
+    extra.join(&sep.to_string())
 }
 
 fn path_eq(left: &str, right: &str) -> bool {
@@ -566,11 +561,6 @@ fn known_node_dirs() -> Vec<PathBuf> {
         }
     }
     dirs
-}
-
-pub(crate) fn expose_node_on_path() {
-    crate::path_env::refresh_path_now();
-    prepend_path_dirs(&known_node_dirs());
 }
 
 /// `npm install -g` 仍会读「当前项目」的 `.npmrc`。`tauri dev` 的 cwd 是仓库根，

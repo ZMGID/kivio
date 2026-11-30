@@ -7,7 +7,15 @@ import { OpenDelegatedConversation } from './delegation'
 import type { McpActionReceiptData } from './mcpActionReceipts'
 import './AgentHub.css'
 
-export function McpActionReceipt({ receipt }: { receipt: McpActionReceiptData }) {
+export function ScheduledTasksLink() {
+  const zh = useLang() === 'zh'
+  if (isChatPopoutRoute(hashPath())) return null
+  return <Button size="sm" variant="ghost" onClick={() => setHash('#chat/schedules')}>
+    <ArrowUpRight size={14} aria-hidden />{zh ? '查看定时任务' : 'View scheduled tasks'}
+  </Button>
+}
+
+export function McpActionReceipt({ receipt }: { receipt: Exclude<McpActionReceiptData, { resource: 'schedule-call' }> }) {
   const zh = useLang() === 'zh'
   const t = useT()
   const openConversation = useContext(OpenDelegatedConversation)
@@ -20,9 +28,7 @@ export function McpActionReceipt({ receipt }: { receipt: McpActionReceiptData })
       {receipt.title && <span className="min-w-0 truncate text-sm text-[var(--text)]" title={receipt.title}>{receipt.title}</span>}
       <span className="text-xs text-[var(--text-muted)]">{action}</span>
       {receipt.nextRunAt && <span className="text-xs text-[var(--text-muted)]">{t.chatSchedulesNextRun} {receipt.nextRunAt}</span>}
-      {!isChatPopoutRoute(hashPath()) && <Button size="sm" variant="ghost" onClick={() => setHash('#chat/schedules')}>
-        <ArrowUpRight size={14} aria-hidden />{zh ? '查看定时任务' : 'View scheduled tasks'}
-      </Button>}
+      <ScheduledTasksLink />
     </div>
   }
   return <div className="not-prose kv-agent-events">

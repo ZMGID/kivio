@@ -109,17 +109,20 @@ describe('external CLI settings transport', () => {
     expect((await externalCliSettingsApi.detectExternalAgentModels('codex', 'failed')).models[0].id).toBe('recovered')
   })
 
-  it('keeps forced refreshes and different conversation catalogs independent', async () => {
+  it('keeps forced refreshes, conversations and pre-creation project catalogs independent', async () => {
     vi.mocked(invoke).mockImplementation(async (_command, args) => {
-      const { conversationId, force } = args as { conversationId: string; force: boolean }
-      return { models: [{ id: `${conversationId}-${force}`, label: 'Model' }] }
+      const { conversationId, projectId, force } = args as { conversationId?: string; projectId?: string; force: boolean }
+      return { models: [{ id: `${projectId ? 'project-' + projectId : conversationId}-${force}`, label: 'Model' }] }
     })
     const results = await Promise.all([
       externalCliSettingsApi.detectExternalAgentModels('codex', 'a'),
       externalCliSettingsApi.detectExternalAgentModels('codex', 'a', true),
       externalCliSettingsApi.detectExternalAgentModels('codex', 'b'),
+      externalCliSettingsApi.detectExternalAgentModels('codex', { projectId: 'a' }, false, vi.fn()),
+      externalCliSettingsApi.detectExternalAgentModels('codex', { projectId: 'b' }),
     ])
-    expect(results.map((result) => result.models[0].id)).toEqual(['a-false', 'a-true', 'b-false'])
+    expect(results.map((result) => result.models[0].id)).toEqual(['a-false', 'a-true', 'b-false', 'project-a-false', 'project-b-false'])
+    expect(invoke).toHaveBeenCalledWith('chat_detect_external_agent_models', { agentId: 'codex', projectId: 'a', force: false, snapshotOnly: true })
   })
 
   it('executes the displayed plan and reads only selected cc-switch records', async () => {

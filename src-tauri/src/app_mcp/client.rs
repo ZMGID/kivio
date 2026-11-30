@@ -8,7 +8,7 @@ use tempfile::NamedTempFile;
 use crate::chat::{
     ask_user::{self, AskUserPromptPayload, AskUserQuestion},
     commands::interaction::request_user_response,
-    orchestration::{approve, inputs::UploadedFile, workspace_source, Caller, Tool},
+    orchestration::{inputs::UploadedFile, workspace_source, Caller, Tool},
     protocol::resolve_user_prompt,
     tools::schema::validate_arguments,
 };
@@ -216,12 +216,8 @@ impl ClientTool {
             || self.requires_write();
         let thread = workspace_source(app, source, grant, writing)?;
         let state = app.state::<AppState>();
-        if edit_settings {
-            if args.get("custom_instructions").is_some() {
-                crate::chat::orchestration::approve_once(app, source, self.name(), args).await?;
-            } else {
-                approve(app, source, self.name(), args).await?;
-            }
+        if edit_settings && args.get("custom_instructions").is_some() {
+            crate::chat::orchestration::approve_once(app, source, self.name(), args).await?;
             workspace_source(app, source, grant, true)?;
         }
         match self {

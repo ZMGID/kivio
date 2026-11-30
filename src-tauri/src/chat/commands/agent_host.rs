@@ -625,6 +625,19 @@ pub(super) struct RegistryToolExecutor {
     pub(super) video_analysis: tokio::sync::Mutex<crate::chat::video_analysis::VideoTool>,
 }
 impl crate::chat::tool_runtime::ToolDispatcher for RegistryToolExecutor {
+    fn read_workspace<'a>(
+        &'a self,
+        ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+    ) -> crate::chat::agent::AgentHostFuture<'a, Option<crate::native_tools::NativeToolWorkspace>> {
+        Box::pin(async move {
+            let directory = self.app.state::<AppState>().settings_read()
+                .chat_tools.native_tools.working_directory.clone();
+            mcp::registry::resolve_native_workspace(
+                &self.app, &directory, Some((ctx.tool_conversation_id, ctx.run_id)),
+            ).await.ok()
+        })
+    }
+
     fn call<'a>(
         &'a self,
         progress: &'a crate::chat::agent::execute::ToolProgress,

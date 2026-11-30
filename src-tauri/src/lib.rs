@@ -657,6 +657,7 @@ pub fn run() {
             chat::popout::chat_list_conversation_popouts,
             // Chat 模块命令
             chat::commands::catalog::chat_get_conversations,
+            chat::commands::catalog::chat_get_conversation_summaries,
             app_mcp::peers::kivio_peer_settings,
             chat::commands::interaction::chat_list_background_tasks,
             chat::commands::interaction::chat_clear_finished_background_tasks,

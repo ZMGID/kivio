@@ -1251,6 +1251,13 @@ export const chatApi = {
     return result.conversations
   },
 
+  async getConversationSummaries(ids: string[]): Promise<ConversationListItem[]> {
+    if (!ids.length) return []
+    if (isTauriRuntime()) return invoke<ConversationListItem[]>('chat_get_conversation_summaries', { ids })
+    const wanted = new Set(ids)
+    return loadMockConversations().filter(item => wanted.has(item.id)).map(toListItem)
+  },
+
   // 全量索引搜索对话（覆盖所有对话，不止侧栏默认加载的前 N 个）
   async searchConversations(query: string, limit = 30): Promise<ConversationSearchHit[]> {
     if (!isTauriRuntime()) return []

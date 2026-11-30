@@ -21,6 +21,47 @@ pub(crate) mod handoff;
 pub mod live;
 pub mod pi_rpc;
 
+/// Some clients send a tool confirmation on the MCP form channel.
+pub(super) const MCP_TOOL_APPROVAL: &str = "MCP tool approval";
+
+fn is_mcp_tool_approval_form(id: &serde_json::Value, params: &serde_json::Value) -> bool {
+    use serde_json::Value;
+
+    let tagged = params
+        .pointer("/_meta/codex_approval_kind")
+        .and_then(Value::as_str)
+        == Some("mcp_tool_call")
+        || id
+            .as_str()
+            .is_some_and(|id| id.starts_with("mcp_tool_call_approval_"));
+    let Some(schema) = params.get("requestedSchema").and_then(Value::as_object) else {
+        return false;
+    };
+    tagged
+        && params["mode"] == "form"
+        && params.get("url").is_none()
+        && schema.get("type").is_some_and(|value| value == "object")
+        && schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|fields| fields.is_empty())
+        && schema
+            .get("required")
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+        && schema.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "type"
+                    | "properties"
+                    | "required"
+                    | "description"
+                    | "title"
+                    | "additionalProperties"
+                    | "$schema"
+            )
+        })
+}
+
 fn sessions_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let base = app
         .path()
@@ -374,6 +415,32 @@ mod tests {
 
     fn prompts(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn mcp_tool_approval_form_requires_a_protocol_marker_and_an_empty_answer() {
+        use serde_json::json;
+        let id = json!(5);
+        let tagged_id = json!("mcp_tool_call_approval_abc");
+        let mut params = json!({"mode":"form","requestedSchema":{"type":"object","properties":{}}});
+        assert!(!super::is_mcp_tool_approval_form(&id, &params));
+        assert!(super::is_mcp_tool_approval_form(&tagged_id, &params));
+        params["_meta"] = json!({"codex_approval_kind":"mcp_tool_call"});
+        assert!(super::is_mcp_tool_approval_form(&id, &params));
+        for schema in [
+            json!({"type":"object","properties":{"choice":{"type":"boolean"}}}),
+            json!({"type":"object","properties":{},"required":["answer"]}),
+            json!({"type":"object","properties":{},"minProperties":1}),
+            json!({"type":"array"}),
+        ] {
+            let mut form = params.clone();
+            form["requestedSchema"] = schema;
+            assert!(!super::is_mcp_tool_approval_form(&tagged_id, &form));
+        }
+        params["url"] = json!("https://example.com/login");
+        assert!(!super::is_mcp_tool_approval_form(&id, &params));
+        params["mode"] = json!("url");
+        assert!(!super::is_mcp_tool_approval_form(&id, &params));
     }
 
     #[test]

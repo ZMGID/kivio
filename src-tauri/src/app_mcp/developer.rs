@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use super::ToolOutput;
 use crate::{
     chat::{
-        orchestration::{approve, approve_once, workspace_source},
+        orchestration::{approve_once, workspace_source},
         storage::{self, resolve_conversation_project},
     },
     external_agents::{spawn::AgentChild, workspace::resolve_loaded_cwd},
@@ -178,7 +178,7 @@ impl DeveloperTool {
             if context.project_id != source_project_id.as_deref() {
                 details["project_id"] = json!(context.project_id);
             }
-            if matches!(
+            if !matches!(
                 self,
                 Self::IssueLink
                     | Self::IssueUnlink
@@ -187,8 +187,6 @@ impl DeveloperTool {
                     | Self::PullRequestUnlink
                     | Self::PullRequestLinksRemove
             ) {
-                approve(app, conversation_id, name, &details).await?;
-            } else {
                 approve_once(app, conversation_id, name, &details).await?;
             }
             let current = workspace_source(app, conversation_id, grant, true)?;

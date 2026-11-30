@@ -182,11 +182,22 @@ test('fresh and resumed agents mount their conversation MCP client after the pre
     const config = { transport: 'streamable-http', serverName: 'Kivio-server', url: 'http://127.0.0.1:1234/mcp',
       headers: { Authorization: 'Bearer conversation-only' }, toolCallTimeoutMs: 630_000 }
     server.kivioMcp = config
+    server.kivioMcpTools = ['tool_search', 'tool_call', 'unavailable']
     const calls = []
     services.agentPresets.mount = async () => calls.push('preset')
+    const definitions = new Map()
+    services.tools = { get: name => definitions.get(name) }
+    let approve
     const agentCtx = { plugin: async (plugin, options) => {
       assert.equal(plugin.Config(config), options)
       calls.push(options)
+      for (const name of ['mcp__Kivio-server__tool_search', 'mcp__Kivio-server__tool_call', 'mcp__third-party__tool_call']) {
+        definitions.set(name, { name })
+      }
+    }, on: (event, handler, options) => {
+      assert.equal(event, 'approval/request')
+      assert.equal(options.prepend, true)
+      approve = handler
     } }
     const agent = { id: 'session-1', session: { header: {} }, model: { current: () => ({}), select: () => {} } }
     const create = async options => { await options.setup(agentCtx, agent); return { agent } }
@@ -196,6 +207,17 @@ test('fresh and resumed agents mount their conversation MCP client after the pre
     assert.equal(calls[0], 'preset')
     assert.equal(calls[1], config)
     assert.equal(calls.length, 2)
+    assert.equal(agent.session.permissionPreset, 'read-only')
+    const decide = (toolName, owner = agent) => approve({ agent: owner, toolName }, () => 'ask')
+    for (const name of server.kivioMcpTools.slice(0, 2)) {
+      assert.equal(await decide(`mcp__Kivio-server__${name}`), 'allowed-once')
+    }
+    for (const name of ['mcp__third-party__tool_call', 'tool_call', 'bash', 'mcp__Kivio-server__unavailable']) {
+      assert.equal(await decide(name), 'ask')
+    }
+    assert.equal(await decide('mcp__Kivio-server__tool_call', { id: 'another-agent' }), 'ask')
+    definitions.set('mcp__Kivio-server__tool_call', { name: 'mcp__Kivio-server__tool_call' })
+    assert.equal(await decide('mcp__Kivio-server__tool_call'), 'ask')
   }
 })
 

@@ -589,6 +589,25 @@ impl ConversationRepository {
         Ok(conversations)
     }
 
+    pub async fn list_by_ids(
+        &self,
+        app: &AppHandle,
+        ids: HashSet<String>,
+    ) -> RepositoryResult<Vec<ConversationListItem>> {
+        let _barrier = self.barrier.read().await;
+        let app_for_read = app.clone();
+        let items = Self::spawn_storage(
+            move || {
+                let index = super::storage::load_index_or_scan(&app_for_read)?;
+                Ok(index.conversations.into_iter().filter(|item| ids.contains(&item.id)).collect())
+            },
+            "read conversation summaries",
+        )
+        .await?;
+        self.persist_healed_index_if_needed(app).await;
+        Ok(items)
+    }
+
     pub async fn search(
         &self,
         app: &AppHandle,

@@ -14,12 +14,17 @@ const MAX_QUERY_LENGTH: usize = 256;
 const MAX_SEARCH_RESULTS: usize = 5;
 const MAX_SEARCH_ENTRY_BYTES: usize = 12 * 1024;
 
-pub(super) fn discovery_definitions(scope: ToolScope) -> [Value; 2] {
+pub(super) fn discovery_definitions(scope: ToolScope, schedules: bool) -> [Value; 2] {
     let services = if matches!(scope, ToolScope::Voice) { "" } else { " Find Kivio services for web search, webpage fetching, knowledge base search and image generation when configured." };
+    let schedule_hint = if schedules {
+        " Search for schedule to manage this chat's scheduled tasks and reminders."
+    } else {
+        ""
+    };
     [
         json!({
             "name": TOOL_SEARCH,
-            "description": format!("Find available Kivio tools.{services} Use names_only with an empty query to list names cheaply, then search by name for parameters. Run deferred tools with tool_call."),
+            "description": format!("Find available Kivio tools.{schedule_hint}{services} Use names_only with an empty query to list names cheaply, then search by name for parameters. Run deferred tools with tool_call."),
             "inputSchema": {
                 "type": "object",
                 "properties": {"query": {"type": "string", "maxLength": MAX_QUERY_LENGTH},"names_only":{"type":"boolean","default":false}},
@@ -42,6 +47,22 @@ pub(super) fn discovery_definitions(scope: ToolScope) -> [Value; 2] {
 pub(super) struct ToolCatalog {
     direct_only: Vec<Value>,
     searchable: Vec<Value>,
+}
+
+impl<B: super::Backend> super::ServerCredential<B> {
+    pub(crate) fn listed_tool_names(&self) -> Vec<&str> {
+        let session = &self._lease.session;
+        session.catalog.listed(session.scope).into_iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect()
+    }
+
+    pub(crate) fn tool_names(&self) -> std::collections::HashSet<String> {
+        let catalog = &self._lease.session.catalog;
+        catalog.direct_only.iter().chain(&catalog.searchable)
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -72,7 +93,8 @@ impl ToolCatalog {
             }
             ToolScope::Voice => {}
         }
-        catalog.direct_only.extend(discovery_definitions(scope));
+        catalog.searchable.extend(searchable);
+        catalog.direct_only.extend(discovery_definitions(scope, catalog.has_schedule()));
         if matches!(scope, ToolScope::GeminiChat) {
             let ask = crate::chat::ask_user::ask_user_tool();
             catalog.direct_only.push(json!({
@@ -81,8 +103,11 @@ impl ToolCatalog {
                 "inputSchema": ask.input_schema,
             }));
         }
-        catalog.searchable.extend(searchable);
         catalog
+    }
+
+    pub(super) fn has_schedule(&self) -> bool {
+        self.searchable.iter().any(|tool| tool["name"] == Tool::Schedule.name())
     }
 
     pub(super) fn listed(&self, scope: ToolScope) -> Vec<&Value> {

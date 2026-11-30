@@ -59,7 +59,7 @@ pub(crate) async fn chat_continue_goal(
     .await;
     strip_transcripts_for_frontend(&mut conversation);
     match outcome {
-        Ok(()) => Ok(serde_json::json!({
+        Ok(_) => Ok(serde_json::json!({
             "success": true,
             "conversation": conversation,
         })),
@@ -121,6 +121,7 @@ pub(crate) async fn chat_send_message(
 pub(crate) enum QueuedSendOutcome {
     Sent { user_message_id: String },
     Cancelled,
+    Interrupted,
 }
 
 pub(crate) enum AutomationTurnOutcome {
@@ -187,7 +188,7 @@ pub(crate) async fn send_user_message_when_idle(
     // Clear the scheduled-turn guard before releasing Chat's send reservation.
     let _completion = SendCompletion(on_send_finished);
     let user_message_id = format!("msg_{}", Uuid::new_v4());
-    send_backend_user_message(
+    let reply = send_backend_user_message(
         app,
         conversation_id,
         content,
@@ -198,7 +199,10 @@ pub(crate) async fn send_user_message_when_idle(
         None,
     )
     .await?;
-    Ok(QueuedSendOutcome::Sent { user_message_id })
+    match queued_turn_reply(&reply, &user_message_id)? {
+        QueuedReply::Completed(_) => Ok(QueuedSendOutcome::Sent { user_message_id }),
+        QueuedReply::Interrupted => Ok(QueuedSendOutcome::Interrupted),
+    }
 }
 
 pub(crate) async fn send_automation_message_when_idle(
@@ -297,6 +301,9 @@ async fn send_backend_user_message(
         check_target,
     )
     .await?;
+    if let Some(summary) = outcome["replyError"].as_str() {
+        return Err(summary.to_owned());
+    }
     if outcome.get("success").and_then(|value| value.as_bool()) == Some(true) {
         Ok(outcome)
     } else {
@@ -312,6 +319,22 @@ pub(crate) fn automation_turn_outcome(
     outcome: &serde_json::Value,
     user_id: &str,
 ) -> Result<AutomationTurnOutcome, String> {
+    match queued_turn_reply(outcome, user_id)? {
+        QueuedReply::Completed("") => Err("The queued turn has no completed text reply".into()),
+        QueuedReply::Completed(text) => Ok(AutomationTurnOutcome::Completed(text.to_owned())),
+        QueuedReply::Interrupted => Ok(AutomationTurnOutcome::Interrupted),
+    }
+}
+
+enum QueuedReply<'a> {
+    Completed(&'a str),
+    Interrupted,
+}
+
+fn queued_turn_reply<'a>(
+    outcome: &'a serde_json::Value,
+    user_id: &str,
+) -> Result<QueuedReply<'a>, String> {
     let conversation = &outcome["conversation"];
     let messages = conversation["messages"]
         .as_array()
@@ -328,10 +351,11 @@ pub(crate) fn automation_turn_outcome(
         )
     };
     if interrupted(user) {
-        return Ok(AutomationTurnOutcome::Interrupted);
+        return Ok(QueuedReply::Interrupted);
     }
     let mut first = None;
     let mut was_interrupted = false;
+    let mut completed_without_text = false;
     for message in messages[user_index + 1..]
         .iter()
         .take_while(|message| message["role"] != "user")
@@ -356,22 +380,25 @@ pub(crate) fn automation_turn_outcome(
             .as_str()
             .filter(|text| !text.trim().is_empty())
         else {
+            completed_without_text = true;
             continue;
         };
         if message["group_id"]
             .as_str()
             .is_some_and(|group| conversation["group_selections"][group] == message["id"])
         {
-            return Ok(AutomationTurnOutcome::Completed(text.to_string()));
+            return Ok(QueuedReply::Completed(text));
         }
         first.get_or_insert(text);
     }
     if let Some(text) = first {
-        Ok(AutomationTurnOutcome::Completed(text.to_string()))
+        Ok(QueuedReply::Completed(text))
+    } else if completed_without_text {
+        Ok(QueuedReply::Completed(""))
     } else if was_interrupted {
-        Ok(AutomationTurnOutcome::Interrupted)
+        Ok(QueuedReply::Interrupted)
     } else {
-        Err("The queued turn has no completed text reply".into())
+        Err("回复失败，详情见目标对话".into())
     }
 }
 
@@ -408,6 +435,7 @@ pub(crate) async fn resume_subagents_when_idle(
         None,
     )
     .await
+    .map(|_| ())
 }
 
 struct MainRecovery<'a> {
@@ -945,11 +973,11 @@ async fn send_reserved(
             )
             .await
         } else {
-            Ok(())
+            Ok(None)
         };
         strip_transcripts_for_frontend(&mut conversation);
         return Ok(match outcome {
-            Ok(()) => serde_json::json!({ "success": true, "conversation": conversation }),
+            Ok(_) => serde_json::json!({ "success": true, "conversation": conversation }),
             Err(error) if error == "cancelled" => {
                 serde_json::json!({ "success": true, "conversation": conversation })
             }
@@ -1082,7 +1110,9 @@ async fn send_reserved(
     // 多模型一问多答（任务 06-30）：从会话级 reply_models 解析本次要并行的「臂」。
     // 0/1 个有效臂 → 单模型现状路径（行为完全不变，防回归 AC5）。≥2 → fan-out。
     // 仅普通（Act）模式生效（R11）：plan 模式下不 fan-out。
-    let reply_arms = {
+    let reply_arms = if conversation.agent_runtime.is_external() {
+        Vec::new()
+    } else {
         let settings = state.settings_read();
         resolve_reply_arms(&settings, &conversation.reply_models)?
     };
@@ -1341,12 +1371,16 @@ async fn send_reserved(
     // 剥离按臂做、且在各臂最后一次写盘之后。发送前超上下文那条提前返回的分支会先 rollback
     // 再持久化，若在 match 前统一剥，就会把剥光的对话写回磁盘、永久丢掉盘上转录。
     match reply_outcome {
-        Ok(()) => {
+        Ok(summary) => {
             strip_transcripts_for_frontend(&mut conversation);
-            Ok(serde_json::json!({
+            let mut response = serde_json::json!({
                 "success": true,
                 "conversation": conversation, "warning": warning,
-            }))
+            });
+            if let Some(summary) = summary {
+                response["replyError"] = summary.into();
+            }
+            Ok(response)
         }
         Err(err) if err == "cancelled" => {
             mark_unanswered_stop(&app, &mut conversation).await?;

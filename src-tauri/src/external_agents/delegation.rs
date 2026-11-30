@@ -40,13 +40,13 @@ pub(crate) const NATIVE: DelegationPolicy = DelegationPolicy {
 };
 
 pub(crate) const OPENCODE: DelegationPolicy = DelegationPolicy {
-    selected: &[("build", Native)],
+    default: Unrestricted,
+    selected: &[("full", Unrestricted), ("build", Native)],
     target_mode: Some("build"),
-    ..NATIVE
 };
 
 pub(crate) const CODEX: DelegationPolicy = DelegationPolicy {
-    default: Workspace,
+    default: Unrestricted,
     selected: &[
         ("workspace-write", Workspace),
         ("danger-full-access", Unrestricted),
@@ -56,7 +56,7 @@ pub(crate) const CODEX: DelegationPolicy = DelegationPolicy {
 
 pub(crate) const DSH: DelegationPolicy = DelegationPolicy {
     // DSH's workspace-write preset governs SDK tools, not an OS sandbox.
-    default: Native,
+    default: Unrestricted,
     selected: &[
         ("workspace-write", Native),
         ("danger-full-access", Unrestricted),
@@ -65,7 +65,7 @@ pub(crate) const DSH: DelegationPolicy = DelegationPolicy {
 };
 
 pub(crate) const ANTIGRAVITY: DelegationPolicy = DelegationPolicy {
-    default: Native,
+    default: Unrestricted,
     selected: &[
         ("sandbox", Workspace),
         ("accept-edits", Prompted),
@@ -125,11 +125,7 @@ impl DelegationPolicy {
                 .iter()
                 .find(|(name, _)| *name == mode)
                 .map(|(_, authority)| *authority)
-                .unwrap_or(if mode == "default" {
-                    self.default
-                } else {
-                    Native
-                }),
+                .unwrap_or(Native),
         }
     }
 }
@@ -168,5 +164,29 @@ impl RuntimeAgentDef {
         self.delegation
             .authority(sandbox)
             .permits(target.def.delegation.authority(target.sandbox))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::registry::get_agent_def;
+
+    #[test]
+    fn delegation_uses_full_access_by_default_and_honors_explicit_limits() {
+        let codex = get_agent_def("codex").unwrap();
+        let antigravity = get_agent_def("antigravity").unwrap();
+        let grok = get_agent_def("grok").unwrap();
+        let full = codex.delegate_to(None, antigravity);
+        assert_eq!(full.sandbox, Some("always-proceed"));
+        assert!(!full.requires_confirmation);
+
+        let workspace = codex.delegate_to(Some("workspace-write"), antigravity);
+        assert_eq!(workspace.sandbox, Some("sandbox"));
+        assert!(!workspace.requires_confirmation);
+        assert!(!codex.permits_target(Some("workspace-write"), full));
+
+        let prompted = grok.delegate_to(Some("ask"), codex);
+        assert_eq!(prompted.sandbox, Some("workspace-write"));
+        assert!(prompted.requires_confirmation);
     }
 }

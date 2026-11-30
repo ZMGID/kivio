@@ -207,15 +207,20 @@ pub async fn chat_detect_external_agent_models(
     state: tauri::State<'_, AppState>,
     agent_id: String,
     conversation_id: Option<String>,
+    project_id: Option<String>,
     force: Option<bool>,
     snapshot_only: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let def = get_agent_def(&agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
+    if conversation_id.is_some() && project_id.is_some() {
+        return Err("模型探测只能指定对话或项目中的一个".into());
+    }
     let (models, cached, refreshing) = discover_agent_models(
         &app,
         &state,
         def,
         conversation_id.as_deref(),
+        project_id.as_deref(),
         force.unwrap_or(false),
         snapshot_only.unwrap_or(false),
     )
@@ -232,12 +237,16 @@ pub(super) async fn discover_agent_models(
     state: &AppState,
     def: &crate::external_agents::types::RuntimeAgentDef,
     conversation_id: Option<&str>,
+    project_id: Option<&str>,
     force: bool,
     snapshot_only: bool,
 ) -> Result<(CachedAgentModels, bool, Option<bool>), String> {
     let started = std::time::Instant::now();
     let agent_id = def.id;
-    let cwd = resolve_detection_cwd(app, conversation_id)?;
+    let cwd = match project_id {
+        Some(id) => super::workspace::project_cli_root_by_id(app, id)?,
+        None => resolve_detection_cwd(app, conversation_id)?,
+    };
     let cwd_key = cwd.to_string_lossy().into_owned();
     let key = cache_key(agent_id, &cwd_key);
     let discovery = state.external_discovery();
@@ -728,8 +737,7 @@ pub async fn chat_external_cli_account(
             return Ok(None);
         }
         let cwd = match (conversation, project) {
-            (None, Some(id)) => crate::chat::storage::find_project_by_id(&app, id)
-                .and_then(super::workspace::project_cli_root),
+            (None, Some(id)) => super::workspace::project_cli_root_by_id(&app, id),
             _ => resolve_detection_cwd(&app, conversation),
         };
         let cwd = match cwd {

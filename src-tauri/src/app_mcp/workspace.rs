@@ -7,7 +7,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::chat::{
     commands::interaction::{background_task_rows, request_external_background_stop},
-    orchestration::{approve, approve_once, workspace_source},
+    orchestration::{approve_once, workspace_source},
     storage::{self, resolve_conversation_project, update_project},
     types::{ChatProject, Conversation},
 };
@@ -257,8 +257,6 @@ async fn execute(
                     .is_none_or(|project| project.id != selected.id)
             {
                 approve_once(app, source, tool.name(), &details).await?;
-            } else {
-                approve(app, source, tool.name(), &details).await?;
             }
             workspace_source(app, source, grant, true)?;
             require_same_project(app, &selected)?;
@@ -367,8 +365,6 @@ async fn execute(
             {
                 return Err("No running Claude workflow with that task ID in this thread".into());
             }
-            approve(app, source, tool.name(), &arguments).await?;
-            workspace_source(app, source, grant, true)?;
             if !request_external_background_stop(&state, source, task_id, Some("local_workflow"))
                 .await?
             {
@@ -376,13 +372,7 @@ async fn execute(
             }
             Ok(json!({"task_id": task_id, "stop_requested": true}))
         }
-        WorkspaceTool::Workflow => {
-            if writes {
-                approve(app, source, tool.name(), &arguments).await?;
-                workspace_source(app, source, grant, true)?;
-            }
-            crate::automation::workflow::dispatch(app, source, arguments)
-        }
+        WorkspaceTool::Workflow => crate::automation::workflow::dispatch(app, source, arguments),
     }
 }
 

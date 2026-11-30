@@ -697,6 +697,13 @@ pub async fn resolve_binary(def: &RuntimeAgentDef) -> Option<PathBuf> {
     try_resolve_binary(def).await.ok().flatten()
 }
 
+pub(crate) async fn external_agent_available(def: &RuntimeAgentDef, local_only: bool) -> bool {
+    !crate::external_agents::overrides::is_disabled(def.id)
+        && resolve_binary(def)
+            .await
+            .is_some_and(|path| !local_only || !crate::external_agents::wsl::is_wsl_target(path))
+}
+
 pub(super) async fn try_resolve_binary(
     def: &RuntimeAgentDef,
 ) -> Result<Option<PathBuf>, CliSpawnInterrupted> {

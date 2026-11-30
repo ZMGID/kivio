@@ -909,8 +909,6 @@ fn configure_profile_install(
 async fn install_packages(bin: &Path, core_version: &str, home: &Path) -> Result<(), String> {
     use tokio::io::AsyncReadExt;
 
-    crate::external_agents::installer::expose_node_on_path();
-
     // Let dsh choose its package manager: Desktop carries its own pnpm.
     // Installation never needs model credentials. Build a clean command so pnpm and dependency
     // lifecycle scripts cannot inherit the active Kivio provider API key.
@@ -919,6 +917,7 @@ async fn install_packages(bin: &Path, core_version: &str, home: &Path) -> Result
     crate::external_agents::installer::pin_official_npm_registry(&mut command);
     let config = crate::external_agents::overrides::agent_config("dsh").unwrap_or_default();
     configure_profile_install(&mut command, &config.providers, home);
+    command.env("PATH", crate::external_agents::installer::node_install_path());
     let package_specs = versioned_package_specs(core_version);
     #[cfg(unix)]
     {

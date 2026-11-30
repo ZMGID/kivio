@@ -1,5 +1,7 @@
 /** Built-in agent tool-approval policies. Used by PermissionPicker (kept in its
  *  own module so component files only export components — react-refresh lint). */
+export const DEFAULT_APPROVAL_POLICY = 'auto'
+
 export const APPROVAL_POLICY_OPTIONS = [
   {
     value: 'always_confirm',
@@ -11,7 +13,7 @@ export const APPROVAL_POLICY_OPTIONS = [
     value: 'readonly_auto_sensitive_confirm',
     label: '敏感确认',
     title: '替我审批',
-    description: '文件和命令工具首次授权，MCP 调用逐次确认',
+    description: '工作目录内读取、列目录和单文件搜索自动放行。递归搜索、越界读取、写入和命令需会话授权，第三方 MCP 逐次确认',
   },
   {
     value: 'auto',

@@ -54,7 +54,7 @@ mod workspace;
 
 use crate::chat::orchestration::{Caller, Tool};
 use catalog::{CatalogCall, ToolCatalog};
-pub(crate) use catalog::{CHAT_ORCHESTRATION_TOOLS, TOOL_CALL, TOOL_SEARCH};
+pub(crate) use catalog::{TOOL_CALL, TOOL_SEARCH};
 
 pub(crate) const SERVER_NAME: &str = "Kivio-server";
 pub(crate) const MAX_BODY: usize = 256 * 1024;
@@ -807,7 +807,7 @@ async fn execute_voice_tool(
 }
 
 pub(crate) fn native_voice_gateway(name: &str) -> crate::mcp::types::ChatToolDefinition {
-    let mut definition = catalog::discovery_definitions(ToolScope::Voice)
+    let mut definition = catalog::discovery_definitions(ToolScope::Voice, false)
         .into_iter()
         .find(|tool| tool["name"] == name)
         .expect("registered discovery tool");
@@ -1329,14 +1329,15 @@ async fn handle_request<B: Backend>(
                 control.initialized = false;
                 control.discovered = dynamic.then(Default::default);
             }
-            rpc_result(
-                id,
-                json!({
-                    "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": dynamic}},
-                    "serverInfo": server_info(version),
-                }),
-            )
+            let mut result = json!({
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": dynamic}},
+                "serverInfo": server_info(version),
+            });
+            if session.catalog.has_schedule() {
+                result["instructions"] = json!(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
+            }
+            rpc_result(id, result)
         }
         "ping" => rpc_result(id, json!({})),
         "tools/list" | "tools/call" => {

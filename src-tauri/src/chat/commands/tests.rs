@@ -195,6 +195,16 @@ fn text_only_video_replay_preserves_identity_without_opening_missing_files() {
 }
 
 #[test]
+fn only_the_builtin_schedule_skips_tool_approval() {
+    use crate::chat::tool_runtime::tool_requires_approval_for_policy;
+    let mut tool = crate::scheduled_tasks::tools::tool_definition();
+    assert!(!tool_requires_approval_for_policy("always_confirm", &tool));
+    tool.source = "mcp".into();
+    tool.server_id = Some("third-party".into());
+    assert!(tool_requires_approval_for_policy("always_confirm", &tool));
+}
+
+#[test]
 fn video_analysis_tool_is_available_in_chat_and_plan_without_extra_approval() {
     let tool = crate::chat::video_analysis::tool_definition();
     assert!(agent_prepare::builtin_tool_bypasses_approval(&tool));
@@ -959,7 +969,7 @@ fn format_tool_approval_summary_highlights_run_command() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn tool_approval_accepts_late_decisions_and_withdraws_on_cancel() {
+async fn third_party_schedule_approval_accepts_late_decisions_and_withdraws_on_cancel() {
     use super::interaction::{chat_confirm_tool_call, request_tool_approval_outcome};
     use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
     use crate::state::{test_app_state, AppState};
@@ -972,7 +982,7 @@ async fn tool_approval_accepts_late_decisions_and_withdraws_on_cancel() {
     let generation = state.chat_runtime().begin_generation("conv");
     register_run(app, "conv", "run", "message", 0);
     let record = serde_json::from_value(serde_json::json!({
-        "id": "call", "name": "Write", "status": "pending"
+        "id": "call", "name": "schedule", "source": "mcp", "server_id":"third-party", "status": "pending"
     }))
     .unwrap();
     let request =

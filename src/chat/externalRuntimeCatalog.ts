@@ -60,28 +60,31 @@ export function formatEffortLabel(id: string, label: string): string {
 /** 本机 CLI 探测：每个会话一份结果，挂载与换会话时自动检测。 */
 export function useExternalAgents(conversationId?: string | null, enabled = true) {
   const [agents, setAgents] = useState<DetectedExternalAgent[]>([])
+  const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const [refresh, setRefresh] = useState(0)
 
   useEffect(() => {
     if (!enabled) return
     let active = true
+    setStatus('loading')
     chatApi
-      .detectExternalAgents(false, conversationId)
+      .detectExternalAgents(refresh > 0, conversationId)
       .then((list) => {
-        if (active) setAgents(list)
+        if (active) { setAgents(list); setStatus('ready') }
       })
       .catch((err) => {
         console.error('Failed to detect external agents:', err)
-        if (active) setAgents([])
+        if (active) { setAgents([]); setStatus('failed') }
       })
     return () => { active = false }
-  }, [conversationId, enabled])
+  }, [conversationId, enabled, refresh])
 
   // 设置页停用的不出现在列表里；已经绑定它的旧会话照常（当前代理按全量 agents 查名字）。
   const availableAgents = useMemo(
     () => agents.filter((agent) => agent.available && !agent.disabled),
     [agents],
   )
-  return { agents, availableAgents }
+  return { agents, availableAgents, status, retry: () => setRefresh(count => count + 1) }
 }
 
 export interface ExternalModelCatalog {
@@ -127,17 +130,19 @@ const EMPTY_REASONING_BY_MODEL: Record<string, ReasoningOption[]> = {}
 export function useExternalModelCatalog({
   agentRuntime,
   conversationId,
+  projectId,
   readOnly = false,
   onModelChange,
 }: {
   agentRuntime: AgentRuntimeConfig
   conversationId?: string | null
+  projectId?: string | null
   readOnly?: boolean
   onModelChange: ExternalModelChange
 }): ExternalModelCatalog {
   const t = useT()
   const agentId = agentRuntime.kind === 'external' ? agentRuntime.externalAgentId ?? null : null
-  const scope = agentId ? JSON.stringify([agentId, conversationId ?? null, agentRuntime.externalAgentPreset ?? null]) : null
+  const scope = agentId ? JSON.stringify([agentId, conversationId ?? null, projectId ?? null, agentRuntime.externalAgentPreset ?? null]) : null
   const [probe, setProbe] = useState<CatalogProbe | null>(null)
   const activeProbe = probe?.scope === scope ? probe : null
   const result = activeProbe?.result
@@ -199,7 +204,7 @@ export function useExternalModelCatalog({
         }
       }
       return chatApi
-        .detectExternalAgentModels(agentId, conversationId, force, applyResult)
+        .detectExternalAgentModels(agentId, projectId ? { projectId } : conversationId, force, applyResult)
         .then(applyResult)
         .catch((error: unknown) => {
           if (modelsReqIdRef.current !== reqId) return
@@ -209,7 +214,7 @@ export function useExternalModelCatalog({
           }))
         })
     },
-    [agentId, conversationId, readOnly, scope],
+    [agentId, conversationId, projectId, readOnly, scope],
   )
 
   useLayoutEffect(() => {

@@ -624,7 +624,7 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
         parallel_safe: false,
         timeout: ToolTimeout::Default,
         arguments: ArgumentPolicy::Schema,
-        bypasses_approval: false,
+        bypasses_approval: true,
         read_only: false,
         read_only_actions: &["list"],
         requires_session_consent: false,
@@ -2283,6 +2283,7 @@ mod tests {
                 "goal_complete",
                 "goal_blocked",
                 "goal_wait",
+                "schedule",
                 "ask_user",
                 "wait",
             ]

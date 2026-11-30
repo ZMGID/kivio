@@ -709,6 +709,7 @@ pub async fn compute_external_context_state_with_probe(
             state,
             def,
             Some(&conversation.id),
+            None,
             false,
             false,
         )

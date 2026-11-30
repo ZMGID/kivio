@@ -18,17 +18,18 @@ afterEach(() => {
   settings.providers[0].enabledModels = ['model-a', 'model-b']
 })
 
-it('keeps a panel-hosted model menu outside clipping ancestors and commits a selected model', async () => {
+it.each([false, true])('keeps a panel-hosted model menu accessible and commits a selection (inside dialog: %s)', async insideDialog => {
   function Panel() {
     const [model, setModel] = useState('model-a')
     return <section aria-label="翻译设置" style={{ overflow: 'hidden', height: 32 }}>
       <ModelSelector portal currentProviderId="provider" currentModel={model} onModelChange={(_, value) => setModel(value)} />
     </section>
   }
-  render(<Panel />)
+  render(insideDialog ? <dialog open><Panel /></dialog> : <Panel />)
   fireEvent.click(screen.getByRole('button', { name: 'model-a' }))
   const choice = await screen.findByRole('button', { name: 'model-b' })
   expect(screen.getByRole('region', { name: '翻译设置' })).not.toContainElement(choice)
+  if (insideDialog) expect(screen.getByRole('dialog')).toContainElement(choice)
   fireEvent.click(choice)
   expect(screen.getByRole('button', { name: 'model-b' })).toHaveAttribute('aria-expanded', 'false')
   expect(screen.queryByRole('button', { name: 'model-a' })).not.toBeInTheDocument()

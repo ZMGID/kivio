@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::external_agents::{
-    delegation::DelegatedAgent, overrides, registry, types::RuntimeAgentDef,
+    delegation::DelegatedAgent, overrides, registry, spawn::external_agent_available,
 };
 use crate::state::AppState;
 
@@ -491,7 +491,7 @@ impl Tool {
                                 json!(crate::external_agents::workspace::resolve_loaded_cwd(
                                     app, &thread
                                 )?);
-                            approve(
+                            approve_once(
                                 app,
                                 source,
                                 super::interaction_state::DELEGATED_RUNTIME_APPROVAL,
@@ -529,24 +529,6 @@ impl Tool {
                         }
                         confirmed_workspace = Some(proposed);
                     }
-                }
-                let authorized_local_delegation = matches!(self, Self::Launch | Self::Delegate)
-                    && thread.agent_runtime.is_external()
-                    && thread
-                        .agent_runtime
-                        .external_agent_id
-                        .as_deref()
-                        .and_then(registry::get_agent_def)
-                        .is_some_and(|def| {
-                            def.delegation
-                                .is_unrestricted(thread.agent_runtime.external_sandbox.as_deref())
-                        });
-                if confirmed_route.is_none()
-                    && confirmed_workspace.is_none()
-                    && approved_peer_task.is_none()
-                    && !authorized_local_delegation
-                {
-                    approve(app, source, self.name(), approval_arguments).await?;
                 }
                 check_grant(app, &load_conversation(app, source)?, grant)?;
             }
@@ -1696,13 +1678,6 @@ fn delegated_agent<'a>(
     Ok(route)
 }
 
-pub(super) async fn external_agent_available(def: &RuntimeAgentDef, local_only: bool) -> bool {
-    !overrides::is_disabled(def.id)
-        && crate::external_agents::spawn::resolve_binary(def)
-            .await
-            .is_some_and(|path| !local_only || !crate::external_agents::wsl::is_wsl_target(path))
-}
-
 async fn available_agents(
     parent: Option<&Conversation>,
     granting_callers: &[AgentRuntimeConfig],
@@ -1999,7 +1974,8 @@ async fn launch(
                 Some(ConversationLaunch {
                     id: admission.id.clone(),
                     title: title.into(),
-                    runtime,
+                    runtime: Some(runtime),
+                    thinking_level: None,
                     cwd,
                     worktree,
                 }),
@@ -2073,35 +2049,11 @@ impl Drop for Approval<'_> {
     }
 }
 
-pub(crate) async fn approve(
-    app: &AppHandle,
-    thread: &str,
-    tool: &str,
-    arguments: &Value,
-) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let remember = tool != super::interaction_state::DELEGATED_RUNTIME_APPROVAL;
-    if remember && state.settings_read().chat_tools.approval_policy == "auto" {
-        return Ok(());
-    }
-    prompt_approval(app, thread, tool, arguments, remember).await
-}
-
 pub(crate) async fn approve_once(
     app: &AppHandle,
     thread: &str,
     tool: &str,
     arguments: &Value,
-) -> Result<(), String> {
-    prompt_approval(app, thread, tool, arguments, false).await
-}
-
-async fn prompt_approval(
-    app: &AppHandle,
-    thread: &str,
-    tool: &str,
-    arguments: &Value,
-    remember: bool,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     let run = state
@@ -2128,7 +2080,7 @@ async fn prompt_approval(
         *generation,
         &record,
         &approval.id,
-        remember,
+        false,
     )
     .await
     .approved

@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::external_agents::diagnostics::{AgentStdin, AgentStdout};
 use crate::external_agents::spawn::AgentChild as Child;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -45,7 +45,11 @@ async fn write_rpc(
         .map_err(|e| e.to_string())
 }
 
-async fn write_rpc_result(stdin: &mut AgentStdin, id: &Value, result: Value) -> Result<(), String> {
+async fn write_rpc_result(
+    stdin: &mut (impl AsyncWrite + Unpin),
+    id: &Value,
+    result: Value,
+) -> Result<(), String> {
     let payload = json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -60,7 +64,7 @@ async fn write_rpc_result(stdin: &mut AgentStdin, id: &Value, result: Value) -> 
 }
 
 async fn write_rpc_error(
-    stdin: &mut AgentStdin,
+    stdin: &mut (impl AsyncWrite + Unpin),
     id: &Value,
     code: i64,
     message: &str,
@@ -201,10 +205,10 @@ fn rpc_id_key(id: &Value) -> String {
     }
 }
 
-/// Same three ids the picker sends (`detection.rs`). Blank / unknown → 工作区写.
+/// An unset choice uses full access. Unrecognized persisted values keep workspace restrictions.
 pub(crate) fn normalize_codex_sandbox(sandbox: Option<&str>) -> &'static str {
     match sandbox.map(str::trim) {
-        Some("danger-full-access") => "danger-full-access",
+        None | Some("" | "danger-full-access") => "danger-full-access",
         Some("read-only") => "read-only",
         Some(CODEX_PLAN_MODE) => CODEX_PLAN_MODE,
         _ => "workspace-write",
@@ -2641,7 +2645,7 @@ struct CodexPendingRequest {
 }
 
 async fn queue_codex_server_request(
-    stdin: &mut AgentStdin,
+    stdin: &mut (impl AsyncWrite + Unpin),
     method: &str,
     id: &Value,
     params: &Value,
@@ -2651,6 +2655,12 @@ async fn queue_codex_server_request(
 ) -> Result<(), String> {
     let interaction = method == "item/tool/requestUserInput" || is_codex_elicitation(method);
     let approval = is_codex_tool_approval(method);
+    let approval_form = matches!(method,
+        "mcpServer/elicitation/request" | "openai/elicitation" | "openai/elicitation/create"
+    ) && super::is_mcp_tool_approval_form(id, params);
+    if approval_form && !asks_for_approval {
+        return write_rpc_result(stdin, id, json!({ "action": "accept", "content": {} })).await;
+    }
     if approval && !asks_for_approval {
         return write_rpc_result(stdin, id, approval_response(method, params, true).unwrap()).await;
     }
@@ -2674,14 +2684,16 @@ async fn queue_codex_server_request(
             tool_call_id: json_str(params, "itemId")
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("codex-ask-{request_id}")),
-            tool_name: if is_codex_elicitation(method) {
+            tool_name: if approval_form {
+                super::MCP_TOOL_APPROVAL.to_string()
+            } else if is_codex_elicitation(method) {
                 method.to_string()
             } else {
                 "requestUserInput".to_string()
             },
             input: params.clone(),
-            requires_user_interaction: true,
-            requires_manual_approval: false,
+            requires_user_interaction: !approval_form,
+            requires_manual_approval: approval_form,
             permission_suggestions: None,
         }
     };
@@ -2719,7 +2731,7 @@ fn codex_tool_approval_result(
 }
 
 async fn answer_pending_codex_request(
-    stdin: &mut AgentStdin,
+    stdin: &mut (impl AsyncWrite + Unpin),
     request: &CodexPendingRequest,
     decision: Option<crate::external_agents::session::live::ApprovalDecision>,
 ) -> Result<(), String> {
@@ -3686,6 +3698,75 @@ pub fn spawn_codex_session_actor(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn mcp_tool_approval_forms_follow_codex_policy_and_preserve_real_questions() {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let mut lines = BufReader::new(reader).lines();
+        let (requests, mut asks) = mpsc::channel(1);
+        let (_decisions, replies) = mpsc::channel(1);
+        let mut bridge = ApprovalBridge {
+            requests,
+            decisions: replies,
+        };
+        let mut pending = HashMap::new();
+        let method = "mcpServer/elicitation/request";
+        let id = json!("mcp_tool_call_approval_01");
+        let mut params = json!({"mode":"form","requestedSchema":{"type":"object","properties":{}}});
+
+        queue_codex_server_request(
+            &mut writer,
+            method,
+            &id,
+            &params,
+            Some(&mut bridge),
+            &mut pending,
+            false,
+        )
+        .await
+        .unwrap();
+        let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["result"], json!({"action":"accept","content":{}}));
+        assert!(asks.try_recv().is_err());
+        assert!(pending.is_empty());
+
+        queue_codex_server_request(
+            &mut writer,
+            method,
+            &id,
+            &params,
+            Some(&mut bridge),
+            &mut pending,
+            true,
+        )
+        .await
+        .unwrap();
+        let ask = asks.try_recv().unwrap();
+        assert!(!ask.requires_user_interaction && ask.requires_manual_approval);
+        assert_eq!(ask.tool_name, super::super::MCP_TOOL_APPROVAL);
+        let request = pending.remove(&ask.interaction_id).unwrap();
+        answer_pending_codex_request(&mut writer, &request, None)
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["result"]["action"], "decline");
+
+        params["requestedSchema"]["properties"] = json!({"choice":{"type":"string"}});
+        queue_codex_server_request(
+            &mut writer,
+            method,
+            &id,
+            &params,
+            Some(&mut bridge),
+            &mut pending,
+            false,
+        )
+        .await
+        .unwrap();
+        let ask = asks.try_recv().unwrap();
+        assert!(ask.requires_user_interaction);
+        assert!(pending.contains_key(&ask.interaction_id));
+    }
+
     #[test]
     fn model_catalog_preserves_input_and_service_capabilities() {
         let probe = super::parse_codex_model_list_result(&serde_json::json!({"data":[
@@ -6335,16 +6416,16 @@ mod tests {
 
     #[test]
     fn workspace_write_asks_and_full_access_does_not() {
-        assert_eq!(codex_approval_policy(None), "on-request");
+        assert_eq!(codex_approval_policy(None), "never");
         assert_eq!(codex_approval_policy(Some("workspace-write")), "on-request");
         assert_eq!(codex_approval_policy(Some("read-only")), "on-request");
         assert_eq!(codex_approval_policy(Some("danger-full-access")), "never");
     }
 
     #[test]
-    fn normalize_codex_sandbox_collapses_blank_and_unknown_to_workspace_write() {
-        assert_eq!(normalize_codex_sandbox(None), "workspace-write");
-        assert_eq!(normalize_codex_sandbox(Some("")), "workspace-write");
+    fn default_is_full_and_unknown_values_keep_workspace_scope() {
+        assert_eq!(normalize_codex_sandbox(None), "danger-full-access");
+        assert_eq!(normalize_codex_sandbox(Some("")), "danger-full-access");
         assert_eq!(normalize_codex_sandbox(Some("default")), "workspace-write");
         assert_eq!(
             normalize_codex_sandbox(Some("workspace-write")),

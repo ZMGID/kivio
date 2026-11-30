@@ -6,8 +6,7 @@ import { isTauriRuntime } from '../utils'
 import { scheduleIdleTask } from '../idleTask'
 import { readChatToolAvailability } from '../toolAvailability'
 import { useTauriEvent } from './useTauriEvent'
-
-export const DEFAULT_APPROVAL_POLICY = 'readonly_auto_sensitive_confirm'
+import { DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
 
 export interface UseChatToolIndicatorOptions {
   /** 审批策略 / MCP 开关落盘后通知宿主（App 级 settings 变更回调）。 */

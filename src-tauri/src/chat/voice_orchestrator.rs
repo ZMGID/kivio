@@ -247,6 +247,7 @@ async fn send_and_answer(app: &AppHandle, id: &str, request: String) -> Result<S
     let user_id = match outcome? {
         QueuedSendOutcome::Sent { user_message_id } => user_message_id,
         QueuedSendOutcome::Cancelled => return Err("发送已取消".into()),
+        QueuedSendOutcome::Interrupted => return Err("回复已中断".into()),
     };
     let conversation = repository(app)
         .get(app, id)
@@ -356,7 +357,7 @@ pub(super) async fn create_thread(
     if agent != "kivio" {
         let def = crate::external_agents::registry::get_agent_def(&agent)
             .ok_or_else(|| format!("外部 CLI 代理不可用：{agent}"))?;
-        if !super::orchestration::external_agent_available(def, false).await {
+        if !crate::external_agents::spawn::external_agent_available(def, false).await {
             return Err(format!("外部 CLI 代理不可用：{agent}"));
         }
     }
@@ -413,7 +414,8 @@ pub(super) async fn create_thread(
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("conv_{}", uuid::Uuid::new_v4())),
             title: title.into(),
-            runtime,
+            runtime: Some(runtime),
+            thinking_level: None,
             cwd: None,
             worktree: None,
         }),

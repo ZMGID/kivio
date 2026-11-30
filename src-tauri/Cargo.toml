@@ -48,6 +48,7 @@ serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 yaml-edit = { version = "0.3.6", default-features = false }
 # OpenCode 官方配置允许 JSONC；与 cc-switch 一样用 JSON5 解析器兼容注释与尾逗号。
 json5 = "0.4"
+jsonc-parser = { version = "0.34", features = ["cst"] }
 schemars = "1.2.2"
 ts-rs = { version = "12.0.1", features = ["serde-json-impl"] }
 # gzip：api.rs 请求体压缩开关 + rapidocr 模型解包（跨平台）

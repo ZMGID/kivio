@@ -550,19 +550,8 @@ export type SkillFileEntry = {
   sizeBytes: number
 }
 
-export type AgentRuntimeConfig = {
-  kind: 'builtin' | 'external'
-  externalAgentId?: string | null
-  external_agent_id?: string | null
-  externalModel?: string | null
-  external_model?: string | null
-  externalReasoning?: string | null
-  external_reasoning?: string | null
-  externalSandbox?: string | null
-  external_sandbox?: string | null
-  externalAgentPreset?: string | null
-  external_agent_preset?: string | null
-}
+import type { AgentRuntimeConfig } from './externalCliSettings'
+export type { AgentRuntimeConfig } from './externalCliSettings'
 
 export type ChatModeConfig = {
   systemPrompt?: string

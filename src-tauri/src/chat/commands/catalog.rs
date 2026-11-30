@@ -147,6 +147,17 @@ fn sidebar_delegated_parents(
         .collect()
 }
 
+#[tauri::command]
+pub(crate) async fn chat_get_conversation_summaries(
+    app: AppHandle,
+    ids: HashSet<String>,
+) -> Result<Vec<ConversationListItem>, String> {
+    crate::chat::repository::repository(&app)
+        .list_by_ids(&app, ids)
+        .await
+        .map_err(crate::chat::repository::repository_error)
+}
+
 #[cfg(test)]
 mod sidebar_tests {
     use super::*;
@@ -710,7 +721,8 @@ pub(crate) async fn create_chat_conversation_internal(
 pub(crate) struct ConversationLaunch {
     pub id: String,
     pub title: String,
-    pub runtime: crate::chat::types::AgentRuntimeConfig,
+    pub runtime: Option<crate::chat::types::AgentRuntimeConfig>,
+    pub thinking_level: Option<String>,
     pub cwd: Option<String>,
     pub worktree: Option<crate::chat::types::ConversationWorktree>,
 }
@@ -866,7 +878,10 @@ pub(crate) async fn create_chat_conversation_configured(
             if let Some(launch) = launch {
                 conversation.id = launch.id;
                 conversation.title = launch.title;
-                conversation.agent_runtime = launch.runtime;
+                if let Some(runtime) = launch.runtime {
+                    conversation.agent_runtime = runtime;
+                }
+                conversation.thinking_level = launch.thinking_level;
                 conversation.external_cwd = launch.cwd;
                 conversation.worktree = launch.worktree;
             }

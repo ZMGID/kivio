@@ -1,24 +1,69 @@
 import { parsedRecord, record, text } from '../api/subagents'
 import type { ToolCallRecord } from './types'
 
-const prefix = /^(?:Run )?(?:mcp__|mcp_)?(?:kivio-server|kivio)(?:__|[./_])([a-z0-9_]+)$/i
-const isKivioServer = (value: unknown) => typeof value === 'string' && /^(kivio-server|kivio)$/i.test(value)
+const prefix = /^(?:Run |Running |Calling )?(?:mcp__|mcp_)?(?:kivio[-_]server|kivio)(?:__|[./_])([a-z0-9_]+)(?: \(MCP\))?$/i
+const isKivioServer = (value: unknown) => typeof value === 'string' && /^(kivio[-_]server|kivio)$/i.test(value)
+const geminiDispatcherId = /^mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_\d+_\d+$/
 
-export function kivioMcpInvocation(tool: ToolCallRecord): { name: string; args: Record<string, unknown> } | null {
+type Invocation = { name: string; args: Record<string, unknown>; nestedStatus?: 'running' | 'completed' | 'error' }
+
+function invocation(name: string, args: Record<string, unknown>): Invocation | null {
+  if (name.toLowerCase() === 'tool_call') {
+    return typeof args.name === 'string' ? { name: args.name, args: parsedRecord(args.arguments) } : null
+  }
+  return { name: name.toLowerCase(), args }
+}
+
+function codeModeSchedule(structured: Record<string, unknown>): Invocation | null {
+  const calls = record(record(structured.rawOutput).metadata).toolCalls
+  if (!Array.isArray(calls)) return null
+  let schedule: Invocation | null = null
+  for (const entry of calls) {
+    const { tool, input, status } = record(entry)
+    const name = prefix.exec(text(tool))?.[1]
+    if (name === 'tool_search') continue
+    if (!name || schedule || (status !== 'running' && status !== 'completed' && status !== 'error')) return null
+    const call = invocation(name, record(input))
+    if (call?.name !== 'schedule') return null
+    schedule = { ...call, nestedStatus: status }
+  }
+  return schedule
+}
+
+export function kivioMcpInvocation(tool: ToolCallRecord): Invocation | null {
   const rawName = tool.tool_name || tool.toolName || tool.name || ''
   const structured = record(tool.structured_content ?? tool.structuredContent)
   const hasKivioServer = isKivioServer(tool.server_id ?? tool.serverId)
     || isKivioServer(tool.server_name ?? tool.serverName)
-  const name = [rawName, structured.name, structured.toolName]
+  const acp = structured.sessionUpdate === 'tool_call' || structured.sessionUpdate === 'tool_call_update'
+  const input = parsedRecord(tool.arguments ?? tool.args ?? tool.input)
+  const args = record(structured.rawInput ?? input.rawInput ?? (Object.keys(input).length ? input : structured))
+  if (acp && tool.source === 'external_cli') {
+    const metadata = record(record(structured._meta)['x.ai/tool'])
+    if (metadata.name === 'use_tool' && metadata.namespace === 'grok_build') {
+      const inner = /^Kivio-server__([a-z0-9_]+)$/.exec(text(args.tool_name))?.[1]
+      return inner ? invocation(inner, record(args.tool_input)) : null
+    }
+    if (geminiDispatcherId.test(text(structured.toolCallId))) {
+      if (structured.rawInput || input.rawInput) return invocation('tool_call', args)
+      // Gemini sends a display title without raw input. The qualified call ID identifies the dispatcher.
+      if (/^tool_call\(name: schedule(?:,|\))/.test(text(structured.title))) return { name: 'schedule', args: {} }
+      return null
+    }
+  }
+  const name = (acp ? [rawName, structured.name, structured.toolName] : [rawName])
     .map(candidate => typeof candidate === 'string' ? prefix.exec(candidate)?.[1] : undefined)
     .find(Boolean) ?? (hasKivioServer ? rawName : '')
-  if (!name) return null
-  const input = parsedRecord(tool.arguments ?? tool.args ?? tool.input)
-  const args = record(input.rawInput ?? structured.rawInput ?? input)
-  if (name.toLowerCase() === 'tool_call') {
-    return typeof args.name === 'string' ? { name: args.name, args: record(args.arguments) } : null
+  if (!name) return acp && tool.source === 'external_cli' && (rawName === 'execute' || structured.name === 'execute')
+    ? codeModeSchedule(structured) : null
+  if (acp && name === 'tool_call' && !structured.rawInput && !input.rawInput && structured.status === 'pending') {
+    const blocks = structured.content
+    if (Array.isArray(blocks) && blocks.length === 1) {
+      const content = record(record(blocks[0]).content)
+      if (content.type === 'text') return invocation(name, parsedRecord(content.text))
+    }
   }
-  return { name: name.toLowerCase(), args }
+  return invocation(name, args)
 }
 
 function recordedResult(tool: ToolCallRecord): unknown {
@@ -53,6 +98,10 @@ export function kivioMcpResult(tool: ToolCallRecord): Record<string, unknown> | 
   return Object.keys(result).length ? result : undefined
 }
 
+export function kivioMcpResultFailed(tool: ToolCallRecord): boolean {
+  return parsedRecord(recordedResult(tool)).isError === true
+}
+
 const specialLabels: Record<string, string> = {
   tool_search: 'Find Kivio tools',
   tool_call: 'Call Kivio tool',
@@ -74,10 +123,6 @@ const specialLabels: Record<string, string> = {
 }
 
 const actionLabels: Record<string, Record<string, string>> = {
-  schedule: {
-    list: 'List scheduled tasks', create: 'Create scheduled task', update: 'Update scheduled task',
-    delete: 'Delete scheduled task', run_now: 'Run scheduled task',
-  },
   kivio_thread_queue: {
     list: 'List queued messages', read: 'Read queued message', edit: 'Edit queued message',
     cancel: 'Cancel queued message', promote_to_steer: 'Send queued message as steer', reorder: 'Reorder queued messages',

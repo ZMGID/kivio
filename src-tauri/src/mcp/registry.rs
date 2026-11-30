@@ -1305,7 +1305,7 @@ async fn call_native_tool(
     let workspace = resolve_native_workspace(
         app,
         &settings.chat_tools.native_tools.working_directory,
-        native_ctx.as_ref(),
+        native_ctx.as_ref().map(|ctx| (ctx.conversation_id.as_str(), ctx.run_id.as_str())),
     )
     .await?;
 
@@ -1470,27 +1470,27 @@ fn read_continuation_footer(result: &ReadFileResult) -> String {
     }
 }
 
-async fn resolve_native_workspace(
+pub(crate) async fn resolve_native_workspace(
     app: &AppHandle,
     working_directory: &str,
-    native_ctx: Option<&NativeToolContext<'_>>,
+    run: Option<(&str, &str)>,
 ) -> Result<NativeToolWorkspace, String> {
-    let Some(native_ctx) = native_ctx else {
+    let Some((conversation_id, run_id)) = run else {
         return Ok(NativeToolWorkspace::standalone());
     };
     if let Some(directory) = crate::chat::sub_agent::lifecycle::cwd_for_run(
         &app.state::<AppState>().sub_agents,
-        &native_ctx.run_id,
+        run_id,
     ) {
         return Ok(NativeToolWorkspace::conversation(directory));
     }
     if let Some(workspace) = crate::automation::workspace_for_conversation(
         working_directory,
-        &native_ctx.conversation_id,
+        conversation_id,
     ) {
         return workspace;
     }
-    let (owned_app, id) = (app.clone(), native_ctx.conversation_id.clone());
+    let (owned_app, id) = (app.clone(), conversation_id.to_owned());
     let conversation = tokio::task::spawn_blocking(move || {
         crate::chat::storage::load_conversation(&owned_app, &id)
     })
@@ -1500,7 +1500,7 @@ async fn resolve_native_workspace(
     .map_err(|err| {
         format!(
             "Resolve native tool workspace failed for conversation {}: {err}",
-            native_ctx.conversation_id
+            conversation_id
         )
     })?;
     let Some(project) = crate::chat::storage::resolve_conversation_project(app, &conversation)?

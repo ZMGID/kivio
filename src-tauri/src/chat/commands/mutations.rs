@@ -624,7 +624,7 @@ pub(crate) async fn chat_regenerate_message(
     }
     strip_transcripts_for_frontend(&mut conversation);
     match reply_outcome {
-        Ok(()) => Ok(serde_json::json!({
+        Ok(_) => Ok(serde_json::json!({
             "success": true,
             "conversation": conversation,
             "warning": warning,

@@ -3,6 +3,43 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-timeline.html'
 const viewport = '.chat-scroll-viewport'
 
+for (const provider of ['Codex', 'Antigravity']) {
+  test(`shows the ${provider} schedule call during creation and its reported result`, async ({ page }) => {
+    await open(page)
+    const args = { action: 'create', name: 'Daily news', prompt: 'Collect the latest AI news',
+      schedule: { kind: 'daily', time: '09:00' } }
+    const input = { name: 'schedule', arguments: args }
+    const call = provider === 'Codex'
+      ? { name: 'mcp__Kivio-server__tool_call', structuredContent: input }
+      : { name: 'Run mcp_Kivio-server_tool_call', structuredContent: {
+        sessionUpdate: 'tool_call', name: 'mcp_Kivio-server_tool_call', rawInput: input, args: input,
+      } }
+    await page.evaluate(call => chatTimeline.beginTool({
+      ...call, argumentsPreview: JSON.stringify(call.structuredContent),
+    }), call)
+    await expect(page.getByRole('button', { name: '正在创建定时任务 Daily news' })).toBeVisible()
+    await page.evaluate(({ call, provider }) => {
+      const receipt = { created: { id: 'daily-news', name: 'Daily news', nextRunAt: '2026-12-01 09:00 +08:00 (Tue)' } }
+      const wire = JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(receipt) }], structuredContent: receipt })
+      chatTimeline.updateTool({ ...call, argumentsPreview: JSON.stringify(call.structuredContent), status: 'success',
+        resultPreview: provider === 'Codex' ? wire.slice(0, -10) + '...' : call.name,
+        structuredContent: provider === 'Codex' ? { ...call.structuredContent, kivioMcpResult: receipt }
+          : { ...call.structuredContent, kivioMcpText: call.name },
+      })
+    }, { call, provider })
+    await expect(page.getByRole('button', { name: '正在创建定时任务 Daily news' })).toHaveCount(0)
+    if (provider === 'Codex') {
+      await expect(page.getByText('已创建定时任务', { exact: true })).toBeVisible()
+      await expect(page.getByText('下次执行 2026-12-01 09:00 +08:00 (Tue)', { exact: true })).toBeVisible()
+    } else {
+      await expect(page.getByRole('button', { name: '创建定时任务 · 调用已结束 Daily news' })).toBeVisible()
+      await expect(page.getByText('已创建定时任务', { exact: true })).toHaveCount(0)
+    }
+    await page.getByRole('button', { name: '查看定时任务' }).click()
+    await expect(page).toHaveURL(/#chat\/schedules$/)
+  })
+}
+
 test('shows Antigravity scheduled wakes as waiting and keeps the prompt readable', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 640 })
   await open(page)

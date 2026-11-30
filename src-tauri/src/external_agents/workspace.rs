@@ -155,7 +155,11 @@ fn project_cli_root_for_conversation(
     let Some(project_id) = project_id.filter(|id| !id.trim().is_empty()) else {
         return Ok(None);
     };
-    project_cli_root(find_project_by_id(app, project_id)?).map(Some)
+    project_cli_root_by_id(app, project_id).map(Some)
+}
+
+pub(super) fn project_cli_root_by_id(app: &AppHandle, project_id: &str) -> Result<PathBuf, String> {
+    project_cli_root(find_project_by_id(app, project_id)?)
 }
 
 pub(crate) fn project_cli_root(project: ChatProject) -> Result<PathBuf, String> {

@@ -56,6 +56,8 @@ async function fixture(t) {
             response.end(`event: message\ndata: ${JSON.stringify(notice)}\n\nevent: message\ndata: ${JSON.stringify(reply)}\n\n`)
             return
           }
+        } else if (name === 'tool_call' && args.name === 'schedule') {
+          result = { content: [{ type: 'text', text: 'Scheduled' }], structuredContent: { created: { id: 'schedule-1' } } }
         } else {
           if (args.html === 'wait') { started.resolve(message.id); return }
           if (args.html === 'error') result = { isError: true, content: [{ type: 'text', text: 'Invalid HTML' }] }
@@ -121,6 +123,17 @@ test('Pi keeps credentials separate and cannot call after revocation', async t =
   assert.deepEqual(calls.filter(call => call.method === 'tools/call').map(call => call.authorization), ['Bearer a', 'Bearer b'])
   state.revoked = true
   await assert.rejects(a.execute('late'), /failed \(401\)/)
+})
+
+test('Pi forwards scheduling through the registered conversation tool without extension UI', async t => {
+  const { calls, load } = await fixture(t)
+  const client = await load()
+  const args = { name: 'schedule', arguments: { action: 'create', name: 'Daily news',
+    prompt: 'Summarize the news', schedule: { kind: 'daily', time: '09:00' } } }
+  const result = await client.tools.get('mcp__Kivio-server__tool_call').execute('schedule-call', args)
+  assert.deepEqual(calls.at(-1).params, { name: 'tool_call', arguments: args })
+  assert.equal(calls.at(-1).authorization, 'Bearer conversation-a')
+  assert.equal(result.structuredContent.created.id, 'schedule-1')
 })
 
 test('Pi cancellation notifies MCP and shutdown prevents further requests', async t => {

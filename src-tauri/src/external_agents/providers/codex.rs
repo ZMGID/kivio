@@ -109,8 +109,8 @@ pub const CODEX_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
         // `codex_app_server::CODEX_PLAN_MODE`。
         ("plan", "计划 (只读)"),
         ("read-only", "只读"),
-        ("workspace-write", "工作区写 (默认)"),
-        ("danger-full-access", "完全"),
+        ("workspace-write", "工作区写"),
+        ("danger-full-access", "完全 (默认)"),
     ],
     list_models_args: Some(&["debug", "models"]),
     // `codex debug models` cold-start can exceed 5s（首次要拉配置/鉴权）；给 15s 免误判失败（F4）。

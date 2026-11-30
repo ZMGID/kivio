@@ -54,7 +54,7 @@ pub(super) async fn complete_assistant_reply(
     active_skill_id: Option<&str>,
     entry: crate::chat::agent::AgentRunEntry,
     resumed_jobs: Option<&[String]>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let mut outcome = complete_assistant_reply_inner(
         app,
         state,
@@ -69,7 +69,9 @@ pub(super) async fn complete_assistant_reply(
         resumed_jobs,
     )
     .await;
-    while outcome.is_ok() {
+    let supports_goal =
+        conversation.agent_runtime.kind == crate::chat::types::AgentRuntimeKind::Builtin;
+    while supports_goal && outcome.as_ref().is_ok_and(|reply| reply.error.is_none()) {
         if !conversation
             .goal_state
             .as_ref()
@@ -100,7 +102,13 @@ pub(super) async fn complete_assistant_reply(
         .await;
         outcome = next;
     }
-    if let Err(error) = &outcome {
+    let error = match &outcome {
+        Err(error) => Some(error.as_str()),
+        Ok(reply) => reply.error.as_deref(),
+    };
+    if let Some(error) =
+        error.or_else(|| (!supports_goal).then_some("Goal mode is available only for Kivio Agent"))
+    {
         if let Some(goal) = conversation
             .goal_state
             .as_ref()
@@ -120,7 +128,7 @@ pub(super) async fn complete_assistant_reply(
             }
         }
     }
-    if outcome.is_ok()
+    if error.is_none()
         && !conversation
             .goal_state
             .as_ref()
@@ -132,7 +140,7 @@ pub(super) async fn complete_assistant_reply(
             conversation,
         );
     }
-    outcome.map(|_| ())
+    outcome.map(|reply| reply.error)
 }
 
 #[derive(Clone, Copy)]
@@ -312,16 +320,13 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             )
             .await
             .map(|outcome| {
-                PreparedReply::Finished(match outcome {
-                    crate::external_agents::ExternalCliTurnOutcome::Completed
-                    | crate::external_agents::ExternalCliTurnOutcome::Failed(_)
-                    | crate::external_agents::ExternalCliTurnOutcome::Cancelled => {
-                        ArmReplyOutcome {
-                            history: None,
-                            message: None,
-                            error: None,
-                        }
-                    }
+                PreparedReply::Finished(ArmReplyOutcome {
+                    history: None,
+                    message: None,
+                    error: match outcome {
+                        crate::external_agents::ExternalCliTurnOutcome::Failed(summary) => Some(summary),
+                        _ => None,
+                    },
                 })
             });
         }

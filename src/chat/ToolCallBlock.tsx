@@ -5,8 +5,8 @@ import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { FileIcon } from '../components/FileIcon'
 import { Button } from '../components/Button'
 import { ExternalSubagentEvents, SubagentTimelineEvents } from './SubagentTimelineEvents'
-import { McpActionReceipt } from './McpActionReceipt'
-import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
+import { McpActionReceipt, ScheduledTasksLink } from './McpActionReceipt'
+import { mcpActionReceipt, scheduleCallLabel, type McpActionReceiptData, type ScheduleCall } from './mcpActionReceipts'
 import { AlertCircle, Bot, Brain, CheckCircle2, ChevronDown, CircleSlash, Clock, Copy, Download, ExternalLink, Eye, Film, FileSearch, FolderInput, FolderPlus, ImageOff, ImagePlus, ListChecks, Loader2, MessageCircleQuestion, Plug, Save, ScrollText, Search, SquareTerminal, Trash2, Workflow, Wrench, XCircle } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
@@ -117,6 +117,7 @@ function toolRawName(toolCall: ToolCallRecord): string {
 function toolActionName(toolCall: ToolCallRecord): string {
   const name = toolRawName(toolCall)
   if (name !== 'automation' && name !== 'schedule') return name
+  if (name === 'schedule' && toolCall.source && toolCall.source !== 'native') return name
   const action = parsedArguments(toolCall)?.action
   return typeof action === 'string'
     ? `${name}_${action}`
@@ -1833,13 +1834,17 @@ export function ToolCallCluster({
 function DefaultToolCallBlock({
   toolCall,
   defaultOpen = false,
-}: ToolCallBlockProps) {
+  scheduleCall,
+}: ToolCallBlockProps & { scheduleCall?: ScheduleCall }) {
   const t = useT()
-  const status = normalizeToolCallStatus(toolCall.status)
+  const status = scheduleCall?.status ?? normalizeToolCallStatus(toolCall.status)
   const [open, setOpen] = useWorkDisclosure('tool', toolRecordId(toolCall), defaultOpen)
 
-  const toolName = getToolName(t, toolCall)
-  const target = useMemo(() => getToolTarget(t, toolCall), [t, toolCall])
+  const toolName = scheduleCall ? scheduleCallLabel(t, scheduleCall) : getToolName(t, toolCall)
+  const target = useMemo(
+    () => scheduleCall ? compactText(scheduleCall.target, 140) : getToolTarget(t, toolCall),
+    [scheduleCall, t, toolCall],
+  )
   const args = useMemo(() => parsedArguments(toolCall), [toolCall])
   const fileMutation = useMemo(() => structuredFileMutation(toolCall), [toolCall])
   const inlineStats = useMemo(
@@ -1925,6 +1930,8 @@ function DefaultToolCallBlock({
             {stats}
           </Button>
         ) : stats}
+        {scheduleCall?.status === 'completed' && (scheduleCall.action === 'create' || scheduleCall.action === 'update')
+          && <ScheduledTasksLink />}
       </div>
 
       {hasDetails && (
@@ -2129,6 +2136,7 @@ export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = fals
 
 function ToolCallBlockComponent(props: ToolCallBlockProps) {
   const actionReceipt = props.actionReceipt ?? mcpActionReceipt(props.toolCall)
+  if (actionReceipt?.resource === 'schedule-call') return <DefaultToolCallBlock {...props} scheduleCall={actionReceipt} />
   if (actionReceipt) return <McpActionReceipt receipt={actionReceipt} />
   const message = messageFromKivioTool(props.toolCall)
   if (message) {

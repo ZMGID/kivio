@@ -469,34 +469,42 @@ pub fn enrich_path_windows() {
 /// is invisible until this runs — which is exactly the Kivio one-click install
 /// path, and why `npm.cmd` could start while `node ./cnoke.cjs` printed
 /// `'node' 不是内部或外部命令`.
-#[cfg(target_os = "windows")]
 pub fn refresh_path_now() {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let merged = refreshed_path();
+        if !merged.is_empty() {
+            std::env::set_var("PATH", merged);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn refreshed_path() -> String {
     let current = std::env::var("PATH").unwrap_or_default();
     let system = read_registry_path(true).map(|p| expand_env_vars(&p));
     let user = read_registry_path(false).map(|p| expand_env_vars(&p));
     let defaults = common_dirs_windows();
-    let merged = merge_paths_windows(
+    merge_paths_windows(
         &current,
         system.as_deref(),
         user.as_deref(),
         None,
         &defaults,
-    );
-    if !merged.is_empty() {
-        std::env::set_var("PATH", merged);
-    }
+    )
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn refresh_path_now() {
+pub(crate) fn refreshed_path() -> String {
+    let current = std::env::var("PATH").unwrap_or_default();
     #[cfg(target_os = "macos")]
     {
-        let current = std::env::var("PATH").unwrap_or_default();
         let defaults = common_dirs_macos(std::env::var_os("HOME").map(std::path::PathBuf::from));
-        let merged = merge_paths_unix(&current, None, &defaults);
-        if !merged.is_empty() {
-            std::env::set_var("PATH", merged);
-        }
+        merge_paths_unix(&current, None, &defaults)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        current
     }
 }
 

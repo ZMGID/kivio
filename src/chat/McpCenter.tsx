@@ -1,4 +1,5 @@
 import { FolderIcon as FolderOpen } from '../components/FileIcon'
+import { DEFAULT_APPROVAL_POLICY } from './approvalPolicies'
 import { ErrorNotice } from '../components/AppNotice'
 // MCP 整页（Chat 窗口「插件 → MCP」）。已安装按来源分组（个人 / 连接器 / 网络搜索 / 插件），
 // 与 Skill 页同一套「凡是已加载的都列出来」；插件与网络搜索 MCP 只读（开关在各自设置页）。
@@ -896,7 +897,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
                   <Toggle checked={chatTools?.enabled ?? false} onChange={(enabled) => persistChatTools({ enabled })} />
                 </div>
                 <div className="mt-4 grid grid-cols-[repeat(auto-fit,minmax(190px,1fr))] items-stretch gap-x-4 gap-y-5">
-                  {renderRuntimeSelect(t.chatMcpApprovalPolicy, chatTools?.approvalPolicy || 'auto', (approvalPolicy) => persistChatTools({ approvalPolicy }), [
+                  {renderRuntimeSelect(t.chatMcpApprovalPolicy, chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY, (approvalPolicy) => persistChatTools({ approvalPolicy }), [
                     { value: 'readonly_auto_sensitive_confirm', label: t.chatMcpApprovalOnce },
                     { value: 'always_confirm', label: t.chatMcpApprovalAlways },
                     { value: 'auto', label: t.chatMcpApprovalAuto },

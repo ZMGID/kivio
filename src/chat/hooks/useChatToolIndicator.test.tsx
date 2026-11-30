@@ -2,7 +2,8 @@ import { act, renderHook } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
 import { getSettingsCached, refreshSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
-import { DEFAULT_APPROVAL_POLICY, useChatToolIndicator } from './useChatToolIndicator'
+import { useChatToolIndicator } from './useChatToolIndicator'
+import { DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
 
 vi.mock('../../api/tauri', () => ({
   isTauriRuntime: () => true,

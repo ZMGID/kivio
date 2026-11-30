@@ -20,7 +20,7 @@ const capabilities: DetectedExternalAgent['capabilities'] = {
   account: 'unavailable',
 }
 
-// 后端 detection::sandbox_options_for 的档位表（claude 四档 / codex 三档 / opencode 两档）。
+// Mirrors the options exposed by detection::sandbox_options_for.
 const agents: DetectedExternalAgent[] = [
   {
     id: 'claude',
@@ -43,15 +43,16 @@ const agents: DetectedExternalAgent[] = [
     models: [],
     sandboxOptions: [
       { id: 'read-only', label: '只读' },
-      { id: 'workspace-write', label: '工作区写 (默认)' },
-      { id: 'danger-full-access', label: '完全' },
+      { id: 'workspace-write', label: '工作区写' },
+      { id: 'danger-full-access', label: '完全 (默认)' },
     ],
   },
   {
     id: 'opencode', name: 'OpenCode', available: true, models: [],
     capabilities,
     sandboxOptions: [
-      { id: 'build', label: '构建 (默认)' },
+      { id: 'full', label: '完全 (默认)' },
+      { id: 'build', label: '构建' },
       { id: 'plan', label: '计划 (只读)' },
     ],
   },
@@ -77,20 +78,23 @@ describe('derivePermissionModes（底栏模式胶囊）', () => {
     expect(options.map((o) => o.value)).toEqual(agents[1].sandboxOptions!.map((o) => o.id))
   })
 
-  it('opencode uses build by default and the same read-only eye and neutral tone as Claude plan', () => {
+  it('opencode defaults to full and preserves explicit build and plan selections', () => {
     const { options, current } = derivePermissionModes({
       target: 'titlebar',
       agentRuntime: externalRuntime('opencode'),
       agents,
     })
     const claude = derivePermissionModes({ target: 'titlebar', agentRuntime: externalRuntime('claude'), agents })
-    expect(current).toBe('build')
+    expect(current).toBe('full')
     expect(options.map(({ value, label }) => ({ value, label }))).toEqual(
       agents[2].sandboxOptions!.map(({ id, label }) => ({ value: id, label })),
     )
     expect(options[0].icon).toBe(ShieldCheck)
-    expect(options[1].icon).toBe(Eye)
-    expect(options[1].tone).toBe(claude.options[0].tone)
+    expect(options[2].icon).toBe(Eye)
+    expect(options[2].tone).toBe(claude.options[0].tone)
+    expect(derivePermissionModes({
+      target: 'titlebar', agentRuntime: externalRuntime('opencode', 'build'), agents,
+    }).current).toBe('build')
     expect(derivePermissionModes({
       target: 'titlebar', agentRuntime: externalRuntime('opencode', 'plan'), agents,
     }).current).toBe('plan')
@@ -115,7 +119,7 @@ describe('derivePermissionModes（底栏模式胶囊）', () => {
       target: 'titlebar',
       agentRuntime: externalRuntime('codex'),
       agents,
-    }).current).toBe('workspace-write')
+    }).current).toBe('danger-full-access')
   })
 
   it('显式选过就用选中的那档', () => {
@@ -138,21 +142,21 @@ describe('derivePermissionModes（顶栏权限按钮）', () => {
     const { options, current } = derivePermissionModes({
       target: 'titlebar',
       agentRuntime: builtinRuntime,
-      approvalPolicy: 'auto',
+      approvalPolicy: 'always_confirm',
     })
     expect(options.map((o) => o.value)).toEqual([
       'always_confirm',
       'readonly_auto_sensitive_confirm',
       'auto',
     ])
-    expect(current).toBe('auto')
+    expect(current).toBe('always_confirm')
   })
 
-  it('没有显式策略时回落到「敏感确认」', () => {
+  it('没有显式策略时使用「完全访问」', () => {
     expect(derivePermissionModes({
       target: 'titlebar',
       agentRuntime: builtinRuntime,
-    }).current).toBe('readonly_auto_sensitive_confirm')
+    }).current).toBe('auto')
   })
 
   it('本地 CLI 会话底栏给空表（档位归顶栏权限按钮）', () => {

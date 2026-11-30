@@ -1,3 +1,5 @@
+import type { AgentRuntimeConfig } from './externalCliSettings'
+
 export type ScheduleRule =
   | { kind: 'webhook' }
   | { kind: 'once'; at: number }
@@ -10,7 +12,7 @@ export type ScheduleRule =
 
 export type ScheduledTaskTarget =
   // Input only: the conversation is created and bound when the task is saved.
-  | { kind: 'newConversation'; providerId?: string | null; model?: string | null; projectId?: string | null; thinkingLevel?: 'off' | 'low' | 'medium' | 'high' | null }
+  | { kind: 'newConversation'; agentRuntime?: AgentRuntimeConfig | null; providerId?: string | null; model?: string | null; projectId?: string | null; thinkingLevel?: 'off' | 'low' | 'medium' | 'high' | null }
   | { kind: 'conversation'; conversationId: string }
 
 export interface ScheduledTask {

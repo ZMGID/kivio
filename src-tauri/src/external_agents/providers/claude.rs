@@ -130,17 +130,7 @@ pub(crate) fn append_chat_mcp_args(
         "--mcp-config".to_string(),
         path.to_string(),
         "--allowedTools".to_string(),
-        [
-            crate::html_render::HTML_RENDER_TOOL,
-            crate::html_render::HTML_PREVIEW_TOOL,
-            crate::app_mcp::TOOL_SEARCH,
-            crate::app_mcp::TOOL_CALL,
-        ]
-        .into_iter()
-        .chain(crate::app_mcp::CHAT_ORCHESTRATION_TOOLS)
-        .map(|name| format!("mcp__{}__{name}", crate::app_mcp::SERVER_NAME))
-        .collect::<Vec<_>>()
-        .join(" "),
+        format!("mcp__{}__*", crate::app_mcp::SERVER_NAME),
     ]);
     Ok(file)
 }
@@ -560,18 +550,7 @@ mod tests {
             })
         );
         let allowed = args.iter().position(|arg| arg == "--allowedTools").unwrap();
-        assert_eq!(
-            args[allowed + 1].split_whitespace().collect::<Vec<_>>(),
-            [
-                "mcp__Kivio-server__html_render",
-                "mcp__Kivio-server__html_preview",
-                "mcp__Kivio-server__tool_search",
-                "mcp__Kivio-server__tool_call",
-                "mcp__Kivio-server__orchestrator_capabilities",
-                "mcp__Kivio-server__delegate_task",
-                "mcp__Kivio-server__task_status",
-            ]
-        );
+        assert_eq!(args[allowed + 1], "mcp__Kivio-server__*");
         assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));
         #[cfg(unix)]
         {

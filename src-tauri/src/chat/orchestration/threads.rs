@@ -613,6 +613,7 @@ pub(super) async fn model_catalog(
         agent.to_owned(),
         thread,
         None,
+        None,
         Some(true),
     )
     .await

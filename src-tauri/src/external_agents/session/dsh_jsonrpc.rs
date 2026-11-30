@@ -470,7 +470,7 @@ impl DshJsonRpcSession {
         reasoning: Option<&str>,
         sandbox: Option<&str>,
         preset: Option<&str>,
-        mcp: Option<(&str, &str)>,
+        mcp: Option<&crate::app_mcp::McpCredential>,
         ensure_original_cwd: bool,
     ) -> Result<Self, String> {
         let _profile_boot_guard = DSH_PROFILE_BOOT_LOCK.lock().await;
@@ -514,12 +514,13 @@ impl DshJsonRpcSession {
                 "approvalRequests": true,
             });
             let mut init_params = init_params;
-            if let Some((url, authorization)) = mcp {
+            if let Some(credential) = mcp {
+                init_params["kivioMcpTools"] = json!(credential.listed_tool_names());
                 init_params["kivioMcp"] = json!({
                     "transport": "streamable-http",
                     "serverName": crate::app_mcp::SERVER_NAME,
-                    "url": url,
-                    "headers": {"Authorization": authorization},
+                    "url": credential.url,
+                    "headers": {"Authorization": credential.authorization},
                     "toolCallTimeoutMs": 630_000,
                     "startupTimeoutMs": 10_000,
                     "failOnStartupError": true,
@@ -1999,7 +2000,7 @@ fn resolve_model_route(selected: Option<&str>) -> ModelRoute {
 fn normalize_sandbox(sandbox: Option<&str>) -> &'static str {
     match sandbox.map(str::trim) {
         Some("read-only") => "read-only",
-        Some("danger-full-access") => "danger-full-access",
+        None | Some("" | "danger-full-access") => "danger-full-access",
         _ => "workspace-write",
     }
 }
@@ -3711,8 +3712,8 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_defaults_to_workspace_write() {
-        assert_eq!(normalize_sandbox(None), "workspace-write");
+    fn missing_sandbox_uses_full_access_and_preserves_explicit_modes() {
+        assert_eq!(normalize_sandbox(None), "danger-full-access");
         assert_eq!(normalize_sandbox(Some("default")), "workspace-write");
         assert_eq!(normalize_sandbox(Some("read-only")), "read-only");
         assert_eq!(

@@ -311,16 +311,16 @@ mod tests {
                 &[
                     ("plan", "计划 (只读)"),
                     ("read-only", "只读"),
-                    ("workspace-write", "工作区写 (默认)"),
-                    ("danger-full-access", "完全"),
+                    ("workspace-write", "工作区写"),
+                    ("danger-full-access", "完全 (默认)"),
                 ],
             ),
             (
                 "dsh",
                 &[
                     ("read-only", "只读"),
-                    ("workspace-write", "工作区写 (默认)"),
-                    ("danger-full-access", "完全"),
+                    ("workspace-write", "工作区写"),
+                    ("danger-full-access", "完全 (默认)"),
                 ],
             ),
             (
@@ -338,12 +338,12 @@ mod tests {
                     ("plan", "计划"),
                     ("accept-edits", "接受编辑"),
                     ("sandbox", "沙箱"),
-                    ("always-proceed", "完全放行"),
+                    ("always-proceed", "完全放行 (默认)"),
                 ],
             ),
             (
                 "opencode",
-                &[("build", "构建 (默认)"), ("plan", "计划 (只读)")],
+                &[("full", "完全 (默认)"), ("build", "构建"), ("plan", "计划 (只读)")],
             ),
         ];
 

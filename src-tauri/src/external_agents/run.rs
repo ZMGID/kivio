@@ -384,7 +384,7 @@ async fn run_external_cli_reply_owned(
     } else {
         live_set_system_prompt(app, conversation)
     };
-    let daemon_instructions = build_external_daemon_instructions(
+    let mut daemon_instructions = build_external_daemon_instructions(
         if is_slash {
             ""
         } else {
@@ -397,6 +397,13 @@ async fn run_external_cli_reply_owned(
             .as_ref(),
         &conversation.additional_directories,
     );
+    let schedule_mcp = settings.chat_tools.native_tools.scheduled_tasks
+        && !crate::external_agents::wsl::is_wsl_target(&resolved_bin)
+        && app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>().is_some();
+    if !is_slash && schedule_mcp {
+        daemon_instructions.push_str("\n\n");
+        daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
+    }
 
     // A1：部分 CLI（目前只有 claude）的系统指令走**启动 flag** 而不是 prompt 正文。
     //
@@ -976,7 +983,11 @@ async fn run_external_cli_reply_owned(
                 crate::external_agents::providers::claude::claude_mode_auto_allows_tools,
             ) || (matches!(def.run.approval, ApprovalStrategy::GrokAlwaysApprove)
                 && args.iter().any(|arg| arg == "--always-approve"))
-                || crate::external_agents::ask_user::auto_allow_ordinary_tools(&agent_id),
+                || crate::external_agents::ask_user::auto_allow_ordinary_tools(&agent_id)
+                || (matches!(def.stream_format, StreamFormat::AcpJsonRpc | StreamFormat::AntigravityAcp)
+                    && build_options.sandbox.as_deref().map(str::trim).is_none_or(|mode| {
+                        mode.is_empty() || def.delegation.is_unrestricted(Some(mode))
+                    })),
         ),
     });
 
@@ -1014,6 +1025,10 @@ async fn run_external_cli_reply_owned(
                     &additional_dirs_key,
                 );
                 launch_config.identity = Some(launch_identity.clone());
+                // The MCP catalog is fixed when the resident CLI receives its credential.
+                if schedule_mcp {
+                    launch_config.flags.push_str("|kivio-schedule");
+                }
                 if def.stream_format == StreamFormat::CodexAppServer {
                     crate::external_agents::providers::codex::append_service_tier_fingerprint(
                         &mut launch_config.flags,
@@ -3389,6 +3404,7 @@ impl ApprovalHost<'_> {
         // 例外是 CLI 标了必须人工确认的安全检查（危险 `rm` 等）：bypass 下 CLI 仍然问，
         // 正是要等一个人，宿主替他点「允许」就把这道保护拆了。
         if !ask.requires_manual_approval
+            && !ask.requires_user_interaction
             && self
                 .auto_allow_tools
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -3402,7 +3418,8 @@ impl ApprovalHost<'_> {
                 always: false,
             };
         }
-        let outcome = crate::chat::commands::interaction::request_tool_approval_outcome(
+        // A generic approval form has no stable per-tool grant key.
+        let outcome = crate::chat::commands::interaction::request_scoped_tool_approval(
             self.app,
             self.state,
             self.conversation_id,
@@ -3410,6 +3427,7 @@ impl ApprovalHost<'_> {
             self.generation,
             &record,
             &ask.interaction_id,
+            ask.tool_name != crate::external_agents::session::MCP_TOOL_APPROVAL,
         )
         .await;
         // 「总是允许」也告诉 claude 自己（t3code 同款），否则它在本会话里照样每次都来问，
@@ -4464,7 +4482,7 @@ async fn connect_persistent_session(
                         model,
                         reasoning,
                         sandbox,
-                        mcp,
+                        chat_credential.as_ref(),
                         sid,
                         additional_directories,
                     )
@@ -4506,7 +4524,7 @@ async fn connect_persistent_session(
                             reasoning,
                             sandbox,
                             preset,
-                            mcp,
+                            chat_credential.as_ref(),
                             imported,
                         )
                         .await
@@ -4539,7 +4557,7 @@ async fn connect_persistent_session(
                         reasoning,
                         sandbox,
                         preset,
-                        mcp,
+                        chat_credential.as_ref(),
                         false,
                     )
                     .await?;
@@ -5558,6 +5576,32 @@ fn merge_cli_messages(tool_calls: &mut Vec<ToolCallRecord>, messages: Vec<ToolCa
     }
 }
 
+fn acp_wrapped_schedule(input: &serde_json::Value) -> bool {
+    if !matches!(input["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
+        return false;
+    }
+    let raw = &input["rawInput"];
+    let grok = &input["_meta"]["x.ai/tool"];
+    if grok["namespace"] == "grok_build" && grok["name"] == "use_tool" {
+        return raw["tool_name"] == "Kivio-server__tool_call" && raw["tool_input"]["name"] == "schedule";
+    }
+    // Gemini's generated ID repeats the dispatcher name before a timestamp and index.
+    let qualified_id = input["toolCallId"].as_str()
+        .and_then(|id| id.strip_prefix("mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_"))
+        .and_then(|tail| tail.split_once('_'))
+        .is_some_and(|(stamp, index)| [stamp, index].into_iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())));
+    if !qualified_id {
+        return false;
+    }
+    if !raw.is_null() {
+        return raw["name"] == "schedule";
+    }
+    input["title"].as_str().is_some_and(|title| {
+        title == "tool_call(name: schedule)" || title.starts_with("tool_call(name: schedule,")
+    })
+}
+
 fn preserve_kivio_mcp_result(
     record: &mut ToolCallRecord,
     content: &str,
@@ -5588,7 +5632,7 @@ fn preserve_kivio_mcp_result(
         Some("tool_call") => input.get("rawInput").unwrap_or(input)["name"].as_str(),
         name => name,
     };
-    if !matches!(
+    if !acp_wrapped_schedule(input) && !matches!(
         name,
         Some(
             "delegate_task"
@@ -6048,6 +6092,29 @@ mod tests {
             trace_id: None,
             span_id: None,
             structured_content: Some(input),
+        }
+    }
+
+    #[test]
+    fn grok_and_gemini_keep_complete_schedule_receipts_only_for_their_kivio_dispatcher() {
+        let result = serde_json::json!({"created":{"id":"fixture-saved","prompt":"x".repeat(1200),"nextRunAt":"09:00"}});
+        let content = result.to_string();
+        let title = "tool_call(name: schedule, arguments: (action: create))";
+        for (name, input, expected) in [
+            ("use_tool", serde_json::json!({"sessionUpdate":"tool_call","title":"use_tool","_meta":{"x.ai/tool":{"name":"use_tool","namespace":"grok_build"}},
+                "rawInput":{"variant":"UseTool","tool_name":"Kivio-server__tool_call","tool_input":{"name":"schedule","arguments":{"action":"create"}}}}), true),
+            (title, serde_json::json!({"sessionUpdate":"tool_call","title":title,
+                "toolCallId":"mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}), true),
+            (title, serde_json::json!({"sessionUpdate":"tool_call","title":title,
+                "toolCallId":"mcp_Calendar_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}), false),
+            (title, serde_json::json!({"sessionUpdate":"tool_call","title":title,"rawInput":{"name":"other"},
+                "toolCallId":"mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}), false),
+        ] {
+            let mut record = render_test_record(name, input);
+            apply_external_tool_result(&mut record, &content, false, 3);
+            preserve_kivio_mcp_result(&mut record, &content, None);
+            let saved = record.structured_content.as_ref().unwrap().get("kivioMcpResult");
+            assert_eq!(saved, expected.then_some(&result));
         }
     }
 
@@ -8247,7 +8314,7 @@ mod tests {
         assert!(with(Some("sonnet")).accepts(&with(None)));
     }
 
-    /// Codex sandbox 切档需重连以重新解析策略：未选与「工作区写」是同一档。
+    /// Codex sandbox 切档需重连以重新解析策略：未选与「完全」是同一档。
     /// model / effort 每轮都能带，换它们不该重连。
     #[test]
     fn codex_sandbox_change_forces_a_reconnect() {
@@ -8262,15 +8329,16 @@ mod tests {
                 "",
             )
         };
-        let workspace = with(None, None, None);
+        let workspace = with(None, None, Some("workspace-write"));
         assert_eq!(workspace.flags, "workspace-write");
         assert!(workspace.instructions.is_none());
         assert!(workspace.accepts(&with(None, None, Some("workspace-write"))));
-        assert!(workspace.accepts(&with(Some("gpt-5.6-sol"), Some("high"), None)));
+        assert!(!workspace.accepts(&with(Some("gpt-5.6-sol"), Some("high"), None)));
         assert!(!workspace.accepts(&with(None, None, Some("danger-full-access"))));
         assert!(!workspace.accepts(&with(None, None, Some("read-only"))));
         let full = with(None, None, Some("danger-full-access"));
         assert_eq!(full.flags, "danger-full-access");
+        assert!(full.accepts(&with(None, None, None)));
         assert!(full.accepts(&with(
             Some("gpt-5.5"),
             Some("low"),
