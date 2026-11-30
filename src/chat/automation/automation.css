@@ -9,7 +9,6 @@
   min-height: 0;
   height: 100%;
   background: var(--theme-surface-soft);
-  --accent-ring: color-mix(in srgb, var(--accent) 32%, transparent);
   --bg: var(--theme-surface);
   --border: var(--theme-surface-border);
   --border-strong: var(--theme-surface-border-strong);
@@ -1180,4 +1179,4 @@
 .kv-node-validation {
   position: absolute; top: 5px; left: 5px; border-radius: 50%; width: 16px; height: 16px; font-size: 11px; font-weight: 700; background: #f59e0b; color: var(--text); text-align: center;
 }
-.kv-workbench button:focus-visible, .kv-workbench-checks button:focus-visible { outline: 2px solid #2f6ff0; outline-offset: 2px; }
+.kv-workbench button:focus-visible, .kv-workbench-checks button:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 2px; }

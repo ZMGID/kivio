@@ -198,7 +198,7 @@
 
 .ob-rail-step:not(:disabled) { cursor: pointer; }
 .ob-rail-step:not(:disabled):hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
-.ob-rail-step:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ob-rail-step:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 1px; }
 .ob-rail-item.is-done .ob-rail-step { color: var(--text-muted); }
 .ob-rail-item.is-active .ob-rail-step { color: var(--text); font-weight: 600; }
 

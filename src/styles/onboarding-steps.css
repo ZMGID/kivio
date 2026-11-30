@@ -115,7 +115,7 @@
 .ob-choice:focus-visible,
 .ob-swatch:focus-visible,
 .ob-source:focus-visible,
-.onboarding-pick:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.onboarding-pick:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 2px; }
 
 .ob-swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; }
 .ob-swatch {

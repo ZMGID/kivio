@@ -108,8 +108,8 @@
   background: color-mix(in srgb, var(--text) 6%, transparent);
 }
 
-.kv-agent-picker__agent:focus-visible {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent);
+html[data-focus-source="keyboard"] .kv-agent-picker__agent:focus-visible {
+  box-shadow: 0 0 0 2px var(--kv-focus-ring);
 }
 
 /* 当前代理：抬升成一枚小卡片（与分段控件的选中片段同一语言），不跟模型行的悬停灰混淆。 */
@@ -320,8 +320,8 @@
   opacity: 0.35;
 }
 
-.kv-effort__dot:focus-visible {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+html[data-focus-source="keyboard"] .kv-effort__dot:focus-visible {
+  box-shadow: 0 0 0 2px var(--kv-focus-ring);
 }
 
 .kv-effort__knob {

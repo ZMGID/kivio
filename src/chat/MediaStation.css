@@ -26,7 +26,7 @@ html.macos .kv-media-top { padding-top: 22px; }
 /* Shown only while something generates; jumps to the history where it can be stopped. */
 .kv-media-running { display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0 12px; border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent); border-radius: 999px; background: var(--accent-soft); color: var(--text); font: inherit; font-size: 12px; font-variant-numeric: tabular-nums; cursor: pointer; animation: kv-media-rise var(--kv-dur-normal) var(--kv-ease-standard) both; transition: border-color var(--kv-dur-fast) var(--kv-ease-out); }
 .kv-media-running:hover { border-color: var(--accent); }
-.kv-media-running:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 2px; }
+.kv-media-running:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 2px; }
 
 /* ── Workspace & stage: the recipe card on the left, the canvas on the right ── */
 .kv-media-workspace { display: flex; flex-direction: column; min-height: 0; padding-top: 6px; padding-bottom: 6px; animation: kv-media-enter var(--kv-dur-slow) var(--kv-ease-standard) both; }
@@ -51,7 +51,7 @@ html.macos .kv-media-top { padding-top: 22px; }
 .kv-media-idea:hover .kv-media-idea-ratio, .kv-media-idea:focus-visible .kv-media-idea-ratio, .kv-media-idea[aria-pressed="true"] .kv-media-idea-ratio { opacity: 1; }
 .kv-media-idea[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 6px 14px -8px color-mix(in srgb, var(--accent) 45%, transparent); }
 .kv-media-idea[aria-pressed="true"] strong { background: color-mix(in srgb, var(--accent) 8%, var(--theme-surface)); color: var(--accent); font-weight: 600; }
-.kv-media-idea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kv-media-idea:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 2px; }
 
 .kv-media-facets { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--theme-surface-border); }
 .kv-media-facet { display: grid; grid-template-columns: 32px minmax(0, 1fr); align-items: start; gap: 6px; }
@@ -61,7 +61,7 @@ html.macos .kv-media-top { padding-top: 22px; }
 .kv-media-chip { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border: 1px solid var(--theme-surface-border); border-radius: 999px; background: var(--theme-surface); color: var(--text-muted); font: inherit; font-size: 11.5px; white-space: nowrap; cursor: pointer; transition: background-color var(--kv-dur-fast) var(--kv-ease-out), border-color var(--kv-dur-fast) var(--kv-ease-out), color var(--kv-dur-fast) var(--kv-ease-out), transform var(--kv-dur-instant) var(--kv-ease-out); }
 .kv-media-chip:hover { border-color: var(--theme-surface-border-strong); color: var(--text); }
 .kv-media-chip:active { transform: scale(0.96); }
-.kv-media-chip:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 1px; }
+.kv-media-chip:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 1px; }
 .kv-media-chip[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: var(--text-onaccent); animation: kv-media-chip-on var(--kv-dur-normal) var(--kv-ease-spring); }
 @keyframes kv-media-chip-on { from { transform: scale(0.92); } to { transform: none; } }
 .kv-media-chip.is-filter { height: 28px; padding: 0 12px; font-size: 12px; }
@@ -227,7 +227,7 @@ html.macos .kv-media-top { padding-top: 22px; }
 .kv-media-card-wrap { animation: kv-media-card-in var(--kv-dur-slow) var(--kv-ease-standard) both; animation-delay: var(--kv-card-delay, 0ms); }
 @keyframes kv-media-card-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: none; } }
 .kv-media-card { position: relative; display: block; width: 100%; padding: 0; overflow: hidden; border: 0; border-radius: 10px; background: transparent; color: inherit; text-align: left; cursor: pointer; transition: background-color var(--kv-dur-fast) var(--kv-ease-out), box-shadow var(--kv-dur-fast) var(--kv-ease-out); }
-.kv-media-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kv-media-card:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 2px; }
 .kv-media-cover { position: relative; display: grid; place-items: center; aspect-ratio: var(--kv-card-ratio); overflow: hidden; border-radius: 10px; background: var(--color-muted); color: var(--text-faint); transition: transform var(--kv-dur-normal) var(--kv-ease-standard); }
 .kv-media-cover img { width: 100%; height: 100%; object-fit: cover; transition: transform calc(var(--kv-dur-slow) * 1.5) var(--kv-ease-standard); }
 .kv-media-card:hover .kv-media-cover img { transform: scale(1.045); }
@@ -273,7 +273,7 @@ html.macos .kv-media-top { padding-top: 22px; }
 .kv-media-setup-hint { background: var(--color-muted); }
 .kv-media-setup-hint > svg { flex: none; color: var(--text-muted); }
 .kv-media-composer { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 10px 10px 8px; overflow: hidden; border: 1px solid var(--border); border-radius: 16px; background: var(--bg-input); box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 5%, transparent), 0 10px 30px -18px color-mix(in srgb, var(--text) 28%, transparent); transition: border-color var(--kv-dur-fast) var(--kv-ease-out), box-shadow var(--kv-dur-normal) var(--kv-ease-out); }
-.kv-media-composer:focus-within { border-color: var(--border-strong); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent), 0 14px 36px -20px color-mix(in srgb, var(--text) 32%, transparent); }
+.kv-media-composer:focus-within { border-color: var(--kv-focus-border); box-shadow: 0 0 0 3px var(--kv-focus-halo), 0 14px 36px -20px color-mix(in srgb, var(--text) 32%, transparent); }
 /* Light passes across the composer when an idea fills it in. */
 .kv-media-composer-flash { position: absolute; inset: 0; z-index: 0; border-radius: inherit; background: linear-gradient(100deg, transparent 20%, color-mix(in srgb, var(--accent) 16%, transparent) 50%, transparent 80%) 120% 0 / 250% 100% no-repeat; pointer-events: none; animation: kv-media-flash 0.9s var(--kv-ease-out) forwards; }
 @keyframes kv-media-flash { from { background-position: 120% 0; opacity: 1; } to { background-position: -20% 0; opacity: 0; } }
@@ -299,7 +299,7 @@ html.macos .kv-media-top { padding-top: 22px; }
 .kv-media-generate > svg { transition: transform var(--kv-dur-normal) var(--kv-ease-spring); }
 .kv-media-generate.is-ready:active { transform: scale(0.96); }
 .kv-media-generate.is-busy { background: color-mix(in srgb, var(--text) 9%, transparent); color: var(--text-muted); cursor: progress; }
-.kv-media-generate:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 2px; }
+.kv-media-generate:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 2px; }
 .kv-media-composer-caption { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; margin: 7px 4px 0; text-align: center; }
 .kv-media-composer-caption kbd { margin-left: 8px; padding: 0 5px; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 4px; background: var(--bg-input); color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; line-height: 15px; }
 

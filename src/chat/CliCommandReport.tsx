@@ -22,7 +22,7 @@ function CopyButton({ value, label: labelProp }: { value: string; label?: string
   const label = labelProp ?? t.chatCliCopyRaw
   const [copied, setCopied] = useState(false)
   return <button type="button" aria-label={copied ? t.chatMessageCopied : label} title={label}
-    className="shrink-0 rounded-md p-1.5 text-neutral-400 hover:bg-neutral-900/5 hover:text-neutral-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+    className="shrink-0 rounded-md p-1.5 text-neutral-400 hover:bg-neutral-900/5 hover:text-neutral-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
     onClick={async () => { if (await copyToClipboard(value)) setCopied(true) }}>
     {copied ? <Check size={14} /> : <Copy size={14} />}
   </button>

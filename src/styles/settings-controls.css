@@ -34,12 +34,6 @@
 .settings-control:focus-visible {
   outline: none;
   background: var(--theme-surface);
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent);
-}
-
-
-.dark .settings-control:focus,
-.dark .settings-control:focus-visible {
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  border-color: var(--kv-focus-border);
+  box-shadow: 0 0 0 3px var(--kv-focus-halo);
 }

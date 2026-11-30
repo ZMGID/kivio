@@ -1795,7 +1795,7 @@ export const InputBar = memo(function InputBar({
               : agentPlanActive
                 ? 'border-emerald-500 shadow-[0_1px_2px_rgba(0,0,0,0.04),0_4px_10px_-4px_rgba(0,0,0,0.06),0_12px_32px_-14px_rgba(0,0,0,0.14)] focus-within:border-emerald-500 focus-within:shadow-[0_1px_3px_rgba(0,0,0,0.05),0_6px_14px_-6px_rgba(0,0,0,0.07),0_18px_44px_-16px_rgba(16,185,129,0.22)] dark:border-emerald-400 dark:shadow-none dark:focus-within:border-emerald-400'
                 : appearance === 'embedded'
-                  ? 'border-[var(--theme-surface-border)] shadow-none focus-within:border-[var(--accent)]'
+                  ? 'border-[var(--theme-surface-border)] shadow-none focus-within:border-[var(--kv-focus-border)]'
                   : 'border-black/[0.08] shadow-[0_1px_2px_rgba(0,0,0,0.05)] dark:border-white/[0.06] dark:shadow-none'
           }`}
         >

@@ -351,7 +351,7 @@
 }
 
 .chat-titlebar-pill--card:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 1px;
 }
 

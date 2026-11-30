@@ -227,7 +227,7 @@ IconButton 默认 sm（28px），另有 xs / md / lg（22px / 32px / 36px）与 
 
 ### Inputs / Fields
 
-通过 [settings/public/controls.ts](src/settings/public/controls.ts) 使用 Input、SearchInput、TextArea、Select、Checkbox、Toggle 等既有控件。输入聚焦以强调色边框与光环（3px、32% 强调色混色）反馈，悬停加深边框，禁用换成 muted 底色。
+通过 [settings/public/controls.ts](src/settings/public/controls.ts) 使用 Input、SearchInput、TextArea、Select、Checkbox、Toggle 等既有控件。输入聚焦以加深中性边框（`--kv-focus-border`）与柔和光晕（3px、`--kv-focus-halo`：浅色 10% / 深色 14% 前景混色）反馈，悬停加深边框，禁用换成 muted 底色。
 
 Select 是按钮加门户菜单，不是原生 select，选项默认高度（28px），菜单圆角使用 menu；展开时触发器保持聚焦边框、箭头翻转。打开后焦点落在当前项，方向键、Home / End 与首字母移动，Enter 选择，Esc 或 Tab 关闭并把焦点还给触发器。
 
@@ -257,7 +257,7 @@ Toggle 是紧凑胶囊开关（30×18px），滑块（14px）固定为浅色，�
 
 新建项目是 kv-modal 上的两步面板（520px）：第一步顶部是无框搜索，下列「打开本地文件夹 / 新建空白文件夹 / 克隆 Git 仓库 / 仅整理对话」，行首 32px 描边图标块、选中行用 hover 表面并把图标提为强调色；粘贴 Git 地址、GitHub owner/repo 或绝对路径时，「快速操作」组置顶。方向键移动、Enter 选择、Esc 关闭；第二步顶栏换成返回箭头与来源标题，正文用共享字段，底栏左侧是 KeyBadge 键位提示、右侧主按钮，Esc 返回上一步。空白文件夹与克隆预填上次的存放位置，并以等宽字预览最终路径。编辑项目仍用单步表单。工具提示主要依赖原生 title；没有可提取的自定义 tooltip 皮肤。
 
-共享基础控件（Button、IconButton、Toggle、分段片段、Checkbox 等）在所有宿主的键盘聚焦表现一致：2px 强调色轮廓、外偏 1px（主按钮 2px）。鼠标操作期间由 data-focus-source 规则隐藏，输入光环不受指针来源隐藏规则限制。聊天外壳和原生 dialog 中的其他自绘按钮（列表行、菜单项等）仍用既有的淡光环（2px、浅色 14% / 深色 18% 强调色混色），这部分尚未统一。
+所有宿主的键盘聚焦统一使用 [index.css](src/index.css) 定义的中性柔环令牌 `--kv-focus-ring`（2px 轮廓：浅色 46% / 深色 42% 前景混色，Tailwind `--color-ring` 同源映射）。共享基础控件（Button、IconButton、Toggle、分段片段、Checkbox 等）外偏 1px（主按钮 2px），聊天外壳与原生 dialog 内的其他按钮以零特异性 `:where` 兜底内偏 2px，不叠加双环。`public/input-bootstrap.js` 仅在键盘焦点导航键（Tab 与非文本编辑态的方向/Home/End/PageUp/PageDown）时进入 `data-focus-source="keyboard"`，打字、回车与 Esc 不误触焦点环；鼠标操作期间由 `data-focus-source="pointer"` 隐藏所有非文本输入控件的焦点环，文本输入框聚焦反馈不受影响。
 
 ## Do's and Don'ts
 

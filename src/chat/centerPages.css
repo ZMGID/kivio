@@ -193,7 +193,7 @@ html.macos .kv-ext-header {
 }
 
 .kv-ext-card:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 2px;
 }
 
@@ -338,7 +338,7 @@ html.macos .kv-ext-header {
 }
 
 .kv-notes-folder-card:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 2px;
 }
 
@@ -369,7 +369,7 @@ html.macos .kv-ext-header {
 }
 
 .kv-notes-row:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 2px;
 }
 

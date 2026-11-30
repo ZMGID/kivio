@@ -187,7 +187,7 @@ html.macos .kv-tasks-header {
 }
 
 .kv-tasks-template-card:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 2px;
 }
 
@@ -305,7 +305,7 @@ html.macos .kv-tasks-header {
 }
 
 .kv-task-card-main:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 2px;
 }
 
@@ -660,7 +660,7 @@ html.macos .kv-tasks-header {
 }
 
 .kv-task-day-pill:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 2px;
 }
 
@@ -718,7 +718,7 @@ html.macos .kv-tasks-header {
 }
 
 .kv-task-target-card:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 2px;
 }
 
@@ -789,7 +789,7 @@ html.macos .kv-tasks-header {
 }
 
 .kv-task-conv-option:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: -2px;
 }
 

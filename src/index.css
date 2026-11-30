@@ -32,7 +32,7 @@
   --color-primary: var(--text);
   --color-primary-foreground: var(--theme-surface);
   --color-sidebar: var(--theme-surface-soft);
-  --color-ring: var(--accent);
+  --color-ring: var(--kv-focus-ring);
   --color-accent: var(--accent);
   --color-accent-hover: var(--accent-hover);
   --color-accent-soft: var(--accent-soft);
@@ -180,7 +180,11 @@ html.windows body {
   /* 成功 / 警告不随主题色板变化，只分明暗（值取自原先成对使用的 emerald-600/400、amber-700/400）。 */
   --success: #059669;
   --warning: #b45309;
-  --accent-ring: color-mix(in srgb, var(--accent) 32%, transparent);
+  --accent-ring: color-mix(in srgb, var(--accent) 16%, transparent);
+  /* 全局焦点与输入聚焦令牌：中性墨灰柔环，避免高饱和蓝框打断纸面秩序。 */
+  --kv-focus-ring: color-mix(in srgb, var(--text) 46%, transparent);
+  --kv-focus-border: color-mix(in srgb, var(--text) 42%, var(--theme-surface-border-strong));
+  --kv-focus-halo: color-mix(in srgb, var(--text) 10%, transparent);
   --bg-input: var(--theme-surface);
   --bg-hover: var(--theme-surface-hover);
   --border-input: var(--theme-surface-border-strong);
@@ -198,6 +202,10 @@ html.windows body {
 .dark {
   --success: #34d399;
   --warning: #fbbf24;
+  --accent-ring: color-mix(in srgb, var(--accent) 22%, transparent);
+  --kv-focus-ring: color-mix(in srgb, var(--text) 42%, transparent);
+  --kv-focus-border: color-mix(in srgb, var(--text) 38%, var(--theme-surface-border-strong));
+  --kv-focus-halo: color-mix(in srgb, var(--text) 14%, transparent);
   --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.35), 0 1px 1px rgba(0, 0, 0, 0.3);
 }
 

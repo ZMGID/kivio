@@ -33,7 +33,7 @@ export function FileChip({
         type="button"
         onClick={onClick}
         onContextMenu={onContextMenu}
-        className="inline max-w-full cursor-pointer rounded-sm border-0 bg-transparent p-0 text-left align-baseline text-blue-600 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] dark:text-blue-400"
+        className="inline max-w-full cursor-pointer rounded-sm border-0 bg-transparent p-0 text-left align-baseline text-blue-600 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring dark:text-blue-400"
         style={{ font: 'inherit', overflowWrap: 'anywhere' }}
         title={name}
         aria-label={ariaLabel ?? name}

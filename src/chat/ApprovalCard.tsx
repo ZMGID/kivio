@@ -63,7 +63,7 @@ export function ApprovalCard({ title, subtitle, detail, actions, error }: Approv
         </div>
       </div>
       {detail && (
-        <pre tabIndex={0} role="region" aria-labelledby={titleId} className="custom-scrollbar mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-md bg-neutral-100 px-2.5 py-2 text-[11px] leading-relaxed text-neutral-700 focus-visible:outline focus-visible:outline-accent">
+        <pre tabIndex={0} role="region" aria-labelledby={titleId} className="custom-scrollbar mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-md bg-neutral-100 px-2.5 py-2 text-[11px] leading-relaxed text-neutral-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring">
           {detail}
         </pre>
       )}

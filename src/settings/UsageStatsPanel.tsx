@@ -517,7 +517,7 @@ function TrendChart({ points, lang, metric, sources, otherLabel, highlightId }: 
         </div>
       ) : (
         <div
-          className="relative rounded-md outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
+          className="relative rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
           tabIndex={0}
           onKeyDown={onKeyDown}
           onBlur={() => setHoverIndex(null)}
