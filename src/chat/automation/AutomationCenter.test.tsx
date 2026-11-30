@@ -21,9 +21,20 @@ vi.mock('../../api/tauri', () => ({
   },
 }))
 vi.mock('./api', () => ({ automationApi: { save: mocks.save, get: mocks.get } }))
-vi.mock('./AutomationEditor', () => ({ AutomationEditor: ({ automation, onChange, onBack }: {
-  automation: Automation; onChange: (value: Automation) => void; onBack: () => void
+vi.mock('./AutomationEditor', () => ({ AutomationEditor: ({ automation, onChange, onBack, saveStatus }: {
+  automation: Automation
+  onChange: (value: Automation) => void
+  onBack: () => void
+  saveStatus?: { status: string; error: string; remoteHint: string; onRetry: () => void }
 }) => <div>
+  {saveStatus ? <div role="status">
+    <span>{saveStatus.status === 'saved' ? '已保存'
+      : saveStatus.status === 'saving' ? '正在保存…'
+      : saveStatus.status === 'pending' ? '有未保存的修改'
+      : '保存失败 · 草稿已保留'}</span>
+    {saveStatus.status === 'error' && <button onClick={saveStatus.onRetry}>重试保存</button>}
+  </div> : null}
+  {saveStatus?.error ? <p role="alert">{saveStatus.error}</p> : null}
   <input aria-label="name" value={automation.name} onChange={(event) => onChange({ ...automation, name: event.target.value })} />
   <button onClick={onBack}>Back</button>
 </div> }))

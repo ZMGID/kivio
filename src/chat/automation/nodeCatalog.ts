@@ -343,6 +343,16 @@ export const SLOT_CATALOG: Record<AgentSlot, NodeCatalogEntry> = {
   },
 }
 
+export type NodeVisualTone = 'trigger' | 'agent' | 'logic' | 'action' | 'slot'
+
+export function nodeVisualTone(type: string): NodeVisualTone {
+  if (type.startsWith('trigger.')) return 'trigger'
+  if (type === 'action.agent') return 'agent'
+  if (type.startsWith('logic.')) return 'logic'
+  if (type.startsWith('agent.')) return 'slot'
+  return 'action'
+}
+
 export function catalogEntry(type: string): NodeCatalogEntry | undefined {
   return TRIGGER_CATALOG.find((entry) => entry.type === type)
     ?? ACTION_CATALOG.find((entry) => entry.type === type)

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   FLOW_NODE_GAP_Y,
   FLOW_NODE_MIN_GAP,
+  autoLayoutNodes,
   canConnect,
   connectNodes,
   createFlowNode,
@@ -188,5 +189,26 @@ describe('automation graph', () => {
       edges,
     )
     expect(kept.map((edge) => edge.sourceHandle)).toEqual(['default'])
+  })
+
+  it('autoLayoutNodes arranges main flow left-to-right and places Agent slots beneath their owner', () => {
+    const trigger = { ...node('t', 'trigger.manual', 400), id: 't' }
+    const agent = { ...node('a', 'action.agent', 0), id: 'a' }
+    const notify = { ...node('n', 'action.notify', 100), id: 'n' }
+    const runtime = { ...createFlowNode('agent.runtime', { label: 'r' }, { x: 0, y: 0 }), id: 'r' }
+    const context = { ...createFlowNode('agent.context', { label: 'c' }, { x: 0, y: 0 }), id: 'c' }
+    const edges = [
+      connectNodes('t', 'a'),
+      connectNodes('a', 'n'),
+      connectNodes('r', 'a', 'slot', 'runtime'),
+      connectNodes('c', 'a', 'slot', 'context'),
+    ]
+    const laidOut = autoLayoutNodes([trigger, agent, notify, runtime, context], edges)
+    const byId = Object.fromEntries(laidOut.map((item) => [item.id, item]))
+    expect(byId.t.position.x).toBeLessThan(byId.a.position.x)
+    expect(byId.a.position.x).toBeLessThan(byId.n.position.x)
+    expect(byId.r.position.y).toBeGreaterThan(byId.a.position.y)
+    expect(byId.c.position.y).toBeGreaterThan(byId.a.position.y)
+    expectSpacing(laidOut)
   })
 })

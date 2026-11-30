@@ -145,3 +145,31 @@ export function localizeValidationIssue(issue: ValidationIssue, english = false)
   }
   return { ...issue, message: '配置不完整，请检查当前节点' }
 }
+
+const REDUNDANT_TRIGGER_MESSAGES = new Set([
+  'automation has no nodes',
+  'automation needs at least one trigger (trigger.manual, trigger.schedule, or trigger.hotkey)',
+  '自动化中没有节点',
+  '至少需要一个触发器',
+])
+
+/** Merge local and backend validation issues without duplicate empty-graph/trigger noise. */
+export function mergeValidationIssues(
+  localIssues: ValidationIssue[],
+  serverIssues: ValidationIssue[],
+): ValidationIssue[] {
+  const hasLocalGlobalTriggerError = localIssues.some((issue) => !issue.nodeId && issue.severity === 'error')
+  const merged = [...localIssues]
+  for (const issue of serverIssues) {
+    if (hasLocalGlobalTriggerError && !issue.nodeId && REDUNDANT_TRIGGER_MESSAGES.has(issue.message)) {
+      continue
+    }
+    const duplicate = merged.some((existing) =>
+      existing.nodeId === issue.nodeId
+      && existing.severity === issue.severity
+      && existing.message === issue.message,
+    )
+    if (!duplicate) merged.push(issue)
+  }
+  return merged.sort((a, b) => Number(b.severity === 'error') - Number(a.severity === 'error'))
+}

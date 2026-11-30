@@ -1,6 +1,6 @@
 import { AUTOMATION_SCHEMA_VERSION, type Automation, type AutomationNodeType, type FlowEdge, type FlowNode, type FlowNodeData } from '../../api/automationContracts'
 import { branchHandles, isAttachmentType, isStepType, isTriggerType } from './nodeSemantics'
-import { AGENT_SLOTS, FLOW_AGENT_WIDTH, connectSlotEdge, isSlotEdge, resolveSlotConnection, slotAllowsMany } from './agentModel'
+import { AGENT_SLOTS, FLOW_AGENT_WIDTH, connectSlotEdge, isSlotEdge, resolveSlotConnection, slotAllowsMany, slotAttachPosition } from './agentModel'
 
 /* n8n 式节点：卡片本体 104×80，文字标签悬挂在卡片下方（不占节点边界）。
    GAP_Y 要给下方标签留出高度，否则 IF 分叉的两支会叠字。 */
@@ -285,4 +285,95 @@ export function flowEdgeFromConnection(
 
 export function triggerNode(automation: Automation): FlowNode | undefined {
   return automation.nodes.find((node) => isTriggerType(node.type))
+}
+
+/** Arrange main-flow nodes left-to-right by depth and tuck Agent slot satellites beneath their owner. */
+export function autoLayoutNodes<N extends PositionedNode>(
+  nodes: N[],
+  edges: ReadonlyArray<{ source: string; target: string; targetHandle?: string | null }>,
+): N[] {
+  if (nodes.length === 0) return nodes
+  const mainNodes = nodes.filter((node) => !isAttachmentType(node.type ?? ''))
+  const mainIds = new Set(mainNodes.map((node) => node.id))
+  const outgoing = new Map<string, string[]>()
+  const incomingCount = new Map<string, number>()
+  for (const node of mainNodes) incomingCount.set(node.id, 0)
+  for (const edge of edges) {
+    if (isSlotEdge(edge) || !mainIds.has(edge.source) || !mainIds.has(edge.target)) continue
+    const list = outgoing.get(edge.source) ?? []
+    if (!list.includes(edge.target)) list.push(edge.target)
+    outgoing.set(edge.source, list)
+    incomingCount.set(edge.target, (incomingCount.get(edge.target) ?? 0) + 1)
+  }
+
+  // Assign columns via longest-path BFS from roots (triggers first).
+  const column = new Map<string, number>()
+  const roots = mainNodes
+    .filter((node) => (incomingCount.get(node.id) ?? 0) === 0)
+    .sort((a, b) => Number(isTriggerType(b.type ?? '')) - Number(isTriggerType(a.type ?? '')) || a.position.y - b.position.y)
+  const queue: string[] = []
+  for (const root of roots) {
+    column.set(root.id, 0)
+    queue.push(root.id)
+  }
+  while (queue.length > 0) {
+    const id = queue.shift()!
+    const col = column.get(id) ?? 0
+    for (const next of outgoing.get(id) ?? []) {
+      const nextCol = col + 1
+      if ((column.get(next) ?? -1) < nextCol) {
+        column.set(next, nextCol)
+        queue.push(next)
+      }
+    }
+  }
+  for (const node of mainNodes) {
+    if (!column.has(node.id)) column.set(node.id, 0)
+  }
+
+  const byCol = new Map<number, N[]>()
+  for (const node of mainNodes) {
+    const col = column.get(node.id) ?? 0
+    const bucket = byCol.get(col) ?? []
+    bucket.push(node)
+    byCol.set(col, bucket)
+  }
+  const cols = [...byCol.keys()].sort((a, b) => a - b)
+  const positions = new Map<string, { x: number; y: number }>()
+  let cursorX = FLOW_ORIGIN.x
+  for (const col of cols) {
+    const group = byCol.get(col)!.sort((a, b) => a.position.y - b.position.y)
+    const maxW = Math.max(...group.map((node) => nodeCardWidth(node.type)))
+    const startY = FLOW_ORIGIN.y - ((group.length - 1) * FLOW_NODE_GAP_Y) / 2
+    group.forEach((node, index) => {
+      positions.set(node.id, {
+        x: Math.round(cursorX / 24) * 24,
+        y: Math.round((startY + index * FLOW_NODE_GAP_Y) / 24) * 24,
+      })
+    })
+    cursorX += maxW + FLOW_NODE_GAP_X + 24
+  }
+
+  // Place Agent satellite nodes neatly below their owning Agent node.
+  const slotCounters = new Map<string, number>()
+  for (const node of nodes) {
+    if (!isAttachmentType(node.type ?? '')) continue
+    const slotEdge = edges.find((edge) => edge.source === node.id && isSlotEdge(edge))
+    const ownerPos = slotEdge ? positions.get(slotEdge.target) : undefined
+    const slot = slotEdge?.targetHandle as typeof AGENT_SLOTS[number] | undefined
+    if (ownerPos && slot && AGENT_SLOTS.includes(slot)) {
+      const key = `${slotEdge!.target}:${slot}`
+      const idx = slotCounters.get(key) ?? 0
+      slotCounters.set(key, idx + 1)
+      positions.set(node.id, slotAttachPosition(ownerPos, slot, idx))
+    } else {
+      positions.set(node.id, { ...node.position })
+    }
+  }
+
+  const laidOut = nodes.map((node) => {
+    const pos = positions.get(node.id)
+    return pos ? { ...node, position: pos } : node
+  })
+  return ensureNodeSpacing(laidOut)
 }

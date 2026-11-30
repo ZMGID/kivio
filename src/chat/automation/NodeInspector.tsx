@@ -1,13 +1,31 @@
 import type { ReactNode } from 'react'
-import { Play } from 'lucide-react'
-import { Button } from '../../components/Button'
-import { FieldBlock, Select, Toggle } from '../../settings/public/controls'
-import { useT } from '../../components/i18n'
+import { Play, Plus, Trash2 } from 'lucide-react'
+import { Button, IconButton } from '../../components/Button'
+import { FieldBlock, Input, KeyBadge, Select, TextArea, Toggle } from '../../settings/public/controls'
+import { useLang, useT } from '../../components/i18n'
 import { catalogEntry } from './nodeCatalog'
 import { AgentInspector } from './AgentInspector'
-import { slotForNodeType } from './agentModel'
-import { MAX_SWITCH_CASES, type ClipboardOp, type CommandData, type FileOp, type FlowNode, type IfOp, type SetField, type SwitchCase } from '../../api/automationContracts'
-import { isAttachmentType, isTriggerType } from './nodeSemantics'
+import {
+  AGENT_SLOTS,
+  agentSlotLabel,
+  isAgentSlotRequired,
+  isSlotEdge,
+  slotAllowsMany,
+  slotForNodeType,
+} from './agentModel'
+import {
+  MAX_SWITCH_CASES,
+  type AgentSlot,
+  type Automation,
+  type ClipboardOp,
+  type CommandData,
+  type FileOp,
+  type FlowNode,
+  type IfOp,
+  type SetField,
+  type SwitchCase,
+} from '../../api/automationContracts'
+import { isAttachmentType } from './nodeSemantics'
 
 function InspectorSection({ title, children }: { title: string, children: ReactNode }) {
   return (
@@ -20,29 +38,29 @@ function InspectorSection({ title, children }: { title: string, children: ReactN
 
 export function NodeInspector({
   node,
+  graph,
   onChange,
+  onSelectNode,
+  onAddAgentSlot,
   onExecuteStep,
   running,
   lastOutput,
 }: {
   node: FlowNode
+  graph?: Automation
   onChange: (next: FlowNode) => void
+  onSelectNode?: (nodeId: string) => void
+  onAddAgentSlot?: (agentId: string, slot: AgentSlot) => void
   onExecuteStep?: () => void
   running?: boolean
   lastOutput?: string
 }) {
   const t = useT()
+  const english = useLang() === 'en'
+  const say = (zh: string, en: string) => (english ? en : zh)
   const entry = catalogEntry(node.type)
-  const Icon = entry?.icon
   const patchData = (data: FlowNode['data']) => onChange({ ...node, data })
   const slot = slotForNodeType(node.type)
-  const kind = isTriggerType(node.type)
-    ? t.chatAutomationKindTrigger
-    : String(node.type).startsWith('logic.')
-      ? t.chatAutomationKindLogic
-      : slot
-        ? t.chatAutomationKindSlot
-        : t.chatAutomationKindAction
   const usesTemplates = node.type === 'action.notify'
     || node.type === 'action.http'
     || node.type === 'action.set'
@@ -84,36 +102,77 @@ export function NodeInspector({
     { value: 'equals', label: t.chatAutomationIfEquals },
     { value: 'notEmpty', label: t.chatAutomationIfNotEmpty },
   ]
+  const hotkeyKeys = (node.data.hotkey?.accelerator ?? '')
+    .split('+')
+    .map((key) => key.trim())
+    .filter(Boolean)
 
   return (
-    <aside className="kv-automation-inspector custom-scrollbar">
-      <header className="kv-automation-inspector-head">
-        {Icon ? (
-          <span className="kv-automation-inspector-icon" aria-hidden>
-            <Icon size={16} strokeWidth={1.75} />
-          </span>
-        ) : null}
-        <div className="min-w-0">
-          <div className="kv-automation-inspector-kicker">{kind}</div>
-          <h2 className="kv-automation-inspector-title">{node.data.label}</h2>
-        </div>
-      </header>
-
+    <div className="kv-automation-inspector">
       {entry ? (
         <p className="kv-automation-inspector-lead">{entry.hint(t)}</p>
       ) : null}
 
       <InspectorSection title={t.chatAutomationNodeName}>
-        <input
-          className="kv-input"
+        <Input
           value={node.data.label}
           placeholder={entry?.label(t) ?? ''}
-          onChange={(event) => patchData({ ...node.data, label: event.target.value })}
+          onChange={(label) => patchData({ ...node.data, label })}
         />
       </InspectorSection>
 
       {node.type === 'action.agent' ? (
-        <p className="kv-automation-inspector-note">{t.chatAutomationAgentSlotsHint}</p>
+        <InspectorSection title={say('能力插槽', 'Agent slots')}>
+          <p className="kv-automation-inspector-note">{t.chatAutomationAgentSlotsHint}</p>
+          {graph ? (
+            <div className="kv-automation-agent-slot-list">
+              {AGENT_SLOTS.map((slotId) => {
+                const connectedEdges = graph.edges.filter(
+                  (edge) => edge.target === node.id && isSlotEdge(edge) && edge.targetHandle === slotId,
+                )
+                const connectedNodes = connectedEdges
+                  .map((edge) => graph.nodes.find((item) => item.id === edge.source))
+                  .filter((item): item is FlowNode => Boolean(item))
+                const required = isAgentSlotRequired(slotId)
+                const canAddMore = connectedNodes.length === 0 || slotAllowsMany(slotId)
+                return (
+                  <div key={slotId} className="kv-automation-agent-slot-row">
+                    <div className="kv-automation-agent-slot-info">
+                      <span
+                        className={`kv-automation-agent-slot-dot ${connectedNodes.length ? 'is-filled' : required ? 'is-missing' : ''}`.trim()}
+                        aria-hidden
+                      />
+                      <span className="truncate font-medium">
+                        {agentSlotLabel(slotId, t)}
+                        {required ? <span className="kv-automation-slot-req">*</span> : null}
+                      </span>
+                      {connectedNodes.length > 0 ? (
+                        <span className="kv-automation-node-pill">{connectedNodes.length}</span>
+                      ) : null}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {connectedNodes[0] && onSelectNode ? (
+                        <Button size="sm" variant="ghost" onClick={() => onSelectNode(connectedNodes[0].id)}>
+                          {say('配置', 'Edit')}
+                        </Button>
+                      ) : null}
+                      {canAddMore && onAddAgentSlot ? (
+                        <IconButton
+                          size="xs"
+                          variant="ghost"
+                          label={`${say('添加', 'Add')} ${agentSlotLabel(slotId, t)}`}
+                          onClick={() => onAddAgentSlot(node.id, slotId)}
+                        >
+                          <Plus size={12} />
+                        </IconButton>
+                      ) : null}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          ) : null}
+        </InspectorSection>
       ) : null}
 
       {slot ? (
@@ -147,18 +206,17 @@ export function NodeInspector({
               </FieldBlock>
               {node.data.schedule?.kind === 'interval' ? (
                 <FieldBlock label={t.chatAutomationScheduleEvery}>
-                  <input
-                    className="kv-input"
+                  <Input
                     type="number"
                     min={5}
                     max={1440}
-                    value={node.data.schedule.intervalMinutes}
-                    onChange={(event) =>
+                    value={String(node.data.schedule.intervalMinutes)}
+                    onChange={(value) =>
                       patchData({
                         ...node.data,
                         schedule: {
                           ...node.data.schedule!,
-                          intervalMinutes: Math.min(1440, Math.max(5, Number(event.target.value) || 60)),
+                          intervalMinutes: Math.min(1440, Math.max(5, Number(value) || 60)),
                         },
                       })
                     }
@@ -167,38 +225,38 @@ export function NodeInspector({
               ) : (
                 <FieldBlock label={t.chatAutomationScheduleTime}>
                   <div className="kv-automation-time">
-                    <input
-                      className="kv-input"
+                    <Input
                       type="number"
                       min={0}
                       max={23}
-                      value={node.data.schedule?.hour ?? 9}
-                      onChange={(event) =>
+                      aria-label={say('小时', 'Hour')}
+                      value={String(node.data.schedule?.hour ?? 9)}
+                      onChange={(value) =>
                         patchData({
                           ...node.data,
                           schedule: {
                             kind: node.data.schedule?.kind ?? 'daily',
-                            hour: Number(event.target.value) || 0,
+                            hour: Math.min(23, Math.max(0, Number(value) || 0)),
                             minute: node.data.schedule?.minute ?? 0,
                             intervalMinutes: node.data.schedule?.intervalMinutes ?? 60,
                           },
                         })
                       }
                     />
-                    <span>:</span>
-                    <input
-                      className="kv-input"
+                    <span className="kv-automation-time-sep">:</span>
+                    <Input
                       type="number"
                       min={0}
                       max={59}
-                      value={node.data.schedule?.minute ?? 0}
-                      onChange={(event) =>
+                      aria-label={say('分钟', 'Minute')}
+                      value={String(node.data.schedule?.minute ?? 0)}
+                      onChange={(value) =>
                         patchData({
                           ...node.data,
                           schedule: {
                             kind: node.data.schedule?.kind ?? 'daily',
                             hour: node.data.schedule?.hour ?? 9,
-                            minute: Number(event.target.value) || 0,
+                            minute: Math.min(59, Math.max(0, Number(value) || 0)),
                             intervalMinutes: node.data.schedule?.intervalMinutes ?? 60,
                           },
                         })
@@ -212,25 +270,31 @@ export function NodeInspector({
 
           {node.type === 'trigger.hotkey' ? (
             <FieldBlock label={t.chatAutomationHotkey}>
-              <input
-                className="kv-input"
+              <Input
+                mono
                 value={node.data.hotkey?.accelerator ?? ''}
                 placeholder="Control+Shift+A"
-                onChange={(event) =>
-                  patchData({ ...node.data, hotkey: { accelerator: event.target.value } })
+                onChange={(accelerator) =>
+                  patchData({ ...node.data, hotkey: { accelerator } })
                 }
               />
+              {hotkeyKeys.length > 0 ? (
+                <div className="kv-automation-hotkey-preview" aria-hidden>
+                  {hotkeyKeys.map((key, index) => (
+                    <KeyBadge key={`${key}-${index}`}>{key}</KeyBadge>
+                  ))}
+                </div>
+              ) : null}
             </FieldBlock>
           ) : null}
 
           {node.type === 'action.notify' ? (
             <FieldBlock label={t.chatAutomationNotifyBody}>
-              <textarea
-                className="kv-textarea custom-scrollbar"
+              <TextArea
                 rows={4}
                 value={node.data.notify?.body ?? ''}
                 placeholder={t.chatAutomationNotifyPlaceholder}
-                onChange={(event) => patchData({ ...node.data, notify: { body: event.target.value } })}
+                onChange={(body) => patchData({ ...node.data, notify: { body } })}
               />
             </FieldBlock>
           ) : null}
@@ -255,16 +319,16 @@ export function NodeInspector({
                 />
               </FieldBlock>
               <FieldBlock label={t.chatAutomationHttpUrl}>
-                <input
-                  className="kv-input"
+                <Input
+                  mono
                   value={node.data.http?.url ?? ''}
                   placeholder="https://example.com/hook"
-                  onChange={(event) =>
+                  onChange={(url) =>
                     patchData({
                       ...node.data,
                       http: {
                         method: node.data.http?.method ?? 'GET',
-                        url: event.target.value,
+                        url,
                         headers: node.data.http?.headers ?? '',
                         body: node.data.http?.body ?? '',
                       },
@@ -273,18 +337,18 @@ export function NodeInspector({
                 />
               </FieldBlock>
               <FieldBlock label={t.chatAutomationHttpHeaders}>
-                <textarea
-                  className="kv-textarea custom-scrollbar"
+                <TextArea
+                  mono
                   rows={3}
                   value={node.data.http?.headers ?? ''}
                   placeholder={'Authorization: Bearer …\nAccept: application/json'}
-                  onChange={(event) =>
+                  onChange={(headers) =>
                     patchData({
                       ...node.data,
                       http: {
                         method: node.data.http?.method ?? 'GET',
                         url: node.data.http?.url ?? '',
-                        headers: event.target.value,
+                        headers,
                         body: node.data.http?.body ?? '',
                       },
                     })
@@ -293,19 +357,19 @@ export function NodeInspector({
               </FieldBlock>
               {(node.data.http?.method ?? 'GET') !== 'GET' ? (
                 <FieldBlock label={t.chatAutomationHttpBody}>
-                  <textarea
-                    className="kv-textarea custom-scrollbar"
+                  <TextArea
+                    mono
                     rows={4}
                     value={node.data.http?.body ?? ''}
                     placeholder='{"text":"{{output}}"}'
-                    onChange={(event) =>
+                    onChange={(body) =>
                       patchData({
                         ...node.data,
                         http: {
                           method: node.data.http?.method ?? 'POST',
                           url: node.data.http?.url ?? '',
                           headers: node.data.http?.headers ?? '',
-                          body: event.target.value,
+                          body,
                         },
                       })
                     }
@@ -331,13 +395,12 @@ export function NodeInspector({
               </FieldBlock>
               {(node.data.if?.op ?? 'contains') !== 'notEmpty' ? (
                 <FieldBlock label={t.chatAutomationIfValue}>
-                  <input
-                    className="kv-input"
+                  <Input
                     value={node.data.if?.value ?? ''}
-                    onChange={(event) =>
+                    onChange={(value) =>
                       patchData({
                         ...node.data,
-                        if: { op: node.data.if?.op ?? 'contains', value: event.target.value },
+                        if: { op: node.data.if?.op ?? 'contains', value },
                       })
                     }
                   />
@@ -348,10 +411,22 @@ export function NodeInspector({
 
           {node.type === 'logic.switch' ? (
             <FieldBlock label={t.chatAutomationSwitchCases}>
-              <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-2.5">
                 {switchCases.map((item, index) => (
-                  <div key={item.id} className="flex flex-col gap-2">
-                    <div className="kv-automation-inspector-kicker">{t.chatAutomationSwitchCase} {item.id}</div>
+                  <div key={item.id} className="kv-automation-subcard">
+                    <div className="kv-automation-subcard-head">
+                      <span className="kv-automation-inspector-kicker">{t.chatAutomationSwitchCase} {item.id}</span>
+                      {switchCases.length > 1 ? (
+                        <IconButton
+                          size="xs"
+                          variant="danger"
+                          label={t.chatDelete}
+                          onClick={() => patchSwitchCases(switchCases.filter((_, i) => i !== index))}
+                        >
+                          <Trash2 size={12} />
+                        </IconButton>
+                      ) : null}
+                    </div>
                     <Select
                       value={item.op}
                       onChange={(op) =>
@@ -362,31 +437,22 @@ export function NodeInspector({
                       options={ifOpOptions}
                     />
                     {item.op !== 'notEmpty' ? (
-                      <input
-                        className="kv-input"
+                      <Input
                         value={item.value}
                         placeholder={t.chatAutomationIfValue}
-                        onChange={(event) =>
+                        onChange={(value) =>
                           patchSwitchCases(switchCases.map((row, i) =>
-                            i === index ? { ...row, value: event.target.value } : row,
+                            i === index ? { ...row, value } : row,
                           ))
                         }
                       />
-                    ) : null}
-                    {switchCases.length > 1 ? (
-                      <button
-                        type="button"
-                        className="kv-automation-inspector-note cursor-pointer border-0 bg-transparent p-0 text-left"
-                        onClick={() => patchSwitchCases(switchCases.filter((_, i) => i !== index))}
-                      >
-                        {t.chatDelete}
-                      </button>
                     ) : null}
                   </div>
                 ))}
                 {switchCases.length < MAX_SWITCH_CASES ? (
                   <Button
                     size="sm"
+                    fullWidth
                     onClick={() => {
                       const used = new Set(switchCases.map((row) => row.id))
                       let n = 1
@@ -394,6 +460,7 @@ export function NodeInspector({
                       patchSwitchCases([...switchCases, { id: String(n), op: 'equals', value: '' }])
                     }}
                   >
+                    <Plus size={13} />
                     {t.chatAutomationSwitchAddCase}
                   </Button>
                 ) : null}
@@ -404,41 +471,45 @@ export function NodeInspector({
 
           {node.type === 'action.set' ? (
             <FieldBlock label={t.chatAutomationSetFields}>
-              <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-2.5">
                 {setFields.map((field, index) => (
-                  <div key={index} className="flex flex-col gap-2">
-                    <input
-                      className="kv-input"
+                  <div key={index} className="kv-automation-subcard">
+                    <div className="kv-automation-subcard-head">
+                      <span className="kv-automation-inspector-kicker">#{index + 1}</span>
+                      {setFields.length > 1 ? (
+                        <IconButton
+                          size="xs"
+                          variant="danger"
+                          label={t.chatDelete}
+                          onClick={() => patchSetFields(setFields.filter((_, i) => i !== index))}
+                        >
+                          <Trash2 size={12} />
+                        </IconButton>
+                      ) : null}
+                    </div>
+                    <Input
+                      mono
                       value={field.key}
                       placeholder={t.chatAutomationSetKey}
-                      onChange={(event) =>
+                      onChange={(key) =>
                         patchSetFields(setFields.map((item, i) =>
-                          i === index ? { ...item, key: event.target.value } : item,
+                          i === index ? { ...item, key } : item,
                         ))
                       }
                     />
-                    <input
-                      className="kv-input"
+                    <Input
                       value={field.value}
                       placeholder={t.chatAutomationSetValue}
-                      onChange={(event) =>
+                      onChange={(value) =>
                         patchSetFields(setFields.map((item, i) =>
-                          i === index ? { ...item, value: event.target.value } : item,
+                          i === index ? { ...item, value } : item,
                         ))
                       }
                     />
-                    {setFields.length > 1 ? (
-                      <button
-                        type="button"
-                        className="kv-automation-inspector-note cursor-pointer border-0 bg-transparent p-0 text-left"
-                        onClick={() => patchSetFields(setFields.filter((_, i) => i !== index))}
-                      >
-                        {t.chatDelete}
-                      </button>
-                    ) : null}
                   </div>
                 ))}
-                <Button size="sm" onClick={() => patchSetFields([...setFields, { key: '', value: '' }])}>
+                <Button size="sm" fullWidth onClick={() => patchSetFields([...setFields, { key: '', value: '' }])}>
+                  <Plus size={13} />
                   {t.chatAutomationSetAdd}
                 </Button>
               </div>
@@ -447,17 +518,16 @@ export function NodeInspector({
 
           {node.type === 'logic.delay' ? (
             <FieldBlock label={t.chatAutomationDelaySeconds}>
-              <input
-                className="kv-input"
+              <Input
                 type="number"
                 min={1}
                 max={600}
-                value={node.data.delay?.seconds ?? 5}
-                onChange={(event) =>
+                value={String(node.data.delay?.seconds ?? 5)}
+                onChange={(value) =>
                   patchData({
                     ...node.data,
                     delay: {
-                      seconds: Math.min(600, Math.max(1, Number(event.target.value) || 1)),
+                      seconds: Math.min(600, Math.max(1, Number(value) || 1)),
                     },
                   })
                 }
@@ -487,16 +557,15 @@ export function NodeInspector({
               </FieldBlock>
               {(node.data.clipboard?.op ?? 'copy') === 'copy' ? (
                 <FieldBlock label={t.chatAutomationClipboardText}>
-                  <textarea
-                    className="kv-textarea custom-scrollbar"
+                  <TextArea
                     rows={4}
                     value={node.data.clipboard?.text ?? ''}
-                    onChange={(event) =>
+                    onChange={(text) =>
                       patchData({
                         ...node.data,
                         clipboard: {
                           op: node.data.clipboard?.op ?? 'copy',
-                          text: event.target.value,
+                          text,
                         },
                       })
                     }
@@ -528,15 +597,15 @@ export function NodeInspector({
                 />
               </FieldBlock>
               <FieldBlock label={t.chatAutomationFilePath}>
-                <input
-                  className="kv-input"
+                <Input
+                  mono
                   value={node.data.file?.path ?? ''}
-                  onChange={(event) =>
+                  onChange={(path) =>
                     patchData({
                       ...node.data,
                       file: {
                         op: node.data.file?.op ?? 'write',
-                        path: event.target.value,
+                        path,
                         content: node.data.file?.content ?? '',
                       },
                     })
@@ -545,17 +614,16 @@ export function NodeInspector({
               </FieldBlock>
               {(node.data.file?.op ?? 'write') === 'write' ? (
                 <FieldBlock label={t.chatAutomationFileContent}>
-                  <textarea
-                    className="kv-textarea custom-scrollbar"
+                  <TextArea
                     rows={4}
                     value={node.data.file?.content ?? ''}
-                    onChange={(event) =>
+                    onChange={(content) =>
                       patchData({
                         ...node.data,
                         file: {
                           op: node.data.file?.op ?? 'write',
                           path: node.data.file?.path ?? '',
-                          content: event.target.value,
+                          content,
                         },
                       })
                     }
@@ -569,32 +637,31 @@ export function NodeInspector({
             <>
               <p className="kv-automation-inspector-note">{t.chatAutomationCommandRunHint}</p>
               <FieldBlock label={t.chatAutomationCommand}>
-                <textarea
-                  className="kv-textarea custom-scrollbar"
+                <TextArea
+                  mono
                   rows={5}
                   placeholder={t.chatAutomationCommandPlaceholder}
                   value={command.command}
-                  onChange={(event) => patchCommand({ command: event.target.value })}
+                  onChange={(value) => patchCommand({ command: value })}
                 />
               </FieldBlock>
               <FieldBlock label={t.chatAutomationCommandCwd}>
-                <input
-                  className="kv-input"
+                <Input
+                  mono
                   placeholder={t.chatAutomationCommandCwdPlaceholder}
                   value={command.cwd ?? ''}
-                  onChange={(event) => patchCommand({ cwd: event.target.value })}
+                  onChange={(cwd) => patchCommand({ cwd })}
                 />
               </FieldBlock>
               <FieldBlock label={t.chatAutomationCommandTimeout}>
-                <input
-                  className="kv-input"
+                <Input
                   type="number"
                   min={1}
                   max={300}
-                  value={command.timeoutSeconds ?? 30}
-                  onChange={(event) =>
+                  value={String(command.timeoutSeconds ?? 30)}
+                  onChange={(value) =>
                     patchCommand({
-                      timeoutSeconds: Math.min(300, Math.max(1, Number(event.target.value) || 30)),
+                      timeoutSeconds: Math.min(300, Math.max(1, Number(value) || 30)),
                     })
                   }
                 />
@@ -626,8 +693,8 @@ export function NodeInspector({
           />
         </div>
         {onExecuteStep && !isAttachmentType(node.type) ? (
-          <Button size="sm" onClick={onExecuteStep} disabled={running}>
-            <Play size={14} />
+          <Button size="sm" fullWidth onClick={onExecuteStep} disabled={running}>
+            <Play size={13} />
             {t.chatAutomationExecuteStep}
           </Button>
         ) : null}
@@ -646,6 +713,6 @@ export function NodeInspector({
           {t.chatAutomationTrayOnly}
         </p>
       ) : null}
-    </aside>
+    </div>
   )
 }
