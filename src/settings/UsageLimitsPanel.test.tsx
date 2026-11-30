@@ -190,3 +190,31 @@ it('keeps usable limits across visits and updates just the affected CLI', async 
     confirm.mockRestore()
   }
 })
+
+it('renders a compact icon refresh button inside headerActionsHost instead of a dedicated body row', async () => {
+  const headerHost = document.createElement('div')
+  document.body.appendChild(headerHost)
+  const get = vi.mocked(externalCliSettingsApi.getExternalCliAccount)
+  get.mockResolvedValue({
+    agentId: 'codex', account: null, credits: null, unavailable: null, checkedAt: 123,
+    windows: [{ name: 'Weekly', usedPercent: 10, resetsAt: null, windowDurationMins: 10080 }],
+  })
+  try {
+    const { container, unmount } = render(<UsageLimitsPanel lang="en" headerActionsHost={headerHost} />)
+    const limitsPage = container.querySelector('.cli-limits-page')!
+    expect(within(limitsPage as HTMLElement).queryByRole('button', { name: 'Refresh usage limits' })).not.toBeInTheDocument()
+    expect(limitsPage.querySelector('.cli-limits-toolbar')).toBeNull()
+
+    const headerRefresh = within(headerHost).getByRole('button', { name: 'Refresh usage limits' })
+    expect(headerRefresh).toHaveClass('kv-icon-btn', 'sm', 'ghost')
+    expect(headerRefresh).toHaveTextContent('')
+
+    const callsBefore = get.mock.calls.length
+    fireEvent.click(headerRefresh)
+    await waitFor(() => expect(get.mock.calls.slice(callsBefore)).toEqual([['codex', null, 'refresh']]))
+    await waitFor(() => expect(headerRefresh).toBeEnabled())
+    unmount()
+  } finally {
+    headerHost.remove()
+  }
+})

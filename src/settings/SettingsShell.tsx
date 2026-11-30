@@ -175,6 +175,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   const [themeDraft, setThemeDraft] = useState<ThemeDefinition | null>(null)
   const [customProxyDraft, setCustomProxyDraft] = useState<CustomProxyDraft | null>(null)
   const [usageView, setUsageView] = useState<'app' | 'limits' | 'calls' | 'debug'>('app')
+  const [usageHeaderActionsHost, setUsageHeaderActionsHost] = useState<HTMLDivElement | null>(null)
   useEffect(() => {
     if (initialTab) setActiveTab(initialTab)
   }, [initialTab])
@@ -1025,41 +1026,45 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     )
 
   const settingsMain = (
-        <main className={`kv-content ${variant === 'embedded' ? 'settings-embedded-main' : ''}${activeTab === 'sessions' ? ' kv-content--wide' : ''}`}>
+        <main className={`kv-content ${variant === 'embedded' ? 'settings-embedded-main' : ''}${activeTab === 'sessions' ? ' kv-content--wide' : activeTab === 'usage' ? ' kv-content--usage' : ''}`}>
           <header
-            className={`kv-page-header ${variant === 'embedded' ? 'settings-embedded-header' : ''}`}
+            className={`kv-page-header ${variant === 'embedded' ? 'settings-embedded-header' : ''}${activeTab === 'usage' ? ' kv-page-header--usage' : ''}`}
             onMouseDown={handleSettingsDragMouseDown}
           >
             <div key={activeTab} className={`settings-section-title-enter${activeTab === 'usage' ? ' settings-usage-title' : ''}`}>
-              <div className={`flex items-center gap-3${activeTab === 'usage' ? ' flex-wrap' : ''}`}>
+              <div className={activeTab === 'usage' ? 'usage-header-bar' : 'flex items-center gap-3'}>
                 <div className="kv-page-title">{pageMeta[activeTab].title}</div>
                 {activeTab === 'usage' && (
-                  <div className="kv-seg" data-tauri-drag-region="false">
-                    {([
-                      { id: 'app' as const, label: lang === 'zh' ? '应用用量' : 'App usage' },
-                      { id: 'limits' as const, label: t.cliLimitsTitle },
-                      { id: 'calls' as const, label: lang === 'zh' ? '调用明细' : 'Call details' },
-                      { id: 'debug' as const, label: lang === 'zh' ? '请求调试' : 'Request debug' },
-                    ]).map(option => (
-                      <button
-                        key={option.id}
-                        type="button"
-                        aria-pressed={usageView === option.id}
-                        className={usageView === option.id ? 'active' : ''}
-                        onClick={() => setUsageView(option.id)}
-                        data-tauri-drag-region="false"
-                      >
-                        {option.label}
-                      </button>
-                    ))}
-                  </div>
+                  <>
+                    <div className="usage-nav-tabs" role="tablist" aria-label={pageMeta.usage.title} data-tauri-drag-region="false">
+                      {([
+                        { id: 'app' as const, label: lang === 'zh' ? '应用用量' : 'App usage' },
+                        { id: 'limits' as const, label: t.cliLimitsTitle },
+                        { id: 'calls' as const, label: lang === 'zh' ? '调用明细' : 'Call details' },
+                        { id: 'debug' as const, label: lang === 'zh' ? '请求调试' : 'Request debug' },
+                      ]).map(option => (
+                        <button
+                          key={option.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={usageView === option.id}
+                          className={`usage-nav-tab${usageView === option.id ? ' active' : ''}`}
+                          onClick={() => setUsageView(option.id)}
+                          data-tauri-drag-region="false"
+                        >
+                          {option.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div ref={setUsageHeaderActionsHost} className="usage-header-actions" data-tauri-drag-region="false" />
+                  </>
                 )}
               </div>
               {pageMeta[activeTab].subtitle ? (
                 <div className="kv-page-sub">{pageMeta[activeTab].subtitle}</div>
               ) : null}
             </div>
-            <div className="kv-page-header-right">{pageMeta[activeTab].right}</div>
+            {pageMeta[activeTab].right ? <div className="kv-page-header-right">{pageMeta[activeTab].right}</div> : null}
           </header>
 
           <div
@@ -1285,7 +1290,12 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   onToggleEnabled={(v) => updateChatTools({ requestDebugEnabled: v })}
                 />
               ) : usageView === 'limits' ? (
-                <UsageLimitsPanel lang={lang} providers={settings.providers} providerIcons={settings.providerIcons} />
+                <UsageLimitsPanel
+                  lang={lang}
+                  providers={settings.providers}
+                  providerIcons={settings.providerIcons}
+                  headerActionsHost={usageHeaderActionsHost}
+                />
               ) : (
                 <UsageStatsPanel
                   lang={lang}
