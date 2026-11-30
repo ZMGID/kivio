@@ -87,6 +87,36 @@ test('reopens a stopped Antigravity timer without showing it as running', async 
   await expect(page.getByRole('button', { name: 'Waiting for scheduled wake', exact: true })).toHaveCount(0)
 })
 
+test('renders saved web searches at the same height as command rows', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 })
+  await open(page)
+  await page.evaluate(() => {
+    const tools = [
+      { id: 'search', name: 'web_search', arguments: { query: 'release notes' }, structured_content: {
+        citations: [{ title: 'Kivio releases', url: 'https://example.test/releases' }],
+      } },
+      { id: 'shell', name: 'bash', arguments: { command: 'git status' }, result_preview: 'Clean' },
+    ]
+    chatTimeline.showConversation({ id: 'search-history', messages: [
+      { id: 'answer', role: 'assistant', timestamp: 1, content: '',
+        tool_calls: tools.map(tool => ({ ...tool, source: 'native', status: 'success' })),
+        segments: tools.map(({ id }, order) => ({ id: `segment-${id}`, kind: 'tool', phase: 'tool_loop', order, tool_call_id: id })),
+      },
+    ] })
+  })
+  await page.getByRole('button', { name: 'Worked', exact: true, expanded: false }).click()
+  const activity = page.locator('[data-tool-call-cluster] > button')
+  if (await activity.getAttribute('aria-expanded') === 'false') await activity.click()
+  const group = page.locator('[data-work-scroll]')
+  const search = group.getByRole('button', { name: /web search/i })
+  const run = group.getByRole('button', { name: 'Run git status' })
+  const rowHeight = button => button.evaluate(el => el.closest('.not-prose').getBoundingClientRect().height)
+  expect(await rowHeight(search)).toEqual(await rowHeight(run))
+  await expect(search).toHaveAccessibleName('Web search release notes')
+  await search.click()
+  await expect(group.getByRole('button', { name: /Kivio releases/ })).toBeVisible()
+})
+
 test('shows Antigravity file actions and command targets in saved activity', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 960, height: 480 })
   await open(page)

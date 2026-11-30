@@ -119,6 +119,18 @@ it.each([
   expect(container).not.toHaveTextContent('sessionUpdate')
 })
 
+describe('tool-specific icons', () => {
+  it.each([
+    ['knowledge_search', 'native', {}, 'svg:has([data-nav-motion="knowledge"])'],
+    ['mcp__Kivio-server__kivio_knowledge_search', 'external_cli', {}, 'svg:has([data-nav-motion="knowledge"])'],
+    ['mcp__Kivio-server__tool_call', 'external_cli', { name: 'kivio_knowledge_search', arguments: {} }, 'svg:has([data-nav-motion="knowledge"])'],
+    ['advisor', 'native', {}, 'svg.lucide-messages-square'],
+  ] as const)('shows the action icon for %s', (toolName, source, args, icon) => {
+    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName, source, arguments: args })} />)
+    expect(container.querySelector(icon)).toBeInTheDocument()
+  })
+})
+
 describe('HTML tool labels', () => {
   it.each([
     ['html_render', 'Render HTML'],
@@ -359,8 +371,8 @@ describe('ToolCallBlock', () => {
 
   it.each([
     ['Agent', /运行中/],
-    ['web_search', /WEB SEARCH/],
-  ] as const)('shows external %s partial output inside its specialized disclosure', async (toolName, label) => {
+    ['web_search', /Web search/],
+  ] as const)('shows external %s partial output inside its disclosure', async (toolName, label) => {
     render(<ToolCallBlock toolCall={buildToolCall({
       toolName, source: 'external_cli', status: 'running', result_preview: 'partial\noutput',
     })} />)
@@ -706,7 +718,7 @@ describe('ToolCallBlock', () => {
     expect(dialog.getByText('搜到 8 条本周 AI 资讯。')).toBeInTheDocument()
   })
 
-  it('renders an advisor record as an ADVISOR consult card, expandable to the advice', async () => {
+  it('opens the advisor row to show its model, question and advice', async () => {
     const user = userEvent.setup()
     render(
       <ToolCallBlock
@@ -718,15 +730,13 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('ADVISOR')).toBeInTheDocument()
-    expect(screen.getByText('opus')).toBeInTheDocument()
-    await user.click(screen.getByRole('button'))
-    expect(screen.getByText('Question')).toBeInTheDocument()
-    expect(screen.getByText('Advice')).toBeInTheDocument()
+    const row = screen.getByRole('button', { name: 'Advisor 该怎么办', expanded: false })
+    await user.click(row)
+    expect(screen.getByText('opus')).toBeVisible()
     expect(screen.getByText('这样做')).toBeInTheDocument()
   })
 
-  it.each(['automation_run', 'automation'])('renders %s run as a live progress card', async (toolName) => {
+  it.each(['automation_run', 'automation'])('renders %s as a tool row with live progress', async (toolName) => {
     const user = userEvent.setup()
     render(
       <ToolCallBlock
@@ -748,9 +758,7 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('AUTOMATION')).toBeInTheDocument()
-    expect(screen.getByText('日报')).toBeInTheDocument()
-    expect(screen.getByText('正在执行: action.agent')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Run automation 日报 · 正在执行: action.agent', expanded: true })).toBeVisible()
     expect(screen.getByText('action.agent')).toBeInTheDocument()
     expect(screen.getByText('打开工作流')).toBeInTheDocument()
     await user.click(screen.getByText('打开工作流'))
@@ -768,7 +776,7 @@ describe('ToolCallBlock', () => {
     expect(screen.getByText('task-17')).toBeInTheDocument()
   })
 
-  it('renders a knowledge_search record as a KNOWLEDGE consult card with query and hits', async () => {
+  it('opens the knowledge search row to show source passages', async () => {
     const user = userEvent.setup()
     render(
       <ToolCallBlock
@@ -785,18 +793,12 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('KNOWLEDGE')).toBeInTheDocument()
-    expect(screen.getByText('1 段')).toBeInTheDocument()
-    await user.click(screen.getByRole('button'))
-    expect(screen.getByText('Query')).toBeInTheDocument()
-    expect(screen.getByText('替换翻译怎么工作')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Knowledge search 替换翻译怎么工作', expanded: false }))
     expect(screen.getByText('命中片段内容')).toBeInTheDocument()
     expect(screen.getByText('[1]')).toBeInTheDocument()
   })
 
-  it('renders the built-in web search record as a dedicated source card', async () => {
-    // 内置搜索从「默认工具卡」升级为独立 WEB SEARCH 卡：头部带 provider 与来源计数，
-    // 展开后是编号可点的来源目录（标题 / 域名 / 日期 / 摘要）。
+  it('opens a built-in web search row to show clickable sources', async () => {
     const user = userEvent.setup()
     render(
       <ToolCallBlock
@@ -822,12 +824,8 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('WEB SEARCH')).toBeInTheDocument()
-    expect(screen.getByText('OpenAI')).toBeInTheDocument()
-    expect(screen.getByText('2 来源')).toBeInTheDocument()
-    // 展开前来源目录不渲染。
     expect(screen.queryByText('A 站')).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /WEB SEARCH/ }))
+    await user.click(screen.getByRole('button', { name: 'Web search · OpenAI kivio release', expanded: false }))
     expect(screen.getByText('A 站')).toBeInTheDocument()
     expect(screen.getByText('a.com')).toBeInTheDocument()
     expect(screen.getByText(/b\.com · 2025-06-01/)).toBeInTheDocument() // www 前缀剥离 + 日期
@@ -838,12 +836,12 @@ describe('ToolCallBlock', () => {
     expect(openExternal).toHaveBeenCalledWith('https://a.com')
   })
 
-  it('renders third-party search_web sources via the same card', async () => {
+  it('opens a legacy search_web row to show third-party sources', async () => {
     const user = userEvent.setup()
     render(
       <ToolCallBlock
         toolCall={buildToolCall({
-          toolName: 'web_search',
+          toolName: 'search_web',
           source: 'native',
           status: 'success',
           arguments: JSON.stringify({ query: '天气' }),
@@ -863,13 +861,12 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('Tavily')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /WEB SEARCH/ }))
+    await user.click(screen.getByRole('button', { name: 'Web search · Tavily 天气' }))
     expect(screen.getByText(/weather\.example/)).toBeInTheDocument()
     expect(screen.getByText('今天晴')).toBeInTheDocument()
   })
 
-  it('opens citations returned by Kivio web search through the native source card', async () => {
+  it('opens citations returned by Kivio web search through the tool row', async () => {
     const user = userEvent.setup()
     render(<ToolCallBlock toolCall={buildToolCall({
       source: 'external_cli',
@@ -881,8 +878,7 @@ describe('ToolCallBlock', () => {
         ],
       } },
     })} />)
-    await user.click(screen.getByRole('button', { name: /WEB SEARCH.*Tavily/ }))
-    expect(screen.getByText('Kivio manual')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Web search · Tavily Kivio manual' }))
     expect(screen.getByText('Start with the manual.')).toBeVisible()
     await user.click(screen.getByRole('button', { name: /Kivio reference/ }))
     expect(openExternal).toHaveBeenCalledWith('https://example.org/kivio')
@@ -898,8 +894,7 @@ describe('ToolCallBlock', () => {
         { n: 1, docName: 'Warranty.md', score: 0.96, text: 'Your warranty lasts two years.' },
       ] } }),
     })} />)
-    await user.click(screen.getByRole('button', { name: /KNOWLEDGE/ }))
-    expect(screen.getByText('Warranty period')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Knowledge search Warranty period' }))
     expect(screen.getByText('Warranty.md')).toBeVisible()
     expect(screen.getByText('Your warranty lasts two years.')).toBeVisible()
   })
@@ -945,7 +940,7 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    await user.click(screen.getByRole('button', { name: /WEB SEARCH/ }))
+    await user.click(screen.getByRole('button', { name: 'Web search · Tavily x' }))
     expect(screen.getByText(/Web search context/)).toBeInTheDocument()
     expect(screen.getByText(/URL: https:\/\/a\.com/)).toBeInTheDocument()
   })
