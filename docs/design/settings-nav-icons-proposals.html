@@ -1,0 +1,1556 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Kivio 设置侧栏图标重设计 · 双方案预览</title>
+<style>
+  :root {
+    --page-bg: #eef0f3;
+    --surface: #fdfefe;
+    --surface-soft: #f5f6f7;
+    --surface-muted: #eff1f3;
+    --surface-hover: #ebeef1;
+    --surface-active: #e3e7eb;
+    --border: #e2e5e8;
+    --border-strong: #cdd2d8;
+    --text: #1d1f23;
+    --text-muted: #575e69;
+    --text-faint: #7c8491;
+    --accent: #2b60ce;
+    --accent-soft: #e7efff;
+    --card-shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 8px 24px rgba(16, 24, 40, 0.05);
+    --nav-item-hover: rgba(29, 31, 35, 0.045);
+    --nav-item-active: rgba(29, 31, 35, 0.075);
+    --duo-fill-opacity: 0.14;
+    --duo-fill-active-opacity: 0.2;
+    --icon-size: 18px;
+    --badge-size: 22px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+
+  .dark {
+    --page-bg: #131417;
+    --surface: #1d1f23;
+    --surface-soft: #17181c;
+    --surface-muted: #22252b;
+    --surface-hover: #272a31;
+    --surface-active: #2e323a;
+    --border: #2b2e36;
+    --border-strong: #3a3e49;
+    --text: #f0f1f4;
+    --text-muted: #9ca3af;
+    --text-faint: #6e7482;
+    --accent: #6092ff;
+    --accent-soft: rgba(96, 146, 255, 0.16);
+    --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 12px 32px rgba(0, 0, 0, 0.36);
+    --nav-item-hover: rgba(255, 255, 255, 0.055);
+    --nav-item-active: rgba(255, 255, 255, 0.095);
+    --duo-fill-opacity: 0.2;
+    --duo-fill-active-opacity: 0.28;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--page-bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+  button {
+    font-family: inherit;
+    color: inherit;
+    cursor: pointer;
+    border: 0;
+    background: transparent;
+  }
+  svg {
+    display: block;
+    flex-shrink: 0;
+  }
+
+  /* ===== Top Header ===== */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    background: color-mix(in srgb, var(--surface) 84%, transparent);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-badge {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: var(--text);
+    color: var(--surface);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .brand-title {
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .brand-sub {
+    font-size: 12px;
+    color: var(--text-faint);
+    margin-left: 6px;
+    font-weight: 400;
+  }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+  .seg button {
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-muted);
+    transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  }
+  .seg button:hover {
+    color: var(--text);
+  }
+  .seg button.is-active {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+  .dark .seg button.is-active {
+    background: var(--surface-active);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  }
+
+  /* ===== Main Layout ===== */
+  .page {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 28px 24px 64px;
+  }
+
+  .hero {
+    margin-bottom: 24px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 20px;
+    flex-wrap: wrap;
+  }
+  .hero h1 {
+    margin: 0 0 6px;
+    font-size: 22px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+  }
+  .hero p {
+    margin: 0;
+    font-size: 13px;
+    color: var(--text-muted);
+    line-height: 1.6;
+    max-width: 680px;
+  }
+  .hero-tip {
+    font-size: 12px;
+    color: var(--text-faint);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    padding: 7px 12px;
+    border-radius: 9px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .hero-tip-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  /* ===== Side-by-side 3-column Live Sidebar Showcase ===== */
+  .compare-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 1020px) {
+    .compare-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .scheme-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-shadow: var(--card-shadow);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .scheme-card.is-featured {
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+  }
+
+  .scheme-head {
+    padding: 16px 18px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .scheme-head-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .scheme-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    letter-spacing: 0.01em;
+  }
+  .scheme-tag--old {
+    background: var(--surface-muted);
+    color: var(--text-muted);
+  }
+  .scheme-tag--a {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    color: var(--accent);
+  }
+  .scheme-tag--b {
+    background: rgba(124, 58, 237, 0.12);
+    color: #7c3aed;
+  }
+  .dark .scheme-tag--b {
+    background: rgba(167, 139, 250, 0.16);
+    color: #c4b5fd;
+  }
+
+  .scheme-title {
+    margin: 0 0 4px;
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+  .scheme-desc {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.55;
+    min-height: 38px;
+  }
+
+  .mini-toggle {
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .mini-toggle button {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 3px 7px;
+    border-radius: 5px;
+    color: var(--text-muted);
+  }
+  .mini-toggle button.is-active {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+  .dark .mini-toggle button.is-active {
+    background: var(--surface-active);
+  }
+
+  /* ===== Realistic Kivio Settings Sidebar Shell ===== */
+  .sidebar-stage {
+    background: var(--surface-soft);
+    padding: 14px 18px 18px;
+    display: flex;
+    justify-content: center;
+  }
+  .kv-mock-window {
+    width: 100%;
+    max-width: 276px;
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.03);
+  }
+  .dark .kv-mock-window {
+    background: #17181c;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+  }
+
+  .kv-mock-nav {
+    padding: 12px 8px 10px;
+  }
+  .kv-back-row {
+    margin-bottom: 10px;
+  }
+  .kv-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .kv-group + .kv-group {
+    margin-top: 10px;
+  }
+  .kv-group-title {
+    padding: 4px 12px 2px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-faint);
+    user-select: none;
+  }
+
+  /* Authentic Kivio .kv-sidebar-nav-item */
+  .kv-nav-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    line-height: 1.35;
+    color: color-mix(in srgb, var(--text) 88%, var(--text-muted));
+    text-align: left;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .kv-nav-item:hover {
+    background: var(--nav-item-hover);
+    color: var(--text);
+  }
+  .kv-nav-item.is-active {
+    background: var(--nav-item-active);
+    color: var(--text);
+    font-weight: 500;
+  }
+
+  .kv-nav-icon {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
+    color: var(--text-muted);
+    transition: color 150ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .kv-nav-item:hover .kv-nav-icon {
+    color: var(--text);
+  }
+  .kv-nav-item.is-active .kv-nav-icon {
+    color: var(--text);
+  }
+  .kv-nav-item svg {
+    width: var(--icon-size);
+    height: var(--icon-size);
+  }
+
+  /* Legacy column quirks (reproducing real current state) */
+  .scheme-old .kv-legacy-logo {
+    width: 14px;
+    height: 14px;
+    opacity: 0.7;
+  }
+  .scheme-old .kv-nav-item.is-active .kv-legacy-logo {
+    opacity: 1;
+  }
+
+  /* ===== Scheme A: Crisp Duotone Styling ===== */
+  .scheme-a .kv-nav-icon {
+    color: var(--text-muted);
+  }
+  .scheme-a .duo-fill {
+    fill: currentColor;
+    fill-opacity: var(--duo-fill-opacity);
+    stroke: none;
+    transition: fill-opacity 160ms ease;
+  }
+  .scheme-a .kv-nav-item:hover .kv-nav-icon {
+    color: var(--text);
+    transform: scale(1.04);
+  }
+  .scheme-a .kv-nav-item.is-active .kv-nav-icon {
+    color: var(--accent);
+  }
+  .scheme-a.is-mono-active .kv-nav-item.is-active .kv-nav-icon {
+    color: var(--text);
+  }
+  .scheme-a .kv-nav-item.is-active .duo-fill {
+    fill-opacity: var(--duo-fill-active-opacity);
+  }
+  .scheme-a .kv-nav-item:hover .duo-fill {
+    fill-opacity: 0.2;
+  }
+
+  /* ===== Scheme B: Soft Tinted Squircle Badges ===== */
+  .scheme-b .kv-nav-item {
+    gap: 10px;
+    padding: 5.5px 10px;
+  }
+  .sq-badge {
+    width: var(--badge-size);
+    height: var(--badge-size);
+    border-radius: 6.5px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--sq-bg);
+    color: var(--sq-fg);
+    box-shadow: inset 0 0 0 1px var(--sq-ring);
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease, filter 160ms ease;
+  }
+  .sq-badge svg {
+    width: calc(var(--icon-size) * 0.82);
+    height: calc(var(--icon-size) * 0.82);
+  }
+  .sq-badge .duo-fill {
+    fill: currentColor;
+    fill-opacity: 0.18;
+    stroke: none;
+  }
+  .scheme-b .kv-nav-item:hover .sq-badge {
+    transform: translateY(-0.5px) scale(1.04);
+  }
+  .scheme-b .kv-nav-item.is-active .sq-badge {
+    box-shadow: inset 0 0 0 1px var(--sq-ring-active), 0 2px 6px var(--sq-glow);
+  }
+
+  /* Scheme B Variant: macOS Satin Solid Squircle */
+  .scheme-b.is-solid .sq-badge {
+    background: linear-gradient(180deg, var(--sq-solid-top) 0%, var(--sq-solid-bot) 100%);
+    color: #ffffff;
+    box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.32), 0 1px 2px rgba(0, 0, 0, 0.14);
+  }
+  .scheme-b.is-solid .sq-badge .duo-fill {
+    fill: #ffffff;
+    fill-opacity: 0.24;
+  }
+  .dark .scheme-b.is-solid .sq-badge {
+    box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.22), 0 1px 3px rgba(0, 0, 0, 0.4);
+  }
+  .scheme-b.is-solid .sq-badge.is-brand-kivio {
+    background: linear-gradient(180deg, #2d323c 0%, #16191f 100%);
+    color: #ffffff;
+  }
+  .dark .scheme-b.is-solid .sq-badge.is-brand-kivio {
+    background: linear-gradient(180deg, #f6f7f9 0%, #dde2ea 100%);
+    color: #16191f;
+  }
+
+  /* Semantic Soft Glass Colors (Light Mode) */
+  .c-slate   { --sq-bg: #eef1f5; --sq-fg: #4b5563; --sq-ring: rgba(75,85,99,0.12);   --sq-ring-active: rgba(75,85,99,0.28);   --sq-glow: rgba(75,85,99,0.14);   --sq-solid-top: #7b8494; --sq-solid-bot: #5c6473; }
+  .c-violet  { --sq-bg: #f1ecfe; --sq-fg: #7c3aed; --sq-ring: rgba(124,58,237,0.13); --sq-ring-active: rgba(124,58,237,0.3);  --sq-glow: rgba(124,58,237,0.16); --sq-solid-top: #9061f9; --sq-solid-bot: #6d28d9; }
+  .c-amber   { --sq-bg: #fef3dc; --sq-fg: #c27803; --sq-ring: rgba(217,119,6,0.15);  --sq-ring-active: rgba(217,119,6,0.32);  --sq-glow: rgba(217,119,6,0.15);  --sq-solid-top: #f59e0b; --sq-solid-bot: #d97706; }
+  .c-blue    { --sq-bg: #e8f1ff; --sq-fg: #2563eb; --sq-ring: rgba(37,99,235,0.13);  --sq-ring-active: rgba(37,99,235,0.3);   --sq-glow: rgba(37,99,235,0.16);  --sq-solid-top: #3b82f6; --sq-solid-bot: #2563eb; }
+  .c-indigo  { --sq-bg: #eceeff; --sq-fg: #4f46e5; --sq-ring: rgba(79,70,229,0.13);  --sq-ring-active: rgba(79,70,229,0.3);   --sq-glow: rgba(79,70,229,0.16);  --sq-solid-top: #6366f1; --sq-solid-bot: #4338ca; }
+  .c-brand   { --sq-bg: #1e2128; --sq-fg: #ffffff; --sq-ring: rgba(0,0,0,0.18);      --sq-ring-active: rgba(0,0,0,0.35);      --sq-glow: rgba(0,0,0,0.18);      --sq-solid-top: #2c313b; --sq-solid-bot: #15181e; }
+  .c-term    { --sq-bg: #eaeff4; --sq-fg: #334155; --sq-ring: rgba(51,65,85,0.14);   --sq-ring-active: rgba(51,65,85,0.3);    --sq-glow: rgba(51,65,85,0.14);   --sq-solid-top: #475569; --sq-solid-bot: #2b3441; }
+  .c-purple  { --sq-bg: #f5ecfe; --sq-fg: #9333ea; --sq-ring: rgba(147,51,234,0.13); --sq-ring-active: rgba(147,51,234,0.3);  --sq-glow: rgba(147,51,234,0.16); --sq-solid-top: #a855f7; --sq-solid-bot: #7e22ce; }
+  .c-sky     { --sq-bg: #e6f4fe; --sq-fg: #0284c7; --sq-ring: rgba(2,132,199,0.14);  --sq-ring-active: rgba(2,132,199,0.32);  --sq-glow: rgba(2,132,199,0.16);  --sq-solid-top: #0ea5e9; --sq-solid-bot: #0284c7; }
+  .c-teal    { --sq-bg: #e5f7f5; --sq-fg: #0d9488; --sq-ring: rgba(13,148,136,0.14); --sq-ring-active: rgba(13,148,136,0.32); --sq-glow: rgba(13,148,136,0.16); --sq-solid-top: #14b8a6; --sq-solid-bot: #0d9488; }
+  .c-rose    { --sq-bg: #feecef; --sq-fg: #e11d48; --sq-ring: rgba(225,29,72,0.13);  --sq-ring-active: rgba(225,29,72,0.3);   --sq-glow: rgba(225,29,72,0.16);  --sq-solid-top: #f43f5e; --sq-solid-bot: #e11d48; }
+  .c-orange  { --sq-bg: #fff0e6; --sq-fg: #ea580c; --sq-ring: rgba(234,88,12,0.14);  --sq-ring-active: rgba(234,88,12,0.32);  --sq-glow: rgba(234,88,12,0.16);  --sq-solid-top: #fb923c; --sq-solid-bot: #ea580c; }
+  .c-emerald { --sq-bg: #e6f7ef; --sq-fg: #059669; --sq-ring: rgba(5,150,105,0.14);  --sq-ring-active: rgba(5,150,105,0.32);  --sq-glow: rgba(5,150,105,0.16);  --sq-solid-top: #10b981; --sq-solid-bot: #059669; }
+
+  /* Semantic Soft Glass Colors (Dark Mode) */
+  .dark .c-slate   { --sq-bg: rgba(148,163,184,0.15); --sq-fg: #cbd5e1; --sq-ring: rgba(148,163,184,0.2); --sq-ring-active: rgba(203,213,225,0.38); --sq-glow: rgba(0,0,0,0.3); }
+  .dark .c-violet  { --sq-bg: rgba(139,92,246,0.18);  --sq-fg: #c4b5fd; --sq-ring: rgba(167,139,250,0.22); --sq-ring-active: rgba(196,181,253,0.42); --sq-glow: rgba(139,92,246,0.28); }
+  .dark .c-amber   { --sq-bg: rgba(245,158,11,0.17);  --sq-fg: #fcd34d; --sq-ring: rgba(251,191,36,0.22);  --sq-ring-active: rgba(252,211,77,0.42);  --sq-glow: rgba(245,158,11,0.25); }
+  .dark .c-blue    { --sq-bg: rgba(59,130,246,0.18);  --sq-fg: #93c5fd; --sq-ring: rgba(96,165,250,0.22);  --sq-ring-active: rgba(147,197,253,0.42); --sq-glow: rgba(59,130,246,0.28); }
+  .dark .c-indigo  { --sq-bg: rgba(99,102,241,0.2);   --sq-fg: #a5b4fc; --sq-ring: rgba(129,140,248,0.24); --sq-ring-active: rgba(165,180,252,0.44); --sq-glow: rgba(99,102,241,0.28); }
+  .dark .c-brand   { --sq-bg: #f1f3f7;                --sq-fg: #17181c; --sq-ring: rgba(255,255,255,0.24); --sq-ring-active: rgba(255,255,255,0.5);  --sq-glow: rgba(255,255,255,0.16); }
+  .dark .c-term    { --sq-bg: rgba(148,163,184,0.16); --sq-fg: #e2e8f0; --sq-ring: rgba(148,163,184,0.22); --sq-ring-active: rgba(226,232,240,0.4);  --sq-glow: rgba(0,0,0,0.35); }
+  .dark .c-purple  { --sq-bg: rgba(168,85,247,0.18);  --sq-fg: #d8b4fe; --sq-ring: rgba(192,132,252,0.22); --sq-ring-active: rgba(216,180,254,0.42); --sq-glow: rgba(168,85,247,0.28); }
+  .dark .c-sky     { --sq-bg: rgba(14,165,233,0.18);  --sq-fg: #7dd3fc; --sq-ring: rgba(56,189,248,0.22);  --sq-ring-active: rgba(125,211,252,0.42); --sq-glow: rgba(14,165,233,0.28); }
+  .dark .c-teal    { --sq-bg: rgba(20,184,166,0.18);  --sq-fg: #5eead4; --sq-ring: rgba(45,212,191,0.22);  --sq-ring-active: rgba(94,234,212,0.42);  --sq-glow: rgba(20,184,166,0.28); }
+  .dark .c-rose    { --sq-bg: rgba(244,63,94,0.18);   --sq-fg: #fda4af; --sq-ring: rgba(251,113,133,0.22); --sq-ring-active: rgba(253,164,175,0.42); --sq-glow: rgba(244,63,94,0.28); }
+  .dark .c-orange  { --sq-bg: rgba(249,115,22,0.18);  --sq-fg: #fdba74; --sq-ring: rgba(251,146,60,0.22);  --sq-ring-active: rgba(253,186,116,0.42); --sq-glow: rgba(249,115,22,0.28); }
+  .dark .c-emerald { --sq-bg: rgba(16,185,129,0.18);  --sq-fg: #6ee7b7; --sq-ring: rgba(52,211,153,0.22);  --sq-ring-active: rgba(110,231,183,0.42); --sq-glow: rgba(16,185,129,0.28); }
+
+  /* Mock bottom Kivio account bar */
+  .kv-mock-footer {
+    border-top: 1px solid var(--border);
+    padding: 9px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--text-muted);
+    font-size: 13px;
+  }
+  .kv-mock-footer-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 500;
+    color: var(--text);
+  }
+  .kv-mock-avatar {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text);
+  }
+  .kv-mock-footer-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--text-faint);
+  }
+
+  .scheme-foot {
+    padding: 12px 18px 14px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--text-muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .pill-chip {
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--surface-muted);
+    color: var(--text-muted);
+  }
+
+  /* ===== Detail Matrix Section ===== */
+  .section-head {
+    margin: 40px 0 16px;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .section-head h2 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+  }
+  .section-head p {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-faint);
+  }
+
+  .matrix-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-shadow: var(--card-shadow);
+    overflow: hidden;
+  }
+  .matrix-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  .matrix-table th {
+    text-align: left;
+    padding: 11px 16px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-faint);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    background: var(--surface-soft);
+    border-bottom: 1px solid var(--border);
+  }
+  .matrix-table th.is-center,
+  .matrix-table td.is-center {
+    text-align: center;
+  }
+  .matrix-table td {
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  .matrix-table tr:last-child td {
+    border-bottom: 0;
+  }
+  .matrix-table tbody tr {
+    transition: background-color 120ms ease;
+    cursor: pointer;
+  }
+  .matrix-table tbody tr:hover {
+    background: var(--nav-item-hover);
+  }
+  .matrix-table tbody tr.is-active {
+    background: color-mix(in srgb, var(--accent) 6%, transparent);
+  }
+  .m-item-name {
+    font-weight: 550;
+    color: var(--text);
+  }
+  .m-item-group {
+    font-size: 11px;
+    color: var(--text-faint);
+    margin-left: 8px;
+  }
+  .m-note {
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
+
+  .m-cell-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+  }
+  .m-zoom-box {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+  }
+  .m-zoom-box--a {
+    color: var(--text);
+  }
+  .m-zoom-box--a .duo-fill {
+    fill: currentColor;
+    fill-opacity: var(--duo-fill-opacity);
+    stroke: none;
+  }
+  .m-zoom-box--old svg {
+    width: 22px;
+    height: 22px;
+  }
+  .m-zoom-box--old .kv-legacy-logo {
+    width: 16px;
+    height: 16px;
+    opacity: 0.7;
+  }
+  .m-zoom-box--a svg {
+    width: 22px;
+    height: 22px;
+  }
+  .m-zoom-box--b .sq-badge {
+    width: 30px;
+    height: 30px;
+    border-radius: 8.5px;
+  }
+  .m-zoom-box--b .sq-badge svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  /* ===== Modal Inspector ===== */
+  dialog.inspector {
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 0;
+    width: min(560px, calc(100vw - 32px));
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.25);
+  }
+  dialog.inspector::backdrop {
+    background: rgba(15, 18, 24, 0.48);
+    backdrop-filter: blur(4px);
+  }
+  .insp-head {
+    padding: 18px 22px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .insp-head h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 650;
+  }
+  .insp-head span {
+    font-size: 12px;
+    color: var(--text-faint);
+    margin-left: 8px;
+    font-weight: 400;
+  }
+  .insp-close {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    font-size: 18px;
+  }
+  .insp-close:hover {
+    background: var(--nav-item-hover);
+    color: var(--text);
+  }
+  .insp-body {
+    padding: 20px 22px 22px;
+  }
+  .insp-note {
+    margin: 0 0 18px;
+    font-size: 13px;
+    color: var(--text-muted);
+    line-height: 1.6;
+  }
+  .insp-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .insp-tile {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 10px 12px;
+    background: var(--surface-soft);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+  .insp-tile-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-faint);
+  }
+  .insp-sizes {
+    display: flex;
+    align-items: flex-end;
+    gap: 12px;
+    min-height: 36px;
+  }
+  .insp-tile--a { color: var(--text); }
+  .insp-tile--a .duo-fill { fill: currentColor; fill-opacity: var(--duo-fill-opacity); stroke: none; }
+  .insp-dark-preview {
+    background: #17181c;
+    color: #f0f1f4;
+    border-color: #2b2e36;
+  }
+  .insp-dark-preview .insp-tile-label {
+    color: #7c8491;
+  }
+  .insp-dark-preview.insp-tile--a .duo-fill {
+    fill-opacity: 0.22;
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-badge" id="brand-logo-slot"></div>
+      <div class="brand-title">
+        Kivio 设置侧栏图标重设计
+        <span class="brand-sub">17 枚入口 · 双方案交互对比</span>
+      </div>
+    </div>
+
+    <div class="controls">
+      <div class="seg" role="group" aria-label="图标尺寸">
+        <button type="button" data-size="16">16px</button>
+        <button type="button" data-size="18" class="is-active">18px 默认</button>
+        <button type="button" data-size="20">20px</button>
+      </div>
+      <div class="seg" role="group" aria-label="明暗主题">
+        <button type="button" data-theme="light" class="is-active">浅色模式</button>
+        <button type="button" data-theme="dark">深色模式</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="page">
+  <section class="hero">
+    <div>
+      <h1>把 17 枚设置侧栏图标彻底重做一遍</h1>
+      <p>
+        原版存在三个核心痛点：<b>视觉体量不统一</b>（Kivio Agent 缩成 14px 糊图、混用 Lucide 与手绘）、<b>小尺寸笔画粘连</b>（翻译双框、八齿齿轮、三层叠片在 18px 下糊成一团）、<b>17 行纯灰细线缺乏层次</b>。下面两套全新方案均基于统一 24×24 光学网格重新手绘。
+      </p>
+    </div>
+    <div class="hero-tip">
+      <span class="hero-tip-dot"></span>
+      点击任意导航项可三栏同步切换选中态 · 点击下方对照表可放大验图
+    </div>
+  </section>
+
+  <!-- 3-Column Real Sidebar Comparison -->
+  <section class="compare-grid" id="compare-grid">
+    <!-- Column 0: Current / Before -->
+    <article class="scheme-card scheme-old">
+      <div class="scheme-head">
+        <div class="scheme-head-top">
+          <span class="scheme-tag scheme-tag--old">当前现状 · 对照组</span>
+        </div>
+        <h2 class="scheme-title">原版图标（改造前）</h2>
+        <p class="scheme-desc">直接还原现有 NavIcons.tsx + Lucide 混排与 14px Logo，便于直观对照改进幅度。</p>
+      </div>
+      <div class="sidebar-stage">
+        <div class="kv-mock-window">
+          <div class="kv-mock-nav" data-sidebar="old"></div>
+          <div class="kv-mock-footer" data-footer="old"></div>
+        </div>
+      </div>
+      <div class="scheme-foot">
+        <span class="pill-chip">14px/18px 尺寸不一</span>
+        <span class="pill-chip">翻译/齿轮/记忆偏糊</span>
+        <span class="pill-chip">纯单线乏味</span>
+      </div>
+    </article>
+
+    <!-- Column 1: Scheme A -->
+    <article class="scheme-card is-featured scheme-a" id="card-scheme-a">
+      <div class="scheme-head">
+        <div class="scheme-head-top">
+          <span class="scheme-tag scheme-tag--a">方案一 · 推荐克制派</span>
+          <div class="mini-toggle" id="toggle-a" aria-label="方案一选中态配色">
+            <button type="button" data-a-accent="accent" class="is-active">选中蓝</button>
+            <button type="button" data-a-accent="mono">纯墨灰</button>
+          </div>
+        </div>
+        <h2 class="scheme-title">精工双色线性 · Crisp Duotone</h2>
+        <p class="scheme-desc">Linear / Craft 质感。统一 1.65px 光学线宽，精简多余细节并加入 14% 柔和通透内填，静谧耐看。</p>
+      </div>
+      <div class="sidebar-stage">
+        <div class="kv-mock-window">
+          <div class="kv-mock-nav" data-sidebar="a"></div>
+          <div class="kv-mock-footer" data-footer="a"></div>
+        </div>
+      </div>
+      <div class="scheme-foot">
+        <span class="pill-chip">与现有纸面美学 100% 融洽</span>
+        <span class="pill-chip">零改动侧栏结构</span>
+        <span class="pill-chip">极简耐看</span>
+      </div>
+    </article>
+
+    <!-- Column 2: Scheme B -->
+    <article class="scheme-card is-featured scheme-b" id="card-scheme-b">
+      <div class="scheme-head">
+        <div class="scheme-head-top">
+          <span class="scheme-tag scheme-tag--b">方案二 · 推荐高辨识派</span>
+          <div class="mini-toggle" id="toggle-b" aria-label="方案二徽章质感">
+            <button type="button" data-b-style="soft" class="is-active">柔彩玻璃</button>
+            <button type="button" data-b-style="solid">macOS 实底</button>
+          </div>
+        </div>
+        <h2 class="scheme-title">柔彩超椭圆徽章 · Soft Squircle</h2>
+        <p class="scheme-desc">macOS 设置 / Raycast 质感。22px 圆角徽章按功能分区赋色，一秒扫清 17 个设置入口。</p>
+      </div>
+      <div class="sidebar-stage">
+        <div class="kv-mock-window">
+          <div class="kv-mock-nav" data-sidebar="b"></div>
+          <div class="kv-mock-footer" data-footer="b"></div>
+        </div>
+      </div>
+      <div class="scheme-foot">
+        <span class="pill-chip">扫读速度翻倍</span>
+        <span class="pill-chip">高级低饱和分区色</span>
+        <span class="pill-chip">桌面原生质感</span>
+      </div>
+    </article>
+  </section>
+
+  <!-- Detailed 17-item Comparison Matrix -->
+  <section>
+    <div class="section-head">
+      <h2>17 枚图标逐项放大对照</h2>
+      <p>点击任意一行，弹出 16px / 20px / 32px 多尺寸与明暗底色检验窗</p>
+    </div>
+    <div class="matrix-card">
+      <table class="matrix-table">
+        <thead>
+          <tr>
+            <th style="width: 190px;">入口名称</th>
+            <th class="is-center" style="width: 96px;">改造前</th>
+            <th class="is-center" style="width: 110px;">方案一 · 双色</th>
+            <th class="is-center" style="width: 110px;">方案二 · 徽章</th>
+            <th>重绘要点与改进说明</th>
+          </tr>
+        </thead>
+        <tbody id="matrix-body"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<dialog class="inspector" id="inspector">
+  <div class="insp-head">
+    <h3><span id="insp-title" style="margin:0;color:var(--text);font-size:16px;font-weight:650;"></span><span id="insp-group"></span></h3>
+    <button type="button" class="insp-close" id="insp-close" aria-label="关闭">×</button>
+  </div>
+  <div class="insp-body" id="insp-body"></div>
+</dialog>
+
+<script>
+(() => {
+  'use strict';
+
+  // Exact settings navigation structure from src/settings/SettingsShell.tsx
+  const GROUPS = [
+    {
+      id: 'app',
+      label: '通用',
+      items: [
+        { id: 'general', label: '基础', color: 'c-slate', note: '由原先 8 个锯齿尖角改为平滑 6 齿精密圆润齿轮，18px 下边缘利落不发糊。' },
+        { id: 'themes', label: '主题', color: 'c-violet', note: '替换原 Lucide 混入图标；放大调色盘轮廓与 3 颗色点间距，加入通透内填。' },
+        { id: 'hotkeys', label: '快捷键', color: 'c-amber', note: '修复原 ⌘ 路径交点重描毛刺，改为等宽纯几何闭环，中心方形配轻双色填底。' },
+      ],
+    },
+    {
+      id: 'models',
+      label: '模型',
+      items: [
+        { id: 'providers', label: '供应商', color: 'c-blue', note: '为等轴模型立方体补上柔和圆角与顶面微光填色，瞬间有了立体质感而非干瘪线框。' },
+        { id: 'mixer', label: '默认模型', color: 'c-indigo', note: '由 3 条拥挤竖轨简化为 2 条舒展横轨圆钮滑杆，小尺寸辨识度大幅提升。' },
+      ],
+    },
+    {
+      id: 'agent',
+      label: 'Agent',
+      items: [
+        { id: 'chat', label: 'Kivio Agent', color: 'c-brand', note: '彻底解决原先 14px 糊图发灰问题！重绘 1:1 矢量双浪 Kivio 标志，体量与同级图标完美齐平。' },
+        { id: 'externalAgents', label: '本地 CLI 管理', color: 'c-term', note: '去掉挤占空间的窗口顶栏横线，让 >_ 终端提示符居中舒展，一眼认出 CLI。' },
+        { id: 'memory', label: '记忆', color: 'c-purple', note: '原三层扁菱形在 18px 下糊成一团；改为极简对称双半脑 + 柔光内填，语义直达“记忆”。' },
+        { id: 'webSearch', label: '网络搜索', color: 'c-sky', note: '去掉多余双曲纬线，保留干净的球体 + 经线椭圆 + 单条赤道线，清透不拥挤。' },
+        { id: 'computerControl', label: '电脑操控', color: 'c-teal', note: '让指针大胆破框落在屏幕右下角并留出断口，告别原先“框里塞迷你小三角”的局促感。' },
+        { id: 'hooks', label: 'Hooks', color: 'c-rose', note: '居中校正重心并加厚环眼与弧度，消除原先细长偏右的失衡感，整体轮廓更稳重。' },
+      ],
+    },
+    {
+      id: 'screen',
+      label: '屏幕工具',
+      items: [
+        { id: 'translate', label: '翻译', color: 'c-blue', note: '重点改造！删掉严重粘连的双层小方框，直接舒展呈现「文 / A」，清晰度翻倍。' },
+        { id: 'lens', label: 'Lens', color: 'c-orange', note: '柔和取景四角配通透镜头圆环与右上高光微点，视觉问答的“光学镜头感”更强。' },
+      ],
+    },
+    {
+      id: 'data',
+      label: '数据',
+      items: [
+        { id: 'sessions', label: '对话库', color: 'c-teal', note: '理顺前后双气泡层次并留出呼吸间隙，前气泡配双色微底与两条简洁对话线。' },
+        { id: 'usage', label: '使用统计', color: 'c-emerald', note: '改空心粗方框为三根轻盈圆角柱 + 基准线，主柱强调，更有数据仪表盘的精致感。' },
+        { id: 'backup', label: '备份与同步', color: 'c-sky', note: '替换原 Lucide 云图标，统一圆角半径与线宽；云底开口让上传箭头自然穿入。' },
+      ],
+    },
+    {
+      id: 'about',
+      label: '',
+      items: [
+        { id: 'about', label: '关于', color: 'c-slate', note: '统一光学圆径（r=8.5）与圆润 i 字柱形，配合通透内填与整套图标浑然一体。' },
+      ],
+    },
+  ];
+
+  // Helper to wrap SVG
+  const wrapSvg = (inner, { strokeWidth = 1.65, cls = '' } = {}) =>
+    `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round"${cls ? ` class="${cls}"` : ''} aria-hidden="true">${inner}</svg>`;
+
+  // Exact vector tracing of public/logo-mark.png (Kivio twin opposing wave ribbons)
+  const KIVIO_RIBBONS =
+    `<path d="M9.4 10.6 C11.9 5.6 16.9 5.3 20.2 10.2 L21.4 11.7 H18.0 C16.2 11.7 15.2 9.1 13.1 9.1 C11.7 9.1 10.9 10.2 10.3 11.0 C9.8 11.6 9.0 11.3 9.4 10.6 Z" fill="currentColor" stroke="none"/>` +
+    `<path d="M14.6 13.4 C12.1 18.4 7.1 18.7 3.8 13.8 L2.6 12.3 H6.0 C7.8 12.3 8.8 14.9 10.9 14.9 C12.3 14.9 13.1 13.8 13.7 13.0 C14.2 12.4 15.0 12.7 14.6 13.4 Z" fill="currentColor" stroke="none"/>`;
+
+  // Smooth mathematically symmetric 6-tooth gear path (centered at 12,12)
+  function buildSmoothGear6() {
+    const cx = 12, cy = 12;
+    const rOut = 8.95, rIn = 6.75;
+    const n = 6;
+    const step = (Math.PI * 2) / n;
+    const pts = [];
+    for (let i = 0; i < n; i++) {
+      const base = -Math.PI / 2 + i * step;
+      // 4 control points per tooth cycle: start-rise, tooth-left, tooth-right, end-fall
+      const a0 = base - 0.36;
+      const a1 = base - 0.16;
+      const a2 = base + 0.16;
+      const a3 = base + 0.36;
+      pts.push(
+        [cx + rIn * Math.cos(a0), cy + rIn * Math.sin(a0)],
+        [cx + rOut * Math.cos(a1), cy + rOut * Math.sin(a1)],
+        [cx + rOut * Math.cos(a2), cy + rOut * Math.sin(a2)],
+        [cx + rIn * Math.cos(a3), cy + rIn * Math.sin(a3)],
+      );
+    }
+    const len = pts.length;
+    const mid = (p, q) => [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
+    const fmt = (v) => v.toFixed(2);
+    const start = mid(pts[len - 1], pts[0]);
+    let d = `M${fmt(start[0])} ${fmt(start[1])}`;
+    for (let i = 0; i < len; i++) {
+      const p = pts[i];
+      const next = pts[(i + 1) % len];
+      const m = mid(p, next);
+      d += ` Q${fmt(p[0])} ${fmt(p[1])} ${fmt(m[0])} ${fmt(m[1])}`;
+    }
+    return d + ' Z';
+  }
+  const GEAR6_PATH = buildSmoothGear6();
+
+  // ===== 0. OLD / CURRENT ICONS (Exact reproduction from src/settings/NavIcons.tsx + lucide) =====
+  const OLD_ICONS = {
+    general: wrapSvg(
+      `<path d="M10.4 5.08 L10.24 2.97 A9.2 9.2 0 0 1 13.76 2.97 L13.6 5.08 A7.1 7.1 0 0 1 15.76 5.98 L17.14 4.37 A9.2 9.2 0 0 1 19.63 6.86 L18.02 8.24 A7.1 7.1 0 0 1 18.92 10.4 L21.03 10.24 A9.2 9.2 0 0 1 21.03 13.76 L18.92 13.6 A7.1 7.1 0 0 1 18.02 15.76 L19.63 17.14 A9.2 9.2 0 0 1 17.14 19.63 L15.76 18.02 A7.1 7.1 0 0 1 13.6 18.92 L13.76 21.03 A9.2 9.2 0 0 1 10.24 21.03 L10.4 18.92 A7.1 7.1 0 0 1 8.24 18.02 L6.86 19.63 A9.2 9.2 0 0 1 4.37 17.14 L5.98 15.76 A7.1 7.1 0 0 1 5.08 13.6 L2.97 13.76 A9.2 9.2 0 0 1 2.97 10.24 L5.08 10.4 A7.1 7.1 0 0 1 5.98 8.24 L4.37 6.86 A9.2 9.2 0 0 1 6.86 4.37 L8.24 5.98 A7.1 7.1 0 0 1 10.4 5.08 Z"/>` +
+      `<circle cx="12" cy="12" r="2.6"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    themes: wrapSvg(
+      `<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/>` +
+      `<circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/>` +
+      `<circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/>` +
+      `<circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/>` +
+      `<path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    hotkeys: wrapSvg(
+      `<path d="M9.25 9.25 V14.75 M14.75 9.25 V14.75 M9.25 9.25 H14.75 M9.25 14.75 H14.75"/>` +
+      `<path d="M9.25 9.25 H7 A2.25 2.25 0 1 1 9.25 7 Z M14.75 9.25 V7 A2.25 2.25 0 1 1 17 9.25 Z M14.75 14.75 H17 A2.25 2.25 0 1 1 14.75 17 Z M9.25 14.75 V17 A2.25 2.25 0 1 1 7 14.75 Z"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    providers: wrapSvg(
+      `<path d="M12 2.75 L20 7.25 V16.75 L12 21.25 L4 16.75 V7.25 Z"/>` +
+      `<path d="M4 7.25 L12 11.75 L20 7.25"/>` +
+      `<path d="M12 11.75 V21.25"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    mixer: wrapSvg(
+      `<path d="M6 3.5 V8 M6 12 V20.5"/>` +
+      `<path d="M12 3.5 V12.5 M12 16.5 V20.5"/>` +
+      `<path d="M18 3.5 V6 M18 10 V20.5"/>` +
+      `<rect x="3.75" y="8" width="4.5" height="4" rx="1.5"/>` +
+      `<rect x="9.75" y="12.5" width="4.5" height="4" rx="1.5"/>` +
+      `<rect x="15.75" y="6" width="4.5" height="4" rx="1.5"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    chat: wrapSvg(KIVIO_RIBBONS, { cls: 'kv-legacy-logo' }),
+    externalAgents: wrapSvg(
+      `<rect x="3" y="4" width="18" height="16" rx="3"/>` +
+      `<path d="M3 8 H21"/>` +
+      `<path d="M7 12 L9.5 14 L7 16"/>` +
+      `<path d="M12 16 H16"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    memory: wrapSvg(
+      `<path d="M12 3.5 L20.5 8 L12 12.5 L3.5 8 Z"/>` +
+      `<path d="M3.5 12 L12 16.5 L20.5 12"/>` +
+      `<path d="M3.5 16 L12 20.5 L20.5 16"/>` +
+      `<circle cx="12" cy="8" r="1" fill="currentColor" stroke="none"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    webSearch: wrapSvg(
+      `<circle cx="12" cy="12" r="8.75"/>` +
+      `<path d="M12 3.25 a 4 8.75 0 0 0 0 17.5 a 4 8.75 0 0 0 0 -17.5"/>` +
+      `<path d="M4.2 8.5 Q12 10.6 19.8 8.5"/>` +
+      `<path d="M4.2 15.5 Q12 13.4 19.8 15.5"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    computerControl: wrapSvg(
+      `<rect x="3" y="3.5" width="18" height="13" rx="2.5"/>` +
+      `<path d="M9 20.5 H15 M12 16.5 V20.5"/>` +
+      `<path d="M10 7 L14.8 9.4 L12.7 10.2 L11.8 12.4 Z"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    hooks: wrapSvg(
+      `<circle cx="16" cy="4.75" r="1.75"/>` +
+      `<path d="M16 6.5 V14 A5.75 5.75 0 0 1 4.5 14 V11 L8 13.75"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    translate: wrapSvg(
+      `<path d="M14.5 8.5 H18.5 A2 2 0 0 1 20.5 10.5 V18.5 A2 2 0 0 1 18.5 20.5 H10.5 A2 2 0 0 1 8.5 18.5 V14.5"/>` +
+      `<rect x="3.5" y="3.5" width="11" height="11" rx="2.5"/>` +
+      `<path d="M6.75 11.75 L9 6.5 L11.25 11.75 M7.6 10 H10.4"/>` +
+      `<path d="M13 14.5 H18.5 M17 14.5 Q16.5 17.5 13 18.5 M14.25 15.75 Q15.5 18 18.5 18.5"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    lens: wrapSvg(
+      `<path d="M3.5 8.5 V6.5 A3 3 0 0 1 6.5 3.5 H8.5"/>` +
+      `<path d="M15.5 3.5 H17.5 A3 3 0 0 1 20.5 6.5 V8.5"/>` +
+      `<path d="M20.5 15.5 V17.5 A3 3 0 0 1 17.5 20.5 H15.5"/>` +
+      `<path d="M8.5 20.5 H6.5 A3 3 0 0 1 3.5 17.5 V15.5"/>` +
+      `<circle cx="12" cy="12" r="3.75"/>` +
+      `<circle cx="12" cy="12" r="0.9" fill="currentColor" stroke="none"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    sessions: wrapSvg(
+      `<path d="M8.5 6 V5.5 A2 2 0 0 1 10.5 3.5 H18.5 A2 2 0 0 1 20.5 5.5 V11.5 A2 2 0 0 1 18.5 13.5 H18.5"/>` +
+      `<path d="M5.5 8 H14.5 A2 2 0 0 1 16.5 10 V15.5 A2 2 0 0 1 14.5 17.5 H9.5 L6 20.5 V17.5 H5.5 A2 2 0 0 1 3.5 15.5 V10 A2 2 0 0 1 5.5 8 Z"/>` +
+      `<path d="M7 12.75 H13"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    usage: wrapSvg(
+      `<rect x="4" y="12" width="4" height="8.5" rx="1.25"/>` +
+      `<rect x="10" y="4" width="4" height="16.5" rx="1.25"/>` +
+      `<rect x="16" y="8.5" width="4" height="12" rx="1.25"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    backup: wrapSvg(
+      `<path d="M12 13v8"/>` +
+      `<path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/>` +
+      `<path d="m8 17 4-4 4 4"/>`,
+      { strokeWidth: 1.75 }
+    ),
+    about: wrapSvg(
+      `<circle cx="12" cy="12" r="8.75"/>` +
+      `<path d="M12 11 V16.25"/>` +
+      `<circle cx="12" cy="7.85" r="1.1" fill="currentColor" stroke="none"/>`,
+      { strokeWidth: 1.75 }
+    ),
+  };
+
+  // ===== REDESIGNED PRECISION GEOMETRY (Shared crisp silhouettes, tuned for A: Duotone & B: Squircle) =====
+  function buildNewIcons(strokeWidth = 1.68) {
+    const s = (inner) => wrapSvg(inner, { strokeWidth });
+    return {
+      // 1. 基础：平滑 6 齿精密齿轮 + 中心轴承
+      general: s(
+        `<path class="duo-fill" d="${GEAR6_PATH} M12 9.1 A2.9 2.9 0 1 0 12 14.9 A2.9 2.9 0 1 0 12 9.1 Z" fill-rule="evenodd"/>` +
+        `<path d="${GEAR6_PATH}"/>` +
+        `<circle cx="12" cy="12" r="2.85"/>`
+      ),
+
+      // 2. 主题：舒展有机调色盘 + 3 枚清晰色点
+      themes: s(
+        `<path class="duo-fill" d="M12 3.5 C7.3 3.5 3.5 7.2 3.5 11.8 C3.5 16.6 7.3 20.5 12 20.5 C13.3 20.5 14.1 19.6 14.1 18.6 C14.1 18.0 13.9 17.5 13.7 17.1 C13.4 16.5 13.8 15.7 14.6 15.7 H16.3 C18.8 15.7 20.5 13.9 20.5 11.5 C20.5 7.0 16.7 3.5 12 3.5 Z"/>` +
+        `<path d="M12 3.5 C7.3 3.5 3.5 7.2 3.5 11.8 C3.5 16.6 7.3 20.5 12 20.5 C13.3 20.5 14.1 19.6 14.1 18.6 C14.1 18.0 13.9 17.5 13.7 17.1 C13.4 16.5 13.8 15.7 14.6 15.7 H16.3 C18.8 15.7 20.5 13.9 20.5 11.5 C20.5 7.0 16.7 3.5 12 3.5 Z"/>` +
+        `<circle cx="8.2" cy="11.2" r="1.25" fill="currentColor" stroke="none"/>` +
+        `<circle cx="11.6" cy="7.9" r="1.25" fill="currentColor" stroke="none"/>` +
+        `<circle cx="15.8" cy="9.6" r="1.25" fill="currentColor" stroke="none"/>`
+      ),
+
+      // 3. 快捷键：纯几何无毛刺 ⌘ 闭环 + 中心柔和填底
+      hotkeys: s(
+        `<rect class="duo-fill" x="9.2" y="9.2" width="5.6" height="5.6" rx="0.8"/>` +
+        `<path d="M15 6.5 A2.5 2.5 0 1 1 17.5 9 H6.5 A2.5 2.5 0 1 1 9 6.5 V17.5 A2.5 2.5 0 1 1 6.5 15 H17.5 A2.5 2.5 0 1 1 15 17.5 Z"/>`
+      ),
+
+      // 4. 供应商：柔和圆角等轴模型立方体 + 顶面微光填色
+      providers: s(
+        `<path class="duo-fill" d="M12 3.3 L19.6 7.6 L12 11.9 L4.4 7.6 Z"/>` +
+        `<path d="M11.1 3.7 L5.1 7.1 A1.7 1.7 0 0 0 4.25 8.6 V15.4 A1.7 1.7 0 0 0 5.1 16.9 L11.1 20.3 A1.8 1.8 0 0 0 12.9 20.3 L18.9 16.9 A1.7 1.7 0 0 0 19.75 15.4 V8.6 A1.7 1.7 0 0 0 18.9 7.1 L12.9 3.7 A1.8 1.8 0 0 0 11.1 3.7 Z"/>` +
+        `<path d="M4.6 7.8 L12 12 L19.4 7.8"/>` +
+        `<path d="M12 12 V20.3"/>`
+      ),
+
+      // 5. 默认模型：双轨精密横滑杆（比三竖轨清爽一倍）
+      mixer: s(
+        `<circle class="duo-fill" cx="15.2" cy="8.2" r="2.7"/>` +
+        `<circle class="duo-fill" cx="8.8" cy="15.8" r="2.7"/>` +
+        `<path d="M4 8.2 H12.4 M18 8.2 H20"/>` +
+        `<path d="M4 15.8 H6 M11.6 15.8 H20"/>` +
+        `<circle cx="15.2" cy="8.2" r="2.7"/>` +
+        `<circle cx="8.8" cy="15.8" r="2.7"/>`
+      ),
+
+      // 6. Kivio Agent：等比矢量双浪标志 + 轻柔光环底托
+      chat: s(
+        `<circle class="duo-fill" cx="12" cy="12" r="9.4"/>` +
+        `<g transform="translate(12 12) scale(0.96) translate(-12 -12)">${KIVIO_RIBBONS}</g>`
+      ),
+
+      // 7. 本地 CLI 管理：无顶栏干扰的宽敞圆角终端 + 居中 >_
+      externalAgents: s(
+        `<rect class="duo-fill" x="3.5" y="4.5" width="17" height="15" rx="3.5"/>` +
+        `<rect x="3.5" y="4.5" width="17" height="15" rx="3.5"/>` +
+        `<path d="M7.6 9.6 L10.6 12.2 L7.6 14.8"/>` +
+        `<path d="M12.6 14.8 H16.4"/>`
+      ),
+
+      // 8. 记忆：大方舒展的对称双半脑（大弧度两叶，14-18px 依然清晰不发碎）
+      memory: s(
+        `<path class="duo-fill" d="M12 5 C10.3 3.4 6.6 4.0 6.2 7.2 C4.1 8.0 3.4 10.6 4.7 12.6 C3.9 14.8 5.4 17.6 8.0 17.9 C9.1 19.3 11.1 19.4 12 18.4 C12.9 19.4 14.9 19.3 16.0 17.9 C18.6 17.6 20.1 14.8 19.3 12.6 C20.6 10.6 19.9 8.0 17.8 7.2 C17.4 4.0 13.7 3.4 12 5 Z"/>` +
+        `<path d="M12 5.1 C10.3 3.5 6.7 4.1 6.3 7.2 C4.2 8.0 3.5 10.6 4.8 12.6 C4.0 14.8 5.5 17.5 8.1 17.8 C9.2 19.2 11.1 19.3 12 18.2 V5.1 Z"/>` +
+        `<path d="M12 5.1 C13.7 3.5 17.3 4.1 17.7 7.2 C19.8 8.0 20.5 10.6 19.2 12.6 C20.0 14.8 18.5 17.5 15.9 17.8 C14.8 19.2 12.9 19.3 12 18.2"/>` +
+        `<path d="M8.4 9.9 C9.2 10.8 10.6 11.0 11.8 10.4"/>` +
+        `<path d="M15.6 14.1 C14.8 13.2 13.4 13.0 12.2 13.6"/>`
+      ),
+
+      // 9. 网络搜索：清透地球仪（外圆 + 单椭圆经线 + 单条赤道线）
+      webSearch: s(
+        `<circle class="duo-fill" cx="12" cy="12" r="8.5"/>` +
+        `<circle cx="12" cy="12" r="8.5"/>` +
+        `<ellipse cx="12" cy="12" rx="3.7" ry="8.5"/>` +
+        `<path d="M3.7 12 H20.3"/>`
+      ),
+
+      // 10. 电脑操控：圆角显示器 + 右下角破框清晰指针（内填顺沿断口，无穿插）
+      computerControl: s(
+        `<path class="duo-fill" d="M6.3 4 H17.7 A2.8 2.8 0 0 1 20.5 6.8 V10.6 L13.8 10.6 L12.2 16.2 H6.3 A2.8 2.8 0 0 1 3.5 13.4 V6.8 A2.8 2.8 0 0 1 6.3 4 Z"/>` +
+        `<path d="M11.8 16.2 H6.3 A2.8 2.8 0 0 1 3.5 13.4 V6.8 A2.8 2.8 0 0 1 6.3 4 H17.7 A2.8 2.8 0 0 1 20.5 6.8 V10.6"/>` +
+        `<path d="M8.2 19.8 H12.4 M10.3 16.2 V19.8"/>` +
+        `<path class="duo-fill" d="M14.0 11.6 L20.8 14.5 L17.9 15.8 L16.6 18.8 Z"/>` +
+        `<path d="M14.0 11.6 L20.8 14.5 L17.9 15.8 L16.6 18.8 Z"/>`
+      ),
+
+      // 11. Hooks：重心居中的精密挂钩（去多余散点，环眼与钩弧均衡饱满）
+      hooks: s(
+        `<circle class="duo-fill" cx="15.2" cy="5.8" r="2.3"/>` +
+        `<circle cx="15.2" cy="5.8" r="2.3"/>` +
+        `<path d="M15.2 8.1 V14.4 A4.9 4.9 0 0 1 5.4 14.4 V11.2 L8.8 13.6"/>`
+      ),
+
+      // 12. 翻译：去框化舒展「文 / A」+ 柔光徽底，告别拥挤
+      translate: s(
+        `<circle class="duo-fill" cx="16.4" cy="15.8" r="4.8"/>` +
+        `<path d="M4 6.5 H12.2"/>` +
+        `<path d="M8.1 4 V6.5"/>` +
+        `<path d="M10.7 6.5 C10.1 10.3 7.8 12.8 4.4 14.2"/>` +
+        `<path d="M5.8 9.2 C7.2 11.2 9.1 12.6 11.4 13.6"/>` +
+        `<path d="M13.2 19.8 L16.4 11.6 L19.6 19.8"/>` +
+        `<path d="M14.4 17.1 H18.4"/>`
+      ),
+
+      // 13. Lens：柔角取景框 + 光学镜片 + 高光微点
+      lens: s(
+        `<circle class="duo-fill" cx="12" cy="12" r="4.1"/>` +
+        `<path d="M4 8.5 V6.6 A2.6 2.6 0 0 1 6.6 4 H8.5"/>` +
+        `<path d="M15.5 4 H17.4 A2.6 2.6 0 0 1 20 6.6 V8.5"/>` +
+        `<path d="M20 15.5 V17.4 A2.6 2.6 0 0 1 17.4 20 H15.5"/>` +
+        `<path d="M8.5 20 H6.6 A2.6 2.6 0 0 1 4 17.4 V15.5"/>` +
+        `<circle cx="12" cy="12" r="4.1"/>` +
+        `<circle cx="13.4" cy="10.6" r="1.0" fill="currentColor" stroke="none"/>`
+      ),
+
+      // 14. 对话库：清晰前后双气泡（留出呼吸断口）+ 简洁文字线
+      sessions: s(
+        `<path class="duo-fill" d="M5.8 7.5 H14.8 A2.3 2.3 0 0 1 17.1 9.8 V14.7 A2.3 2.3 0 0 1 14.8 17 H9.2 L5.8 19.8 V17 A2.3 2.3 0 0 1 3.5 14.7 V9.8 A2.3 2.3 0 0 1 5.8 7.5 Z"/>` +
+        `<path d="M5.8 7.5 H14.8 A2.3 2.3 0 0 1 17.1 9.8 V14.7 A2.3 2.3 0 0 1 14.8 17 H9.2 L5.8 19.8 V17 A2.3 2.3 0 0 1 3.5 14.7 V9.8 A2.3 2.3 0 0 1 5.8 7.5 Z"/>` +
+        `<path d="M9.6 4.5 H18.2 A2.3 2.3 0 0 1 20.5 6.8 V12.1 A2.3 2.3 0 0 1 19.4 14.1"/>` +
+        `<path d="M7.3 11.2 H13.3 M7.3 13.8 H10.8"/>`
+      ),
+
+      // 15. 使用统计：三根轻盈圆角柱 + 基准底线，主柱强调
+      usage: s(
+        `<rect class="duo-fill" x="10.1" y="5" width="3.8" height="14.5" rx="1.4"/>` +
+        `<rect class="duo-fill" x="4.2" y="12" width="3.6" height="7.5" rx="1.3"/>` +
+        `<rect class="duo-fill" x="16.2" y="9" width="3.6" height="10.5" rx="1.3"/>` +
+        `<rect x="4.2" y="12" width="3.6" height="7.5" rx="1.3"/>` +
+        `<rect x="10.1" y="5" width="3.8" height="14.5" rx="1.4"/>` +
+        `<rect x="16.2" y="9" width="3.6" height="10.5" rx="1.3"/>` +
+        `<path d="M3 19.6 H21"/>`
+      ),
+
+      // 16. 备份与同步：柔润云朵 + 底口穿入上传箭头
+      backup: s(
+        `<path class="duo-fill" d="M7.2 17.2 H17.4 A3.6 3.6 0 0 0 18.1 10.1 A5.3 5.3 0 0 0 7.9 8.6 A4.2 4.2 0 0 0 7.2 17.2 Z"/>` +
+        `<path d="M7.6 17.2 H7.2 A4.2 4.2 0 0 1 7.9 8.9 A5.3 5.3 0 0 1 18.1 10.3 A3.5 3.5 0 0 1 17.4 17.2 H16.4"/>` +
+        `<path d="M12 19.8 V12.2"/>` +
+        `<path d="M9.4 14.6 L12 12 L14.6 14.6"/>`
+      ),
+
+      // 17. 关于：等径柔光信息圆环
+      about: s(
+        `<circle class="duo-fill" cx="12" cy="12" r="8.5"/>` +
+        `<circle cx="12" cy="12" r="8.5"/>` +
+        `<path d="M12 11.2 V16.0"/>` +
+        `<circle cx="12" cy="8.1" r="1.05" fill="currentColor" stroke="none"/>`
+      ),
+    };
+  }
+
+  const SCHEME_A_ICONS = buildNewIcons(1.65);
+  // Scheme B glyphs are slightly bolder (1.88px) so they read razor-sharp inside 22px squircles
+  const SCHEME_B_ICONS = buildNewIcons(1.88);
+  // For Scheme B's Kivio Agent badge, skip the extra halo circle because the squircle itself IS the badge
+  SCHEME_B_ICONS.chat = wrapSvg(KIVIO_RIBBONS, { strokeWidth: 0 });
+
+  const BACK_ARROW = wrapSvg(`<path d="M19 12 H5 M11 6 L5 12 L11 18"/>`, { strokeWidth: 1.75 });
+  const MIC_ICON = wrapSvg(`<rect x="9" y="3.5" width="6" height="10" rx="3"/><path d="M6 10.5 A6 6 0 0 0 18 10.5 M12 16.5 V20.5"/>`, { strokeWidth: 1.7 });
+
+  // ===== State =====
+  let activeId = 'mixer'; // Matches the user's screenshot ("默认模型" active)
+  let theme = 'light';
+  let iconSize = 18;
+  let schemeAMono = false;
+  let schemeBSolid = false;
+
+  // Brand topbar mark
+  document.getElementById('brand-logo-slot').innerHTML = wrapSvg(KIVIO_RIBBONS, { strokeWidth: 0 });
+  document.querySelector('#brand-logo-slot svg').style.width = '18px';
+  document.querySelector('#brand-logo-slot svg').style.height = '18px';
+
+  function renderIcon(scheme, item) {
+    if (scheme === 'old') return OLD_ICONS[item.id];
+    if (scheme === 'a') return SCHEME_A_ICONS[item.id];
+    const extraCls = item.id === 'chat' ? ' is-brand-kivio' : '';
+    return `<span class="sq-badge ${item.color}${extraCls}">${SCHEME_B_ICONS[item.id]}</span>`;
+  }
+
+  function renderSidebars() {
+    ['old', 'a', 'b'].forEach((scheme) => {
+      const container = document.querySelector(`[data-sidebar="${scheme}"]`);
+      let html = `
+        <div class="kv-back-row">
+          <button type="button" class="kv-nav-item" tabindex="-1">
+            <span class="kv-nav-icon">${BACK_ARROW}</span>
+            <span>返回对话</span>
+          </button>
+        </div>
+      `;
+      for (const group of GROUPS) {
+        html += `<div class="kv-group">`;
+        if (group.label) {
+          html += `<div class="kv-group-title">${group.label}</div>`;
+        }
+        for (const item of group.items) {
+          const activeCls = item.id === activeId ? ' is-active' : '';
+          html += `
+            <button type="button" class="kv-nav-item${activeCls}" data-item="${item.id}">
+              <span class="kv-nav-icon">${renderIcon(scheme, item)}</span>
+              <span>${item.label}</span>
+            </button>
+          `;
+        }
+        html += `</div>`;
+      }
+      container.innerHTML = html;
+
+      // Footer
+      const footer = document.querySelector(`[data-footer="${scheme}"]`);
+      const gearIcon = scheme === 'old' ? OLD_ICONS.general : SCHEME_A_ICONS.general;
+      footer.innerHTML = `
+        <div class="kv-mock-footer-left">
+          <span class="kv-mock-avatar">${wrapSvg(KIVIO_RIBBONS, { strokeWidth: 0 })}</span>
+          <span>Kivio</span>
+        </div>
+        <div class="kv-mock-footer-right">
+          <span style="width:15px;height:15px;display:inline-flex;">${MIC_ICON}</span>
+          <span style="width:15px;height:15px;display:inline-flex;">${gearIcon}</span>
+        </div>
+      `;
+      footer.querySelector('.kv-mock-avatar svg').style.width = '14px';
+      footer.querySelector('.kv-mock-avatar svg').style.height = '14px';
+      footer.querySelectorAll('.kv-mock-footer-right svg').forEach((el) => {
+        el.style.width = '15px';
+        el.style.height = '15px';
+      });
+    });
+  }
+
+  function renderMatrix() {
+    const tbody = document.getElementById('matrix-body');
+    const rows = [];
+    for (const group of GROUPS) {
+      for (const item of group.items) {
+        const activeCls = item.id === activeId ? ' is-active' : '';
+        const extraCls = item.id === 'chat' ? ' is-brand-kivio' : '';
+        const bWrapCls = schemeBSolid ? ' scheme-b is-solid' : ' scheme-b';
+        rows.push(`
+          <tr class="${activeCls}" data-inspect="${item.id}">
+            <td>
+              <span class="m-item-name">${item.label}</span>
+              <span class="m-item-group">${group.label || '底部'}</span>
+            </td>
+            <td class="is-center">
+              <span class="m-zoom-box m-zoom-box--old">${OLD_ICONS[item.id]}</span>
+            </td>
+            <td class="is-center">
+              <span class="m-zoom-box m-zoom-box--a">${SCHEME_A_ICONS[item.id]}</span>
+            </td>
+            <td class="is-center">
+              <span class="m-zoom-box m-zoom-box--b${bWrapCls}">
+                <span class="sq-badge ${item.color}${extraCls}">${SCHEME_B_ICONS[item.id]}</span>
+              </span>
+            </td>
+            <td class="m-note">${item.note}</td>
+          </tr>
+        `);
+      }
+    }
+    tbody.innerHTML = rows.join('');
+  }
+
+  function syncActiveItem(nextId) {
+    activeId = nextId;
+    document.querySelectorAll('.kv-nav-item[data-item]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.item === activeId);
+    });
+    document.querySelectorAll('#matrix-body tr').forEach((tr) => {
+      tr.classList.toggle('is-active', tr.dataset.inspect === activeId);
+    });
+  }
+
+  function openInspector(itemId) {
+    let found = null;
+    let groupLabel = '';
+    for (const g of GROUPS) {
+      const m = g.items.find((x) => x.id === itemId);
+      if (m) { found = m; groupLabel = g.label || '底部'; break; }
+    }
+    if (!found) return;
+    syncActiveItem(itemId);
+
+    document.getElementById('insp-title').textContent = found.label;
+    document.getElementById('insp-group').textContent = `分组：${groupLabel}`;
+
+    const extraCls = found.id === 'chat' ? ' is-brand-kivio' : '';
+    const bSolidCls = schemeBSolid ? ' is-solid' : '';
+
+    const makeSizeStrip = (svgHtml, isBadge = false) => {
+      if (isBadge) {
+        return [20, 26, 36].map((sz) =>
+          `<span class="sq-badge ${found.color}${extraCls}" style="width:${sz}px;height:${sz}px;border-radius:${Math.round(sz * 0.29)}px;">` +
+          svgHtml.replace('<svg ', `<svg style="width:${Math.round(sz * 0.62)}px;height:${Math.round(sz * 0.62)}px;" `) +
+          `</span>`
+        ).join('');
+      }
+      return [16, 20, 30].map((sz) =>
+        svgHtml.replace('<svg ', `<svg style="width:${sz}px;height:${sz}px;" `)
+      ).join('');
+    };
+
+    document.getElementById('insp-body').innerHTML = `
+      <p class="insp-note">${found.note}</p>
+      <div class="insp-row">
+        <div class="insp-tile">
+          <div class="insp-sizes">${makeSizeStrip(OLD_ICONS[found.id])}</div>
+          <div class="insp-tile-label">改造前 · 浅底</div>
+        </div>
+        <div class="insp-tile insp-tile--a">
+          <div class="insp-sizes">${makeSizeStrip(SCHEME_A_ICONS[found.id])}</div>
+          <div class="insp-tile-label">方案一 · 浅底</div>
+        </div>
+        <div class="insp-tile scheme-b${bSolidCls}">
+          <div class="insp-sizes">${makeSizeStrip(SCHEME_B_ICONS[found.id], true)}</div>
+          <div class="insp-tile-label">方案二 · 浅底</div>
+        </div>
+      </div>
+      <div class="insp-row">
+        <div class="insp-tile insp-dark-preview">
+          <div class="insp-sizes">${makeSizeStrip(OLD_ICONS[found.id])}</div>
+          <div class="insp-tile-label">改造前 · 深底</div>
+        </div>
+        <div class="insp-tile insp-tile--a insp-dark-preview">
+          <div class="insp-sizes">${makeSizeStrip(SCHEME_A_ICONS[found.id])}</div>
+          <div class="insp-tile-label">方案一 · 深底</div>
+        </div>
+        <div class="insp-tile dark scheme-b${bSolidCls} insp-dark-preview">
+          <div class="insp-sizes">${makeSizeStrip(SCHEME_B_ICONS[found.id], true)}</div>
+          <div class="insp-tile-label">方案二 · 深底</div>
+        </div>
+      </div>
+    `;
+
+    const dlg = document.getElementById('inspector');
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+  }
+
+  // ===== Event Wiring =====
+  document.getElementById('compare-grid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.kv-nav-item[data-item]');
+    if (btn) syncActiveItem(btn.dataset.item);
+  });
+
+  document.getElementById('matrix-body').addEventListener('click', (e) => {
+    const tr = e.target.closest('tr[data-inspect]');
+    if (tr) openInspector(tr.dataset.inspect);
+  });
+
+  document.getElementById('insp-close').addEventListener('click', () => {
+    document.getElementById('inspector').close();
+  });
+  document.getElementById('inspector').addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) e.currentTarget.close();
+  });
+
+  document.querySelectorAll('[data-theme]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      theme = btn.dataset.theme;
+      document.documentElement.classList.toggle('dark', theme === 'dark');
+      document.querySelectorAll('[data-theme]').forEach((b) => b.classList.toggle('is-active', b === btn));
+    });
+  });
+
+  document.querySelectorAll('[data-size]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      iconSize = Number(btn.dataset.size);
+      document.documentElement.style.setProperty('--icon-size', `${iconSize}px`);
+      document.documentElement.style.setProperty('--badge-size', `${iconSize + 4}px`);
+      document.querySelectorAll('[data-size]').forEach((b) => b.classList.toggle('is-active', b === btn));
+    });
+  });
+
+  document.getElementById('toggle-a').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-a-accent]');
+    if (!btn) return;
+    schemeAMono = btn.dataset.aAccent === 'mono';
+    document.getElementById('card-scheme-a').classList.toggle('is-mono-active', schemeAMono);
+    e.currentTarget.querySelectorAll('button').forEach((b) => b.classList.toggle('is-active', b === btn));
+  });
+
+  document.getElementById('toggle-b').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-b-style]');
+    if (!btn) return;
+    schemeBSolid = btn.dataset.bStyle === 'solid';
+    document.getElementById('card-scheme-b').classList.toggle('is-solid', schemeBSolid);
+    e.currentTarget.querySelectorAll('button').forEach((b) => b.classList.toggle('is-active', b === btn));
+    renderMatrix();
+  });
+
+  // Initial render
+  renderSidebars();
+  renderMatrix();
+})();
+</script>
+</body>
+</html>
