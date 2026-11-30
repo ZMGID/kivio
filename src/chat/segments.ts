@@ -37,6 +37,9 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   updategoal: 'todo_write',
   readimage: 'read',
   viewfile: 'read',
+  readfile: 'read_file',
+  writefile: 'write_file',
+  editfile: 'edit_file',
   runcode: 'bash',
   subagent: 'agent',
   subagentfork: 'agent',
@@ -52,19 +55,22 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
 }
 
 function foldedToolName(toolCall: ToolCallRecord): string {
-  return toolRecordRawName(toolCall).toLowerCase().replace(/[_\-\s]/g, '')
+  return foldToolName(toolRecordRawName(toolCall))
 }
 
 export function canonicalToolName(toolCall: ToolCallRecord): string {
-  switch (kivioMcpInvocation(toolCall)?.name) {
+  const kivio = kivioMcpInvocation(toolCall)
+  switch (kivio?.name) {
     case 'kivio_web_search': return 'web_search'
     case 'kivio_web_fetch': return 'web_fetch'
     case 'kivio_knowledge_search': return 'knowledge_search'
     case 'kivio_generate_image': return 'mixer_generate_image'
   }
-  const raw = toolRecordRawName(toolCall).toLowerCase()
+  const reportedName = toolRecordRawName(toolCall)
+  const frame = kivio ? null : acpToolFrame(toolCall)
+  const raw = (acpToolAction(frame, reportedName) ?? reportedName).toLowerCase()
   if (toolCall.source === 'native' && (raw === 'native__task' || raw === 'native__wait')) return raw.slice(8)
-  const folded = foldedToolName(toolCall)
+  const folded = foldToolName(raw)
   if (folded === 'strreplaceeditor') {
     const command = recordString(parsedToolArguments(toolCall)?.command)
     if (command === 'view') return 'read'
@@ -99,6 +105,68 @@ function parsedToolArguments(toolCall: ToolCallRecord): Record<string, unknown> 
   } catch {
     return null
   }
+}
+
+function acpToolFrame(toolCall: ToolCallRecord, parsed?: ReturnType<typeof parsedToolArguments>): Record<string, unknown> | null {
+  if (toolCall.source !== 'external_cli') return null
+  const structured = recordObject(toolCall.structured_content ?? toolCall.structuredContent)
+  if (structured?.sessionUpdate === 'tool_call' || structured?.sessionUpdate === 'tool_call_update') return structured
+  const args = parsed === undefined ? parsedToolArguments(toolCall) : parsed
+  return args?.sessionUpdate === 'tool_call' || args?.sessionUpdate === 'tool_call_update' ? args : null
+}
+
+export function isAcpToolCall(toolCall: ToolCallRecord): boolean {
+  return acpToolFrame(toolCall) !== null
+}
+
+function acpToolAction(frame: Record<string, unknown> | null, title: string): string | undefined {
+  if (!frame) return undefined
+  const input = recordObject(frame.rawInput) ?? recordObject(frame.args)
+  const name = [frame.toolName, frame.name, input?.variant].map(recordString).find(value => value.trim())
+  if (name) return name.trim()
+  // ACP kinds are broad. A title can still identify the actual tool (e.g. Glob or Write).
+  const action = /^(read(?:_file)?|edit(?:_file)?|write(?:_file)?|grep|glob(?:_files)?|search_files|web_?search|web_?fetch)(?=$|[:\s])/i.exec(title)?.[1]
+  if (action) return action
+  switch (frame.kind) {
+    case 'read': return 'read'
+    case 'edit': return 'edit'
+    case 'execute':
+      // Gemini can send the command as its title with no rawInput.
+      return !input || Object.keys(input).length === 0 || acpCommand(input) ? 'run_command' : undefined
+    case 'search': return 'search_files'
+    default: return undefined
+  }
+}
+
+function acpCommand(input: Record<string, unknown>): string | undefined {
+  return [input.CommandLine, input.command, input.commandLine, input.command_line]
+    .map(recordString).find(value => value.trim())
+}
+
+export function toolDisplayArguments(toolCall: ToolCallRecord): Record<string, unknown> | null {
+  const parsed = parsedToolArguments(toolCall)
+  if (toolCall.sensitive) return parsed
+  const frame = acpToolFrame(toolCall, parsed)
+  if (!frame) return parsed
+  // Imported ACP history stores the provider arguments directly. Live calls and saved
+  // Kivio turns carry them inside the event, including its file locations.
+  const standaloneArgs = parsed?.sessionUpdate === 'tool_call' || parsed?.sessionUpdate === 'tool_call_update' ? null : parsed
+  const input = recordObject(frame.rawInput) ?? recordObject(frame.args) ?? standaloneArgs
+  const location = Array.isArray(frame.locations)
+    ? frame.locations.map(recordObject).find(item => recordString(item?.path).trim())
+    : undefined
+  const path = location?.path ?? input?.Path ?? input?.path ?? input?.filePath ?? input?.file_path ?? input?.target_file
+  if (!input) return path ? { path } : null
+  const args = { ...input }
+  const command = acpCommand(input)
+  if (command) {
+    args.command = command
+    for (const key of ['CommandLine', 'commandLine', 'command_line']) delete args[key]
+  }
+  if (path) args.path = path
+  if (input.Query) args.query = input.Query
+  if (input.Pattern) args.pattern = input.Pattern
+  return args
 }
 
 export function antigravitySchedule(toolCall: ToolCallRecord): { seconds?: number; prompt: string } | null {
@@ -245,7 +313,7 @@ export function isExternalSubagentToolCall(toolCall: ToolCallRecord): boolean {
 export type LifecycleSubagentProvider = 'codex' | 'claude' | 'opencode' | 'external'
 
 export function externalSubagentInput(toolCall: ToolCallRecord): Record<string, unknown> {
-  return { ...recordObject(toolCall.structured_content ?? toolCall.structuredContent), ...toolCallArgObject(toolCall) }
+  return { ...recordObject(toolCall.structured_content ?? toolCall.structuredContent), ...parsedToolArguments(toolCall) }
 }
 
 export function isExternalChildToolCall(toolCall: ToolCallRecord): boolean {
@@ -294,25 +362,8 @@ export function isNativeIrcToolCall(toolCall: ToolCallRecord): boolean {
 
 const IMAGE_READ_EXT = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif)$/i
 
-function toolCallArgObject(toolCall: ToolCallRecord): Record<string, unknown> | null {
-  const raw = toolCall.arguments ?? toolCall.args ?? toolCall.input
-  if (!raw) return null
-  if (typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>
-  if (typeof raw === 'string') {
-    try {
-      const parsed = JSON.parse(raw) as unknown
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>
-      }
-    } catch {
-      return null
-    }
-  }
-  return null
-}
-
 function toolCallPathList(toolCall: ToolCallRecord): string[] {
-  const input = toolCallArgObject(toolCall)
+  const input = toolDisplayArguments(toolCall)
   const args = recordObject(input?.rawInput) ?? input
   const paths: string[] = []
   const extra = args?.paths
@@ -733,15 +784,6 @@ function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
       toolCall.source !== 'skill' &&
       toolCall.source !== 'mixer')
   if (isMcp) return 'mcp'
-  if (toolCall.source === 'external_cli') {
-    const payload = recordObject(toolCall.structured_content ?? toolCall.structuredContent)
-    const input = payload ?? toolCallArgObject(toolCall)
-    if (input?.sessionUpdate === 'tool_call' || input?.sessionUpdate === 'tool_call_update') {
-      if (input.kind === 'read') return 'read'
-      if (input.kind === 'edit') return 'fileWrite'
-      if (input.kind === 'execute') return 'runCommand'
-    }
-  }
   return 'other'
 }
 
@@ -897,7 +939,7 @@ function buildGroupFragments(
       const paths = new Set<string>()
       let allKnown = true
       for (const tool of categoryTools) {
-        const args = toolCallArgObject(tool)
+        const args = parsedToolArguments(tool)
         const toolPaths = toolCallPathList(tool)
         const extraPath = args?.notebook_path ?? args?.notebookPath ?? args?.relative_path ?? args?.relativePath
         if (typeof extraPath === 'string' && extraPath.trim()) toolPaths.push(extraPath.trim())

@@ -7,13 +7,13 @@ import { Button } from '../components/Button'
 import { ExternalSubagentEvents, SubagentTimelineEvents } from './SubagentTimelineEvents'
 import { McpActionReceipt, ScheduledTasksLink } from './McpActionReceipt'
 import { mcpActionReceipt, scheduleCallLabel, type McpActionReceiptData, type ScheduleCall } from './mcpActionReceipts'
-import { AlertCircle, Bot, Brain, CheckCircle2, ChevronDown, CircleSlash, Clock, Copy, Download, ExternalLink, Eye, Film, FileSearch, FolderInput, FolderPlus, ImageOff, ImagePlus, ListChecks, Loader2, MessageCircleQuestion, Plug, Save, ScrollText, Search, SquareTerminal, Trash2, Workflow, Wrench, XCircle } from 'lucide-react'
+import { AlertCircle, Bot, Brain, CheckCircle2, ChevronDown, CircleSlash, Clock, Copy, Download, ExternalLink, Eye, Film, FilePenLine, FileSearch, FolderInput, FolderPlus, ImageOff, ImagePlus, ListChecks, Loader2, MessageCircleQuestion, Pencil, Plug, Save, ScrollText, Search, SquareTerminal, Trash2, Workflow, Wrench, XCircle } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
 import { normalizeToolCallStatus } from './toolStatus'
 import { formatToolResultPreview } from './toolResultPreview'
 import { hasAskUserStructuredContent, isAskUserToolName } from './askUserTools'
-import { antigravitySchedule, canonicalToolName, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, summarizeToolGroup, toolCallDiffStats, toolRecordRawName, toolRecordId } from './segments'
+import { antigravitySchedule, canonicalToolName, isAcpToolCall, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, summarizeToolGroup, toolCallDiffStats, toolDisplayArguments, toolRecordRawName, toolRecordId } from './segments'
 import { requestDockDiffPreview, requestDockPreview } from './dock/dockPreview'
 import { DiffView } from './dock/DiffView'
 import { knowledgeSearchHits, type KbHitView } from './knowledgeBaseHits'
@@ -84,20 +84,7 @@ function previewValue(value: unknown, max = 220): string {
 }
 
 function parsedArguments(toolCall: ToolCallRecord): Record<string, unknown> | null {
-  const invocation = kivioMcpInvocation(toolCall)
-  if (invocation) return invocation.args
-  const value = toolCall.arguments ?? toolCall.args ?? toolCall.input
-  if (!value) return null
-  if (typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
-  if (typeof value !== 'string') return null
-  try {
-    const parsed = JSON.parse(value)
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : null
-  } catch {
-    return null
-  }
+  return kivioMcpInvocation(toolCall)?.args ?? toolDisplayArguments(toolCall)
 }
 
 function isKivioToolDraft(toolCall: ToolCallRecord): boolean {
@@ -145,6 +132,17 @@ function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?
   if (antigravitySchedule(toolCall)) return Clock
   const raw = toolRawName(toolCall)
   switch (raw) {
+    case 'read':
+    case 'read_file':
+      return Eye
+    case 'image_view':
+      return Eye
+    case 'edit':
+    case 'edit_file':
+      return Pencil
+    case 'write':
+    case 'write_file':
+      return FilePenLine
     case 'bash':
     case 'run_command':
       return SquareTerminal
@@ -1263,6 +1261,8 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
     case 'read':
     case 'read_file':
       return 'Read'
+    case 'image_view':
+      return 'View image'
     case 'write':
     case 'write_file':
       return 'Write'
@@ -1356,12 +1356,25 @@ function basename(path: string): string {
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed
 }
 
+function fileDisplayPath(toolCall: ToolCallRecord, path: string): string {
+  const title = toolRecordRawName(toolCall)
+  if (toolCall.source === 'external_cli' && title.startsWith('File ')) {
+    const relativePath = title.slice(5).trim().replace(/\\/g, '/').replace(/^\.\//, '')
+    const fullPath = path.replace(/\\/g, '/')
+    if (relativePath && !/^(?:[a-z]:)?\//i.test(relativePath) && !relativePath.split('/').includes('..') &&
+      (fullPath === relativePath || fullPath.endsWith('/' + relativePath))) {
+      return relativePath
+    }
+  }
+  return basename(path)
+}
+
 /** read 的行号范围 `L起-止`：优先用结果里的真实 start/end（structured_content 保留了
  *  ReadFileResult），流式未出结果时回退到请求窗口 offset/limit；整文件读取则为空。 */
 function readLineLabel(toolCall: ToolCallRecord, args: Record<string, unknown> | null): string {
   const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
-  const start = numberValue(structured?.start_line ?? structured?.startLine)
-  const end = numberValue(structured?.end_line ?? structured?.endLine)
+  const start = numberValue(structured?.start_line ?? structured?.startLine ?? args?.StartLine)
+  const end = numberValue(structured?.end_line ?? structured?.endLine ?? args?.EndLine)
   if (start > 0 && end > 0) return `L${start}-${end}`
   const offset = numberValue(args?.offset)
   const limit = numberValue(args?.limit)
@@ -1434,7 +1447,9 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
         return firstString(args?.name, args?.skill)
       case 'read':
       case 'read_file':
-        return [basename(path), readLineLabel(toolCall, args)].filter(Boolean).join(' ')
+        return [fileDisplayPath(toolCall, path), readLineLabel(toolCall, args)].filter(Boolean).join(' ')
+      case 'image_view':
+        return basename(path)
       case 'write':
       case 'write_file':
       case 'edit':
@@ -1444,7 +1459,7 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
           return fill(t.toolCardFileCount, 'n', mutation.files!.length)
         }
         const target = (mutation && fileMutationTarget(t, mutation)) || path
-        return target.includes('/') || target.includes('\\') ? basename(target) : target
+        return fileDisplayPath(toolCall, target)
       }
       case 'bash':
       case 'run_command': {
@@ -1454,6 +1469,7 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
           unwrapShellCommand(firstString(commandArgs?.command)),
           commandArgs?.job_id,
           commandArgs?.jobId,
+          !toolCall.sensitive && isAcpToolCall(toolCall) ? toolRecordRawName(toolCall) : '',
         ), 160)
       }
       case 'grep':
@@ -1536,8 +1552,7 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
         return ''
     }
   })()
-  if (primary) return primary
-  return getArgumentPreview(t, toolCall)
+  return primary || (isAcpToolCall(toolCall) ? '' : getArgumentPreview(t, toolCall))
 }
 
 function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
@@ -1546,6 +1561,15 @@ function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
   if (isKivioToolDraft(toolCall)) return ''
   const rawName = toolRawName(toolCall)
   const args = parsedArguments(toolCall)
+  if (['read', 'read_file', 'edit', 'edit_file', 'write', 'write_file'].includes(rawName) && isAcpToolCall(toolCall)) {
+    const path = toolPathArgument(args)
+    if (path) {
+      const target = [path, readLineLabel(toolCall, args)].filter(Boolean).join(' ')
+      const options = { ...args }
+      for (const key of ['Path', 'path', 'filePath', 'file_path', 'target_file', 'StartLine', 'EndLine']) delete options[key]
+      return Object.keys(options).length ? `${target}\n\n${previewValue(options, 800)}` : target
+    }
+  }
   if (!toolCall.sensitive && (rawName === 'bash' || rawName === 'run_command')) {
     const commandArgs = shellToolArguments(toolCall, args)
     if (typeof commandArgs?.command === 'string' && commandArgs.command.trim()) {
@@ -1591,6 +1615,7 @@ function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
     return [prompt, size, quality, count].filter(Boolean).join(' · ')
   }
   if (kivioMcpInvocation(toolCall)?.name === 'kivio_web_fetch') return stringValue(args?.url)
+  if (isAcpToolCall(toolCall)) return args && Object.keys(args).length ? previewValue(args, 800) : ''
   return (
     toolCall.argument_preview ||
     toolCall.argumentPreview ||
@@ -1703,7 +1728,7 @@ function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: 
     return <img src="/kivio-server.png" alt="" aria-hidden="true" width={14} height={14}
       className={`shrink-0 object-contain${status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''}`} />
   }
-  if (['read', 'read_file', 'write', 'write_file', 'edit', 'edit_file'].includes(toolRawName(toolCall))) {
+  if (toolCall.source !== 'external_cli' && ['read', 'read_file', 'write', 'write_file', 'edit', 'edit_file'].includes(toolRawName(toolCall))) {
     return <FileIcon name={toolPathArgument(parsedArguments(toolCall))} size={14}
       className={`shrink-0${status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''}`} />
   }

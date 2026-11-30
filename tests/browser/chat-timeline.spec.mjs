@@ -87,6 +87,90 @@ test('reopens a stopped Antigravity timer without showing it as running', async 
   await expect(page.getByRole('button', { name: 'Waiting for scheduled wake', exact: true })).toHaveCount(0)
 })
 
+test('shows Antigravity file actions and command targets in saved activity', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 960, height: 480 })
+  await open(page)
+  const conversationPath = 'C:/Users/Example/AppData/Roaming/com.zmair.kivio/conversations/conv_example.json'
+  const projectPath = 'C:/Work/Kivio/src/chat/scheduledTasks/ScheduledTasksCenter.tsx'
+  await page.evaluate(({ conversationPath, projectPath }) => {
+    const tools = [
+      { title: 'File ../../../Users/Example/AppData/Roaming/com.zmair.kivio/conversations/conv_example.json',
+        kind: 'read', name: 'read_file', path: conversationPath, rawInput: { Path: conversationPath } },
+      { title: 'File src/chat/scheduledTasks/ScheduledTasksCenter.tsx', kind: 'edit', name: 'edit_file',
+        path: projectPath, rawInput: { Path: projectPath, Target: 'old value', Replacement: 'new value' } },
+      { title: 'File src/chat/automation/AutomationList.tsx', kind: 'edit', name: 'write_file',
+        rawInput: { Path: 'src/chat/automation/AutomationList.tsx', Content: 'updated list' } },
+      { title: 'Search project', kind: 'search', rawInput: { Pattern: 'schedule' } },
+      { title: 'cmd /c "npx vitest run src/chat/scheduledTasks"', kind: 'execute', name: 'run_command',
+        rawInput: { CommandLine: 'cmd /c "npx vitest run src/chat/scheduledTasks"' } },
+    ].map(({ path, ...event }, order) => {
+      const structured_content = { sessionUpdate: 'tool_call', ...event,
+        ...(path ? { locations: [{ path }] } : {}),
+      }
+      return { id: `agy-${order}`, source: 'external_cli', status: 'success', name: event.title,
+        arguments: JSON.stringify({ args: event.rawInput, ...structured_content }), structured_content,
+        result_preview: 'Tool completed.',
+      }
+    })
+    chatTimeline.showConversation({ id: 'antigravity-activity', messages: [
+      { id: 'q', role: 'user', timestamp: 1, content: '检查任务列表并运行测试。' },
+      { id: 'agy-work', role: 'assistant', timestamp: 2, stream_outcome: 'completed', run_duration_ms: 14000,
+        content: '已检查任务列表并运行测试。',
+        tool_calls: tools,
+        segments: [
+          ...tools.map(({ id }, order) => ({ id: `segment-${id}`, kind: 'tool', phase: 'tool_loop', order, tool_call_id: id })),
+          { id: 'agy-answer', kind: 'text', phase: 'answer', order: tools.length, text: '已检查任务列表并运行测试。' },
+        ],
+      },
+    ] })
+  }, { conversationPath, projectPath })
+  const work = page.locator('[data-message-id="agy-work"]')
+  await work.getByRole('button', { name: /^Worked/, expanded: false }).click()
+  const cluster = work.locator('[data-tool-call-cluster]')
+  const summary = cluster.locator(':scope > button')
+  if (await summary.getAttribute('aria-expanded') === 'false') await summary.click()
+  const activity = cluster.locator('[data-work-scroll]')
+  await expect(activity).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('antigravity-activity.png'), animations: 'disabled' })
+
+  await expect(activity.getByRole('button', { name: 'Read', exact: true })).toBeVisible()
+  await expect(activity.getByTitle(conversationPath)).toHaveText('conv_example.json')
+  await expect(activity.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
+  await expect(activity.getByTitle(projectPath)).toHaveText('src/chat/scheduledTasks/ScheduledTasksCenter.tsx')
+  await expect(activity.getByRole('button', { name: 'Write', exact: true })).toBeVisible()
+  await expect(activity.getByRole('button', { name: 'Grep schedule', exact: true })).toBeVisible()
+  await expect(activity.getByRole('button', { name: 'Run npx vitest run src/chat/scheduledTasks', exact: true })).toBeVisible()
+  await expect(activity.getByRole('button', { name: 'Read', exact: true }).locator('svg.lucide-eye')).toBeVisible()
+  await expect(activity.getByRole('button', { name: 'Edit', exact: true }).locator('svg.lucide-pencil')).toBeVisible()
+  await expect(activity.getByRole('button', { name: 'Write', exact: true }).locator('svg.lucide-file-pen-line')).toBeVisible()
+  await expect(activity.getByRole('button', { name: /^Run npx vitest/ }).locator('svg.lucide-square-terminal')).toBeVisible()
+  await expect(activity).not.toContainText('"Path"')
+  await activity.getByRole('button', { name: 'Read', exact: true }).click()
+  await expect(activity.getByText(conversationPath, { exact: true })).toBeVisible()
+  await expect(activity.getByText('Tool completed.', { exact: true })).toBeVisible()
+  await activity.getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect(activity.getByText(/"Target":\s*"old value"/)).toBeVisible()
+  await summary.click()
+  await expect(summary).toContainText('编辑 2 个文件和执行 1 条命令')
+
+  await page.evaluate(path => {
+    chatTimeline.switchTo('alpha')
+    chatTimeline.beginTool({
+      name: 'File src/chat/scheduledTasks/ScheduledTasksCenter.tsx',
+      argumentsPreview: '{"args":{"Path":',
+      structuredContent: { sessionUpdate: 'tool_call', kind: 'read',
+        locations: [{ path }], rawInput: { Path: path, StartLine: 5, EndLine: 12 },
+      },
+    })
+  }, projectPath)
+  const running = page.locator('[data-tool-call-cluster]')
+  await expect(running.getByText('Read', { exact: true })).toBeVisible()
+  if (await running.locator(':scope > button').getAttribute('aria-expanded') === 'false') {
+    await running.locator(':scope > button').click()
+  }
+  await expect(running.getByTitle(projectPath)).toHaveText('src/chat/scheduledTasks/ScheduledTasksCenter.tsx L5-12')
+})
+
 test('shows an agent message once during delivery and after reopening its turn', async ({ page }) => {
   await open(page)
   const name = 'mcp__Kivio-server__tool_call'

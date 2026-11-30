@@ -94,6 +94,31 @@ describe('file tool icons', () => {
   })
 })
 
+it.each([
+  { name: 'Grep', kind: 'read', rawInput: { pattern: 'TODO' }, label: 'Grep', target: 'TODO', icon: 'search' },
+  { name: 'glob', kind: 'search', rawInput: { pattern: '**/*.ts' }, label: 'Glob', target: '**/*.ts', icon: 'file-search' },
+  { name: 'Write', kind: 'edit', rawInput: { file_path: 'notes.txt' }, label: 'Write', target: 'notes.txt', icon: 'file-pen-line' },
+  { name: 'Write `notes.txt`', kind: 'edit', rawInput: { variant: 'Write', file_path: 'notes.txt' }, label: 'Write', target: 'notes.txt', icon: 'file-pen-line' },
+  { name: 'write_file: notes.txt', kind: 'edit', rawInput: { path: 'notes.txt' }, label: 'Write', target: 'notes.txt', icon: 'file-pen-line' },
+  { name: 'git status', kind: 'execute', label: 'Run', target: 'git status', icon: 'square-terminal' },
+  { name: 'delegate_task: Check the build', kind: 'execute', rawInput: { goal: 'Check the build' }, label: 'delegate_task: Check the build', icon: 'wrench' },
+  { name: 'Read', rawInput: { file_path: 'notes.txt' }, label: 'Read', target: 'notes.txt', icon: 'eye' },
+  { name: 'Edit', rawInput: { file_path: 'notes.txt' }, label: 'Edit', target: 'notes.txt', icon: 'pencil' },
+  { name: 'image_view', rawInput: { path: 'preview.png' }, label: 'View image', target: 'preview.png', icon: 'eye' },
+])('shows the reported local CLI action $name', ({ name, kind, rawInput, label, target, icon }) => {
+  const frame = kind ? { sessionUpdate: 'tool_call', kind, title: name, rawInput } : undefined
+  const { container } = render(<ToolCallBlock toolCall={buildToolCall({
+    toolName: name,
+    source: 'external_cli',
+    arguments: frame ?? rawInput,
+    structuredContent: frame,
+  })} />)
+  expect(screen.getByText(label, { exact: true })).toBeVisible()
+  if (target) expect(screen.getByText(target, { exact: true })).toBeVisible()
+  expect(container.querySelector(`svg.lucide-${icon}`)).toBeVisible()
+  expect(container).not.toHaveTextContent('sessionUpdate')
+})
+
 describe('HTML tool labels', () => {
   it.each([
     ['html_render', 'Render HTML'],
