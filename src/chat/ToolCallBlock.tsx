@@ -10,6 +10,7 @@ import { mcpActionReceipt, scheduleCallLabel, type McpActionReceiptData, type Sc
 import { AlertCircle, Bot, Brain, ChevronDown, CircleSlash, CircleStop, ClipboardList, Clock, Copy, Download, ExternalLink, Eye, Film, FilePenLine, FileSearch, FolderInput, FolderPlus, ImageOff, ImagePlus, ListChecks, MessageCircleQuestion, MessagesSquare, PackageOpen, PanelsTopLeft, Pencil, Plug, Route, Save, ScanLine, ScrollText, Search, Send, SlidersHorizontal, SquareCode, SquareTerminal, Target, Trash2, Workflow, Wrench, XCircle } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
+import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import { normalizeToolCallStatus } from './toolStatus'
 import { formatToolResultPreview } from './toolResultPreview'
 import { hasAskUserStructuredContent, isAskUserToolName } from './askUserTools'
@@ -1809,6 +1810,7 @@ export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = fals
 }
 
 function ToolCallBlockComponent(props: ToolCallBlockProps) {
+  const externalAgentId = useContext(ExternalSubagentRuntimeContext)
   const actionReceipt = props.actionReceipt ?? mcpActionReceipt(props.toolCall)
   if (actionReceipt?.resource === 'schedule-call') return <DefaultToolCallBlock {...props} scheduleCall={actionReceipt} />
   if (actionReceipt) return <McpActionReceipt receipt={actionReceipt} />
@@ -1820,7 +1822,7 @@ function ToolCallBlockComponent(props: ToolCallBlockProps) {
   if (isNativeTaskToolCall(props.toolCall)) {
     return <SubagentTimelineEvents toolCall={props.toolCall} conversationId={props.conversationId} />
   }
-  if (lifecycleSubagentProvider(props.toolCall)) {
+  if (lifecycleSubagentProvider(props.toolCall, externalAgentId)) {
     return <ExternalSubagentEvents toolCalls={[props.toolCall]} />
   }
   if (isAskUserTool(props.toolCall)) {

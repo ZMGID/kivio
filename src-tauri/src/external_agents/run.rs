@@ -3632,7 +3632,7 @@ fn dsh_idle_sink(
             .external_live_sessions()
             .with_current(&conversation_id, &identity, || match effect {
                 DshIdleEffect::Event(event) => {
-                    apply_idle_dsh_event(&app, &conversation_id, event, &identity)
+                    apply_idle_external_event(&app, &conversation_id, event, &identity)
                 }
                 DshIdleEffect::Wake { text, model, usage } => {
                     let app = app.clone();
@@ -3852,7 +3852,7 @@ async fn persist_dsh_idle_ask_message(
     }
 }
 
-fn apply_idle_dsh_event(
+fn apply_idle_external_event(
     app: &AppHandle,
     conversation_id: &str,
     event: UnifiedAgentEvent,
@@ -3896,6 +3896,7 @@ fn apply_idle_dsh_event(
             preview,
             steps,
         } => {
+            let summary = (status != "running" && !preview.is_empty()).then(|| preview.clone());
             emit_live_subagent_progress(
                 app,
                 conversation_id,
@@ -3912,7 +3913,7 @@ fn apply_idle_dsh_event(
                 status,
                 preview,
                 steps,
-                None,
+                summary,
                 identity.clone(),
             ));
         }
@@ -3933,7 +3934,7 @@ fn apply_idle_dsh_event(
 
 /// 轮间到达的子代理卡更新怎么对应到卡。
 enum SubagentCardKey {
-    /// dsh / codex：精确匹配任务或子会话 id。
+    /// dsh / codex / grok：精确匹配任务、派工调用或子会话 id。
     Task(String),
     /// claude：任务帧直接带派出它的 `tool_use_id`，只认这一张卡。
     LaunchedBy(String),
@@ -4474,7 +4475,7 @@ async fn connect_persistent_session(
                         .as_deref()
                         .map(str::trim)
                         .filter(|id| !id.is_empty());
-                    let session = AcpSession::connect(
+                    let mut session = AcpSession::connect(
                         agent_id,
                         resolved_bin,
                         args,
@@ -4487,6 +4488,18 @@ async fn connect_persistent_session(
                         additional_directories,
                     )
                     .await?;
+                    if agent_id == "grok" {
+                        let app = app.clone();
+                        let conversation_id = conversation_id.to_owned();
+                        let identity = identity.clone();
+                        session.set_late_subagent_sink(std::sync::Arc::new(move |event| {
+                            app.state::<AppState>()
+                                .external_live_sessions()
+                                .with_current(&conversation_id, &identity, || {
+                                    apply_idle_external_event(&app, &conversation_id, event, &identity);
+                                });
+                        }));
+                    }
                     let id = session.session_id().to_string();
                     let child_pid = session.child_pid();
                     let supports_load = session.supports_load;
@@ -5213,7 +5226,23 @@ fn apply_unified_event(
                         )
                 })
             {
-                merge_subagent_progress(record, &preview, &steps, &status, &task_id);
+                if status != "running"
+                    && record.structured_content.as_ref().is_some_and(|input| input["provider"] == "grok")
+                {
+                    apply_subagent_card_update(
+                        record,
+                        &SubagentCardKey::Task(task_id.clone()),
+                        &SubagentCardUpdate {
+                            summary: Some(preview.clone()),
+                            status: status.clone(),
+                            preview: preview.clone(),
+                            steps: steps.clone(),
+                        },
+                        now,
+                    );
+                } else {
+                    merge_subagent_progress(record, &preview, &steps, &status, &task_id);
+                }
                 emit_chat_tool_record(app, run_id, record);
                 crate::chat::protocol::emit_run_event(
                     app,

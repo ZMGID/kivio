@@ -310,7 +310,7 @@ export function isExternalSubagentToolCall(toolCall: ToolCallRecord): boolean {
     || name === 'ralph'
 }
 
-export type LifecycleSubagentProvider = 'codex' | 'claude' | 'opencode' | 'external'
+export type LifecycleSubagentProvider = 'codex' | 'claude' | 'grok' | 'opencode' | 'gemini' | 'kimi' | 'pi' | 'hermes' | 'dsh' | 'antigravity' | 'external'
 
 export function externalSubagentInput(toolCall: ToolCallRecord): Record<string, unknown> {
   return { ...recordObject(toolCall.structured_content ?? toolCall.structuredContent), ...parsedToolArguments(toolCall) }
@@ -321,18 +321,48 @@ export function isExternalChildToolCall(toolCall: ToolCallRecord): boolean {
     && Object.hasOwn(recordObject(externalSubagentInput(toolCall)._meta) ?? {}, 'opencode/child-session')
 }
 
-export function lifecycleSubagentProvider(toolCall: ToolCallRecord): LifecycleSubagentProvider | null {
+export function geminiSubagentTitle(title: string) {
+  return /^Running subagent ['"]([^'"]+)['"](?: with inputs: ([\s\S]+))?$/.exec(title)
+}
+
+export function lifecycleSubagentProvider(toolCall: ToolCallRecord, externalAgentId?: string): LifecycleSubagentProvider | null {
   if (toolCall.source !== 'external_cli' || isExternalChildToolCall(toolCall)) return null
   const name = foldedToolName(toolCall)
   const args = externalSubagentInput(toolCall)
-  if (name === 'subagent' && args?.provider === 'codex') return 'codex'
-  if (args?.sessionUpdate === 'tool_call' || args?.sessionUpdate === 'tool_call_update') {
-    const tool = recordString(args.name) || recordString(args.toolName) || name
+  if (name === 'subagent' && args.provider === 'codex') return 'codex'
+  if (name === 'subagent' && args.provider === 'grok') return 'grok'
+  if (args.sessionUpdate === 'tool_call' || args.sessionUpdate === 'tool_call_update') {
+    const meta = recordObject(args._meta)
+    const grok = recordObject(meta?.['x.ai/tool'])
+    if (grok?.namespace === 'grok_build' && grok.kind === 'task' && grok.name === 'spawn_subagent') return 'grok'
+    if (meta?.is_mcp_tool_call === true || recordObject(meta?.['gemini-cli'])?.mcp) return null
+    const title = recordString(args.title) || toolRecordRawName(toolCall)
+    const tool = foldToolName(recordString(args.name) || recordString(args.toolName) || name)
+    const rawInput = recordObject(args.rawInput)
+    if (externalAgentId === 'gemini') return args.kind === 'think' && geminiSubagentTitle(title) ? 'gemini' : null
+    if (externalAgentId === 'kimi') {
+      const agent = typeof rawInput?.description === 'string' && typeof rawInput.prompt === 'string'
+      const swarm = typeof rawInput?.prompt_template === 'string'
+        && (Array.isArray(rawInput.items) || Array.isArray(rawInput.resume_agent_ids))
+      return args.kind === 'other' && (tool === 'agent' || tool === 'agentswarm' || agent || swarm) ? 'kimi' : null
+    }
+    if (externalAgentId === 'hermes') {
+      const action = recordString(rawInput?.action)
+      return /^delegate_task(?:$|:\s)/i.test(title)
+        && !['list', 'steer', 'stop'].includes(action)
+        && !/^delegate_task:\s*(?:list|(?:steer|stop)\s+\S+)(?:\s+…)?$/i.test(title) ? 'hermes' : null
+    }
+    if (externalAgentId === 'antigravity') {
+      return (!args.kind || args.kind === 'other') && /^(?:Running (?:start|invoke)_subagent|Run (?:start|invoke)_subagent\?)$/.test(title)
+        ? 'antigravity' : null
+    }
     if (args.kind === 'think' && tool === 'subagent') return 'opencode'
     if (args.kind && args.kind !== 'think') return null
   }
+  if (externalAgentId === 'pi') return name === 'subagent' || args.type === 'subagent' ? 'pi' : null
+  if (externalAgentId === 'dsh' && (isExternalSubagentToolCall(toolCall) || args.type === 'subagent' || recordObject(args.subagentProgress))) return 'dsh'
   if ((name === 'agent' || name === 'task')
-    && typeof args?.description === 'string' && typeof args.prompt === 'string') return 'claude'
+    && typeof args.description === 'string' && typeof args.prompt === 'string') return 'claude'
   // `SendMessage` 继续已有子代理：后端在任务开工时记下 `resumedSubagent`；其他 SendMessage 仍是普通工具。
   if (name === 'sendmessage' && resumedSubagentName(toolCall) !== null) return 'claude'
   return isExternalSubagentToolCall(toolCall) || args.type === 'subagent' || recordObject(args.subagentProgress)

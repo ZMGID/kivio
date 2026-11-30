@@ -23,6 +23,10 @@ const ACP_PROTOCOL_VERSION: i64 = 1;
 
 #[path = "acp_hermes_questions.rs"]
 mod hermes_questions;
+#[path = "acp_grok_subagents.rs"]
+mod grok_subagents;
+pub(crate) use grok_subagents::LateSubagentSink;
+use grok_subagents::GrokSubagents;
 
 fn cli_protocol_cwd(bin: &Path, cwd: &Path) -> PathBuf {
     crate::external_agents::wsl::path_for_cli(bin, cwd)
@@ -1802,6 +1806,7 @@ pub struct AcpSession {
     reader: Lines<BufReader<AgentStdout>>,
     session_id: String,
     prompt_tail: AcpPromptTail,
+    grok_subagents: Option<GrokSubagents>,
     permission_fallback: Option<PermissionFallback>,
     kivio_tools: ManagedAcpTools,
     _opencode_mcp_config: Option<tempfile::NamedTempFile>,
@@ -2291,6 +2296,7 @@ impl AcpSession {
                         AcpPromptTail::None
                     },
                     permission_fallback: PermissionFallback::for_agent(agent_id),
+                    grok_subagents: (agent_id == "grok").then(GrokSubagents::default),
                     kivio_tools,
                     _opencode_mcp_config: opencode_mcp_config,
                     supports_load,
@@ -2423,7 +2429,7 @@ impl AcpSession {
         delivery.mark_possibly_sent();
         write_rpc(&mut self.stdin, prompt_id, "session/prompt", params).await?;
 
-        acp_read_prompt(
+        let result = acp_read_prompt(
             &mut self.reader,
             &mut self.stdin,
             self.terminals.as_mut(),
@@ -2433,11 +2439,22 @@ impl AcpSession {
             self.permission_fallback,
             &self.kivio_tools,
             &mut self.model_catalog,
+            self.grok_subagents.as_mut(),
             events,
             control,
             approvals.as_mut(),
         )
-        .await
+        .await;
+        if let Some(subagents) = &mut self.grok_subagents {
+            subagents.end_turn();
+        }
+        result
+    }
+
+    pub(crate) fn set_late_subagent_sink(&mut self, sink: LateSubagentSink) {
+        if let Some(subagents) = &mut self.grok_subagents {
+            subagents.late = Some(sink);
+        }
     }
 
     pub async fn close(mut self) {
@@ -2553,6 +2570,7 @@ async fn acp_read_prompt(
     permission_fallback: Option<PermissionFallback>,
     kivio_tools: &ManagedAcpTools,
     model_catalog: &mut AcpModelCatalog,
+    mut grok_subagents: Option<&mut GrokSubagents>,
     events: &mpsc::Sender<UnifiedAgentEvent>,
     control: &mut mpsc::Receiver<SessionCommand>,
     mut approvals: Option<&mut ApprovalBridge>,
@@ -2681,6 +2699,25 @@ async fn acp_read_prompt(
                 if let Some(notice) = AcpModelNotice::parse(&method, &params) {
                     notice.apply(model_catalog, Some(session_id));
                 }
+                if let Some(subagents) = grok_subagents.as_deref_mut() {
+                    let mut buffer = Vec::new();
+                    let consumed = subagents.apply(
+                        &method,
+                        &params,
+                        session_id,
+                        Some(&mut |event| buffer.push(event)),
+                    );
+                    if buffer.iter().any(|event| matches!(event, UnifiedAgentEvent::ToolUse { .. })) {
+                        update_state.text.on_boundary();
+                        update_state.thought.on_boundary();
+                    }
+                    for event in buffer {
+                        let _ = events.send(event).await;
+                    }
+                    if consumed {
+                        continue;
+                    }
+                }
                 match method.as_str() {
                     "session/update" => {
                         if let Some(update) = acp_session_update(&params, session_id) {
@@ -2719,7 +2756,7 @@ async fn acp_read_prompt(
                             }
                         }
                     }
-                    "_x.ai/session_notification" => {
+                    "_x.ai/session_notification" | "x.ai/session_notification" => {
                         if let Some(update) = acp_session_update(&params, session_id) {
                             if let Some(text) = acp_retry_state_note(update) {
                                 let _ = events.send(UnifiedAgentEvent::StatusNote { text }).await;
@@ -3510,6 +3547,26 @@ pub fn spawn_acp_session_actor(
             let cmd = tokio::select! {
                 command = rx.recv() => match command { Some(command) => command, None => break },
                 _ = session.child.wait() => break,
+                frame = acp_next_message(&mut session.reader), if session.grok_subagents.is_some() => {
+                    match frame {
+                        Ok(AcpNext::Frame(AcpFrame::Notification { method, params })) => {
+                            if let Some(notice) = AcpModelNotice::parse(&method, &params) {
+                                notice.apply(&mut session.model_catalog, Some(&session.session_id));
+                            }
+                            if let Some(subagents) = &mut session.grok_subagents {
+                                subagents.apply(&method, &params, &session.session_id, None);
+                            }
+                        }
+                        Ok(AcpNext::Frame(AcpFrame::Request { id, method, params })) => {
+                            if handle_agent_to_client_request(&mut session.stdin, None, &id, &method, &params).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(AcpNext::Eof) | Err(_) => break,
+                        _ => {}
+                    }
+                    continue;
+                }
             };
             match cmd {
                 SessionCommand::RunTurn {
@@ -3815,6 +3872,7 @@ mod tests {
                 None,
                 &kivio_tools,
                 &mut catalog,
+                None,
                 &events,
                 &mut control,
                 None,
@@ -3858,6 +3916,7 @@ mod tests {
             None,
             &kivio_tools,
             &mut catalog,
+            None,
             &events,
             &mut control,
             Some(&mut bridge),
@@ -4067,6 +4126,7 @@ mod tests {
                     None,
                     &kivio_tools,
                     &mut AcpModelCatalog::default(),
+                    None,
                     &events,
                     &mut control,
                     None,
@@ -4101,6 +4161,7 @@ mod tests {
                 None,
                 &kivio_tools,
                 &mut AcpModelCatalog::default(),
+                None,
                 &events,
                 &mut control,
                 None,
@@ -4137,6 +4198,7 @@ mod tests {
                 None,
                 &kivio_tools,
                 &mut catalog,
+                None,
                 &events,
                 &mut control,
                 None,
@@ -4509,6 +4571,7 @@ mod tests {
                 PermissionFallback::for_agent(agent),
                 &kivio_tools,
                 &mut catalog,
+                None,
                 &events,
                 &mut control,
                 Some(&mut bridge),

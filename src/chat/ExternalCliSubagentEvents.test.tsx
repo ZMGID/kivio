@@ -1,0 +1,85 @@
+import { fireEvent, render, screen, within } from '@testing-library/react'
+import { beforeEach, expect, it } from 'vitest'
+import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
+import { MessageBubble } from './MessageBubble'
+import { lifecycleSubagentProvider } from './segments'
+import { ToolCallBlock } from './ToolCallBlock'
+import type { ToolCallRecord } from './types'
+
+function call(name: string, args: ToolCallRecord['arguments']): ToolCallRecord {
+  return { id: 'dispatch', name, arguments: args, source: 'external_cli', status: 'running' }
+}
+
+function acp(title: string, kind: string, payload: Record<string, unknown> = {}) {
+  return call(title, { sessionUpdate: 'tool_call', title, kind, ...payload })
+}
+
+beforeEach(() => {
+  localStorage.setItem('kivio-lang', 'zh')
+  HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
+  HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
+})
+
+it.each([
+  ['gemini', acp("Running subagent 'gemini-review' with inputs: { task: Check tests }", 'think'), 'gemini-review', 'Check tests'],
+  ['kimi', acp('Review the suite', 'other', { rawInput: { description: 'Review the suite', prompt: 'Read test helpers' } }), 'Review the suite', 'Read test helpers'],
+  ['pi', call('subagent', { agent: 'scout', task: 'Find the project entry' }), 'scout', 'Find the project entry'],
+  ['hermes', acp('delegate_task: Find the project entry', 'execute', { content: [{ type: 'content', content: { type: 'text', text: 'Delegating task:\nFind the project entry and describe it' } }] }), 'Find the project entry', 'Find the project entry and describe it'],
+  ['dsh', call('subagent_fork', { description: 'Verify sources', message: 'Read the project structure' }), 'Verify sources', 'Read the project structure'],
+  ['antigravity', acp('Run invoke_subagent?', 'other', { rawInput: { Subagents: [{ Role: 'Researcher', Prompt: 'Read the README' }] } }), 'Researcher', 'Read the README'],
+] as const)('shows reported %s activity and results through the shared subagent UI', (provider, toolCall, name, task) => {
+  function view(record: ToolCallRecord) {
+    return <ExternalSubagentRuntimeContext.Provider value={provider}>
+      <ToolCallBlock toolCall={record} />
+    </ExternalSubagentRuntimeContext.Provider>
+  }
+  const { rerender } = render(view(toolCall))
+  const row = screen.getByRole('button', { name: `${name} 运行中` })
+  expect(within(row).getByTitle(provider)).toBeVisible()
+  fireEvent.click(row)
+  const details = within(screen.getByRole('dialog', { name }))
+  expect(details.getByText(new RegExp(task))).toBeVisible()
+  rerender(view({ ...toolCall, status: 'success', result_preview: 'Found the important paths' }))
+  expect(screen.getByRole('button', { name: `${name} 已完成` })).toBe(row)
+  expect(details.getByText('Found the important paths')).toBeVisible()
+})
+
+it('groups consecutive Gemini dispatches in the chat timeline', () => {
+  const review = acp("Running subagent 'reviewer'", 'think')
+  const scout: ToolCallRecord = { ...acp("Running subagent 'scout'", 'think'), id: 'scout', status: 'success' }
+  render(<ExternalSubagentRuntimeContext.Provider value="gemini">
+    <MessageBubble message={{ id: 'answer', role: 'assistant', content: '', timestamp: 1,
+      tool_calls: [review, scout], segments: [
+        { id: 'first', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: review.id },
+        { id: 'second', kind: 'tool', phase: 'tool_loop', order: 1, tool_call_id: scout.id },
+      ],
+    }} />
+  </ExternalSubagentRuntimeContext.Provider>)
+  fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+  fireEvent.click(screen.getByRole('button', { name: '2 个子代理' }))
+  expect(screen.getByRole('button', { name: 'reviewer 运行中' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'scout 已完成' })).toBeVisible()
+})
+
+it.each([
+  ['gemini', acp('Thinking through the implementation', 'think')],
+  ['kimi', acp('Search files', 'search', { rawInput: { description: 'Search docs', prompt: 'Find the entry' } })],
+  ['hermes', acp('delegate_task: list', 'execute')],
+  ['hermes', acp('delegate_task: stop some-task', 'execute')],
+  ['antigravity', acp('Running start_subagent', 'other', { _meta: { is_mcp_tool_call: true } })],
+  ['pi', call('bash', { command: 'echo subagent' })],
+] as const)('keeps ordinary %s tools out of the subagent UI', (provider, toolCall) => {
+  expect(lifecycleSubagentProvider(toolCall, provider)).toBeNull()
+})
+
+it.each([
+  ['kimi', acp('Agent', 'other', { rawInput: { prompt: 'Read tests', description: 'Inspect tests', run_in_background: true } }), 'Started child task'],
+  ['antigravity', acp('Running start_subagent', 'other'), 'Started child task'],
+  ['antigravity', acp('Running invoke_subagent', 'other'), 'tool'],
+] as const)('shows an unknown outcome for a %s launch receipt', (provider, toolCall, result_preview) => {
+  render(<ExternalSubagentRuntimeContext.Provider value={provider}>
+    <ToolCallBlock toolCall={{ ...toolCall, status: 'success', result_preview }} />
+  </ExternalSubagentRuntimeContext.Provider>)
+  expect(screen.getByRole('button', { name: /状态未知/ })).toBeVisible()
+  expect(screen.queryByRole('button', { name: /已完成/ })).not.toBeInTheDocument()
+})

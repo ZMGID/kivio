@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react'
+import { Fragment, useContext, useState } from 'react'
 import { Ellipsis, Users } from 'lucide-react'
 import { IconButton } from '../components/Button'
 import { useLang } from '../components/i18n'
@@ -8,7 +8,7 @@ import { SubagentDialog } from './AgentHub'
 import { requestDockSubagent } from './dock/dockPreview'
 import { AgentAvatar } from './AgentAvatar'
 import { lifecycleSubagentProvider } from './segments'
-import { externalSubagentMember } from './externalSubagentMember'
+import { ExternalSubagentRuntimeContext, externalSubagentMember } from './externalSubagentMember'
 import { SharedSubagentGroup } from './SharedSubagentGroup'
 import type { SubagentTimelineEntry, SubagentTimelineStatus } from '../generated/chatProtocol'
 import type { ToolCallRecord } from './types'
@@ -70,8 +70,9 @@ export function SubagentLifecycleEvent({ event, parallel, conversationId, live =
 
 export function ExternalSubagentEvents({ toolCalls, live = false }: { toolCalls: ToolCallRecord[]; live?: boolean }) {
   const zh = useLang() === 'zh'
+  const externalAgentId = useContext(ExternalSubagentRuntimeContext)
   const members = toolCalls.flatMap(toolCall => {
-    const provider = lifecycleSubagentProvider(toolCall)
+    const provider = lifecycleSubagentProvider(toolCall, externalAgentId)
     return provider ? [externalSubagentMember({ toolCall, provider, zh })] : []
   }).filter(agent => agent.id)
   return <SharedSubagentGroup members={members} live={live} disclosureId={members[0] ? `external:${members[0].id}` : undefined} />

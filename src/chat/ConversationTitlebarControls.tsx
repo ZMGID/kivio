@@ -12,13 +12,13 @@ import { usesNativeTitlebar } from './platform'
 import { WorkspaceActionsMenu, type WorkspaceEnvironment } from './dock/WorkspaceActionsMenu'
 import { ConversationHistoryBranches, type HistoryBranchActions } from './ConversationHistoryBranches'
 import type { WorkspaceUsageSource } from './dock/WorkspaceUsageSection'
-import type { AgentRuntimeConfig, ConversationContextState, DetectedExternalAgent, ThinkingLevel } from './types'
+import type { AgentRuntimeConfig, Conversation, ConversationContextState, DetectedExternalAgent, ThinkingLevel } from './types'
 
 export interface ConversationTitlebarControlsProps {
   readOnly?: boolean
   activeAgentRuntime: AgentRuntimeConfig
   externalAgent?: DetectedExternalAgent
-  conversation: CliAccountConversation | null
+  conversation: (CliAccountConversation & Partial<Pick<Conversation, 'messages'>>) | null
   draftProjectId?: string | null
   /** 有消息、或主窗已被弹出占住：锁死 kind / agent。 */
   runtimeLocked: boolean
@@ -146,7 +146,9 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
           <ConversationHistoryBranches conversationId={conversationId} lang={uiLang} {...historyBranches} />
         )}
         {showWorkspace && (
-          <WorkspaceActionsMenu workdir={workdir} projectName={projectName} conversationId={conversationId} dockOpen={dockOpen} lang={uiLang} readOnly={readOnly || workspaceReadOnly} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} onOpenConversation={onOpenConversation} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState} />
+          <WorkspaceActionsMenu workdir={workdir} projectName={projectName} conversationId={conversationId}
+            conversationMessages={conversation?.messages} externalAgentId={activeAgentRuntime.kind === 'external' ? activeAgentRuntime.externalAgentId ?? undefined : undefined}
+            dockOpen={dockOpen} lang={uiLang} readOnly={readOnly || workspaceReadOnly} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} onOpenConversation={onOpenConversation} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState} />
         )}
         {usesNativeTitlebar && !usesChatRuntime && !dockOpen && (
           <div className="shrink-0" data-tauri-drag-region="false">

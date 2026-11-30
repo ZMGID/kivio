@@ -523,6 +523,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
 
   const messageListProps: MessageListProps = {
     conversationId,
+    externalAgentId: runtime.kind === 'external' ? runtime.externalAgentId ?? undefined : undefined,
     compactionInProgress: contextCompressing,
     contextState: conversation?.context_state ?? conversation?.contextState,
     agentHandoffs: conversation?.agent_handoffs,

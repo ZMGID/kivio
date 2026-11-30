@@ -2877,6 +2877,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     const conversation = currentConversation
     const history = {
       conversationId: conversation?.id,
+      externalAgentId: usesExternalRuntime ? activeAgentRuntime.externalAgentId ?? undefined : undefined,
       messages: displayMessages,
       agentHandoffs: conversation?.agent_handoffs,
       externalHistory: conversation?.external_history,
@@ -2953,6 +2954,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     uiLang,
     messageFocus,
     usesExternalRuntime,
+    activeAgentRuntime.externalAgentId,
     activeAgentPlanMode,
   ])
 
@@ -3255,6 +3257,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
               workdir={dockWorkdir}
               lang={uiLang}
               conversationId={currentConversation?.id ?? null}
+              conversationMessages={currentConversation?.messages}
+              externalAgentId={usesExternalRuntime ? activeAgentRuntime.externalAgentId ?? undefined : undefined}
               treeExpanded={dock.treeExpanded}
               revealRequest={dock.reveal}
               previewRequest={dock.preview}

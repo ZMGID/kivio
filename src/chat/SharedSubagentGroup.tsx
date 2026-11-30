@@ -88,8 +88,8 @@ function Elapsed({ duration, decorative }: { duration?: number; decorative?: boo
   return <span className="kv-subagent-elapsed" aria-hidden={decorative}>{duration < 1000 ? '<1s' : formatWorkDuration(duration)}</span>
 }
 
-export function SharedSubagentGroup({ members, live = false, disclosureId }: {
-  members: readonly SharedSubagentMember[]; live?: boolean; disclosureId?: string
+export function SharedSubagentGroup({ members, live = false, disclosureId, flat = false }: {
+  members: readonly SharedSubagentMember[]; live?: boolean; disclosureId?: string; flat?: boolean
 }) {
   const zh = useLang() === 'zh'
   const [expanded, setExpanded] = useWorkDisclosure('subagent-group', disclosureId)
@@ -118,7 +118,7 @@ export function SharedSubagentGroup({ members, live = false, disclosureId }: {
   const elapsed = members.map(member => elapsedMs(member, now))
   const opened = members.find(member => member.id === openId)
   const count = members.length
-  const grouped = count > 1
+  const grouped = !flat && count > 1
   const title = zh ? `${count} 个子代理` : `${count} subagents`
   const showMembers = !grouped || expanded
   return <section data-subagent-group="" data-has-details={members.some(member => member.onOpen)}

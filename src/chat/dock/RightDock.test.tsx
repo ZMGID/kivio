@@ -159,6 +159,26 @@ describe('RightDock tabs', () => {
     expect(screen.getByRole('button', { name: /Review tests/ })).not.toHaveAttribute('aria-haspopup')
     expect(snapshot).toHaveBeenCalledWith('conv-1')
   })
+
+  it('shows saved external CLI subagents with their result and duration in Tasks', () => {
+    HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
+    HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
+    const title = "Running subagent 'reviewer' with inputs: { task: Inspect tests }"
+    render(<RightDock {...dockProps({ activeTab: 'tasks', externalAgentId: 'gemini', conversationMessages: [{
+      id: 'answer', role: 'assistant', timestamp: 1, content: '', tool_calls: [{
+        id: 'review', name: title, source: 'external_cli', status: 'success', started_at: 1796030000, completed_at: 1796030012,
+        arguments: { sessionUpdate: 'tool_call', kind: 'think', title }, result_preview: 'Tests verified',
+      }],
+    }] })} />)
+    fireEvent.click(screen.getByText('任务'))
+    const tasks = within(screen.getByRole('region', { name: '子代理' }))
+    fireEvent.click(tasks.getByText('已结束 · 1'))
+    const row = tasks.getByRole('button', { name: 'reviewer 已完成' })
+    expect(within(row).getByText('12s')).toBeVisible()
+    fireEvent.click(row)
+    expect(within(screen.getByRole('dialog', { name: 'reviewer' })).getByText('Tests verified')).toBeVisible()
+  })
+
   it('opens the same read-only sidebar from the chat and task list', async () => {
     vi.spyOn(subagentsApi, 'snapshot').mockResolvedValue({ runningCount: 0, agents: [{
       id: 'Scout', displayName: 'Review tests', parentId: 'Main', generation: 1, agentType: 'scout',

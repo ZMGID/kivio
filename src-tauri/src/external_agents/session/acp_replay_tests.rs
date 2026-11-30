@@ -1,5 +1,98 @@
 use super::*;
-use crate::external_agents::replay_tests::{play, DEADLINE};
+use crate::external_agents::replay_tests::{pipe_peer, play, ready, DEADLINE};
+
+#[tokio::test]
+async fn offline_replay_grok_subagent_finishes_in_the_launching_turns_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipt = dir.path().join("receipt");
+    let mut child = pipe_peer("acp-adapted-grok-subagent", &receipt);
+    let stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+    ready(&mut reader).await;
+    let mut session = AcpSession {
+        stdin,
+        reader,
+        stderr_tail: crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take()),
+        child,
+        session_id: "00000000-0000-4000-8000-000000000001".into(),
+        prompt_tail: AcpPromptTail::None,
+        grok_subagents: Some(GrokSubagents::default()),
+        permission_fallback: None,
+        kivio_tools: ManagedAcpTools::default(),
+        _opencode_mcp_config: None,
+        supports_load: true,
+        next_id: 7,
+        model_config_id: None,
+        reasoning_config_id: None,
+        current_model: None,
+        current_reasoning: None,
+        model_catalog: AcpModelCatalog::default(),
+        terminals: None,
+    };
+    let (late, mut late_output) = mpsc::unbounded_channel();
+    session.set_late_subagent_sink(std::sync::Arc::new(move |event| {
+        late.send(event).unwrap();
+    }));
+    let control = spawn_acp_session_actor(session);
+    let send = |prompt: &str| {
+        let (events, output) = mpsc::channel(16);
+        let (done, result) = tokio::sync::oneshot::channel();
+        let cmd = SessionCommand::RunTurn {
+            delivery: TurnDelivery::default(),
+            cancelled: None,
+            prompt: prompt.into(),
+            model: None,
+            reasoning: None,
+            images: vec![],
+            extra_writable_roots: vec![],
+            events,
+            done,
+            approvals: None,
+        };
+        (cmd, output, result)
+    };
+    let (cmd, mut output, result) = send("Replay the background subagent");
+    control.send(cmd).await.unwrap();
+    timeout(DEADLINE, result).await.unwrap().unwrap().unwrap();
+    let card_id = match output.try_recv().unwrap() {
+        UnifiedAgentEvent::ToolUse { id, name, input } => {
+            assert_eq!(name, "subagent");
+            assert_eq!(input["provider"], "grok");
+            assert_eq!(input["description"], "Sleep then reply done");
+            id
+        }
+        event => panic!("expected subagent card, got {event:?}"),
+    };
+    while let Ok(event) = output.try_recv() {
+        assert!(
+            matches!(event, UnifiedAgentEvent::Usage { .. }),
+            "{event:?}"
+        );
+    }
+    let progress = timeout(DEADLINE, late_output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(progress, UnifiedAgentEvent::SubagentProgress { task_id, status, steps, .. }
+        if task_id == card_id && status == "running" && steps == ["run_terminal_command"])
+    );
+    let finished = timeout(DEADLINE, late_output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(finished, UnifiedAgentEvent::SubagentProgress { task_id, status, preview, .. }
+        if task_id == card_id && status == "completed" && preview == "SUBAGENT_DONE")
+    );
+    let (cmd, mut output, result) = send("Next ordinary prompt");
+    control.send(cmd).await.unwrap();
+    timeout(DEADLINE, result).await.unwrap().unwrap().unwrap();
+    assert!(output.try_recv().is_err());
+    assert!(late_output.try_recv().is_err());
+    timeout(DEADLINE, control.finished()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(receipt).unwrap(), "complete");
+}
 
 #[tokio::test]
 async fn offline_replay_adapted_grok_acp_turn_uses_production_reader() {
@@ -22,6 +115,7 @@ async fn offline_replay_adapted_grok_acp_turn_uses_production_reader() {
         None,
         &kivio_tools,
         &mut catalog,
+        None,
         &events,
         &mut control,
         None,
@@ -126,6 +220,7 @@ async fn grok_handshake_model_notifications_supply_usage_only_prompt_capacity() 
             None,
             &ManagedAcpTools::default(),
             &mut catalog,
+            None,
             &events,
             &mut control,
             None,

@@ -47,6 +47,7 @@ import { ModelIcon } from '../components/ModelIcon'
 import { ToolCallBlock, ToolCallCluster, ImageReadCluster } from './ToolCallBlock'
 import { ToolCallErrorBoundary } from './ToolCallErrorBoundary'
 import type { AgentPlanState, ChatMessage, ChatMessageSegment, ChatToolArtifact, ModelRef, ToolCallRecord } from './types'
+import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import { asyncReplyDisplayText } from './asyncQuestionReply'
 import { buildCitationMap, citationMapsEqual, type CitationKey, type CitationView } from './citations'
 import {
@@ -723,6 +724,7 @@ function workingGroupTitle(generating: boolean, durationMs?: number | null, esti
 
 function renderProcessSegments({
   segments,
+  externalAgentId,
   toolCallById,
   artifacts,
   citations,
@@ -737,6 +739,7 @@ function renderProcessSegments({
   revealReasoning,
 }: {
   segments: ChatMessageSegment[]
+  externalAgentId?: string
   toolCallById: ReadonlyMap<string, ToolCallRecord>
   artifacts: ChatToolArtifact[]
   citations?: Map<CitationKey, CitationView>
@@ -776,7 +779,7 @@ function renderProcessSegments({
       && !hasAskUserStructuredContent(tool.structured_content ?? tool.structuredContent)
       && !tool.requires_confirmation && !tool.requiresConfirmation
       && !isPresentationToolCall(tool) && !messageFromKivioTool(tool)
-      && !lifecycleSubagentProvider(tool)
+      && !lifecycleSubagentProvider(tool, externalAgentId)
       && !(tool.source === 'external_cli' && canonicalToolName(tool) === 'agent')
       && !isNativeTaskToolCall(tool)
       && !mcpActionReceipt(tool)
@@ -804,7 +807,7 @@ function renderProcessSegments({
     const lifecycleSubagent = (item: ChatMessageSegment) => {
       if (item.kind !== 'tool') return null
       const tool = toolCallById.get(segmentToolCallId(item))
-      return tool && lifecycleSubagentProvider(tool) ? tool : null
+      return tool && lifecycleSubagentProvider(tool, externalAgentId) ? tool : null
     }
     const firstLifecycleSubagent = lifecycleSubagent(segment)
     if (firstLifecycleSubagent) {
@@ -950,6 +953,7 @@ function TimelineGroupBlock({
   reasoningSegmentCount: number
 }) {
   const t = useT()
+  const externalAgentId = useContext(ExternalSubagentRuntimeContext)
   const generating = messageStreaming
   const summary = useMemo(
     () => showHeader ? summarizeToolGroup(allProcessSegments, toolCalls, toolCallById, messageStreaming) : null,
@@ -980,6 +984,7 @@ function TimelineGroupBlock({
                 those segments visible instead of replaying opacity from zero. */}
             {renderProcessSegments({
               segments,
+              externalAgentId,
               toolCallById,
               artifacts,
               citations,

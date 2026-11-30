@@ -16,6 +16,7 @@ import {
   type Virtualizer,
 } from '@tanstack/react-virtual'
 import type { AgentPlanState, ChatMessage, ChatToolArtifact, Conversation, ConversationContextState, DegradedAnswer } from './types'
+import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import type { QueuedMessage } from './hooks/useMessageQueue'
 import { QueuedMessages } from './QueuedMessages'
 import { isNativeTaskToolCall, isSubagentTimelineSegment, userSteerId, userFollowUpId } from './segments'
@@ -109,6 +110,7 @@ function sameOutlineItems(a: readonly MarkdownHeadingOutlineItem[], b: readonly 
 }
 
 export interface MessageListProps {
+  externalAgentId?: string
   waitingForBackgroundTasks?: boolean
   density?: 'default' | 'compact'
   conversationId?: string | null
@@ -3232,4 +3234,8 @@ function MessageListBase({
 }
 
 // memo：列表本身订阅 streamingStore，父级 Chat 重渲（非流式 state 变化）时不跟着白渲。
-export const MessageList = memo(MessageListBase)
+export const MessageList = memo(function MessageList(props: MessageListProps) {
+  return <ExternalSubagentRuntimeContext.Provider value={props.externalAgentId}>
+    <MessageListBase {...props} />
+  </ExternalSubagentRuntimeContext.Provider>
+})

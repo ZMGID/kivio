@@ -18,7 +18,9 @@ import { getRememberedEditor, getWorkspaceItemOverrides, getWorkspacePanelOpen, 
 import { chatApi } from '../api'
 import { ChatRouteActiveContext } from '../chatRouteActiveContext'
 import { ConversationHistoryBranches, type HistoryBranchActions } from '../ConversationHistoryBranches'
-import type { ConversationContextState } from '../types'
+import { SharedSubagentGroup } from '../SharedSubagentGroup'
+import { useExternalSubagentMembers } from '../useExternalSubagentMembers'
+import type { ChatMessage, ConversationContextState } from '../types'
 import { dockApi } from './api'
 import { PANEL_ICON, PANEL_SCOPE_ATTR, PanelRow, PanelSection, PanelSkeletonRows, SplitRow } from './WorkspacePanelParts'
 import { motionClass, usePresence } from './workspacePanelMotion'
@@ -54,6 +56,8 @@ type WorkspaceActionsMenuProps = {
   /** 关联项目名；为空表示无项目对话：按领域规则不显示 Git，内联面板默认收起。 */
   projectName: string | null
   conversationId: string | null
+  conversationMessages?: readonly ChatMessage[]
+  externalAgentId?: string
   dockOpen: boolean
   lang: Lang
   /** 弹出窗口没有右栏，始终以浮层打开。 */
@@ -187,6 +191,8 @@ function WorkspaceActionsPanel({
   workdir,
   projectName,
   conversationId,
+  conversationMessages,
+  externalAgentId,
   dockOpen,
   lang,
   inline,
@@ -246,6 +252,8 @@ function WorkspaceActionsPanel({
   }
   const { roster, refresh: refreshRoster } = useSubagentRoster(open ? conversationId : null)
   const { children: delegated } = useDelegationProjection(conversationId, show.subagents)
+  const externalSubagents = useExternalSubagentMembers(open && show.subagents ? conversationId : null,
+    conversationMessages, externalAgentId, lang === 'zh')
 
   // 窗口恢复内联布局时，清掉临时浮层状态。
   useLayoutEffect(() => { if (inline) setPopoverOpen(false) }, [inline])
@@ -284,7 +292,7 @@ function WorkspaceActionsPanel({
     if (!open || inline) return
     const onDown = (event: PointerEvent) => {
       const target = event.target as Element | null
-      if (target?.closest?.(`[${PANEL_SCOPE_ATTR}]`) || wrapRef.current?.contains(target)) return
+      if (target?.closest?.(`[${PANEL_SCOPE_ATTR}], dialog[open]`) || wrapRef.current?.contains(target)) return
       setPopoverOpen(false)
     }
     const onKey = (event: KeyboardEvent) => {
@@ -487,8 +495,8 @@ function WorkspaceActionsPanel({
   const finishedAgents = roster?.agents.filter(agent => agent.status !== 'running') ?? []
   const runningDelegations = delegated.filter(child => isDelegationPending(child.status))
   const finishedDelegations = delegated.filter(child => !isDelegationPending(child.status))
-  const runningAgentCount = (roster?.runningCount ?? 0) + runningDelegations.length
-  const finishedAgentCount = finishedAgents.length + finishedDelegations.length
+  const runningAgentCount = (roster?.runningCount ?? 0) + runningDelegations.length + externalSubagents.running.length
+  const finishedAgentCount = finishedAgents.length + finishedDelegations.length + externalSubagents.finished.length
   const delegatedRow = (child: DelegationChild) => conversationId && <DelegationTaskListRow key={child.taskId}
     child={child} conversationId={conversationId} onOpenConversation={onOpenConversation && (id => {
       setPopoverOpen(false)
@@ -781,7 +789,7 @@ function WorkspaceActionsPanel({
             </div>
           </PanelSection>}
 
-          {show.subagents && ((roster?.agents.length ?? 0) + delegated.length > 0) && (
+          {show.subagents && ((roster?.agents.length ?? 0) + delegated.length + externalSubagents.running.length + externalSubagents.finished.length > 0) && (
             <PanelSection key={`subagents:${conversationId}`}>
               <div className="flex items-center justify-between px-2.5 pb-1 pt-1.5 text-[12px] font-medium text-neutral-400">
                 <span>{t.workspaceSubagents}</span>
@@ -795,6 +803,7 @@ function WorkspaceActionsPanel({
               <div className="custom-scrollbar max-h-[13.5rem] overflow-y-auto">
                 {runningAgents.map(agentRow)}
                 {runningDelegations.map(delegatedRow)}
+                <SharedSubagentGroup members={externalSubagents.running} flat />
                 {finishedAgentCount > 0 && <details className="group/finished">
                   <summary className={`${ITEM} list-none`}>
                     <ChevronRight size={14} className="shrink-0 transition-transform group-open/finished:rotate-90" aria-hidden="true" />
@@ -802,6 +811,7 @@ function WorkspaceActionsPanel({
                   </summary>
                   {finishedAgents.map(agentRow)}
                   {finishedDelegations.map(delegatedRow)}
+                  <SharedSubagentGroup members={externalSubagents.finished} flat />
                 </details>}
               </div>
             </PanelSection>

@@ -7,6 +7,8 @@ import { ChatRouteKeepAlive } from '../ChatRouteKeepAlive'
 import { getNotices } from '../../components/appNoticeStore'
 import type { SubagentRoster } from '../../api/subagents'
 import type { BackgroundTaskInfo } from '../../api/tauri'
+import { patchSnapshot, reset as resetStream } from '../streamingStore'
+import type { ToolCallRecord } from '../types'
 
 const panelStorageKey = 'kivio-chat-workspace-panel'
 
@@ -50,7 +52,10 @@ vi.mock('./useGitBadge', () => ({
 vi.mock('../useBackgroundTasks', () => ({ useBackgroundTasks: () => mocks.tasks, stopBackgroundTask: mocks.stopBackgroundTask }))
 vi.mock('../useSubagentRoster', () => ({ useSubagentRoster: () => ({ roster: mocks.roster, refresh: vi.fn() }) }))
 vi.mock('../AgentAvatar', () => ({ AgentAvatar: () => null }))
-vi.mock('../AgentProgress', () => ({ AgentStatus: () => null }))
+vi.mock('../AgentProgress', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../AgentProgress')>(),
+  AgentStatus: () => null,
+}))
 vi.mock('../api', () => ({ chatApi: { getBranches: mocks.getBranches, generateCommitMessage: mocks.generateCommitMessage } }))
 vi.mock('../persistence', async (importOriginal) => ({
   ...await importOriginal<typeof import('../persistence')>(),
@@ -106,10 +111,12 @@ beforeEach(() => {
   })
   mocks.dockApi.gitSwitchBranch.mockResolvedValue({ ok: true, state: { ...ready, head: 'dev' }, stdout: '', stderr: '', message: '' })
   HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
+  HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
 })
 
 afterEach(() => {
   cleanup()
+  resetStream()
   vi.clearAllMocks()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
@@ -179,6 +186,37 @@ describe('WorkspaceActionsMenu', () => {
     expect(within(panel).getByText('Finished')).toBeVisible()
     expect(within(panel).queryByText('已休眠')).not.toBeInTheDocument()
     expect(within(panel).getByRole('button', { name: '停止子代理 Active' })).toBeVisible()
+  })
+
+  it('shows live Grok subagents in the workspace and folds persisted results after completion', () => {
+    const live: ToolCallRecord = {
+      id: 'call-1', conversationId: 'c1', messageId: 'answer', name: 'subagent', source: 'external_cli', status: 'running',
+      arguments: { provider: 'grok', description: 'Review model releases' },
+    }
+    const remote: ToolCallRecord = { ...live, id: 'call-elsewhere', conversationId: 'c2',
+      arguments: { provider: 'grok', description: 'Other conversation agent' } }
+    const props = { workdir: '/repo', projectName: null, conversationId: 'c1', dockOpen: false, inlineAllowed: false, lang: 'zh' } satisfies Parameters<typeof WorkspaceActionsMenu>[0]
+    const view = render(<WorkspaceActionsMenu {...props} />)
+    act(() => patchSnapshot({ toolCalls: [live, remote], messageId: 'answer' }))
+    fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
+    const panel = within(screen.getByRole('dialog', { name: '工作区' }))
+    expect(panel.getByRole('button', { name: /Review model releases/ })).toBeVisible()
+    expect(panel.getByText('1 个运行中')).toBeVisible()
+    expect(panel.queryByText('Other conversation agent')).not.toBeInTheDocument()
+
+    view.rerender(<WorkspaceActionsMenu {...props} conversationMessages={[
+      { id: 'answer', role: 'assistant', content: '', timestamp: 1,
+        tool_calls: [{ ...live, status: 'success', result_preview: 'Release notes verified' }] },
+    ]} />)
+    expect(panel.queryByText('1 个运行中')).not.toBeInTheDocument()
+    act(() => resetStream())
+    expect(panel.getByText('Review model releases')).not.toBeVisible()
+    fireEvent.click(panel.getByText(/已结束/))
+    expect(panel.getByText('Review model releases')).toBeVisible()
+    fireEvent.click(panel.getByRole('button', { name: /Review model releases/ }))
+    const details = screen.getByRole('dialog', { name: 'Review model releases' })
+    fireEvent.pointerDown(within(details).getByText('Release notes verified'))
+    expect(details).toBeVisible()
   })
 
   it.each([

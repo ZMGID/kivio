@@ -1,7 +1,7 @@
 // Background tasks 面板：内置 run_command 后台作业 + 外部 CLI（claude）自报的后台任务。
 // Running（可停止）/ Finished（可清空）两段，2.5s 轮询；inactive 时停轮询（同兄弟面板惯例）。
 import { useEffect, useState } from 'react'
-import { Square } from 'lucide-react'
+import { ChevronRight, Square, Users } from 'lucide-react'
 import { api, type BackgroundTaskInfo, type ThreadWorkflowRun } from '../../api/tauri'
 import { ErrorNotice } from '../../components/AppNotice'
 import { i18n, type Lang } from '../../components/i18n'
@@ -11,6 +11,9 @@ import { formatTaskElapsed, partitionTasks } from '../backgroundTasks'
 import { stopBackgroundTask, updateBackgroundTasks, useBackgroundTasks } from '../useBackgroundTasks'
 import { SubagentTaskList } from '../AgentHub'
 import { useSubagentRoster } from '../useSubagentRoster'
+import { SharedSubagentGroup } from '../SharedSubagentGroup'
+import { useExternalSubagentMembers } from '../useExternalSubagentMembers'
+import type { ChatMessage } from '../types'
 import { useTauriEvent } from '../hooks/useTauriEvent'
 import { useDelegationProjection } from '../delegation'
 import { BackgroundTaskIcon } from './BackgroundTaskIcon'
@@ -24,6 +27,8 @@ type BackgroundTasksPanelProps = {
   lang: Lang
   /** 面板按对话隔离：只展示当前对话自己的任务。null = 还没有对话（新建未发送）。 */
   conversationId: string | null
+  conversationMessages?: readonly ChatMessage[]
+  externalAgentId?: string
   onOpenConversation?: (id: string) => void
 }
 
@@ -79,12 +84,14 @@ function ThreadWorkflowRuns({ runs, lang }: { runs: ThreadWorkflowRun[]; lang: L
   </section>
 }
 
-export function BackgroundTasksPanel({ active, lang, conversationId, onOpenConversation }: BackgroundTasksPanelProps) {
+export function BackgroundTasksPanel({ active, lang, conversationId, conversationMessages, externalAgentId, onOpenConversation }: BackgroundTasksPanelProps) {
   const t = i18n[lang]
   const tasks = useBackgroundTasks(conversationId, active)
   const { roster } = useSubagentRoster(active ? conversationId : null)
   const { children } = useDelegationProjection(conversationId, active)
   const workflows = useThreadWorkflowRuns(active ? conversationId : null)
+  const externalSubagents = useExternalSubagentMembers(active ? conversationId : null, conversationMessages, externalAgentId, lang === 'zh')
+  const hasExternalSubagents = externalSubagents.running.length > 0 || externalSubagents.finished.length > 0
 
   const { running, finished } = partitionTasks(tasks)
 
@@ -114,7 +121,7 @@ export function BackgroundTasksPanel({ active, lang, conversationId, onOpenConve
         ? t.chatBgStatusFailed
         : t.chatBgStatusStopped
 
-  if (tasks.length === 0 && !roster?.agents.length && !children.length && !workflows.runs.length && !workflows.error) {
+  if (tasks.length === 0 && !roster?.agents.length && !children.length && !hasExternalSubagents && !workflows.runs.length && !workflows.error) {
     return (
       <div className="grid flex-1 place-items-center px-6 text-center text-[12px] text-neutral-400 dark:text-neutral-500">
         {t.chatBgEmpty}
@@ -128,6 +135,20 @@ export function BackgroundTasksPanel({ active, lang, conversationId, onOpenConve
       <ThreadWorkflowRuns runs={workflows.runs} lang={lang} />
       {conversationId && <SubagentTaskList key={conversationId} conversationId={conversationId} roster={roster}
         delegated={children} onOpenConversation={onOpenConversation} />}
+      {hasExternalSubagents && <section key={`external:${conversationId}`} className="kv-agent-task-list" aria-label={t.workspaceSubagents}>
+        <header className="flex items-center gap-2 px-2 py-1.5">
+          <Users size={15} aria-hidden="true" />
+          <h3 className="min-w-0 flex-1 text-xs font-semibold">{t.workspaceSubagents}</h3>
+        </header>
+        <SharedSubagentGroup members={externalSubagents.running} flat />
+        {externalSubagents.finished.length > 0 && <details className="kv-agent-group group/finished">
+          <summary className="kv-agent-list-row list-none">
+            <ChevronRight size={14} className="shrink-0 transition-transform group-open/finished:rotate-90" aria-hidden="true" />
+            {t.chatBgFinished} · {externalSubagents.finished.length}
+          </summary>
+          <SharedSubagentGroup members={externalSubagents.finished} flat />
+        </details>}
+      </section>}
       {running.length > 0 && (
         <div className="px-1 py-1.5 text-[12px] font-medium text-neutral-500">
           {t.chatBgRunning} · {running.length}

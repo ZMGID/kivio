@@ -15,6 +15,7 @@ import { DevicePanel } from './DevicePanel'
 import { PreviewPanel } from './PreviewPanel'
 import { SidebarToggleIcon } from '../SidebarToggleIcon'
 import { SubagentSidebar } from '../AgentHub'
+import type { ChatMessage } from '../types'
 import type { DockSubagent } from './dockPreview'
 
 export type DockTab = 'files' | 'git' | 'pulls' | 'terminal' | 'tasks' | 'devices' | 'preview'
@@ -63,6 +64,8 @@ type RightDockProps = {
   lang: Lang
   /** 当前对话 id（任务页按对话隔离）。null = 还没有对话。 */
   conversationId: string | null
+  conversationMessages?: readonly ChatMessage[]
+  externalAgentId?: string
   treeExpanded: string[]
   revealRequest: DockRevealRequest
   previewRequest: DockPreviewRequest
@@ -132,6 +135,8 @@ export const RightDock = memo(function RightDock({
   workdir,
   lang,
   conversationId,
+  conversationMessages,
+  externalAgentId,
   conversationTitle,
   treeExpanded,
   revealRequest,
@@ -360,6 +365,8 @@ export const RightDock = memo(function RightDock({
           active={open && shown === 'tasks'}
           lang={lang}
           conversationId={conversationId}
+          conversationMessages={conversationMessages}
+          externalAgentId={externalAgentId}
           onOpenConversation={onOpenConversation}
         />}
       </div>

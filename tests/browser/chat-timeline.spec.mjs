@@ -3,6 +3,71 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-timeline.html'
 const viewport = '.chat-scroll-viewport'
 
+test('shows Grok subagents during a live chat reply', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-11-30T08:00:00Z'))
+  await open(page)
+  const input = { provider: 'grok', description: 'Review project structure', prompt: 'Find the entry points.' }
+  await page.evaluate(input => {
+    const startedAt = Date.now() / 1000 - 12
+    chatTimeline.beginTool({ name: 'subagent', startedAt, argumentsPreview: JSON.stringify(input), structuredContent: input })
+    const second = { ...input, description: 'Review tests', prompt: 'Find missing coverage.' }
+    chatTimeline.updateTool({ id: 'tool-2', toolCallId: 'tool-2', name: 'subagent',
+      argumentsPreview: JSON.stringify(second), structuredContent: second })
+  }, input)
+  const group = page.getByRole('button', { name: /2 subagents|2 个子代理/ })
+  await expect(group).toBeVisible()
+  await group.click()
+  const running = page.getByRole('button', { name: /Review project structure (running|运行中)/i })
+  await expect(running).toBeVisible()
+  await expect(running.getByText('12s', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: /Review tests (running|运行中)/i })).toBeVisible()
+  await running.click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByText(input.prompt, { exact: true })).toBeVisible()
+  await page.evaluate(input => chatTimeline.updateTool({
+    name: 'subagent', status: 'success', resultPreview: 'Found three entry points.',
+    startedAt: Date.now() / 1000 - 12, completedAt: Date.now() / 1000 - 2,
+    argumentsPreview: JSON.stringify(input), structuredContent: input,
+  }), input)
+  const completed = page.getByRole('button', { name: /Review project structure (completed|已完成)/i })
+  await expect(completed).toBeVisible()
+  await expect(completed.getByText('10s', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('Found three entry points.', { exact: true })).toBeVisible()
+})
+
+for (const [provider, name, args] of [
+  ['grok', 'subagent', { provider: 'grok', description: 'reviewer' }],
+  ['gemini', "Running subagent 'reviewer' with inputs: { task: review public examples }", { sessionUpdate: 'tool_call', kind: 'think' }],
+]) {
+  test(`shows a saved ${provider} subagent in the workspace panel`, async ({ page }) => {
+    await page.addInitScript(({ provider, name, args }) => {
+      localStorage.setItem('kivio-chat-workspace-panel', 'true')
+      localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([{
+        id: 'cli-workspace', title: 'CLI workspace example', created_at: 1, updated_at: 2,
+        provider_id: '', model: '', agent_runtime: { kind: 'external', externalAgentId: provider },
+        messages: [
+          { id: 'question', role: 'user', timestamp: 1, content: 'Review the public examples.' },
+          { id: 'answer', role: 'assistant', timestamp: 2, content: 'The examples are reviewed.', tool_calls: [{
+            id: 'review', name, source: 'external_cli', status: 'success',
+            arguments: JSON.stringify({ title: name, ...args }),
+            started_at: 1796030000, completed_at: 1796030124, result_preview: 'All examples are current.',
+          }] },
+        ],
+      }]))
+    }, { provider, name, args })
+    await page.goto('/#chat')
+    await page.getByRole('button', { name: 'CLI workspace example', exact: true }).click()
+    const workspace = page.locator('[data-workspace-panel]')
+    if (!await workspace.isVisible()) await page.getByRole('button', { name: /^(工作区|Workspace)/ }).click()
+    await expect(workspace.getByText(/^(子代理|Subagents)$/)).toBeVisible()
+    await workspace.getByText(/^(已结束|Finished) · 1$/).click()
+    const task = workspace.getByRole('button', { name: /reviewer/ })
+    await expect(task.getByText('2m 4s', { exact: true })).toBeVisible()
+    await task.click()
+    await expect(page.getByRole('dialog', { name: 'reviewer' }).getByText('All examples are current.')).toBeVisible()
+  })
+}
+
 for (const provider of ['Codex', 'Antigravity']) {
   test(`shows the ${provider} schedule call during creation and its reported result`, async ({ page }) => {
     await open(page)

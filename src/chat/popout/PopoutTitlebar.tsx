@@ -111,6 +111,8 @@ function TitlebarPills({
           workdir={workdir}
           projectName={projectName}
           conversationId={conversation?.id ?? null}
+          conversationMessages={conversation?.messages}
+          externalAgentId={runtime.kind === 'external' ? runtime.externalAgentId ?? undefined : undefined}
           dockOpen={false}
           lang={lang}
           inlineAllowed={false}
