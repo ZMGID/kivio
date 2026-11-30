@@ -179,8 +179,8 @@ function useInlineRoom(enabled: boolean, dockOpen: boolean) {
 export function WorkspaceActionsMenu(props: WorkspaceActionsMenuProps) {
   const active = useContext(ChatRouteActiveContext)
   const inline = useInlineRoom(active && (props.inlineAllowed ?? true), props.dockOpen)
-  // 对话或工作目录切换时，卸载旧面板及其浮层、子菜单和订阅。
-  return active ? <WorkspaceActionsPanel key={`${props.conversationId ?? 'draft'}:${props.workdir}`} {...props} inline={inline} /> : null
+  // 同一工作目录的对话共用面板和 Git 订阅。
+  return active ? <WorkspaceActionsPanel key={props.workdir} {...props} inline={inline} /> : null
 }
 
 function WorkspaceActionsPanel({
@@ -201,9 +201,19 @@ function WorkspaceActionsPanel({
 }: WorkspaceActionsMenuProps & { inline: boolean }) {
   const t = i18n[lang]
   const autoOpen = useSyncExternalStore(subscribeWorkspacePanelOpen, getWorkspacePanelOpen)
+  const [previousConversationId, setPreviousConversationId] = useState(conversationId)
   const [popoverOpen, setPopoverOpen] = useState(false)
-  const open = inline ? (autoOpen ?? Boolean(projectName)) : popoverOpen
-  const presence = usePresence(open)
+  const [itemsMenu, setItemsMenu] = useState<{ x: number; y: number } | null>(null)
+  const [publishing, setPublishing] = useState(false)
+  const conversationChanged = previousConversationId !== conversationId
+  if (conversationChanged) {
+    setPreviousConversationId(conversationId)
+    setPopoverOpen(false)
+    setItemsMenu(null)
+    setPublishing(false)
+  }
+  const open = inline ? (autoOpen ?? Boolean(projectName)) : !conversationChanged && popoverOpen
+  const presence = usePresence(open, conversationChanged)
   const panelMotion = !inline || presence.closing ? motionClass(presence.closing) : ''
   const showGit = Boolean(projectName)
   const { state, diffStat, loading: gitLoading, applyMutationState, refresh } = useGitBadge(open && showGit ? workdir : '', true)
@@ -225,8 +235,6 @@ function WorkspaceActionsPanel({
   const [selectedOpenTarget, setSelectedOpenTarget] = useState(getRememberedEditor)
   const [branchData, setBranchData] = useState<GitBranchesResult | null>(null)
   const [itemOverrides, setItemOverrides] = useState<Record<string, boolean>>(() => getWorkspaceItemOverrides())
-  const [itemsMenu, setItemsMenu] = useState<{ x: number; y: number } | null>(null)
-  const [publishing, setPublishing] = useState(false)
   const show = resolveWorkspaceItems(itemOverrides)
   const allHidden = WORKSPACE_ITEMS.every((id) => !show[id])
   const toggleItem = (id: WorkspaceItemId) => {
@@ -321,7 +329,6 @@ function WorkspaceActionsPanel({
     if (!open || !isRepo) return
     return loadBranches()
   }, [open, isRepo, head, loadBranches])
-  useEffect(() => { setBranchData(null) }, [workdir])
 
   const name = projectName || workdir.split(/[\\/]/).filter(Boolean).pop() || workdir
   const editorList = editors ?? []
@@ -600,6 +607,7 @@ function WorkspaceActionsPanel({
               <span className="min-w-0 flex-1 truncate">{name}</span>
             </PanelRow>}
             {show.openIn && workdir && <SplitRow
+              key={`open-in:${conversationId}`}
               icon={<OpenTargetIcon id={preferred} />}
               label={t.workspaceOpenIn.replace('{editor}', targetName(preferred))}
               onPrimary={() => openInTarget(preferred)}
@@ -614,6 +622,7 @@ function WorkspaceActionsPanel({
             />}
             {show.environment && environment && showGit && (
               <SplitRow
+                key={`environment:${conversationId}`}
                 icon={environment.worktree ? <FolderGit2 className={PANEL_ICON} /> : <Laptop className={PANEL_ICON} />}
                 label={environment.worktree ? t.workspaceEnvWorktree : t.workspaceEnvLocal}
                 meta={environment.worktreeBranch ?? (environment.locked ? undefined : t.workspaceEnvChoose)}
@@ -656,6 +665,7 @@ function WorkspaceActionsPanel({
           {showGit && state && !gitPending && (isRepo ? ((show.branch || show.gitActions || show.changes) &&
             <PanelSection>
               {show.branch && <SplitRow
+                key={`branch:${conversationId}`}
                 icon={busy === 'branch' ? <Loader2 className={`${PANEL_ICON} animate-spin`} /> : <GitBranch className={PANEL_ICON} />}
                 label={state.head || 'HEAD'}
                 meta={syncMeta}
@@ -671,6 +681,7 @@ function WorkspaceActionsPanel({
                 )}
               />}
               {show.gitActions && <SplitRow
+                key={`git-actions:${conversationId}`}
                 icon={done ? <Check className={`${PANEL_ICON} !text-emerald-500`} /> : busy && busy !== 'branch' && busy !== 'init' ? <Loader2 className={`${PANEL_ICON} animate-spin`} /> : quick.action === 'publish' ? <Globe className={PANEL_ICON} /> : quick.action === 'pull' ? <CloudDownload className={PANEL_ICON} /> : quick.action === 'commit' ? <GitCommitHorizontal className={PANEL_ICON} /> : <CloudUpload className={PANEL_ICON} />}
                 label={done ? <span role="status" aria-live="polite">{done}</span> : busy && busy !== 'branch' && busy !== 'init' ? busyLabel[busy] : actionLabel[quick.action]}
                 meta={!done && quick.kind === 'hint' && quick.hint !== 'busy' && !busy ? hintShort[quick.hint] : undefined}
@@ -748,7 +759,7 @@ function WorkspaceActionsPanel({
             conversationId={conversationId} lang={lang} active={open} presentation="panel" {...historyBranches}
           />}
 
-          {show.tasks && conversationId && tasks.length > 0 && <PanelSection>
+          {show.tasks && conversationId && tasks.length > 0 && <PanelSection key={`tasks:${conversationId}`}>
             <div className="flex items-center gap-2 px-2.5 pb-1 pt-1.5 text-[12px] font-medium text-neutral-400">
               <span className="min-w-0 flex-1">{t.chatBgJobs}</span>
               {runningTasks > 0 && <span aria-label={t.chatBgJobsRunning.replace('{n}', String(runningTasks))} className="shrink-0 text-success">{runningTasks}</span>}
@@ -771,7 +782,7 @@ function WorkspaceActionsPanel({
           </PanelSection>}
 
           {show.subagents && ((roster?.agents.length ?? 0) + delegated.length > 0) && (
-            <PanelSection>
+            <PanelSection key={`subagents:${conversationId}`}>
               <div className="flex items-center justify-between px-2.5 pb-1 pt-1.5 text-[12px] font-medium text-neutral-400">
                 <span>{t.workspaceSubagents}</span>
                 {runningAgentCount > 0 && (

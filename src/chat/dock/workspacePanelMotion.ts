@@ -4,17 +4,18 @@ import { useEffect, useState } from 'react'
 /** 退场动画（--kv-dur-fast = 150ms）播完再卸载。 */
 const EXIT_MS = 170
 
-/** open 变 false 后保留挂载一个退场动画的时长。 */
-export function usePresence(open: boolean, exitMs = EXIT_MS) {
+/** 手动关闭时保留退场动画；切换作用域时直接采用新状态。 */
+export function usePresence(open: boolean, reset = false) {
   const [present, setPresent] = useState(open)
+  if (reset && present !== open) setPresent(open)
   useEffect(() => {
     if (open) {
       setPresent(true)
       return
     }
-    const timer = window.setTimeout(() => setPresent(false), exitMs)
+    const timer = window.setTimeout(() => setPresent(false), EXIT_MS)
     return () => window.clearTimeout(timer)
-  }, [open, exitMs])
+  }, [open])
   return { present: open || present, closing: !open && present }
 }
 

@@ -42,6 +42,7 @@ export interface ConversationTitlebarControlsProps {
   onToggleDock: () => void
   /** 会话工作目录；无项目对话也可能有（Git 仍只给项目对话）。 */
   workdir: string
+  workspaceReadOnly?: boolean
   /** 关联项目名；无项目对话不显示 Git。 */
   projectName: string | null
   onOpenGitPanel: () => void
@@ -79,6 +80,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
   onOpenPopout,
   onToggleDock,
   workdir,
+  workspaceReadOnly,
   projectName,
   onOpenGitPanel,
   onOpenTasks,
@@ -144,7 +146,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
           <ConversationHistoryBranches conversationId={conversationId} lang={uiLang} {...historyBranches} />
         )}
         {showWorkspace && (
-          <WorkspaceActionsMenu workdir={workdir} projectName={projectName} conversationId={conversationId} dockOpen={dockOpen} lang={uiLang} readOnly={readOnly} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} onOpenConversation={onOpenConversation} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState} />
+          <WorkspaceActionsMenu workdir={workdir} projectName={projectName} conversationId={conversationId} dockOpen={dockOpen} lang={uiLang} readOnly={readOnly || workspaceReadOnly} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} onOpenConversation={onOpenConversation} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState} />
         )}
         {usesNativeTitlebar && !usesChatRuntime && !dockOpen && (
           <div className="shrink-0" data-tauri-drag-region="false">

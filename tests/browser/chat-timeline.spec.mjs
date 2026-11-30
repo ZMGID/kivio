@@ -455,7 +455,7 @@ test('keeps the chat column and workspace panel steady while restoring a project
       { id: 'project', name: 'Project', root_path: 'C:/project', created_at: 1, updated_at: 1 },
     ]))
     localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify(['alpha', 'bravo'].map(id => ({
-      id, title: id, revision: 1, created_at: 1, updated_at: 2, project_id: 'project', provider_id: '', model: '',
+      id, title: id, revision: 1, created_at: 1, updated_at: 2, project_id: 'project', folder: 'Project', provider_id: '', model: '',
       agent_runtime: { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-5.5' },
       messages: [{ id: id + '-question', role: 'user', content: id + ' question', timestamp: 1 }],
     }))))
@@ -463,6 +463,21 @@ test('keeps the chat column and workspace panel steady while restoring a project
   await page.goto('/#chat')
   const select = id => page.getByRole('button', { name: id, exact: true }).click()
   const workspace = page.locator('[data-workspace-panel][data-inline]')
+  await page.evaluate(async () => {
+    const { dockApi } = await import('/src/chat/dock/api.ts')
+    dockApi.resolveCwd = async conversationId => {
+      if (conversationId === 'alpha' && window.pauseWorkspaceCwd) {
+        await new Promise(resolve => { window.finishWorkspaceCwd = resolve })
+      }
+      return 'C:/project'
+    }
+    dockApi.availableEditors = async () => ['vscode']
+    dockApi.gitBranches = async () => ({ branches: [], remotes: ['origin'], remoteBranches: [], defaultBranch: 'main' })
+    dockApi.gitSnapshot = async workdir => ({
+      state: { status: 'ready', repoRoot: workdir, head: 'main', upstream: 'origin/main', ahead: 15, behind: 0, stashCount: 0, entries: [] },
+      diffStat: { filesChanged: 1, additions: 28, deletions: 0, files: [] },
+    })
+  })
   const chatLayout = () => page.locator('.chat-main-pane').evaluate(pane => {
     const bounds = selector => {
       const { left, width } = pane.querySelector(selector).getBoundingClientRect()
@@ -474,13 +489,19 @@ test('keeps the chat column and workspace panel steady while restoring a project
   await expect(page.getByText('alpha question', { exact: true })).toBeVisible()
   await select('bravo')
   await expect(page.getByText('bravo question', { exact: true })).toBeVisible()
-  await expect(workspace).toBeVisible()
-  await workspace.evaluate(panel => Promise.all(
-    panel.getAnimations().map(animation => animation.finished.catch(() => {})),
+  const editor = workspace.getByText('用 VS Code 打开', { exact: true })
+  const branch = workspace.getByText('main', { exact: true })
+  const diff = workspace.getByText('+28', { exact: true })
+  await expect(editor).toBeVisible()
+  await expect(branch).toBeVisible()
+  await expect(diff).toBeVisible()
+  await diff.evaluate(stat => Promise.all(
+    stat.parentElement.getAnimations().map(animation => animation.finished),
   ))
   const settledLayout = await chatLayout()
 
   await page.evaluate(async () => {
+    window.pauseWorkspaceCwd = true
     window.workspaceAnimations = []
     document.addEventListener('animationstart', event => {
       if (event.target.closest('[data-workspace-panel][data-inline]')) {
@@ -496,11 +517,17 @@ test('keeps the chat column and workspace panel steady while restoring a project
   })
   await select('alpha')
   await page.waitForFunction(() => window.finishWorkspaceReplay)
+  await page.waitForFunction(() => window.finishWorkspaceCwd)
   await expect(page.getByText('alpha question', { exact: true })).toBeVisible()
   expect(await chatLayout()).toEqual(settledLayout)
-  await expect(workspace).toBeVisible()
+  await expect(editor).toBeVisible()
+  await expect(branch).toBeVisible()
+  await expect(diff).toBeVisible()
   await expect(workspace).toHaveAttribute('inert', '')
   await page.evaluate(() => window.finishWorkspaceReplay())
+  await expect(page.getByRole('button', { name: '在新窗口打开', exact: true })).toBeEnabled()
+  await expect(workspace).toHaveAttribute('inert', '')
+  await page.evaluate(() => window.finishWorkspaceCwd())
   await expect(page.getByRole('button', { name: '工作区', exact: true })).toBeEnabled()
   await expect(workspace).not.toHaveAttribute('inert')
   expect(await chatLayout()).toEqual(settledLayout)

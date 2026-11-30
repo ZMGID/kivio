@@ -52,11 +52,19 @@ export function useRightDock({
   const [width, setWidthState] = useState(() => getRememberedDockWidth())
   const [tab, setTabState] = useState<DockTab>(() => getRememberedDockTab())
   const [openTabRequest, setOpenTabRequest] = useState<DockOpenTabRequest | null>(null)
-  const [resolvedWorkdir, setWorkdir] = useState('')
-  const workdir = worktreePath || resolvedWorkdir
   const [workingRoot, setWorkingRoot] = useState(() =>
     peekSettings()?.chatTools.nativeTools.workingDirectory,
   )
+  const [directory, setDirectory] = useState<{
+    conversationId: string | null
+    scope: string
+    path: string
+  } | null>(null)
+  const scope = JSON.stringify([projectId, agentRuntimeKind, workingRoot])
+  const currentDirectory = directory?.scope === scope && directory.conversationId === conversationId
+  const workdir = worktreePath || (currentDirectory ? directory.path : '')
+  // 同项目切换时可以保留标题栏的画面；文件树和操作仍等待当前对话的目录。
+  const retainedWorkdir = !worktreePath && !currentDirectory && projectId && directory?.scope === scope ? directory.path : ''
   useEffect(() => subscribeSettings((settings) => {
     setWorkingRoot(settings.chatTools.nativeTools.workingDirectory)
   }), [])
@@ -140,15 +148,16 @@ export function useRightDock({
     let pending: (() => void) | undefined
     setPreview(null)
     setReveal(null)
-    setWorkdir(cwd)
     if (resolving) {
       void dockApi.resolveCwd(conversationId, projectId).catch(() => '').then((resolved) => {
         if (!active) return
         resolving = false
         cwd = resolved
-        setWorkdir(cwd)
+        setDirectory({ conversationId, scope, path: cwd })
         pending?.()
       })
+    } else {
+      setDirectory(null)
     }
     const unsubscribe = onDockPreviewRequest((rawPath, link) => {
       if (link?.conversationId && link.conversationId !== conversationId) return false
@@ -171,7 +180,7 @@ export function useRightDock({
       return true
     })
     return () => { active = false; unsubscribe() }
-  }, [conversationId, projectId, agentRuntimeKind, workingRoot, worktreePath, showTab, t.chatMsgOpenLinkFailed])
+  }, [conversationId, projectId, scope, worktreePath, showTab, t.chatMsgOpenLinkFailed])
 
   // 工具卡片点 +N -N 徽标 → dock 侧栏渲染整份带色 diff。
   useEffect(() => onDockDiffPreviewRequest((payload) => {
@@ -198,6 +207,8 @@ export function useRightDock({
     openTabRequest,
     onOpenTabRequestHandled,
     workdir,
+    workspaceWorkdir: workdir || retainedWorkdir,
+    workspaceReadOnly: Boolean(retainedWorkdir),
     treeExpanded,
     reveal,
     preview,

@@ -143,6 +143,23 @@ describe('useRightDock: workdir', () => {
     await act(async () => { resolveFirst('C:/first-late') })
     expect(result.current.workdir).toBe('C:/second')
   })
+
+  it.each(['p1', 'p2'])('only retains a read-only titlebar directory while resolving within the same project (%s)', async projectId => {
+    const { result, rerender } = setup({ projectId: 'p1' })
+    await act(async () => {})
+    let finish: (cwd: string) => void = () => {}
+    mockResolveCwd.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    rerender({ conversationId: 'c2', projectId, agentRuntimeKind: 'builtin' })
+    expect(result.current).toMatchObject({
+      workdir: '',
+      workspaceWorkdir: projectId === 'p1' ? 'C:/work/proj' : '',
+      workspaceReadOnly: projectId === 'p1',
+    })
+    await act(async () => { finish('C:/second') })
+    expect(result.current).toMatchObject({
+      workdir: 'C:/second', workspaceWorkdir: 'C:/second', workspaceReadOnly: false,
+    })
+  })
 })
 
 describe('useRightDock: persisted UI state', () => {

@@ -500,16 +500,17 @@ describe('WorkspaceActionsMenu', () => {
     expect(screen.queryByRole('dialog', { name: '工作区' })).not.toBeInTheDocument()
   })
 
-  it('unmounts nested menus when leaving the conversation', async () => {
-    const props = { workdir: '/repo', projectName: 'Repo', dockOpen: false, inlineAllowed: false, lang: 'zh' as const }
+  it.each([false, true])('unmounts nested menus when leaving the conversation (inlineAllowed=%s)', async (inlineAllowed) => {
+    const props = { workdir: '/repo', projectName: 'Repo', dockOpen: false, inlineAllowed, lang: 'zh' as const }
     const view = render(<WorkspaceActionsMenu {...props} conversationId="first" />)
-    fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
+    if (!inlineAllowed) fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
     await screen.findByRole('button', { name: '用 VS Code 打开' })
     fireEvent.click(screen.getByRole('button', { name: '选择打开方式' }))
     expect(screen.getByRole('menu')).toBeInTheDocument()
     view.rerender(<WorkspaceActionsMenu {...props} conversationId="second" />)
     expect(screen.queryByRole('menu')).not.toBeInTheDocument()
     expect(screen.queryByRole('dialog', { name: '工作区' })).not.toBeInTheDocument()
+    if (inlineAllowed) expect(screen.getByRole('complementary', { name: '工作区' })).toBeInTheDocument()
   })
 
   it('remembers the last manual toggle across projects, new chats and remounts', () => {

@@ -2424,7 +2424,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   // ---------- Right Dock ----------
   const dock = useRightDock({
     conversationId: currentConversation?.id ?? null,
-    projectId: selectedProject?.id ?? null,
+    projectId: currentConversation ? conversationProject?.id ?? null : selectedProject?.id ?? null,
     agentRuntimeKind: activeAgentRuntime.kind,
     worktreePath: currentConversation?.worktree?.path,
   })
@@ -2675,7 +2675,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       busy={savingSelection || isCurrentConversationBusy() || streamCoarse.streaming || streamCoarse.streamFrozen || streamCoarse.cancelling}
       onOpenPopout={(conversationId) => { void handleOpenConversationPopout(conversationId) }}
       onToggleDock={handleToggleDock}
-      workdir={dockWorkdir}
+      workdir={dock.workspaceWorkdir}
+      workspaceReadOnly={dock.workspaceReadOnly}
       projectName={selectedProject?.name || conversationProject?.name || null}
       onOpenGitPanel={handleOpenDockGit}
       onOpenTasks={handleOpenDockTasks}
@@ -2722,7 +2723,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     handleRuntimeChange,
     handleThinkingLevelChange,
     handleToggleDock,
-    dockWorkdir,
+    dock.workspaceWorkdir,
+    dock.workspaceReadOnly,
     handleOpenDockGit,
     handleOpenDockTasks,
     handleSidebarSelectConversation,
