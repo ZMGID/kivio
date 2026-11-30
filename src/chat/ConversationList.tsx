@@ -1,7 +1,21 @@
-import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Archive, Check, Clock, GitBranch, Layers, Moon, Pin } from 'lucide-react'
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import {
+  Archive,
+  Check,
+  Clock,
+  GitBranch,
+  GitFork,
+  GitMerge,
+  GitPullRequest,
+  GitPullRequestClosed,
+  GitPullRequestDraft,
+  Layers,
+  Moon,
+  Pin,
+} from 'lucide-react'
 import type { ChatProject, ChatSet, ConversationListItem } from './types'
 import { i18n, type I18n, type Lang } from '../components/i18n'
+import { AgentIcon } from '../components/AgentIcon'
 import { chatApi, normalizeAgentRuntime } from './api'
 import {
   displayConversationTitle,
@@ -16,8 +30,57 @@ import {
 } from './ConversationContextMenu'
 import { formatRelativeTime } from './sessionLibrary/format'
 import { useGitBadge } from './dock/useGitBadge'
+import {
+  findCachedPullRequestForBranch,
+  getPullRequestCacheVersion,
+  subscribePullRequestCache,
+  warmPullRequests,
+} from './dock/pullRequestCache'
 import { ProjectIcon } from './ProjectIcon'
 import type { ConversationRunMark } from './hooks/useConversationRunMarks'
+import type { ConversationWaitKind } from './runInteractionInbox'
+import type { PullRequestItem, PullRequestState } from '../api/dockContracts'
+
+const PR_STATE_GLYPH: Record<PullRequestState, { icon: typeof GitPullRequest; className: string }> = {
+  open: { icon: GitPullRequest, className: 'text-success' },
+  draft: { icon: GitPullRequestDraft, className: 'text-neutral-400 dark:text-neutral-500' },
+  merged: { icon: GitMerge, className: 'text-violet-600 dark:text-violet-400' },
+  closed: { icon: GitPullRequestClosed, className: 'text-danger' },
+}
+
+const EXTERNAL_AGENT_LABELS: Record<string, string> = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  opencode: 'OpenCode',
+  gemini: 'Gemini CLI',
+  kimi: 'Kimi CLI',
+  pi: 'Pi',
+  hermes: 'Hermes',
+  grok: 'Grok',
+  dsh: 'dsh',
+  antigravity: 'Antigravity',
+}
+
+function externalAgentDisplayName(agentId: string): string {
+  return EXTERNAL_AGENT_LABELS[agentId] ?? agentId
+}
+
+function prStateLabel(state: PullRequestState, t: I18n): string {
+  return {
+    open: t.prStateOpen,
+    draft: t.prStateDraft,
+    merged: t.prStateMerged,
+    closed: t.prStateClosed,
+  }[state]
+}
+
+function waitingKindLabel(kind: ConversationWaitKind, t: I18n): string {
+  return kind === 'approval'
+    ? t.chatWaitingApproval
+    : kind === 'consent'
+      ? t.chatWaitingConsent
+      : t.chatWaitingInput
+}
 
 function ProjectBranch({ workdir }: { workdir: string }) {
   const { state } = useGitBadge(workdir)
@@ -77,6 +140,7 @@ interface ConversationListProps {
   conversations: ConversationListItem[]
   currentConversationId?: string
   generatingConversationIds?: ReadonlySet<string>
+  waitingConversations?: ReadonlyMap<string, ConversationWaitKind>
   titleGeneratingConversationIds?: ReadonlySet<string>
   conversationRunMarks?: ReadonlyMap<string, ConversationRunMark>
   scheduledTaskNamesByConversation?: ReadonlyMap<string, string[]>
@@ -118,6 +182,7 @@ export const ConversationList = memo(function ConversationList({
   conversations,
   currentConversationId,
   generatingConversationIds = new Set(),
+  waitingConversations,
   titleGeneratingConversationIds = new Set(),
   conversationRunMarks,
   scheduledTaskNamesByConversation,
@@ -155,6 +220,29 @@ export const ConversationList = memo(function ConversationList({
   const exitTimersRef = useRef<Map<string, number>>(new Map())
   const [exitingIds, setExitingIds] = useState<ReadonlySet<string>>(() => new Set())
   const [snoozeClock, setSnoozeClock] = useState(Date.now)
+  // 订阅共享 PR 缓存；侧栏不按行发起 gh 轮询，仅对有独立 worktree 的唯一仓库后台低频预热。
+  useSyncExternalStore(
+    subscribePullRequestCache,
+    getPullRequestCacheVersion,
+    getPullRequestCacheVersion,
+  )
+  const warmWorkdirsKey = useMemo(() => {
+    const dirs = new Set<string>()
+    for (const item of conversations) {
+      const wtPath = item.worktree?.path?.trim()
+      if (wtPath && item.worktree?.branch?.trim()) {
+        const projectId = item.project_id ?? item.projectId
+        const project = projects.find((p) => (projectId ? p.id === projectId : p.name === item.folder))
+        dirs.add((project?.root_path ?? project?.rootPath)?.trim() || wtPath)
+      }
+    }
+    return [...dirs].sort().join('\n')
+  }, [conversations, projects])
+  useEffect(() => {
+    if (!warmWorkdirsKey) return
+    for (const dir of warmWorkdirsKey.split('\n')) warmPullRequests(dir)
+  }, [warmWorkdirsKey])
+
   useEffect(() => {
     const now = Date.now()
     let next = Infinity
@@ -311,8 +399,13 @@ export const ConversationList = memo(function ConversationList({
       >
         {displayedConversations.map((conv, index) => {
           const active = currentConversationId === conv.id
-          const isGenerating = generatingConversationIds.has(conv.id)
-          const runMark = isGenerating ? undefined : conversationRunMarks?.get(conv.id) ?? (conv.triage?.unread && !active ? 'unread' : undefined)
+          const waitingKind = waitingConversations?.get(conv.id)
+          const waitLabel = waitingKind ? waitingKindLabel(waitingKind, t) : undefined
+          const isWaiting = Boolean(waitingKind)
+          const isGenerating = !isWaiting && generatingConversationIds.has(conv.id)
+          const runMark = isWaiting || isGenerating
+            ? undefined
+            : conversationRunMarks?.get(conv.id) ?? (conv.triage?.unread && !active ? 'unread' : undefined)
           const snoozedUntil = conv.triage?.snoozed_until
           const snoozed = snoozedUntil && snoozedUntil > Date.now()
           const triageLabel = snoozed
@@ -328,21 +421,34 @@ export const ConversationList = memo(function ConversationList({
           const setId = conv.set_id ?? conv.setId
           const ownerSet = setId ? sets.find(item => item.id === setId) : undefined
           const projectId = conv.project_id ?? conv.projectId
-          const project = !setId && folderLabel
-            ? projects.find(item => projectId ? item.id === projectId : item.name === conv.folder)
+          const project = !setId
+            ? projects.find(item => projectId ? item.id === projectId : Boolean(conv.folder && item.name === conv.folder))
             : undefined
-          const folderGlyph = folderLabel
+          const folderGlyph = cardLayout && folderLabel
             ? setId
-              ? <Layers size={cardLayout ? 14 : 13} className="shrink-0" style={ownerSet?.color ? { color: ownerSet.color } : undefined} aria-hidden="true" />
+              ? <Layers size={14} className="shrink-0" style={ownerSet?.color ? { color: ownerSet.color } : undefined} aria-hidden="true" />
               : <ProjectIcon workdir={project ? project.root_path ?? project.rootPath : undefined} color={project?.color} name={project?.name ?? folderLabel} />
             : null
           const projectWorkdir = project ? project.root_path ?? project.rootPath : undefined
+          const worktreeBranch = conv.worktree?.branch?.trim() || ''
+          const prItem: PullRequestItem | null = worktreeBranch
+            ? findCachedPullRequestForBranch([conv.worktree?.path, projectWorkdir], worktreeBranch)
+            : null
+          const prTooltip = prItem
+            ? `PR #${prItem.number} · ${prStateLabel(prItem.state, t)}${prItem.checks === 'failure' ? ` · ${t.prChecksFailure}` : ''}`
+            : ''
+          const runtime = normalizeAgentRuntime(conv)
+          const externalAgentId = runtime.kind === 'external' ? runtime.externalAgentId || null : null
+          const externalAgentLabel = externalAgentId ? externalAgentDisplayName(externalAgentId) : ''
           const scheduledTaskNames = scheduledTaskNamesByConversation?.get(conv.id)
           const scheduledTasksTitle = scheduledTaskNames
             ? t.chatConversationScheduledTasks + scheduledTaskNames.join(lang === 'zh' ? '、' : ', ')
             : ''
-          // 分支对话：把「（分支）」后缀从可截断的标题里拆出，做成不缩的固定标签，
-          // 避免侧栏窄宽时被省略号吃掉（forked_from 字段判定，不依赖标题文字）。
+          // 左槽优先级：PR 状态 > 定时任务 > 普通运行点；PR 与定时同时存在时，定时时钟顺移至右槽。
+          const leadUsesPr = Boolean(prItem)
+          const leadUsesClock = !leadUsesPr && Boolean(scheduledTasksTitle)
+          const clockSpilledToTrailing = leadUsesPr && Boolean(scheduledTasksTitle)
+          // 分支对话：把「（分支）」后缀从可截断的标题里拆出，改成轻量图标，避免与 Git 分支混淆。
           const isFork = Boolean(conv.forked_from ?? conv.forkedFrom)
           const listedTitle = displayConversationTitle(conv.title, conv.preview)
           const displayTitle =
@@ -361,7 +467,11 @@ export const ConversationList = memo(function ConversationList({
             isGenerating || isTitleGenerating
               ? t.chatTitleGenerating.replace('{title}', fullTitle)
               : fullTitle,
+            waitLabel,
+            externalAgentLabel,
             !cardLayout ? folderLabel : '',
+            worktreeBranch ? `${t.chatWorktreeBranch}${worktreeBranch}` : '',
+            prTooltip,
             runMarkLabel,
             triageLabel,
             scheduledTasksTitle,
@@ -423,6 +533,25 @@ export const ConversationList = memo(function ConversationList({
             )
           }
 
+          const leadStatusLabel = isWaiting
+            ? waitLabel
+            : isGenerating
+              ? t.chatGenerating
+              : undefined
+          const prMeta = prItem ? PR_STATE_GLYPH[prItem.state] : null
+          const PrIcon = prMeta?.icon
+          // 外框固定 18×18，内图标始终取偶数像素（10 / 14），保证与 SVG 圆环严格同心不偏半像素。
+          const leadIconSize = isWaiting || isGenerating ? 10 : 14
+          const leadCornerTone = isWaiting
+            ? 'waiting'
+            : runMark === 'unread'
+              ? 'unread'
+              : runMark === 'failed'
+                ? 'failed'
+                : leadUsesPr && prItem?.state === 'open' && prItem.checks === 'failure'
+                  ? 'ci-fail'
+                  : undefined
+
           return (
           <Fragment key={conv.id}>
           {groupMarker}
@@ -450,27 +579,64 @@ export const ConversationList = memo(function ConversationList({
                   isDragging ? 'is-dragging ' : ''
                 }${active ? 'is-active' : ''}`}
               >
-              <span className={`pointer-events-none absolute left-2.5 flex h-5 w-3.5 items-center justify-center ${cardLayout ? 'top-2' : 'top-1/2 -translate-y-1/2'}`}>
-                <span
-                  className="kv-run-mark"
-                  data-running={isGenerating ? '' : undefined}
-                  data-mark={runMark}
-                  aria-hidden={!isGenerating || undefined}
-                  aria-label={isGenerating ? t.chatGenerating : undefined}
-                  role={isGenerating ? 'status' : undefined}
-                >
-                  {/* 点阵只在运行时挂载：空闲行不多出 9 个节点，挂载即触发绽开动画 */}
-                  {isGenerating && (
-                    <span className="kv-run-mark-ring" aria-hidden="true">
-                      <i /><i /><i /><i /><i /><i /><i /><i /><i />
-                    </span>
-                  )}
-                </span>
+              <span className={`pointer-events-none absolute left-2 flex h-5 w-[18px] items-center justify-center ${cardLayout ? 'top-2' : 'top-1/2 -translate-y-1/2'}`}>
+                {leadUsesPr || leadUsesClock ? (
+                  <span
+                    className="kv-lead-icon"
+                    data-running={isGenerating ? '' : undefined}
+                    data-waiting={isWaiting ? '' : undefined}
+                    aria-label={leadStatusLabel ?? (leadUsesPr ? prTooltip : scheduledTasksTitle)}
+                    role={isWaiting || isGenerating ? 'status' : 'img'}
+                  >
+                    {isWaiting && (
+                      <svg className="kv-lead-wait-ring" viewBox="0 0 18 18" aria-hidden="true">
+                        <circle cx="9" cy="9" r="8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray="3.2 2.4" strokeLinecap="round" />
+                      </svg>
+                    )}
+                    {isGenerating && (
+                      <svg className="kv-lead-orbit-ring" viewBox="0 0 18 18" aria-hidden="true">
+                        <circle className="kv-lead-orbit-track" cx="9" cy="9" r="8" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                        <circle cx="9" cy="9" r="8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray="16 35" strokeLinecap="round" />
+                      </svg>
+                    )}
+                    {leadUsesPr && PrIcon && prMeta ? (
+                      <PrIcon size={leadIconSize} strokeWidth={2.1} className={`kv-lead-glyph ${prMeta.className}`} aria-hidden="true" />
+                    ) : (
+                      <Clock size={leadIconSize} strokeWidth={1.95} className="kv-lead-glyph text-neutral-400 dark:text-neutral-500" aria-hidden="true" />
+                    )}
+                    {leadCornerTone && (
+                      <span className={`kv-lead-corner-dot is-${leadCornerTone}`} aria-hidden="true" />
+                    )}
+                  </span>
+                ) : (
+                  <span
+                    className="kv-run-mark"
+                    data-running={isGenerating ? '' : undefined}
+                    data-waiting={isWaiting ? '' : undefined}
+                    data-mark={runMark}
+                    aria-hidden={!(isGenerating || isWaiting) || undefined}
+                    aria-label={leadStatusLabel}
+                    role={isGenerating || isWaiting ? 'status' : undefined}
+                  >
+                    {/* 点阵只在运行时挂载：空闲行不多出 9 个节点，挂载即触发绽开动画 */}
+                    {isGenerating && (
+                      <span className="kv-run-mark-ring" aria-hidden="true">
+                        <i /><i /><i /><i /><i /><i /><i /><i /><i />
+                      </span>
+                    )}
+                    {isWaiting && (
+                      <span className="kv-wait-mark" aria-hidden="true">
+                        <span className="kv-wait-halo" />
+                        <span className="kv-wait-core" />
+                      </span>
+                    )}
+                  </span>
+                )}
               </span>
               <button
                 type="button"
                 aria-label={cardLayout ? visibleTitle : undefined}
-                aria-description={runMarkLabel}
+                aria-description={waitLabel ?? runMarkLabel}
                 onClick={() => onSelectConversation(conv.id, conv)}
                 onDoubleClick={(e) => {
                   e.preventDefault()
@@ -481,21 +647,21 @@ export const ConversationList = memo(function ConversationList({
                   cardLayout
                     ? 'pl-8 pr-2.5 py-2 text-[13px] leading-5'
                     : compact
-                    ? 'pl-8 h-7 pr-2 text-[13px] leading-5'
-                    : 'pl-8 pr-3 py-2 text-[13px]'
+                    ? 'pl-8 h-7 pr-1.5 text-[13px] leading-5'
+                    : 'pl-8 pr-2.5 py-2 text-[13px]'
                 }`}
                 onMouseEnter={showRowTooltip}
                 onFocus={showRowTooltip}
               >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  {/* 模型标题替换乐观截断标题时打字机逐字打出；生成中的临时标题置灰 */}
+                <span className="flex min-w-0 items-center gap-1">
+                  {/* 边缘渐隐替代省略号；模型标题替换时打字机逐字打出，悬停平滑滚动看全文。 */}
                   <span
                     className="kv-conv-title-window min-w-0 flex-1 overflow-hidden"
                     onAnimationStart={setTitleScrollDuration}
                   >
                     <SwapTitle
                       text={visibleTitle}
-                      className={`kv-conv-title-text block w-max max-w-full truncate${
+                      className={`kv-conv-title-text block w-max whitespace-nowrap pr-3${
                         isTitleGenerating
                         || (isGenerating && isProvisionalTitle(displayTitle, conv.preview))
                           ? ' kv-title-provisional'
@@ -505,22 +671,34 @@ export const ConversationList = memo(function ConversationList({
                   </span>
                   {isFork && (
                     <span
-                      className="shrink-0 text-[11px] font-normal text-neutral-400 dark:text-neutral-500"
+                      className="flex shrink-0 text-neutral-400 dark:text-neutral-500"
                       title={t.chatForkedFromOther}
                     >
-                      {t.chatForkSuffix}
+                      <GitFork size={11.5} strokeWidth={1.9} aria-hidden="true" />
                     </span>
                   )}
                 </span>
                 {cardLayout && (
-                  <span className={`mt-0.5 flex h-5 min-w-0 items-center gap-1.5 text-[11px] font-normal text-neutral-500 ${scheduledTasksTitle ? 'pr-16' : 'pr-12'}`}>
+                  <span className={`mt-0.5 flex h-5 min-w-0 items-center gap-1.5 text-[11px] font-normal text-neutral-500 ${waitLabel ? 'pr-20' : clockSpilledToTrailing || externalAgentId ? 'pr-16' : 'pr-12'}`}>
                     {folderLabel && <>
                       {folderGlyph}
                       <span className="min-w-0 flex-1 truncate" title={folderLabel}>
                         {folderLabel}
                       </span>
-                      {projectWorkdir && <ProjectBranch workdir={projectWorkdir} />}
                     </>}
+                    {worktreeBranch ? (
+                      <span className="ml-auto flex min-w-0 max-w-[50%] items-center gap-1" title={worktreeBranch}>
+                        <GitBranch size={11} className="shrink-0" aria-hidden="true" />
+                        <span className="min-w-0 truncate text-left" dir="rtl"><bdi dir="ltr">{worktreeBranch}</bdi></span>
+                      </span>
+                    ) : (
+                      projectWorkdir && <ProjectBranch workdir={projectWorkdir} />
+                    )}
+                    {prItem && prMeta && (
+                      <span className={`shrink-0 font-medium ${prMeta.className}`} title={prTooltip}>
+                        #{prItem.number}
+                      </span>
+                    )}
                   </span>
                 )}
                 {showAssistantName && (conv.assistant_name ?? conv.assistantName) && (
@@ -529,22 +707,32 @@ export const ConversationList = memo(function ConversationList({
                   </span>
                 )}
               </button>
-              {/* 行尾只放状态：[钉][定时][所属集/项目]，没有就不占位；时间与归属名称在行提示里。
+              {/* 行尾状态（优化版 2 + 细节 B）：[临时等待微标][worktree 分支标][钉][triage][溢出时钟][本地 CLI 图标]。
                   悬停或键盘焦点时整体换成置顶 + 归档（槽宽由 CSS 撑开）。 */}
               <div
                 className={`kv-conv-trailing ${cardLayout ? 'absolute right-1.5 bottom-[7px]' : 'relative mr-1.5'} flex h-[22px] shrink-0 items-center justify-end`}
                 data-pinned={conv.pinned ? '' : undefined}
               >
                 <span className={`kv-conv-meta pointer-events-none flex items-center gap-1.5 pr-0.5 ${cardLayout ? 'text-neutral-500' : 'text-neutral-400 dark:text-neutral-500'}`}>
+                  {waitLabel && (
+                    <span className="kv-conv-wait-pill">{waitLabel}</span>
+                  )}
+                  {!cardLayout && worktreeBranch && (
+                    <span className="flex shrink-0" aria-label={`${t.chatWorktreeBranch}${worktreeBranch}`}>
+                      <GitBranch size={12} strokeWidth={2} aria-hidden="true" />
+                    </span>
+                  )}
                   {conv.pinned && !groupPinned && <Pin size={12} strokeWidth={2} className="shrink-0" aria-hidden="true" />}
                   {triageLabel && (snoozed
                     ? <Moon size={12} aria-label={triageLabel} />
                     : <Check size={12} aria-label={triageLabel} />)}
-                  {scheduledTasksTitle && (
-                    <Clock size={13} strokeWidth={1.75} className="shrink-0" aria-label={scheduledTasksTitle} />
+                  {clockSpilledToTrailing && (
+                    <Clock size={12.5} strokeWidth={1.85} className="shrink-0" aria-label={scheduledTasksTitle} />
                   )}
-                  {!cardLayout && folderGlyph && (
-                    <span className="flex opacity-80" aria-label={folderLabel}>{folderGlyph}</span>
+                  {externalAgentId && (
+                    <span className="kv-conv-cli-icon flex shrink-0" aria-label={externalAgentLabel}>
+                      <AgentIcon id={externalAgentId} size={13} />
+                    </span>
                   )}
                 </span>
                 <div className="kv-conv-actions absolute inset-y-0 right-0 flex items-center gap-0.5">

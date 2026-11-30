@@ -10,6 +10,7 @@ import { HighlightText } from './searchHighlight'
 import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, PluginIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
 import { ConversationList } from './ConversationList'
 import type { ConversationRunMark } from './hooks/useConversationRunMarks'
+import type { ConversationWaitKind } from './runInteractionInbox'
 import { useScheduledTasks } from './scheduledTasks/useScheduledTasks'
 import { ChatSectionMenu } from './ChatSectionMenu'
 import { ProjectContextMenu } from './ProjectContextMenu'
@@ -187,6 +188,7 @@ export interface SidebarProps {
   lang: Lang
   currentConversationId?: string
   generatingConversationIds?: ReadonlySet<string>
+  waitingConversations?: ReadonlyMap<string, ConversationWaitKind>
   conversationRunMarks?: ReadonlyMap<string, ConversationRunMark>
   optimisticConversations?: ConversationListItem[]
   /**
@@ -647,6 +649,7 @@ export const Sidebar = memo(function Sidebar({
   lang,
   currentConversationId,
   generatingConversationIds = new Set(),
+  waitingConversations,
   conversationRunMarks,
   optimisticConversations = [],
   openConversation = null,
@@ -1890,6 +1893,7 @@ export const Sidebar = memo(function Sidebar({
                           reorder={conversationReorderFor(project.id)}
                           currentConversationId={sidebarConversationId}
                           generatingConversationIds={generatingConversationIds}
+                          waitingConversations={waitingConversations}
                           titleGeneratingConversationIds={titleGeneratingIds}
                           conversationRunMarks={conversationRunMarks}
                           scheduledTaskNamesByConversation={scheduledTaskNamesByConversation}
@@ -2043,6 +2047,7 @@ export const Sidebar = memo(function Sidebar({
                               reorder={conversationReorderFor(set.id)}
                               currentConversationId={sidebarConversationId}
                               generatingConversationIds={generatingConversationIds}
+                              waitingConversations={waitingConversations}
                               titleGeneratingConversationIds={titleGeneratingIds}
                               conversationRunMarks={conversationRunMarks}
                               scheduledTaskNamesByConversation={scheduledTaskNamesByConversation}
@@ -2115,6 +2120,7 @@ export const Sidebar = memo(function Sidebar({
                       cardLayout={flatView}
                       currentConversationId={sidebarConversationId}
                       generatingConversationIds={generatingConversationIds}
+                      waitingConversations={waitingConversations}
                       titleGeneratingConversationIds={titleGeneratingIds}
                       conversationRunMarks={conversationRunMarks}
                       scheduledTaskNamesByConversation={scheduledTaskNamesByConversation}

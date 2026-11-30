@@ -45,6 +45,7 @@ function snapshot(overrides: Partial<RunInteractionSnapshot> = {}): RunInteracti
     userPrompt: null,
     userPromptDraft: null,
     pendingToolConversationIds: [],
+    waitingConversations: new Map(),
     ...overrides,
   }
 }

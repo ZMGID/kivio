@@ -40,6 +40,11 @@ export function optimisticConversationListItem(
       conversation.assistant_snapshot?.name
       ?? conversation.assistantSnapshot?.name
       ?? null,
+    agent_runtime: conversation.agent_runtime ?? conversation.agentRuntime,
+    agentRuntime: conversation.agent_runtime ?? conversation.agentRuntime,
+    forked_from: conversation.forked_from ?? conversation.forkedFrom ?? null,
+    forkedFrom: conversation.forked_from ?? conversation.forkedFrom ?? null,
+    worktree: conversation.worktree ?? null,
   }
 }
 

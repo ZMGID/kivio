@@ -3020,6 +3020,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           lang={uiLang}
           currentConversationId={currentConversation?.id}
           generatingConversationIds={generatingConversationIds}
+          waitingConversations={interactionSnapshot.waitingConversations}
           conversationRunMarks={conversationRunMarks}
           optimisticConversations={optimisticSidebarConversations}
           openConversation={openSidebarConversation}

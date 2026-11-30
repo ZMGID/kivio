@@ -1,6 +1,7 @@
 // 拉取请求列表缓存：键为「工作目录 + 状态」。负责内存缓存、本地持久化（重启后先显示上次列表）、
 // 同键并发请求合并，以及在没有该状态缓存时由其他状态的缓存拼出占位列表。
 import { dockApi } from './api'
+import { isTauriRuntime } from '../utils'
 import type { PullRequestItem, PullRequestList, PullRequestStateFilter } from '../../api/dockContracts'
 
 export type CachedList = { data: PullRequestList; at: number }
@@ -8,10 +9,28 @@ export type CachedList = { data: PullRequestList; at: number }
 const STORAGE_KEY = 'kivio-dock-pr-cache-v1'
 /** 持久化的键数上限（按最近写入保留）。每键约 30 条 PR，体积在几十 KB 内。 */
 const MAX_KEYS = 12
+const SIDEBAR_WARM_STALE_MS = 5 * 60_000
 export const PR_STATES: PullRequestStateFilter[] = ['open', 'merged', 'closed', 'all']
 
 let memory: Map<string, CachedList> | null = null
 const inflight = new Map<string, Promise<PullRequestList>>()
+const warmAttemptedAt = new Map<string, number>()
+const listeners = new Set<() => void>()
+let cacheVersion = 0
+
+function notifyCacheListeners() {
+  cacheVersion += 1
+  for (const listener of listeners) listener()
+}
+
+export function subscribePullRequestCache(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
+export function getPullRequestCacheVersion(): number {
+  return cacheVersion
+}
 
 export function cacheKey(workdir: string, state: PullRequestStateFilter) {
   return `${workdir}\n${state}`
@@ -52,6 +71,40 @@ export function readCache(key: string): CachedList | undefined {
 export function writeCache(key: string, data: PullRequestList, at = Date.now()) {
   store().set(key, { data, at })
   persist()
+  notifyCacheListeners()
+}
+
+/** 侧栏后台低频预热 PR 缓存：仅在 Tauri 运行时、无新鲜缓存且未在冷却期时触发，不阻塞渲染。 */
+export function warmPullRequests(workdir: string) {
+  if (!workdir || !isTauriRuntime()) return
+  const now = Date.now()
+  const lastAttempt = warmAttemptedAt.get(workdir) ?? 0
+  if (now - lastAttempt < SIDEBAR_WARM_STALE_MS) return
+  const cached = readCache(cacheKey(workdir, 'open'))
+  if (cached && now - cached.at < SIDEBAR_WARM_STALE_MS) return
+  warmAttemptedAt.set(workdir, now)
+  void fetchFirstPage(workdir, 'open').catch(() => {})
+}
+
+/** 从已缓存的 PR 列表中按分支名查找对应 PR（优先 open/draft，其次 merged/closed）。 */
+export function findCachedPullRequestForBranch(
+  workdirs: readonly (string | null | undefined)[],
+  branch: string | null | undefined,
+): PullRequestItem | null {
+  const target = branch?.trim()
+  if (!target) return null
+  const uniqueDirs = [...new Set(workdirs.filter((dir): dir is string => Boolean(dir?.trim())))]
+  if (uniqueDirs.length === 0) return null
+  for (const state of PR_STATES) {
+    for (const dir of uniqueDirs) {
+      const data = readCache(cacheKey(dir, state))?.data
+      if (!data || data.status !== 'ready') continue
+      if (data.current?.headRef === target) return data.current
+      const hit = data.items.find((item) => item.headRef === target)
+      if (hit) return hit
+    }
+  }
+  return null
 }
 
 /** 请求第一页；同一键已有请求在途时复用它，结果写入缓存。 */
@@ -105,10 +158,13 @@ export function placeholderList(workdir: string, state: PullRequestStateFilter):
 export function resetPullRequestCache({ keepStorage = false } = {}) {
   memory = null
   inflight.clear()
-  if (keepStorage) return
-  try {
-    window.localStorage?.removeItem(STORAGE_KEY)
-  } catch {
-    // ignore
+  warmAttemptedAt.clear()
+  if (!keepStorage) {
+    try {
+      window.localStorage?.removeItem(STORAGE_KEY)
+    } catch {
+      // ignore
+    }
   }
+  notifyCacheListeners()
 }

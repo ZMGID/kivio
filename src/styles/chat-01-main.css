@@ -1434,11 +1434,122 @@ button.chat-composer-status-item:hover {
 .kv-run-mark[data-mark='failed']::before {
   background: var(--danger);
 }
-.kv-conv-row .kv-run-mark[data-running]::before {
+.kv-conv-row .kv-run-mark[data-running]::before,
+.kv-conv-row .kv-run-mark[data-waiting]::before {
   opacity: 0;
   transform: scale(0);
   transition-duration: var(--kv-dur-fast);
   transition-timing-function: var(--kv-ease-in);
+}
+
+/* 普通对话等待人工确认/回复：琥珀色柔和呼吸点（区别于蓝色旋转点阵）。 */
+.kv-wait-mark {
+  position: absolute;
+  inset: -2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.kv-wait-halo {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--color-amber-500) 32%, transparent);
+  animation: kv-wait-breathe 2s ease-in-out infinite;
+}
+.kv-wait-core {
+  position: relative;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-amber-500);
+}
+.dark .kv-wait-core {
+  background: var(--color-amber-400);
+}
+@keyframes kv-wait-breathe {
+  0%, 100% { transform: scale(0.82); opacity: 0.35; }
+  50% { transform: scale(1.22); opacity: 0.85; }
+}
+
+/* 左槽融合图标（PR / 定时时钟 + 运行旋转环 / 等待琥珀虚线环 / 未读与失败角标）。
+   外环与内图标均以绝对定位 inset:0 + margin:auto 落在 18×18 几何中心 (9, 9)，避免非整数 DPI 下偏移。 */
+.kv-lead-icon {
+  position: relative;
+  display: block;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+.kv-lead-glyph {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  display: block;
+}
+.kv-lead-orbit-ring {
+  position: absolute;
+  inset: 0;
+  width: 18px;
+  height: 18px;
+  display: block;
+  color: var(--accent);
+  transform-origin: center;
+  animation: kv-lead-spin 0.9s linear infinite;
+}
+.kv-lead-orbit-track {
+  opacity: 0.2;
+}
+.kv-lead-wait-ring {
+  position: absolute;
+  inset: 0;
+  width: 18px;
+  height: 18px;
+  display: block;
+  color: var(--color-amber-500);
+  transform-origin: center;
+  animation: kv-lead-wait-pulse 2.2s ease-in-out infinite;
+}
+.dark .kv-lead-wait-ring {
+  color: var(--color-amber-400);
+}
+@keyframes kv-lead-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes kv-lead-wait-pulse {
+  0%, 100% { opacity: 0.45; transform: scale(0.95); }
+  50% { opacity: 1; transform: scale(1.03); }
+}
+.kv-lead-corner-dot {
+  position: absolute;
+  right: -0.5px;
+  bottom: -0.5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1.5px solid var(--kv-row-bg, var(--theme-surface-soft));
+}
+.kv-lead-corner-dot.is-unread {
+  background: var(--color-blue-500);
+}
+.kv-lead-corner-dot.is-failed {
+  background: var(--danger);
+}
+.kv-lead-corner-dot.is-ci-fail {
+  width: 5px;
+  height: 5px;
+  background: var(--danger);
+}
+.kv-lead-corner-dot.is-waiting {
+  background: var(--color-amber-500);
+  animation: kv-lead-dot-amber 1.8s ease-in-out infinite;
+}
+.dark .kv-lead-corner-dot.is-waiting {
+  background: var(--color-amber-400);
+}
+@keyframes kv-lead-dot-amber {
+  0%, 100% { transform: scale(0.9); opacity: 0.8; }
+  50% { transform: scale(1.14); opacity: 1; }
 }
 
 .kv-run-mark-ring {
@@ -1495,7 +1606,11 @@ button.chat-composer-status-item:hover {
   }
   .kv-run-mark-ring,
   .kv-run-mark-ring > i,
-  .kv-run-mark-ring > i:nth-child(9) {
+  .kv-run-mark-ring > i:nth-child(9),
+  .kv-wait-halo,
+  .kv-lead-orbit-ring,
+  .kv-lead-wait-ring,
+  .kv-lead-corner-dot.is-waiting {
     animation: none;
   }
   .kv-run-mark-ring > i {
@@ -1506,15 +1621,18 @@ button.chat-composer-status-item:hover {
 /* 侧栏会话行：标题常规字重 + 次级文字色；悬停是很淡的洗色，选中更深一档并把标题加粗、
    提到主文字色——选中与悬停靠字重和文字色区分，不只靠底色深浅。 */
 .kv-conv-row {
+  --kv-row-bg: var(--theme-surface-soft);
   color: color-mix(in srgb, var(--text) 72%, var(--text-muted));
   transition: background-color var(--kv-dur-fast) var(--kv-ease-out),
     color var(--kv-dur-fast) var(--kv-ease-out);
 }
 .kv-conv-row:hover {
+  --kv-row-bg: color-mix(in srgb, var(--text) 4%, var(--theme-surface-soft));
   background-color: color-mix(in srgb, var(--text) 4%, transparent);
   color: var(--text);
 }
 .kv-conv-row.is-active {
+  --kv-row-bg: color-mix(in srgb, var(--text) 8%, var(--theme-surface-soft));
   background-color: color-mix(in srgb, var(--text) 8%, transparent);
   color: var(--text);
 }
@@ -1524,6 +1642,8 @@ button.chat-composer-status-item:hover {
 
 .kv-conv-title-window {
   container-type: inline-size;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
 }
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
   .kv-conv-row:hover:not(.is-dragging) .kv-conv-title-text:not(:has(.kv-title-caret)) {
@@ -1534,6 +1654,31 @@ button.chat-composer-status-item:hover {
   from, to { max-width: none; }
   from { transform: translateX(0); }
   to { transform: translateX(min(0px, calc(100cqi - 100%))); }
+}
+
+.kv-conv-wait-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5.5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-amber-500) 14%, transparent);
+  color: var(--color-amber-700);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  white-space: nowrap;
+}
+.dark .kv-conv-wait-pill {
+  background: color-mix(in srgb, var(--color-amber-400) 18%, transparent);
+  color: var(--color-amber-300);
+}
+.kv-conv-cli-icon {
+  opacity: 0.86;
+  transition: opacity var(--kv-dur-fast) var(--kv-ease-out);
+}
+.kv-conv-row:hover .kv-conv-cli-icon,
+.kv-conv-row.is-active .kv-conv-cli-icon {
+  opacity: 1;
 }
 
 /* 行尾交换槽：平时只显示状态标记（钉/定时/归属），悬停或键盘焦点时整体换成置顶 + 归档。

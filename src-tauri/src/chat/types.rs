@@ -1082,6 +1082,9 @@ pub struct ConversationListItem {
     /// 对话分支来源（方案 B）。旧索引缺字段正常反序列化。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkOrigin>,
+    /// 独立 worktree 工作目录与分支。旧索引缺字段正常反序列化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<ConversationWorktree>,
 }
 
 /// 侧栏全局搜索命中：在列表元数据上附带首个匹配位置，供高亮片段与跳转消息。
@@ -1370,6 +1373,7 @@ impl From<&Conversation> for ConversationListItem {
                 .map(|snapshot| snapshot.name.clone()),
             agent_runtime: conv.agent_runtime.clone(),
             forked_from: conv.forked_from.clone(),
+            worktree: conv.worktree.clone(),
         }
     }
 }

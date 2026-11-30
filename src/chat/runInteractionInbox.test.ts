@@ -44,6 +44,7 @@ describe('run interaction inbox', () => {
 
     expect(inbox.getSnapshot().toolConfirm?.toolCallId).toBe('first')
     expect(inbox.getSnapshot().pendingToolConversationIds).toEqual(['a', 'b'])
+    expect([...inbox.getSnapshot().waitingConversations.entries()]).toEqual([['a', 'approval'], ['b', 'approval']])
     inbox.observe({ kind: 'toolWithdrawn', conversationId: 'a', interactionId: 'first' })
     expect(inbox.getSnapshot().toolConfirm?.toolCallId).toBe('second')
     inbox.activate('b')
@@ -99,6 +100,17 @@ describe('run interaction inbox', () => {
     expect(inbox.getSnapshot().toolConfirm).toBeNull()
     expect(inbox.getSnapshot().sessionConsent).toBeNull()
     expect(inbox.getSnapshot().userPrompt?.toolCallId).toBe('user-b')
+    // Approval > consent > input per conversation, and unrelated activate preserves map reference
+    const beforeActivate = inbox.getSnapshot().waitingConversations
+    expect(beforeActivate.get('a')).toBe('approval')
+    expect(beforeActivate.get('b')).toBe('input')
+    inbox.activate('a')
+    expect(inbox.getSnapshot().waitingConversations).toBe(beforeActivate)
+    inbox.observe({ kind: 'toolWithdrawn', conversationId: 'a', interactionId: 'tool-a' })
+    expect(inbox.getSnapshot().waitingConversations.get('a')).toBe('consent')
+    inbox.observe({ kind: 'runTerminal', conversationId: 'a', runId: 'r1' })
+    expect(inbox.getSnapshot().waitingConversations.has('a')).toBe(false)
+    expect(inbox.getSnapshot().waitingConversations.get('b')).toBe('input')
   })
 
   it('clears stale same-run interactions only on the first start and fences late terminal events', () => {

@@ -716,6 +716,7 @@ export interface ConversationListItem {
   agentRuntime?: AgentRuntimeConfig
   forked_from?: ForkOrigin | null
   forkedFrom?: ForkOrigin | null
+  worktree?: ConversationWorktree | null
 }
 
 /** 全局搜索命中：列表项 + 首个匹配位置（后端 flatten 序列化）。 */

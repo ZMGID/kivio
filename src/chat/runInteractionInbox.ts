@@ -20,6 +20,8 @@ export type RunInteractionEvent =
   | { kind: 'runStarted' | 'runTerminal'; conversationId: string; runId: string }
   | { kind: 'drop'; conversationId: string }
 
+export type ConversationWaitKind = 'approval' | 'consent' | 'input'
+
 export interface RunInteractionSnapshot {
   activeConversationId: string | null
   toolConfirm: ChatToolConfirmPayload | null
@@ -31,6 +33,7 @@ export interface RunInteractionSnapshot {
   userPrompt: ChatUserPromptPayload | null
   userPromptDraft: AskUserDraftStorage | null
   pendingToolConversationIds: readonly string[]
+  waitingConversations: ReadonlyMap<string, ConversationWaitKind>
 }
 
 interface RunInteractionTransport {
@@ -88,11 +91,23 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
     userPrompt: null,
     userPromptDraft: null,
     pendingToolConversationIds: [],
+    waitingConversations: new Map(),
   }
 
   const hasTool = (prompt: ChatToolConfirmPayload) =>
     (tools.get(prompt.conversationId) ?? []).some((item) =>
       item.runId === prompt.runId && item.interactionId === prompt.interactionId)
+
+  const sameWaitingMap = (
+    left: ReadonlyMap<string, ConversationWaitKind>,
+    right: ReadonlyMap<string, ConversationWaitKind>,
+  ) => {
+    if (left.size !== right.size) return false
+    for (const [id, kind] of left) {
+      if (right.get(id) !== kind) return false
+    }
+    return true
+  }
 
   const publish = () => {
     const conversationId = activeConversationId
@@ -100,6 +115,19 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
     const consent = conversationId ? consents.get(conversationId) ?? null : null
     const user = conversationId ? users.get(conversationId)?.[0] ?? null : null
     const pendingToolConversationIds = [...tools.keys()].filter((id) => (tools.get(id)?.length ?? 0) > 0)
+    const computedWaiting = new Map<string, ConversationWaitKind>()
+    for (const [id, list] of users) {
+      if (list.length > 0) computedWaiting.set(id, 'input')
+    }
+    for (const id of consents.keys()) {
+      computedWaiting.set(id, 'consent')
+    }
+    for (const id of pendingToolConversationIds) {
+      computedWaiting.set(id, 'approval')
+    }
+    const waitingConversations = sameWaitingMap(snapshot.waitingConversations, computedWaiting)
+      ? snapshot.waitingConversations
+      : computedWaiting
     const next: RunInteractionSnapshot = {
       activeConversationId: conversationId,
       toolConfirm: tool,
@@ -111,6 +139,7 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
       userPrompt: user?.payload ?? null,
       userPromptDraft: user?.draft ?? null,
       pendingToolConversationIds,
+      waitingConversations,
     }
     if (
       snapshot.activeConversationId === next.activeConversationId
@@ -122,6 +151,7 @@ export function createRunInteractionInbox(transport: RunInteractionTransport) {
       && snapshot.sessionConsentError === next.sessionConsentError
       && snapshot.userPrompt === next.userPrompt
       && snapshot.userPromptDraft === next.userPromptDraft
+      && snapshot.waitingConversations === next.waitingConversations
       && snapshot.pendingToolConversationIds.length === next.pendingToolConversationIds.length
       && snapshot.pendingToolConversationIds.every((id, index) => id === next.pendingToolConversationIds[index])
     ) return
