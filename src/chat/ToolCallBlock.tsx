@@ -1353,7 +1353,7 @@ function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: 
   const actionIcon = toolGlyph(toolCall)
   if (!actionIcon && isKivioServerToolCall(toolCall)) {
     return <img src="/kivio-server.png" alt="" aria-hidden="true" width={14} height={14}
-      className={`shrink-0 object-contain${status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''}`} />
+      className={`shrink-0 scale-175 object-contain${status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''}`} />
   }
   if (!actionIcon && ['read', 'read_file', 'write', 'write_file', 'edit', 'edit_file'].includes(toolRawName(toolCall))) {
     return <FileIcon name={toolPathArgument(parsedArguments(toolCall))} size={14}
