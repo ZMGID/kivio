@@ -1955,6 +1955,346 @@ button.chat-composer-status-item:hover {
   color: var(--text-faint);
 }
 
+/* ===== 上下文容量弹层与触发圆环 ===== */
+.kv-context-trigger {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  place-items: center;
+  border-radius: 9999px;
+  color: var(--text-muted);
+  transition:
+    background-color var(--kv-dur-instant) var(--kv-ease-out),
+    transform var(--kv-dur-instant) var(--kv-ease-out);
+}
+
+.kv-context-trigger:hover {
+  background: var(--theme-surface-hover);
+}
+
+.kv-context-trigger[aria-expanded='true'] {
+  background: var(--theme-surface-active);
+}
+
+.kv-context-trigger:active {
+  transform: scale(0.96);
+}
+
+.kv-context-trigger:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--kv-focus-ring);
+}
+
+.kv-context-popover {
+  padding: 12px 14px 10px;
+  border-radius: 12px;
+}
+
+.kv-context-meter-track {
+  position: relative;
+  height: 6px;
+  flex-shrink: 0;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.kv-context-meter-fill {
+  display: flex;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 9999px;
+  transition:
+    width 500ms var(--kv-ease-out),
+    background-color var(--kv-dur-normal) var(--kv-ease-out);
+}
+
+.kv-context-meter-threshold {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  transform: translateX(-50%);
+  background: color-mix(in srgb, var(--text) 34%, transparent);
+  pointer-events: none;
+}
+
+.kv-context-card {
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--theme-surface-soft);
+  border: 1px solid color-mix(in srgb, var(--theme-surface-border) 70%, transparent);
+}
+
+.kv-context-footer {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--theme-surface-border);
+}
+
+.kv-context-managed-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--theme-surface-border) 80%, transparent);
+  background: var(--theme-surface-soft);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: default;
+}
+
+/* ===== 标题栏 CLI 账号与额度弹层 ===== */
+.kv-cli-account-popover {
+  padding: 0;
+  width: 316px;
+  max-width: calc(100vw - 24px);
+  max-height: min(74vh, 520px);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.7),
+    0 0 0 0.5px rgba(24, 24, 27, 0.05),
+    0 8px 20px -6px rgba(24, 24, 27, 0.14),
+    0 20px 44px -16px rgba(24, 24, 27, 0.22);
+}
+
+.dark .kv-cli-account-popover {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 0 0 0.5px rgba(255, 255, 255, 0.06),
+    0 10px 24px -6px rgba(0, 0, 0, 0.55),
+    0 24px 52px -18px rgba(0, 0, 0, 0.72);
+}
+
+.kv-cli-account-hero {
+  --hero-tint: var(--accent);
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 14px 12px;
+  background:
+    radial-gradient(120% 110% at 0% 0%, color-mix(in srgb, var(--hero-tint) 9%, transparent) 0%, transparent 68%),
+    linear-gradient(180deg, color-mix(in srgb, var(--theme-surface-soft) 55%, transparent) 0%, transparent 100%);
+}
+
+.kv-cli-account-hero[data-plan-tone="premium"] {
+  --hero-tint: #6630a3;
+}
+
+.kv-cli-account-hero[data-plan-tone="flagship"] {
+  --hero-tint: #8f3b43;
+}
+
+.kv-cli-account-hero[data-plan-tone="advanced"] {
+  --hero-tint: #23517b;
+}
+
+.kv-cli-account-hero[data-plan-tone="enterprise"],
+.kv-cli-account-hero[data-plan-tone="team"] {
+  --hero-tint: #17987e;
+}
+
+.kv-cli-account-avatar {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  place-items: center;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--theme-surface-border) 88%, transparent);
+  background: var(--theme-surface);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+.dark .kv-cli-account-avatar {
+  background: var(--theme-surface-soft);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.kv-cli-account-body {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  padding: 0 12px 12px;
+}
+
+.kv-cli-account-card {
+  border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--theme-surface-border) 78%, transparent);
+  background: var(--theme-surface-soft);
+  overflow: hidden;
+}
+
+.kv-cli-account-window {
+  --quota-tone: var(--accent);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+}
+
+.kv-cli-account-window + .kv-cli-account-window {
+  border-top: 1px solid color-mix(in srgb, var(--theme-surface-border) 68%, transparent);
+}
+
+.kv-cli-account-window[data-level="warning"] {
+  --quota-tone: var(--warning);
+}
+
+.kv-cli-account-window[data-level="critical"] {
+  --quota-tone: var(--danger);
+}
+
+.kv-cli-account-reading {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.kv-cli-account-window[data-level="warning"] .kv-cli-account-reading {
+  color: var(--warning);
+}
+
+.kv-cli-account-window[data-level="critical"] .kv-cli-account-reading {
+  color: var(--danger);
+}
+
+.kv-cli-account-track-wrap {
+  position: relative;
+  height: 7px;
+}
+
+.kv-cli-account-track {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.kv-cli-account-track[data-renews="true"] {
+  background-image: repeating-linear-gradient(
+    135deg,
+    transparent 0 4px,
+    color-mix(in srgb, var(--text-muted) 16%, transparent) 4px 5px
+  );
+}
+
+.kv-cli-account-fill {
+  height: 100%;
+  border-radius: 9999px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--quota-tone) 82%, var(--theme-surface)),
+    var(--quota-tone)
+  );
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  transition:
+    width 500ms var(--kv-ease-out),
+    background-color var(--kv-dur-normal) var(--kv-ease-out);
+}
+
+.kv-cli-account-pace {
+  position: absolute;
+  inset-block: -1.5px;
+  width: 2px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--text) 62%, transparent);
+  box-shadow: 0 0 0 1.5px var(--theme-surface-soft);
+  pointer-events: none;
+}
+
+.kv-cli-account-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--text-faint);
+}
+
+.kv-cli-account-extra-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+}
+
+.kv-cli-account-extra-row + .kv-cli-account-extra-row {
+  border-top: 1px solid color-mix(in srgb, var(--theme-surface-border) 68%, transparent);
+}
+
+.kv-cli-account-extra-icon {
+  display: grid;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  place-items: center;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--theme-surface));
+  color: var(--accent);
+}
+
+.kv-cli-account-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--warning) 28%, transparent);
+  background: color-mix(in srgb, var(--warning) 9%, var(--theme-surface));
+  color: var(--warning);
+  font-size: 11.5px;
+}
+
+.kv-cli-account-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px 9px;
+  border-top: 1px solid color-mix(in srgb, var(--theme-surface-border) 75%, transparent);
+  background: color-mix(in srgb, var(--theme-surface-soft) 52%, transparent);
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.kv-cli-account-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 9999px;
+  background: var(--success);
+}
+
+.kv-cli-account-dot[data-state="stale"] {
+  background: var(--warning);
+}
+
+.kv-cli-account-dot[data-state="loading"] {
+  background: var(--accent);
+}
+
 .chat-motion-soft-pulse {
   animation: chat-motion-soft-pulse 1.8s var(--kv-ease-inout) infinite;
 }

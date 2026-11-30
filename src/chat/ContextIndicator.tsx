@@ -1,12 +1,13 @@
 import { Button, IconButton } from '../components/Button'
-import { Archive, Eraser, RefreshCw, Square } from 'lucide-react'
+import { Archive, Eraser, RefreshCw, Square, Zap } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   autoCompactPercent,
   contextBreakdown,
-  CONTEXT_CRITICAL_PERCENT,
-  CONTEXT_WARNING_PERCENT,
+  contextToneColor,
+  contextUsageTone,
+  measuredContextWindowTokens,
   reportedContextTokens,
 } from './contextPanel'
 import { i18n, type I18n, type Lang } from '../components/i18n'
@@ -19,14 +20,20 @@ import type { ModelProvider } from '../api/tauri'
 import { resolveModelInfo } from '../data/modelMatching'
 import { useModelDatabase } from '../data/useModelDatabase'
 
-const PANEL_WIDTH = 280
+const PANEL_WIDTH = 296
 const PANEL_GAP = 8
 const VIEW_MARGIN = 8
 // 弹层尽量贴底栏，限制高度，少盖住上方对话消息。
-const PANEL_MAX_H = 360
-// 圆环：viewBox 20×20 里留 1.5px 描边半宽 + 1px 余量。
-const RING_RADIUS = 7.5
+const PANEL_MAX_H = 380
+// 圆环：viewBox 20×20 里留 1.15px 描边半宽 + 余量。
+const RING_RADIUS = 7.25
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
+const HIGH_CACHE_HIT_RATE = 0.7
+
+const PERCENT_FORMATTERS: Record<Lang, Intl.NumberFormat> = {
+  zh: new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 }),
+  en: new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 1 }),
+}
 
 const SEGMENT_LABELS: Record<string, keyof I18n> = {
   system_prompt: 'contextSegmentSystemPrompt',
@@ -57,19 +64,18 @@ interface ContextIndicatorProps {
   lang?: Lang
 }
 
+interface PopoverPos {
+  bottom?: number
+  top?: number
+  right: number
+  maxH: number
+  width: number
+  origin: 'bottom right' | 'top right'
+}
+
 function valueFrom<T>(snake: T | undefined, camel: T | undefined, fallback: T): T {
   return snake ?? camel ?? fallback
 }
-
-function statusColor(status: string, ratio: number | null): string {
-  if (status === 'stale') return '#A15C2F'
-  if (status === 'compressed') return '#3E8B60'
-  if (status === 'critical' || (ratio ?? 0) >= CONTEXT_CRITICAL_PERCENT / 100) return '#C24135'
-  if (status === 'warning' || (ratio ?? 0) >= CONTEXT_WARNING_PERCENT / 100) return '#B7791F'
-  return '#3E8B60'
-}
-
-
 
 function messageCountLabel(messageCount: number, compressedMessageCount: number, t: I18n): string {
   if (compressedMessageCount > 0) {
@@ -104,6 +110,7 @@ export function ContextIndicator({
 }: ContextIndicatorProps) {
   void _placement
   const t = i18n[lang]
+  const percentFormat = PERCENT_FORMATTERS[lang]
   useModelDatabase()
   const [providers, setProviders] = useState<ModelProvider[]>(() => peekSettings()?.providers ?? [])
   useEffect(() => {
@@ -118,8 +125,8 @@ export function ContextIndicator({
   }, [model, providerId, usesExternalRuntime])
   const [open, setOpen] = useState(false)
   const panelId = useId()
-  // 用 bottom/right 锚定，避免量高不准时整块飘到对话消息中间。
-  const [pos, setPos] = useState<{ bottom: number; right: number; maxH: number; width: number } | null>(null)
+  // 用 bottom/right 锚定，避免量高不准时整块飘到对话消息中间；上方空间实在不足时自动下翻。
+  const [pos, setPos] = useState<PopoverPos | null>(null)
   const triggerRef = useRef<HTMLDivElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   usePopoverMenu(open && pos !== null, () => setOpen(false), popoverRef)
@@ -127,16 +134,9 @@ export function ContextIndicator({
   const reportedTokens = reportedContextTokens(contextState)
   const provider = usesExternalRuntime ? undefined : providers.find(item => item.id === providerId)
   const modelWindow = model ? resolveModelInfo(model, provider?.modelOverrides, provider).contextWindow : undefined
-  const measuredWindow = valueFrom(
-    contextState?.context_window_estimated, contextState?.contextWindowEstimated, false,
-  ) ? null : valueFrom(
-    contextState?.context_window_tokens,
-    contextState?.contextWindowTokens,
-    null,
-  )
-  const contextWindowTokens = measuredWindow != null && Number.isFinite(measuredWindow) && measuredWindow > 0
-    ? measuredWindow
-    : modelWindow != null && Number.isFinite(modelWindow) && modelWindow > 0 ? modelWindow : null
+  const measuredWindow = measuredContextWindowTokens(contextState)
+  const contextWindowTokens = measuredWindow
+    ?? (modelWindow != null && Number.isFinite(modelWindow) && modelWindow > 0 ? modelWindow : null)
   const usageRatio = reportedTokens != null && contextWindowTokens != null && contextWindowTokens > 0
     ? reportedTokens / contextWindowTokens : null
   const status = contextState?.status ?? 'unknown'
@@ -155,10 +155,13 @@ export function ContextIndicator({
     contextState?.compressionCount,
     0,
   )
-  const color = statusColor(status, usageRatio)
-  const percentFormat = new Intl.NumberFormat(lang === 'zh' ? 'zh-CN' : 'en', {
-    style: 'percent', maximumFractionDigits: 1,
-  })
+  const tone = contextUsageTone(status, usageRatio)
+  const toneColor = contextToneColor(tone)
+  const metricToneClass = tone === 'critical'
+    ? 'text-danger'
+    : tone === 'warning'
+      ? 'text-warning'
+      : 'text-[var(--text)]'
   const windowPart = contextWindowTokens ? formatTokens(contextWindowTokens) : '—'
   const displayMetric = reportedTokens == null && contextWindowTokens == null
     ? '—'
@@ -167,8 +170,11 @@ export function ContextIndicator({
   const sourceLabel = reportedTokens == null
     ? ''
     : (cliManagesContext ? t.contextSourceCliLastRequest : isExternalContext ? t.contextSourceCliReported : t.contextUsageLastPrompt)
+  const shortSourceLabel = reportedTokens == null
+    ? ''
+    : (cliManagesContext ? t.contextSourceCliLastRequest : isExternalContext ? t.contextSourceCliReported : t.contextSourceProviderReported)
   const ringRatio = usageRatio == null ? 0 : Math.max(0, Math.min(1, usageRatio))
-  const segments = contextBreakdown(contextState?.segments).map((segment) => ({
+  const segments = contextBreakdown(contextState?.segments, tone).map((segment) => ({
     ...segment, label: t[SEGMENT_LABELS[segment.id]],
   }))
   const reportedCacheRate = contextState?.cache_hit_rate ?? contextState?.cacheHitRate
@@ -214,23 +220,41 @@ export function ContextIndicator({
   const autoHint = isExternalContext || autoPercent == null
     ? null
     : t.contextPanelAutoCompress.replace('{auto}', String(autoPercent))
-  // 只在真正压过时露出次数；自动压缩阈值放压缩按钮 title，不占正文。
   const compressMeta = compressionCount > 0
     ? t.contextCompressionCount.replace('{count}', String(compressionCount))
     : null
+  const messagesSummary = messageCount > 0
+    ? messageCountLabel(messageCount, compressedMessageCount, t)
+    : null
+  const footerMeta = compressMeta ?? autoHint ?? messagesSummary
 
-  // 锚定在圆环正上方、右缘对齐：不压进输入框，宽度不够时向左收进视口。
-  // 用 bottom/right，不依赖量高。
+  // 锚定在圆环正上方、右缘对齐：不压进输入框，宽度不够时向左收进视口；
+  // 上方空间不足 140px 且下方更宽裕时自动下翻。
   const place = useCallback(() => {
     const trigger = triggerRef.current
     if (!trigger) return
     const rect = trigger.getBoundingClientRect()
     const width = Math.min(PANEL_WIDTH, window.innerWidth - VIEW_MARGIN * 2)
     const spaceAbove = rect.top - VIEW_MARGIN - PANEL_GAP
-    const bottom = window.innerHeight - rect.top + PANEL_GAP
+    const spaceBelow = window.innerHeight - rect.bottom - VIEW_MARGIN - PANEL_GAP
     const right = Math.min(window.innerWidth - width - VIEW_MARGIN, Math.max(VIEW_MARGIN, window.innerWidth - rect.right))
-    const maxH = Math.max(96, Math.min(PANEL_MAX_H, spaceAbove))
-    setPos({ bottom, right, maxH, width })
+    if (spaceAbove < 140 && spaceBelow > spaceAbove) {
+      setPos({
+        top: rect.bottom + PANEL_GAP,
+        right,
+        maxH: Math.max(96, Math.min(PANEL_MAX_H, spaceBelow)),
+        width,
+        origin: 'top right',
+      })
+      return
+    }
+    setPos({
+      bottom: window.innerHeight - rect.top + PANEL_GAP,
+      right,
+      maxH: Math.max(96, Math.min(PANEL_MAX_H, spaceAbove)),
+      width,
+      origin: 'bottom right',
+    })
   }, [])
 
   useLayoutEffect(() => {
@@ -245,7 +269,7 @@ export function ContextIndicator({
       window.removeEventListener('resize', place)
       window.removeEventListener('scroll', place, true)
     }
-  }, [open, place, displayMetric, compressMeta, error])
+  }, [open, place])
 
   useEffect(() => {
     if (!open) return
@@ -258,180 +282,279 @@ export function ContextIndicator({
     return () => document.removeEventListener('mousedown', onDown)
   }, [open])
 
+  const showSegments = !isExternalContext && segments.length > 0
+  const showAutoThreshold = !isExternalContext && autoPercent != null && autoPercent > 0 && autoPercent < 100
+  const highCacheHit = cacheRate != null && cacheRate >= HIGH_CACHE_HIT_RATE
+
   const panel = createPortal(
-        <div
-          id={panelId}
-          ref={popoverRef}
-          className="chat-motion-popover fixed z-[200] flex flex-col overflow-hidden kv-menu"
-          hidden={!open}
-          aria-hidden={open ? undefined : true}
-          {...(open ? {} : { inert: '' })}
-          style={{
-            display: open ? 'flex' : 'none',
-            padding: '12px 12px 8px',
-            bottom: pos?.bottom ?? 0,
-            right: pos?.right ?? 0,
-            width: pos?.width ?? PANEL_WIDTH,
-            maxHeight: pos?.maxH,
-            visibility: pos ? 'visible' : 'hidden',
-            ['--chat-popover-origin' as string]: 'bottom right',
-          }}
-          data-tauri-drag-region="false"
+    <div
+      id={panelId}
+      ref={popoverRef}
+      className="chat-motion-popover kv-menu kv-context-popover fixed z-[200] flex flex-col overflow-hidden"
+      hidden={!open}
+      aria-hidden={open ? undefined : true}
+      {...(open ? {} : { inert: '' })}
+      style={{
+        display: open ? 'flex' : 'none',
+        bottom: pos?.bottom,
+        top: pos?.top,
+        right: pos?.right ?? 0,
+        width: pos?.width ?? PANEL_WIDTH,
+        maxHeight: pos?.maxH,
+        visibility: pos ? 'visible' : 'hidden',
+        ['--chat-popover-origin' as string]: pos?.origin ?? 'bottom right',
+      }}
+      data-tauri-drag-region="false"
+    >
+      <div className="flex shrink-0 items-center justify-between gap-2">
+        <span className="min-w-0 truncate text-[12px] font-semibold text-[var(--text)]">
+          {t.contextPanelTitle}
+        </span>
+        <IconButton
+          variant="ghost"
+          size="xs"
+          label={t.contextRefreshAria}
+          title={t.contextRefresh}
+          onClick={onRefresh}
+          disabled={loading}
+          className="-my-1 -mr-1"
         >
-          <div className="flex shrink-0 items-center gap-2" title={sourceLabel || undefined}>
-            <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-neutral-800">{t.contextPanelTitle}</span>
-            <span className="shrink-0 text-[11px] tabular-nums text-neutral-500">{displayMetric}</span>
-            <IconButton
-              variant="ghost"
-              size="xs"
-              label={t.contextRefreshAria}
-              title={t.contextRefresh}
-              onClick={onRefresh}
-              disabled={loading}
-              className="-my-1 -mr-1"
-            >
-              <RefreshCw size={12} strokeWidth={1.9} className={loading ? 'animate-spin' : ''} />
-            </IconButton>
-          </div>
-          <div
-            className="custom-scrollbar mt-2 min-h-0 flex-1 overflow-y-auto"
-            role="region"
-            aria-label={t.contextPanelTitle}
-            tabIndex={0}
-            onKeyDown={(event) => {
-              if (event.target === event.currentTarget && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
-                event.stopPropagation()
-              }
-            }}
-          >
-            <div className="h-1.5 shrink-0 overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--text)_8%,transparent)]"
-              role="progressbar" aria-label={t.contextPanelTitle}
-              aria-valuenow={usageRatio == null ? undefined : Math.min(100, usageRatio * 100)}
-              aria-valuemin={0} aria-valuemax={100} aria-valuetext={displayMetric}>
-              {usageRatio != null && (
-                <div className="flex h-full bg-[var(--accent)]" style={{ width: `${ringRatio * 100}%` }}>
-                  {!isExternalContext && segments.map((segment) => (
-                    <span key={segment.id} className="h-full"
-                      style={{ width: `${segment.percent * 100}%`, backgroundColor: segment.color }} />
-                  ))}
-                </div>
-              )}
-            </div>
-            {reportedTokens == null && (
-              <p className="mt-2 text-[11px] text-neutral-400 dark:text-neutral-500">{t.contextEmptyHint}</p>
-            )}
-            {!isExternalContext && segments.length > 0 && (
-              <div className="mt-2.5" title={t.contextBreakdownHint}>
-                <div className="pb-1 text-right text-[10px] leading-none text-neutral-400">{t.contextCharacterShare}</div>
-                <dl className="space-y-1">
-                  {segments.map((segment) => (
-                    <div key={segment.id} className="flex items-center gap-2 text-[12px]">
-                      <span
-                        className="size-2 shrink-0 rounded-sm"
-                        style={{ backgroundColor: segment.color }}
-                        aria-hidden="true"
-                      />
-                      <dt className="min-w-0 flex-1 truncate" title={segment.label}>{segment.label}</dt>
-                      <dd className="flex shrink-0 items-baseline gap-2 tabular-nums">
-                        <span className="text-neutral-700">
-                          {segment.estimatedTokens == null ? '—' : `≈ ${formatTokens(segment.estimatedTokens)}`}
-                        </span>
-                        <span className="min-w-[38px] text-right text-neutral-500" title={t.contextCharacterShare}>{percentFormat.format(segment.percent)}</span>
-                      </dd>
-                    </div>
-                  ))}
-                </dl>
-              </div>
-            )}
-            {cacheRate != null && (
-              <div className="mt-1.5 flex items-center justify-between border-t border-[var(--theme-surface-border)] pt-1.5 text-[11px] text-neutral-500"
-                title={hasReportedCacheRate ? t.contextCacheHint : t.contextSessionCacheHint}>
-                <span>{t.contextCacheHitRate}</span>
-                <span className="tabular-nums">{percentFormat.format(cacheRate)}</span>
-              </div>
-            )}
-            {error && (
-              <p className="mt-1 text-[10px] text-danger">
-                {error}
-              </p>
-            )}
-          </div>
-          <div className="mt-3 flex shrink-0 items-center justify-end gap-1 border-t border-[var(--theme-surface-border)] pt-2">
-            {compressMeta && (
-              <span className="min-w-0 flex-1 truncate text-[10px] text-neutral-400 dark:text-neutral-500" title={compressMeta}>
-                {compressMeta}
+          <RefreshCw size={12} strokeWidth={1.9} className={loading ? 'animate-spin' : ''} />
+        </IconButton>
+      </div>
+
+      <div
+        className="custom-scrollbar mt-2 min-h-0 flex-1 space-y-2.5 overflow-y-auto focus-visible:outline-none"
+        role="region"
+        aria-label={t.contextPanelTitle}
+        tabIndex={0}
+        onKeyDown={(event) => {
+          if (event.target === event.currentTarget && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+            event.stopPropagation()
+          }
+        }}
+      >
+        <div title={sourceLabel || undefined}>
+          <div className="mb-1.5 flex items-baseline justify-between gap-2">
+            <span className={`shrink-0 text-[13px] font-semibold tabular-nums tracking-[-0.01em] ${metricToneClass}`}>
+              {displayMetric}
+            </span>
+            {shortSourceLabel && (
+              <span className="min-w-0 truncate text-[11px] text-[var(--text-faint)]">
+                {shortSourceLabel}
               </span>
             )}
+          </div>
+          <div
+            className="kv-context-meter-track"
+            role="progressbar"
+            aria-label={t.contextPanelTitle}
+            aria-valuenow={usageRatio == null ? undefined : Math.min(100, usageRatio * 100)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuetext={displayMetric}
+          >
+            {usageRatio != null && (
+              <div
+                className="kv-context-meter-fill"
+                style={{
+                  width: `${ringRatio * 100}%`,
+                  minWidth: ringRatio > 0 ? 4 : 0,
+                  backgroundColor: showSegments ? undefined : toneColor,
+                }}
+              >
+                {showSegments && segments.map((segment) => (
+                  <span
+                    key={segment.id}
+                    className="h-full"
+                    style={{ width: `${segment.percent * 100}%`, backgroundColor: segment.color }}
+                  />
+                ))}
+              </div>
+            )}
+            {showAutoThreshold && (
+              <span
+                className="kv-context-meter-threshold"
+                style={{ left: `${autoPercent}%` }}
+                title={autoHint ?? undefined}
+                aria-hidden="true"
+              />
+            )}
+          </div>
+          {reportedTokens == null && (
+            <p className="mt-1.5 text-[11px] text-[var(--text-faint)]">{t.contextEmptyHint}</p>
+          )}
+        </div>
+
+        {showSegments && (
+          <div className="kv-context-card" title={t.contextBreakdownHint}>
+            <div className="pb-1.5 text-right text-[10px] font-medium leading-none text-[var(--text-faint)]">
+              {t.contextCharacterShare}
+            </div>
+            <dl className="space-y-1.5">
+              {segments.map((segment) => (
+                <div key={segment.id} className="flex items-center gap-2 text-[12px]">
+                  <span
+                    className="size-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: segment.color }}
+                    aria-hidden="true"
+                  />
+                  <dt className="min-w-0 flex-1 truncate text-[var(--text)]" title={segment.label}>
+                    {segment.label}
+                  </dt>
+                  <dd className="flex shrink-0 items-baseline gap-2 tabular-nums">
+                    <span className="text-[var(--text-muted)]">
+                      {segment.estimatedTokens == null ? '—' : `≈ ${formatTokens(segment.estimatedTokens)}`}
+                    </span>
+                    <span
+                      className="min-w-[38px] text-right text-[var(--text-faint)]"
+                      title={t.contextCharacterShare}
+                    >
+                      {percentFormat.format(segment.percent)}
+                    </span>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        )}
+
+        {cacheRate != null && (
+          <div
+            className="kv-context-card flex items-center justify-between gap-2"
+            title={hasReportedCacheRate ? t.contextCacheHint : t.contextSessionCacheHint}
+          >
+            <span className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+              <Zap
+                size={12}
+                strokeWidth={2}
+                className={highCacheHit ? 'shrink-0 text-success' : 'shrink-0 text-[var(--text-faint)]'}
+                aria-hidden="true"
+              />
+              <span className="truncate">{t.contextCacheHitRate}</span>
+            </span>
+            <span
+              className={`shrink-0 text-[12px] font-semibold tabular-nums ${
+                highCacheHit ? 'text-success' : 'text-[var(--text)]'
+              }`}
+            >
+              {percentFormat.format(cacheRate)}
+            </span>
+          </div>
+        )}
+
+        {error && (
+          <p className="rounded-md bg-[var(--danger-soft)] px-2.5 py-1.5 text-[11px] leading-snug text-danger">
+            {error}
+          </p>
+        )}
+      </div>
+
+      <div className="kv-context-footer flex shrink-0 items-center justify-between gap-2">
+        {footerMeta && (
+          <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text-faint)]" title={footerMeta}>
+            {footerMeta}
+          </span>
+        )}
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {cliManagesContext && !compressing ? (
+            <button
+              type="button"
+              className="kv-context-managed-pill"
+              aria-label={compressLabel}
+              title={t.contextCliManagedHint}
+              disabled
+            >
+              <Archive size={12} strokeWidth={1.9} aria-hidden="true" />
+              <span>{compressLabel}</span>
+            </button>
+          ) : (
             <Button
-              variant="ghost"
+              variant={compressing && onStopCompression ? 'danger' : 'ghost'}
               size="sm"
-              aria-label={compressing && onStopCompression ? stopLabel : cliManagesContext ? compressLabel : t.contextCompressAria}
-              title={cliManagesContext ? t.contextCliManagedHint : autoHint ? `${compressLabel} · ${autoHint}` : compressLabel}
+              aria-label={compressing && onStopCompression ? stopLabel : t.contextCompressAria}
+              title={autoHint ? `${compressLabel} · ${autoHint}` : compressLabel}
               onClick={compressing && onStopCompression ? onStopCompression : onCompress}
               disabled={compressing ? !onStopCompression : !canCompress}
             >
-              {compressing ? <Square size={13} /> : <Archive size={13} strokeWidth={1.9} />}
+              {compressing ? <Square size={12} /> : <Archive size={12} strokeWidth={1.9} />}
               <span>{compressing && onStopCompression ? stopLabel : compressLabel}</span>
             </Button>
-            {onClear && (
-              <Button
-                variant="ghost"
-                size="sm"
-                aria-label={t.contextClearAria}
-                title={t.contextClearAria}
-                onClick={() => {
-                  onClear()
-                  setOpen(false)
-                }}
-                disabled={!canClear}
-              >
-                <Eraser size={13} strokeWidth={1.9} />
-                <span>{t.contextClear}</span>
-              </Button>
-            )}
-          </div>
-        </div>,
-        document.body,
-      )
+          )}
+          {onClear && (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label={t.contextClearAria}
+              title={t.contextClearAria}
+              onClick={() => {
+                onClear()
+                setOpen(false)
+              }}
+              disabled={!canClear}
+            >
+              <Eraser size={12} strokeWidth={1.9} />
+              <span>{t.contextClear}</span>
+            </Button>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  )
 
   return (
     <div className="relative" ref={triggerRef} data-tauri-drag-region="false">
       <button
         type="button"
-        className="grid size-7 shrink-0 place-items-center rounded-full text-neutral-600 transition-colors hover:bg-neutral-100 active:scale-[0.97]"
+        className="kv-context-trigger"
         aria-label={t.contextTriggerAria}
         title={loading
           ? t.contextTriggerLoading
           : [
             displayMetric,
             sourceLabel,
-            messageCount > 0 ? messageCountLabel(messageCount, compressedMessageCount, t) : '',
+            messagesSummary ?? '',
           ].filter(Boolean).join(' · ')}
         aria-expanded={open}
         aria-controls={panelId}
         onClick={() => setOpen((value) => !value)}
       >
-        {/* SVG 描边环，不用 conic-gradient + 白心盖中间：白心在点阵/半透底上就是一坨实白，
-            且 conic 的边缘是锯齿。stroke 的圆心天然透空，底色直接透上来。 */}
-        <svg viewBox="0 0 20 20" className="size-5 -rotate-90" aria-hidden="true">
+        {/* SVG 描边环，不用 conic-gradient + 白心盖中间：圆心天然透空，底色直接透上来。 */}
+        <svg
+          viewBox="0 0 20 20"
+          className={`size-[19px] -rotate-90 ${compressing ? 'animate-spin' : loading ? 'chat-motion-soft-pulse' : ''}`}
+          aria-hidden="true"
+        >
           <circle
             cx="10"
             cy="10"
             r={RING_RADIUS}
             fill="none"
-            strokeWidth={ringRatio > 0 ? 3 : 2}
-            className={ringRatio > 0
-              ? 'stroke-black/[0.16] dark:stroke-white/[0.20]'
-              : 'stroke-black/[0.12] dark:stroke-white/[0.16]'}
+            stroke="currentColor"
+            strokeOpacity={ringRatio > 0 || compressing ? 0.2 : 0.14}
+            strokeWidth={2.2}
           />
-          {ringRatio > 0 && (
+          {compressing ? (
             <circle
               cx="10"
               cy="10"
               r={RING_RADIUS}
               fill="none"
-              stroke={color}
-              strokeWidth="3"
+              stroke="var(--accent)"
+              strokeWidth={2.3}
+              strokeLinecap="round"
+              strokeDasharray={RING_CIRCUMFERENCE}
+              strokeDashoffset={RING_CIRCUMFERENCE * 0.7}
+            />
+          ) : ringRatio > 0 && (
+            <circle
+              cx="10"
+              cy="10"
+              r={RING_RADIUS}
+              fill="none"
+              stroke={toneColor}
+              strokeWidth={2.3}
               strokeLinecap="round"
               strokeDasharray={RING_CIRCUMFERENCE}
               strokeDashoffset={RING_CIRCUMFERENCE * (1 - ringRatio)}

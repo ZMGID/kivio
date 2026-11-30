@@ -9,7 +9,12 @@ import { peekSettings } from '../../api/settingsCache'
 import { cliRemaining, cliResetTime, cliWindowLabel } from '../../api/cliAccountFormat'
 import { useCliAccount } from '../../api/useCliAccount'
 import { useChatCliAccountScope, type CliAccountConversation } from '../useChatCliAccountScope'
-import { reportedContextTokens, CONTEXT_CRITICAL_PERCENT, CONTEXT_WARNING_PERCENT } from '../contextPanel'
+import {
+  contextUsageTone,
+  measuredContextWindowTokens,
+  reportedContextTokens,
+  type ContextUsageTone,
+} from '../contextPanel'
 import { formatTokens } from '../../utils/tokens'
 import type { ConversationContextState } from '../types'
 import { PanelSection } from './WorkspacePanelParts'
@@ -31,10 +36,10 @@ function MeterRow({ label, value, percent, tone, detail }: {
   label: string
   value: string
   percent: number | null
-  tone: 'normal' | 'warning' | 'critical'
+  tone: ContextUsageTone
   detail?: string
 }) {
-  const bar = tone === 'critical' ? 'bg-red-500' : tone === 'warning' ? 'bg-amber-500' : 'bg-[var(--accent)]'
+  const bar = tone === 'critical' ? 'bg-danger' : tone === 'warning' ? 'bg-warning' : 'bg-[var(--accent)]'
   return (
     <div className="flex h-8 items-center gap-2.5 px-2.5 text-[12px]" title={detail ? `${label} · ${detail}` : label}>
       <span className="w-20 shrink-0 truncate text-neutral-500">{label}</span>
@@ -44,10 +49,10 @@ function MeterRow({ label, value, percent, tone, detail }: {
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent ?? undefined}
-        className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-neutral-200/80 dark:bg-white/10"
+        className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--text)_8%,transparent)]"
       >
         {percent !== null && (
-          <span className={`block h-full rounded-full transition-[width] duration-500 ease-kv-out ${bar}`} style={{ width: `${Math.max(2, Math.min(100, percent))}%` }} />
+          <span className={`block h-full rounded-full transition-[width,background-color] duration-500 ease-kv-out ${bar}`} style={{ width: `${Math.max(2, Math.min(100, percent))}%` }} />
         )}
       </span>
       <span className="shrink-0 tabular-nums text-foreground">{value}</span>
@@ -145,10 +150,11 @@ export function WorkspaceContextSection({ contextState, lang }: {
 }) {
   const t = i18n[lang]
   const used = reportedContextTokens(contextState)
-  const max = contextState?.context_window_tokens ?? contextState?.contextWindowTokens ?? null
+  const max = measuredContextWindowTokens(contextState)
   if (used === null) return null
-  const percent = max && max > 0 ? (used / max) * 100 : null
-  const tone = percent === null ? 'normal' : percent >= CONTEXT_CRITICAL_PERCENT ? 'critical' : percent >= CONTEXT_WARNING_PERCENT ? 'warning' : 'normal'
+  const ratio = max ? used / max : null
+  const percent = ratio !== null ? ratio * 100 : null
+  const tone = contextUsageTone(contextState?.status, ratio)
   return (
     <PanelSection>
       <Heading>{t.workspaceItemContext}</Heading>

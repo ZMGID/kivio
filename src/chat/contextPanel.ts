@@ -6,6 +6,29 @@ import type { Conversation, ConversationContextState } from './types'
 export const CONTEXT_WARNING_PERCENT = 70
 export const CONTEXT_CRITICAL_PERCENT = 95
 
+export type ContextUsageTone = 'normal' | 'warning' | 'critical'
+
+/** Unified semantic severity for ring, progress bar, and workspace context row. */
+export function contextUsageTone(status: string | null | undefined, ratio: number | null): ContextUsageTone {
+  if (status === 'critical' || (ratio ?? 0) >= CONTEXT_CRITICAL_PERCENT / 100) return 'critical'
+  if (status === 'warning' || status === 'stale' || (ratio ?? 0) >= CONTEXT_WARNING_PERCENT / 100) return 'warning'
+  return 'normal'
+}
+
+export function contextToneColor(tone: ContextUsageTone): string {
+  if (tone === 'critical') return 'var(--danger)'
+  if (tone === 'warning') return 'var(--warning)'
+  return 'var(--accent)'
+}
+
+/** Measured context window from backend; returns null when the window is only estimated or invalid. */
+export function measuredContextWindowTokens(state: ConversationContextState | null | undefined): number | null {
+  const estimated = state?.context_window_estimated ?? state?.contextWindowEstimated ?? false
+  if (estimated) return null
+  const window = state?.context_window_tokens ?? state?.contextWindowTokens ?? null
+  return window != null && Number.isFinite(window) && window > 0 ? window : null
+}
+
 /** Old estimated/mixed snapshots are deliberately not promoted to API reports. */
 export function reportedContextTokens(state: ConversationContextState | null | undefined): number | null {
   const source = state?.token_count_source ?? state?.tokenCountSource
@@ -192,7 +215,10 @@ const CATEGORY_IDS = ['system_prompt', 'tools', 'conversation'] as const
 type CategoryId = typeof CATEGORY_IDS[number]
 
 /** Character shares and independently estimated tokens; neither is scaled to API totals. */
-export function contextBreakdown(segments: ConversationContextState['segments']) {
+export function contextBreakdown(
+  segments: ConversationContextState['segments'],
+  tone: ContextUsageTone = 'normal',
+) {
   const groups = new Map<CategoryId, { chars: number; estimatedTokens: number | null }>()
   for (const segment of segments ?? []) {
     const chars = Number.isFinite(segment.chars) && segment.chars! > 0 ? segment.chars! : 0
@@ -212,11 +238,12 @@ export function contextBreakdown(segments: ConversationContextState['segments'])
   }
   const total = [...groups.values()].reduce((sum, group) => sum + group.chars, 0)
   if (!total) return []
+  const baseColor = contextToneColor(tone)
   return CATEGORY_IDS.filter((id) => groups.has(id))
     .map((id) => ({ id, percent: groups.get(id)!.chars / total, estimatedTokens: groups.get(id)!.estimatedTokens }))
     .sort((a, b) => b.percent - a.percent)
     .map((segment, rank) => ({
       ...segment,
-      color: `color-mix(in srgb, var(--accent) ${[100, 78, 58][rank]}%, var(--theme-surface))`,
+      color: `color-mix(in srgb, ${baseColor} ${[100, 72, 48][rank]}%, var(--theme-surface))`,
     }))
 }

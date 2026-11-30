@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { CircleAlert, Clock, RefreshCw, Ticket, X } from 'lucide-react'
-import { cliCreditAmount, cliRemaining, cliResetTime, cliWindowLabel } from '../api/cliAccountFormat'
+import { cliCountdown, cliCreditAmount, cliPlanTone, cliRemaining, cliResetTime, cliWindowLabel } from '../api/cliAccountFormat'
 import {
   externalCliSettingsApi,
   onExternalAgentsUpdated,
@@ -15,7 +15,6 @@ import { Button, IconButton } from '../components/Button'
 import { notifyError } from '../components/appNoticeStore'
 import { confirmDialog } from '../components/dialogQueue'
 import { i18n, type Lang } from '../components/i18n'
-import { cliPlanTone } from './cliPlanTone'
 import { accountUsageKey, accountUsageLabel, accountWindowMinutes, isApiKeyPlanUsage, useAccountUsage } from './providerAccountUsage'
 import { isProviderEnabled } from './utils'
 import './UsageLimitsPanel.css'
@@ -68,18 +67,6 @@ function getRoster() {
   return roster
 }
 
-function countdown(milliseconds: number, zh: boolean) {
-  const total = Math.max(1, Math.ceil(milliseconds / 60_000))
-  const days = Math.floor(total / 1440)
-  const hours = Math.floor(total % 1440 / 60)
-  const minutes = total % 60
-  return [
-    days > 0 && `${days}${zh ? ' 天' : 'd'}`,
-    hours > 0 && `${hours}${zh ? ' 小时' : 'h'}`,
-    days === 0 && minutes > 0 && `${minutes}${zh ? ' 分钟' : 'm'}`,
-  ].filter(Boolean).join(' ')
-}
-
 function LimitRow({ window, now, lang, stale, children }: {
   window: QuotaWindow
   now: number
@@ -94,7 +81,7 @@ function LimitRow({ window, now, lang, stale, children }: {
   const resetTime = cliResetTime(window.resetsAt)
   const resetDetail = resetTime === null ? null : t.cliLimitsResetAt.replace('{time}', new Date(resetTime).toLocaleString())
   const resetLabel = resetTime === null ? t.cliLimitsResetUnknown : resetTime <= now ? t.cliLimitsResetDue
-    : t.cliLimitsResetIn.replace('{time}', countdown(resetTime - now, zh))
+    : t.cliLimitsResetIn.replace('{time}', cliCountdown(resetTime - now, zh))
   const renews = !stale && resetTime !== null && resetTime > now
   const duration = window.windowDurationMins
   const timeLeft = renews && duration

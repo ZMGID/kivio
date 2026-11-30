@@ -1,11 +1,114 @@
 import type { ExternalCliAccount } from './externalCliSettings'
 
+export type CliPlanTone =
+  | 'free'
+  | 'entry'
+  | 'standard'
+  | 'advanced'
+  | 'premium'
+  | 'flagship'
+  | 'team'
+  | 'enterprise'
+
 export const cliRemaining = (usedPercent: number) => Math.max(0, Math.min(100, 100 - usedPercent))
 
 export function cliResetTime(value: string | number | null): number | null {
-  if (value === null) return null
-  const time = typeof value === 'number' ? new Date(value * 1000).getTime() : Date.parse(value)
-  return Number.isFinite(time) ? time : null
+  if (value === null || value === '') return null
+  const time = typeof value === 'number' ? value * 1000 : Date.parse(value)
+  // Reject Unix epoch 0 / negative placeholder timestamps (e.g. 1970-01-01 / 0001-01-01).
+  return Number.isFinite(time) && time > 0 ? time : null
+}
+
+export function cliCountdown(milliseconds: number, zh: boolean): string {
+  const total = Math.max(1, Math.ceil(milliseconds / 60_000))
+  const days = Math.floor(total / 1440)
+  const hours = Math.floor((total % 1440) / 60)
+  const minutes = total % 60
+  return [
+    days > 0 && `${days}${zh ? ' 天' : 'd'}`,
+    hours > 0 && `${hours}${zh ? ' 小时' : 'h'}`,
+    days === 0 && minutes > 0 && `${minutes}${zh ? ' 分钟' : 'm'}`,
+  ].filter(Boolean).join(' ')
+}
+
+export function cliShortResetDate(timestampMs: number, nowMs: number, zh: boolean): string {
+  const target = new Date(timestampMs)
+  const now = new Date(nowMs)
+  const locale = zh ? 'zh-CN' : 'en-US'
+  const sameYear = target.getFullYear() === now.getFullYear()
+  const sameDay = sameYear && target.getMonth() === now.getMonth() && target.getDate() === now.getDate()
+  if (sameDay) {
+    return target.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
+  }
+  return target.toLocaleString(locale, {
+    ...(sameYear ? {} : { year: 'numeric' }),
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
+
+function planTones(groups: ReadonlyArray<readonly [CliPlanTone, readonly string[]]>) {
+  const tones = new Map<string, CliPlanTone>()
+  for (const [tone, plans] of groups) {
+    for (const plan of plans) tones.set(plan, tone)
+  }
+  return tones
+}
+
+// Match within each CLI because names such as Pro, Plus and Ultra have
+// different meanings across subscriptions. Keep legacy display names valid.
+const CLI_PLAN_TONES = new Map([
+  ['codex', planTones([
+    ['free', ['free']],
+    ['entry', ['go']],
+    ['standard', ['plus']],
+    ['advanced', ['pro', 'pro 100', 'prolite']],
+    ['premium', ['pro 20', 'pro 20x', 'pro 200']],
+    ['flagship', ['pro 500', 'promax']],
+    ['team', ['team', 'business', 'business standard', 'business premium']],
+    ['enterprise', ['enterprise', 'edu']],
+  ])],
+  ['grok', planTones([
+    ['free', ['free']],
+    ['entry', ['plus', 'supergrok lite', 'x plus']],
+    ['standard', ['premium', 'supergrok', 'x premium']],
+    ['premium', ['super', 'supergrok plus', 'x super', 'x premium+', 'x premium plus']],
+    ['flagship', ['ultra', 'supergrok heavy', 'x ultra']],
+    ['team', ['team', 'teams', 'business']],
+    ['enterprise', ['enterprise']],
+  ])],
+  ['antigravity', planTones([
+    ['free', ['free', 'google ai free']],
+    ['standard', ['google ai plus', 'plus']],
+    ['advanced', ['google ai pro', 'pro']],
+    ['premium', ['google ai ultra', 'google ai ultra 5x', 'ultra', 'ultra 5x']],
+    ['flagship', ['google ai ultra 20x', 'ultra 20x']],
+    ['enterprise', ['enterprise', 'gemini enterprise', 'gemini enterprise standard', 'gemini enterprise plus']],
+  ])],
+  ['claude', planTones([
+    ['free', ['free']],
+    ['standard', ['pro']],
+    ['premium', ['max', 'max 5x']],
+    ['flagship', ['ultra', 'max 20x']],
+    ['team', ['team', 'team standard', 'team premium']],
+    ['enterprise', ['enterprise', 'enterprise standard', 'enterprise premium']],
+  ])],
+  ['kimi', planTones([
+    ['free', ['free']],
+    ['entry', ['go', 'andante']],
+    ['standard', ['plus', 'moderato']],
+    ['advanced', ['pro', 'allegretto']],
+    ['premium', ['max', 'allegro']],
+    ['flagship', ['ultra']],
+  ])],
+])
+
+export function cliPlanTone(agentId: string, plan: string): CliPlanTone | undefined {
+  const key = plan.toLowerCase().replace(/×/g, 'x').replace(/[\s_-]+/g, ' ').trim()
+  return CLI_PLAN_TONES.get(agentId)?.get(key)
 }
 
 export function cliWindowLabel(window: ExternalCliAccount['windows'][number], zh: boolean): string {

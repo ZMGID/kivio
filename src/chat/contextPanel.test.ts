@@ -3,7 +3,10 @@ import {
   applyLiveContextUsage,
   autoCompactPercent,
   contextBreakdown,
+  contextToneColor,
+  contextUsageTone,
   keepNewerContextMeasurement,
+  measuredContextWindowTokens,
   mergeContextMeasurement,
   mergeContextSnapshot,
   reportedContextTokens,
@@ -325,4 +328,18 @@ it('sums independent estimates including attachments without inventing missing m
   expect(segments.find(s => s.id === 'conversation')?.estimatedTokens).toBe(1800)
   expect(segments.find(s => s.id === 'system_prompt')?.estimatedTokens).toBeNull()
   expect(segments.find(s => s.id === 'tools')?.percent).toBeCloseTo(300 / 1100)
+})
+
+it('maps status and usage ratios to unified semantic tones and measured windows', () => {
+  expect(contextUsageTone('normal', 0.2)).toBe('normal')
+  expect(contextUsageTone('warning', 0.2)).toBe('warning')
+  expect(contextUsageTone('stale', 0.1)).toBe('warning')
+  expect(contextUsageTone('normal', 0.72)).toBe('warning')
+  expect(contextUsageTone('normal', 0.96)).toBe('critical')
+  expect(contextToneColor('normal')).toBe('var(--accent)')
+  expect(contextToneColor('warning')).toBe('var(--warning)')
+  expect(contextToneColor('critical')).toBe('var(--danger)')
+  expect(measuredContextWindowTokens({ context_window_tokens: 128_000, context_window_estimated: true })).toBeNull()
+  expect(measuredContextWindowTokens({ context_window_tokens: 128_000, context_window_estimated: false })).toBe(128_000)
+  expect(measuredContextWindowTokens({ contextWindowTokens: 0 })).toBeNull()
 })

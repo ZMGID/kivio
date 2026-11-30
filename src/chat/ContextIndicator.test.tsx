@@ -255,3 +255,64 @@ it('opens above the ring instead of covering the composer and explains empty usa
     vi.unstubAllGlobals()
   }
 })
+
+it('flips below the ring when there is not enough space above', () => {
+  vi.stubGlobal('innerWidth', 1200)
+  vi.stubGlobal('innerHeight', 800)
+  try {
+    render(<ContextIndicator lang="en" />)
+    const trigger = screen.getByRole('button', { name: 'Context' })
+    vi.spyOn(trigger.parentElement!, 'getBoundingClientRect').mockReturnValue({
+      x: 1000, y: 60, left: 1000, right: 1028, top: 60, bottom: 88,
+      width: 28, height: 28, toJSON: () => ({}),
+    })
+    fireEvent.click(trigger)
+    const panel = document.getElementById(trigger.getAttribute('aria-controls')!)!
+    expect(parseFloat(panel.style.top)).toBeGreaterThanOrEqual(96)
+    expect(panel.style.bottom).toBe('')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('uses matching semantic tone for ring and progress bar and marks the auto-compact threshold', () => {
+  render(
+    <ContextIndicator
+      lang="en"
+      usesExternalRuntime
+      externalAgentId="antigravity"
+      messageCount={12}
+      contextState={{
+        token_count_source: 'cli_reported',
+        estimated_input_tokens: 960_000,
+        context_window_tokens: 1_000_000,
+        status: 'critical',
+      }}
+    />,
+  )
+  const trigger = screen.getByRole('button', { name: 'Context' })
+  const ringArcs = trigger.querySelectorAll('circle')
+  expect(ringArcs[1]?.getAttribute('stroke')).toBe('var(--danger)')
+  fireEvent.click(trigger)
+  const bar = screen.getByRole('progressbar', { name: 'Context capacity' })
+  const fill = bar.querySelector('.kv-context-meter-fill') as HTMLElement | null
+  expect(fill?.style.backgroundColor).toBe('var(--danger)')
+  expect(screen.getByText('12 msgs')).toBeVisible()
+})
+
+it('renders an auto-compact threshold indicator for builtin runtimes', () => {
+  render(
+    <ContextIndicator
+      lang="en"
+      contextState={{
+        ...breakdownState,
+        auto_compact_threshold_tokens: 850_000,
+      }}
+    />,
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Context' }))
+  const bar = screen.getByRole('progressbar', { name: 'Context capacity' })
+  const marker = bar.querySelector('.kv-context-meter-threshold') as HTMLElement | null
+  expect(marker?.style.left).toBe('85%')
+  expect(screen.getByText('Auto-compress 85%')).toBeVisible()
+})
