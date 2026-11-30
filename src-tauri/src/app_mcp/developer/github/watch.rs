@@ -235,8 +235,7 @@ pub(super) fn numbers(
     Ok(watches
         .into_iter()
         .filter(|watch| {
-            watch.conversation == conversation
-                && watch.repository.eq_ignore_ascii_case(repository)
+            watch.conversation == conversation && watch.repository.eq_ignore_ascii_case(repository)
         })
         .map(|watch| watch.number)
         .collect())
@@ -262,7 +261,10 @@ pub(super) async fn stop(
     Ok(())
 }
 
-pub(crate) async fn remove_thread_watches(app: &AppHandle, thread_ids: &[String]) -> Result<usize, String> {
+pub(crate) async fn remove_thread_watches(
+    app: &AppHandle,
+    thread_ids: &[String],
+) -> Result<usize, String> {
     let _edit = WATCHES.lock().await;
     let removed = remove_watches_at(&state_directory(app)?.join(WATCH_FILE), thread_ids)?;
     if removed > 0 {
@@ -273,12 +275,14 @@ pub(crate) async fn remove_thread_watches(app: &AppHandle, thread_ids: &[String]
     Ok(removed)
 }
 
-fn remove_watches_at(path:&Path,thread_ids:&[String])->Result<usize,String> {
-    let mut watches:Vec<Watch>=load_json(path)?;
-    let before=watches.len();
+fn remove_watches_at(path: &Path, thread_ids: &[String]) -> Result<usize, String> {
+    let mut watches: Vec<Watch> = load_json(path)?;
+    let before = watches.len();
     watches.retain(|w| !thread_ids.contains(&w.conversation));
-    if before != watches.len() { save_json(path,&watches)?; }
-    Ok(before-watches.len())
+    if before != watches.len() {
+        save_json(path, &watches)?;
+    }
+    Ok(before - watches.len())
 }
 
 pub(in crate::app_mcp) struct WatchWorker(tauri::async_runtime::JoinHandle<()>);
@@ -326,8 +330,12 @@ pub(in crate::app_mcp) fn resume(app: &AppHandle) -> Result<Option<WatchWorker>,
 }
 
 async fn poll(app: &AppHandle, path: &Path, old: Watch) -> Result<(), String> {
-    if app.state::<OrchestrationQueue>().owner(&old.conversation).is_some() {
-        remove_thread_watches(app,std::slice::from_ref(&old.conversation)).await?;
+    if app
+        .state::<OrchestrationQueue>()
+        .owner(&old.conversation)
+        .is_some()
+    {
+        remove_thread_watches(app, std::slice::from_ref(&old.conversation)).await?;
         return Ok(());
     }
     let thread = workspace_source(app, &old.conversation, Some(&old.grant), true)?;
@@ -405,11 +413,11 @@ fn initial_watch_state_persists_and_detects_new_failures_reviews_and_terminal_st
     };
     let path = root.path().join(WATCH_FILE);
     save_json(&path, &vec![watch.clone()]).unwrap();
-    let mut sibling=watch.clone();
-    sibling.conversation="separate".into();
-    save_json(&path,&vec![watch.clone(),sibling]).unwrap();
-    assert_eq!(remove_watches_at(&path,&["separate".into()]).unwrap(),1);
-    assert_eq!(remove_watches_at(&path,&["separate".into()]).unwrap(),0);
+    let mut sibling = watch.clone();
+    sibling.conversation = "separate".into();
+    save_json(&path, &vec![watch.clone(), sibling]).unwrap();
+    assert_eq!(remove_watches_at(&path, &["separate".into()]).unwrap(), 1);
+    assert_eq!(remove_watches_at(&path, &["separate".into()]).unwrap(), 0);
     let restored: Vec<Watch> = load_json(&path).unwrap();
     assert_eq!(restored, vec![watch]);
     assert!(baseline.changes_from(&restored[0].previous).is_empty());

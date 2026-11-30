@@ -372,7 +372,10 @@ fn local_cli_processes_discover_and_create_conversation_schedules() {
                     .collect();
                 assert_eq!(tasks.len(), 1, "{}", def.id);
                 assert_eq!(tasks[0].prompt, "Collect the news");
-                assert_eq!(tasks[0].schedule, ScheduleRule::Daily { hour: 9, minute: 0 });
+                assert_eq!(
+                    tasks[0].schedule,
+                    ScheduleRule::Daily { hour: 9, minute: 0 }
+                );
                 assert!(service.runs(&tasks[0].id).unwrap().is_empty());
             });
         }
@@ -396,7 +399,12 @@ fn kivio_user_messages_are_saved_with_or_without_an_acp_receipt() {
             let (_, outcome) = send_automation_message_when_idle(
                 app,
                 source,
-                |_| Ok(Some((format!("msg_{}", uuid::Uuid::new_v4()), "Deliver both messages".into()))),
+                |_| {
+                    Ok(Some((
+                        format!("msg_{}", uuid::Uuid::new_v4()),
+                        "Deliver both messages".into(),
+                    )))
+                },
                 &|_, _| Ok(()),
             )
             .await
@@ -408,13 +416,30 @@ fn kivio_user_messages_are_saved_with_or_without_an_acp_receipt() {
                 AutomationTurnOutcome::Interrupted => panic!("MCP fixture turn was interrupted"),
             }
             let reloaded = crate::chat::repository::ConversationRepository::default()
-                .get(app, source).await.unwrap();
+                .get(app, source)
+                .await
+                .unwrap();
             let answer = reloaded.messages.last().unwrap();
-            let messages = answer.tool_calls.iter().map(|record| {
-                record.structured_content.as_ref().unwrap()["kivioMessage"].as_str().unwrap()
-            }).collect::<Vec<_>>();
-            assert_eq!(messages, ["**Report** with provider receipt", "**Report** without provider receipt"]);
-            assert!(answer.segments.iter().any(|segment| segment.tool_call_id.as_deref() == Some("message-1")));
+            let messages = answer
+                .tool_calls
+                .iter()
+                .map(|record| {
+                    record.structured_content.as_ref().unwrap()["kivioMessage"]
+                        .as_str()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                messages,
+                [
+                    "**Report** with provider receipt",
+                    "**Report** without provider receipt"
+                ]
+            );
+            assert!(answer
+                .segments
+                .iter()
+                .any(|segment| segment.tool_call_id.as_deref() == Some("message-1")));
         });
     });
 }
@@ -639,7 +664,10 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
                 mcp_initialize(&client, lease).await;
             }
             fn tool_names(list: &Value) -> Vec<&str> {
-                list["result"]["tools"].as_array().unwrap().iter()
+                list["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
                     .map(|tool| tool["name"].as_str().unwrap())
                     .collect()
             }
@@ -649,49 +677,92 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
             let listed = list["result"]["tools"].as_array().unwrap();
             let core = ["orchestrator_capabilities", "delegate_task", "task_status"];
             for (kind, prefix) in [
-                (crate::app_mcp::ChatMcpClient::Standard, &["html_render", "tool_search", "tool_call"][..]),
-                (crate::app_mcp::ChatMcpClient::Antigravity, &["tool_search", "tool_call"][..]),
-                (crate::app_mcp::ChatMcpClient::Gemini(Default::default()), &["html_render", "tool_search", "tool_call", "kivio_ask_user"][..]),
+                (
+                    crate::app_mcp::ChatMcpClient::Standard,
+                    &["html_render", "tool_search", "tool_call"][..],
+                ),
+                (
+                    crate::app_mcp::ChatMcpClient::Antigravity,
+                    &["tool_search", "tool_call"][..],
+                ),
+                (
+                    crate::app_mcp::ChatMcpClient::Gemini(Default::default()),
+                    &["html_render", "tool_search", "tool_call", "kivio_ask_user"][..],
+                ),
             ] {
                 let antigravity = matches!(kind, crate::app_mcp::ChatMcpClient::Antigravity);
-                let lease = crate::app_mcp::issue_chat_credential(app, OWNER, kind).await.unwrap();
+                let lease = crate::app_mcp::issue_chat_credential(app, OWNER, kind)
+                    .await
+                    .unwrap();
                 let init = mcp_initialize(&client, &lease).await;
-                assert!(init["result"]["instructions"].as_str().unwrap().contains("schedule"));
+                assert!(init["result"]["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("schedule"));
                 let response = mcp_rpc(&client, &lease, list_request.clone()).await;
                 assert_eq!(tool_names(&response), [prefix, &core].concat());
                 let tools = response["result"]["tools"].as_array().unwrap();
-                let search = tools.iter().find(|tool| tool["name"] == "tool_search").unwrap();
+                let search = tools
+                    .iter()
+                    .find(|tool| tool["name"] == "tool_search")
+                    .unwrap();
                 assert!(search["description"].as_str().unwrap().contains("schedule"));
                 let schedule = mcp_rpc(&client, &lease, json!({"jsonrpc":"2.0","id":22,
                     "method":"tools/call","params":{"name":"tool_search","arguments":{"query":"schedule"}}})).await;
-                assert_eq!(schedule["result"]["structuredContent"]["tools"][0]["name"], "schedule");
+                assert_eq!(
+                    schedule["result"]["structuredContent"]["tools"][0]["name"],
+                    "schedule"
+                );
                 if antigravity {
-                    let delegate = response["result"]["tools"].as_array().unwrap().iter()
-                        .find(|tool| tool["name"] == "delegate_task").unwrap();
+                    let delegate = response["result"]["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|tool| tool["name"] == "delegate_task")
+                        .unwrap();
                     let schema = &delegate["inputSchema"];
                     assert!(schema["properties"]["agent"].is_object());
                     assert!(schema["properties"]["target"].is_object());
                     assert!(schema.get("oneOf").is_none());
                 }
             }
-            state.update_settings_for_test(|settings| settings.chat_tools.native_tools.scheduled_tasks = false);
+            state.update_settings_for_test(|settings| {
+                settings.chat_tools.native_tools.scheduled_tasks = false
+            });
             let disabled = crate::app_mcp::issue_chat_credential(
-                app, OWNER, crate::app_mcp::ChatMcpClient::Standard,
-            ).await.unwrap();
+                app,
+                OWNER,
+                crate::app_mcp::ChatMcpClient::Standard,
+            )
+            .await
+            .unwrap();
             let init = mcp_initialize(&client, &disabled).await;
             assert!(init["result"].get("instructions").is_none());
             let response = mcp_rpc(&client, &disabled, list_request.clone()).await;
             let tools = response["result"]["tools"].as_array().unwrap();
-            let search = tools.iter().find(|tool| tool["name"] == "tool_search").unwrap();
+            let search = tools
+                .iter()
+                .find(|tool| tool["name"] == "tool_search")
+                .unwrap();
             assert!(!search["description"].as_str().unwrap().contains("schedule"));
-            assert_eq!(mcp_call(&client, &owner, "schedule", json!({"action":"list"})).await["isError"], true);
-            state.update_settings_for_test(|settings| settings.chat_tools.native_tools.scheduled_tasks = true);
+            assert_eq!(
+                mcp_call(&client, &owner, "schedule", json!({"action":"list"})).await["isError"],
+                true
+            );
+            state.update_settings_for_test(|settings| {
+                settings.chat_tools.native_tools.scheduled_tasks = true
+            });
             let read_only = mcp_rpc(&client, &other, list_request).await;
             assert!(!tool_names(&read_only).contains(&"delegate_task"));
-            let unauthorized = mcp_rpc(&client, &other, json!({
-                "jsonrpc":"2.0", "id":3, "method":"tools/call",
-                "params":{"name":"delegate_task","arguments":{"task":"must be denied"}}
-            })).await;
+            let unauthorized = mcp_rpc(
+                &client,
+                &other,
+                json!({
+                    "jsonrpc":"2.0", "id":3, "method":"tools/call",
+                    "params":{"name":"delegate_task","arguments":{"task":"must be denied"}}
+                }),
+            )
+            .await;
             assert_eq!(unauthorized["error"]["code"], -32602);
             let names = mcp_rpc(&client,&owner,json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"tool_search","arguments":{"query":"","names_only":true}}})).await;
             let names = names["result"]["structuredContent"]["names"]
@@ -719,7 +790,10 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
                 );
                 assert!(first["inputSchema"].is_object());
                 if let Some(direct) = listed.iter().find(|tool| &tool["name"] == name) {
-                    assert_eq!(direct, first, "direct and searchable schemas diverged for {name}");
+                    assert_eq!(
+                        direct, first,
+                        "direct and searchable schemas diverged for {name}"
+                    );
                 }
             }
             let env = mcp_successful(&client, &owner, "kivio_environment", json!({})).await;
@@ -1293,11 +1367,15 @@ fn kivio_server_uses_granted_tools_and_requests_new_workspace_access() {
         use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
 
         assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
-        assert!(app.manage(crate::scheduled_tasks::ScheduledTasks::load(directory.join("tasks")).unwrap()));
+        assert!(app.manage(
+            crate::scheduled_tasks::ScheduledTasks::load(directory.join("tasks")).unwrap()
+        ));
         run_peer(async {
             const OWNER: &str = "conv_mcp_orchestration_approval";
             let state = app.state::<AppState>();
-            state.update_settings_for_test(|settings| settings.chat_tools.approval_policy = "always_confirm".into());
+            state.update_settings_for_test(|settings| {
+                settings.chat_tools.approval_policy = "always_confirm".into()
+            });
             let mut parent = conversation(OWNER);
             parent.agent_runtime.external_sandbox = Some("ask".into());
             repository(app).create(app, parent).await.unwrap();
@@ -1333,7 +1411,12 @@ fn kivio_server_uses_granted_tools_and_requests_new_workspace_access() {
                 }
             };
 
-            let new_project = mcp_call(&client, &lease, "kivio_project_create", json!({"name":"Denied"}));
+            let new_project = mcp_call(
+                &client,
+                &lease,
+                "kivio_project_create",
+                json!({"name":"Denied"}),
+            );
             let (denied, ()) = tokio::join!(new_project, async {
                 let id = wait_for_approval().await;
                 chat_confirm_tool_call(app.clone(), state.clone(), id, false, None, None).unwrap();
@@ -1364,7 +1447,12 @@ fn kivio_server_uses_granted_tools_and_requests_new_workspace_access() {
             let listed = mcp_successful(&client, &lease, "kivio_thread_list", json!({})).await;
             assert_eq!(listed["threads"].as_array().unwrap().len(), 1, "{listed}");
 
-            let launch = mcp_call(&client, &lease, "kivio_thread_launch", json!({"title":"Approved"}));
+            let launch = mcp_call(
+                &client,
+                &lease,
+                "kivio_thread_launch",
+                json!({"title":"Approved"}),
+            );
             let approved = tokio::select! {
                 result = launch => result,
                 _ = wait_for_approval() => panic!("The current workspace is already granted"),
@@ -1376,9 +1464,14 @@ fn kivio_server_uses_granted_tools_and_requests_new_workspace_access() {
                 "Approved"
             );
             assert!(pending().is_empty());
-            let schedule = mcp_call(&client, &lease, "schedule", json!({
-                "action":"create", "prompt":"Collect the day's AI news", "schedule":{"kind":"daily"}
-            }));
+            let schedule = mcp_call(
+                &client,
+                &lease,
+                "schedule",
+                json!({
+                    "action":"create", "prompt":"Collect the day's AI news", "schedule":{"kind":"daily"}
+                }),
+            );
             let scheduled = tokio::select! {
                 result = schedule => result,
                 _ = wait_for_approval() => panic!("An authorized schedule should run without approval"),
@@ -1419,7 +1512,10 @@ fn kivio_server_uses_granted_tools_and_requests_new_workspace_access() {
                 .as_str()
                 .unwrap();
             let child = repository(app).get(app, child).await.unwrap();
-            assert_eq!(child.agent_runtime.external_sandbox.as_deref(), Some("full"));
+            assert_eq!(
+                child.agent_runtime.external_sandbox.as_deref(),
+                Some("full")
+            );
             assert!(pending().is_empty());
         });
     });

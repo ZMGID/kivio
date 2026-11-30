@@ -37,12 +37,12 @@ use tokio::{
 use crate::html_render;
 
 mod catalog;
-mod services;
 mod client;
 mod developer;
+mod services;
+pub(crate) use developer::device;
 pub(crate) use developer::remove_thread_watches;
 pub(crate) use developer::{load_linked_pull_requests, LinkedPullRequest};
-pub(crate) use developer::device;
 pub(crate) mod gemini_questions;
 pub(crate) mod peers;
 pub(crate) mod stdio;
@@ -464,12 +464,21 @@ impl Backend for AppBackend {
                 );
                 let writable = source.is_ok();
                 let source = source
-                    .or_else(|_| crate::chat::orchestration::workspace_source(
-                        app, conversation_id, orchestration_grant.as_deref(), false,
-                    ))
+                    .or_else(|_| {
+                        crate::chat::orchestration::workspace_source(
+                            app,
+                            conversation_id,
+                            orchestration_grant.as_deref(),
+                            false,
+                        )
+                    })
                     .ok();
                 let readable = source.is_some();
-                let can_link = writable && app.state::<crate::chat::orchestration_queue::OrchestrationQueue>().owner(conversation_id).is_none();
+                let can_link = writable
+                    && app
+                        .state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+                        .owner(conversation_id)
+                        .is_none();
                 crate::chat::orchestration::Tool::definitions_for_scope(
                     crate::scheduled_tasks::tools::mcp_enabled(app),
                     writable,
@@ -536,9 +545,11 @@ impl Backend for AppBackend {
                     let owner = app.state::<KivioServer>();
                     let server = owner.server.get().ok_or("MCP listener unavailable")?;
                     let state = &server.owner.state;
-                    return state.workflow_hooks
+                    return state
+                        .workflow_hooks
                         .configure(&state.origin, app, conversation_id, grant, arguments)
-                        .await.map(Into::into);
+                        .await
+                        .map(Into::into);
                 }
                 if name == html_render::live::NAME {
                     crate::chat::orchestration::workspace_source(
@@ -616,7 +627,13 @@ impl Backend for AppBackend {
         } = self
         {
             if let Some(image) = output.pending_image.take() {
-                return image.publish(app, conversation_id, orchestration_grant.as_deref(), output, deadline);
+                return image.publish(
+                    app,
+                    conversation_id,
+                    orchestration_grant.as_deref(),
+                    output,
+                    deadline,
+                );
             }
         }
         match self.conversation_id() {
@@ -710,17 +727,27 @@ pub(crate) struct KivioServer {
 }
 
 impl KivioServer {
-    pub(crate) fn preview_books(&self, conversation_id: &str) -> Vec<html_render::live::PreviewBook> {
+    pub(crate) fn preview_books(
+        &self,
+        conversation_id: &str,
+    ) -> Vec<html_render::live::PreviewBook> {
         let Some(server) = self.server.get() else {
             return Vec::new();
         };
-        let sessions = server.owner.state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let sessions = server
+            .owner
+            .state
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         sessions
             .values()
             .filter_map(|session| match &session.backend {
-                AppBackend::Chat { conversation_id: id, previews, .. } if id == conversation_id => {
-                    Some(previews.clone())
-                }
+                AppBackend::Chat {
+                    conversation_id: id,
+                    previews,
+                    ..
+                } if id == conversation_id => Some(previews.clone()),
                 _ => None,
             })
             .collect()
@@ -1436,10 +1463,12 @@ async fn handle_request<B: Backend>(
                 },
             };
             let result = match result {
-                Ok(output) => match complete_tool_call(&session, &pending_call.key, call, output, deadline) {
-                    Ok(result) => result,
-                    Err(status) => return status.into_response(),
-                },
+                Ok(output) => {
+                    match complete_tool_call(&session, &pending_call.key, call, output, deadline) {
+                        Ok(result) => result,
+                        Err(status) => return status.into_response(),
+                    }
+                }
                 Err(error) => Err(error),
             };
             let (output, is_error) = match result {
@@ -1631,9 +1660,16 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(listed_names(&listed), [
-            "tool_search", "tool_call", "orchestrator_capabilities", "delegate_task", "task_status",
-        ]);
+        assert_eq!(
+            listed_names(&listed),
+            [
+                "tool_search",
+                "tool_call",
+                "orchestrator_capabilities",
+                "delegate_task",
+                "task_status",
+            ]
+        );
         for name in [
             html_render::HTML_PREVIEW_TOOL,
             html_render::HTML_RENDER_TOOL,
@@ -1876,10 +1912,12 @@ mod tests {
         }
         let server = server().await;
         for conversation in ["pi-conversation-a", "pi-conversation-b"] {
-            let credential = server.issue(ScopedBackend {
-                workspace_tools: true,
-                ..backend(conversation)
-            }).unwrap();
+            let credential = server
+                .issue(ScopedBackend {
+                    workspace_tools: true,
+                    ..backend(conversation)
+                })
+                .unwrap();
             let extension = crate::external_agents::providers::pi::chat_mcp_extension().unwrap();
             let output = tokio::time::timeout(
                 Duration::from_secs(30),
@@ -2892,7 +2930,14 @@ mod tests {
             .text
             .starts_with(&format!("Rendered page {current_id}.")));
         let (cancel, _cancelled) = oneshot::channel();
-        current._lease.session.control.lock().unwrap().calls.insert("1".into(), Some(cancel));
+        current
+            ._lease
+            .session
+            .control
+            .lock()
+            .unwrap()
+            .calls
+            .insert("1".into(), Some(cancel));
         complete_tool_call(
             &current._lease.session,
             "1",

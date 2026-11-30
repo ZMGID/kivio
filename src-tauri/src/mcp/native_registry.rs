@@ -735,7 +735,10 @@ pub fn text_tool_result(content: String) -> McpToolCallResult {
     }
 }
 
-fn shell_tool_result(content: String, outcome: ShellToolOutcome) -> Result<McpToolCallResult, String> {
+fn shell_tool_result(
+    content: String,
+    outcome: ShellToolOutcome,
+) -> Result<McpToolCallResult, String> {
     let mut result = text_tool_result(content);
     result.structured_content =
         Some(serde_json::to_value(outcome).map_err(|error| error.to_string())?);
@@ -1207,8 +1210,12 @@ fn call_web_fetch(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
 /// passages tagged with `[n]` citation markers plus structured hits for the UI.
 fn call_knowledge_search(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
     search_knowledge(
-        ctx.app, ctx.state, ctx.settings,
-        ctx.native_ctx.map(|context| context.conversation_id.as_str()), ctx.arguments,
+        ctx.app,
+        ctx.state,
+        ctx.settings,
+        ctx.native_ctx
+            .map(|context| context.conversation_id.as_str()),
+        ctx.arguments,
     )
 }
 
@@ -1243,8 +1250,7 @@ pub(crate) fn search_knowledge<'a>(
         let Some(conversation_id) = conversation_id else {
             return Err("Knowledge search requires a conversation.".to_string());
         };
-        let conversation =
-            crate::chat::storage::load_conversation(app, conversation_id)?;
+        let conversation = crate::chat::storage::load_conversation(app, conversation_id)?;
         let kb_ids = conversation.knowledge_base_ids;
         if kb_ids.is_empty() {
             return Ok(text_tool_result(
@@ -1518,7 +1524,9 @@ fn call_run_command(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
                 &context.run_id,
             )
         });
-        let workspace_busy_at_start = ctx.native_ctx.filter(|context| context.depth == 0)
+        let workspace_busy_at_start = ctx
+            .native_ctx
+            .filter(|context| context.depth == 0)
             .map(|context| crate::chat::goal::workspace_busy(ctx.state, &context.conversation_id));
         let (content, mut outcome) = crate::native_tools::run_command_with_outcome(
             ctx.workspace,
@@ -1854,7 +1862,9 @@ mod tests {
                     Some(json!({"status":"exited","code":code,"job_id":job_id})),
                 );
             }
-            let jobs = call_tool(app, &state, &output, json!({}), None, None).await.unwrap();
+            let jobs = call_tool(app, &state, &output, json!({}), None, None)
+                .await
+                .unwrap();
             assert!(jobs.structured_content.is_none());
             state.background_commands_handle().kill_all();
         });

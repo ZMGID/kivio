@@ -524,23 +524,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = test_app(dir.path(), true);
         let app = app.handle();
-        let created = call_mcp(app, "caller", false, json!({
-            "action": "create", "name": "每日简报", "prompt": "收集当天的 AI 新闻",
-            "schedule": { "kind": "daily" }
-        })).unwrap();
+        let created = call_mcp(
+            app,
+            "caller",
+            false,
+            json!({
+                "action": "create", "name": "每日简报", "prompt": "收集当天的 AI 新闻",
+                "schedule": { "kind": "daily" }
+            }),
+        )
+        .unwrap();
         let receipt = &created["created"];
         let svc = service(app);
         let task = svc.get(receipt["id"].as_str().unwrap()).unwrap();
         assert_eq!(task.conversation_id, "caller");
         assert_eq!(task.schedule, ScheduleRule::Daily { hour: 9, minute: 0 });
         assert!(svc.runs(&task.id).unwrap().is_empty());
-        let next = Local.timestamp_opt(task.next_run_at.unwrap(), 0).single().unwrap();
-        assert_eq!(receipt["nextRunAt"], next.format("%Y-%m-%d 09:00 %:z (%a)").to_string());
+        let next = Local
+            .timestamp_opt(task.next_run_at.unwrap(), 0)
+            .single()
+            .unwrap();
+        assert_eq!(
+            receipt["nextRunAt"],
+            next.format("%Y-%m-%d 09:00 %:z (%a)").to_string()
+        );
 
-        let updated = call_mcp(app, "caller", false, json!({
-            "action": "update", "id": task.id, "schedule": { "kind": "daily", "time": "17:45" }
-        })).unwrap();
-        assert_eq!(updated["updated"]["schedule"], json!({"kind":"daily","hour":17,"minute":45}));
+        let updated = call_mcp(
+            app,
+            "caller",
+            false,
+            json!({
+                "action": "update", "id": task.id, "schedule": { "kind": "daily", "time": "17:45" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            updated["updated"]["schedule"],
+            json!({"kind":"daily","hour":17,"minute":45})
+        );
     }
 
     #[test]

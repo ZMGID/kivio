@@ -2622,10 +2622,10 @@ mod tests {
 
     #[test]
     fn workspace_read_consent_checks_the_link_target_and_keeps_authorized_search_behavior() {
-        #[cfg(windows)]
-        use std::os::windows::fs::symlink_file as symlink;
         #[cfg(unix)]
         use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
         let outside = temp.path().join("outside.txt");
@@ -2645,7 +2645,8 @@ mod tests {
         assert!(!workspace.contains_read_targets("grep", &json!({"path":"."})));
         let output: Value = serde_json::from_str(
             &search_files(&workspace, &json!({"query":"outside-marker"})).unwrap(),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(output["matches"].as_array().unwrap().len(), 1);
     }
 

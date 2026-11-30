@@ -118,24 +118,40 @@ impl NativeToolWorkspace {
     }
 
     pub(crate) fn contains_read_targets(&self, name: &str, arguments: &serde_json::Value) -> bool {
-        let root = self.project.as_ref().and_then(|p| p.root_path.as_ref())
+        let root = self
+            .project
+            .as_ref()
+            .and_then(|p| p.root_path.as_ref())
             .or(self.default_directory.as_ref());
         let Some(root) = root.and_then(|root| fs::canonicalize(root).ok()) else {
             return false;
         };
         let inside = |raw: &str| {
-            resolve_tool_read_path(self, raw).ok()
+            resolve_tool_read_path(self, raw)
+                .ok()
                 .filter(|path| path.exists() && path.starts_with(&root))
         };
-        let path = arguments["path"].as_str().filter(|path| !path.trim().is_empty());
+        let path = arguments["path"]
+            .as_str()
+            .filter(|path| !path.trim().is_empty());
         match name {
             "read" => {
-                if arguments["artifact_ids"].as_array().is_some_and(|ids| !ids.is_empty()) {
+                if arguments["artifact_ids"]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty())
+                {
                     return false;
                 }
-                let mut paths = path.into_iter().chain(
-                    arguments["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str())
-                ).peekable();
+                let mut paths = path
+                    .into_iter()
+                    .chain(
+                        arguments["paths"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|p| p.as_str()),
+                    )
+                    .peekable();
                 paths.peek().is_some() && paths.all(|path| inside(path).is_some())
             }
             "ls" => inside(path.unwrap_or(".")).is_some_and(|p| p.is_dir()),

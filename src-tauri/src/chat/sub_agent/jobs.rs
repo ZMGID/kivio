@@ -516,9 +516,9 @@ impl JobManager {
     }
 
     pub(crate) fn has_running_in_root(&self, root: &str) -> bool {
-        self.lock().values().any(|job| {
-            job.snapshot.root == root && job.snapshot.status == JobStatus::Running
-        })
+        self.lock()
+            .values()
+            .any(|job| job.snapshot.root == root && job.snapshot.status == JobStatus::Running)
     }
 
     /// Running jobs owned by `owner_id` in `root`, registration order.

@@ -40,21 +40,26 @@ impl PendingImage {
     ) -> Result<ToolOutput, String> {
         workspace_source(app, source, grant, true)?;
         let state = app.state::<AppState>();
-        let files = state.chat_runtime()
+        let files = state
+            .chat_runtime()
             .while_generation_active(source, self.generation, || {
-                state.chat_protocol().publish_cli_artifacts(source, &self.run, || {
-                    if Instant::now() >= deadline {
-                        return Err(super::CHAT_TIMEOUT_MESSAGE.into());
-                    }
-                    self.staged.publish()
-                })
+                state
+                    .chat_protocol()
+                    .publish_cli_artifacts(source, &self.run, || {
+                        if Instant::now() >= deadline {
+                            return Err(super::CHAT_TIMEOUT_MESSAGE.into());
+                        }
+                        self.staged.publish()
+                    })
             })
             .ok_or("The Kivio turn ended before image delivery")??;
         let mut images = Vec::with_capacity(files.len());
         for artifact in files {
             let id = artifact.id.as_deref().expect("staged images have an ID");
             let link = format!("artifact://{id}");
-            output.text.push_str(&format!("\n[{}]({link})", artifact.name));
+            output
+                .text
+                .push_str(&format!("\n[{}]({link})", artifact.name));
             if let Some(path) = &artifact.path {
                 output.text.push_str(&format!(" — {path}"));
             }
@@ -172,27 +177,46 @@ impl Service {
                     .await?
             }
             Self::GenerateImage => {
-                let (run, message) = state.chat_protocol()
+                let (run, message) = state
+                    .chat_protocol()
                     .single_running(source, |run| (run.run_id.clone(), run.message_id.clone()))
                     .ok_or("Image generation requires an active Kivio turn")?;
                 let runtime = state.chat_runtime();
-                let generation = runtime.reply_generation(source, &run)
+                let generation = runtime
+                    .reply_generation(source, &run)
                     .ok_or("Kivio turn ended")?;
-                let stopped = runtime.generation_cancellation(source, generation)
+                let stopped = runtime
+                    .generation_cancellation(source, generation)
                     .ok_or("Kivio turn ended")?;
                 let prepare = async {
                     let result = Box::pin(image_generation::tool_generate_image(
-                        app, &state, Some(source), args,
-                    )).await?;
+                        app,
+                        &state,
+                        Some(source),
+                        args,
+                    ))
+                    .await?;
                     if result.is_error {
                         return Err(result.content);
                     }
                     let (app, source, args) = (app.clone(), source.to_owned(), args.clone());
                     let staged = tauri::async_runtime::spawn_blocking(move || {
-                        artifacts::stage_generated_images(&app, &source, &message, &args, result.artifacts)
-                    }).await.map_err(|error| error.to_string())??;
+                        artifacts::stage_generated_images(
+                            &app,
+                            &source,
+                            &message,
+                            &args,
+                            result.artifacts,
+                        )
+                    })
+                    .await
+                    .map_err(|error| error.to_string())??;
                     let mut output = ToolOutput::from(result.content);
-                    output.pending_image = Some(PendingImage { run, generation, staged });
+                    output.pending_image = Some(PendingImage {
+                        run,
+                        generation,
+                        staged,
+                    });
                     Ok(output)
                 };
                 return tokio::select! {

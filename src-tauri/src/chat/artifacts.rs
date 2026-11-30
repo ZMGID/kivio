@@ -634,7 +634,9 @@ pub(crate) fn stage_generated_images(
         artifact.size_bytes = Some(bytes.len() as u64);
         artifact.data_url = super::attachments::make_thumbnail_data_url(&bytes).unwrap_or_default();
         let record = ArtifactRecord {
-            work_id: parent.as_ref().map_or_else(|| id.clone(), |r| r.work_id.clone()),
+            work_id: parent
+                .as_ref()
+                .map_or_else(|| id.clone(), |r| r.work_id.clone()),
             parent_id: parent.as_ref().map(|r| r.id.clone()),
             id: id.clone(),
             conversation_id: conversation.to_owned(),
@@ -645,7 +647,9 @@ pub(crate) fn stage_generated_images(
             delivered: true,
             artifact: artifact.clone(),
         };
-        staged.files.push(StagedFile::write(&root, destination, &bytes)?);
+        staged
+            .files
+            .push(StagedFile::write(&root, destination, &bytes)?);
         staged.records.push(StagedFile::write(
             &root,
             record_path(&root, &id)?,
@@ -1532,8 +1536,14 @@ mod tests {
         fs::write(&existing, b"existing record").unwrap();
         let stage = |target, bytes: &[u8]| StagedFile::write(dir.path(), target, bytes).unwrap();
         let images = StagedGeneratedImages {
-            files: vec![stage(files.join("one.png"), b"one"), stage(files.join("two.png"), b"two")],
-            records: vec![stage(records.join("art_new.json"), b"new record"), stage(existing.clone(), b"replacement")],
+            files: vec![
+                stage(files.join("one.png"), b"one"),
+                stage(files.join("two.png"), b"two"),
+            ],
+            records: vec![
+                stage(records.join("art_new.json"), b"new record"),
+                stage(existing.clone(), b"replacement"),
+            ],
             artifacts: Vec::new(),
         };
 

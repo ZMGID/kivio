@@ -1,7 +1,9 @@
 use super::*;
 use crate::app_mcp::{complete_tool_call, issue_chat_credential, CatalogCall, ChatMcpClient};
 use crate::chat::{
-    knowledge_base as kb, orchestration_queue::OrchestrationQueue, protocol::{finish_run, register_run},
+    knowledge_base as kb,
+    orchestration_queue::OrchestrationQueue,
+    protocol::{finish_run, register_run},
     repository::repository,
 };
 use crate::external_agents::run::regression_tests::{
@@ -207,23 +209,42 @@ fn staged_mcp_images_are_discarded_when_the_request_or_turn_ends() {
             let state = app.state::<AppState>();
             let protocol = state.chat_protocol();
             let runtime = state.chat_runtime();
-            let attachment_dir = crate::chat::storage::conversation_attachments_path(app, source).unwrap();
+            let attachment_dir =
+                crate::chat::storage::conversation_attachments_path(app, source).unwrap();
             let works_dir = app.path().app_data_dir().unwrap().join("artifacts");
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let name = Service::GenerateImage.name();
             let arguments = json!({"prompt":"a marigold"});
-            for run in ["cancel-request", "revoke", "stop-generation", "drain-reply", "timeout"] {
+            for run in [
+                "cancel-request",
+                "revoke",
+                "stop-generation",
+                "drain-reply",
+                "timeout",
+            ] {
                 let generation = runtime.begin_generation(source);
                 assert!(runtime.try_register_reply(source, run, Some(generation)));
                 register_run(app, source, run, "image_message", 0);
-                let credential = issue_chat_credential(app, source, ChatMcpClient::Standard).await.unwrap();
+                let credential = issue_chat_credential(app, source, ChatMcpClient::Standard)
+                    .await
+                    .unwrap();
                 mcp_initialize(&client, &credential).await;
                 let session = credential._lease.session.clone();
                 let (cancel, cancelled) = oneshot::channel();
-                session.control.lock().unwrap().calls.insert("42".into(), Some(cancel));
+                session
+                    .control
+                    .lock()
+                    .unwrap()
+                    .calls
+                    .insert("42".into(), Some(cancel));
                 let staged = session.backend.call(name, &arguments).await.unwrap();
                 assert_eq!(std::fs::read_dir(&attachment_dir).unwrap().count(), 0);
-                assert_eq!(std::fs::read_dir(works_dir.join("records")).unwrap().count(), 0);
+                assert_eq!(
+                    std::fs::read_dir(works_dir.join("records"))
+                        .unwrap()
+                        .count(),
+                    0
+                );
 
                 match run {
                     "cancel-request" => {
@@ -233,21 +254,46 @@ fn staged_mcp_images_are_discarded_when_the_request_or_turn_ends() {
                     "revoke" => drop(credential),
                     "stop-generation" => assert!(runtime.cancel_run(source, run)),
                     "drain-reply" => assert!(protocol.take_cli_artifacts(run).is_empty()),
-                    "timeout" => {},
+                    "timeout" => {}
                     _ => unreachable!(),
                 }
-                let deadline = if run == "timeout" { Instant::now() } else { Instant::now() + std::time::Duration::from_secs(1) };
-                let result = complete_tool_call(&session, "42", CatalogCall::Invoke { name, arguments: &arguments }, staged, deadline);
+                let deadline = if run == "timeout" {
+                    Instant::now()
+                } else {
+                    Instant::now() + std::time::Duration::from_secs(1)
+                };
+                let result = complete_tool_call(
+                    &session,
+                    "42",
+                    CatalogCall::Invoke {
+                        name,
+                        arguments: &arguments,
+                    },
+                    staged,
+                    deadline,
+                );
                 match run {
                     "cancel-request" => assert!(matches!(result, Err(StatusCode::ACCEPTED))),
                     "revoke" => assert!(matches!(result, Err(StatusCode::UNAUTHORIZED))),
-                    "timeout" => assert!(matches!(result, Ok(Err(error)) if error.contains("timed out"))),
-                    _ => assert!(matches!(result, Ok(Err(error)) if error.contains("ended before image delivery"))),
+                    "timeout" => {
+                        assert!(matches!(result, Ok(Err(error)) if error.contains("timed out")))
+                    }
+                    _ => assert!(
+                        matches!(result, Ok(Err(error)) if error.contains("ended before image delivery"))
+                    ),
                 }
                 assert!(protocol.take_cli_artifacts(run).is_empty());
                 assert_eq!(std::fs::read_dir(&attachment_dir).unwrap().count(), 0);
-                assert_eq!(std::fs::read_dir(works_dir.join("records")).unwrap().count(), 0);
-                assert!(!std::fs::read_dir(&works_dir).unwrap().flatten().any(|entry| entry.path().is_file()));
+                assert_eq!(
+                    std::fs::read_dir(works_dir.join("records"))
+                        .unwrap()
+                        .count(),
+                    0
+                );
+                assert!(!std::fs::read_dir(&works_dir)
+                    .unwrap()
+                    .flatten()
+                    .any(|entry| entry.path().is_file()));
                 finish_run(app, run, "done", "", 0);
                 runtime.finish_reply_generation(source, run, generation);
             }
@@ -279,7 +325,12 @@ fn installed_cli_saves_kivio_image_in_its_reply() {
             let send = send_automation_message_when_idle(
                 app,
                 source,
-                |_| Ok(Some((format!("msg_{}", uuid::Uuid::new_v4()), prompt.into()))),
+                |_| {
+                    Ok(Some((
+                        format!("msg_{}", uuid::Uuid::new_v4()),
+                        prompt.into(),
+                    )))
+                },
                 &|_, _| Ok(()),
             );
             let (_, outcome) = tokio::select! {

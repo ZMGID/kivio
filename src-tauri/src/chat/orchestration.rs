@@ -1054,7 +1054,10 @@ pub(crate) fn chat_get_delegated_task(
     }
     Ok(DelegatedTaskView {
         status: entry.status,
-        waiting_for_input: app.state::<AppState>().chat_protocol().has_pending_input(&thread_id),
+        waiting_for_input: app
+            .state::<AppState>()
+            .chat_protocol()
+            .has_pending_input(&thread_id),
         error: entry.error,
     })
 }
@@ -1144,7 +1147,8 @@ pub(crate) fn chat_get_delegation_projection(
                 thread_id: child.thread_id,
                 parent_message_id: child.parent_message_id,
                 title: header.map(|row| row.title.clone()).unwrap_or(child.title),
-                runtime: header.and_then(|row| runtime_agent_id(&row.agent_runtime).map(str::to_owned)),
+                runtime: header
+                    .and_then(|row| runtime_agent_id(&row.agent_runtime).map(str::to_owned)),
                 model: header.and_then(|row| {
                     if row.agent_runtime.is_external() {
                         row.agent_runtime.external_model.clone()
@@ -1172,12 +1176,16 @@ pub(crate) fn chat_get_delegation_projection(
             header.and_then(|row| runtime_agent_id(&row.agent_runtime).map(str::to_owned))
         });
         let agent_name = agent_id.as_deref().map(|id| {
-            registry::get_agent_def(id).map_or(
-                if id == "kivio" { "Kivio" } else { id },
-                |agent| agent.name,
-            ).to_owned()
+            registry::get_agent_def(id)
+                .map_or(if id == "kivio" { "Kivio" } else { id }, |agent| agent.name)
+                .to_owned()
         });
-        DelegationParentView { thread_id: origin.thread_id, title, agent_id, agent_name }
+        DelegationParentView {
+            thread_id: origin.thread_id,
+            title,
+            agent_id,
+            agent_name,
+        }
     });
     Ok(DelegationProjection { children, parent })
 }
@@ -2118,7 +2126,10 @@ mod tests {
                 let mut nested = child.clone();
                 nested.id = "conv_stop_nested".into();
                 for conversation in [&parent, &child, &nested] {
-                    repository(app).create(app, conversation.clone()).await.unwrap();
+                    repository(app)
+                        .create(app, conversation.clone())
+                        .await
+                        .unwrap();
                 }
 
                 let queue = app.state::<OrchestrationQueue>();
@@ -2164,14 +2175,22 @@ mod tests {
                     .await
                     .unwrap_err()
                     .contains("scope changed"));
-                assert!(chat_cancel_delegated_task(app.clone(), child.id.clone(), task.id.clone())
-                    .await
-                    .is_err());
+                assert!(
+                    chat_cancel_delegated_task(app.clone(), child.id.clone(), task.id.clone())
+                        .await
+                        .is_err()
+                );
                 chat_cancel_delegated_task(app.clone(), parent.id.clone(), task.id.clone())
                     .await
                     .unwrap();
-                assert_eq!(queue.get(&parent.id, &task.id).unwrap().status, QueueStatus::Cancelled);
-                assert_eq!(queue.get(&child.id, &nested_task.id).unwrap().status, QueueStatus::Cancelled);
+                assert_eq!(
+                    queue.get(&parent.id, &task.id).unwrap().status,
+                    QueueStatus::Cancelled
+                );
+                assert_eq!(
+                    queue.get(&child.id, &nested_task.id).unwrap().status,
+                    QueueStatus::Cancelled
+                );
             });
         });
     }
@@ -2207,7 +2226,12 @@ mod tests {
                 let client = reqwest::Client::builder().no_proxy().build().unwrap();
                 mcp_initialize(&client, &lease).await;
                 let read_child = || {
-                    mcp_call(&client, &lease, "kivio_thread_read", json!({"thread_id":child.id}))
+                    mcp_call(
+                        &client,
+                        &lease,
+                        "kivio_thread_read",
+                        json!({"thread_id":child.id}),
+                    )
                 };
                 let response = read_child().await;
                 assert_eq!(response["isError"], false, "{response}");
@@ -2220,7 +2244,12 @@ mod tests {
                     .unwrap();
                 let response = read_child().await;
                 assert_eq!(response["isError"], true, "{response}");
-                assert!(response.to_string().contains("delegated runtime scope changed"), "{response}");
+                assert!(
+                    response
+                        .to_string()
+                        .contains("delegated runtime scope changed"),
+                    "{response}"
+                );
             });
         });
     }

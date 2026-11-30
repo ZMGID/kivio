@@ -515,7 +515,11 @@ pub async fn dock_pr_links(
 
 // ---- 详情 ----
 
-fn pr_detail_sync(workdir: &str, number: u64, reference: &str) -> Result<PullRequestDetail, String> {
+fn pr_detail_sync(
+    workdir: &str,
+    number: u64,
+    reference: &str,
+) -> Result<PullRequestDetail, String> {
     let state = ensure_ready_state(workdir)?;
     let value = gh_json(
         &state.repo_root,

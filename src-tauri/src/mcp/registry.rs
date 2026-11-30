@@ -1305,7 +1305,9 @@ async fn call_native_tool(
     let workspace = resolve_native_workspace(
         app,
         &settings.chat_tools.native_tools.working_directory,
-        native_ctx.as_ref().map(|ctx| (ctx.conversation_id.as_str(), ctx.run_id.as_str())),
+        native_ctx
+            .as_ref()
+            .map(|ctx| (ctx.conversation_id.as_str(), ctx.run_id.as_str())),
     )
     .await?;
 
@@ -1478,16 +1480,14 @@ pub(crate) async fn resolve_native_workspace(
     let Some((conversation_id, run_id)) = run else {
         return Ok(NativeToolWorkspace::standalone());
     };
-    if let Some(directory) = crate::chat::sub_agent::lifecycle::cwd_for_run(
-        &app.state::<AppState>().sub_agents,
-        run_id,
-    ) {
+    if let Some(directory) =
+        crate::chat::sub_agent::lifecycle::cwd_for_run(&app.state::<AppState>().sub_agents, run_id)
+    {
         return Ok(NativeToolWorkspace::conversation(directory));
     }
-    if let Some(workspace) = crate::automation::workspace_for_conversation(
-        working_directory,
-        conversation_id,
-    ) {
+    if let Some(workspace) =
+        crate::automation::workspace_for_conversation(working_directory, conversation_id)
+    {
         return workspace;
     }
     let (owned_app, id) = (app.clone(), conversation_id.to_owned());

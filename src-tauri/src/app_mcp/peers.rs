@@ -391,7 +391,8 @@ pub(super) fn include_peer_targets(
         if matches!(client, super::ChatMcpClient::Antigravity) {
             // Antigravity adds toolSummary to the root before validating direct calls.
             // Nested closed object variants would reject the CLI's own field.
-            definition["inputSchema"]["properties"]["target"] = remote["properties"]["target"].take();
+            definition["inputSchema"]["properties"]["target"] =
+                remote["properties"]["target"].take();
         } else {
             let local = definition["inputSchema"].take();
             definition["inputSchema"] = json!({"type":"object","oneOf":[local,remote]});

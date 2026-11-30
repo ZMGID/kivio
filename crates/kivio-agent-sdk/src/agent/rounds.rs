@@ -78,7 +78,9 @@ pub(crate) async fn run_tool_round(
                 state.history.push(result.clone());
                 state.generated_api_messages.push(result);
             }
-            return ToolRoundOutcome::Failed(AgentFailure::host("checkpoint_tool_dispatch")(message));
+            return ToolRoundOutcome::Failed(AgentFailure::host("checkpoint_tool_dispatch")(
+                message,
+            ));
         }
     }
     let round_result = execute_tool_round(

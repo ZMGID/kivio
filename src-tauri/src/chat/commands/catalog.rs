@@ -75,7 +75,11 @@ pub(crate) async fn chat_get_conversations(
     sidebar: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let sidebar = sidebar.unwrap_or(false);
-    let (read_offset, read_limit) = if sidebar { (0, usize::MAX) } else { (offset, limit) };
+    let (read_offset, read_limit) = if sidebar {
+        (0, usize::MAX)
+    } else {
+        (offset, limit)
+    };
     let mut conversations = crate::chat::repository::repository(&app)
         .list(&app, read_offset, read_limit, folder, project_id, set_id)
         .await
@@ -714,8 +718,18 @@ pub(crate) async fn create_chat_conversation_internal(
     reuse_blank: bool,
 ) -> Result<Conversation, String> {
     create_chat_conversation_configured(
-        app, state, provider_id, model, folder, project_id, set_id, assistant_id, reuse_blank, None,
-    ).await
+        app,
+        state,
+        provider_id,
+        model,
+        folder,
+        project_id,
+        set_id,
+        assistant_id,
+        reuse_blank,
+        None,
+    )
+    .await
 }
 
 pub(crate) struct ConversationLaunch {

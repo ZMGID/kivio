@@ -399,7 +399,9 @@ async fn run_external_cli_reply_owned(
     );
     let schedule_mcp = settings.chat_tools.native_tools.scheduled_tasks
         && !crate::external_agents::wsl::is_wsl_target(&resolved_bin)
-        && app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>().is_some();
+        && app
+            .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+            .is_some();
     if !is_slash && schedule_mcp {
         daemon_instructions.push_str("\n\n");
         daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
@@ -969,27 +971,30 @@ async fn run_external_cli_reply_owned(
     // （`--permission-prompt-tool stdio`），从 argv 读回来就不可能与 `build_args` 分叉。
     // 没有这条 flag 的 CLI（dsh 的 `session/ask`）靠 `ask_user::needs_host` 开通道，
     // 否则问用户会卡在 `NO_PROVIDER`。
-    let approval_host = (turn_needs_approval_host(&args, def)
-        || use_chat_mcp_questions(def, &resolved_bin))
-    .then(|| ApprovalHost {
-        app,
-        state,
-        conversation_id: &conversation_id,
-        run_id: &run_id,
-        generation: run_generation,
-        agent_id: &agent_id,
-        auto_allow_tools: std::sync::atomic::AtomicBool::new(
-            permission_mode_from_args(&args).is_some_and(
-                crate::external_agents::providers::claude::claude_mode_auto_allows_tools,
-            ) || (matches!(def.run.approval, ApprovalStrategy::GrokAlwaysApprove)
-                && args.iter().any(|arg| arg == "--always-approve"))
-                || crate::external_agents::ask_user::auto_allow_ordinary_tools(&agent_id)
-                || (matches!(def.stream_format, StreamFormat::AcpJsonRpc | StreamFormat::AntigravityAcp)
-                    && build_options.sandbox.as_deref().map(str::trim).is_none_or(|mode| {
-                        mode.is_empty() || def.delegation.is_unrestricted(Some(mode))
-                    })),
-        ),
-    });
+    let approval_host =
+        (turn_needs_approval_host(&args, def) || use_chat_mcp_questions(def, &resolved_bin)).then(
+            || ApprovalHost {
+                app,
+                state,
+                conversation_id: &conversation_id,
+                run_id: &run_id,
+                generation: run_generation,
+                agent_id: &agent_id,
+                auto_allow_tools: std::sync::atomic::AtomicBool::new(
+                    permission_mode_from_args(&args).is_some_and(
+                        crate::external_agents::providers::claude::claude_mode_auto_allows_tools,
+                    ) || (matches!(def.run.approval, ApprovalStrategy::GrokAlwaysApprove)
+                        && args.iter().any(|arg| arg == "--always-approve"))
+                        || crate::external_agents::ask_user::auto_allow_ordinary_tools(&agent_id)
+                        || (matches!(
+                            def.stream_format,
+                            StreamFormat::AcpJsonRpc | StreamFormat::AntigravityAcp
+                        ) && build_options.sandbox.as_deref().map(str::trim).is_none_or(
+                            |mode| mode.is_empty() || def.delegation.is_unrestricted(Some(mode)),
+                        )),
+                ),
+            },
+        );
 
     // Drain stderr concurrently with the stdout read below: keeps a full stderr pipe from
     // blocking the child, and captures failure text a silent (non-JSON, empty-stdout) run would
@@ -1351,7 +1356,10 @@ async fn run_external_cli_reply_owned(
             record.structured_content = Some(answer);
         }
     }
-    merge_cli_messages(&mut tool_calls, state.chat_protocol().take_cli_messages(&run_id));
+    merge_cli_messages(
+        &mut tool_calls,
+        state.chat_protocol().take_cli_messages(&run_id),
+    );
     push_assistant_message(
         app,
         state,
@@ -4496,7 +4504,12 @@ async fn connect_persistent_session(
                             app.state::<AppState>()
                                 .external_live_sessions()
                                 .with_current(&conversation_id, &identity, || {
-                                    apply_idle_external_event(&app, &conversation_id, event, &identity);
+                                    apply_idle_external_event(
+                                        &app,
+                                        &conversation_id,
+                                        event,
+                                        &identity,
+                                    );
                                 });
                         }));
                     }
@@ -5227,7 +5240,10 @@ fn apply_unified_event(
                 })
             {
                 if status != "running"
-                    && record.structured_content.as_ref().is_some_and(|input| input["provider"] == "grok")
+                    && record
+                        .structured_content
+                        .as_ref()
+                        .is_some_and(|input| input["provider"] == "grok")
                 {
                     apply_subagent_card_update(
                         record,
@@ -5606,20 +5622,28 @@ fn merge_cli_messages(tool_calls: &mut Vec<ToolCallRecord>, messages: Vec<ToolCa
 }
 
 fn acp_wrapped_schedule(input: &serde_json::Value) -> bool {
-    if !matches!(input["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
+    if !matches!(
+        input["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    ) {
         return false;
     }
     let raw = &input["rawInput"];
     let grok = &input["_meta"]["x.ai/tool"];
     if grok["namespace"] == "grok_build" && grok["name"] == "use_tool" {
-        return raw["tool_name"] == "Kivio-server__tool_call" && raw["tool_input"]["name"] == "schedule";
+        return raw["tool_name"] == "Kivio-server__tool_call"
+            && raw["tool_input"]["name"] == "schedule";
     }
     // Gemini's generated ID repeats the dispatcher name before a timestamp and index.
-    let qualified_id = input["toolCallId"].as_str()
+    let qualified_id = input["toolCallId"]
+        .as_str()
         .and_then(|id| id.strip_prefix("mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_"))
         .and_then(|tail| tail.split_once('_'))
-        .is_some_and(|(stamp, index)| [stamp, index].into_iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())));
+        .is_some_and(|(stamp, index)| {
+            [stamp, index]
+                .into_iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        });
     if !qualified_id {
         return false;
     }
@@ -5661,21 +5685,23 @@ fn preserve_kivio_mcp_result(
         Some("tool_call") => input.get("rawInput").unwrap_or(input)["name"].as_str(),
         name => name,
     };
-    if !acp_wrapped_schedule(input) && !matches!(
-        name,
-        Some(
-            "delegate_task"
-                | "kivio_thread_launch"
-                | "create_threads"
-                | "kivio_thread_transfer"
-                | "schedule"
-                | "kivio_web_search"
-                | "kivio_web_fetch"
-                | "kivio_knowledge_search"
-                | "kivio_generate_image"
-                | "send_to_user"
+    if !acp_wrapped_schedule(input)
+        && !matches!(
+            name,
+            Some(
+                "delegate_task"
+                    | "kivio_thread_launch"
+                    | "create_threads"
+                    | "kivio_thread_transfer"
+                    | "schedule"
+                    | "kivio_web_search"
+                    | "kivio_web_fetch"
+                    | "kivio_knowledge_search"
+                    | "kivio_generate_image"
+                    | "send_to_user"
+            )
         )
-    ) {
+    {
         return;
     }
     let envelope: serde_json::Value = if structured_content.is_none() {
@@ -5683,9 +5709,12 @@ fn preserve_kivio_mcp_result(
     } else {
         serde_json::Value::Null
     };
-    let blocks = envelope.as_array().or_else(|| envelope["content"].as_array());
+    let blocks = envelope
+        .as_array()
+        .or_else(|| envelope["content"].as_array());
     let text = blocks.map(|blocks| {
-        blocks.iter()
+        blocks
+            .iter()
             .filter(|block| block["type"] == "text")
             .filter_map(|block| block["text"].as_str())
             .collect::<Vec<_>>()
@@ -5694,7 +5723,8 @@ fn preserve_kivio_mcp_result(
     let text = text.as_deref().unwrap_or(content);
     let structured = structured_content
         .or_else(|| {
-            envelope.get("structuredContent")
+            envelope
+                .get("structuredContent")
                 .filter(|value| value.is_object())
                 .cloned()
         })
@@ -5707,7 +5737,10 @@ fn preserve_kivio_mcp_result(
         if let Some(structured) = structured {
             input.insert("kivioMcpResult".into(), structured);
         }
-        input.insert("kivioMcpText".into(), truncate_for_preview(text, 800).into());
+        input.insert(
+            "kivioMcpText".into(),
+            truncate_for_preview(text, 800).into(),
+        );
     }
 }
 
@@ -6130,30 +6163,57 @@ mod tests {
         let content = result.to_string();
         let title = "tool_call(name: schedule, arguments: (action: create))";
         for (name, input, expected) in [
-            ("use_tool", serde_json::json!({"sessionUpdate":"tool_call","title":"use_tool","_meta":{"x.ai/tool":{"name":"use_tool","namespace":"grok_build"}},
-                "rawInput":{"variant":"UseTool","tool_name":"Kivio-server__tool_call","tool_input":{"name":"schedule","arguments":{"action":"create"}}}}), true),
-            (title, serde_json::json!({"sessionUpdate":"tool_call","title":title,
-                "toolCallId":"mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}), true),
-            (title, serde_json::json!({"sessionUpdate":"tool_call","title":title,
-                "toolCallId":"mcp_Calendar_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}), false),
-            (title, serde_json::json!({"sessionUpdate":"tool_call","title":title,"rawInput":{"name":"other"},
-                "toolCallId":"mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}), false),
+            (
+                "use_tool",
+                serde_json::json!({"sessionUpdate":"tool_call","title":"use_tool","_meta":{"x.ai/tool":{"name":"use_tool","namespace":"grok_build"}},
+                "rawInput":{"variant":"UseTool","tool_name":"Kivio-server__tool_call","tool_input":{"name":"schedule","arguments":{"action":"create"}}}}),
+                true,
+            ),
+            (
+                title,
+                serde_json::json!({"sessionUpdate":"tool_call","title":title,
+                "toolCallId":"mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}),
+                true,
+            ),
+            (
+                title,
+                serde_json::json!({"sessionUpdate":"tool_call","title":title,
+                "toolCallId":"mcp_Calendar_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}),
+                false,
+            ),
+            (
+                title,
+                serde_json::json!({"sessionUpdate":"tool_call","title":title,"rawInput":{"name":"other"},
+                "toolCallId":"mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}),
+                false,
+            ),
         ] {
             let mut record = render_test_record(name, input);
             apply_external_tool_result(&mut record, &content, false, 3);
             preserve_kivio_mcp_result(&mut record, &content, None);
-            let saved = record.structured_content.as_ref().unwrap().get("kivioMcpResult");
+            let saved = record
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("kivioMcpResult");
             assert_eq!(saved, expected.then_some(&result));
         }
     }
 
     #[test]
     fn pi_mcp_image_results_keep_the_plain_preview_and_structured_links() {
-        let result = serde_json::json!({"images":[{"id":"art_pi_image","url":"artifact://art_pi_image"}]});
+        let result =
+            serde_json::json!({"images":[{"id":"art_pi_image","url":"artifact://art_pi_image"}]});
         let text = "Generated 1 image.\n[image.png](artifact://art_pi_image)";
         for (tool, arguments) in [
-            ("kivio_generate_image", serde_json::json!({"prompt":"a marigold"})),
-            ("tool_call", serde_json::json!({"name":"kivio_generate_image","arguments":{"prompt":"a marigold"}})),
+            (
+                "kivio_generate_image",
+                serde_json::json!({"prompt":"a marigold"}),
+            ),
+            (
+                "tool_call",
+                serde_json::json!({"name":"kivio_generate_image","arguments":{"prompt":"a marigold"}}),
+            ),
         ] {
             let name = format!("mcp__Kivio-server__{tool}");
             let frame = serde_json::json!({
@@ -6162,15 +6222,26 @@ mod tests {
                 "isError":false,
             });
             let mut events = Vec::new();
-            crate::external_agents::session::pi_rpc::map_pi_rpc_event(&frame, &mut |event| events.push(event));
-            let Some(UnifiedAgentEvent::ToolResult { content, structured_content, is_error, .. }) = events.pop() else {
+            crate::external_agents::session::pi_rpc::map_pi_rpc_event(&frame, &mut |event| {
+                events.push(event)
+            });
+            let Some(UnifiedAgentEvent::ToolResult {
+                content,
+                structured_content,
+                is_error,
+                ..
+            }) = events.pop()
+            else {
                 panic!("expected Pi tool result");
             };
             let mut record = render_test_record(&name, arguments);
             apply_external_tool_result(&mut record, &content, is_error, 3);
             preserve_kivio_mcp_result(&mut record, &content, structured_content);
             assert_eq!(record.result_preview.as_deref(), Some(text));
-            assert_eq!(record.structured_content.as_ref().unwrap()["kivioMcpResult"], result);
+            assert_eq!(
+                record.structured_content.as_ref().unwrap()["kivioMcpResult"],
+                result
+            );
         }
     }
 

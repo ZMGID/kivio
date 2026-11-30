@@ -377,11 +377,18 @@ impl ClientTool {
                     "arguments": "{}", "status": "success", "started_at": chrono::Utc::now().timestamp_millis(),
                     "structured_content": {"kivioMessage": args["message"]},
                 })).map_err(|e| e.to_string())?;
-                state.chat_runtime().while_generation_active(source, *generation, || {
-                    state.chat_protocol().stage_cli_message(source, &run, record.clone())?;
-                    crate::chat::commands::interaction::emit_chat_tool_record(app, &run, &record);
-                    Ok::<_, String>(())
-                }).ok_or("The Kivio turn ended before message delivery")??;
+                state
+                    .chat_runtime()
+                    .while_generation_active(source, *generation, || {
+                        state
+                            .chat_protocol()
+                            .stage_cli_message(source, &run, record.clone())?;
+                        crate::chat::commands::interaction::emit_chat_tool_record(
+                            app, &run, &record,
+                        );
+                        Ok::<_, String>(())
+                    })
+                    .ok_or("The Kivio turn ended before message delivery")??;
                 Ok(json!({"sent":true,"message_id":id}))
             }
             Self::Ask | Self::Secret => {

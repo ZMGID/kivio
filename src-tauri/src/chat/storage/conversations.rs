@@ -443,7 +443,12 @@ pub fn get_conversations(
         .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
     // 分页
-    Ok(index.conversations.into_iter().skip(offset).take(limit).collect())
+    Ok(index
+        .conversations
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect())
 }
 
 pub(super) fn reusable_blank_index_matches(

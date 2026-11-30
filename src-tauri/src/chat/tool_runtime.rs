@@ -242,10 +242,17 @@ async fn before_tool_call(
     let policy = settings.chat_tools.approval_policy.as_str();
     let mut needs_consent = crate::chat::agent_preparation::tool_requires_session_consent(tool)
         && !matches!(policy, "auto" | "always_confirm");
-    if needs_consent && hook_approval_reason.is_none()
-        && policy == "readonly_auto_sensitive_confirm" && tool.is_read_only_tool() {
+    if needs_consent
+        && hook_approval_reason.is_none()
+        && policy == "readonly_auto_sensitive_confirm"
+        && tool.is_read_only_tool()
+    {
         let arguments = &call.arguments;
-        if tool.name == "read" && arguments["path"].as_str().is_some_and(|p| p.starts_with("tool://")) {
+        if tool.name == "read"
+            && arguments["path"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("tool://"))
+        {
             needs_consent = false;
         } else if matches!(tool.name.as_str(), "read" | "ls" | "grep") {
             if let Some(workspace) = dispatcher.read_workspace(ctx).await {
@@ -253,7 +260,9 @@ async fn before_tool_call(
             }
         }
     }
-    if !interactive_approval && (hook_approval_reason.is_some() || requires_approval || needs_consent || asks_user) {
+    if !interactive_approval
+        && (hook_approval_reason.is_some() || requires_approval || needs_consent || asks_user)
+    {
         let reason = "多答模式无法安全审批；请改用单模型执行，或在设置中显式选择自动授权。Interactive approval is unavailable in parallel answers; use single-model mode or explicitly select automatic authorization.";
         record.status = AgentToolStatus::Skipped;
         record.duration_ms = Some(0);

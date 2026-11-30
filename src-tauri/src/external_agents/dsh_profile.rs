@@ -917,7 +917,10 @@ async fn install_packages(bin: &Path, core_version: &str, home: &Path) -> Result
     crate::external_agents::installer::pin_official_npm_registry(&mut command);
     let config = crate::external_agents::overrides::agent_config("dsh").unwrap_or_default();
     configure_profile_install(&mut command, &config.providers, home);
-    command.env("PATH", crate::external_agents::installer::node_install_path());
+    command.env(
+        "PATH",
+        crate::external_agents::installer::node_install_path(),
+    );
     let package_specs = versioned_package_specs(core_version);
     #[cfg(unix)]
     {

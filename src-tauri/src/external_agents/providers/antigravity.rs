@@ -177,12 +177,21 @@ mod tests {
             sandbox: None,
         };
         let args = build_antigravity_args(&ctx, &options, Some("must go to stdin"));
-        assert_eq!(args, ["acp", "--dangerously-skip-permissions", "--add-dir", r"C:\my project"]);
+        assert_eq!(
+            args,
+            [
+                "acp",
+                "--dangerously-skip-permissions",
+                "--add-dir",
+                r"C:\my project"
+            ]
+        );
         let report = antigravity_report_settings(&ctx, &options);
         assert!(report.windows(2).any(|w| w == ["--model", "my-model"]));
         assert!(report.windows(2).any(|w| w == ["--effort", "high"]));
         options.sandbox = Some("default".into());
-        assert!(!build_antigravity_args(&ctx, &options, None).contains(&"--dangerously-skip-permissions".into()));
+        assert!(!build_antigravity_args(&ctx, &options, None)
+            .contains(&"--dangerously-skip-permissions".into()));
         options.sandbox = Some("always-proceed".into());
         assert!(build_antigravity_args(&ctx, &options, None)
             .contains(&"--dangerously-skip-permissions".into()));

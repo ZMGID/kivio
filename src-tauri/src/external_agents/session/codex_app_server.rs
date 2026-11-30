@@ -2655,7 +2655,8 @@ async fn queue_codex_server_request(
 ) -> Result<(), String> {
     let interaction = method == "item/tool/requestUserInput" || is_codex_elicitation(method);
     let approval = is_codex_tool_approval(method);
-    let approval_form = matches!(method,
+    let approval_form = matches!(
+        method,
         "mcpServer/elicitation/request" | "openai/elicitation" | "openai/elicitation/create"
     ) && super::is_mcp_tool_approval_form(id, params);
     if approval_form && !asks_for_approval {
@@ -3724,7 +3725,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let reply: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(reply["result"], json!({"action":"accept","content":{}}));
         assert!(asks.try_recv().is_err());
         assert!(pending.is_empty());
@@ -3747,7 +3749,8 @@ mod tests {
         answer_pending_codex_request(&mut writer, &request, None)
             .await
             .unwrap();
-        let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let reply: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(reply["result"]["action"], "decline");
 
         params["requestedSchema"]["properties"] = json!({"choice":{"type":"string"}});

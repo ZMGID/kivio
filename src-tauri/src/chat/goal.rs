@@ -249,7 +249,10 @@ fn require_current<'a>(
     Ok(goal)
 }
 
-fn initialize_criteria(goal: &mut GoalState, mut criteria: Vec<CriterionArg>) -> Result<(), String> {
+fn initialize_criteria(
+    goal: &mut GoalState,
+    mut criteria: Vec<CriterionArg>,
+) -> Result<(), String> {
     for criterion in &mut criteria {
         criterion.text = criterion.text.trim().to_string();
         if criterion.text.is_empty() {
@@ -271,16 +274,28 @@ fn initialize_criteria(goal: &mut GoalState, mut criteria: Vec<CriterionArg>) ->
             })
             .collect();
     } else {
-        if goal.criteria.iter().all(|c| c.required_evidence_kind.is_some()) {
+        if goal
+            .criteria
+            .iter()
+            .all(|c| c.required_evidence_kind.is_some())
+        {
             return Err("Acceptance criteria are already initialized".into());
         }
         if goal.criteria.len() != criteria.len()
-            || goal.criteria.iter().zip(&criteria).any(|(saved, supplied)| {
-                saved.text != supplied.text
-                    || saved.required_evidence_kind.is_some_and(|kind| kind != supplied.required_evidence_kind)
-            })
+            || goal
+                .criteria
+                .iter()
+                .zip(&criteria)
+                .any(|(saved, supplied)| {
+                    saved.text != supplied.text
+                        || saved
+                            .required_evidence_kind
+                            .is_some_and(|kind| kind != supplied.required_evidence_kind)
+                })
         {
-            return Err("Keep the existing criteria in order and supply only missing evidence kinds".into());
+            return Err(
+                "Keep the existing criteria in order and supply only missing evidence kinds".into(),
+            );
         }
         for (saved, supplied) in goal.criteria.iter_mut().zip(criteria) {
             saved.required_evidence_kind = Some(supplied.required_evidence_kind);
@@ -293,10 +308,18 @@ fn initialize_criteria(goal: &mut GoalState, mut criteria: Vec<CriterionArg>) ->
 
 pub(crate) fn workspace_busy(state: &AppState, conversation_id: &str) -> bool {
     state.sub_agents.jobs.has_running_in_root(conversation_id)
-        || state.background_commands_handle().pending_owners().iter().any(|owner| {
-            owner == conversation_id || state.sub_agents.registry.find_by_child_conversation(owner)
-                .is_some_and(|(root, _)| root == conversation_id)
-        })
+        || state
+            .background_commands_handle()
+            .pending_owners()
+            .iter()
+            .any(|owner| {
+                owner == conversation_id
+                    || state
+                        .sub_agents
+                        .registry
+                        .find_by_child_conversation(owner)
+                        .is_some_and(|(root, _)| root == conversation_id)
+            })
 }
 
 pub fn handle_conversation_tool_call<'a>(
@@ -321,8 +344,15 @@ pub fn handle_conversation_tool_call<'a>(
             .mutate(app, conversation_id, |conversation| {
                 match tool_name {
                     GET_GOAL_TOOL => {
-                        if is_running(conversation.goal_state.as_ref().ok_or("No Goal exists")?.status) {
-                            validation_errors = evidence::refresh(conversation, live.as_ref(), workspace_busy);
+                        if is_running(
+                            conversation
+                                .goal_state
+                                .as_ref()
+                                .ok_or("No Goal exists")?
+                                .status,
+                        ) {
+                            validation_errors =
+                                evidence::refresh(conversation, live.as_ref(), workspace_busy);
                         }
                     }
                     INIT_GOAL_CRITERIA_TOOL => {
@@ -337,7 +367,8 @@ pub fn handle_conversation_tool_call<'a>(
                             &ctx.run_id,
                         )?;
                         initialize_criteria(g, a.criteria)?;
-                        validation_errors = evidence::refresh(conversation, live.as_ref(), workspace_busy);
+                        validation_errors =
+                            evidence::refresh(conversation, live.as_ref(), workspace_busy);
                     }
                     REPORT_GOAL_PROGRESS_TOOL => {
                         let a: ProgressArgs = serde_json::from_value(arguments.clone())
@@ -366,7 +397,8 @@ pub fn handle_conversation_tool_call<'a>(
                         let summary = a.summary.trim().to_string();
                         g.progress_summary = Some(summary);
                         g.updated_at = chrono::Local::now().timestamp();
-                        validation_errors = evidence::refresh(conversation, live.as_ref(), workspace_busy);
+                        validation_errors =
+                            evidence::refresh(conversation, live.as_ref(), workspace_busy);
                         let g = conversation
                             .goal_state
                             .as_mut()
@@ -413,7 +445,8 @@ pub fn handle_conversation_tool_call<'a>(
                                 "Initialize acceptance criteria before completing the Goal".into(),
                             );
                         }
-                        validation_errors = evidence::refresh(conversation, live.as_ref(), workspace_busy);
+                        validation_errors =
+                            evidence::refresh(conversation, live.as_ref(), workspace_busy);
                         if live
                             .as_ref()
                             .is_some_and(|run| !run.pending_interactions.is_empty())
@@ -866,7 +899,10 @@ mod tests {
     async fn child_jobs_and_their_background_commands_keep_only_their_root_busy() {
         use crate::native_tools::{BackgroundCommand, BackgroundCommandStatus};
         let state = crate::state::test_app_state();
-        let (job, _) = state.sub_agents.jobs.register_inline("root", "Worker", "Leaf", "work");
+        let (job, _) = state
+            .sub_agents
+            .jobs
+            .register_inline("root", "Worker", "Leaf", "work");
         assert!(workspace_busy(&state, "root"));
         assert!(!workspace_busy(&state, "other"));
         state.sub_agents.jobs.settle(&job, Ok("done".into()));
@@ -877,14 +913,21 @@ mod tests {
             "displayName":"Leaf","agentType":"task","status":"idle","depth":2,
             "childConversationId":"subagent-root-Leaf","sessionFile":"Leaf.jsonl",
             "outputFile":"Leaf.md","lastActivity":0,"published":true
-        })).unwrap();
+        }))
+        .unwrap();
         state.sub_agents.registry.register(worker);
         let commands = state.background_commands_handle();
         commands.register(BackgroundCommand {
-            job_id: "writer".into(), conversation_id: Some("subagent-root-Leaf".into()),
-            pid: None, command: "writer".into(), cwd: ".".into(), log_path: Default::default(),
-            status: BackgroundCommandStatus::Running, started_at: std::time::SystemTime::now(),
-            kill_tx: None, reaped: None,
+            job_id: "writer".into(),
+            conversation_id: Some("subagent-root-Leaf".into()),
+            pid: None,
+            command: "writer".into(),
+            cwd: ".".into(),
+            log_path: Default::default(),
+            status: BackgroundCommandStatus::Running,
+            started_at: std::time::SystemTime::now(),
+            kill_tx: None,
+            reaped: None,
         });
         assert!(workspace_busy(&state, "root"));
         assert!(!workspace_busy(&state, "other"));
@@ -1051,7 +1094,10 @@ mod tests {
         assert!(initialize_criteria(&mut goal, vec![criterion("Build succeeds")]).is_err());
         assert!(initialize_criteria(&mut goal, vec![criterion("Tests pass")]).is_ok());
         assert_eq!(goal.criteria[0].id, "old-id");
-        assert_eq!(goal.criteria[0].required_evidence_kind, Some(GoalEvidenceKind::ToolResult));
+        assert_eq!(
+            goal.criteria[0].required_evidence_kind,
+            Some(GoalEvidenceKind::ToolResult)
+        );
         assert!(initialize_criteria(&mut goal, vec![criterion("Tests pass")]).is_err());
     }
 }

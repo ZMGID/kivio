@@ -324,7 +324,9 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                     history: None,
                     message: None,
                     error: match outcome {
-                        crate::external_agents::ExternalCliTurnOutcome::Failed(summary) => Some(summary),
+                        crate::external_agents::ExternalCliTurnOutcome::Failed(summary) => {
+                            Some(summary)
+                        }
                         _ => None,
                     },
                 })
@@ -1584,7 +1586,12 @@ mod tests {
             settings.chat_tools.task_max_recursion_depth = depth;
             let mut tools = Vec::new();
             append_main_subagent_tools(
-                &mut tools, &settings, &[], chat_mode, builder_mode, parallel_answer,
+                &mut tools,
+                &settings,
+                &[],
+                chat_mode,
+                builder_mode,
+                parallel_answer,
             );
             let task = tools
                 .iter()

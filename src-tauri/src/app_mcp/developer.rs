@@ -73,7 +73,13 @@ pub(super) fn definitions(writable: bool, allow_watches: bool) -> impl Iterator<
         .iter()
         .copied()
         .filter(move |tool| writable || !tool.metadata().1)
-        .filter(move |tool| allow_watches || !matches!(tool,DeveloperTool::PullRequestWatch | DeveloperTool::PullRequestUnwatch))
+        .filter(move |tool| {
+            allow_watches
+                || !matches!(
+                    tool,
+                    DeveloperTool::PullRequestWatch | DeveloperTool::PullRequestUnwatch
+                )
+        })
         .map(DeveloperTool::definition)
 }
 
@@ -254,8 +260,11 @@ pub(crate) async fn load_linked_pull_requests(
     let Some(repository) = github::origin_slug(&cwd).await else {
         return Ok((cwd, Vec::new()));
     };
-    let links =
-        github::links::pull_requests_for_dock(&state_directory(app)?, conversation_id, &repository)?;
+    let links = github::links::pull_requests_for_dock(
+        &state_directory(app)?,
+        conversation_id,
+        &repository,
+    )?;
     Ok((cwd, links))
 }
 

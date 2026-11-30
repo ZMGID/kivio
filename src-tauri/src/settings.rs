@@ -5591,7 +5591,8 @@ mod tests {
         for policy in ["always_confirm", "readonly_auto_sensitive_confirm", "auto"] {
             let loaded: Settings = serde_json::from_value(serde_json::json!({
                 "chatTools":{"approvalPolicy":policy}
-            })).unwrap();
+            }))
+            .unwrap();
             assert_eq!(sanitize_settings(loaded).chat_tools.approval_policy, policy);
         }
     }

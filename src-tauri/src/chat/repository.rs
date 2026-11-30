@@ -599,7 +599,11 @@ impl ConversationRepository {
         let items = Self::spawn_storage(
             move || {
                 let index = super::storage::load_index_or_scan(&app_for_read)?;
-                Ok(index.conversations.into_iter().filter(|item| ids.contains(&item.id)).collect())
+                Ok(index
+                    .conversations
+                    .into_iter()
+                    .filter(|item| ids.contains(&item.id))
+                    .collect())
             },
             "read conversation summaries",
         )
@@ -1177,8 +1181,8 @@ impl ConversationRepository {
                     super::storage::save_index(&app_for_index, &index)?;
                     if let Some(id) = delegation_metadata_changed {
                         if let Some(queue) = app_for_index
-                            .try_state::<super::orchestration_queue::OrchestrationQueue>()
-                        {
+                            .try_state::<super::orchestration_queue::OrchestrationQueue>(
+                        ) {
                             queue.notify_conversation_metadata_changed(&id);
                         }
                     }

@@ -1178,7 +1178,10 @@ impl OrchestrationQueue {
                     .iter()
                     .filter(|(_, admission)| {
                         admission.owner != VOICE_OWNER
-                            && admission.task.as_ref().is_some_and(QueuedMessage::is_delegation)
+                            && admission
+                                .task
+                                .as_ref()
+                                .is_some_and(QueuedMessage::is_delegation)
                     })
                     .map(|(child, admission)| (child.clone(), admission.owner.clone())),
             )

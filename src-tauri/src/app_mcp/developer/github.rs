@@ -343,7 +343,8 @@ async fn resolve_origin(cwd: &Path, git: &Path) -> Result<(String, String), Stri
     let remote = git_text(cwd, git, &["remote", "get-url", "origin"])
         .await
         .map_err(|error| format!("The current workspace needs a GitHub origin remote: {error}"))?;
-    let slug = remote_slug(&remote).ok_or("The current workspace's origin must be on github.com")?;
+    let slug =
+        remote_slug(&remote).ok_or("The current workspace's origin must be on github.com")?;
     Ok((remote, slug))
 }
 

@@ -15,7 +15,11 @@ const MAX_SEARCH_RESULTS: usize = 5;
 const MAX_SEARCH_ENTRY_BYTES: usize = 12 * 1024;
 
 pub(super) fn discovery_definitions(scope: ToolScope, schedules: bool) -> [Value; 2] {
-    let services = if matches!(scope, ToolScope::Voice) { "" } else { " Find Kivio services for web search, webpage fetching, knowledge base search and image generation when configured." };
+    let services = if matches!(scope, ToolScope::Voice) {
+        ""
+    } else {
+        " Find Kivio services for web search, webpage fetching, knowledge base search and image generation when configured."
+    };
     let schedule_hint = if schedules {
         " Search for schedule to manage this chat's scheduled tasks and reminders."
     } else {
@@ -52,14 +56,20 @@ pub(super) struct ToolCatalog {
 impl<B: super::Backend> super::ServerCredential<B> {
     pub(crate) fn listed_tool_names(&self) -> Vec<&str> {
         let session = &self._lease.session;
-        session.catalog.listed(session.scope).into_iter()
+        session
+            .catalog
+            .listed(session.scope)
+            .into_iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect()
     }
 
     pub(crate) fn tool_names(&self) -> std::collections::HashSet<String> {
         let catalog = &self._lease.session.catalog;
-        catalog.direct_only.iter().chain(&catalog.searchable)
+        catalog
+            .direct_only
+            .iter()
+            .chain(&catalog.searchable)
             .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
             .collect()
     }
@@ -94,7 +104,9 @@ impl ToolCatalog {
             ToolScope::Voice => {}
         }
         catalog.searchable.extend(searchable);
-        catalog.direct_only.extend(discovery_definitions(scope, catalog.has_schedule()));
+        catalog
+            .direct_only
+            .extend(discovery_definitions(scope, catalog.has_schedule()));
         if matches!(scope, ToolScope::GeminiChat) {
             let ask = crate::chat::ask_user::ask_user_tool();
             catalog.direct_only.push(json!({
@@ -107,7 +119,9 @@ impl ToolCatalog {
     }
 
     pub(super) fn has_schedule(&self) -> bool {
-        self.searchable.iter().any(|tool| tool["name"] == Tool::Schedule.name())
+        self.searchable
+            .iter()
+            .any(|tool| tool["name"] == Tool::Schedule.name())
     }
 
     pub(super) fn listed(&self, scope: ToolScope) -> Vec<&Value> {

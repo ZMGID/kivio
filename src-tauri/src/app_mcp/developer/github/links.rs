@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    issue_summary, load_json, parse_number, pull_request, repository_url, save_json, watch, Context,
-    DeveloperTool, DeveloperTool::*, Repository, ISSUES, PULLS,
+    issue_summary, load_json, parse_number, pull_request, repository_url, save_json, watch,
+    Context, DeveloperTool, DeveloperTool::*, Repository, ISSUES, PULLS,
 };
 
 static LINKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -28,7 +28,10 @@ pub(crate) struct LinkedPullRequest {
 fn links_path(state_dir: &Path, conversation: &str, repository: &str) -> PathBuf {
     let key = format!(
         "{:x}",
-        Sha256::digest(format!("{conversation}\0{}", repository.to_ascii_lowercase()))
+        Sha256::digest(format!(
+            "{conversation}\0{}",
+            repository.to_ascii_lowercase()
+        ))
     );
     state_dir.join(format!("links-{key}.json"))
 }

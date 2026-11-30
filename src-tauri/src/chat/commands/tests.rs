@@ -1119,17 +1119,33 @@ fn format_tool_approval_summary_falls_back_to_raw_arguments() {
 fn kivio_write_approvals_include_the_complete_proposed_change() {
     let long_text = format!("{} visible final instruction", "内容".repeat(900));
     for (name, args, expected) in [
-        ("kivio_feedback", serde_json::json!({"title":"Draft title","body":long_text}), "Draft title"),
-        ("kivio_environment", serde_json::json!({"custom_instructions":long_text}), "custom_instructions"),
-        ("kivio_theme", serde_json::json!({"publish":{"name":"Test theme","dark":{"text":long_text}}}), "Test theme"),
+        (
+            "kivio_feedback",
+            serde_json::json!({"title":"Draft title","body":long_text}),
+            "Draft title",
+        ),
+        (
+            "kivio_environment",
+            serde_json::json!({"custom_instructions":long_text}),
+            "custom_instructions",
+        ),
+        (
+            "kivio_theme",
+            serde_json::json!({"publish":{"name":"Test theme","dark":{"text":long_text}}}),
+            "Test theme",
+        ),
     ] {
         let record: ToolCallRecord = serde_json::from_value(serde_json::json!({
             "id":"kivio-before-write", "source":"mcp", "server_id":crate::app_mcp::SERVER_NAME,
             "name":name,"arguments":args.to_string(),"status":"running",
-        })).unwrap();
+        }))
+        .unwrap();
         let detail = format_tool_approval_summary(&record).detail;
         assert!(detail.contains(expected), "{name}: {detail}");
-        assert!(detail.contains(&long_text), "{name} truncated the proposed change");
+        assert!(
+            detail.contains(&long_text),
+            "{name} truncated the proposed change"
+        );
     }
 }
 

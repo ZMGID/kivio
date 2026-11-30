@@ -1076,7 +1076,7 @@ pub(crate) async fn request_scoped_tool_approval<R: tauri::Runtime>(
             server_id: record.server_id.clone(),
             target: summary.target,
             arguments_preview: summary.detail,
-            sensitivity: if remember {"sensitive"} else {"once"}.to_string(),
+            sensitivity: if remember { "sensitive" } else { "once" }.to_string(),
         },
     );
     // 墙钟超时会把晚到的「允许」变成 Codex 的 `Rejected("rejected by user")`：卡片撤了，

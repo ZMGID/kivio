@@ -146,7 +146,14 @@ fn verify_direct_tools(agent: &str, prompt: &str, direct: &[&str], expected: &st
             parent.agent_runtime.external_agent_id = Some(agent.to_owned());
             repository(app).create(app, parent).await.unwrap();
             let send = send_automation_message_when_idle(
-                app, &id, |_| Ok(Some((format!("msg_{}", uuid::Uuid::new_v4()), prompt.into()))),
+                app,
+                &id,
+                |_| {
+                    Ok(Some((
+                        format!("msg_{}", uuid::Uuid::new_v4()),
+                        prompt.into(),
+                    )))
+                },
                 &|_, _| Ok(()),
             );
             let (_, outcome) = tokio::select! {

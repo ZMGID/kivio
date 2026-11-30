@@ -214,7 +214,9 @@ async fn sdk04_failed_task_checkpoint_does_not_dispatch_or_leave_a_pending_tool(
         config.generation,
     ));
     let handle = AgentRunHandle::new(identity(config.generation), control);
-    let host = Arc::new(DesktopHost::new(dir.path().join("missing").join("draft.jsonl")));
+    let host = Arc::new(DesktopHost::new(
+        dir.path().join("missing").join("draft.jsonl"),
+    ));
     let executor = Arc::new(CountingExecutor::default());
     let result = run_session(
         Box::new(config.into_application()),
@@ -225,7 +227,8 @@ async fn sdk04_failed_task_checkpoint_does_not_dispatch_or_leave_a_pending_tool(
     )
     .await;
 
-    let Err(crate::chat::session_policy::ApplicationRunError::Failed { cause, partial }) = result else {
+    let Err(crate::chat::session_policy::ApplicationRunError::Failed { cause, partial }) = result
+    else {
         panic!("a failed checkpoint must report a host error");
     };
     assert!(matches!(

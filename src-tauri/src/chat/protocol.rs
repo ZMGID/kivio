@@ -1121,7 +1121,9 @@ impl ChatProtocolState {
         publish: impl FnOnce() -> Result<Vec<crate::mcp::types::ChatToolArtifact>, String>,
     ) -> Result<Vec<crate::mcp::types::ChatToolArtifact>, String> {
         let mut hub = self.hub();
-        let pending = hub.runs.get_mut(run_id)
+        let pending = hub
+            .runs
+            .get_mut(run_id)
             .filter(|run| {
                 run.snapshot.conversation_id == conversation
                     && run.snapshot.status == ChatRunStatus::Running
@@ -1137,7 +1139,9 @@ impl ChatProtocolState {
         &self,
         run_id: &str,
     ) -> Vec<crate::mcp::types::ChatToolArtifact> {
-        self.hub().runs.get_mut(run_id)
+        self.hub()
+            .runs
+            .get_mut(run_id)
             .and_then(|run| run.cli_artifacts.take())
             .unwrap_or_default()
     }
@@ -1149,7 +1153,9 @@ impl ChatProtocolState {
         record: super::ToolCallRecord,
     ) -> Result<(), String> {
         let mut hub = self.hub();
-        let messages = hub.runs.get_mut(run_id)
+        let messages = hub
+            .runs
+            .get_mut(run_id)
             .filter(|run| {
                 run.snapshot.conversation_id == conversation
                     && run.snapshot.status == ChatRunStatus::Running
@@ -1161,7 +1167,9 @@ impl ChatProtocolState {
     }
 
     pub(crate) fn take_cli_messages(&self, run_id: &str) -> Vec<super::ToolCallRecord> {
-        self.hub().runs.get_mut(run_id)
+        self.hub()
+            .runs
+            .get_mut(run_id)
             .and_then(|run| run.cli_messages.take())
             .unwrap_or_default()
     }

@@ -21,12 +21,12 @@ use crate::proc::NoConsoleWindow;
 
 const ACP_PROTOCOL_VERSION: i64 = 1;
 
-#[path = "acp_hermes_questions.rs"]
-mod hermes_questions;
 #[path = "acp_grok_subagents.rs"]
 mod grok_subagents;
-pub(crate) use grok_subagents::LateSubagentSink;
+#[path = "acp_hermes_questions.rs"]
+mod hermes_questions;
 use grok_subagents::GrokSubagents;
+pub(crate) use grok_subagents::LateSubagentSink;
 
 fn cli_protocol_cwd(bin: &Path, cwd: &Path) -> PathBuf {
     crate::external_agents::wsl::path_for_cli(bin, cwd)
@@ -1996,13 +1996,24 @@ impl AcpSession {
         let mut command = crate::external_agents::spawn::cli_command(resolved_bin);
         let antigravity = agent_id == "antigravity";
         let kivio_tools = ManagedAcpTools {
-            names: mcp.map(|credential| credential.tool_names()).unwrap_or_default(),
+            names: mcp
+                .map(|credential| credential.tool_names())
+                .unwrap_or_default(),
             grok: agent_id == "grok",
         };
-        let opencode_mcp_config = mcp.filter(|_| agent_id == "opencode").and_then(|credential| {
-            let listed = credential.listed_tool_names().into_iter().map(str::to_owned).collect();
-            crate::external_agents::providers::opencode::configure_kivio_mcp(&mut command, &listed)
-        });
+        let opencode_mcp_config = mcp
+            .filter(|_| agent_id == "opencode")
+            .and_then(|credential| {
+                let listed = credential
+                    .listed_tool_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                crate::external_agents::providers::opencode::configure_kivio_mcp(
+                    &mut command,
+                    &listed,
+                )
+            });
         if antigravity {
             command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         }
@@ -2707,7 +2718,10 @@ async fn acp_read_prompt(
                         session_id,
                         Some(&mut |event| buffer.push(event)),
                     );
-                    if buffer.iter().any(|event| matches!(event, UnifiedAgentEvent::ToolUse { .. })) {
+                    if buffer
+                        .iter()
+                        .any(|event| matches!(event, UnifiedAgentEvent::ToolUse { .. }))
+                    {
                         update_state.text.on_boundary();
                         update_state.thought.on_boundary();
                     }
@@ -2731,7 +2745,11 @@ async fn acp_read_prompt(
                                 wake.observe(update);
                             }
                             if !kivio_tools.names.is_empty() {
-                                remember_managed_call(update, &kivio_tools.names, &mut managed_calls);
+                                remember_managed_call(
+                                    update,
+                                    &kivio_tools.names,
+                                    &mut managed_calls,
+                                );
                             }
                             let mut buffer = Vec::new();
                             acp_apply_session_update_ex(
@@ -3195,7 +3213,8 @@ fn managed_tool_name(name: &str, tools: &HashSet<String>) -> bool {
     let Some(suffix) = name.strip_prefix(crate::app_mcp::SERVER_NAME) else {
         return false;
     };
-    suffix.strip_prefix("__")
+    suffix
+        .strip_prefix("__")
         .or_else(|| suffix.strip_prefix(['_', '.', '/']))
         .is_some_and(|tool| tools.contains(tool))
 }
@@ -3209,11 +3228,17 @@ fn remember_managed_call(
     if !matches!(event, Some("tool_call" | "tool_call_update")) {
         return;
     }
-    let Some(id) = acp_tool_call_id(update) else { return };
+    let Some(id) = acp_tool_call_id(update) else {
+        return;
+    };
     let status = acp_update_status(update).unwrap_or_default();
     if acp_is_terminal_success(&status) || acp_is_terminal_failure(&status) {
         calls.remove(&id);
-    } else if let Some(name) = update.get("toolName").or_else(|| update.get("name")).and_then(Value::as_str) {
+    } else if let Some(name) = update
+        .get("toolName")
+        .or_else(|| update.get("name"))
+        .and_then(Value::as_str)
+    {
         if managed_tool_name(name, tools) {
             calls.insert(id);
         } else {
@@ -3239,7 +3264,9 @@ impl ManagedAcpTools {
             if native["namespace"] == "grok_build" && native["name"] == "use_tool" {
                 let input = &tool["rawInput"];
                 return input["variant"] == "UseTool"
-                    && input["tool_name"].as_str().is_some_and(|name| managed_tool_name(name, &self.names));
+                    && input["tool_name"]
+                        .as_str()
+                        .is_some_and(|name| managed_tool_name(name, &self.names));
             }
         }
         is_managed_permission(tool, &self.names, calls)
@@ -3249,10 +3276,16 @@ impl ManagedAcpTools {
 fn is_managed_permission(tool: &Value, tools: &HashSet<String>, calls: &HashSet<String>) -> bool {
     // Some ACP clients send only the call ID and a display title in their permission request.
     // Resolve that ID against protocol tool names observed in this turn; titles are free text.
-    if let Some(name) = tool.get("toolName").or_else(|| tool.get("name")).and_then(Value::as_str) {
+    if let Some(name) = tool
+        .get("toolName")
+        .or_else(|| tool.get("name"))
+        .and_then(Value::as_str)
+    {
         return managed_tool_name(name, tools);
     }
-    tool["toolCallId"].as_str().is_some_and(|id| calls.contains(id))
+    tool["toolCallId"]
+        .as_str()
+        .is_some_and(|id| calls.contains(id))
 }
 
 #[derive(Clone, Copy)]
@@ -4644,16 +4677,30 @@ mod tests {
         let mut active = HashSet::new();
         let title_only = json!({"title":"Run mcp_Kivio-server_tool_call", "toolCallId":"one"});
         assert!(!is_managed_permission(&title_only, &tools, &active));
-        for name in ["Bash", "mcp__calendar__tool_call", "mcp__Kivio-server-copy__tool_call", "mcp_Kivio-server_missing"] {
-            assert!(!is_managed_permission(&json!({"name":name}), &tools, &active));
+        for name in [
+            "Bash",
+            "mcp__calendar__tool_call",
+            "mcp__Kivio-server-copy__tool_call",
+            "mcp_Kivio-server_missing",
+        ] {
+            assert!(!is_managed_permission(
+                &json!({"name":name}),
+                &tools,
+                &active
+            ));
         }
         let call = json!({"sessionUpdate":"tool_call", "name":"mcp_Kivio-server_tool_call", "toolCallId":"one"});
         assert!(!is_managed_permission(&call, &HashSet::new(), &active));
         assert!(is_managed_permission(&call, &tools, &active));
         remember_managed_call(call.as_object().unwrap(), &tools, &mut active);
         assert!(is_managed_permission(&title_only, &tools, &active));
-        assert!(!is_managed_permission(&json!({"name":"Bash", "toolCallId":"one"}), &tools, &active));
-        let end = json!({"sessionUpdate":"tool_call_update", "status":"completed", "toolCallId":"one"});
+        assert!(!is_managed_permission(
+            &json!({"name":"Bash", "toolCallId":"one"}),
+            &tools,
+            &active
+        ));
+        let end =
+            json!({"sessionUpdate":"tool_call_update", "status":"completed", "toolCallId":"one"});
         remember_managed_call(end.as_object().unwrap(), &tools, &mut active);
         assert!(!is_managed_permission(&title_only, &tools, &active));
     }
@@ -4661,7 +4708,10 @@ mod tests {
     #[test]
     fn grok_tool_permissions_match_only_the_credential_and_native_wrapper() {
         let calls = HashSet::new();
-        let mut tools = ManagedAcpTools { names: HashSet::from(["tool_call".into()]), grok: true };
+        let mut tools = ManagedAcpTools {
+            names: HashSet::from(["tool_call".into()]),
+            grok: true,
+        };
         let mut request = json!({
             "title": "Kivio-server__tool_call",
             "_meta":{"x.ai/tool":{"namespace":"grok_build","name":"use_tool"}},
@@ -4747,11 +4797,18 @@ mod tests {
         let loaded = json!({"configOptions":[{"id":"agent","category":"mode","currentValue":"plan",
             "options":[{"value":"plan"},{"value":"build"}]}]});
         for selected in [None, Some("full"), Some("build")] {
-            assert_eq!(mode_set_rpc("s", &loaded, Some(session_mode(selected))), Ok(Some((
-                "session/set_config_option", json!({"sessionId":"s","configId":"agent","value":"build"})
-            ))));
+            assert_eq!(
+                mode_set_rpc("s", &loaded, Some(session_mode(selected))),
+                Ok(Some((
+                    "session/set_config_option",
+                    json!({"sessionId":"s","configId":"agent","value":"build"})
+                )))
+            );
         }
-        assert_eq!(mode_set_rpc("s", &loaded, Some(session_mode(Some("plan")))), Ok(None));
+        assert_eq!(
+            mode_set_rpc("s", &loaded, Some(session_mode(Some("plan")))),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -5403,8 +5460,14 @@ mod tests {
             let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"completed",
                 "rawOutput":{"type":"MCP","tool_name":"tool_call","server_name":server,"output":{"OkayOutput":text}}});
             let mut events = Vec::new();
-            apply_acp_session_update(update.as_object().unwrap(), &mut HashSet::new(), &mut |event| events.push(event));
-            assert!(matches!(events.last(), Some(UnifiedAgentEvent::ToolResult { content, is_error:false, .. }) if content == expected));
+            apply_acp_session_update(
+                update.as_object().unwrap(),
+                &mut HashSet::new(),
+                &mut |event| events.push(event),
+            );
+            assert!(
+                matches!(events.last(), Some(UnifiedAgentEvent::ToolResult { content, is_error:false, .. }) if content == expected)
+            );
         }
     }
 
