@@ -1446,19 +1446,20 @@ button.chat-composer-status-item:hover {
 .kv-wait-mark {
   position: absolute;
   inset: -2px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: block;
 }
 .kv-wait-halo {
   position: absolute;
   inset: 0;
   border-radius: 50%;
   background: color-mix(in srgb, var(--color-amber-500) 32%, transparent);
+  transform-origin: center;
   animation: kv-wait-breathe 2s ease-in-out infinite;
 }
 .kv-wait-core {
-  position: relative;
+  position: absolute;
+  inset: 0;
+  margin: auto;
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -1522,12 +1523,12 @@ button.chat-composer-status-item:hover {
 }
 .kv-lead-corner-dot {
   position: absolute;
-  right: -0.5px;
-  bottom: -0.5px;
-  width: 6px;
-  height: 6px;
+  right: 0;
+  bottom: 0;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
-  border: 1.5px solid var(--kv-row-bg, var(--theme-surface-soft));
+  box-shadow: 0 0 0 1.5px var(--kv-row-bg, var(--theme-surface-soft));
 }
 .kv-lead-corner-dot.is-unread {
   background: var(--color-blue-500);
@@ -1536,8 +1537,8 @@ button.chat-composer-status-item:hover {
   background: var(--danger);
 }
 .kv-lead-corner-dot.is-ci-fail {
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
   background: var(--danger);
 }
 .kv-lead-corner-dot.is-waiting {

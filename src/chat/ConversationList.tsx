@@ -674,7 +674,7 @@ export const ConversationList = memo(function ConversationList({
                       className="flex shrink-0 text-neutral-400 dark:text-neutral-500"
                       title={t.chatForkedFromOther}
                     >
-                      <GitFork size={11.5} strokeWidth={1.9} aria-hidden="true" />
+                      <GitFork size={12} strokeWidth={1.9} aria-hidden="true" />
                     </span>
                   )}
                 </span>
@@ -727,11 +727,11 @@ export const ConversationList = memo(function ConversationList({
                     ? <Moon size={12} aria-label={triageLabel} />
                     : <Check size={12} aria-label={triageLabel} />)}
                   {clockSpilledToTrailing && (
-                    <Clock size={12.5} strokeWidth={1.85} className="shrink-0" aria-label={scheduledTasksTitle} />
+                    <Clock size={12} strokeWidth={1.85} className="shrink-0" aria-label={scheduledTasksTitle} />
                   )}
                   {externalAgentId && (
                     <span className="kv-conv-cli-icon flex shrink-0" aria-label={externalAgentLabel}>
-                      <AgentIcon id={externalAgentId} size={13} />
+                      <AgentIcon id={externalAgentId} size={14} />
                     </span>
                   )}
                 </span>
