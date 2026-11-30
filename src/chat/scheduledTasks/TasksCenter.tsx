@@ -82,9 +82,6 @@ export function TasksCenter({ tab, onOpenConversation, onCreateByChat, registerL
               </div>
             </div>
             <div className="kv-tasks-actions" data-tauri-drag-region="false">{actions}</div>
-            <p className="kv-tasks-subtitle">
-              {tab === 'schedules' ? t.chatTasksSchedulesHint : t.chatTasksAutomationsHint}
-            </p>
           </div>
         </div>
       </header>

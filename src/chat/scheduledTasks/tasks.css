@@ -15,7 +15,11 @@
 
 .kv-tasks-header {
   flex-shrink: 0;
-  padding: 24px clamp(20px, 3vw, 32px) 16px;
+  padding: 10px clamp(20px, 3vw, 32px) 14px;
+}
+
+html.macos .kv-tasks-header {
+  padding-top: 22px;
 }
 
 .kv-tasks-header-inner,
@@ -43,9 +47,9 @@
 
 .kv-tasks-heading h1 {
   margin: 0;
-  font-size: 26px;
+  font-size: 24px;
   font-weight: 700;
-  letter-spacing: -0.5px;
+  letter-spacing: -0.4px;
   color: var(--text);
 }
 
@@ -56,22 +60,10 @@
   flex-shrink: 0;
 }
 
-.kv-tasks-subtitle {
-  grid-column: 1 / -1;
-  margin: 6px 0 0;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--text-muted);
-}
-
 @container (max-width: 640px) {
   .kv-tasks-heading {
     grid-template-columns: minmax(0, 1fr);
     row-gap: 10px;
-  }
-  .kv-tasks-subtitle {
-    grid-row: 2;
-    margin-top: -2px;
   }
   .kv-tasks-actions {
     flex-wrap: wrap;
@@ -82,7 +74,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 4px clamp(20px, 3vw, 32px) 32px;
+  padding: 2px clamp(20px, 3vw, 32px) 28px;
 }
 
 /* ── Empty State ─────────────────────────────────────────────── */
@@ -97,7 +89,7 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 44px 24px;
+  padding: 52px 24px;
   border: 1px solid var(--theme-surface-border);
   border-radius: 16px;
   background: var(--theme-surface-soft);
@@ -138,7 +130,7 @@
   flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
-  margin-top: 18px;
+  margin-top: 20px;
 }
 
 /* ── Quick-start templates ───────────────────────────────────── */

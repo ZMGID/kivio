@@ -86,10 +86,10 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
     if (!await confirmDialog({ message: t.chatSchedulesDeleteConfirm.replace('{name}', task.name), confirmLabel: t.dialogDelete, danger: true })) return
     await mutate(task.id, () => api.scheduledTaskDelete(task.id))
   }
-  const templates: { name: string; prompt: string; schedule: ScheduleRule }[] = [
-    { name: t.chatSchedulesTemplateNewsName, prompt: t.chatSchedulesTemplateNews, schedule: { kind: 'daily', hour: 9, minute: 0 } },
-    { name: t.chatSchedulesTemplateWeekName, prompt: t.chatSchedulesTemplateWeek, schedule: { kind: 'weekly', weekdays: [1], hour: 9, minute: 0 } },
-    { name: t.chatSchedulesTemplateReportName, prompt: t.chatSchedulesTemplateReport, schedule: { kind: 'weekly', weekdays: [1, 2, 3, 4, 5], hour: 18, minute: 0 } },
+  const templates: { name: string; prompt: string; badge: string; schedule: ScheduleRule }[] = [
+    { name: t.chatSchedulesTemplateNewsName, prompt: t.chatSchedulesTemplateNews, badge: scheduleSummary({ kind: 'daily', hour: 9, minute: 0 }, t, lang), schedule: { kind: 'daily', hour: 9, minute: 0 } },
+    { name: t.chatSchedulesTemplateWeekName, prompt: t.chatSchedulesTemplateWeek, badge: scheduleSummary({ kind: 'weekly', weekdays: [1], hour: 9, minute: 0 }, t, lang), schedule: { kind: 'weekly', weekdays: [1], hour: 9, minute: 0 } },
+    { name: t.chatSchedulesTemplateReportName, prompt: t.chatSchedulesTemplateReport, badge: lang === 'zh' ? '工作日 18:00' : 'Weekdays 18:00', schedule: { kind: 'weekly', weekdays: [1, 2, 3, 4, 5], hour: 18, minute: 0 } },
   ]
   const body = <>
     <div className="kv-tasks-scroll custom-scrollbar">
@@ -129,9 +129,9 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
                     onClick={() => setEditor({ task: null, template })}
                   >
                     <span className="kv-tasks-template-top">
-                      <span className="kv-tasks-template-badge" title={scheduleSummary(template.schedule, t, lang)}>
+                      <span className="kv-tasks-template-badge" title={template.badge}>
                         <Clock size={11} strokeWidth={1.8} aria-hidden="true" />
-                        <span className="kv-tasks-template-badge-text">{scheduleSummary(template.schedule, t, lang)}</span>
+                        <span className="kv-tasks-template-badge-text">{template.badge}</span>
                       </span>
                       <ArrowUpRight size={14} strokeWidth={1.75} className="kv-tasks-template-arrow" aria-hidden="true" />
                     </span>

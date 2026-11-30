@@ -3,13 +3,13 @@ import { useModelDatabase } from '../data/useModelDatabase'
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { createWindowStore, useWindowStore } from '../utils/windowStore'
-import { Check, Circle, Film, ImagePlus, Images, Info, LoaderCircle, Play, RefreshCw, Search, Sparkles, Timer, Trash2, X } from 'lucide-react'
+import { Check, Circle, Film, ImagePlus, Images, Info, LoaderCircle, Play, RefreshCw, Sparkles, Timer, Trash2, X } from 'lucide-react'
 import { mediaStationApi, type MediaJob, type MediaKind, type MediaRequest } from '../api/mediaStation'
 import { getSettingsCached } from '../api/settingsCache'
 import { isTauriRuntime, type ModelProvider } from '../api/tauri'
 import { Button, IconButton } from '../components/Button'
 import { confirmDialog } from '../components/dialogQueue'
-import { Input, Select, TextArea } from '../settings/public/controls'
+import { SearchInput, Select, TextArea } from '../settings/public/controls'
 import { useLang } from '../components/i18n'
 import { resolveModelInfo } from '../data/modelMatching'
 import { IdeaArt } from './MediaIdeaArt'
@@ -17,8 +17,6 @@ import { CanvasViewfinder, MediaCanvas, RatioGlyph, jobCanvas, type Text } from 
 import { JobDetails, MediaDetail, MediaResultActions, type ResultActions } from './MediaJobViews'
 import { dayLabel, promptHasTerm, ratioOf, timeLabel, togglePromptTerm } from './mediaFormat'
 import { FACETS, IDEAS, IDEAS_PER_PAGE, type Idea } from './mediaIdeas'
-import { CenterHeader, CenterTabs } from './market/PluginCenterParts'
-import { MediaIcon } from '../settings/public/icons'
 import './market/market.css'
 import './MediaStation.css'
 
@@ -99,8 +97,8 @@ export function resetMediaWindowForTests() {
   mediaWindow.setState(initialMediaWindow())
 }
 
-/** Rotates across visits in this window so the page doesn't open on the same four every time. */
-let ideaOffset = Math.floor(Math.random() * 3) * IDEAS_PER_PAGE
+/** Starts on the flagship curated scenes and shifts on shuffle or subsequent visits. */
+let ideaOffset = 0
 const RATIOS = ['1:1', '16:9', '9:16', '4:3', '3:4']
 const PROMPT_LIMIT = 8000
 
@@ -345,8 +343,8 @@ export function MediaStation({ onOpenSettings }: { onOpenSettings: () => void })
   const latest = jobs.find((j) => j.id === latestIds[form.kind] && j.request.kind === form.kind)
   const ideaPool = IDEAS[form.kind]
   const shownIdeas = Array.from({ length: IDEAS_PER_PAGE }, (_, i) => ideaPool[(ideaStart + i) % ideaPool.length])
-  const nextIdeas = () => { setShuffles((n) => n + 1); setIdeaStart((start) => (ideaOffset = (start + IDEAS_PER_PAGE) % ideaPool.length)) }
-  useEffect(() => () => { ideaOffset = (ideaOffset + IDEAS_PER_PAGE) % IDEAS.image.length }, [])
+  const nextIdeas = () => { setShuffles((n) => n + 1); setIdeaStart((start) => (ideaOffset = (start + 3) % ideaPool.length)) }
+  useEffect(() => () => { ideaOffset = (ideaOffset + 3) % IDEAS.image.length }, [])
   const ideaText = (idea: Idea) => text(idea.prompt[0], idea.prompt[1])
   const hovered = previewIdea && shownIdeas.includes(previewIdea) ? previewIdea : undefined
   // A scene stays marked while modifiers are layered onto it.
@@ -414,29 +412,43 @@ export function MediaStation({ onOpenSettings }: { onOpenSettings: () => void })
   const filters = [['all', text('全部', 'All')], ['image', text('图片', 'Images')], ['video', text('视频', 'Videos')]] as const
   let cardIndex = 0
 
+  const activeTab: 'image' | 'video' | 'history' = view === 'history' ? 'history' : form.kind
+
   return <section className="kv kv-content kv-media">
-    <div className="kv-media-top">
-      <CenterHeader
-        heading={<h1 className="flex items-center gap-2.5"><MediaIcon size={24} className="text-[var(--color-muted-foreground)]" />{text('媒体站', 'Media studio')}</h1>}
-        subtitle={text('用你配置的供应商生成图片与视频，作品只保存在本机。', 'Generate images and video with your own providers. Creations stay on this device.')}
-        actions={running > 0 ? <button type="button" className="kv-media-running" onClick={() => setMediaView('history')} data-tauri-drag-region="false">
-          <span className="kv-media-live" aria-hidden="true" />{text(`${running} 个生成中`, `${running} generating`)}
-        </button> : null}
-      />
-      <CenterTabs<'image' | 'video' | 'history'>
-        value={view === 'history' ? 'history' : form.kind}
-        onChange={(tab) => {
-          if (tab === 'history') { setMediaView('history'); return }
-          setMediaView('create')
-          if (tab !== form.kind) changeKind(tab)
-        }}
-        tabs={[
-          { id: 'image', label: text('生图', 'Image') },
-          { id: 'video', label: text('生视频', 'Video') },
-          { id: 'history', label: text('创作记录', 'Creations'), count: jobs.length },
-        ]}
-      />
-    </div>
+    <header className="kv-media-top">
+      <div className="kv-media-head">
+        <div className="kv-media-head-title" data-tauri-drag-region="false">
+          <h1>{text('媒体站', 'Media studio')}</h1>
+          <nav className="kv-plugin-segments" aria-label={text('媒体站', 'Media studio')}>
+            {([
+              { id: 'image', label: text('生图', 'Image') },
+              { id: 'video', label: text('生视频', 'Video') },
+              { id: 'history', label: text('创作记录', 'Creations'), count: jobs.length },
+            ] as const).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                className="kv-plugin-segment"
+                aria-current={activeTab === tab.id ? 'page' : undefined}
+                onClick={() => {
+                  if (tab.id === 'history') { setMediaView('history'); return }
+                  setMediaView('create')
+                  if (tab.id !== form.kind) changeKind(tab.id)
+                }}
+              >
+                {tab.label}
+                {'count' in tab && tab.count > 0 ? <span className="kv-plugin-segment-count">{tab.count}</span> : null}
+              </button>
+            ))}
+          </nav>
+        </div>
+        {running > 0 && <div className="kv-media-head-actions" data-tauri-drag-region="false">
+          <button type="button" className="kv-media-running" onClick={() => setMediaView('history')}>
+            <span className="kv-media-live" aria-hidden="true" />{text(`${running} 个生成中`, `${running} generating`)}
+          </button>
+        </div>}
+      </div>
+    </header>
     {error && !(view === 'history' && selected) && <ErrorNotice message={error} />}
     {view === 'create' ? <div key="create" className="kv-scroll custom-scrollbar kv-media-workspace">
       <div className={`kv-media-stage is-${latest ? 'job' : 'idle'}`} role={latest ? 'article' : undefined} aria-label={latest ? text('本次生成', 'Latest result') : undefined}>
@@ -447,28 +459,29 @@ export function MediaStation({ onOpenSettings }: { onOpenSettings: () => void })
             <MediaResultActions job={latest} {...resultActions(latest)} />
           </div> : <div key={`idle-${form.kind}`} className="kv-media-brief-inner kv-media-recipe">
             <div className="kv-media-recipe-head">
-              <h2>{form.kind === 'image' ? text('想画点什么', 'What would you like to make') : text('想让什么动起来', 'What should move')}</h2>
+              <h2>{form.kind === 'image' ? text('想画点什么', 'What shall we picture') : text('想让什么动起来', 'What shall we set in motion')}</h2>
               <Button size="sm" variant="ghost" onClick={nextIdeas}><RefreshCw key={shuffles} size={13} className={shuffles ? 'kv-media-spin-once' : undefined} />{text('换一批', 'Shuffle')}</Button>
             </div>
-            <p className="kv-media-recipe-lede">{form.kind === 'image' ? text('选一个场景起笔，再叠加风格、光线和构图。', 'Start from a scene, then layer style, light and framing.') : text('选一个镜头起笔，再叠加运镜、节奏和风格。', 'Start from a shot, then layer camera, pace and style.')}</p>
             <div className="kv-media-scenes" key={`${form.kind}-${ideaStart}`} onMouseLeave={() => setPreviewIdea(null)}>
               {shownIdeas.map((idea, i) => <button key={idea.art} type="button" className="kv-media-idea" aria-pressed={picked === idea}
-                style={{ '--kv-idea-delay': `${i * 35}ms` } as CSSProperties} title={ideaText(idea)}
+                style={{ '--kv-idea-delay': `${i * 30}ms` } as CSSProperties} title={ideaText(idea)}
                 onMouseEnter={() => setPreviewIdea(idea)} onFocus={() => setPreviewIdea(idea)} onBlur={() => setPreviewIdea(null)} onClick={() => applyIdea(idea)}>
-                <span className="kv-media-idea-art"><IdeaArt name={idea.art} /><span className="kv-media-idea-ratio"><RatioGlyph ratio={idea.ratio} size={10} />{idea.ratio}</span></span>
+                <span className="kv-media-idea-art"><IdeaArt name={idea.art} /><span className="kv-media-idea-ratio"><RatioGlyph ratio={idea.ratio} size={9} />{idea.ratio}</span></span>
                 <strong>{text(idea.title[0], idea.title[1])}</strong>
               </button>)}
             </div>
-            {FACETS[form.kind].map((facet) => <div key={facet.label[1]} className="kv-media-facet" role="group" aria-label={text(facet.label[0], facet.label[1])}>
-              <span className="kv-media-facet-label">{text(facet.label[0], facet.label[1])}</span>
-              <div className="kv-media-chips">{facet.terms.map((pair) => {
-                const term = text(pair[0], pair[1])
-                const on = promptHasTerm(form.prompt, term)
-                return <button key={pair[1]} type="button" className="kv-media-chip" aria-pressed={on} onClick={() => toggleTerm(term)}>
-                  {on && <Check size={11} strokeWidth={2.5} aria-hidden="true" />}{term}
-                </button>
-              })}</div>
-            </div>)}
+            <div className="kv-media-facets">
+              {FACETS[form.kind].map((facet) => <div key={facet.label[1]} className="kv-media-facet" role="group" aria-label={text(facet.label[0], facet.label[1])}>
+                <span className="kv-media-facet-label">{text(facet.label[0], facet.label[1])}</span>
+                <div className="kv-media-chips">{facet.terms.map((pair) => {
+                  const term = text(pair[0], pair[1])
+                  const on = promptHasTerm(form.prompt, term)
+                  return <button key={pair[1]} type="button" className="kv-media-chip" aria-pressed={on} onClick={() => toggleTerm(term)}>
+                    {on && <Check size={11} strokeWidth={2.5} aria-hidden="true" />}{term}
+                  </button>
+                })}</div>
+              </div>)}
+            </div>
           </div>}
         </div>
         <MediaCanvas ratio={stageCanvas.ratio} state={stageCanvas.state}>{stageCanvas.content}</MediaCanvas>
@@ -482,10 +495,14 @@ export function MediaStation({ onOpenSettings }: { onOpenSettings: () => void })
             </button>)}
         </div>
         <span className="kv-media-bar-fill" />
-        <label className="kv-media-search">
-          <Search size={14} aria-hidden="true" />
-          <Input aria-label={text('搜索描述', 'Search prompts')} value={query} onChange={setQuery} placeholder={text('搜索创作描述…', 'Search prompts…')} />
-        </label>
+        <SearchInput
+          className="kv-media-search"
+          value={query}
+          onChange={setQuery}
+          clearLabel={text('清除搜索', 'Clear search')}
+          aria-label={text('搜索描述', 'Search prompts')}
+          placeholder={text('搜索创作描述…', 'Search prompts…')}
+        />
         <IconButton size="sm" variant="ghost" label={text('刷新记录', 'Refresh')} onClick={refreshHistory} disabled={!desktop}><RefreshCw size={15} /></IconButton>
         <Button size="sm" variant="ghost" disabled={deleting || !deletableVisible.length} onClick={() => setMedia((state) => ({ ...state, selection: [...new Set([...state.selection, ...deletableVisible.map((job) => job.id)])] }))}>{text('全选当前结果', 'Select all filtered results')}</Button>
       </div>

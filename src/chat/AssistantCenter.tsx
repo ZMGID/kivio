@@ -20,7 +20,7 @@ import { getSettingsCached } from '../api/settingsCache'
 import { Button, IconButton } from '../components/Button'
 import { isProviderEnabled } from '../settings/public/providers'
 import { Checkbox, Input, SearchInput, Select, TextArea } from '../settings/public/controls'
-import { useT } from '../components/i18n'
+import { useLang, useT } from '../components/i18n'
 import { AgentIcon } from '../settings/public/icons'
 import { chatApi } from './api'
 import { AssistantAvatar } from './AssistantAvatar'
@@ -39,6 +39,8 @@ import {
   saveAssistantDraft,
   updateAssistantDraft,
 } from './assistantDraftStore'
+import './market/market.css'
+import './centerPages.css'
 
 interface AssistantCenterProps {
   skills: SkillMeta[]
@@ -151,27 +153,27 @@ function AssistantSuiteCard({
       }}
       data-tauri-drag-region="false"
       aria-label={t.chatAssistantOpenNamed.replace('{name}', assistant.name)}
-      style={{ '--chat-motion-delay': `${Math.min(index, 8) * 24}ms` } as CSSProperties}
-      className="chat-motion-fade-up group flex h-full min-w-0 cursor-pointer flex-col rounded-xl border border-neutral-200 bg-neutral-50 p-3.5 text-left shadow-sm transition-[border-color,box-shadow,transform] ease-kv-standard hover:-translate-y-0.5 hover:border-neutral-300 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900/15"
+      style={{ '--chat-motion-delay': `${Math.min(index, 8) * 20}ms` } as CSSProperties}
+      className="kv-ext-card chat-motion-fade-up group"
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2.5">
           <AssistantAvatar assistant={assistant} size="card" />
-          <span className="truncate text-[13px] font-semibold leading-tight text-neutral-950">
+          <span className="truncate text-[14px] font-semibold leading-tight text-[var(--text)]">
             {assistant.name}
           </span>
         </div>
         {!builtIn && (
-          <span className="shrink-0 rounded-full bg-neutral-100 px-2 py-0.5 text-[11px] font-medium text-neutral-500">
+          <span className="kv-ext-pill shrink-0">
             {t.chatAssistantCustom}
           </span>
         )}
       </div>
-      <p className="mt-1.5 line-clamp-2 min-h-[2.4em] flex-1 text-[12px] leading-[1.45] text-neutral-500">
+      <p className="mt-2 line-clamp-2 min-h-[2.6em] flex-1 text-[12.5px] leading-[1.5] text-[var(--text-muted)]">
         {assistant.description || t.chatAssistantNoDescription}
       </p>
-      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-neutral-100 pt-2.5">
-        <div className="flex min-w-0 items-center gap-1.5 text-[11px] tabular-nums text-neutral-400 dark:text-neutral-500">
+      <div className="kv-ext-card-foot">
+        <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] tabular-nums text-[var(--text-faint)]">
           <span className="shrink-0">{stats.mcp} MCP</span>
           <span className="shrink-0 opacity-50">·</span>
           <span className="shrink-0">{t.chatAssistantSkillCount.replace('{n}', String(stats.skills))}</span>
@@ -185,6 +187,7 @@ function AssistantSuiteCard({
             <>
               <IconButton
                 size="sm"
+                variant="ghost"
                 onClick={() => onStartChat(assistant)}
                 label={t.chatAssistantStartChatNamed.replace('{name}', assistant.name)}
                 title={t.chatAssistantStartChat}
@@ -193,6 +196,7 @@ function AssistantSuiteCard({
               </IconButton>
               <IconButton
                 size="sm"
+                variant="ghost"
                 onClick={() => onToggleInstalled(assistant)}
                 label={t.chatAssistantRemoveFromFavoritesNamed.replace('{name}', assistant.name)}
                 title={t.chatAssistantRemoveFromFavorites}
@@ -223,6 +227,7 @@ export function AssistantCenter({
   onApplyAssistant,
 }: AssistantCenterProps) {
   const t = useT()
+  const lang = useLang()
   const [session] = useWindowStore(assistantDraftStore)
   const [assistants, setAssistants] = useState<ChatAssistant[]>([])
   const [libraries, setLibraries] = useState<KnowledgeLibrary[]>([])
@@ -487,88 +492,125 @@ export function AssistantCenter({
   }
 
   const renderList = () => (
-    <div className="space-y-4">
-      <div className="assistant-center-tabs flex min-w-0 items-center gap-1 border-b border-neutral-200 pb-2">
-          {[
-            ['installed', t.chatAssistantTabInstalled, installedCount],
-            ['all', t.chatAssistantTabAll, assistants.length],
-          ].map(([value, label, count]) => (
-            <button
-              key={value}
-              type="button"
-              onClick={() => setTab(value as SuiteTab)}
-              className={`flex h-8 items-center gap-2 rounded-md px-2.5 text-[13px] font-medium transition-colors ${
-                tab === value
-                  ? 'bg-neutral-100 text-neutral-950'
-                  : 'text-neutral-500 hover:bg-neutral-50 hover:text-neutral-800'
-              }`}
-            >
-              {label}
-              <span className="rounded-full bg-neutral-50 px-1.5 py-0.5 text-[11px] text-neutral-500">
-                {count}
-              </span>
-            </button>
-          ))}
-      </div>
-
-      {/* 工具行：搜索为主 + 创建动作（与技能商店/MCP 市场的工具行同规格） */}
-      <div className="flex items-center gap-2">
-        <SearchInput
-          className="flex-1"
-          value={query}
-          onChange={setQuery}
-          placeholder={t.chatAssistantSearch}
-          aria-label={t.chatAssistantSearch}
-          clearLabel={t.dialogClear}
-        />
-        {onStartBuilder && (
-          <Button
-            onClick={() => onStartBuilder()}
-            title={t.chatAssistantBuildViaChat}
-            data-tauri-drag-region="false"
-          >
-            <Sparkles size={16} />
-            {t.chatAssistantAiCreate}
-          </Button>
-        )}
-        <Button variant="primary" onClick={handleCreate} data-tauri-drag-region="false">
-          <Plus size={16} />
-          {t.chatAssistantCreate}
-        </Button>
-      </div>
-
-      {loading ? (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-          {Array.from({ length: 6 }, (_, i) => (
-            <div key={i} className="flex flex-col rounded-xl border border-neutral-200/80 p-3.5">
-              <div className="kv-skeleton h-4 w-2/5 rounded" />
-              <div className="kv-skeleton mt-2.5 h-3 w-full rounded" />
-              <div className="kv-skeleton mt-1.5 h-3 w-3/4 rounded" />
-              <div className="kv-skeleton mt-3 h-7 w-full rounded" />
+    <>
+      <header className="kv-ext-header">
+        <div className="kv-ext-inner">
+          <div className="kv-ext-heading">
+            <div className="kv-ext-heading-title" data-tauri-drag-region="false">
+              <h1>{t.chatAssistantTitle}</h1>
+              <div className="kv-plugin-segments" role="tablist" aria-label={t.chatAssistantTitle}>
+                {([
+                  ['installed', t.chatAssistantTabInstalled, installedCount],
+                  ['all', t.chatAssistantTabAll, assistants.length],
+                ] as const).map(([value, label, count]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    role="tab"
+                    className="kv-plugin-segment"
+                    aria-selected={tab === value}
+                    aria-current={tab === value ? 'page' : undefined}
+                    onClick={() => setTab(value)}
+                  >
+                    {label}
+                    <span className="kv-plugin-segment-count">{count}</span>
+                  </button>
+                ))}
+              </div>
             </div>
-          ))}
+            <div className="kv-ext-actions" data-tauri-drag-region="false">
+              <SearchInput
+                className="w-[200px]"
+                value={query}
+                onChange={setQuery}
+                placeholder={t.chatAssistantSearch}
+                aria-label={t.chatAssistantSearch}
+                clearLabel={t.dialogClear}
+              />
+              <IconButton
+                size="md"
+                variant="ghost"
+                onClick={() => void loadAssistants(selectedId)}
+                label={t.chatAssistantRefresh}
+                title={t.chatAssistantRefreshShort}
+              >
+                <RefreshCw size={15} className={loading ? 'animate-spin' : undefined} />
+              </IconButton>
+              {onStartBuilder && (
+                <Button onClick={() => onStartBuilder()} title={t.chatAssistantBuildViaChat}>
+                  <Sparkles size={14} strokeWidth={1.75} />
+                  {t.chatAssistantAiCreate}
+                </Button>
+              )}
+              <Button variant="primary" onClick={handleCreate}>
+                <Plus size={14} strokeWidth={1.75} />
+                {t.chatAssistantCreate}
+              </Button>
+            </div>
+          </div>
         </div>
-      ) : filteredAssistants.length === 0 ? (
-        <div className="grid min-h-[220px] place-items-center rounded-md border border-dashed border-neutral-200 text-[13px] text-neutral-400">
-          {tab === 'installed' && !query.trim()
-            ? t.chatAssistantEmptyFavorites
-            : t.chatAssistantNoMatch}
+      </header>
+
+      <main className="kv-ext-scroll custom-scrollbar">
+        <div className="kv-ext-inner">
+          {bannerError && <ErrorNotice message={bannerError} />}
+          {loading ? (
+            <div className="kv-ext-grid">
+              {Array.from({ length: 6 }, (_, i) => (
+                <div key={i} className="kv-ext-panel">
+                  <div className="kv-skeleton h-4 w-2/5 rounded" />
+                  <div className="kv-skeleton mt-3 h-3 w-full rounded" />
+                  <div className="kv-skeleton mt-1.5 h-3 w-3/4 rounded" />
+                  <div className="kv-skeleton mt-4 h-7 w-full rounded" />
+                </div>
+              ))}
+            </div>
+          ) : filteredAssistants.length === 0 ? (
+            <div className="kv-ext-empty chat-motion-fade-up">
+              <span className="kv-ext-empty-icon" aria-hidden="true">
+                <AgentIcon size={22} />
+              </span>
+              <h2>
+                {tab === 'installed' && !query.trim()
+                  ? (lang === 'zh' ? '还没有常用专家' : 'No favorite assistants yet')
+                  : t.chatAssistantNoMatch}
+              </h2>
+              {tab === 'installed' && !query.trim() && (
+                <p>{t.chatAssistantEmptyFavorites}</p>
+              )}
+              <div className="kv-ext-empty-actions" data-tauri-drag-region="false">
+                {tab === 'installed' && !query.trim() && assistants.length > 0 && (
+                  <Button variant="primary" onClick={() => setTab('all')}>
+                    {t.chatAssistantTabAll}
+                  </Button>
+                )}
+                {query.trim() ? (
+                  <Button onClick={() => setQuery('')}>{t.dialogClear}</Button>
+                ) : (
+                  <Button variant={assistants.length === 0 ? 'primary' : 'default'} onClick={handleCreate}>
+                    <Plus size={14} strokeWidth={1.75} />
+                    {t.chatAssistantCreate}
+                  </Button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div key={tab} className="kv-ext-grid chat-motion-tab-in">
+              {filteredAssistants.map((assistant, index) => (
+                <AssistantSuiteCard
+                  key={assistant.id}
+                  assistant={assistant}
+                  index={index}
+                  onOpen={openDetail}
+                  onStartChat={(item) => void handleStartChat(item)}
+                  onToggleInstalled={(item) => void handleToggleInstalled(item)}
+                />
+              ))}
+            </div>
+          )}
         </div>
-      ) : (
-        <div key={tab} className="chat-motion-tab-in grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-          {filteredAssistants.map((assistant, index) => (
-            <AssistantSuiteCard
-              key={assistant.id}
-              assistant={assistant}
-              index={index}
-              onOpen={openDetail}
-              onStartChat={(item) => void handleStartChat(item)}
-              onToggleInstalled={(item) => void handleToggleInstalled(item)}
-            />
-          ))}
-        </div>
-      )}
-    </div>
+      </main>
+    </>
   )
 
   const renderDetail = () => {
@@ -581,386 +623,360 @@ export function AssistantCenter({
     const skillNames = usedSkillIds.map((id) => skills.find((s) => s.id === id)?.name ?? id)
     const systemPrompt = assistant.system_prompt ?? assistant.systemPrompt ?? ''
     return (
-      <div className="space-y-7">
-        <div className="flex flex-col gap-4 border-b border-neutral-200 pb-5 lg:flex-row lg:items-start lg:justify-between">
-          <div className="flex min-w-0 gap-4">
-            <IconButton
-              size="md"
-              onClick={() => setView('list')}
-              className="mt-1"
-              label={t.chatAssistantBackToList}
-            >
-              <ArrowLeft size={18} />
-            </IconButton>
-            <AssistantAvatar assistant={assistant} size="detail" />
-            <div className="min-w-0">
-              <h2 className="truncate text-[28px] font-semibold tracking-normal text-neutral-950">
-                {assistant.name}
-              </h2>
-              <div className="mt-1 text-[13px] font-medium text-neutral-500">
-                {(assistant.installed ?? true) === false ? t.chatAssistantNotInFavorites : t.chatAssistantInFavorites}
-              </div>
-              <p className="mt-6 max-w-5xl text-[16px] leading-8 text-neutral-700">
-                {assistant.description || t.chatAssistantDetailNoDescription}
-              </p>
-            </div>
-          </div>
-          <div className="flex shrink-0 flex-wrap gap-2">
-            {(assistant.installed ?? true) === false ? (
-              <Button variant="primary" onClick={() => void handleToggleInstalled(assistant)}>
-                <Plus size={15} />
-                {t.chatAssistantAddToFavorites}
-              </Button>
-            ) : (
-              <Button variant="ghost" onClick={() => void handleToggleInstalled(assistant)}>
-                <Minus size={15} />
-                {t.chatAssistantRemoveFromFavorites}
-              </Button>
-            )}
-            <Button
-              onClick={() => {
-                beginAssistantEdit(assistant, true)
-                setSelectedId(assistant.id)
-              }}
-            >
-              <Pencil size={15} />
-              {t.chatAssistantEdit}
-            </Button>
-            <IconButton
-              size="sm"
-              onClick={() => void handleDuplicate(assistant)}
-              label={t.chatAssistantDuplicate}
-            >
-              <Copy size={15} />
-            </IconButton>
-            {canApplyCurrent && (
-              <Button
+      <main className="kv-ext-scroll custom-scrollbar">
+        <div className="kv-ext-inner pt-3">
+          {bannerError && <ErrorNotice message={bannerError} />}
+          <div className="kv-ext-subbar">
+            <div className="kv-ext-subbar-left">
+              <IconButton
+                size="md"
                 variant="ghost"
-                onClick={() => void handleApplyAssistant(assistant)}
+                onClick={() => setView('list')}
+                label={t.chatAssistantBackToList}
               >
-                <Check size={15} />
-                {t.chatAssistantApplyToChat}
-              </Button>
-            )}
-            <Button
-              variant="primary"
-              onClick={() => void handleStartChat(assistant)}
-            >
-              <Play size={15} />
-              {t.chatAssistantStartChat}
-            </Button>
-          </div>
-        </div>
-
-        <section className="space-y-3">
-          <h3 className="text-[17px] font-semibold text-neutral-950">{t.chatSystemPrompt}</h3>
-          <div className="rounded-md border border-neutral-200 px-4 py-3 text-[13px] leading-relaxed whitespace-pre-wrap text-neutral-700">
-            {systemPrompt || t.chatAssistantNoSystemPrompt}
-          </div>
-        </section>
-
-        <div className="grid gap-6 md:grid-cols-2">
-          <section className="space-y-3">
-            <h3 className="flex items-center gap-2 text-[17px] font-semibold text-neutral-950">
-              <Wrench size={16} className="text-neutral-400" />
-              {assistant.tool_policy === 'allowlist' ? t.chatAssistantAllowedMcp : t.chatAssistantMcpServers} <span className="text-neutral-400">({mcpNames.length})</span>
-            </h3>
-            <div className="flex flex-wrap gap-1.5">
-              {mcpNames.length === 0 ? (
-                <span className="text-[13px] text-neutral-400">{assistant.tool_policy === 'allowlist' ? t.chatAssistantNoneAllowedMcp : t.chatAssistantNoMcp}</span>
-              ) : mcpNames.map((name) => (
-                <span key={name} className="rounded-md bg-neutral-100 px-2.5 py-1 text-[12px] text-neutral-700">
-                  {name}
-                </span>
-              ))}
-            </div>
-          </section>
-
-          <section className="space-y-3">
-            <h3 className="flex items-center gap-2 text-[17px] font-semibold text-neutral-950">
-              <BookOpen size={16} className="text-neutral-400" />
-              {assistant.tool_policy === 'allowlist' ? t.chatAssistantAllowedSkills : t.chatAssistantSkills} <span className="text-neutral-400">({skillNames.length})</span>
-            </h3>
-            <div className="flex flex-wrap gap-1.5">
-              {skillNames.length === 0 ? (
-                <span className="text-[13px] text-neutral-400">{assistant.tool_policy === 'allowlist' ? t.chatAssistantNoneAllowedSkills : t.chatAssistantNoSkills}</span>
-              ) : skillNames.map((name) => (
-                <span key={name} className="rounded-md bg-neutral-100 px-2.5 py-1 text-[12px] text-neutral-700">
-                  {name}
-                </span>
-              ))}
-            </div>
-          </section>
-          {libraryIds.length > 0 && (
-            <section className="space-y-3">
-              <h3 className="text-[17px] font-semibold text-neutral-950">{t.chatAssistantKnowledgeBases}</h3>
-              <div className="flex flex-wrap gap-1.5">
-                {libraryIds.map((id) => (
-                  <span key={id} className="rounded-md bg-neutral-100 px-2.5 py-1 text-[12px] text-neutral-700">
-                    {libraries.find((library) => library.id === id)?.name ?? id}
+                <ArrowLeft size={16} />
+              </IconButton>
+              <AssistantAvatar assistant={assistant} size="card" />
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h2 className="m-0 truncate text-[18px] font-semibold text-[var(--text)]">
+                    {assistant.name}
+                  </h2>
+                  <span className="kv-ext-pill">
+                    {(assistant.installed ?? true) === false ? t.chatAssistantNotInFavorites : t.chatAssistantInFavorites}
                   </span>
-                ))}
+                </div>
+              </div>
+            </div>
+            <div className="kv-ext-subbar-actions" data-tauri-drag-region="false">
+              {(assistant.installed ?? true) === false ? (
+                <Button onClick={() => void handleToggleInstalled(assistant)}>
+                  <Plus size={14} />
+                  {t.chatAssistantAddToFavorites}
+                </Button>
+              ) : (
+                <Button variant="ghost" onClick={() => void handleToggleInstalled(assistant)}>
+                  <Minus size={14} />
+                  {t.chatAssistantRemoveFromFavorites}
+                </Button>
+              )}
+              <Button
+                onClick={() => {
+                  beginAssistantEdit(assistant, true)
+                  setSelectedId(assistant.id)
+                }}
+              >
+                <Pencil size={14} />
+                {t.chatAssistantEdit}
+              </Button>
+              <IconButton
+                size="sm"
+                variant="ghost"
+                onClick={() => void handleDuplicate(assistant)}
+                label={t.chatAssistantDuplicate}
+              >
+                <Copy size={14} />
+              </IconButton>
+              {canApplyCurrent && (
+                <Button variant="ghost" onClick={() => void handleApplyAssistant(assistant)}>
+                  <Check size={14} />
+                  {t.chatAssistantApplyToChat}
+                </Button>
+              )}
+              <Button variant="primary" onClick={() => void handleStartChat(assistant)}>
+                <Play size={14} />
+                {t.chatAssistantStartChat}
+              </Button>
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            <p className="m-0 text-[13.5px] leading-relaxed text-[var(--text-muted)]">
+              {assistant.description || t.chatAssistantDetailNoDescription}
+            </p>
+
+            <section className="kv-ext-panel">
+              <h3 className="kv-ext-panel-title">{t.chatSystemPrompt}</h3>
+              <div className="whitespace-pre-wrap text-[13px] leading-relaxed text-[var(--text)]">
+                {systemPrompt || <span className="text-[var(--text-muted)]">{t.chatAssistantNoSystemPrompt}</span>}
               </div>
             </section>
-          )}
+
+            <div className="grid gap-4 md:grid-cols-2">
+              <section className="kv-ext-panel">
+                <h3 className="kv-ext-panel-title flex items-center gap-2">
+                  <Wrench size={14} className="text-[var(--text-muted)]" />
+                  {assistant.tool_policy === 'allowlist' ? t.chatAssistantAllowedMcp : t.chatAssistantMcpServers}
+                  <span className="kv-ext-pill">{mcpNames.length}</span>
+                </h3>
+                <div className="flex flex-wrap gap-1.5">
+                  {mcpNames.length === 0 ? (
+                    <span className="text-[12.5px] text-[var(--text-muted)]">{assistant.tool_policy === 'allowlist' ? t.chatAssistantNoneAllowedMcp : t.chatAssistantNoMcp}</span>
+                  ) : mcpNames.map((name) => (
+                    <span key={name} className="kv-ext-pill">{name}</span>
+                  ))}
+                </div>
+              </section>
+
+              <section className="kv-ext-panel">
+                <h3 className="kv-ext-panel-title flex items-center gap-2">
+                  <BookOpen size={14} className="text-[var(--text-muted)]" />
+                  {assistant.tool_policy === 'allowlist' ? t.chatAssistantAllowedSkills : t.chatAssistantSkills}
+                  <span className="kv-ext-pill">{skillNames.length}</span>
+                </h3>
+                <div className="flex flex-wrap gap-1.5">
+                  {skillNames.length === 0 ? (
+                    <span className="text-[12.5px] text-[var(--text-muted)]">{assistant.tool_policy === 'allowlist' ? t.chatAssistantNoneAllowedSkills : t.chatAssistantNoSkills}</span>
+                  ) : skillNames.map((name) => (
+                    <span key={name} className="kv-ext-pill">{name}</span>
+                  ))}
+                </div>
+              </section>
+
+              {libraryIds.length > 0 && (
+                <section className="kv-ext-panel md:col-span-2">
+                  <h3 className="kv-ext-panel-title">{t.chatAssistantKnowledgeBases}</h3>
+                  <div className="flex flex-wrap gap-1.5">
+                    {libraryIds.map((id) => (
+                      <span key={id} className="kv-ext-pill">
+                        {libraries.find((library) => library.id === id)?.name ?? id}
+                      </span>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </div>
+          </div>
         </div>
-      </div>
+      </main>
     )
   }
 
   const renderEdit = () => {
     if (!draft) return renderList()
     return (
-      <div className="space-y-6">
-        <div className="flex flex-col gap-4 border-b border-neutral-200 pb-4 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex min-w-0 items-center gap-3">
-            <IconButton
-              size="md"
-              onClick={() => {
-                abandonAssistantEdit()
-                setView(selectedAssistant ? 'detail' : 'list')
-              }}
-              label={t.chatAssistantBack}
-            >
-              <ArrowLeft size={18} />
-            </IconButton>
-            <div className="min-w-0">
-              <h2 className="truncate text-[24px] font-semibold text-neutral-950">{t.chatAssistantEditTitle}</h2>
-              <p className="mt-1 truncate text-[13px] text-neutral-500">
-                {draft.built_in ? t.chatAssistantBuiltinTemplate : t.chatAssistantCustomSuite}
-              </p>
+      <main className="kv-ext-scroll custom-scrollbar">
+        <div className="kv-ext-inner pt-3">
+          {bannerError && <ErrorNotice message={bannerError} />}
+          <div className="kv-ext-subbar">
+            <div className="kv-ext-subbar-left">
+              <IconButton
+                size="md"
+                variant="ghost"
+                onClick={() => {
+                  abandonAssistantEdit()
+                  setView(selectedAssistant ? 'detail' : 'list')
+                }}
+                label={t.chatAssistantBack}
+              >
+                <ArrowLeft size={16} />
+              </IconButton>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h2 className="m-0 truncate text-[18px] font-semibold text-[var(--text)]">{t.chatAssistantEditTitle}</h2>
+                  <span className="kv-ext-pill">
+                    {draft.built_in ? t.chatAssistantBuiltinTemplate : t.chatAssistantCustomSuite}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div className="kv-ext-subbar-actions" data-tauri-drag-region="false">
+              <IconButton
+                size="sm"
+                variant="danger"
+                onClick={() => void handleDelete()}
+                disabled={working}
+                label={t.chatAssistantDeleteTitle}
+                title={t.chatDelete}
+              >
+                <Trash2 size={14} />
+              </IconButton>
+              <Button
+                onClick={() => {
+                  const editingSession = assistantDraftStore.getSnapshot().session
+                  void saveDraft().then((saved) => {
+                    if (leaveEditIfSettled(saved, editingSession)) setView('detail')
+                  })
+                }}
+                disabled={saving}
+              >
+                <Save size={14} />
+                {t.save}
+              </Button>
+              <Button variant="primary" onClick={() => void handleStartChat()} disabled={saving}>
+                <Play size={14} />
+                {t.chatAssistantStartChat}
+              </Button>
             </div>
           </div>
-          <div className="flex shrink-0 flex-wrap gap-2">
-            <IconButton
-              size="sm"
-              variant="danger"
-              onClick={() => void handleDelete()}
-              disabled={working}
-              label={t.chatAssistantDeleteTitle}
-              title={t.chatDelete}
-            >
-              <Trash2 size={15} />
-            </IconButton>
-            <Button
-              variant="ghost"
-              onClick={() => {
-                const editingSession = assistantDraftStore.getSnapshot().session
-                void saveDraft().then((saved) => {
-                  if (leaveEditIfSettled(saved, editingSession)) setView('detail')
-                })
-              }}
-              disabled={saving}
-            >
-              <Save size={15} />
-              {t.save}
-            </Button>
-            <Button
-              variant="primary"
-              onClick={() => void handleStartChat()}
-              disabled={saving}
-            >
-              <Play size={15} />
-              {t.chatAssistantStartChat}
-            </Button>
-          </div>
-        </div>
 
-        <div className="space-y-6">
-          <section className="space-y-5">
-            <div className="grid gap-3 sm:grid-cols-[7rem_minmax(0,1fr)]">
+          <div className="space-y-4">
+            <section className="kv-ext-panel space-y-4">
+              <div className="grid gap-3 sm:grid-cols-[7rem_minmax(0,1fr)]">
+                <label className="block">
+                  <span className="mb-1.5 block text-[12px] font-medium text-[var(--text-muted)]">{t.chatAssistantIcon}</span>
+                  <Input value={draft.icon ?? ''} onChange={(value) => updateDraft('icon', value)} />
+                </label>
+                <label className="block">
+                  <span className="mb-1.5 block text-[12px] font-medium text-[var(--text-muted)]">{t.chatAssistantName}</span>
+                  <Input value={draft.name} onChange={(value) => updateDraft('name', value)} />
+                </label>
+              </div>
               <label className="block">
-                <span className="mb-1.5 block text-[12px] font-medium text-neutral-600">{t.chatAssistantIcon}</span>
-                <Input value={draft.icon ?? ''} onChange={(value) => updateDraft('icon', value)} />
+                <span className="mb-1.5 block text-[12px] font-medium text-[var(--text-muted)]">{t.chatAssistantDescription}</span>
+                <Input value={draft.description ?? ''} onChange={(value) => updateDraft('description', value)} />
               </label>
               <label className="block">
-                <span className="mb-1.5 block text-[12px] font-medium text-neutral-600">{t.chatAssistantName}</span>
-                <Input value={draft.name} onChange={(value) => updateDraft('name', value)} />
-              </label>
-            </div>
-            <label className="block">
-              <span className="mb-1.5 block text-[12px] font-medium text-neutral-600">{t.chatAssistantDescription}</span>
-              <Input value={draft.description ?? ''} onChange={(value) => updateDraft('description', value)} />
-            </label>
-            <label className="block">
-              <span className="mb-1.5 block text-[12px] font-medium text-neutral-600">{t.chatSystemPrompt}</span>
-              <TextArea
-                value={draft.system_prompt ?? ''}
-                onChange={(value) => updateDraft('system_prompt', value)}
-                rows={9}
-              />
-            </label>
-            <div className="grid gap-4 md:grid-cols-2">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[12px] font-medium text-neutral-600">{draft.tool_policy === 'allowlist' ? t.chatAssistantAllowedMcp : t.chatAssistantMcpServers}</span>
-                  <span className="text-[11px] text-neutral-400">{t.chatAssistantSelectedCount.replace('{n}', String(draftMcpIds.length))}</span>
-                </div>
-                <div className="custom-scrollbar max-h-56 space-y-1 overflow-y-auto rounded-md border border-neutral-200 p-2">
-                  {mcpServers.length === 0 ? (
-                    <div className="px-1 py-2 text-[12px] text-neutral-400">{t.chatAssistantNoMcpConfigured}</div>
-                  ) : mcpServers.map((server) => (
-                    <Checkbox
-                      key={server.id}
-                      className="flex w-full rounded px-1.5 py-1.5 hover:bg-neutral-900/[0.04]"
-                      checked={draftMcpIds.includes(server.id)}
-                      onChange={() => updateDraft('mcp_server_ids', toggleId(draftMcpIds, server.id))}
-                    >
-                      <span className="block truncate">{server.name}</span>
-                    </Checkbox>
-                  ))}
-                </div>
-              </div>
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[12px] font-medium text-neutral-600">{draft.tool_policy === 'allowlist' ? t.chatAssistantAllowedSkills : t.chatAssistantSkills}</span>
-                  <span className="text-[11px] text-neutral-400">{t.chatAssistantSelectedCount.replace('{n}', String(draftSkillIds.length))}</span>
-                </div>
-                <div className="custom-scrollbar max-h-56 space-y-1 overflow-y-auto rounded-md border border-neutral-200 p-2">
-                  {skills.length === 0 ? (
-                    <div className="px-1 py-2 text-[12px] text-neutral-400">{t.chatAssistantNoAvailableSkills}</div>
-                  ) : skills.map((skill) => (
-                    <Checkbox
-                      key={skill.id}
-                      className="flex w-full rounded px-1.5 py-1.5 hover:bg-neutral-900/[0.04]"
-                      checked={draftSkillIds.includes(skill.id)}
-                      onChange={() => updateDraft('skill_ids', toggleId(draftSkillIds, skill.id))}
-                    >
-                      <span className="block truncate">{skill.name}</span>
-                    </Checkbox>
-                  ))}
-                </div>
-              </div>
-              <div className="space-y-2 md:col-span-2">
-                <div className="text-[12px] font-medium text-neutral-600">{t.chatAssistantKnowledgeBases}</div>
-                <div className="custom-scrollbar max-h-56 space-y-1 overflow-y-auto rounded-md border border-neutral-200 p-2">
-                  {libraries.length === 0 && <div className="px-1 py-2 text-[12px] text-neutral-400">{t.chatKnowledgeEmptyTitle}</div>}
-                  {libraries.map((library) => (
-                    <Checkbox
-                      key={library.id}
-                      className="flex w-full rounded px-1.5 py-1.5 hover:bg-neutral-900/[0.04]"
-                      checked={draftLibraryIds.includes(library.id)}
-                      onChange={() => updateDraft('knowledge_base_ids', toggleId(draftLibraryIds, library.id))}
-                    >
-                      <span className="block truncate">{library.name}</span>
-                    </Checkbox>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </section>
-
-          <section className="grid gap-4 lg:grid-cols-3">
-            <section className="space-y-3 rounded-md border border-neutral-200 p-3">
-              <div className="text-[12px] font-semibold text-neutral-700">{t.chatAssistantRunSettings}</div>
-              <label className="block">
-                <span className="mb-1 block text-[11px] text-neutral-500">{t.chatAssistantModelProvider}</span>
-                <Select
-                  value={draft.provider_id ?? ''}
-                  onChange={(providerId) => {
-                    const provider = providers.find((item) => item.id === providerId)
-                    updateDraft('provider_id', providerId)
-                    updateDraft('model', providerModels(provider)[0] ?? '')
-                  }}
-                  options={[
-                    { value: '', label: t.chatAssistantFollowChatDefault },
-                    ...enabledProviders.map((provider) => ({
-                      value: provider.id,
-                      label: provider.name,
-                    })),
-                  ]}
-                />
-              </label>
-              <label className="block">
-                <span className="mb-1 block text-[11px] text-neutral-500">{t.sectionModel}</span>
-                <Select
-                  value={draft.model ?? ''}
-                  onChange={(model) => updateDraft('model', model)}
-                  options={
-                    draft.provider_id
-                      ? models.map((model) => ({ value: model, label: model }))
-                      : [{ value: '', label: t.chatAssistantFollowChatDefault }]
-                  }
+                <span className="mb-1.5 block text-[12px] font-medium text-[var(--text-muted)]">{t.chatSystemPrompt}</span>
+                <TextArea
+                  value={draft.system_prompt ?? ''}
+                  onChange={(value) => updateDraft('system_prompt', value)}
+                  rows={7}
                 />
               </label>
             </section>
 
-            <section className="space-y-3 rounded-md border border-neutral-200 p-3">
-              <div className="text-[12px] font-semibold text-neutral-700">{t.chatAssistantColor}</div>
-              <div className="flex flex-wrap gap-1.5">
-                {assistantColors.map((color) => (
-                  <button
-                    key={color}
-                    type="button"
-                    onClick={() => updateDraft('color', color)}
-                    className={`size-6 rounded-full border ${
-                      draft.color === color
-                        ? 'border-neutral-900 ring-2 ring-neutral-300 dark:border-neutral-100 dark:ring-neutral-600'
-                        : 'border-transparent'
-                    }`}
-                    style={{ backgroundColor: color }}
-                    aria-label={t.chatAssistantSelectColorNamed.replace('{name}', color)}
+            <section className="kv-ext-panel">
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12.5px] font-medium text-[var(--text)]">{draft.tool_policy === 'allowlist' ? t.chatAssistantAllowedMcp : t.chatAssistantMcpServers}</span>
+                    <span className="text-[11px] text-[var(--text-faint)]">{t.chatAssistantSelectedCount.replace('{n}', String(draftMcpIds.length))}</span>
+                  </div>
+                  <div className="custom-scrollbar max-h-52 space-y-1 overflow-y-auto rounded-lg border border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] p-2">
+                    {mcpServers.length === 0 ? (
+                      <div className="px-1.5 py-2 text-[12px] text-[var(--text-muted)]">{t.chatAssistantNoMcpConfigured}</div>
+                    ) : mcpServers.map((server) => (
+                      <Checkbox
+                        key={server.id}
+                        className="flex w-full rounded px-1.5 py-1.5 hover:bg-[var(--theme-surface-hover)]"
+                        checked={draftMcpIds.includes(server.id)}
+                        onChange={() => updateDraft('mcp_server_ids', toggleId(draftMcpIds, server.id))}
+                      >
+                        <span className="block truncate">{server.name}</span>
+                      </Checkbox>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12.5px] font-medium text-[var(--text)]">{draft.tool_policy === 'allowlist' ? t.chatAssistantAllowedSkills : t.chatAssistantSkills}</span>
+                    <span className="text-[11px] text-[var(--text-faint)]">{t.chatAssistantSelectedCount.replace('{n}', String(draftSkillIds.length))}</span>
+                  </div>
+                  <div className="custom-scrollbar max-h-52 space-y-1 overflow-y-auto rounded-lg border border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] p-2">
+                    {skills.length === 0 ? (
+                      <div className="px-1.5 py-2 text-[12px] text-[var(--text-muted)]">{t.chatAssistantNoAvailableSkills}</div>
+                    ) : skills.map((skill) => (
+                      <Checkbox
+                        key={skill.id}
+                        className="flex w-full rounded px-1.5 py-1.5 hover:bg-[var(--theme-surface-hover)]"
+                        checked={draftSkillIds.includes(skill.id)}
+                        onChange={() => updateDraft('skill_ids', toggleId(draftSkillIds, skill.id))}
+                      >
+                        <span className="block truncate">{skill.name}</span>
+                      </Checkbox>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-2 md:col-span-2">
+                  <div className="text-[12.5px] font-medium text-[var(--text)]">{t.chatAssistantKnowledgeBases}</div>
+                  <div className="custom-scrollbar max-h-48 space-y-1 overflow-y-auto rounded-lg border border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] p-2">
+                    {libraries.length === 0 && <div className="px-1.5 py-2 text-[12px] text-[var(--text-muted)]">{t.chatKnowledgeEmptyTitle}</div>}
+                    {libraries.map((library) => (
+                      <Checkbox
+                        key={library.id}
+                        className="flex w-full rounded px-1.5 py-1.5 hover:bg-[var(--theme-surface-hover)]"
+                        checked={draftLibraryIds.includes(library.id)}
+                        onChange={() => updateDraft('knowledge_base_ids', toggleId(draftLibraryIds, library.id))}
+                      >
+                        <span className="block truncate">{library.name}</span>
+                      </Checkbox>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <div className="grid gap-4 lg:grid-cols-3">
+              <section className="kv-ext-panel space-y-3">
+                <div className="kv-ext-panel-title !mb-0">{t.chatAssistantRunSettings}</div>
+                <label className="block">
+                  <span className="mb-1 block text-[11.5px] text-[var(--text-muted)]">{t.chatAssistantModelProvider}</span>
+                  <Select
+                    value={draft.provider_id ?? ''}
+                    onChange={(providerId) => {
+                      const provider = providers.find((item) => item.id === providerId)
+                      updateDraft('provider_id', providerId)
+                      updateDraft('model', providerModels(provider)[0] ?? '')
+                    }}
+                    options={[
+                      { value: '', label: t.chatAssistantFollowChatDefault },
+                      ...enabledProviders.map((provider) => ({
+                        value: provider.id,
+                        label: provider.name,
+                      })),
+                    ]}
                   />
-                ))}
-              </div>
-            </section>
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-[11.5px] text-[var(--text-muted)]">{t.sectionModel}</span>
+                  <Select
+                    value={draft.model ?? ''}
+                    onChange={(model) => updateDraft('model', model)}
+                    options={
+                      draft.provider_id
+                        ? models.map((model) => ({ value: model, label: model }))
+                        : [{ value: '', label: t.chatAssistantFollowChatDefault }]
+                    }
+                  />
+                </label>
+              </section>
 
-            <section className="space-y-2 rounded-md border border-neutral-200 p-3">
-              <div className="text-[12px] font-semibold text-neutral-700">{t.chatAssistantCurrentConfig}</div>
-              <div className="space-y-1 text-[11px] text-neutral-500">
-                <div className="truncate">{t.chatAssistantConfigModel.replace('{name}', draft.model || t.chatAssistantFollowChatDefault)}</div>
-                <div className="truncate">{t.chatAssistantConfigMcp.replace('{n}', String(draftMcpIds.length))}</div>
-                <div className="truncate">{t.chatAssistantConfigSkills.replace('{n}', String(draftSkillIds.length))}</div>
-              </div>
-              {providers.length === 0 && (
-                <div className="rounded-md bg-amber-50 px-2 py-1.5 text-[11px] text-amber-700 dark:bg-amber-950/30 dark:text-amber-300">
-                  {t.chatAssistantNoProviders}
+              <section className="kv-ext-panel space-y-3">
+                <div className="kv-ext-panel-title !mb-0">{t.chatAssistantColor}</div>
+                <div className="flex flex-wrap gap-2">
+                  {assistantColors.map((color) => (
+                    <button
+                      key={color}
+                      type="button"
+                      onClick={() => updateDraft('color', color)}
+                      className={`size-6 rounded-full border-2 transition-transform hover:scale-105 ${
+                        draft.color === color
+                          ? 'border-[var(--text)] ring-2 ring-[var(--theme-surface-border-strong)]'
+                          : 'border-transparent'
+                      }`}
+                      style={{ backgroundColor: color }}
+                      aria-label={t.chatAssistantSelectColorNamed.replace('{name}', color)}
+                    />
+                  ))}
                 </div>
-              )}
-            </section>
-          </section>
+              </section>
+
+              <section className="kv-ext-panel space-y-2">
+                <div className="kv-ext-panel-title !mb-0">{t.chatAssistantCurrentConfig}</div>
+                <div className="space-y-1 text-[12px] text-[var(--text-muted)]">
+                  <div className="truncate">{t.chatAssistantConfigModel.replace('{name}', draft.model || t.chatAssistantFollowChatDefault)}</div>
+                  <div className="truncate">{t.chatAssistantConfigMcp.replace('{n}', String(draftMcpIds.length))}</div>
+                  <div className="truncate">{t.chatAssistantConfigSkills.replace('{n}', String(draftSkillIds.length))}</div>
+                </div>
+                {providers.length === 0 && (
+                  <div className="rounded-lg bg-[var(--theme-surface-muted)] px-2.5 py-1.5 text-[11.5px] text-[var(--warning)]">
+                    {t.chatAssistantNoProviders}
+                  </div>
+                )}
+              </section>
+            </div>
+          </div>
         </div>
-      </div>
+      </main>
     )
   }
 
   return (
-    <div className="assistant-center-root flex h-full min-h-0 flex-col text-neutral-900">
-      {/* 顶栏：与聊天主区同底色、无分隔，可拖拽，右侧避开窗口按钮 */}
-
-      {/* 内容区：直接坐在白底上，与聊天主区无缝 */}
-      <main className="custom-scrollbar min-h-0 flex-1 overflow-y-auto px-6 py-6">
-          <div className="mx-auto max-w-7xl space-y-4">
-            <header className="border-b border-neutral-200 pb-5">
-              <h1 className="flex items-center gap-2.5 truncate text-[28px] font-semibold tracking-normal text-neutral-950">
-                <AgentIcon size={24} className="shrink-0 text-neutral-500" />
-                {t.chatAssistantTitle}
-              </h1>
-              <div className="mt-3.5 flex min-w-0 items-center gap-4">
-                <p className="min-w-0 flex-1 text-[14px] leading-relaxed text-neutral-500">
-                  {t.chatAssistantSubtitle}
-                </p>
-                <IconButton
-                  size="lg"
-                  onClick={() => void loadAssistants(selectedId)}
-                  label={t.chatAssistantRefresh}
-                  title={t.chatAssistantRefreshShort}
-                  data-tauri-drag-region="false"
-                >
-                  <RefreshCw size={17} />
-                </IconButton>
-              </div>
-            </header>
-
-            {bannerError && (
-              <ErrorNotice message={bannerError} />
-            )}
-
-            {view === 'list' && renderList()}
-            {view === 'detail' && renderDetail()}
-            {view === 'edit' && renderEdit()}
-          </div>
-        </main>
-    </div>
+    <section className="kv kv-ext-page assistant-center-root">
+      {view === 'list' && renderList()}
+      {view === 'detail' && renderDetail()}
+      {view === 'edit' && renderEdit()}
+    </section>
   )
 }

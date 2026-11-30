@@ -16,10 +16,10 @@ import {
 } from './knowledgeBase'
 
 const DECISION_CLASS: Record<RetrievalDecision, string> = {
-  kept: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300',
-  duplicate: 'bg-amber-100 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300',
-  below_threshold: 'bg-neutral-200 text-neutral-600',
-  truncated: 'bg-neutral-200 text-neutral-600',
+  kept: 'bg-[var(--success)]/12 text-[var(--success)]',
+  duplicate: 'bg-[var(--warning)]/14 text-[var(--warning)]',
+  below_threshold: 'bg-[var(--theme-surface-muted)] text-[var(--text-muted)]',
+  truncated: 'bg-[var(--theme-surface-muted)] text-[var(--text-muted)]',
 }
 
 function num(n: number | undefined, digits = 4): string {
@@ -38,17 +38,17 @@ function SnippetCell({ text }: { text: string }) {
     })
   }
   return (
-    <td className="min-w-[240px] px-2.5 py-2 text-neutral-600">
+    <td className="min-w-[240px] px-3 py-2.5 text-[var(--text-muted)]">
       <div className="group/snip flex items-start gap-1.5">
         <span className="line-clamp-2 flex-1">{text}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="shrink-0 rounded p-1 text-neutral-400 opacity-0 transition-opacity hover:bg-neutral-900/[0.05] hover:text-neutral-600 focus-visible:opacity-100 group-hover/snip:opacity-100"
+          className="shrink-0 rounded p-1 text-[var(--text-faint)] opacity-0 transition-opacity hover:bg-[var(--theme-surface-hover)] hover:text-[var(--text)] focus-visible:opacity-100 group-hover/snip:opacity-100"
           title={copied ? t.lensCopied : t.chatRetrievalCopySnippet}
           aria-label={copied ? t.lensCopied : t.chatRetrievalCopySnippet}
         >
-          {copied ? <Check size={13} className="text-emerald-500" /> : <Copy size={13} />}
+          {copied ? <Check size={13} className="text-[var(--success)]" /> : <Copy size={13} />}
         </button>
       </div>
     </td>
@@ -94,55 +94,63 @@ export function RetrievalTestPanel({ libraries }: { libraries: KnowledgeLibrary[
   }
 
   return (
-    <div key="test" className="chat-motion-tab-in mt-5 space-y-4">
+    <div key="test" className="chat-motion-tab-in space-y-4">
       {libraries.length === 0 ? (
-        <p className="text-[13px] text-neutral-500">{t.chatRetrievalEmptyHint}</p>
+        <div className="kv-ext-empty chat-motion-fade-up">
+          <span className="kv-ext-empty-icon" aria-hidden="true">
+            <Search size={20} strokeWidth={1.6} />
+          </span>
+          <h2>{t.chatKnowledgeTabTest}</h2>
+          <p>{t.chatRetrievalEmptyHint}</p>
+        </div>
       ) : (
         <>
-          {/* 选库 */}
-          <div className="flex flex-wrap gap-2">
-            {libraries.map((l) => (
-              <button
-                key={l.id}
-                type="button"
-                onClick={() => toggle(l.id)}
-                data-tauri-drag-region="false"
-                className={`rounded-full border px-3 py-1 text-[12px] transition-colors ${
-                  selected.includes(l.id)
-                    ? 'border-accent bg-[var(--accent-soft)] text-accent'
-                    : 'border-neutral-200 text-neutral-600 hover:border-neutral-300'
-                }`}
-              >
-                {l.name}
-                <span className="ml-1.5 text-[11px] tabular-nums text-neutral-400">{l.chunkCount}</span>
-              </button>
-            ))}
-          </div>
+          <div className="kv-ext-panel space-y-3.5">
+            {/* 选库 */}
+            <div className="flex flex-wrap gap-2">
+              {libraries.map((l) => (
+                <button
+                  key={l.id}
+                  type="button"
+                  onClick={() => toggle(l.id)}
+                  data-tauri-drag-region="false"
+                  className={`rounded-full border px-3 py-1 text-[12px] font-medium transition-colors ${
+                    selected.includes(l.id)
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'border-[var(--theme-surface-border)] bg-[var(--theme-surface)] text-[var(--text-muted)] hover:border-[var(--theme-surface-border-strong)] hover:text-[var(--text)]'
+                  }`}
+                >
+                  {l.name}
+                  <span className="ml-1.5 text-[11px] tabular-nums opacity-70">{l.chunkCount}</span>
+                </button>
+              ))}
+            </div>
 
-          {/* 查询 */}
-          <div className="flex items-stretch gap-2">
-            <TextArea
-              value={query}
-              onChange={setQuery}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) run()
-              }}
-              placeholder={t.chatRetrievalQueryPlaceholder}
-              aria-label={t.chatRetrievalQueryPlaceholder}
-              rows={2}
-              maxRows={6}
-              className="min-w-0 flex-1"
-            />
-            <Button
-              variant="primary"
-              onClick={run}
-              disabled={busy || !query.trim() || selected.length === 0}
-              className="shrink-0 self-end"
-              data-tauri-drag-region="false"
-            >
-              <Search />
-              {busy ? t.chatRetrievalRunning : t.chatRetrievalRun}
-            </Button>
+            {/* 查询 */}
+            <div className="flex items-stretch gap-2">
+              <TextArea
+                value={query}
+                onChange={setQuery}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void run()
+                }}
+                placeholder={t.chatRetrievalQueryPlaceholder}
+                aria-label={t.chatRetrievalQueryPlaceholder}
+                rows={2}
+                maxRows={6}
+                className="min-w-0 flex-1"
+              />
+              <Button
+                variant="primary"
+                onClick={() => void run()}
+                disabled={busy || !query.trim() || selected.length === 0}
+                className="shrink-0 self-end"
+                data-tauri-drag-region="false"
+              >
+                <Search size={14} />
+                {busy ? t.chatRetrievalRunning : t.chatRetrievalRun}
+              </Button>
+            </div>
           </div>
 
           <ErrorNotice message={error} />
@@ -150,7 +158,7 @@ export function RetrievalTestPanel({ libraries }: { libraries: KnowledgeLibrary[
           {result && (
             <div className="space-y-3">
               {/* 概览：配置 + 耗时 + rerank 状态 */}
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-neutral-500">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--text-muted)]">
                 <span>
                   {t.chatRetrievalOverviewConfig
                     .replace('{candidates}', String(result.effectiveConfig.candidateK))
@@ -171,51 +179,51 @@ export function RetrievalTestPanel({ libraries }: { libraries: KnowledgeLibrary[
               </div>
 
               {result.warnings?.map((warning) => (
-                <p key={warning} className="break-words text-xs text-neutral-600">{warning}</p>
+                <p key={warning} className="m-0 break-words text-xs text-[var(--text-muted)]">{warning}</p>
               ))}
               {cands.length === 0 ? (
-                result.warnings?.length ? null : <p className="text-[13px] text-neutral-500">{t.chatRetrievalNoCandidates}</p>
+                result.warnings?.length ? null : <p className="text-[13px] text-[var(--text-muted)]">{t.chatRetrievalNoCandidates}</p>
               ) : (
-                <div className="overflow-x-auto rounded-lg border border-neutral-200">
+                <div className="overflow-x-auto rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)]">
                   <table className="w-full min-w-[760px] text-left text-[12px]">
-                    <thead className="bg-neutral-50 text-neutral-500">
+                    <thead className="bg-[var(--theme-surface-soft)] text-[var(--text-muted)]">
                       <tr className="whitespace-nowrap">
-                        <th className="px-2.5 py-2 font-medium">{t.chatRetrievalColStatus}</th>
-                        <th className="px-2.5 py-2 font-medium">{t.chatRetrievalColSource}</th>
-                        <th className="px-2.5 py-2 text-right font-medium">{t.chatRetrievalColVectorRank}</th>
-                        <th className="px-2.5 py-2 text-right font-medium">{t.chatRetrievalColVectorDistance}</th>
-                        <th className="px-2.5 py-2 text-right font-medium">{t.chatRetrievalColKeywordRank}</th>
-                        <th className="px-2.5 py-2 text-right font-medium">{t.chatRetrievalColFusedScore}</th>
-                        <th className="px-2.5 py-2 text-right font-medium">{t.chatRetrievalColRerankScore}</th>
-                        <th className="px-2.5 py-2 font-medium">{t.chatRetrievalColSnippet}</th>
+                        <th className="px-3 py-2.5 font-medium">{t.chatRetrievalColStatus}</th>
+                        <th className="px-3 py-2.5 font-medium">{t.chatRetrievalColSource}</th>
+                        <th className="px-3 py-2.5 text-right font-medium">{t.chatRetrievalColVectorRank}</th>
+                        <th className="px-3 py-2.5 text-right font-medium">{t.chatRetrievalColVectorDistance}</th>
+                        <th className="px-3 py-2.5 text-right font-medium">{t.chatRetrievalColKeywordRank}</th>
+                        <th className="px-3 py-2.5 text-right font-medium">{t.chatRetrievalColFusedScore}</th>
+                        <th className="px-3 py-2.5 text-right font-medium">{t.chatRetrievalColRerankScore}</th>
+                        <th className="px-3 py-2.5 font-medium">{t.chatRetrievalColSnippet}</th>
                       </tr>
                     </thead>
                     <tbody>
                       {cands.map((c: RetrievalCandidate) => (
                         <tr
                           key={`${c.kbId}:${c.chunkId}`}
-                          className="border-t border-neutral-100 align-top"
+                          className="border-t border-[var(--theme-surface-border)] align-top"
                         >
-                          <td className="whitespace-nowrap px-2.5 py-2">
-                            <span className={`inline-block rounded px-1.5 py-0.5 text-[11px] ${DECISION_CLASS[c.decision]}`}>
+                          <td className="whitespace-nowrap px-3 py-2.5">
+                            <span className={`inline-block rounded-full px-2 py-0.5 text-[11px] font-medium ${DECISION_CLASS[c.decision]}`}>
                               {c.finalRank != null ? `#${c.finalRank + 1} ` : ''}
                               {decisionLabel[c.decision]}
                             </span>
                           </td>
-                          <td className="px-2.5 py-2 text-neutral-700">
+                          <td className="px-3 py-2.5 text-[var(--text)]">
                             <div
                               className="max-w-[9rem] truncate"
                               title={c.docName + (c.headingPath ? ` — ${c.headingPath}` : '')}
                             >
                               {c.docName}
-                              {c.headingPath && <span className="text-neutral-400"> — {c.headingPath}</span>}
+                              {c.headingPath && <span className="text-[var(--text-faint)]"> — {c.headingPath}</span>}
                             </div>
                           </td>
-                          <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums">{rank(c.vectorRank)}</td>
-                          <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums">{num(c.vectorDistance)}</td>
-                          <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums">{rank(c.keywordRank)}</td>
-                          <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums">{num(c.fusedScore, 5)}</td>
-                          <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums">{num(c.rerankScore)}</td>
+                          <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-[var(--text-muted)]">{rank(c.vectorRank)}</td>
+                          <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-[var(--text-muted)]">{num(c.vectorDistance)}</td>
+                          <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-[var(--text-muted)]">{rank(c.keywordRank)}</td>
+                          <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-[var(--text-muted)]">{num(c.fusedScore, 5)}</td>
+                          <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-[var(--text-muted)]">{num(c.rerankScore)}</td>
                           <SnippetCell text={c.text} />
                         </tr>
                       ))}
@@ -233,10 +241,10 @@ export function RetrievalTestPanel({ libraries }: { libraries: KnowledgeLibrary[
 
 function RerankBadge({ status }: { status: RetrievalResponse['rerankStatus'] }) {
   const t = useT()
-  if (status.state === 'off') return <span className="text-neutral-400">{t.chatRetrievalRerankOff}</span>
-  if (status.state === 'ok') return <span className="text-success">{t.chatRetrievalRerankApplied}</span>
+  if (status.state === 'off') return <span className="text-[var(--text-faint)]">{t.chatRetrievalRerankOff}</span>
+  if (status.state === 'ok') return <span className="text-[var(--success)]">{t.chatRetrievalRerankApplied}</span>
   return (
-    <span className="text-danger" title={status.error}>
+    <span className="text-[var(--danger)]" title={status.error}>
       {t.chatRetrievalRerankFailed}
     </span>
   )

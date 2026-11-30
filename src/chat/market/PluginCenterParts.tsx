@@ -8,14 +8,14 @@ import './market.css'
 
 export function CenterHeader({ heading, subtitle, actions }: {
   heading: ReactNode
-  subtitle: string
+  subtitle?: string
   actions: ReactNode
 }) {
   return (
     <header className="kv-market-heading">
       <div className="kv-market-heading-title">{heading}</div>
       <div className="kv-market-toolbar" data-tauri-drag-region="false">{actions}</div>
-      <p>{subtitle}</p>
+      {subtitle ? <p>{subtitle}</p> : null}
     </header>
   )
 }

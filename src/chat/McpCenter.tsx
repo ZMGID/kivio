@@ -832,11 +832,10 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
           <CenterHeader
             heading={heading ?? (
               <h1 className="flex items-center gap-2.5">
-                <McpIcon size={24} className="text-[var(--color-muted-foreground)]" />
+                <McpIcon size={22} className="text-[var(--text-muted)]" />
                 MCP
               </h1>
             )}
-            subtitle={t.chatMcpSubtitle}
             actions={<>
               <IconButton size="md" label={t.chatMcpRefresh} onClick={() => void loadSettings()}>
                 <RefreshCw size={16} />
@@ -871,16 +870,16 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
               <McpRegistryBrowser existingServers={servers} onInstall={handleInstall} />
             </div>
           ) : view === 'import' ? importView : view === 'advanced' ? (
-            <div key="advanced" className="chat-motion-tab-in mt-5 space-y-6">
+            <div key="advanced" className="chat-motion-tab-in mt-4 space-y-6">
               <section>
-                <div className="mb-2 text-[13px] font-semibold text-neutral-800">{t.chatMcpNativeToolsTitle}</div>
-                <p className="mb-3 text-[12px] text-neutral-500">
+                <div className="mb-1.5 text-[13px] font-semibold text-[var(--text)]">{t.chatMcpNativeToolsTitle}</div>
+                <p className="mb-3 text-[12px] text-[var(--text-muted)]">
                   {t.chatMcpNativeToolsDesc}
                 </p>
-                <div className="overflow-hidden rounded-md border border-neutral-200 [&>*+*]:border-t [&>*+*]:border-neutral-100 dark:[&>*+*]:border-neutral-800/70">
+                <div className="overflow-hidden rounded-[14px] border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] [&>*+*]:border-t [&>*+*]:border-[var(--theme-surface-border)]">
                   {NATIVE_TOOLS.map((tool) => (
                     <div key={tool.key} className="flex items-center justify-between px-4 py-2.5">
-                      <span className="text-[13px] text-neutral-800">{tool.label}</span>
+                      <span className="text-[13px] text-[var(--text)]">{tool.label}</span>
                       <Toggle
                         checked={tool.defaultOn ? nativeTools?.[tool.key] !== false : nativeTools?.[tool.key] === true}
                         onChange={(checked) => updateNativeTools({ [tool.key]: checked } as Partial<ChatNativeToolsConfig>)}
@@ -891,9 +890,9 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
               </section>
 
               <section>
-                <div className="mb-3 text-[13px] font-semibold text-neutral-800">{t.chatMcpToolRuntimeTitle}</div>
-                <div className="flex items-center justify-between rounded-md border border-neutral-200 px-4 py-3">
-                  <span className="text-[13px] text-neutral-800">{t.chatMcpEnableMcp}</span>
+                <div className="mb-3 text-[13px] font-semibold text-[var(--text)]">{t.chatMcpToolRuntimeTitle}</div>
+                <div className="flex items-center justify-between rounded-[14px] border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-4 py-3">
+                  <span className="text-[13px] text-[var(--text)]">{t.chatMcpEnableMcp}</span>
                   <Toggle checked={chatTools?.enabled ?? false} onChange={(enabled) => persistChatTools({ enabled })} />
                 </div>
                 <div className="mt-4 grid grid-cols-[repeat(auto-fit,minmax(190px,1fr))] items-stretch gap-x-4 gap-y-5">
@@ -924,13 +923,13 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
                   )}
                 </div>
                 <div className="mt-6">
-                  <div className="mb-3 text-[13px] font-semibold text-neutral-800">{subagentText.title}</div>
-                  <div className="overflow-hidden rounded-md border border-neutral-200 [&>*+*]:border-t [&>*+*]:border-neutral-100 dark:[&>*+*]:border-neutral-800/70">
+                  <div className="mb-3 text-[13px] font-semibold text-[var(--text)]">{subagentText.title}</div>
+                  <div className="overflow-hidden rounded-[14px] border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] [&>*+*]:border-t [&>*+*]:border-[var(--theme-surface-border)]">
                     {subagentToggles.map(({ key, label, description }) => (
                       <div key={key} className="flex items-center justify-between gap-4 px-4 py-2.5">
                         <div>
-                          <div className="text-[13px] text-neutral-800">{label}</div>
-                          <p className="mt-0.5 text-[12px] text-neutral-500">{description}</p>
+                          <div className="text-[13px] text-[var(--text)]">{label}</div>
+                          <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">{description}</p>
                         </div>
                         <Toggle ariaLabel={label} checked={chatTools?.[key] ?? false} onChange={(checked) => persistChatTools({ [key]: checked })} />
                       </div>
@@ -951,8 +950,8 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
                   </div>
                   <div className="mt-4">
                     <div className="mb-2">
-                      <div className="text-[13px] font-medium text-neutral-800">{subagentText.allow}</div>
-                      <p className="mt-0.5 text-[12px] text-neutral-500">{subagentText.allowDesc}</p>
+                      <div className="text-[13px] font-medium text-[var(--text)]">{subagentText.allow}</div>
+                      <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">{subagentText.allowDesc}</p>
                     </div>
                     <Input
                       aria-label={subagentText.allow}

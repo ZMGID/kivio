@@ -222,9 +222,9 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
           <button type="button" className="kv-market-section-toggle" aria-expanded={open}
             title={open ? text('收起', 'Show less') : text(`查看全部 ${rows.length} 个`, `Show all ${rows.length}`)}
             onClick={() => setExpanded(current => ({ ...current, [key]: !current[key] }))}>
-            <span>{title}</span><ChevronRight size={18} className={open ? 'is-open' : undefined} aria-hidden="true" />
+            <span>{title}</span><ChevronRight size={16} className={open ? 'is-open' : undefined} aria-hidden="true" />
           </button>
-        ) : title}</h2>
+        ) : <span>{title}</span>}<span className="kv-market-section-count">{rows.length}</span></h2>
         <div className="kv-market-rows">{expandable && !open ? rows.slice(0, SECTION_PREVIEW) : rows}</div>
       </section>
     )
@@ -252,26 +252,28 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
         <span>/</span>
         <span>{chosen.manifest.name}</span>
       </nav>
-      <PluginIcon plugin={chosen} size="lg" />
-      <header className="kv-market-detail-head">
-        <h1>{chosen.manifest.name}</h1>
-        <div className="kv-market-detail-actions">
-          {chosen.local?.status === 'ready' && (
-            <label className="kv-market-load">
-              <span>{chosen.local.enabled ? text('已加载', 'Loaded') : text('未加载', 'Not loaded')}</span>
-              <Toggle
-                checked={chosen.local.enabled}
-                disabled={busyIds.has(chosen.manifest.id)}
-                ariaLabel={text(`加载 ${chosen.manifest.name}`, `Load ${chosen.manifest.name}`)}
-                onChange={(enabled) => void runSetEnabled(chosen.manifest.id, enabled)}
-              />
-            </label>
-          )}
-          {chosen.local && <Button size="sm" disabled={busyIds.has(chosen.manifest.id)} onClick={() => void uninstall(chosen)}>{text('卸载', 'Uninstall')}</Button>}
-          {primaryButton(chosen, 'primary')}
-        </div>
-      </header>
-      <p className="kv-market-summary">{chosen.manifest.summary}</p>
+      <div className="kv-market-detail-hero">
+        <PluginIcon plugin={chosen} size="lg" />
+        <header className="kv-market-detail-head">
+          <h1>{chosen.manifest.name}</h1>
+          <div className="kv-market-detail-actions">
+            {chosen.local?.status === 'ready' && (
+              <label className="kv-market-load">
+                <span>{chosen.local.enabled ? text('已加载', 'Loaded') : text('未加载', 'Not loaded')}</span>
+                <Toggle
+                  checked={chosen.local.enabled}
+                  disabled={busyIds.has(chosen.manifest.id)}
+                  ariaLabel={text(`加载 ${chosen.manifest.name}`, `Load ${chosen.manifest.name}`)}
+                  onChange={(enabled) => void runSetEnabled(chosen.manifest.id, enabled)}
+                />
+              </label>
+            )}
+            {chosen.local && <Button size="sm" disabled={busyIds.has(chosen.manifest.id)} onClick={() => void uninstall(chosen)}>{text('卸载', 'Uninstall')}</Button>}
+            {primaryButton(chosen, 'primary')}
+          </div>
+        </header>
+        <p className="kv-market-summary">{chosen.manifest.summary}</p>
+      </div>
       {chosen.local?.status === 'failed' && (
         <p className="kv-market-warning">{text('插件组件缺失，点击“重新配置”修复。', 'Some components are missing. Use Repair to restore them.')}</p>
       )}
@@ -334,20 +336,22 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
         <button type="button" onClick={() => { window.location.hash = marketHash() }}><ArrowLeft size={14} />{text('插件市场', 'Plugin marketplace')}</button>
         <span>/</span><span>{chosenPackage.name}</span>
       </nav>
-      <PluginIcon size="lg" src={packageIcon(chosenPackage)} />
-      <header className="kv-market-detail-head">
-        <h1>{chosenPackage.name}</h1>
-        <div className="kv-market-detail-actions">
-          <label className="kv-market-load">
-            <span>{chosenPackage.enabled ? text('已加载', 'Loaded') : text('未加载', 'Not loaded')}</span>
-            <Toggle checked={chosenPackage.enabled} ariaLabel={text(`加载 ${chosenPackage.name}`, `Load ${chosenPackage.name}`)}
-              disabled={busyIds.has(packageKey(chosenPackage)) || (!chosenPackage.enabled && chosenPackage.diagnostics.length > 0)}
-              onChange={enabled => void runTogglePackage(chosenPackage, enabled)} />
-          </label>
-          <Button size="sm" disabled={busyIds.has(packageKey(chosenPackage))} onClick={() => void removePackage(chosenPackage)}>{text('移除', 'Remove')}</Button>
-        </div>
-      </header>
-      <p className="kv-market-summary">{chosenPackage.description}</p>
+      <div className="kv-market-detail-hero">
+        <PluginIcon size="lg" src={packageIcon(chosenPackage)} />
+        <header className="kv-market-detail-head">
+          <h1>{chosenPackage.name}</h1>
+          <div className="kv-market-detail-actions">
+            <label className="kv-market-load">
+              <span>{chosenPackage.enabled ? text('已加载', 'Loaded') : text('未加载', 'Not loaded')}</span>
+              <Toggle checked={chosenPackage.enabled} ariaLabel={text(`加载 ${chosenPackage.name}`, `Load ${chosenPackage.name}`)}
+                disabled={busyIds.has(packageKey(chosenPackage)) || (!chosenPackage.enabled && chosenPackage.diagnostics.length > 0)}
+                onChange={enabled => void runTogglePackage(chosenPackage, enabled)} />
+            </label>
+            <Button size="sm" disabled={busyIds.has(packageKey(chosenPackage))} onClick={() => void removePackage(chosenPackage)}>{text('移除', 'Remove')}</Button>
+          </div>
+        </header>
+        <p className="kv-market-summary">{chosenPackage.description}</p>
+      </div>
       {chosenPackage.diagnostics.length > 0 && <section className="kv-market-block">
         <h2>{text('需要配置', 'Configuration needed')}</h2>
         <p className="kv-market-muted">{text('解决以下问题后即可启用插件。', 'Resolve these issues to enable the plugin.')}</p>
@@ -370,14 +374,16 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
       <button type="button" onClick={() => { window.location.hash = marketHash() }}><ArrowLeft size={14} />{text('插件市场', 'Plugin marketplace')}</button>
       <span>/</span><span>{chosenEntry.entry.displayName}</span>
     </nav>
-    <PluginIcon size="lg" src={claudeMarketplaceIcon(chosenEntry.market.source, chosenEntry.entry.name)} />
-    <header className="kv-market-detail-head"><h1>{chosenEntry.entry.displayName}</h1>
-      <Button variant="primary" disabled={!!chosenEntry.entry.unavailableReason || busyIds.has(entryKey(chosenEntry.market, chosenEntry.entry))}
-        onClick={() => void runInstallEntry(chosenEntry.market, chosenEntry.entry)}>
-        {busyIds.has(entryKey(chosenEntry.market, chosenEntry.entry)) ? text('安装中…', 'Installing…') : text('安装', 'Install')}
-      </Button>
-    </header>
-    <p className="kv-market-summary">{chosenEntry.entry.description}</p>
+    <div className="kv-market-detail-hero">
+      <PluginIcon size="lg" src={claudeMarketplaceIcon(chosenEntry.market.source, chosenEntry.entry.name)} />
+      <header className="kv-market-detail-head"><h1>{chosenEntry.entry.displayName}</h1>
+        <Button variant="primary" disabled={!!chosenEntry.entry.unavailableReason || busyIds.has(entryKey(chosenEntry.market, chosenEntry.entry))}
+          onClick={() => void runInstallEntry(chosenEntry.market, chosenEntry.entry)}>
+          {busyIds.has(entryKey(chosenEntry.market, chosenEntry.entry)) ? text('安装中…', 'Installing…') : text('安装', 'Install')}
+        </Button>
+      </header>
+      <p className="kv-market-summary">{chosenEntry.entry.description}</p>
+    </div>
     {chosenEntry.entry.unavailableReason && <p className="kv-market-warning">{chosenEntry.entry.unavailableReason}</p>}
     <PluginContents key={entryKey(chosenEntry.market, chosenEntry.entry)} marketplaceId={chosenEntry.market.id} plugin={chosenEntry.entry.name} version={chosenEntry.entry.version} information={<>
         <dt>{text('市场', 'Marketplace')}</dt><dd>{chosenEntry.market.name}</dd>
@@ -406,7 +412,6 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
           <>
             <CenterHeader
               heading={heading ?? <h1>{text('插件市场', 'Plugin marketplace')}</h1>}
-              subtitle={text('用插件为 Kivio 扩展技能、命令与 MCP 能力', 'Extend Kivio with skills, commands and MCP through plugins')}
               actions={<>
                 <SearchInput value={query} onChange={setQuery} clearLabel={text('清除搜索', 'Clear search')}
                   placeholder={text('搜索插件', 'Search plugins')} aria-label={text('搜索插件', 'Search plugins')} />
@@ -475,7 +480,7 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
               })))}
               {standalone.length > 0 && renderSection('standalone', text('个人插件', 'Personal plugins'), standalone.map(plugin =>
                 marketRow(plugin.id, <PluginIcon src={packageIcon(plugin)} />, plugin.name, plugin.description, () => openPackage(plugin), moreButton(plugin.name, () => openPackage(plugin)))))}
-              {!catalogSections.length && !standalone.length && <div className="kv-market-empty"><DefaultPluginIcon size={28} strokeWidth={1.75} />
+              {!catalogSections.length && !standalone.length && <div className="kv-market-empty"><span className="kv-market-empty-icon" aria-hidden="true"><DefaultPluginIcon size={22} strokeWidth={1.75} /></span>
                 <p>{query.trim() ? text('没有找到相关插件', 'No matching plugins') : text('添加你自己的插件', 'Add your own plugins')}</p>
                 {!query.trim() && <Button size="sm" onClick={() => setMarketDialog('add')}>{text('添加插件市场', 'Add marketplace')}</Button>}
               </div>}
@@ -484,7 +489,7 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
               <div className="kv-market-rows" aria-busy="true">{[0, 1, 2, 3].map((i) => <div key={i} className="kv-skeleton kv-market-skeleton" />)}</div>
             ) : !sections.length ? (
               <div className="kv-market-empty">
-                <DefaultPluginIcon size={28} strokeWidth={1.75} />
+                <span className="kv-market-empty-icon" aria-hidden="true"><DefaultPluginIcon size={22} strokeWidth={1.75} /></span>
                 <p>{query.trim() ? text('没有找到相关插件', 'No matching plugins') : text('暂无插件', 'No plugins yet')}</p>
                 {query.trim() && <Button size="sm" onClick={() => setQuery('')}>{text('查看全部', 'Show all')}</Button>}
               </div>

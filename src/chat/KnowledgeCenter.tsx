@@ -1,9 +1,8 @@
 import { ErrorNotice } from '../components/AppNotice'
 import { FileIcon } from '../components/FileIcon'
 import { useModelDatabase } from '../data/useModelDatabase'
-// 知识库中心页（扩展 → 知识库）：与 Skill/MCP 中心页同级同语汇的独立页面，
-// 取代原「设置 → 知识库」标签页。库列表卡片网格 + 库详情（导入/进度/重建）+ RAG 设置 tab。
-// 库/文档逻辑移植自原 settings/KnowledgeBasePanel（上传、拖拽、进度、重命名等保持不变）。
+// 知识库中心页（扩展 → 知识库）：与任务/插件中心同级同语汇的独立页面。
+// 库列表卡片网格 + 库详情（导入/进度/重建）+ 检索测试 + RAG 设置。
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
@@ -30,7 +29,6 @@ import {
 import { getSettingsCached, updateSettingsCached } from '../api/settingsCache'
 import { Button, IconButton } from '../components/Button'
 import { Input, Select } from '../settings/public/controls'
-import { KnowledgeIcon } from '../settings/public/icons'
 import { resolveModelInfo } from '../data/modelMatching'
 import { KnowledgeRagPanel } from '../settings/public/knowledge'
 import { useLang, useT } from '../components/i18n'
@@ -51,6 +49,8 @@ import {
   type KnowledgeDocument,
   type KnowledgeLibrary,
 } from './knowledgeBase'
+import './market/market.css'
+import './centerPages.css'
 
 const UPLOAD_EXTS = ['txt', 'text', 'log', 'csv', 'tsv', 'md', 'markdown', 'mdown', 'mkd', 'pdf', 'docx', 'xlsx', 'html', 'htm', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'tif', 'tiff', 'gif']
 
@@ -60,7 +60,6 @@ const EMBED_BATCH_MIN = 1
 const EMBED_BATCH_MAX = 128
 
 // Embedding 模型选择器：从 provider 的 enabledModels 取候选，并保留悬空绑定可见。
-// （移植自 KnowledgeBasePanel，中文固定 —— 中心页无 lang prop，与其余中心页一致。）
 function EmbeddingModelPicker({
   providers,
   providerId,
@@ -108,31 +107,23 @@ function EmbeddingModelPicker({
   const isEmbedding = Boolean(info?.capabilities?.embedding || info?.dimensions)
   const ctxLabel = (n?: number) => (!n ? null : n >= 1000 ? `${Math.round(n / 1000)}K` : `${n}`)
   return (
-    <div className="space-y-1.5">
+    <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2">
         <Select className="w-44" value={providerId} onChange={(pid) => onChange(pid, '')} options={options} />
         <Select className="w-64" value={model} onChange={(m) => onChange(providerId, m)} options={modelOptions} />
       </div>
       {showBadges && isEmbedding && (
-        <div className="flex flex-wrap items-center gap-1">
-          <span className="rounded-md border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-accent">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="kv-ext-pill kv-ext-pill--accent">
             {t.chatKnowledgeEmbeddingBadge}
           </span>
-          {info?.multilingual && <InfoPill>{t.chatKnowledgeMultilingual}</InfoPill>}
-          {info?.dimensions ? <InfoPill>{t.chatKnowledgeDimensions.replace('{n}', String(info.dimensions))}</InfoPill> : null}
-          {ctxLabel(info?.contextWindow) ? <InfoPill>{ctxLabel(info?.contextWindow)}</InfoPill> : null}
-          <InfoPill>RAG</InfoPill>
+          {info?.multilingual && <span className="kv-ext-pill">{t.chatKnowledgeMultilingual}</span>}
+          {info?.dimensions ? <span className="kv-ext-pill">{t.chatKnowledgeDimensions.replace('{n}', String(info.dimensions))}</span> : null}
+          {ctxLabel(info?.contextWindow) ? <span className="kv-ext-pill">{ctxLabel(info?.contextWindow)}</span> : null}
+          <span className="kv-ext-pill">RAG</span>
         </div>
       )}
     </div>
-  )
-}
-
-function InfoPill({ children }: { children: React.ReactNode }) {
-  return (
-    <span className="rounded-md bg-neutral-100 px-1.5 py-0.5 text-[11px] text-neutral-600">
-      {children}
-    </span>
   )
 }
 
@@ -160,52 +151,52 @@ function DocRow({
   const determinate = indexing && !!progress && progress.total > 0
   const pct = determinate ? Math.round((progress!.indexed / progress!.total) * 100) : 0
   return (
-    <div className="px-3 py-2 text-sm">
-      <div className="flex items-center gap-2">
-        <FileIcon name={doc.name} size={14} className="shrink-0" />
-        <span className="flex-1 truncate" title={doc.name}>
+    <div className="px-3.5 py-2.5 text-[13px]">
+      <div className="flex items-center gap-2.5">
+        <FileIcon name={doc.name} size={15} className="shrink-0" />
+        <span className="min-w-0 flex-1 truncate text-[var(--text)]" title={doc.name}>
           {doc.name}
           {doc.sourceUrl && (
-            <span className="ml-2 text-xs text-neutral-500" title={doc.sourceUrl}>
+            <span className="ml-2 text-xs text-[var(--text-muted)]" title={doc.sourceUrl}>
               {doc.sourceUrl} · {new Date(doc.createdAt * 1000).toLocaleDateString()}
             </span>
           )}
         </span>
         {indexing && (
-          <span className="flex items-center gap-1 text-xs text-accent">
+          <span className="flex items-center gap-1 text-xs text-[var(--accent)]">
             <Loader2 size={12} className="animate-spin" />
             {determinate ? `${progress!.indexed}/${progress!.total}` : t.chatKnowledgeProcessing}
           </span>
         )}
         {!indexing && doc.status === 'ready' && (
-          <span className="flex items-center gap-1 text-xs text-emerald-500">
+          <span className="flex items-center gap-1 text-xs text-[var(--success)]">
             <CheckCircle2 size={12} /> {t.chatKnowledgeChunks.replace('{n}', String(doc.chunkCount))}
           </span>
         )}
         {!indexing && doc.status === 'error' && (
-          <span className="flex items-center gap-1 text-xs text-red-500" title={doc.error ?? ''}>
+          <span className="flex items-center gap-1 text-xs text-[var(--danger)]" title={doc.error ?? ''}>
             <AlertCircle size={12} /> {t.chatBgStatusFailed}
           </span>
         )}
         {!indexing && doc.status === 'error' && (
-          <IconButton size="sm" disabled={busy} onClick={onRetry} label={lang === 'zh' ? '重试索引' : 'Retry indexing'}>
+          <IconButton size="sm" variant="ghost" disabled={busy} onClick={onRetry} label={lang === 'zh' ? '重试索引' : 'Retry indexing'}>
             <RefreshCw size={13} />
           </IconButton>
         )}
         {onRefresh && doc.status === 'ready' && (
-          <IconButton size="sm" disabled={busy} onClick={onRefresh} label={lang === 'zh' ? '检查网页更新' : 'Check for page updates'}>
+          <IconButton size="sm" variant="ghost" disabled={busy} onClick={onRefresh} label={lang === 'zh' ? '检查网页更新' : 'Check for page updates'}>
             <RefreshCw size={13} />
           </IconButton>
         )}
-        <IconButton size="sm" disabled={busy} className="danger shrink-0" onClick={onDelete} label={`${t.chatDelete} ${doc.name}`} title={t.chatKnowledgeDeleteDocument}>
+        <IconButton size="sm" variant="ghost" disabled={busy} className="danger shrink-0" onClick={onDelete} label={`${t.chatDelete} ${doc.name}`} title={t.chatKnowledgeDeleteDocument}>
           <Trash2 size={13} />
         </IconButton>
       </div>
       {indexing && (
-        <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-neutral-100">
+        <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-[var(--theme-surface-muted)]">
           {determinate ? (
             <div
-              className="h-full rounded-full bg-accent transition-[width] duration-[var(--kv-dur-normal)] ease-[var(--kv-ease-out)]"
+              className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-[var(--kv-dur-normal)] ease-[var(--kv-ease-out)]"
               style={{ width: `${pct}%` }}
             />
           ) : (
@@ -218,7 +209,6 @@ function DocRow({
   )
 }
 
-/** 库卡片：与 Skill/MCP 卡片同语汇（rounded-xl、hover 上浮、stagger 入场）。 */
 function LibraryCard({
   lib,
   index,
@@ -234,26 +224,26 @@ function LibraryCard({
       type="button"
       onClick={onOpen}
       data-tauri-drag-region="false"
-      style={{ '--chat-motion-delay': `${Math.min(index, 8) * 24}ms` } as CSSProperties}
-      className="chat-motion-fade-up group flex h-full min-w-0 cursor-pointer flex-col rounded-xl border border-neutral-200 bg-neutral-50 p-3.5 text-left shadow-sm transition-[border-color,box-shadow,transform] ease-kv-standard hover:-translate-y-0.5 hover:border-neutral-300 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900/15"
+      style={{ '--chat-motion-delay': `${Math.min(index, 8) * 20}ms` } as CSSProperties}
+      className="kv-ext-card chat-motion-fade-up group"
     >
       <div className="flex items-start justify-between gap-2">
-        <span className="grid size-10 shrink-0 place-items-center rounded-lg border border-neutral-200 bg-neutral-50 text-neutral-600">
-          <Library size={18} />
+        <span className="grid size-9 shrink-0 place-items-center rounded-[10px] bg-[var(--theme-surface-muted)] text-[var(--text-muted)]">
+          <Library size={17} strokeWidth={1.75} />
         </span>
-        <span className="shrink-0 rounded-full bg-neutral-100 px-2 py-0.5 text-[11px] tabular-nums text-neutral-500">
+        <span className="kv-ext-pill shrink-0">
           {t.chatKnowledgeDocCount.replace('{n}', String(lib.docCount))}
         </span>
       </div>
-      <div className="mt-2.5 min-w-0 flex-1">
-        <div className="truncate text-[13px] font-semibold leading-tight text-neutral-950">
+      <div className="mt-3 min-w-0 flex-1">
+        <div className="truncate text-[14px] font-semibold leading-tight text-[var(--text)]">
           {lib.name}
         </div>
-        <p className="mt-1 truncate text-[12px] leading-[1.45] text-neutral-500">
+        <p className="m-0 mt-1 truncate text-[12px] leading-[1.45] text-[var(--text-muted)]">
           {lib.embeddingModel || t.chatKnowledgeNoEmbeddingModel}
         </p>
       </div>
-      <div className="mt-2.5 flex min-h-6 items-center gap-2 border-t border-neutral-100 pt-2 text-[11px] tabular-nums text-neutral-400 dark:text-neutral-500">
+      <div className="kv-ext-card-foot text-[11.5px] tabular-nums text-[var(--text-faint)]">
         <span>{t.chatKnowledgeChunks.replace('{n}', String(lib.chunkCount))}</span>
         {lib.embeddingDim > 0 && <span>{t.chatKnowledgeDimensions.replace('{n}', String(lib.embeddingDim))}</span>}
       </div>
@@ -479,7 +469,6 @@ export function KnowledgeCenter() {
   }
 
   // 拖拽导入：Tauri drag-drop 事件才带真实文件路径；窗口级事件，本页挂载期间全窗口接收
-  // （不做坐标命中测试 —— macOS/Windows 坐标基准不一致，详见原 KnowledgeBasePanel 注释）。
   useEffect(() => {
     if (!isTauriRuntime()) return
     let cancelled = false
@@ -613,60 +602,55 @@ export function KnowledgeCenter() {
   }
 
   return (
-    <div className="assistant-center-root flex h-full min-h-0 flex-col text-neutral-900">
-      <main className="custom-scrollbar min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-[1040px] px-9 pb-10 pt-7">
-          {/* 头部：标题 + 副标题 + 刷新 */}
-          <div className="border-b border-neutral-200 pb-5">
-            <h1 className="flex items-center gap-2.5 text-[28px] font-semibold tracking-normal text-neutral-950">
-              <KnowledgeIcon size={24} className="text-neutral-500" />
-              {t.contextSegmentKnowledgeBase}
-            </h1>
-            <div className="mt-3.5 flex min-w-0 items-center gap-4">
-              <p className="min-w-0 flex-1 text-[14px] leading-relaxed text-neutral-500">
-                {t.chatKnowledgeSubtitle}
-              </p>
-              <IconButton size="lg" label={t.dockRefresh} onClick={() => void refreshLibraries()} data-tauri-drag-region="false">
-                <RefreshCw size={17} />
+    <section className="kv kv-ext-page assistant-center-root">
+      <header className="kv-ext-header">
+        <div className="kv-ext-inner">
+          <div className="kv-ext-heading">
+            <div className="kv-ext-heading-title" data-tauri-drag-region="false">
+              <h1>{t.contextSegmentKnowledgeBase}</h1>
+              <div className="kv-plugin-segments" role="tablist" aria-label={t.contextSegmentKnowledgeBase}>
+                {([
+                  ['libraries', t.contextSegmentKnowledgeBase, libraries.length],
+                  ['test', t.chatKnowledgeTabTest, null],
+                  ['rag', `RAG ${t.settings}`, null],
+                ] as const).map(([id, label, count]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    className="kv-plugin-segment"
+                    aria-selected={view === id}
+                    aria-current={view === id ? 'page' : undefined}
+                    onClick={() => setView(id)}
+                  >
+                    {label}
+                    {count !== null && <span className="kv-plugin-segment-count">{count}</span>}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="kv-ext-actions" data-tauri-drag-region="false">
+              <IconButton size="md" variant="ghost" label={t.dockRefresh} onClick={() => void refreshLibraries()}>
+                <RefreshCw size={15} />
               </IconButton>
+              {view === 'libraries' && !selected && (
+                <Button variant="primary" onClick={() => setCreating(true)}>
+                  <Plus size={14} strokeWidth={1.75} />
+                  {t.chatKnowledgeNewLibrary}
+                </Button>
+              )}
             </div>
           </div>
+        </div>
+      </header>
 
-          {/* Tab 行 */}
-          <div className="mt-5 flex items-center gap-1 border-b border-neutral-200">
-            {(
-              [
-                ['libraries', t.contextSegmentKnowledgeBase],
-                ['test', t.chatKnowledgeTabTest],
-                ['rag', `RAG ${t.settings}`],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setView(id)}
-                data-tauri-drag-region="false"
-                className={`relative px-3 py-2 text-[13px] font-medium transition-colors ${
-                  view === id
-                    ? 'text-neutral-900'
-                    : 'text-neutral-500 hover:text-neutral-800'
-                }`}
-              >
-                {label}
-                {id === 'libraries' && libraries.length > 0 && (
-                  <span className="ml-1.5 text-[11px] tabular-nums text-neutral-400">{libraries.length}</span>
-                )}
-                {view === id && <span className="chat-motion-tab-underline absolute inset-x-2 -bottom-px h-0.5 rounded-full bg-accent" />}
-              </button>
-            ))}
-          </div>
-
+      <main className="kv-ext-scroll custom-scrollbar">
+        <div className="kv-ext-inner">
           <ErrorNotice message={error} />
 
           {view === 'rag' ? (
-            /* RAG 设置：复用 settings 的合并面板。其子组件（kv-seg 等）依赖 .kv 作用域变量，
-               包一层 .kv 提供变量；背景压透明与中心页底色无缝。 */
-            <div key="rag" className="kv chat-motion-tab-in mt-5 !bg-transparent">
+            /* RAG 设置：复用 settings 的合并面板。 */
+            <div key="rag" className="kv chat-motion-tab-in !bg-transparent">
               <KnowledgeRagPanel
                 providers={providers}
                 lang={lang}
@@ -682,45 +666,49 @@ export function KnowledgeCenter() {
             <RetrievalTestPanel libraries={libraries} />
           ) : selected ? (
             /* ===== 库详情 ===== */
-            <div key={selected.id} className="chat-motion-tab-in mt-5 space-y-5">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <Button variant="ghost" size="sm" onClick={() => setSelectedId(null)} data-tauri-drag-region="false">
-                    <ArrowLeft size={14} />
-                    {t.chatKnowledgeAllLibraries}
-                  </Button>
-                  {renaming ? (
-                    <div className="mt-2 flex flex-wrap items-center gap-2">
-                      <Input value={renameDraft} onChange={setRenameDraft} className="w-56" placeholder={t.chatKnowledgeNamePlaceholder} />
-                      <Button size="sm" disabled={busy || !renameDraft.trim()} onClick={() => void handleRename(selected.id, renameDraft)} data-tauri-drag-region="false">
-                        {t.save}
-                      </Button>
-                      <Button size="sm" variant="ghost" onClick={() => setRenaming(false)} data-tauri-drag-region="false">
-                        {t.cancel}
-                      </Button>
-                    </div>
-                  ) : (
-                    <h2 className="mt-2 truncate text-[20px] font-semibold text-neutral-950">{selected.name}</h2>
-                  )}
-                  <p className="mt-1 text-[12px] text-neutral-500">
-                    {t.chatKnowledgeStatsDocs.replace('{n}', String(selected.docCount))} · {t.chatKnowledgeChunks.replace('{n}', String(selected.chunkCount))}
-                    {selected.embeddingDim > 0 ? ` · ${t.chatKnowledgeDimensions.replace('{n}', String(selected.embeddingDim))}` : ''}
-                  </p>
+            <div key={selected.id} className="chat-motion-tab-in space-y-4">
+              <div className="kv-ext-subbar">
+                <div className="kv-ext-subbar-left">
+                  <IconButton size="md" variant="ghost" label={t.chatKnowledgeAllLibraries} onClick={() => setSelectedId(null)}>
+                    <ArrowLeft size={16} />
+                  </IconButton>
+                  <div className="min-w-0 flex-1">
+                    {renaming ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Input value={renameDraft} onChange={setRenameDraft} className="w-56" placeholder={t.chatKnowledgeNamePlaceholder} />
+                        <Button size="sm" variant="primary" disabled={busy || !renameDraft.trim()} onClick={() => void handleRename(selected.id, renameDraft)}>
+                          {t.save}
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={() => setRenaming(false)}>
+                          {t.cancel}
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="m-0 truncate text-[18px] font-semibold text-[var(--text)]">{selected.name}</h2>
+                        <span className="kv-ext-pill">{t.chatKnowledgeStatsDocs.replace('{n}', String(selected.docCount))}</span>
+                        <span className="kv-ext-pill">{t.chatKnowledgeChunks.replace('{n}', String(selected.chunkCount))}</span>
+                        {selected.embeddingDim > 0 && (
+                          <span className="kv-ext-pill">{t.chatKnowledgeDimensions.replace('{n}', String(selected.embeddingDim))}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
                 {!renaming && (
-                  <div className="flex shrink-0 items-center gap-1 pt-9">
+                  <div className="kv-ext-subbar-actions" data-tauri-drag-region="false">
                     <IconButton
                       size="sm"
+                      variant="ghost"
                       label={t.chatRename}
                       onClick={() => {
                         setRenaming(true)
                         setRenameDraft(selected.name)
                       }}
-                      data-tauri-drag-region="false"
                     >
                       <Pencil size={14} />
                     </IconButton>
-                    <IconButton size="sm" className="danger" label={t.chatKnowledgeDeleteLibrary} onClick={() => void handleDeleteLibrary(selected.id)} data-tauri-drag-region="false">
+                    <IconButton size="sm" variant="danger" label={t.chatKnowledgeDeleteLibrary} onClick={() => void handleDeleteLibrary(selected.id)}>
                       <Trash2 size={14} />
                     </IconButton>
                   </div>
@@ -728,9 +716,9 @@ export function KnowledgeCenter() {
               </div>
 
               {/* Embedding 模型 */}
-              <section className="rounded-xl border border-neutral-200 p-4">
-                <div className="mb-3 text-[13px] font-semibold text-neutral-800">{t.chatKnowledgeEmbeddingModelSection}</div>
-                <div className="space-y-3">
+              <section className="kv-ext-panel">
+                <h3 className="kv-ext-panel-title">{t.chatKnowledgeEmbeddingModelSection}</h3>
+                <div className="space-y-3.5">
                   <EmbeddingModelPicker
                     providers={providers}
                     providerId={editProviderId}
@@ -741,23 +729,20 @@ export function KnowledgeCenter() {
                     }}
                   />
                   {(editProviderId !== selected.embeddingProviderId || editModel !== selected.embeddingModel) && (
-                    <button
-                      type="button"
+                    <Button
+                      size="sm"
+                      variant="primary"
                       disabled={busy || !editProviderId || !editModel}
                       onClick={() => void handleChangeEmbedding(editProviderId, editModel)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-xs font-medium text-white transition-colors duration-[var(--kv-dur-fast)] hover:bg-amber-700 disabled:opacity-50"
-                      data-tauri-drag-region="false"
                     >
                       {t.chatKnowledgeApplyAndRebuild}
-                    </button>
+                    </Button>
                   )}
 
-                  <div className="border-t border-neutral-100 pt-3">
+                  <div className="border-t border-[var(--theme-surface-border)] pt-3.5">
                     <div className="flex items-center justify-between gap-3">
-                      <span className="text-[13px] text-neutral-700">{t.chatKnowledgeRequestChunks}</span>
-                      <span className="rounded-md border border-neutral-200 bg-neutral-50 px-2 py-0.5 font-mono text-xs text-neutral-700">
-                        {batchDraft}
-                      </span>
+                      <span className="text-[12.5px] font-medium text-[var(--text)]">{t.chatKnowledgeRequestChunks}</span>
+                      <span className="kv-ext-pill font-mono">{batchDraft}</span>
                     </div>
                     <input
                       type="range"
@@ -772,11 +757,11 @@ export function KnowledgeCenter() {
                       style={{ accentColor: 'var(--accent)' }}
                       data-tauri-drag-region="false"
                     />
-                    <div className="flex justify-between text-[11px] text-neutral-400">
+                    <div className="flex justify-between text-[11px] text-[var(--text-faint)]">
                       <span>{EMBED_BATCH_MIN}</span>
                       <span>{EMBED_BATCH_MAX}</span>
                     </div>
-                    <p className="mt-1.5 text-xs leading-relaxed text-neutral-500">
+                    <p className="m-0 mt-1.5 text-xs leading-relaxed text-[var(--text-muted)]">
                       {t.chatKnowledgeBatchHint.replace('{n}', String(EMBED_BATCH_DEFAULT))}
                     </p>
                   </div>
@@ -784,18 +769,20 @@ export function KnowledgeCenter() {
               </section>
 
               {/* 文档 */}
-              <section className="rounded-xl border border-neutral-200 p-4">
-                <div className="mb-3 text-[13px] font-semibold text-neutral-800">{t.chatKnowledgeDocsSection}</div>
-                <div className="space-y-3">
+              <section className="kv-ext-panel">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="kv-ext-panel-title !mb-0">{t.chatKnowledgeDocsSection}</h3>
                   <div className="flex flex-wrap items-center gap-2">
-                    <Button disabled={busy} onClick={() => void handleUpload()} data-tauri-drag-region="false">
-                      <Upload size={14} /> {t.chatKnowledgeImportDocs}
+                    <Button size="sm" variant="ghost" disabled={busy || docs.length === 0} onClick={() => void handleReindex()}>
+                      <RefreshCw size={13} /> {t.chatKnowledgeReindex}
                     </Button>
-                    <Button variant="ghost" disabled={busy || docs.length === 0} onClick={() => void handleReindex()} data-tauri-drag-region="false">
-                      <RefreshCw size={14} /> {t.chatKnowledgeReindex}
+                    <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleUpload()}>
+                      <Upload size={13} /> {t.chatKnowledgeImportDocs}
                     </Button>
                   </div>
-                  <p className="text-xs text-neutral-500">
+                </div>
+                <div className="space-y-3">
+                  <p className="m-0 text-xs text-[var(--text-muted)]">
                     {lang === 'zh' ? '索引保存在本机。' : 'The index is stored locally. '}
                     {embedder && (lang === 'zh'
                       ? `文本片段会发给本库的嵌入服务 ${embedder.name || embedder.id}。`
@@ -807,37 +794,37 @@ export function KnowledgeCenter() {
 
                   <div className="flex flex-wrap items-center gap-2">
                     <div className="relative min-w-[220px] flex-1">
-                      <Link2 size={14} className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-neutral-400" />
-                      <Input className="!pl-10" value={urlInput} onChange={setUrlInput} placeholder={t.chatKnowledgeUrlPlaceholder} mono />
+                      <Link2 size={14} className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-[var(--text-faint)]" />
+                      <Input className="!pl-9" value={urlInput} onChange={setUrlInput} placeholder={t.chatKnowledgeUrlPlaceholder} mono />
                     </div>
-                    <Button variant="ghost" disabled={busy || !urlInput.trim()} onClick={() => void handleImportUrl()} data-tauri-drag-region="false">
+                    <Button disabled={busy || !urlInput.trim()} onClick={() => void handleImportUrl()}>
                       <Plus size={14} /> {t.chatKnowledgeImportUrl}
                     </Button>
                   </div>
 
-                  {/* 大虚线框常驻：点击选文件 / 拖拽到此；拖拽悬停时高亮框本身。 */}
+                  {/* 拖拽 / 点击上传区 */}
                   <button
                     type="button"
                     disabled={busy}
                     onClick={() => void handleUpload()}
                     data-tauri-drag-region="false"
-                    className={`flex w-full flex-col items-center gap-2 rounded-xl border border-dashed px-4 py-8 text-center transition-colors duration-[var(--kv-dur-fast)] disabled:opacity-50 ${
+                    className={`flex w-full flex-col items-center gap-2 rounded-xl border border-dashed px-4 py-7 text-center transition-colors duration-[var(--kv-dur-fast)] disabled:opacity-50 ${
                       dragActive
                         ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
-                        : 'border-neutral-300 bg-neutral-50/50 hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]'
+                        : 'border-[var(--theme-surface-border-strong)] bg-[var(--theme-surface-soft)] hover:border-[var(--accent)]'
                     }`}
                   >
-                    <Upload size={20} className={dragActive ? 'text-accent' : 'text-neutral-400'} />
-                    <span className={`text-sm font-medium ${dragActive ? 'text-accent' : 'text-neutral-600'}`}>
+                    <Upload size={19} className={dragActive ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'} />
+                    <span className={`text-[13px] font-medium ${dragActive ? 'text-[var(--accent)]' : 'text-[var(--text)]'}`}>
                       {dragActive ? t.chatKnowledgeDropRelease : t.chatKnowledgeClickToImport}
                     </span>
-                    <span className="max-w-md text-xs leading-relaxed text-neutral-400">
+                    <span className="max-w-md text-xs leading-relaxed text-[var(--text-muted)]">
                       {t.chatKnowledgeDropHint}
                     </span>
                   </button>
 
                   {docs.length > 0 && (
-                    <div className="divide-y divide-neutral-100 overflow-hidden rounded-lg border border-neutral-200">
+                    <div className="divide-y divide-[var(--theme-surface-border)] overflow-hidden rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)]">
                       {docs.map((doc) => (
                         <DocRow
                           key={doc.id}
@@ -856,12 +843,12 @@ export function KnowledgeCenter() {
             </div>
           ) : (
             /* ===== 库列表 ===== */
-            <div key="libraries" className="chat-motion-tab-in mt-5 space-y-4">
+            <div key="libraries" className="chat-motion-tab-in space-y-4">
               {creating && (
-                <div className="chat-motion-search-reveal rounded-xl border border-neutral-200 p-4">
-                  <div className="mb-3 text-[13px] font-semibold text-neutral-800">{t.chatKnowledgeNewLibrary}</div>
+                <div className="kv-ext-panel kv-ext-panel--soft chat-motion-search-reveal">
+                  <h3 className="kv-ext-panel-title">{t.chatKnowledgeNewLibrary}</h3>
                   <div className="flex flex-wrap items-center gap-2">
-                    <Input value={newName} onChange={setNewName} placeholder={t.chatKnowledgeNamePlaceholder} className="w-44" />
+                    <Input value={newName} onChange={setNewName} placeholder={t.chatKnowledgeNamePlaceholder} className="w-48" />
                     <EmbeddingModelPicker
                       providers={providers}
                       providerId={newProviderId}
@@ -872,44 +859,45 @@ export function KnowledgeCenter() {
                       }}
                       showBadges={false}
                     />
-                    <Button disabled={busy} onClick={() => void handleCreate()} data-tauri-drag-region="false">
+                    <Button variant="primary" disabled={busy} onClick={() => void handleCreate()}>
                       <Plus size={14} /> {t.chatKnowledgeCreate}
                     </Button>
-                    <Button variant="ghost" onClick={() => setCreating(false)} data-tauri-drag-region="false">
+                    <Button variant="ghost" onClick={() => setCreating(false)}>
                       {t.cancel}
                     </Button>
                   </div>
-                  <p className="mt-2 text-xs text-neutral-500">
+                  <p className="m-0 mt-2.5 text-xs text-[var(--text-muted)]">
                     {t.chatKnowledgeCreateHint}
                   </p>
                 </div>
               )}
 
               {loading ? (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="kv-ext-grid">
                   {Array.from({ length: 3 }, (_, i) => (
-                    <div key={i} className="rounded-xl border border-neutral-200/80 p-3.5">
-                      <div className="kv-skeleton size-10 rounded-lg" />
-                      <div className="kv-skeleton mt-2.5 h-4 w-2/5 rounded" />
+                    <div key={i} className="kv-ext-panel">
+                      <div className="kv-skeleton size-9 rounded-lg" />
+                      <div className="kv-skeleton mt-3 h-4 w-2/5 rounded" />
                       <div className="kv-skeleton mt-2 h-3 w-3/4 rounded" />
                     </div>
                   ))}
                 </div>
               ) : libraries.length === 0 && !creating ? (
-                <button
-                  type="button"
-                  onClick={() => setCreating(true)}
-                  data-tauri-drag-region="false"
-                  className="flex w-full flex-col items-center gap-3 rounded-xl border border-dashed border-neutral-200 px-6 py-14 text-center transition-colors duration-[var(--kv-dur-fast)] hover:border-neutral-300 hover:bg-neutral-50/60"
-                >
-                  <span className="grid size-12 place-items-center rounded-full bg-neutral-100 text-neutral-400 dark:text-neutral-500">
-                    <Library size={22} />
+                <div className="kv-ext-empty chat-motion-fade-up">
+                  <span className="kv-ext-empty-icon" aria-hidden="true">
+                    <Library size={22} strokeWidth={1.6} />
                   </span>
-                  <span className="text-[14px] font-medium text-neutral-700">{t.chatKnowledgeEmptyTitle}</span>
-                  <span className="text-[12px] text-neutral-400">{t.chatKnowledgeEmptyHint}</span>
-                </button>
+                  <h2>{t.chatKnowledgeEmptyTitle}</h2>
+                  <p>{t.chatKnowledgeEmptyHint}</p>
+                  <div className="kv-ext-empty-actions" data-tauri-drag-region="false">
+                    <Button variant="primary" onClick={() => setCreating(true)}>
+                      <Plus size={14} strokeWidth={1.75} />
+                      {t.chatKnowledgeNewLibrary}
+                    </Button>
+                  </div>
+                </div>
               ) : (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="kv-ext-grid">
                   {libraries.map((lib, index) => (
                     <LibraryCard key={lib.id} lib={lib} index={index} onOpen={() => setSelectedId(lib.id)} />
                   ))}
@@ -918,11 +906,11 @@ export function KnowledgeCenter() {
                       type="button"
                       onClick={() => setCreating(true)}
                       data-tauri-drag-region="false"
-                      style={{ '--chat-motion-delay': `${Math.min(libraries.length, 8) * 24}ms` } as CSSProperties}
-                      className="chat-motion-fade-up flex min-h-[132px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-neutral-200 text-neutral-400 transition-colors duration-[var(--kv-dur-fast)] hover:border-neutral-300 hover:bg-neutral-50/60 hover:text-neutral-600"
+                      style={{ '--chat-motion-delay': `${Math.min(libraries.length, 8) * 20}ms` } as CSSProperties}
+                      className="kv-ext-card-add chat-motion-fade-up"
                     >
                       <Plus size={20} />
-                      <span className="text-[13px] font-medium">{t.chatKnowledgeNewLibrary}</span>
+                      <span>{t.chatKnowledgeNewLibrary}</span>
                     </button>
                   )}
                 </div>
@@ -931,6 +919,6 @@ export function KnowledgeCenter() {
           )}
         </div>
       </main>
-    </div>
+    </section>
   )
 }
