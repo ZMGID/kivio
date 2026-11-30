@@ -23,6 +23,7 @@ pub(crate) async fn restore_chat_backup(
     {
         return Err("请等待聊天完成或停止生成后再恢复 / Stop active chats before restoring".into());
     }
+    let _kb_backup = crate::chat::knowledge_base::try_lock_for_restore()?;
     let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let download = download_id
         .map(|id| webdav::take_download(&id))

@@ -322,7 +322,12 @@ async fn index_document(
 }
 
 /// Imported sources are registered before the background index starts.
-async fn run_index(app: AppHandle, kb_id: String, doc_id: String) {
+async fn run_index(
+    app: AppHandle,
+    kb_id: String,
+    doc_id: String,
+    _op: tokio::sync::RwLockReadGuard<'static, ()>,
+) {
     let lock = kb_lock_for(&kb_id);
     {
         let _guard = lock.lock().await;
@@ -357,6 +362,7 @@ pub(crate) async fn kb_upload_document(
     kb_id: String,
     file_path: String,
 ) -> Result<KnowledgeDocument, String> {
+    let op = super::operation_guard().await;
     super::heal_stale_indexing_once(&app);
     let _slot = UPLOAD_SLOTS.acquire().await.map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -388,7 +394,7 @@ pub(crate) async fn kb_upload_document(
                 let app2 = app.clone();
                 let doc_id = existing.id.clone();
                 drop(write);
-                tauri::async_runtime::spawn(run_index(app2, kb_id, doc_id));
+                tauri::async_runtime::spawn(run_index(app2, kb_id, doc_id, op));
             }
             return Ok(existing);
         }
@@ -420,7 +426,7 @@ pub(crate) async fn kb_upload_document(
 
         let app2 = app.clone();
         tauri::async_runtime::spawn(async move {
-            run_index(app2, kb_id, doc_id).await;
+            run_index(app2, kb_id, doc_id, op).await;
         });
 
         Ok(doc)
@@ -437,8 +443,11 @@ pub(crate) async fn kb_import_url(
     url: String,
     doc_id: Option<String>,
 ) -> Result<KnowledgeDocument, String> {
-    super::heal_stale_indexing_once(&app);
-    let _lib = super::get_library(&app, &kb_id)?;
+    {
+        let _op = super::operation_guard().await;
+        super::heal_stale_indexing_once(&app);
+        let _lib = super::get_library(&app, &kb_id)?;
+    }
     let mut url = reqwest::Url::parse(url.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err("Only http(s) URLs are supported".to_string());
@@ -456,6 +465,7 @@ pub(crate) async fn kb_import_url(
             })
             .unwrap_or(&url),
     );
+    let op = super::operation_guard().await;
     let lock = kb_lock_for(&kb_id);
     let _guard = lock.lock().await;
     let lib = super::get_library(&app, &kb_id)?;
@@ -532,7 +542,7 @@ pub(crate) async fn kb_import_url(
             return Err(error);
         }
         let _ = refresh_library_counts(&app, &kb_id);
-        tauri::async_runtime::spawn(run_index(app, kb_id, doc.id.clone()));
+        tauri::async_runtime::spawn(run_index(app, kb_id, doc.id.clone(), op));
     }
     Ok(doc)
 }
@@ -595,6 +605,7 @@ pub(crate) async fn kb_reindex_library(
     kb_id: String,
     doc_id: Option<String>,
 ) -> Result<(), String> {
+    let _op = super::operation_guard().await;
     super::heal_stale_indexing_once(&app);
     let lock = kb_lock_for(&kb_id);
     let _guard = lock.lock().await;
@@ -643,6 +654,7 @@ pub(crate) async fn kb_update_embedding(
     {
         return Err("Embedding provider is unavailable".to_string());
     }
+    let _op = super::operation_guard().await;
     super::heal_stale_indexing_once(&app);
     let lock = kb_lock_for(&kb_id);
     let _guard = lock.lock().await;
@@ -735,6 +747,7 @@ pub(crate) async fn kb_set_embed_batch_size(
     kb_id: String,
     size: usize,
 ) -> Result<(), String> {
+    let _op = super::operation_guard().await;
     {
         let _write = super::LIBRARY_WRITES
             .lock()

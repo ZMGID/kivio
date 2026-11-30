@@ -91,6 +91,28 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+/// Flush WAL frames into the main SQLite database so the file is self-contained
+/// before archiving. Fails if another connection blocks a full TRUNCATE checkpoint.
+pub(crate) fn checkpoint_wal(path: &Path) -> Result<(), String> {
+    ensure_vec_extension();
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|e| format!("open {} for backup: {e}", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_millis(500))
+        .map_err(|e| format!("set busy timeout for {}: {e}", path.display()))?;
+    let (busy, log, checkpointed): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("checkpoint {}: {e}", path.display()))?;
+    if busy != 0 || (log >= 0 && checkpointed < log) {
+        return Err(format!(
+            "知识库数据库正在被占用，请稍后重试备份 / Knowledge base database is busy: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a column exists on a table (for idempotent migration).
 fn column_exists(conn: &Connection, table: &str, col: &str) -> Result<bool, String> {
     let mut stmt = conn
