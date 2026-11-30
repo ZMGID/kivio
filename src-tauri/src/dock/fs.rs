@@ -763,21 +763,57 @@ fn spawn_open_command(target: &Path, kind: &str, mode: &str) -> Result<(), Strin
         .map_err(|e| format!("系统打开失败（macOS open）：{e}"))
 }
 
-#[cfg(target_os = "windows")]
-fn spawn_open_command(target: &Path, kind: &str, mode: &str) -> Result<(), String> {
-    // Explorer does not accept Rust's canonical verbatim path prefix.
-    let target_text = target.to_string_lossy();
-    let target_text = if let Some(unc) = target_text.strip_prefix(r"\\?\UNC\") {
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_shell_path(raw: &str) -> String {
+    let normalized = raw.replace('/', r"\");
+    if let Some(unc) = normalized.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc}")
     } else {
-        target_text
+        normalized
             .strip_prefix(r"\\?\")
-            .unwrap_or(&target_text)
+            .unwrap_or(&normalized)
             .to_string()
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_explorer_select_arg(path: &str) -> Result<String, String> {
+    if path.contains('"') || path.contains('\0') {
+        return Err("无效的 Windows 路径".to_string());
+    }
+    // 仅保留盘符根目录（如 C:\）的尾随反斜杠，避免结尾的 \ 转义 raw_arg 中的闭合引号。
+    let trimmed = if path.len() > 3 {
+        path.trim_end_matches('\\')
+    } else {
+        path
     };
+    Ok(format!("/select,\"{trimmed}\""))
+}
+
+/// 转为系统默认程序 / 文件管理器可接受的路径字符串：
+/// Windows 下去掉 `\\?\` 前缀并统一为反斜杠，避免 Explorer 回退打开桌面或默认程序拒开。
+pub(crate) fn shell_path_string(target: &Path) -> Result<String, String> {
+    let text = target
+        .to_str()
+        .ok_or_else(|| "路径不是 UTF-8".to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        Ok(normalize_windows_shell_path(text))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(text.to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_open_command(target: &Path, kind: &str, mode: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    let target_text = shell_path_string(target)?;
     let mut command = Command::new("explorer.exe");
     if mode == "reveal" && kind == "file" {
-        command.arg(format!("/select,{target_text}"));
+        command.raw_arg(windows_explorer_select_arg(&target_text)?);
     } else {
         command.arg(target_text);
     }
@@ -1325,5 +1361,40 @@ mod tests {
             "basename-prefix should rank first: {paths:?}"
         );
         fs::remove_dir_all(&workdir).ok();
+    }
+
+    #[test]
+    fn windows_shell_path_normalizes_slashes_and_verbatim_prefixes() {
+        assert_eq!(
+            normalize_windows_shell_path("C:/Users/ZYH/design/sidebar-design-v3.html"),
+            r"C:\Users\ZYH\design\sidebar-design-v3.html"
+        );
+        assert_eq!(
+            normalize_windows_shell_path(r"\\?\C:\Work\Kivio\design\sidebar-design-v3.html"),
+            r"C:\Work\Kivio\design\sidebar-design-v3.html"
+        );
+        assert_eq!(
+            normalize_windows_shell_path("//?/C:/Work/Kivio/design/sidebar-design-v3.html"),
+            r"C:\Work\Kivio\design\sidebar-design-v3.html"
+        );
+        assert_eq!(
+            normalize_windows_shell_path(r"\\?\UNC\server\share\a b\report.html"),
+            r"\\server\share\a b\report.html"
+        );
+    }
+
+    #[test]
+    fn windows_explorer_select_arg_quotes_only_the_path_after_switch() {
+        assert_eq!(
+            windows_explorer_select_arg(r"C:\Users\ZYH\My Docs\a, b\sidebar-design-v3.html")
+                .unwrap(),
+            r#"/select,"C:\Users\ZYH\My Docs\a, b\sidebar-design-v3.html""#
+        );
+        assert_eq!(
+            windows_explorer_select_arg(r"C:\Users\ZYH\dir\").unwrap(),
+            r#"/select,"C:\Users\ZYH\dir""#
+        );
+        assert!(windows_explorer_select_arg(r#"C:\bad"path\a.html"#).is_err());
+        assert!(windows_explorer_select_arg("C:\\bad\0path\\a.html").is_err());
     }
 }

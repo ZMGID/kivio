@@ -20,6 +20,7 @@ vi.mock('../api/tauri', () => ({
 
 import { ChatMarkdown } from './ChatMarkdown'
 import { buildCitationMap } from './citations'
+import { onDockPreviewRequest } from './dock/dockPreview'
 
 /**
  * 链接点击的**底线**：除了系统 scheme（mailto:/tel:/sms:），默认导航一律不许发生。
@@ -123,6 +124,39 @@ describe('ChatMarkdown 链接点击', () => {
   it('不止 html：docx / zip 这类同样走默认程序', () => {
     clickLink('[报告](/tmp/out/report.docx)')
     expect(openLocalFile).toHaveBeenCalledWith('/tmp/out/report.docx', null)
+  })
+
+  it('右侧栏已挂载时，普通 HTML 链接仍走系统默认应用（浏览器），只有带行号的源码引用才在侧栏打开', () => {
+    const dockPreview = vi.fn(() => true)
+    const unsubscribe = onDockPreviewRequest(dockPreview)
+    try {
+      const relativeEvent = clickLink('[sidebar-design-v3.html](design/sidebar-design-v3.html)')
+      expect(relativeEvent.defaultPrevented).toBe(true)
+      expect(dockPreview).not.toHaveBeenCalled()
+      expect(openLocalFile).toHaveBeenCalledWith('design/sidebar-design-v3.html', null)
+
+      openLocalFile.mockClear()
+      clickLink('[预览](file:///C:/Users/ZYH/design/sidebar-design-v3.html)')
+      expect(dockPreview).not.toHaveBeenCalled()
+      expect(openLocalFile).toHaveBeenCalledWith('file:///C:/Users/ZYH/design/sidebar-design-v3.html', null)
+
+      openLocalFile.mockClear()
+      clickLink('[旧页](/tmp/report.htm)')
+      expect(dockPreview).not.toHaveBeenCalled()
+      expect(openLocalFile).toHaveBeenCalledWith('/tmp/report.htm', null)
+
+      openLocalFile.mockClear()
+      clickLink('[index.html:42](src/index.html:42)')
+      expect(dockPreview).toHaveBeenCalledWith('src/index.html', { line: 42, conversationId: null })
+      expect(openLocalFile).not.toHaveBeenCalled()
+
+      dockPreview.mockClear()
+      clickLink('[ChatMarkdown.tsx](src/chat/ChatMarkdown.tsx:10)')
+      expect(dockPreview).toHaveBeenCalledWith('src/chat/ChatMarkdown.tsx', { line: 10, conversationId: null })
+      expect(openLocalFile).not.toHaveBeenCalled()
+    } finally {
+      unsubscribe()
+    }
   })
 
   it('http(s) 走系统浏览器', () => {

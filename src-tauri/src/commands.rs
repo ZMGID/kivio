@@ -687,11 +687,11 @@ fn ensure_openable_extension(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `file://` URL / 绝对路径 / 相对路径 → 校验过的本地文件路径。
+/// `file://` URL / 绝对路径 / 相对路径 → 存在性校验过的本地文件路径（不检查可执行扩展名）。
 ///
 /// `base` 是相对路径的解析基准（会话工作目录）。给不出 base 时相对路径一律拒绝——猜一个
 /// base 只会开错文件。给了 base 也要挡住 `../../` 逃逸：href 来自模型输出。
-fn local_file_path_from_href(
+fn resolve_existing_local_file_path(
     href: &str,
     base: Option<&std::path::Path>,
 ) -> Result<PathBuf, String> {
@@ -725,11 +725,42 @@ fn local_file_path_from_href(
         }
         real
     };
-    ensure_openable_extension(&path)?;
     if !path.is_file() {
         return Err("文件不存在".to_string());
     }
     Ok(path)
+}
+
+/// `file://` URL / 绝对路径 / 相对路径 → 允许交给默认程序打开的本地文件路径。
+fn local_file_path_from_href(
+    href: &str,
+    base: Option<&std::path::Path>,
+) -> Result<PathBuf, String> {
+    let path = resolve_existing_local_file_path(href, base)?;
+    ensure_openable_extension(&path)?;
+    Ok(path)
+}
+
+async fn resolve_local_file_base(
+    app: AppHandle,
+    href: &str,
+    conversation_id: Option<String>,
+) -> Option<PathBuf> {
+    let trimmed = href.trim();
+    let needs_base = !trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        && !std::path::Path::new(trimmed).is_absolute();
+    if !needs_base {
+        return None;
+    }
+    let id = conversation_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    crate::dock::dock_resolve_cwd(app, id, None)
+        .await
+        .ok()
+        .map(PathBuf::from)
 }
 
 /// 相对路径的基准取 `dock_resolve_cwd`——**与 agent 实际写文件的目录同一个解析器**（右侧
@@ -739,24 +770,7 @@ pub(crate) async fn resolve_local_file_link(
     href: &str,
     conversation_id: Option<String>,
 ) -> Result<PathBuf, String> {
-    let needs_base = {
-        let trimmed = href.trim();
-        !trimmed
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
-            && !std::path::Path::new(trimmed).is_absolute()
-    };
-    let base = if needs_base {
-        let id = conversation_id
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        match crate::dock::dock_resolve_cwd(app, id, None).await {
-            Ok(dir) => Some(PathBuf::from(dir)),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
+    let base = resolve_local_file_base(app, href, conversation_id).await;
     local_file_path_from_href(href, base.as_deref())
 }
 
@@ -768,7 +782,7 @@ pub(crate) async fn open_local_file(
     conversation_id: Option<String>,
 ) -> Result<(), String> {
     let path = resolve_local_file_link(app.clone(), &href, conversation_id).await?;
-    let path_str = path.to_str().ok_or_else(|| "路径不是 UTF-8".to_string())?;
+    let path_str = crate::dock::fs::shell_path_string(&path)?;
     app.shell().open(path_str, None).map_err(|e| e.to_string())
 }
 
@@ -778,7 +792,9 @@ pub(crate) async fn reveal_local_file(
     path: String,
     conversation_id: Option<String>,
 ) -> Result<(), String> {
-    let path = resolve_local_file_link(app, &path, conversation_id).await?;
+    let base = resolve_local_file_base(app, &path, conversation_id).await;
+    // 在文件管理器中定位不会执行文件，因此不按可执行扩展名拦截脚本或无扩展名文件。
+    let path = resolve_existing_local_file_path(&path, base.as_deref())?;
     crate::dock::fs::reveal_file_in_manager(&path)
 }
 
@@ -1529,6 +1545,7 @@ mod tests {
     use super::dedup_preserve_order;
     use super::local_file_path_from_href;
     use super::parse_model_list_ids;
+    use super::resolve_existing_local_file_path;
     use super::CONNECTION_TEST_MAX_OUTPUT_TOKENS;
     use super::CONNECTION_TEST_PROMPT;
     use crate::settings::ProviderApiFormat;
@@ -1813,6 +1830,13 @@ mod tests {
         let bare = dir.join("runme");
         std::fs::write(&bare, "x").unwrap();
         assert!(local_file_path_from_href(bare.to_str().unwrap(), None).is_err());
+        // 仅在文件管理器中定位不会执行文件：脚本和无扩展名文件应允许定位，但仍挡住越界。
+        assert_eq!(
+            resolve_existing_local_file_path(bare.to_str().unwrap(), None).unwrap(),
+            bare
+        );
+        assert!(resolve_existing_local_file_path("s.py", Some(&dir)).is_ok());
+        assert!(resolve_existing_local_file_path("../../etc/hosts", Some(&dir)).is_err());
 
         // 相对路径：给了会话工作目录才解析，且不许越出它（href 是模型输出）。
         assert_eq!(

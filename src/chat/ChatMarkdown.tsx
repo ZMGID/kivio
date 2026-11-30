@@ -1099,11 +1099,15 @@ function localLinkTarget(href: string) {
   const name = trimmed.slice(Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\')) + 1)
   const extensionless = EXTENSIONLESS_FILES.has(name.toLowerCase())
   const looksLikeFile = /\.[^.]+$/.test(name) || extensionless
-  const preview = !folder && (extensionless || isSourceCodeFile(name) || TEXT_FILE_SUFFIX.test(name))
   const line = position ? Number(position[1] ?? position[2]) : undefined
+  // HTML 页面默认交给系统浏览器打开；只有显式带行号（如 index.html:42 / #L42）时才在右侧栏查看源码。
+  const preview = !folder
+    && (line !== undefined || !BROWSER_DOCUMENT_SUFFIX.test(name))
+    && (extensionless || isSourceCodeFile(name) || TEXT_FILE_SUFFIX.test(name))
   return { path, name, folder: folder || !looksLikeFile, preview, line }
 }
 
+const BROWSER_DOCUMENT_SUFFIX = /\.(?:html?|xhtml)$/i
 const TEXT_FILE_SUFFIX = /\.(?:md|markdown|mdx|rst|txt|log|tex|bib|jsonc?|jsonl|ya?ml|toml|ini|cfg|conf|env|properties|xml|csv|tsv|lock|diff|patch|gitignore|gitattributes|editorconfig|cs|fs|dart|lua|pl|r|scala|gradle|clj|exs?|erl|hs|ml|mm?|s|asm|zig|proto|graphql|sass|styl|sol|tf|cmake|ipynb|fish|psm1|cmd|astro)$/i
 const EXTENSIONLESS_FILES = new Set(['makefile', 'dockerfile', 'license', 'readme', 'changelog', 'procfile', 'gemfile', 'rakefile', 'justfile'])
 

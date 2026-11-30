@@ -63,7 +63,7 @@ pub(crate) fn chat_open_attachment(
     path: String,
 ) -> Result<(), String> {
     let full = resolve_attachment_file_path(&app, conversation_id.as_deref(), &path)?;
-    let path_str = full.to_string_lossy().into_owned();
+    let path_str = crate::dock::fs::shell_path_string(&full)?;
     app.shell().open(path_str, None).map_err(|e| e.to_string())
 }
 
@@ -72,7 +72,7 @@ pub(crate) fn chat_open_attachment(
 #[allow(deprecated)]
 pub(crate) fn chat_open_generated_artifact(app: AppHandle, path: String) -> Result<(), String> {
     let full = crate::native_tools::resolve_sandbox_export_file_path(&path)?;
-    let path_str = full.to_string_lossy().into_owned();
+    let path_str = crate::dock::fs::shell_path_string(&full)?;
     app.shell().open(path_str, None).map_err(|e| e.to_string())
 }
 
