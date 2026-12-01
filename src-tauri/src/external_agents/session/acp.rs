@@ -5980,19 +5980,31 @@ mod tests {
     }
 
     fn which_bin(name: &str) -> Option<std::path::PathBuf> {
-        let out = std::process::Command::new("which")
+        let out = std::process::Command::new(if cfg!(windows) { "where" } else { "which" })
             .arg(name)
             .output()
             .ok()?;
         if !out.status.success() {
             return None;
         }
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if p.is_empty() {
-            None
-        } else {
-            Some(std::path::PathBuf::from(p))
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let candidates: Vec<std::path::PathBuf> = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_file())
+            .collect();
+        if cfg!(windows) {
+            if let Some(exe) = candidates.iter().find(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            }) {
+                return Some(exe.clone());
+            }
         }
+        candidates.into_iter().next()
     }
 
     #[test]
@@ -7277,70 +7289,82 @@ mod tests {
     /// CLI default instead of sending `value: "default"` and failing with `-32602 Invalid params`.
     #[tokio::test]
     async fn acp_grok_unset_reasoning_does_not_send_invalid_default_config_option() {
-        let Some(python) = which_bin("python3") else {
-            return;
-        };
+        let node = which_bin("node").expect("node must be available in test environment");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("mock-grok-acp.mjs");
         let peer_script = r#"
-import json, sys
+import readline from 'node:readline'
 
-CONFIG_OPTIONS = [
-    {
-        "id": "model",
-        "name": "Model",
-        "category": "model",
-        "type": "select",
-        "currentValue": "grok-4.7",
-        "options": [{"value": "grok-4.7", "name": "Grok 4.7"}],
-    },
-    {
-        "id": "reasoning_effort",
-        "name": "Reasoning Effort",
-        "category": "thought_level",
-        "type": "select",
-        "currentValue": "high",
-        "options": [
-            {"value": "xhigh", "name": "Extra High"},
-            {"value": "high", "name": "High"},
-            {"value": "medium", "name": "Medium"},
-            {"value": "low", "name": "Low"},
-        ],
-    },
+const CONFIG_OPTIONS = [
+  {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    currentValue: 'grok-4.7',
+    options: [{ value: 'grok-4.7', name: 'Grok 4.7' }],
+  },
+  {
+    id: 'reasoning_effort',
+    name: 'Reasoning Effort',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: 'high',
+    options: [
+      { value: 'xhigh', name: 'Extra High' },
+      { value: 'high', name: 'High' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'low', name: 'Low' },
+    ],
+  },
 ]
 
-def send(obj):
-    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\n")
-    sys.stdout.flush()
+function send(obj) {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n')
+}
 
-for line in sys.stdin:
-    req = json.loads(line)
-    rid = req.get("id")
-    method = req.get("method")
-    params = req.get("params") or {}
-    if method == "initialize":
-        send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
-    elif method == "session/new":
-        send({"id": rid, "result": {"sessionId": "grok-sess-1", "configOptions": CONFIG_OPTIONS}})
-    elif method == "session/set_config_option":
-        if params.get("configId") == "reasoning_effort":
-            val = params.get("value")
-            if val not in ("xhigh", "high", "medium", "low"):
-                send({"id": rid, "error": {"code": -32602, "message": "Invalid params", "data": "unknown reasoning_effort value"}})
-                continue
-            CONFIG_OPTIONS[1]["currentValue"] = val
-        send({"id": rid, "result": {"configOptions": CONFIG_OPTIONS}})
-    elif method == "session/prompt":
-        send({"method": "session/update", "params": {"sessionId": "grok-sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}}})
-        send({"id": rid, "result": {"stopReason": "end_turn"}})
-    elif rid is not None:
-        send({"id": rid, "result": {}})
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const req = JSON.parse(line)
+  const rid = req.id
+  const method = req.method
+  const params = req.params ?? {}
+  if (method === 'initialize') {
+    send({ id: rid, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  } else if (method === 'session/new') {
+    send({ id: rid, result: { sessionId: 'grok-sess-1', configOptions: CONFIG_OPTIONS } })
+  } else if (method === 'session/set_config_option') {
+    if (params.configId === 'reasoning_effort') {
+      const val = params.value
+      if (!['xhigh', 'high', 'medium', 'low'].includes(val)) {
+        send({ id: rid, error: { code: -32602, message: 'Invalid params', data: 'unknown reasoning_effort value' } })
+        return
+      }
+      CONFIG_OPTIONS[1].currentValue = val
+    }
+    send({ id: rid, result: { configOptions: CONFIG_OPTIONS } })
+  } else if (method === 'session/prompt') {
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: 'grok-sess-1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } },
+      },
+    })
+    send({ id: rid, result: { stopReason: 'end_turn' } })
+  } else if (rid !== undefined && rid !== null) {
+    send({ id: rid, result: {} })
+  }
+})
 "#;
-        let cwd = std::env::temp_dir();
-        let args = vec!["-u".to_string(), "-c".to_string(), peer_script.to_string()];
+        std::fs::write(&script_path, peer_script).expect("write mock ACP script");
+        let args = vec![script_path.to_string_lossy().into_owned()];
         let mut session = AcpSession::connect(
             "grok",
-            &python,
+            &node,
             &args,
-            &cwd,
+            dir.path(),
             Some("grok-4.7"),
             None,
             Some("full"),

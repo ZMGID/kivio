@@ -276,6 +276,7 @@ fn run_git_raw(
     let mut command = Command::new("git");
     configure_git_command(&mut command);
     command
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
         .args(args)
         .current_dir(workdir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -784,6 +785,7 @@ mod tests {
 
     fn git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
+            .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
             .args(args)
             .current_dir(dir)
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -802,6 +804,8 @@ mod tests {
         git(dir.path(), &["init"]);
         git(dir.path(), &["config", "user.email", "test@example.com"]);
         git(dir.path(), &["config", "user.name", "Test"]);
+        git(dir.path(), &["config", "gc.auto", "0"]);
+        git(dir.path(), &["config", "maintenance.auto", "false"]);
         dir
     }
 
