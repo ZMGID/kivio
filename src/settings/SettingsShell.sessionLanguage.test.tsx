@@ -73,4 +73,18 @@ describe('SettingsShell session center language slot', () => {
     expect(onClose).not.toHaveBeenCalled()
     expect(screen.getByTestId('session-language')).toHaveTextContent('en')
   })
+
+  it('switches tabs directly without section entrance animation classes', async () => {
+    const user = userEvent.setup()
+    const { container } = render(
+      <SettingsShell variant="embedded" onClose={vi.fn()} onSettingsChange={vi.fn()} renderReleaseNotes={() => null} />,
+    )
+    await screen.findByRole('button', { name: i18n.zh.tabSessions })
+    expect(container.querySelector('.settings-section-enter')).toBeNull()
+    expect(container.querySelector('.settings-section-title-enter')).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: i18n.zh.tabSessions }))
+    expect(container.querySelector('.settings-section-enter')).toBeNull()
+    expect(container.querySelector('.settings-section-title-enter')).toBeNull()
+  })
 })

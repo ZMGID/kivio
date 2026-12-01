@@ -219,45 +219,9 @@ interface ChatProps {
   onContentReady?: () => void
 }
 
-/**
- * 设置页入场容器：先静态铺好起始态（下移 + 半透明），首帧绘制之后再加 --entered 触发过渡。
- *
- * 为什么不能直接用 CSS animation：animation 走墙钟时间，而 SettingsShell 那棵树很大，
- * 挂载帧的布局/绘制常吃掉上百毫秒 —— 等首帧真正画出来，动画已经跑完大半，体感就是"没有动画"
- * （退场没这问题，它作用于已绘制的元素）。双 rAF 把起点钉在首帧之后，整段位移必定可见。
- * 同款模式见 CompactionDivider。
- */
-function SettingsEnterPane({ exiting, className, children }: {
-  exiting: boolean
-  className: string
-  children: ReactNode
-}) {
-  const [entered, setEntered] = useState(false)
-
-  useLayoutEffect(() => {
-    let cancelled = false
-    const frame = requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        if (!cancelled) setEntered(true)
-      })
-    })
-    return () => {
-      cancelled = true
-      cancelAnimationFrame(frame)
-    }
-  }, [])
-
-  const motion = exiting
-    ? 'chat-motion-settings-out'
-    : `chat-motion-settings-in${entered ? ' chat-motion-settings-in--entered' : ''}`
-
-  return <div className={`${motion} ${className}`}>{children}</div>
-}
-
 /** 设置区的独立渲染边界。侧栏折叠、聊天流式状态变化不应重新执行设置页大树。 */
 const ChatSettingsPane = memo(function ChatSettingsPane({
   settingsRef,
-  exiting,
   className,
   initialTab,
   reserveTrafficLightSpace,
@@ -272,7 +236,6 @@ const ChatSettingsPane = memo(function ChatSettingsPane({
   onRender,
 }: {
   settingsRef: Ref<SettingsShellHandle>
-  exiting: boolean
   className: string
   initialTab: SettingsTab
   reserveTrafficLightSpace: boolean
@@ -286,13 +249,22 @@ const ChatSettingsPane = memo(function ChatSettingsPane({
   onOpenUsage: () => void
   onRender: ProfilerOnRenderCallback
 }) {
-  return (
-    <Suspense fallback={null}>
-      <SettingsEnterPane
-        key="settings"
-        exiting={exiting}
-        className={className}
+  // 首次懒加载期间先挂好同构双栏外壳，保证半透明模式下左栏 scrim 与右栏阅读底色零闪白。
+  const fallback = (
+    <div className={className}>
+      <div
+        className={`settings-embedded kv flex min-h-0 min-w-0 flex-1${
+          reserveTrafficLightSpace ? ' settings-embedded--traffic-safe' : ''
+        }`}
       >
+        <aside className="settings-embedded-nav" />
+        <main className="kv-content settings-embedded-main" />
+      </div>
+    </div>
+  )
+  return (
+    <Suspense fallback={fallback}>
+      <div className={className}>
         <Profiler id="SettingsShell" onRender={onRender}>
           <SettingsShell
             ref={settingsRef}
@@ -311,7 +283,7 @@ const ChatSettingsPane = memo(function ChatSettingsPane({
             )}
           />
         </Profiler>
-      </SettingsEnterPane>
+      </div>
     </Suspense>
   )
 })
@@ -1245,7 +1217,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [loadSkills, refreshToolIndicator])
 
   const {
-    settingsExiting,
+    releaseSettings,
     closeSettings: handleSettingsClose,
     runAfterLeavingSettings,
   } = useSettingsExit({
@@ -3061,7 +3033,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
 
         <ChatRouteKeepAlive
           activeKey={chatView === 'conversation' || chatView === 'settings' ? chatView : 'center'}
-          settingsExiting={settingsExiting}
+          releaseSettings={releaseSettings}
         >
         {chatView === 'onboarding' ? (
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -3075,7 +3047,6 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         ) : chatView === 'settings' ? (
           <ChatSettingsPane
             settingsRef={settingsRef}
-            exiting={settingsExiting}
             className={`flex min-h-0 min-w-0 flex-1 flex-col${
               !usesNativeTitlebar && settingsPanelActive ? ' settings-embedded-under-strip' : ''
             }`}

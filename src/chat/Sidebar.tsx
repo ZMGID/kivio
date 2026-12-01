@@ -21,7 +21,7 @@ import { SetContextMenu } from './SetContextMenu'
 import { SetDialog } from './SetDialog'
 import { SidebarAccountMenu } from './SidebarAccountMenu'
 import { VoiceTrigger } from './voice/VoiceTrigger'
-import { getSettingsCached } from '../api/settingsCache'
+import { getSettingsCached, peekSettingsSnapshot } from '../api/settingsCache'
 import { IconButton } from '../components/Button'
 import { api } from '../api/tauri'
 import { Select } from '../settings/public/controls'
@@ -287,7 +287,7 @@ function SidebarUserFooter({
 
   return (
     <div
-      className="shrink-0 border-t border-neutral-200/60 p-1.5"
+      className="chat-sidebar-footer shrink-0 border-t border-neutral-200/60 p-1.5"
       data-tauri-drag-region="false"
     >
       <div
@@ -358,7 +358,7 @@ export function SettingsNavFooter({ lang, onOpenSettings, onSelectLang, onOpenUs
   onSelectLang: (lang: Lang) => void
   onOpenUsage: () => void
 }) {
-  const [profile, setProfile] = useState(() => resolveChatUserProfile())
+  const [profile, setProfile] = useState(() => resolveChatUserProfile(peekSettingsSnapshot()?.settings.chat))
   useEffect(() => {
     let cancelled = false
     void getSettingsCached().then((settings) => {
@@ -1554,13 +1554,25 @@ export const Sidebar = memo(function Sidebar({
     ? projects.find((project) => project.id === projectMenuState.projectId)
     : undefined
 
+  const [prevSettingsActive, setPrevSettingsActive] = useState(settingsActive)
+  const [uncoveringSettings, setUncoveringSettings] = useState(false)
+  if (prevSettingsActive !== settingsActive) {
+    setUncoveringSettings(Boolean(prevSettingsActive && !settingsActive))
+    setPrevSettingsActive(settingsActive)
+  }
+  useEffect(() => {
+    if (!uncoveringSettings) return
+    const timer = window.setTimeout(() => setUncoveringSettings(false), 220)
+    return () => window.clearTimeout(timer)
+  }, [uncoveringSettings])
+
   return (
     <>
       <aside
         ref={asideRef}
         className={`chat-sidebar-shell relative flex shrink-0 flex-col overflow-hidden${
           collapsed ? ' is-collapsed' : ''
-        }${settingsActive ? ' is-settings-cover' : ''}`}
+        }${settingsActive ? ' is-settings-cover' : ''}${uncoveringSettings && !collapsed ? ' is-settings-uncover' : ''}`}
         aria-hidden={collapsed}
       >
         {!collapsed && (

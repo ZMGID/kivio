@@ -766,6 +766,20 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       : 'flex items-center justify-center h-full bg-[var(--theme-surface-soft)]'
 
   if (loading) {
+    if (variant === 'embedded') {
+      return (
+        <div
+          className={`settings-embedded kv flex min-h-0 min-w-0 flex-1 ${
+            reserveTrafficLightSpace ? 'settings-embedded--traffic-safe' : ''
+          }`}
+        >
+          {!hideNav && <aside className="settings-embedded-nav" onMouseDown={handleSettingsDragMouseDown} />}
+          <main className="kv-content settings-embedded-main flex items-center justify-center">
+            <div className="w-6 h-6 border-2 border-[var(--theme-surface-border)] border-t-[var(--text)] rounded-full animate-spin" />
+          </main>
+        </div>
+      )
+    }
     return (
       <div className={loadingShellClass}>
         <div className="w-6 h-6 border-2 border-[var(--theme-surface-border)] border-t-[var(--text)] rounded-full animate-spin" />
@@ -1031,7 +1045,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             className={`kv-page-header ${variant === 'embedded' ? 'settings-embedded-header' : ''}${activeTab === 'usage' ? ' kv-page-header--usage' : ''}`}
             onMouseDown={handleSettingsDragMouseDown}
           >
-            <div key={activeTab} className={`settings-section-title-enter${activeTab === 'usage' ? ' settings-usage-title' : ''}`}>
+            <div className={activeTab === 'usage' ? 'settings-usage-title' : undefined}>
               <div className={activeTab === 'usage' ? 'usage-header-bar' : 'flex items-center gap-3'}>
                 <div className="kv-page-title">{pageMeta[activeTab].title}</div>
                 {activeTab === 'usage' && (
@@ -1068,8 +1082,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
           </header>
 
           <div
-            key={activeTab}
-            className={`kv-scroll custom-scrollbar settings-section-enter ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' ? ' kv-scroll--fill' : ''}`}
+            className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' ? ' kv-scroll--fill' : ''}`}
           >
             {activeTab === 'backup' && <BackupSection controller={settingsBackup} lang={lang} />}
 

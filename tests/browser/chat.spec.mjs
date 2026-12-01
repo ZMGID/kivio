@@ -230,6 +230,14 @@ test('sidebar and dock backgrounds fade closed at their open widths, and setting
     return getComputedStyle(document.querySelector('.chat-titlebar-panel-bg--sidebar')).opacity
   })
   expect(covered).toBe('0')
+
+  const uncovered = await page.getByRole('button', { name: '设置' }).evaluate(async button => {
+    button.click()
+    await Promise.resolve()
+    const style = getComputedStyle(document.querySelector('.chat-titlebar-panel-bg--sidebar'))
+    return { opacity: style.opacity, transform: style.transform }
+  })
+  expect(uncovered).toEqual({ opacity: '1', transform: 'none' })
 })
 
 test('opens an offscreen heading in a saved CLI reply without mounting the whole reply', async ({ page }) => {
