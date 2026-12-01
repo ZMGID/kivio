@@ -144,6 +144,11 @@ jobs:
 
   tauri-release:
     needs: [source, create-release, model-database]
+    if: >-
+      !cancelled() &&
+      needs.source.result == 'success' &&
+      needs.create-release.result == 'success' &&
+      needs.model-database.result == 'success'
     permissions:
       contents: write
       id-token: write
