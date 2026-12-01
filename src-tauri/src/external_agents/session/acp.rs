@@ -258,10 +258,23 @@ fn acp_initialize_params(mode: AcpClientMode) -> Value {
     })
 }
 
+fn format_rpc_error_message(error: &Value) -> Option<String> {
+    let message = error.get("message").and_then(Value::as_str)?;
+    let detail = error
+        .get("data")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty() && *detail != message);
+    Some(match detail {
+        Some(detail) => format!("{message}: {detail}"),
+        None => message.to_owned(),
+    })
+}
+
 fn rpc_error_message(value: &Value) -> Option<String> {
     let error = value.get("error")?;
-    if let Some(message) = error.get("message").and_then(|v| v.as_str()) {
-        return Some(message.to_string());
+    if let Some(message) = format_rpc_error_message(error) {
+        return Some(message);
     }
     error.get("code").map(|c| c.to_string())
 }
@@ -326,9 +339,8 @@ fn decode_acp_frame(line: &str) -> Result<AcpFrame, String> {
             let code = error
                 .get("code")
                 .filter(|code| code.is_i64() || code.is_u64());
-            let message = error.get("message").and_then(Value::as_str);
-            match (code, message) {
-                (Some(_), Some(message)) => Err(message.to_owned()),
+            match (code, format_rpc_error_message(&error)) {
+                (Some(_), Some(message)) => Err(message),
                 _ => return Err(invalid()),
             }
         }
@@ -2029,9 +2041,13 @@ pub struct AcpSession {
     /// The `configOptions` id for the model selector, if this agent exposes one (used by
     /// `session/set_config_option`); `None` → fall back to `session/set_model`.
     model_config_id: Option<String>,
-    /// The `configOptions` id for reasoning/thinking level, if any. `None` (e.g. grok, whose
-    /// reasoning is a launch flag) → a reasoning change forces a reconnect instead.
+    /// The `configOptions` id for reasoning/thinking level, if any. `None` (launch-flag-only CLIs)
+    /// → a reasoning change forces a reconnect instead.
     reasoning_config_id: Option<String>,
+    /// Whether the advertised reasoning `configOption` lists `"default"` as a selectable value.
+    /// CLIs like Grok 1.0.92 and Antigravity only list concrete effort levels and reject
+    /// `value: "default"` with `-32602 Invalid params`.
+    reasoning_supports_default: bool,
     /// Normalized model/reasoning the live session currently reflects, for mid-turn change
     /// detection (N3). `None` = agent default.
     current_model: Option<String>,
@@ -2077,7 +2093,28 @@ fn find_config_ids(result: &Value) -> (Option<String>, Option<String>) {
                     || category == "thought"
                     || category == "thought_level")
             {
-                reasoning_id = Some(id.to_string());
+                let choices: Vec<RuntimeModelOption> = option
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| {
+                        let value = entry
+                            .get("value")
+                            .or_else(|| entry.get("id"))
+                            .and_then(|v| v.as_str())?
+                            .trim();
+                        (!value.is_empty()).then(|| RuntimeModelOption {
+                            capabilities: None,
+                            id: value.to_string(),
+                            label: value.to_string(),
+                            context_window_tokens: None,
+                        })
+                    })
+                    .collect();
+                if !is_boolean_toggle_efforts(&choices) {
+                    reasoning_id = Some(id.to_string());
+                }
             }
         }
     }
@@ -2163,8 +2200,16 @@ fn mode_set_rpc(
     )))
 }
 
+fn acp_reasoning_state(value: &Value) -> (Option<String>, bool) {
+    let (options, current) = extract_acp_reasoning(value);
+    let supports_default = options
+        .iter()
+        .any(|option| option.id.eq_ignore_ascii_case("default"));
+    (normalize_opt(current.as_deref()), supports_default)
+}
+
 /// What a mid-turn reasoning change needs (N3): nothing, an in-session `set_config_option`, or a
-/// full relaunch (agents whose reasoning is a launch flag, e.g. grok).
+/// full relaunch (agents whose reasoning is a launch flag only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReasoningAction {
     NoChange,
@@ -2176,16 +2221,24 @@ fn reasoning_action(
     current: &Option<String>,
     desired: &Option<String>,
     config_id: &Option<String>,
+    supports_default: bool,
 ) -> ReasoningAction {
     if current == desired {
         return ReasoningAction::NoChange;
     }
-    match config_id {
-        Some(cfg) => ReasoningAction::SetConfig {
+    match (config_id, desired) {
+        (Some(cfg), Some(value)) => ReasoningAction::SetConfig {
             config_id: cfg.clone(),
-            value: desired.clone().unwrap_or_else(|| "default".to_string()),
+            value: value.clone(),
         },
-        None => ReasoningAction::Reconnect,
+        (Some(cfg), None) if supports_default => ReasoningAction::SetConfig {
+            config_id: cfg.clone(),
+            value: "default".to_string(),
+        },
+        // When the CLI's selector has no "default" option (e.g. Grok 1.0.92, Antigravity),
+        // an unset override must keep the CLI's own effort instead of sending an invalid value.
+        (Some(_), None) => ReasoningAction::NoChange,
+        (None, _) => ReasoningAction::Reconnect,
     }
 }
 
@@ -2403,7 +2456,8 @@ impl AcpSession {
                 host.set_session_id(session_id.clone());
             }
             let (mut model_config_id, mut reasoning_config_id) = find_config_ids(&result);
-            let mut current_reasoning = normalize_opt(extract_acp_reasoning(&result).1.as_deref());
+            let (mut current_reasoning, mut reasoning_supports_default) =
+                acp_reasoning_state(&result);
 
             // Optional model selection (set_config_option / set_model), mirroring run_acp_session.
             let chosen_model = normalize_opt(model);
@@ -2425,8 +2479,8 @@ impl AcpSession {
                 .into_result()?;
                 if selected.get("configOptions").is_some() {
                     (model_config_id, reasoning_config_id) = find_config_ids(&selected);
-                    current_reasoning =
-                        normalize_opt(extract_acp_reasoning(&selected).1.as_deref());
+                    (current_reasoning, reasoning_supports_default) =
+                        acp_reasoning_state(&selected);
                 }
                 next_id += 1;
             }
@@ -2476,6 +2530,7 @@ impl AcpSession {
                 next_id,
                 model_config_id,
                 reasoning_config_id,
+                reasoning_supports_default,
                 chosen_model,
                 current_reasoning,
                 model_catalog,
@@ -2491,16 +2546,13 @@ impl AcpSession {
                 next_id,
                 model_config_id,
                 reasoning_config_id,
+                reasoning_supports_default,
                 current_model,
                 current_reasoning,
                 model_catalog,
             )) => {
                 // Config options report the applied level; launch-flag effort is already in argv.
-                // Antigravity's model selection also sets its thought level. Its
-                // selector has no "default" value to send for an unset override.
-                let current_reasoning = if antigravity && normalize_opt(reasoning).is_none() {
-                    None
-                } else if reasoning_config_id.is_some() {
+                let current_reasoning = if reasoning_config_id.is_some() {
                     current_reasoning
                 } else {
                     normalize_opt(reasoning)
@@ -2526,6 +2578,7 @@ impl AcpSession {
                     stderr_tail,
                     model_config_id,
                     reasoning_config_id,
+                    reasoning_supports_default,
                     current_model,
                     current_reasoning,
                     model_catalog,
@@ -2599,8 +2652,8 @@ impl AcpSession {
                 .into_result()?;
                 if selected.get("configOptions").is_some() {
                     (self.model_config_id, self.reasoning_config_id) = find_config_ids(&selected);
-                    self.current_reasoning =
-                        normalize_opt(extract_acp_reasoning(&selected).1.as_deref());
+                    (self.current_reasoning, self.reasoning_supports_default) =
+                        acp_reasoning_state(&selected);
                 }
             }
             self.current_model = desired_model;
@@ -2611,6 +2664,7 @@ impl AcpSession {
             &self.current_reasoning,
             &desired_reasoning,
             &self.reasoning_config_id,
+            self.reasoning_supports_default,
         ) {
             ReasoningAction::NoChange => {}
             ReasoningAction::SetConfig { config_id, value } => {
@@ -7039,7 +7093,7 @@ mod tests {
         let cur = Some("high".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning".to_string())),
+            reasoning_action(&cur, &want, &Some("reasoning".to_string()), false),
             ReasoningAction::NoChange
         );
     }
@@ -7049,7 +7103,7 @@ mod tests {
         let cur = Some("low".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning_effort".to_string())),
+            reasoning_action(&cur, &want, &Some("reasoning_effort".to_string()), false),
             ReasoningAction::SetConfig {
                 config_id: "reasoning_effort".to_string(),
                 value: "high".to_string(),
@@ -7058,14 +7112,235 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_action_skips_default_when_selector_has_no_default_option() {
+        let cur = Some("high".to_string());
+        let want = None;
+        assert_eq!(
+            reasoning_action(&cur, &want, &Some("reasoning_effort".to_string()), false),
+            ReasoningAction::NoChange
+        );
+        assert_eq!(
+            reasoning_action(&cur, &want, &Some("reasoning".to_string()), true),
+            ReasoningAction::SetConfig {
+                config_id: "reasoning".to_string(),
+                value: "default".to_string(),
+            }
+        );
+    }
+
+    #[test]
     fn reasoning_action_reconnects_when_launch_flag_only() {
-        // grok: reasoning is a launch flag → no config id → change forces a reconnect.
+        // Launch-flag-only CLI → no config id → change forces a reconnect.
         let cur = Some("low".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &None),
+            reasoning_action(&cur, &want, &None, false),
             ReasoningAction::Reconnect
         );
+    }
+
+    #[test]
+    fn acp_reasoning_state_detects_whether_default_value_is_offered() {
+        let grok = json!({
+            "configOptions": [{
+                "id": "reasoning_effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    { "value": "xhigh", "name": "Extra High" },
+                    { "value": "high", "name": "High" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "low", "name": "Low" }
+                ]
+            }]
+        });
+        assert_eq!(
+            acp_reasoning_state(&grok),
+            (Some("high".to_string()), false)
+        );
+
+        let with_default = json!({
+            "configOptions": [{
+                "id": "reasoning",
+                "category": "reasoning",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    { "value": "default", "name": "Default" },
+                    { "value": "low", "name": "Low" },
+                    { "value": "high", "name": "High" }
+                ]
+            }]
+        });
+        assert_eq!(
+            acp_reasoning_state(&with_default),
+            (Some("high".to_string()), true)
+        );
+    }
+
+    #[test]
+    fn decode_acp_frame_preserves_jsonrpc_error_data_string() {
+        let line = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Invalid params","data":"unknown reasoning_effort value"}}"#;
+        match decode_acp_frame(line).expect("valid error frame") {
+            AcpFrame::Response { id, result } => {
+                assert_eq!(id, json!(3));
+                assert_eq!(
+                    result.unwrap_err(),
+                    "Invalid params: unknown reasoning_effort value"
+                );
+            }
+            _ => panic!("expected response frame"),
+        }
+    }
+
+    /// Regression test for Grok CLI 1.0.92 delegated/default sessions (`reasoning: None`):
+    /// `session/new` advertises `configOptions` with `reasoning_effort` (`currentValue: "high"`,
+    /// concrete options only, no `"default"`). `run_turn` with `reasoning: None` must keep the
+    /// CLI default instead of sending `value: "default"` and failing with `-32602 Invalid params`.
+    #[tokio::test]
+    async fn acp_grok_unset_reasoning_does_not_send_invalid_default_config_option() {
+        let Some(python) = which_bin("python3") else {
+            return;
+        };
+        let peer_script = r#"
+import json, sys
+
+CONFIG_OPTIONS = [
+    {
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "grok-4.7",
+        "options": [{"value": "grok-4.7", "name": "Grok 4.7"}],
+    },
+    {
+        "id": "reasoning_effort",
+        "name": "Reasoning Effort",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": "high",
+        "options": [
+            {"value": "xhigh", "name": "Extra High"},
+            {"value": "high", "name": "High"},
+            {"value": "medium", "name": "Medium"},
+            {"value": "low", "name": "Low"},
+        ],
+    },
+]
+
+def send(obj):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    params = req.get("params") or {}
+    if method == "initialize":
+        send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        send({"id": rid, "result": {"sessionId": "grok-sess-1", "configOptions": CONFIG_OPTIONS}})
+    elif method == "session/set_config_option":
+        if params.get("configId") == "reasoning_effort":
+            val = params.get("value")
+            if val not in ("xhigh", "high", "medium", "low"):
+                send({"id": rid, "error": {"code": -32602, "message": "Invalid params", "data": "unknown reasoning_effort value"}})
+                continue
+            CONFIG_OPTIONS[1]["currentValue"] = val
+        send({"id": rid, "result": {"configOptions": CONFIG_OPTIONS}})
+    elif method == "session/prompt":
+        send({"method": "session/update", "params": {"sessionId": "grok-sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}}})
+        send({"id": rid, "result": {"stopReason": "end_turn"}})
+    elif rid is not None:
+        send({"id": rid, "result": {}})
+"#;
+        let cwd = std::env::temp_dir();
+        let args = vec!["-u".to_string(), "-c".to_string(), peer_script.to_string()];
+        let mut session = AcpSession::connect(
+            "grok",
+            &python,
+            &args,
+            &cwd,
+            Some("grok-4.7"),
+            None,
+            Some("full"),
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("connect mock grok ACP");
+
+        let (_tx, mut control) = mpsc::channel(4);
+        let mut approvals = None;
+
+        // Turn 1: delegated/default turn with reasoning=None must succeed without sending "default".
+        let (etx, mut erx) = mpsc::channel(16);
+        session
+            .run_turn(
+                "check world news",
+                Some("grok-4.7"),
+                None,
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect("turn with unset reasoning must not send invalid default");
+        drop(etx);
+        let mut reply = String::new();
+        while let Some(ev) = erx.recv().await {
+            if let UnifiedAgentEvent::TextDelta { delta } = ev {
+                reply.push_str(&delta);
+            }
+        }
+        assert_eq!(reply, "ok");
+
+        // Turn 2: explicit reasoning override still updates via session/set_config_option.
+        let (etx, _erx) = mpsc::channel(16);
+        session
+            .run_turn(
+                "switch to low",
+                Some("grok-4.7"),
+                Some("low"),
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect("explicit reasoning level must succeed");
+        assert_eq!(session.current_reasoning.as_deref(), Some("low"));
+
+        // Turn 3: clearing override back to None must also not send invalid "default".
+        let (etx, _erx) = mpsc::channel(16);
+        session
+            .run_turn(
+                "back to unset",
+                Some("grok-4.7"),
+                None,
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect("unsetting reasoning when default is unsupported must not fail");
+
+        session.close().await;
     }
 
     #[test]
@@ -7085,6 +7360,23 @@ mod tests {
     fn find_config_ids_none_when_absent() {
         let (model_id, reasoning_id) = find_config_ids(&json!({}));
         assert!(model_id.is_none());
+        assert!(reasoning_id.is_none());
+    }
+
+    #[test]
+    fn find_config_ids_skips_boolean_thinking_toggles() {
+        let result = json!({
+            "configOptions": [
+                { "id": "model", "options": [] },
+                {
+                    "id": "always_thinking",
+                    "category": "thought_level",
+                    "options": [{ "value": "on" }, { "value": "off" }]
+                }
+            ]
+        });
+        let (model_id, reasoning_id) = find_config_ids(&result);
+        assert_eq!(model_id.as_deref(), Some("model"));
         assert!(reasoning_id.is_none());
     }
 

@@ -353,6 +353,7 @@ pub(super) async fn create_thread(
     let agent = nonempty(route.agent.as_deref()).unwrap_or_else(|| "kivio".into());
     let provider_id = nonempty(route.provider_id.as_deref());
     let model = nonempty(route.model.as_deref());
+    let reasoning = nonempty(route.reasoning.as_deref());
     let project_id = nonempty(route.project_id.as_deref());
     if agent != "kivio" {
         let def = crate::external_agents::registry::get_agent_def(&agent)
@@ -361,15 +362,70 @@ pub(super) async fn create_thread(
             return Err(format!("外部 CLI 代理不可用：{agent}"));
         }
     }
-    let runtime = if agent == "kivio" {
-        AgentRuntimeConfig::default()
+    let (runtime, thinking_level) = if agent == "kivio" {
+        let thinking_level = if let Some(requested) = reasoning.as_deref() {
+            let state = app.state::<AppState>();
+            let settings = state.settings_read();
+            let resolved_provider = provider_id
+                .as_deref()
+                .and_then(|id| settings.providers.iter().find(|p| p.enabled && p.id == id))
+                .or_else(|| settings.providers.iter().find(|p| p.enabled));
+            let resolved_model = model
+                .as_deref()
+                .or_else(|| {
+                    resolved_provider.and_then(|p| p.enabled_models.first().map(String::as_str))
+                })
+                .ok_or("Model is unavailable for the selected provider")?;
+            let choices = super::orchestration::threads::builtin_reasoning_choices(
+                resolved_provider,
+                resolved_model,
+            );
+            super::orchestration::threads::resolve_reasoning_choice(
+                Some(requested),
+                None,
+                false,
+                &choices,
+                resolved_model,
+            )?
+        } else {
+            None
+        };
+        (AgentRuntimeConfig::default(), thinking_level)
     } else {
-        AgentRuntimeConfig {
-            kind: AgentRuntimeKind::External,
-            external_agent_id: Some(agent),
-            external_model: model.clone(),
-            ..Default::default()
-        }
+        let external_reasoning = if let Some(requested) = reasoning.as_deref() {
+            let catalog = super::orchestration::threads::model_catalog(app, &agent, None).await?;
+            let effective_model = model
+                .as_deref()
+                .filter(|m| *m != "default")
+                .or_else(|| catalog["currentModel"].as_str());
+            let choices =
+                super::orchestration::threads::catalog_reasoning_choices(&catalog, effective_model);
+            let resolved = super::orchestration::threads::resolve_reasoning_choice(
+                Some(requested),
+                None,
+                false,
+                &choices,
+                effective_model.unwrap_or(&agent),
+            )?;
+            super::orchestration::threads::finalize_external_reasoning(
+                &agent,
+                effective_model,
+                Some(requested),
+                resolved,
+            )?
+        } else {
+            None
+        };
+        (
+            AgentRuntimeConfig {
+                kind: AgentRuntimeKind::External,
+                external_agent_id: Some(agent),
+                external_model: model.clone(),
+                external_reasoning,
+                ..Default::default()
+            },
+            None,
+        )
     };
     if let Some(id) = admitted_id {
         if repository(app)
@@ -384,6 +440,7 @@ pub(super) async fn create_thread(
                 .map_err(repository_error)?;
             if existing.project_id != project_id
                 || existing.worktree.is_some()
+                || existing.thinking_level != thinking_level
                 || provider_id
                     .as_ref()
                     .is_some_and(|id| id != &existing.provider_id)
@@ -415,7 +472,7 @@ pub(super) async fn create_thread(
                 .unwrap_or_else(|| format!("conv_{}", uuid::Uuid::new_v4())),
             title: title.into(),
             runtime: Some(runtime),
-            thinking_level: None,
+            thinking_level,
             cwd: None,
             worktree: None,
         }),

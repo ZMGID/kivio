@@ -23,7 +23,7 @@ use super::types::{
 
 static CREATE_CHILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) mod inputs;
-mod threads;
+pub(super) mod threads;
 pub(crate) mod workspace;
 use inputs::DeliveryInputs;
 
@@ -250,21 +250,21 @@ impl Tool {
         let string = || json!({"type":"string", "minLength":1});
         let page_size = || json!({"type":"integer","minimum":1,"maximum":20});
         let (description, mut properties, required) = match self {
-            Self::Capabilities => ("List available local agents, configured models, delegation depth and the current credential scope. Use search to filter agents and models.", json!({"search":string()}),json!([])),
-            Self::CreateThreads => ("Create up to 20 threads. Each item takes a title, optional agent and optional prompt. A prompt starts a queued turn. Keep request_id to resume the same batch and recover each result.",json!({"threads":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"title":string(),"prompt":string(),"agent":string(),"provider_id":string(),"model":string(),"project_id":string(),"workspace_strategy":workspace::strategy_schema()},"additionalProperties":false}},"request_id":string()}),json!(["threads"])),
+            Self::Capabilities => ("List available local agents, configured models, per-model reasoning options, inherited runtime config, delegation depth and the current credential scope. Use search to filter agents and models.", json!({"search":string()}),json!([])),
+            Self::CreateThreads => ("Create up to 20 threads. Each item takes a title, optional agent, model, reasoning and optional prompt. A prompt starts a queued turn. Keep request_id to resume the same batch and recover each result.",json!({"threads":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"title":string(),"prompt":string(),"agent":string(),"provider_id":string(),"model":string(),"reasoning":string(),"project_id":string(),"workspace_strategy":workspace::strategy_schema()},"additionalProperties":false}},"request_id":string()}),json!(["threads"])),
             Self::List => ("List accessible threads, projects, or agents. The agents view shows the native mode and whether choosing it needs confirmation.", json!({"limit":page_size(),"offset":{"type":"integer","minimum":0},"view":{"type":"string","enum":["threads","projects","agents"]},"project_id":string()}), json!([])),
             Self::Read => ("Read thread messages in chronological order. Page backwards using before_id, or forwards using after_id (empty string starts at the beginning). Activity includes tool outcomes, public question answers and attachment metadata. Read more tools for an item using item_id and tool_offset=next_tool_offset. For longer text, supply item_id and text_offset in characters.", json!({"thread_id":string(),"limit":page_size(),"before_id":string(),"after_id":{"type":"string"},"item_id":string(),"text_offset":{"type":"integer","minimum":0},"tool_offset":{"type":"integer","minimum":0},"view":{"enum":["messages","activity"]}}), json!([])),
             Self::Search => ("Find accessible threads by title or message text. Continue using next_offset.", json!({"query":{"type":"string","minLength":1,"maxLength":256},"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["query"])),
             Self::Update => ("Rename a thread or regenerate its title from the first turn.", json!({"thread_id":string(),"action":{"enum":["rename","regenerate_title"]},"title":{"type":"string","minLength":1,"maxLength":200}}), json!(["action"])),
             Self::Organize => ("Pin, archive, snooze, settle, or mark a thread unread. snooze needs an RFC 3339 snoozed_until. Settling a running thread takes effect only when its turn succeeds with no queued work.", json!({"thread_id":string(),"action":{"enum":["pin","unpin","archive","unarchive","snooze","unsnooze","settle","unsettle","mark_unread","mark_read"]},"snoozed_until":string()}), json!(["action"])),
-            Self::Configure => ("Read the thread's current provider, model, and permission mode. Set model to change its model with the same runtime. For a built-in thread, provider_id may select a configured provider.", json!({"thread_id":string(),"model":string(),"provider_id":string()}), json!([])),
+            Self::Configure => ("Read the thread's current provider, model, reasoning level, and permission mode. Set model or reasoning (or \"default\" to clear reasoning override) with the same runtime. For a built-in thread, provider_id may select a configured provider.", json!({"thread_id":string(),"model":string(),"provider_id":string(),"reasoning":string()}), json!([])),
             Self::Transfer => ("Fork a persisted thread at message_id (default latest saved message). merge_back attaches visible text since that fork to the original thread's next message, up to 16,000 characters. status shows transfers and delivery.", json!({"thread_id":string(),"action":{"enum":["fork","merge_back","status"]},"target_thread_id":string(),"message_id":string()}), json!(["action"])),
             Self::Wait => ("Wait for an exact queue task_id, a retained run_id, or the currently running replies of a thread. Idle threads return immediately. Timeout returns timed_out and leaves work running.", json!({"thread_id":string(),"task_id":string(),"run_id":string(),"timeout_ms":{"type":"integer","minimum":1,"maximum":60000}}), json!([])),
-            Self::Launch => ("Create a Kivio thread using an agent from the agents view. The default inherits this thread's workspace. Select project_id or a root, existing_worktree or worktree workspace_strategy with one-time approval.", json!({"title":string()}), json!(["title"])),
+            Self::Launch => ("Create a Kivio thread using an agent from the agents view. Optional model and reasoning configure the target model and effort (pass \"default\" to clear inherited reasoning). The default inherits this thread's workspace. Select project_id or a root, existing_worktree or worktree workspace_strategy with one-time approval.", json!({"title":string()}), json!(["title"])),
             Self::Send => ("Send text to an accessible thread. queue (default) starts a new turn when idle. steer requires a runtime accepting mid-turn input. auto tries steering, then queues. restart interrupts the active reply and queues a new turn. request_id deduplicates queued sends.", json!({"thread_id":string(),"text":string(),"request_id":string(),"mode":{"enum":["auto","queue","steer","restart"]}}), json!(["thread_id","text"])),
             Self::Interrupt => ("Stop a specific run or all active replies in an accessible destination thread.", json!({"thread_id":string(),"run_id":string()}), json!(["thread_id"])),
             Self::Queue => ("List, read, edit, cancel, promote_to_steer, or reorder messages in a destination thread's send queue. Only queued messages can change. Reorder before before_id, or omit before_id to move to the end.", json!({"action":{"type":"string","enum":["list","read","edit","cancel","reorder","promote_to_steer"]},"thread_id":string(),"id":string(),"text":string(),"before_id":string(),"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["action"])),
-            Self::Delegate => ("Create a child thread and queue an independent task. Chat callers receive a completion notice when idle unless wake_on_completion is false. Reading the finished task acknowledges it. Choose an available agent or inherit the current runtime. mode=wait waits up to 45 seconds and returns early when human input is needed.", json!({"task":string(),"title":string(),"request_id":string(),"wake_on_completion":{"type":"boolean"},"mode":{"enum":["async","wait"]},"timeout_ms":{"type":"integer","minimum":1,"maximum":45000}}), json!(["task"])),
+            Self::Delegate => ("Create a child thread and queue an independent task. Chat callers receive a completion notice when idle unless wake_on_completion is false. Reading the finished task acknowledges it. Choose an available agent, model, and reasoning (see orchestrator_capabilities; pass \"default\" to clear inherited reasoning), or inherit the current runtime. mode=wait waits up to 45 seconds and returns early when human input is needed.", json!({"task":string(),"title":string(),"request_id":string(),"wake_on_completion":{"type":"boolean"},"mode":{"enum":["async","wait"]},"timeout_ms":{"type":"integer","minimum":1,"maximum":45000}}), json!(["task"])),
             Self::TaskStatus => ("Get the state and result of an exact delegated task or queued message by its id.", json!({"task_id":string()}), json!(["task_id"])),
             Self::TaskCancel => ("Cancel a queued or running task by id. For a delegation, also cancel work dispatched inside its child thread and descendants. Finished results are retained.", json!({"task_id":string()}), json!(["task_id"])),
             Self::Schedule => {
@@ -278,7 +278,7 @@ impl Tool {
             properties["output_schema"] = json!({"type":"object","description":"The recipient must submit JSON matching this schema using kivio_submit_output."});
         }
         if matches!(self, Self::Launch | Self::Delegate) {
-            for key in ["project_id", "agent", "provider_id", "model"] {
+            for key in ["project_id", "agent", "provider_id", "model", "reasoning"] {
                 properties[key] = string();
             }
             properties["workspace_strategy"] = workspace::strategy_schema();
@@ -582,13 +582,38 @@ impl Tool {
                                 .filter(|p| matches!(def.provider_profile, crate::external_agents::types::ProviderProfileStrategy::Dsh|crate::external_agents::types::ProviderProfileStrategy::Pi|crate::external_agents::types::ProviderProfileStrategy::OpenCode) || p.id == config.current_provider)
                                 .take(20).map(|p| json!({"id":p.id,"name":p.name})).collect::<Vec<_>>());
                             agent["models"] = json!(models);
-                            agent["reasoning"] = json!(catalog["reasoningOptions"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|m| m["id"].as_str())
-                                .take(20)
-                                .collect::<Vec<_>>());
+                            agent["reasoning"] =
+                                json!(threads::catalog_reasoning_choices(&catalog, None));
+                            if let Some(by_model) =
+                                catalog.get("reasoningByModel").and_then(Value::as_object)
+                            {
+                                let mapped: serde_json::Map<String, Value> = models
+                                    .iter()
+                                    .filter_map(|model| {
+                                        by_model.get(*model)?;
+                                        let choices = threads::catalog_reasoning_choices(
+                                            &catalog,
+                                            Some(model),
+                                        );
+                                        Some(((*model).to_owned(), json!(choices)))
+                                    })
+                                    .collect();
+                                if !mapped.is_empty() {
+                                    agent["reasoning_by_model"] = Value::Object(mapped);
+                                }
+                            }
+                            if let Some(model) = catalog["currentModel"]
+                                .as_str()
+                                .filter(|m| !m.is_empty() && *m != "default")
+                            {
+                                agent["default_model"] = json!(model);
+                            }
+                            if let Some(reasoning) = catalog["currentReasoning"]
+                                .as_str()
+                                .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case("default"))
+                            {
+                                agent["default_reasoning"] = json!(reasoning);
+                            }
                             agent["capabilities"] = json!(def.capabilities());
                         } else if !name_matches {
                             continue;
@@ -613,8 +638,21 @@ impl Tool {
                             })
                             .take(20)
                             .collect();
-                        (!models.is_empty())
-                            .then(|| json!({"id":p.id,"name":p.name,"models":models}))
+                        if models.is_empty() {
+                            return None;
+                        }
+                        let mut row = json!({"id":p.id,"name":p.name,"models":models});
+                        let reasoning_by_model: serde_json::Map<String, Value> = models
+                            .iter()
+                            .filter_map(|model| {
+                                let choices = threads::builtin_reasoning_choices(Some(p), model);
+                                (!choices.is_empty()).then(|| ((*model).clone(), json!(choices)))
+                            })
+                            .collect();
+                        if !reasoning_by_model.is_empty() {
+                            row["reasoning_by_model"] = Value::Object(reasoning_by_model);
+                        }
+                        Some(row)
                     })
                     .take(20)
                     .collect();
@@ -625,8 +663,25 @@ impl Tool {
                     .map(|s| queue.ancestor_grants(&s.id))
                     .transpose()?
                     .map(|v| v.len());
+                let inherited = source.as_ref().map(|s| {
+                    if s.agent_runtime.is_external() {
+                        json!({
+                            "agent": s.agent_runtime.external_agent_id.as_deref().unwrap_or("kivio"),
+                            "provider_id": s.agent_runtime.external_agent_id.as_deref(),
+                            "model": s.agent_runtime.external_model.as_deref(),
+                            "reasoning": s.agent_runtime.external_reasoning.as_deref(),
+                        })
+                    } else {
+                        json!({
+                            "agent": "kivio",
+                            "provider_id": s.provider_id,
+                            "model": s.model,
+                            "reasoning": s.thinking_level.as_deref(),
+                        })
+                    }
+                });
                 Ok(
-                    json!({"agents":agents,"providers":providers,"max_delegation_depth":max_depth,"depth":depth,
+                    json!({"agents":agents,"providers":providers,"inherited":inherited,"max_delegation_depth":max_depth,"depth":depth,
                     "scope":if source.is_some() {"current_thread_and_direct_children"}else{"visible_active_threads"},
                     "read_only":match (&source, caller) {(Some(s),Caller::Chat{grant,..})=>check_grant(app,s,grant).is_err(),_=>false}}),
                 )
@@ -890,6 +945,7 @@ pub(super) struct LaunchRoute {
     pub(super) agent: Option<String>,
     pub(super) provider_id: Option<String>,
     pub(super) model: Option<String>,
+    pub(super) reasoning: Option<String>,
     workspace_strategy: Option<workspace::Strategy>,
 }
 
@@ -1899,20 +1955,33 @@ async fn launch(
     };
     let mut provider = parent.provider_id.clone();
     let mut model = parent.model.clone();
-    if let Some((selected_provider, selected_model)) = threads::select_model(
+    let mut thinking_level = if !runtime.is_external() && !parent.agent_runtime.is_external() {
+        parent.thinking_level.clone()
+    } else {
+        None
+    };
+    if let Some(selection) = threads::select_runtime_config(
         app,
         &parent,
         &runtime,
         route.provider_id.as_deref(),
         route.model.as_deref(),
+        route.reasoning.as_deref(),
+        true,
     )
     .await?
     {
         if runtime.is_external() {
-            runtime.external_model = Some(selected_model);
+            if let Some(selected_model) = selection.model {
+                runtime.external_model = Some(selected_model);
+            }
+            runtime.external_reasoning = selection.reasoning;
         } else {
-            provider = selected_provider;
-            model = selected_model;
+            provider = selection.provider_id;
+            if let Some(selected_model) = selection.model {
+                model = selected_model;
+            }
+            thinking_level = selection.reasoning;
         }
     }
     let cwd = parent
@@ -1954,6 +2023,7 @@ async fn launch(
                 || child.external_cwd != cwd
                 || child.provider_id != provider
                 || child.model != model
+                || child.thinking_level != thinking_level
                 || serde_json::to_value(&child.agent_runtime).map_err(|error| error.to_string())?
                     != serde_json::to_value(&runtime).map_err(|error| error.to_string())?
             {
@@ -1983,7 +2053,7 @@ async fn launch(
                     id: admission.id.clone(),
                     title: title.into(),
                     runtime: Some(runtime),
-                    thinking_level: None,
+                    thinking_level,
                     cwd,
                     worktree,
                 }),

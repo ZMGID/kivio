@@ -331,6 +331,8 @@ struct PeerRoute {
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
 }
 impl PeerRoute {
@@ -347,6 +349,10 @@ impl PeerRoute {
         .into_iter()
         .flatten()
         .all(|s| !s.trim().is_empty() && s.len() <= 256)
+            && self
+                .reasoning
+                .as_deref()
+                .is_none_or(|s| !s.trim().is_empty() && s.len() <= 64)
     }
 }
 #[derive(Deserialize)]
@@ -365,7 +371,7 @@ fn remote_delegation_schema() -> Value {
     json!({
         "type":"object","additionalProperties":false,"required":["target","task"],
         "properties":{
-            "target":{"type":"object","additionalProperties":false,"required":["environment_id"],"properties":{"environment_id":{"type":"string","format":"uuid"},"agent":{"type":"string","maxLength":256},"model":{"type":"string","maxLength":256},"provider_id":{"type":"string","maxLength":256},"project_id":{"type":"string","maxLength":256}}},
+            "target":{"type":"object","additionalProperties":false,"required":["environment_id"],"properties":{"environment_id":{"type":"string","format":"uuid"},"agent":{"type":"string","maxLength":256},"model":{"type":"string","maxLength":256},"provider_id":{"type":"string","maxLength":256},"reasoning":{"type":"string","maxLength":64},"project_id":{"type":"string","maxLength":256}}},
             "task":{"type":"string","minLength":1,"maxLength":16384,"description":"Task prompt, at most 16 KiB."},
             "title":{"type":"string","minLength":1,"maxLength":200},
             "request_id":{"type":"string","minLength":1,"maxLength":128},
@@ -398,7 +404,7 @@ pub(super) fn include_peer_targets(
             definition["inputSchema"] = json!({"type":"object","oneOf":[local,remote]});
         }
         let local_help = definition["description"].as_str().unwrap_or_default();
-        definition["description"]=json!(format!("{local_help} For a linked environment pass target.environment_id with task, optional title, request_id, wake_on_completion and output_schema. Optional target.agent, target.provider_id, target.model and target.project_id select the remote runtime and project for review."));
+        definition["description"]=json!(format!("{local_help} For a linked environment pass target.environment_id with task, optional title, request_id, wake_on_completion and output_schema. Optional target.agent, target.provider_id, target.model, target.reasoning and target.project_id select the remote runtime, effort and project for review."));
     }
     definition
 }
