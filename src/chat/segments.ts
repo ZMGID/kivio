@@ -173,7 +173,8 @@ const KNOWN_ACP_RUN_TOOLS = new Set([
   'replace_file_content', 'multi_replace_file_content', 'view_file_outline', 'view_code_item',
   'grep_search', 'find_by_name', 'list_dir', 'search_web', 'read_url_content',
   'run_command', 'command_status', 'send_command_input', 'manage_task',
-  'generate_image', 'browser_subagent', 'update_steps', 'update_focus',
+  'generate_image', 'browser_subagent', 'invoke_subagent', 'start_subagent',
+  'update_steps', 'update_focus',
   'ask_question', 'define_subagent', 'manage_subagents', 'send_message',
   'run_workflow', 'swarm', 'search_marketplace', 'list_plugin_accounts',
   'x_search', 'web_search', 'web_fetch', 'image_gen', 'image_edit', 'video_gen',
@@ -229,6 +230,7 @@ export function canonicalToolName(toolCall: ToolCallRecord): string {
     ?? reportedName
   const raw = resolved.toLowerCase()
   if (toolCall.source === 'native' && (raw === 'native__task' || raw === 'native__wait')) return raw.slice(8)
+  if (raw === 'send_message') return 'send_message'
   const folded = foldToolName(raw)
   if (folded === 'strreplaceeditor') {
     const command = recordString(parsed?.command)
@@ -743,10 +745,15 @@ export function lifecycleSubagentProvider(toolCall: ToolCallRecord, externalAgen
         && !['list', 'steer', 'stop'].includes(action)
         && !/^delegate_task:\s*(?:list|(?:steer|stop)\s+\S+)(?:\s+…)?$/i.test(title) ? 'hermes' : null
     }
+    const antigravitySubagent = (!args.kind || args.kind === 'other')
+      && (tool === 'invokesubagent' || tool === 'startsubagent'
+        || /^(?:Running|Run) (?:start|invoke)_subagent\??$/.test(title))
     if (externalAgentId === 'antigravity') {
-      return (!args.kind || args.kind === 'other') && /^(?:Running (?:start|invoke)_subagent|Run (?:start|invoke)_subagent\?)$/.test(title)
+      const action = recordString(rawInput?.action ?? args.action)
+      return antigravitySubagent || ((!args.kind || args.kind === 'other') && tool === 'swarm' && action === 'add')
         ? 'antigravity' : null
     }
+    if (!externalAgentId && antigravitySubagent) return 'antigravity'
     if (args.kind === 'think' && tool === 'subagent') return 'opencode'
     if (args.kind && args.kind !== 'think') return null
   }
@@ -1144,7 +1151,7 @@ export type ToolGroupIcon = ToolGroupCategory | 'reasoning'
 
 function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
   const raw = canonicalToolName(toolCall)
-  if (isNativeTaskToolCall(toolCall) || (toolCall.source === 'external_cli' && (raw === 'agent' || raw === 'task' || raw === 'define_subagent' || raw === 'manage_subagents' || raw === 'swarm' || raw === 'list_subagent_models'))) {
+  if (isNativeTaskToolCall(toolCall) || (toolCall.source === 'external_cli' && (raw === 'agent' || raw === 'task' || raw === 'invoke_subagent' || raw === 'start_subagent' || raw === 'define_subagent' || raw === 'manage_subagents' || raw === 'send_message' || raw === 'swarm' || raw === 'list_subagent_models'))) {
     return 'subAgent'
   }
   switch (raw) {

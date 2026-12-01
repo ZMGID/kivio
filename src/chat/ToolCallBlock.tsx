@@ -1484,7 +1484,10 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'team_delete':
         return compactText(firstString(args?.team_name, args?.name), 120)
       case 'send_message':
-        return compactText(firstString(args?.to, args?.recipient, args?.Recipient, args?.summary), 120)
+        return compactText([
+          firstString(args?.to, args?.recipient, args?.Recipient),
+          firstString(args?.summary, args?.message, args?.Message),
+        ].filter(Boolean).join(' · '), 120)
       case 'list_mcp_resources':
       case 'read_mcp_resource':
         return compactText([firstString(args?.server), firstString(args?.uri)].filter(Boolean).join(' · '), 140)
@@ -1531,8 +1534,11 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
         return compactText(firstString(args?.reason), 140)
       case 'define_subagent':
         return compactText(firstString(args?.Name, args?.name), 120)
-      case 'manage_subagents':
-        return compactText(firstString(args?.Action, args?.action), 120)
+      case 'manage_subagents': {
+        const action = firstString(args?.Action, args?.action)
+        const ids = stringListTarget(args?.ConversationIds ?? args?.conversationIds ?? args?.conversation_ids)
+        return compactText([action, ids].filter(Boolean).join(' · '), 120)
+      }
       case 'run_workflow':
         return compactText(firstString(args?.Description, args?.description, args?.ScriptPath), 140)
       case 'swarm':

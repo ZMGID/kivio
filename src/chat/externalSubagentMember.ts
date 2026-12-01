@@ -34,31 +34,45 @@ export function externalSubagentMember({ toolCall, provider, zh }: {
   toolCall: ToolCallRecord; provider: LifecycleSubagentProvider; zh: boolean
 }): SharedSubagentMember {
   const input = externalSubagentInput(toolCall)
-  const args = input.rawInput == null ? input : record(input.rawInput)
+  const rawArgs = parsedRecord(toolCall.arguments ?? toolCall.args ?? toolCall.input)
+  const hasAcpEnvelope = rawArgs.sessionUpdate === 'tool_call' || rawArgs.sessionUpdate === 'tool_call_update'
+  const args = input.rawInput != null ? record(input.rawInput)
+    : input.args != null && typeof input.args === 'object' && !Array.isArray(input.args) ? record(input.args)
+    : !hasAcpEnvelope && Object.keys(rawArgs).length > 0 ? rawArgs : input
+  const acpEnvelopeArgs = args === input && (input.sessionUpdate === 'tool_call' || input.sessionUpdate === 'tool_call_update')
   const title = text(input.title) || toolRecordRawName(toolCall)
   const gemini = provider === 'gemini' ? geminiSubagentTitle(title) : null
   const hermesTask = provider === 'hermes' && Array.isArray(input.content)
     ? input.content.map(block => text(record(record(block).content).text)).filter(Boolean).join('\n') : ''
   const batch = args.tasks ?? args.chain ?? args.Subagents ?? args.items
-  const singleAntigravityRole = provider === 'antigravity' && Array.isArray(batch) && batch.length === 1
-    ? text(record(batch[0]).Role) : ''
+  const singleAntigravityEntry = provider === 'antigravity' && Array.isArray(batch) && batch.length === 1
+    ? record(batch[0]) : null
+  const singleAntigravityRole = singleAntigravityEntry ? text(singleAntigravityEntry.Role) : ''
+  const antigravityType = provider === 'antigravity'
+    ? text(args.TypeName) || text(args.type_name) || (singleAntigravityEntry ? text(singleAntigravityEntry.TypeName) : '')
+    : ''
   const batchTasks = Array.isArray(batch) ? batch.map(item => {
+    if (typeof item === 'string') return item.trim()
     const entry = record(item)
     return [text(entry.agent) || text(entry.Role) || text(entry.id),
       text(entry.task) || text(entry.Prompt) || text(entry.prompt)].filter(Boolean).join(' — ')
   }).filter(Boolean).join('\n\n') : ''
   const structured = record(toolCall.structured_content ?? toolCall.structuredContent)
   const progress = record(structured.subagentProgress)
-  const resultPreview = text(structured.result) || (provider === 'antigravity' ? text(input.rawOutput) : '')
+  const rawResultPreview = text(structured.result) || (provider === 'antigravity' ? text(input.rawOutput) : '')
     || text(toolCall.result_preview ?? toolCall.resultPreview ?? toolCall.result ?? toolCall.output)
+  const echoedAntigravityTitle = provider === 'antigravity'
+    && /^(?:Running|Run) (?:start_subagent|invoke_subagent|swarm)\??$/.test(rawResultPreview.trim())
+  const resultPreview = echoedAntigravityTitle ? '' : rawResultPreview
   const resultText = resultPreview.trim()
   // shortcut: OpenCode ACP 尚未订阅跨回合子会话终态，接入该通道前，后台派出回执保持运行中。
   const launchOnly = provider === 'opencode'
     ? record(record(structured.rawOutput ?? input.rawOutput).metadata).status === 'running'
     : provider === 'grok' ? input.provider !== 'grok' && resultPreview.startsWith('Subagent started in background.')
       : provider === 'kimi' ? args.run_in_background === true
-        : provider === 'antigravity' ? title.includes('start_subagent') || !resultText || resultText === 'tool'
-          || /^Started\b/i.test(resultText) || /^(?:Running|Run) invoke_subagent\??$/.test(resultText)
+        : provider === 'antigravity'
+          ? title.includes('start_subagent') || text(input.name) === 'start_subagent'
+            || resultText === 'tool' || /^Started\b/i.test(resultText)
       : isLaunchReceipt(resultPreview)
   const status = normalizeToolCallStatus(toolCall.status)
   const receipt = launchOnly && status !== 'error' && status !== 'cancelled' && status !== 'skipped'
@@ -74,16 +88,28 @@ export function externalSubagentMember({ toolCall, provider, zh }: {
     : provider === 'opencode'
     ? (/^<subagent\b[^>]*>\s*([\s\S]*?)\s*<\/subagent>$/.exec(resultPreview.trim())?.[1] ?? resultPreview)
     : resultPreview
+  const name = gemini?.[1] || text(args.description) || (structured.type === 'subagent' ? text(structured.name) : '')
+    || (acpEnvelopeArgs ? '' : text(args.name)) || resumedSubagentName(toolCall) || text(progress.name)
+    || text(args.subagent_type) || text(args.agent) || text(args.Role) || text(args.role) || singleAntigravityRole
+    || antigravityType || (provider === 'hermes' ? /^delegate_task:\s+(.+)$/.exec(title)?.[1] : '')
+    || providerLabels[provider][zh ? 0 : 1]
+  const rawModel = text(structured.model) || text(progress.model) || text(args.model) || text(args.Model)
+    || (singleAntigravityEntry ? text(singleAntigravityEntry.Model) : '')
+  const antigravityWorkspace = provider === 'antigravity' ? text(args.Workspace) || text(args.workspace) : ''
+  const model = provider === 'antigravity'
+    ? [
+      antigravityType && antigravityType !== name ? antigravityType : '',
+      rawModel && rawModel !== 'inherit' ? rawModel : '',
+      antigravityWorkspace && antigravityWorkspace !== 'inherit' ? antigravityWorkspace : '',
+    ].filter(Boolean).join(' · ')
+    : rawModel
   return {
     id: toolRecordId(toolCall),
     provider: provider === 'external' ? text(input.provider) : provider,
-    name: gemini?.[1] || text(args.description) || (structured.type === 'subagent' ? text(structured.name) : '')
-      || text(args.name) || resumedSubagentName(toolCall) || text(progress.name)
-      || text(args.subagent_type) || text(args.agent) || text(args.Role) || text(args.role) || singleAntigravityRole
-      || (provider === 'hermes' ? /^delegate_task:\s+(.+)$/.exec(title)?.[1] : '') || providerLabels[provider][zh ? 0 : 1],
-    task: [text(args.prompt) || text(args.message) || text(args.task) || text(args.Prompt) || text(args.goal)
+    name,
+    task: [text(args.prompt) || text(args.message) || text(args.task) || text(args.Prompt) || text(args.brief) || text(args.goal)
       || gemini?.[2] || hermesTask.replace(/^Delegating task:\s*/, '') || text(args.prompt_template), batchTasks].filter(Boolean).join('\n\n'),
-    model: text(structured.model) || text(progress.model) || text(args.model),
+    model,
     usage: [['↑', usage.inputTokens], ['↓', usage.outputTokens]].flatMap(([label, value]) =>
       typeof value === 'number' && Number.isFinite(value) && value >= 0 ? [`${label}${formatTokensK(value)}`] : []).join(' '),
     state,

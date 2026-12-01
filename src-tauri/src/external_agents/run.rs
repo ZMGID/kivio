@@ -5268,12 +5268,7 @@ fn apply_unified_event(
                         )
                 })
             {
-                if status != "running"
-                    && record
-                        .structured_content
-                        .as_ref()
-                        .is_some_and(|input| input["provider"] == "grok")
-                {
+                if status != "running" {
                     apply_subagent_card_update(
                         record,
                         &SubagentCardKey::Task(task_id.clone()),

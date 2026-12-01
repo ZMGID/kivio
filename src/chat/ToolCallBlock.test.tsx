@@ -1851,6 +1851,27 @@ describe('ToolCallBlock', () => {
         target: 'minimalist X icon',
         icon: 'svg[data-tool-icon="image-gen"]',
       },
+      {
+        title: 'Run send_message',
+        rawInput: { Recipient: 'child-conv-1', Message: 'Continue checking ADR-0007' },
+        label: 'Send message',
+        target: 'child-conv-1 · Continue checking ADR-0007',
+        icon: 'svg[data-tool-icon="send"]',
+      },
+      {
+        title: 'Run define_subagent',
+        rawInput: { Name: 'doc-auditor', Description: 'Audit docs' },
+        label: 'Define subagent',
+        target: 'doc-auditor',
+        icon: 'svg[data-tool-icon="agent"]',
+      },
+      {
+        title: 'Run manage_subagents',
+        rawInput: { Action: 'kill', ConversationIds: ['child-1', 'child-2'] },
+        label: 'Manage subagents',
+        target: 'kill · child-1 · child-2',
+        icon: 'svg[data-tool-icon="agent"]',
+      },
     ])('adapts Antigravity tool $title -> $label', ({ title, rawInput, label, target, icon }) => {
       const frame = { sessionUpdate: 'tool_call', title, kind: 'other', rawInput }
       const { container } = render(

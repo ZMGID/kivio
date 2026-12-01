@@ -1422,6 +1422,7 @@ function MessageBubbleComponent({
   const zh = useLang() === 'zh'
   const { children: delegations } = useContext(DelegationProjectionContext)
   const openDelegatedConversation = useContext(OpenDelegatedConversation)
+  const externalAgentId = useContext(ExternalSubagentRuntimeContext)
   const showAnswer = !turnWork?.foldAnswer || turnWork.open
   const streamOutcome = message.stream_outcome ?? message.streamOutcome
   const cancelled = streamOutcome === 'cancelled'
@@ -1464,8 +1465,9 @@ function MessageBubbleComponent({
     }
     const stopped = cancelled && !messageStreaming
     const toolCalls = lifecycleAgentsByCall.size || stopped ? visibleCalls.map((tool): ToolCallRecord => {
-      // ACP can end the prompt on Stop before its native timer sends a terminal update.
-      if (stopped && (tool.status === 'running' || tool.status === 'pending') && antigravitySchedule(tool)) {
+      // ACP can end the prompt on Stop before its native timer or subagent sends a terminal update.
+      if (stopped && (tool.status === 'running' || tool.status === 'pending')
+        && (antigravitySchedule(tool) || lifecycleSubagentProvider(tool, externalAgentId) === 'antigravity')) {
         return { ...tool, status: 'cancelled' }
       }
       if (!isNativeTaskToolCall(tool)) return tool
@@ -1572,7 +1574,7 @@ function MessageBubbleComponent({
       hasGeneratedImages,
       hasGeneratedFiles,
     }
-  }, [bodyText, cancelled, conversationArtifactsById, delegated, isUser, message, messageStreaming, recordedCalls])
+  }, [bodyText, cancelled, conversationArtifactsById, delegated, externalAgentId, isUser, message, messageStreaming, recordedCalls])
   const {
     delegationAnchorId,
     delegationHostAnchorId,

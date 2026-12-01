@@ -27,6 +27,8 @@ it.each([
   ['hermes', acp('delegate_task: Find the project entry', 'execute', { content: [{ type: 'content', content: { type: 'text', text: 'Delegating task:\nFind the project entry and describe it' } }] }), 'Find the project entry', 'Find the project entry and describe it'],
   ['dsh', call('subagent_fork', { description: 'Verify sources', message: 'Read the project structure' }), 'Verify sources', 'Read the project structure'],
   ['antigravity', acp('Run invoke_subagent?', 'other', { rawInput: { Subagents: [{ Role: 'Researcher', Prompt: 'Read the README' }] } }), 'Researcher', 'Read the README'],
+  ['antigravity', acp('Run invoke_subagent', 'other', { name: 'invoke_subagent', rawInput: { TypeName: 'research', Role: 'Root Docs Auditor', Prompt: 'Audit core docs', Model: 'flash', Workspace: 'branch' } }), 'Root Docs Auditor', 'Audit core docs'],
+  ['antigravity', acp('Run swarm', 'other', { name: 'swarm', rawInput: { action: 'add', name: 'reviewer-1', brief: 'Inspect protocol contracts', tasks: ['Check schemas'] } }), 'reviewer-1', 'Inspect protocol contracts'],
 ] as const)('shows reported %s activity and results through the shared subagent UI', (provider, toolCall, name, task) => {
   function view(record: ToolCallRecord) {
     return <ExternalSubagentRuntimeContext.Provider value={provider}>
@@ -67,9 +69,69 @@ it.each([
   ['hermes', acp('delegate_task: list', 'execute')],
   ['hermes', acp('delegate_task: stop some-task', 'execute')],
   ['antigravity', acp('Running start_subagent', 'other', { _meta: { is_mcp_tool_call: true } })],
+  ['antigravity', acp('Run swarm', 'other', { name: 'swarm', rawInput: { action: 'status' } })],
   ['pi', call('bash', { command: 'echo subagent' })],
 ] as const)('keeps ordinary %s tools out of the subagent UI', (provider, toolCall) => {
   expect(lifecycleSubagentProvider(toolCall, provider)).toBeNull()
+})
+
+it('groups parallel Antigravity invoke_subagent dispatches, settles completed/imported records, and marks stopped turns cancelled', () => {
+  const root = {
+    ...acp('Run invoke_subagent', 'other', {
+      name: 'invoke_subagent',
+      rawInput: { TypeName: 'research', Role: 'Root Docs Auditor', Prompt: 'Check README and CONTEXT.md', Model: 'flash' },
+    }),
+    id: 'agy-root',
+    status: 'success' as const,
+    result_preview: 'Run invoke_subagent',
+  }
+  const importedArch: ToolCallRecord = {
+    id: 'agy-arch',
+    name: 'Run invoke_subagent',
+    source: 'external_cli',
+    status: 'success',
+    arguments: JSON.stringify({ TypeName: 'research', Role: 'Architecture Docs Auditor', Prompt: 'Check docs/ARCHITECTURE.md', Model: 'inherit' }),
+    structured_content: { sessionUpdate: 'tool_call', kind: 'other', name: 'invoke_subagent', title: 'Run invoke_subagent' },
+  }
+  const subdir = {
+    ...acp('Run invoke_subagent', 'other', {
+      name: 'invoke_subagent',
+      rawInput: { TypeName: 'browser', Role: 'Website Docs Checker', Prompt: 'Inspect website/docs', Workspace: 'share' },
+    }),
+    id: 'agy-web',
+    status: 'running' as const,
+  }
+  const { rerender } = render(<ExternalSubagentRuntimeContext.Provider value="antigravity">
+    <MessageBubble message={{
+      id: 'agy-msg', role: 'assistant', content: '全部文档已审查完毕。', timestamp: 1, stream_outcome: 'completed',
+      tool_calls: [root, importedArch, subdir],
+      segments: [
+        { id: 's1', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: root.id },
+        { id: 's2', kind: 'tool', phase: 'tool_loop', order: 1, tool_call_id: importedArch.id },
+        { id: 's3', kind: 'tool', phase: 'tool_loop', order: 2, tool_call_id: subdir.id },
+      ],
+    }} />
+  </ExternalSubagentRuntimeContext.Provider>)
+  fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+  fireEvent.click(screen.getByRole('button', { name: '3 个子代理' }))
+  expect(screen.getByRole('button', { name: 'Root Docs Auditor 已完成' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Architecture Docs Auditor 已完成' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Website Docs Checker 运行中' })).toBeVisible()
+
+  fireEvent.click(screen.getByRole('button', { name: 'Root Docs Auditor 已完成' }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Root Docs Auditor' }))
+  expect(dialog.getByText('research · flash')).toBeVisible()
+  expect(dialog.getByText('Check README and CONTEXT.md')).toBeVisible()
+  expect(dialog.queryByText('Run invoke_subagent')).not.toBeInTheDocument()
+
+  rerender(<ExternalSubagentRuntimeContext.Provider value="antigravity">
+    <MessageBubble message={{
+      id: 'agy-msg', role: 'assistant', content: '', timestamp: 1, stream_outcome: 'cancelled',
+      tool_calls: [subdir],
+      segments: [{ id: 's3', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: subdir.id }],
+    }} />
+  </ExternalSubagentRuntimeContext.Provider>)
+  expect(screen.getByRole('button', { name: 'Website Docs Checker 已中断' })).toBeVisible()
 })
 
 it.each([

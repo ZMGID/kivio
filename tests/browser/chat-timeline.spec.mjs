@@ -35,9 +35,10 @@ test('shows Grok subagents during a live chat reply', async ({ page }) => {
   await expect(dialog.getByText('Found three entry points.', { exact: true })).toBeVisible()
 })
 
-for (const [provider, name, args] of [
-  ['grok', 'subagent', { provider: 'grok', description: 'reviewer' }],
-  ['gemini', "Running subagent 'reviewer' with inputs: { task: review public examples }", { sessionUpdate: 'tool_call', kind: 'think' }],
+for (const [provider, name, args, expectedReply] of [
+  ['grok', 'subagent', { provider: 'grok', description: 'reviewer' }, 'All examples are current.'],
+  ['gemini', "Running subagent 'reviewer' with inputs: { task: review public examples }", { sessionUpdate: 'tool_call', kind: 'think' }, 'All examples are current.'],
+  ['antigravity', 'Run invoke_subagent', { sessionUpdate: 'tool_call', name: 'invoke_subagent', kind: 'other', rawInput: { TypeName: 'research', Role: 'reviewer', Prompt: 'review public examples' } }, 'review public examples'],
 ]) {
   test(`shows a saved ${provider} subagent in the workspace panel`, async ({ page }) => {
     await page.addInitScript(({ provider, name, args }) => {
@@ -50,7 +51,8 @@ for (const [provider, name, args] of [
           { id: 'answer', role: 'assistant', timestamp: 2, content: 'The examples are reviewed.', tool_calls: [{
             id: 'review', name, source: 'external_cli', status: 'success',
             arguments: JSON.stringify({ title: name, ...args }),
-            started_at: 1796030000, completed_at: 1796030124, result_preview: 'All examples are current.',
+            started_at: 1796030000, completed_at: 1796030124,
+            result_preview: provider === 'antigravity' ? 'Run invoke_subagent' : 'All examples are current.',
           }] },
         ],
       }]))
@@ -64,7 +66,7 @@ for (const [provider, name, args] of [
     const task = workspace.getByRole('button', { name: /reviewer/ })
     await expect(task.getByText('2m 4s', { exact: true })).toBeVisible()
     await task.click()
-    await expect(page.getByRole('dialog', { name: 'reviewer' }).getByText('All examples are current.')).toBeVisible()
+    await expect(page.getByRole('dialog', { name: 'reviewer' }).getByText(expectedReply)).toBeVisible()
   })
 }
 

@@ -2784,9 +2784,136 @@ const ANTIGRAVITY_WAKE_SETTLE: Duration = Duration::from_secs(3);
 struct AntigravityWake {
     timers: HashMap<String, (tokio::time::Instant, Option<Duration>)>,
     settle_at: Option<tokio::time::Instant>,
+    pending_subagents: Vec<String>,
 }
 
 impl AntigravityWake {
+    fn is_subagent_launch(update: &serde_json::Map<String, Value>) -> bool {
+        if is_acp_child_update(update)
+            || update
+                .get("_meta")
+                .and_then(|meta| meta.get("is_mcp_tool_call"))
+                == Some(&Value::Bool(true))
+            || !update
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| kind == "other")
+        {
+            return false;
+        }
+        let name = update
+            .get("name")
+            .or_else(|| update.get("toolName"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let title = update.get("title").and_then(Value::as_str).map(str::trim);
+        let action = update
+            .get("rawInput")
+            .or_else(|| update.get("args"))
+            .and_then(|input| input.get("action"))
+            .and_then(Value::as_str);
+        matches!(
+            name,
+            Some(tool)
+                if tool.eq_ignore_ascii_case("invoke_subagent")
+                    || tool.eq_ignore_ascii_case("start_subagent")
+                    || (tool.eq_ignore_ascii_case("swarm") && action == Some("add"))
+        ) || matches!(
+            title,
+            Some(
+                "Run invoke_subagent"
+                    | "Running invoke_subagent"
+                    | "Run invoke_subagent?"
+                    | "Run start_subagent"
+                    | "Running start_subagent"
+                    | "Run start_subagent?"
+            )
+        ) || (matches!(title, Some("Run swarm" | "Running swarm" | "Run swarm?"))
+            && action == Some("add"))
+    }
+
+    fn remember_subagent(&mut self, id: &str) {
+        if !self.pending_subagents.iter().any(|existing| existing == id) {
+            self.pending_subagents.push(id.to_owned());
+        }
+    }
+
+    fn forget_subagent(&mut self, id: &str) {
+        self.pending_subagents.retain(|existing| existing != id);
+    }
+
+    fn filter_subagent_events(
+        &mut self,
+        update: &serde_json::Map<String, Value>,
+        terminals: Option<&AcpTerminalHost>,
+        buffer: &mut Vec<UnifiedAgentEvent>,
+    ) {
+        if !matches!(
+            update.get("sessionUpdate").and_then(Value::as_str),
+            Some("tool_call" | "tool_call_update")
+        ) || !Self::is_subagent_launch(update)
+        {
+            return;
+        }
+        let Some(id) = acp_tool_call_id(update) else {
+            return;
+        };
+        let status = acp_update_status(update);
+        if status.as_deref().is_some_and(acp_is_terminal_failure) {
+            self.forget_subagent(&id);
+            return;
+        }
+        if status.as_deref().is_some_and(acp_is_terminal_success) {
+            // Antigravity marks `invoke_subagent` completed as soon as the child session
+            // spawns, with no output, then holds `session/prompt` open until all spawned
+            // subagents finish. Hold the card in `Running` until the turn settles unless
+            // a real output payload was already reported.
+            if acp_result_content(update, terminals).is_none() {
+                buffer.retain(|event| {
+                    !matches!(
+                        event,
+                        UnifiedAgentEvent::ToolResult {
+                            tool_use_id,
+                            is_error: false,
+                            ..
+                        } if tool_use_id == &id
+                    )
+                });
+                self.remember_subagent(&id);
+            } else {
+                self.forget_subagent(&id);
+            }
+            return;
+        }
+        self.remember_subagent(&id);
+    }
+
+    fn finish_subagents(self, outcome: &Result<(), String>) -> Vec<UnifiedAgentEvent> {
+        self.pending_subagents
+            .into_iter()
+            .map(|id| match outcome {
+                Ok(()) => UnifiedAgentEvent::ToolResult {
+                    tool_use_id: id,
+                    content: String::new(),
+                    structured_content: None,
+                    is_error: false,
+                },
+                Err(err) if err == "cancelled" => UnifiedAgentEvent::SubagentProgress {
+                    task_id: id,
+                    status: "cancelled".to_string(),
+                    preview: String::new(),
+                    steps: Vec::new(),
+                },
+                Err(_) => UnifiedAgentEvent::ToolResult {
+                    tool_use_id: id,
+                    content: "Started".to_string(),
+                    structured_content: None,
+                    is_error: false,
+                },
+            })
+            .collect()
+    }
+
     fn observe(&mut self, update: &serde_json::Map<String, Value>) {
         if is_acp_child_update(update) {
             return;
@@ -2882,248 +3009,269 @@ async fn acp_read_prompt(
     let mut usage_deadline = None;
     let mut scheduled_wake =
         (prompt_tail == AcpPromptTail::AntigravityWake).then(AntigravityWake::default);
-    loop {
-        match control.try_recv() {
-            Ok(SessionCommand::Cancel) => {
-                let _ = write_session_cancel(stdin, session_id).await;
-                return Err("cancelled".to_string());
-            }
-            Ok(SessionCommand::Close) => return Err("closed".to_string()),
-            Ok(SessionCommand::Steer { accepted, .. }) => {
-                let _ = accepted.send(false);
-            }
-            Ok(SessionCommand::RunTurn { done, .. }) => {
-                let _ = done.send(Err("session busy".to_string()));
-            }
-            Ok(SessionCommand::StopTask { .. }) | Err(mpsc::error::TryRecvError::Empty) => {}
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                return Err("control channel closed".to_string());
-            }
-        }
-        if let Some(host) = terminals.as_deref_mut() {
-            flush_terminal_side_effects(stdin, host).await?;
-        }
-        if let Some(wake) = &scheduled_wake {
-            if wake.settled()? {
-                return Ok(());
-            }
-        }
-        let next = if let Some(deadline) = usage_deadline {
-            // The prompt already succeeded. Missing optional telemetry must not fail it.
-            match tokio::time::timeout_at(deadline, acp_next_message(reader)).await {
-                Ok(Ok(AcpNext::Eof) | Err(_)) | Err(_) => return Ok(()),
-                Ok(Ok(frame)) => frame,
-            }
-        } else {
-            acp_next_message(reader).await?
-        };
-        match next {
-            AcpNext::Frame(AcpFrame::Request {
-                id,
-                method,
-                mut params,
-            }) => {
-                if method == "session/request_permission"
-                    && params["sessionId"].as_str() == Some(session_id)
-                    && kivio_tools.allows(&params["toolCall"], &managed_calls)
-                {
-                    let result = acp_permission_result(&params, true, false);
-                    if result["outcome"]["outcome"] == "selected" {
-                        write_rpc_result(stdin, &id, result).await?;
-                        continue;
-                    }
+    let outcome: Result<(), String> = async {
+        loop {
+            match control.try_recv() {
+                Ok(SessionCommand::Cancel) => {
+                    let _ = write_session_cancel(stdin, session_id).await;
+                    return Err("cancelled".to_string());
                 }
-                if method == "elicitation/create"
-                    && params["sessionId"].as_str() == Some(session_id)
-                {
-                    if let Some(pending) = &mut hermes_questions {
-                        pending.bind(&mut params);
-                    }
+                Ok(SessionCommand::Close) => return Err("closed".to_string()),
+                Ok(SessionCommand::Steer { accepted, .. }) => {
+                    let _ = accepted.send(false);
                 }
-                let question = if let Some(fallback) =
-                    permission_fallback.filter(|_| method == "session/request_permission")
-                {
-                    if params["sessionId"].as_str() != Some(session_id) {
-                        write_rpc_result(stdin, &id, cursor_cancelled_result()).await?;
-                        continue;
-                    }
-                    match fallback.question_form(&params) {
-                        Ok(Some(form)) => Some(form),
-                        Ok(None) => {
-                            handle_agent_to_client_request(
-                                stdin,
-                                terminals.as_deref_mut(),
-                                &id,
-                                &method,
-                                &params,
-                            )
-                            .await?;
+                Ok(SessionCommand::RunTurn { done, .. }) => {
+                    let _ = done.send(Err("session busy".to_string()));
+                }
+                Ok(SessionCommand::StopTask { .. }) | Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return Err("control channel closed".to_string());
+                }
+            }
+            if let Some(host) = terminals.as_deref_mut() {
+                flush_terminal_side_effects(stdin, host).await?;
+            }
+            if let Some(wake) = &scheduled_wake {
+                if wake.settled()? {
+                    return Ok(());
+                }
+            }
+            let next = if let Some(deadline) = usage_deadline {
+                // The prompt already succeeded. Missing optional telemetry must not fail it.
+                match tokio::time::timeout_at(deadline, acp_next_message(reader)).await {
+                    Ok(Ok(AcpNext::Eof) | Err(_)) | Err(_) => return Ok(()),
+                    Ok(Ok(frame)) => frame,
+                }
+            } else {
+                acp_next_message(reader).await?
+            };
+            match next {
+                AcpNext::Frame(AcpFrame::Request {
+                    id,
+                    method,
+                    mut params,
+                }) => {
+                    if method == "session/request_permission"
+                        && params["sessionId"].as_str() == Some(session_id)
+                        && kivio_tools.allows(&params["toolCall"], &managed_calls)
+                    {
+                        let result = acp_permission_result(&params, true, false);
+                        if result["outcome"]["outcome"] == "selected" {
+                            write_rpc_result(stdin, &id, result).await?;
                             continue;
                         }
-                        Err(()) => {
+                    }
+                    if method == "elicitation/create"
+                        && params["sessionId"].as_str() == Some(session_id)
+                    {
+                        if let Some(pending) = &mut hermes_questions {
+                            pending.bind(&mut params);
+                        }
+                    }
+                    let question = if let Some(fallback) =
+                        permission_fallback.filter(|_| method == "session/request_permission")
+                    {
+                        if params["sessionId"].as_str() != Some(session_id) {
                             write_rpc_result(stdin, &id, cursor_cancelled_result()).await?;
                             continue;
                         }
-                    }
-                } else {
-                    None
-                };
-                if question.is_some()
-                    || method.starts_with("cursor/")
-                    || (approvals.is_some() && cursor_extension_is_blocking(&method))
-                {
-                    handle_cursor_extension(
-                        stdin,
-                        &id,
-                        &method,
-                        &params,
-                        events,
-                        control,
-                        approvals.as_deref_mut(),
-                        session_id,
-                        question,
-                    )
-                    .await?;
-                } else {
-                    handle_agent_to_client_request(
-                        stdin,
-                        terminals.as_deref_mut(),
-                        &id,
-                        &method,
-                        &params,
-                    )
-                    .await?;
-                }
-            }
-            AcpNext::Frame(AcpFrame::Notification { method, params }) => {
-                if let Some(notice) = AcpModelNotice::parse(&method, &params) {
-                    notice.apply(model_catalog, Some(session_id));
-                }
-                if let Some(subagents) = grok_subagents.as_deref_mut() {
-                    let mut buffer = Vec::new();
-                    let consumed = subagents.apply(
-                        &method,
-                        &params,
-                        session_id,
-                        Some(&mut |event| buffer.push(event)),
-                    );
-                    if buffer
-                        .iter()
-                        .any(|event| matches!(event, UnifiedAgentEvent::ToolUse { .. }))
-                    {
-                        update_state.text.on_boundary();
-                        update_state.thought.on_boundary();
-                    }
-                    for event in buffer {
-                        let _ = events.send(event).await;
-                    }
-                    if consumed {
-                        continue;
-                    }
-                }
-                match method.as_str() {
-                    "session/update" => {
-                        if let Some(update) = acp_session_update(&params, session_id) {
-                            if usage_deadline.is_some()
-                                && update.get("sessionUpdate").and_then(Value::as_str)
-                                    != Some("usage_update")
-                            {
+                        match fallback.question_form(&params) {
+                            Ok(Some(form)) => Some(form),
+                            Ok(None) => {
+                                handle_agent_to_client_request(
+                                    stdin,
+                                    terminals.as_deref_mut(),
+                                    &id,
+                                    &method,
+                                    &params,
+                                )
+                                .await?;
                                 continue;
                             }
-                            if let Some(wake) = &mut scheduled_wake {
-                                wake.observe(update);
-                            }
-                            if !kivio_tools.names.is_empty() {
-                                remember_managed_call(
-                                    update,
-                                    &kivio_tools.names,
-                                    &mut managed_calls,
-                                );
-                            }
-                            let mut buffer = Vec::new();
-                            acp_apply_session_update_ex(
-                                update,
-                                &mut update_state,
-                                terminals.as_deref(),
-                                &mut |event| buffer.push(event),
-                            );
-                            for mut event in buffer {
-                                if let Some(pending) = &mut hermes_questions {
-                                    pending.observe(&event);
-                                }
-                                if let UnifiedAgentEvent::Usage { usage } = &mut event {
-                                    usage.context_window_tokens = update_state
-                                        .context_window
-                                        .or_else(|| model_catalog.window(None));
-                                }
-                                let _ = events.send(event).await;
-                            }
-                            if usage_deadline.is_some() && update_state.context_tokens.is_some() {
-                                return Ok(());
+                            Err(()) => {
+                                write_rpc_result(stdin, &id, cursor_cancelled_result()).await?;
+                                continue;
                             }
                         }
+                    } else {
+                        None
+                    };
+                    if question.is_some()
+                        || method.starts_with("cursor/")
+                        || (approvals.is_some() && cursor_extension_is_blocking(&method))
+                    {
+                        handle_cursor_extension(
+                            stdin,
+                            &id,
+                            &method,
+                            &params,
+                            events,
+                            control,
+                            approvals.as_deref_mut(),
+                            session_id,
+                            question,
+                        )
+                        .await?;
+                    } else {
+                        handle_agent_to_client_request(
+                            stdin,
+                            terminals.as_deref_mut(),
+                            &id,
+                            &method,
+                            &params,
+                        )
+                        .await?;
                     }
-                    "_x.ai/session_notification" | "x.ai/session_notification" => {
-                        if let Some(update) = acp_session_update(&params, session_id) {
-                            if let Some(text) = acp_retry_state_note(update) {
-                                let _ = events.send(UnifiedAgentEvent::StatusNote { text }).await;
-                            }
+                }
+                AcpNext::Frame(AcpFrame::Notification { method, params }) => {
+                    if let Some(notice) = AcpModelNotice::parse(&method, &params) {
+                        notice.apply(model_catalog, Some(session_id));
+                    }
+                    if let Some(subagents) = grok_subagents.as_deref_mut() {
+                        let mut buffer = Vec::new();
+                        let consumed = subagents.apply(
+                            &method,
+                            &params,
+                            session_id,
+                            Some(&mut |event| buffer.push(event)),
+                        );
+                        if buffer
+                            .iter()
+                            .any(|event| matches!(event, UnifiedAgentEvent::ToolUse { .. }))
+                        {
+                            update_state.text.on_boundary();
+                            update_state.thought.on_boundary();
                         }
-                    }
-                    method if method.starts_with("cursor/") => {
-                        for event in cursor_extension_events(method, &params) {
+                        for event in buffer {
                             let _ = events.send(event).await;
                         }
+                        if consumed {
+                            continue;
+                        }
                     }
-                    _ => {}
+                    match method.as_str() {
+                        "session/update" => {
+                            if let Some(update) = acp_session_update(&params, session_id) {
+                                if usage_deadline.is_some()
+                                    && update.get("sessionUpdate").and_then(Value::as_str)
+                                        != Some("usage_update")
+                                {
+                                    continue;
+                                }
+                                if let Some(wake) = &mut scheduled_wake {
+                                    wake.observe(update);
+                                }
+                                if !kivio_tools.names.is_empty() {
+                                    remember_managed_call(
+                                        update,
+                                        &kivio_tools.names,
+                                        &mut managed_calls,
+                                    );
+                                }
+                                let mut buffer = Vec::new();
+                                acp_apply_session_update_ex(
+                                    update,
+                                    &mut update_state,
+                                    terminals.as_deref(),
+                                    &mut |event| buffer.push(event),
+                                );
+                                if let Some(wake) = &mut scheduled_wake {
+                                    wake.filter_subagent_events(
+                                        update,
+                                        terminals.as_deref(),
+                                        &mut buffer,
+                                    );
+                                }
+                                for mut event in buffer {
+                                    if let Some(pending) = &mut hermes_questions {
+                                        pending.observe(&event);
+                                    }
+                                    if let UnifiedAgentEvent::Usage { usage } = &mut event {
+                                        usage.context_window_tokens = update_state
+                                            .context_window
+                                            .or_else(|| model_catalog.window(None));
+                                    }
+                                    let _ = events.send(event).await;
+                                }
+                                if usage_deadline.is_some() && update_state.context_tokens.is_some()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        "_x.ai/session_notification" | "x.ai/session_notification" => {
+                            if let Some(update) = acp_session_update(&params, session_id) {
+                                if let Some(text) = acp_retry_state_note(update) {
+                                    let _ =
+                                        events.send(UnifiedAgentEvent::StatusNote { text }).await;
+                                }
+                            }
+                        }
+                        method if method.starts_with("cursor/") => {
+                            for event in cursor_extension_events(method, &params) {
+                                let _ = events.send(event).await;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
+                AcpNext::Frame(AcpFrame::Response { id, result })
+                    if id.as_u64() == Some(prompt_id) =>
+                {
+                    let result = result?;
+                    let stop_reason = result.get("stopReason").and_then(Value::as_str);
+                    let outcome = match stop_reason {
+                        Some("cancelled") => Err("cancelled".to_string()),
+                        Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => Ok(()),
+                        _ => {
+                            return Err(
+                                "ACP protocol error: invalid session/prompt stopReason".to_string()
+                            )
+                        }
+                    };
+                    if let Some(mut usage) =
+                        usage_from_prompt_result(&result, update_state.context_tokens)
+                    {
+                        // Grok identifies the model that produced this context sample in the prompt receipt.
+                        if usage.context_tokens.is_some() {
+                            let model = result.pointer("/_meta/modelId").and_then(Value::as_str);
+                            usage.context_window_tokens = update_state
+                                .context_window
+                                .or_else(|| model_catalog.window(model));
+                        }
+                        let _ = events.send(UnifiedAgentEvent::Usage { usage }).await;
+                    }
+                    // Kimi computes usage asynchronously after sending PromptResponse.
+                    if prompt_tail == AcpPromptTail::KimiUsage
+                        && outcome.is_ok()
+                        && usage_deadline.is_none()
+                    {
+                        update_state.context_tokens = None;
+                        usage_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(500));
+                        continue;
+                    }
+                    if stop_reason == Some("end_turn")
+                        && scheduled_wake
+                            .as_mut()
+                            .is_some_and(AntigravityWake::begin_tail)
+                    {
+                        continue;
+                    }
+                    return outcome;
+                }
+                AcpNext::Frame(AcpFrame::Response { .. }) | AcpNext::Idle => {}
+                AcpNext::Eof => return Err("ACP session exited mid-turn".to_string()),
             }
-            AcpNext::Frame(AcpFrame::Response { id, result }) if id.as_u64() == Some(prompt_id) => {
-                let result = result?;
-                let stop_reason = result.get("stopReason").and_then(Value::as_str);
-                let outcome = match stop_reason {
-                    Some("cancelled") => Err("cancelled".to_string()),
-                    Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => Ok(()),
-                    _ => {
-                        return Err(
-                            "ACP protocol error: invalid session/prompt stopReason".to_string()
-                        )
-                    }
-                };
-                if let Some(mut usage) =
-                    usage_from_prompt_result(&result, update_state.context_tokens)
-                {
-                    // Grok identifies the model that produced this context sample in the prompt receipt.
-                    if usage.context_tokens.is_some() {
-                        let model = result.pointer("/_meta/modelId").and_then(Value::as_str);
-                        usage.context_window_tokens = update_state
-                            .context_window
-                            .or_else(|| model_catalog.window(model));
-                    }
-                    let _ = events.send(UnifiedAgentEvent::Usage { usage }).await;
-                }
-                // Kimi computes usage asynchronously after sending PromptResponse.
-                if prompt_tail == AcpPromptTail::KimiUsage
-                    && outcome.is_ok()
-                    && usage_deadline.is_none()
-                {
-                    update_state.context_tokens = None;
-                    usage_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
-                    continue;
-                }
-                if stop_reason == Some("end_turn")
-                    && scheduled_wake
-                        .as_mut()
-                        .is_some_and(AntigravityWake::begin_tail)
-                {
-                    continue;
-                }
-                return outcome;
-            }
-            AcpNext::Frame(AcpFrame::Response { .. }) | AcpNext::Idle => {}
-            AcpNext::Eof => return Err("ACP session exited mid-turn".to_string()),
         }
     }
+    .await;
+    if let Some(wake) = scheduled_wake {
+        for event in wake.finish_subagents(&outcome) {
+            let _ = events.send(event).await;
+        }
+    }
+    outcome
 }
 
 enum AcpHandshakeReply {
@@ -4579,6 +4727,250 @@ mod tests {
                         .count(),
                     1
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_subagent_launch_stays_running_until_turn_settles() {
+        #[derive(Clone, Copy)]
+        enum Mode {
+            EndTurn,
+            Cancel,
+            Disconnect,
+            SpawnFailure,
+        }
+        for mode in [
+            Mode::EndTurn,
+            Mode::Cancel,
+            Mode::Disconnect,
+            Mode::SpawnFailure,
+        ] {
+            let (host, agent) = tokio::io::duplex(4096);
+            let (host_read, mut host_write) = tokio::io::split(host);
+            let mut reader = BufReader::new(host_read).lines();
+            let (commands, mut control) = mpsc::channel(1);
+            let (events, mut output) = mpsc::channel(32);
+            let mut catalog = AcpModelCatalog::default();
+            let kivio_tools = ManagedAcpTools::default();
+            let live = acp_read_prompt(
+                &mut reader,
+                &mut host_write,
+                None,
+                9,
+                "ours",
+                AcpPromptTail::AntigravityWake,
+                None,
+                &kivio_tools,
+                &mut catalog,
+                None,
+                &events,
+                &mut control,
+                None,
+            );
+            let peer = async {
+                let (peer_read, mut peer_write) = tokio::io::split(agent);
+                let launch = json!({
+                    "Prompt": "Audit root docs",
+                    "Role": "Root Docs Auditor",
+                    "TypeName": "research"
+                });
+                write_rpc_line(
+                    &mut peer_write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "ours",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "sub-1",
+                                "name": "invoke_subagent",
+                                "kind": "other",
+                                "title": "Run invoke_subagent",
+                                "status": "in_progress",
+                                "rawInput": launch,
+                            }
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+                match mode {
+                    Mode::SpawnFailure => {
+                        write_rpc_line(
+                            &mut peer_write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "ours",
+                                    "update": {
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": "sub-1",
+                                        "name": "invoke_subagent",
+                                        "kind": "other",
+                                        "title": "Run invoke_subagent",
+                                        "status": "failed",
+                                        "rawOutput": "Agent Not Found",
+                                    }
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        write_rpc_result(
+                            &mut peer_write,
+                            &json!(9),
+                            json!({"stopReason": "end_turn"}),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Mode::EndTurn | Mode::Cancel | Mode::Disconnect => {
+                        write_rpc_line(
+                            &mut peer_write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "ours",
+                                    "update": {
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": "sub-1",
+                                        "name": "invoke_subagent",
+                                        "kind": "other",
+                                        "title": "Run invoke_subagent",
+                                        "status": "completed",
+                                        "rawInput": launch,
+                                    }
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        write_rpc_line(
+                            &mut peer_write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "ours",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": {"type": "text", "text": "Waiting for subagent."}
+                                    }
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        match mode {
+                            Mode::EndTurn => {
+                                write_rpc_line(
+                                    &mut peer_write,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "ours",
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": {"type": "text", "text": "\nAudit complete."}
+                                            }
+                                        }
+                                    }),
+                                )
+                                .await
+                                .unwrap();
+                                write_rpc_result(
+                                    &mut peer_write,
+                                    &json!(9),
+                                    json!({"stopReason": "end_turn"}),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            Mode::Cancel => {
+                                tokio::task::yield_now().await;
+                                commands.send(SessionCommand::Cancel).await.unwrap();
+                                let mut responses = BufReader::new(peer_read).lines();
+                                assert_eq!(
+                                    read_peer_frame(&mut responses).await["method"],
+                                    "session/cancel"
+                                );
+                            }
+                            Mode::Disconnect => {
+                                drop(peer_write);
+                            }
+                            Mode::SpawnFailure => unreachable!(),
+                        }
+                    }
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(2), async { tokio::join!(live, peer) })
+                .await
+                .unwrap();
+            let updates: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+            match mode {
+                Mode::EndTurn => {
+                    assert_eq!(result, Ok(()));
+                    let first_text = updates
+                        .iter()
+                        .position(|event| matches!(event, UnifiedAgentEvent::TextDelta { .. }))
+                        .unwrap();
+                    let subagent_done = updates
+                        .iter()
+                        .position(|event| {
+                            matches!(
+                                event,
+                                UnifiedAgentEvent::ToolResult {
+                                    tool_use_id,
+                                    content,
+                                    is_error: false,
+                                    ..
+                                } if tool_use_id == "sub-1" && content.is_empty()
+                            )
+                        })
+                        .expect("expected settled subagent completion at turn end");
+                    assert!(
+                        subagent_done > first_text,
+                        "subagent must stay running until the prompt turn settles: {updates:?}"
+                    );
+                }
+                Mode::Cancel => {
+                    assert_eq!(result, Err("cancelled".to_string()));
+                    assert!(!updates
+                        .iter()
+                        .any(|event| matches!(event, UnifiedAgentEvent::ToolResult { .. })));
+                    assert!(updates.iter().any(|event| matches!(
+                        event,
+                        UnifiedAgentEvent::SubagentProgress { task_id, status, .. }
+                            if task_id == "sub-1" && status == "cancelled"
+                    )));
+                }
+                Mode::Disconnect => {
+                    assert_eq!(result, Err("ACP session exited mid-turn".to_string()));
+                    assert!(updates.iter().any(|event| matches!(
+                        event,
+                        UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false, .. }
+                            if tool_use_id == "sub-1" && content == "Started"
+                    )));
+                }
+                Mode::SpawnFailure => {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(
+                        updates
+                            .iter()
+                            .filter(|event| matches!(
+                                event,
+                                UnifiedAgentEvent::ToolResult { tool_use_id, is_error: true, .. }
+                                    if tool_use_id == "sub-1"
+                            ))
+                            .count(),
+                        1
+                    );
+                }
             }
         }
     }
