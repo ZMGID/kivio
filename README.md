@@ -71,16 +71,16 @@
 
 ## 2. 纯 Rust 内置 Agent 与轻量控制
 
-除调用外部 CLI 外，Kivio 内置自研纯 Rust 引擎 [`kivio-agent-sdk`](crates/kivio-agent-sdk/README.md)。直接使用 API Key、中转服务或本地模型（Ollama / vLLM / LM Studio）时，整个工具循环与最高 **32 路并发子代理** 均在单个原生进程内运行，不依赖外部 Node.js 或 Python 环境，支持一问多模型并排对比、换模型回答与多密钥自动容灾。
+除调用外部 CLI 代理外，Kivio 内置自研纯 Rust 引擎 [`kivio-agent-sdk`](crates/kivio-agent-sdk/README.md)。直接使用 API Key、中转服务或本地模型（Ollama / vLLM / LM Studio）时，内置运行时的工具循环与并发子代理均在单个原生进程内闭环执行，无需捆绑外部 Node.js 或 Python 环境，支持一问多模型并排对比、换模型回答与多密钥自动容灾。
 
-| 维度 | Kivio (Tauri 2 + Rust) | 实测对照 | 说明 |
-| :--- | :---: | :---: | :--- |
-| **安装包与磁盘体积** | **32.6 MiB** `.dmg`（解包 **82 MiB**） | Electron 同类常达 200–500+ MiB | 复用系统原生 WebView，零捆绑浏览器与 Node 内核 |
-| **2 轮流式工具循环** | **6.89 ms** / 峰值 **4.48 MiB** | Python `45.4 ms` · Node `67.4 ms` / `29.6 MiB` | Apple M4 本机回环 SSE + JSON Schema 校验（快 **6.6–9.8×**） |
-| **32 路并发子代理** | **2.20 ms** / 峰值 **6.25 MiB** | Node 单进程 `82.3 ms` / `43.1 MiB` | 快 **37×**，每增加 1 路并发子代理仅约 **67 KiB** 内存 |
-| **会话与托盘内存限制** | 尾窗 **60 条** · 工具挂载 **20 段** | 千步工具全挂载 `36,095` DOM 节点 | 压至 **456** 个节点；关闭聊天窗默认销毁释放 WebView |
+<p align="center">
+  <img src="docs/screenshots/rust-benchmark.png" width="920" alt="Kivio 纯 Rust 引擎与桌面架构实测基准">
+</p>
 
-> 注：运行时基准在 Apple M4（16 GB，`rustc 1.99.0 --release` / `Node v24.15` / `Python 3.14`）上通过本机回环服务连续预热 15 次取中位数，由 `/usr/bin/time -l` 采集物理内存足迹，测试源码位于 [`crates/kivio-agent-sdk/examples`](crates/kivio-agent-sdk/examples)。
+- **极速流式循环与高并发扩展** — 本机回环 SSE + JSON Schema 校验下，单会话 2 轮工具循环中位数 **7.44 ms** / 峰值内存 **4.5 MiB**（较 Python 快 **6.4×**、较 Node.js 快 **9.6×**）；扩展至 **64 路并发子代理** 时端到端耗时仅 **12.2 ms**（较 Node.js 快 **20.2×**），32 路并发下物理内存降低 **88%**（零 GC 停顿）。
+- **~33 MiB 原生体积与严格内存护栏** — 复用系统原生 WebView，macOS 安装包仅 **32.6 MiB**（解包 `.app` **82 MiB**）；长对话按 **60 条 / 512 KiB** 尾窗分页并配 **24 MiB** 保温缓存，1,000 步工具流实时 DOM 节点从 `36,095` 压降至 **456**（压降 **79.2×**），关闭主窗口默认释放渲染进程。
+
+> 复现入口：运行时基准源码位于 [`crates/kivio-agent-sdk/examples`](crates/kivio-agent-sdk/examples)（`/usr/bin/time -l` 采集峰值物理内存足迹），长会话渲染基线见 [`docs/perf/chat-rendering-baseline.md`](docs/perf/chat-rendering-baseline.md)。
 
 ---
 

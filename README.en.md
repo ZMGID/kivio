@@ -71,16 +71,16 @@ Use any supported coding CLI installed on your computer inside one unified works
 
 ## 2. Pure Rust Built-in Agent & Resource Discipline
 
-Alongside external CLIs, Kivio includes its own standalone Rust engine, [`kivio-agent-sdk`](crates/kivio-agent-sdk/README.md). When calling API keys, custom relays, or local endpoints (Ollama / vLLM / LM Studio), the entire tool loop and up to **32 concurrent sub-agents** run natively in-process without Node.js or Python overhead — supporting side-by-side multi-model answers and automatic multi-key failover.
+Alongside external CLI agents, Kivio ships its own standalone Rust engine, [`kivio-agent-sdk`](crates/kivio-agent-sdk/README.md). When calling API keys, custom relays, or local endpoints (Ollama / vLLM / LM Studio), the built-in runtime executes the tool loop and concurrent sub-agents natively in-process without bundled Node.js or Python runtimes — supporting side-by-side multi-model comparisons, model re-answering, and automatic multi-key failover.
 
-| Metric | Kivio (Tauri 2 + Rust) | Comparison Baseline | Notes |
-| :--- | :---: | :---: | :--- |
-| **Installer & App Size** | **32.6 MiB** `.dmg` (**82 MiB** `.app`) | 200–500+ MiB in Electron peers | Uses native OS WebViews with zero bundled Chromium or Node |
-| **2-Turn SSE Tool Loop** | **6.89 ms** / **4.48 MiB** peak | Python `45.4 ms` · Node `67.4 ms` / `29.6 MiB` | Apple M4 loopback SSE + JSON Schema check (**6.6–9.8× faster**) |
-| **32 Concurrent Sub-Agents** | **2.20 ms** / **6.25 MiB** peak | Node single-process `82.3 ms` / `43.1 MiB` | **37× faster**, adding only **~67 KiB** per extra sub-agent |
-| **History & Tray Memory Caps** | **60-msg** tail · **20** live segments | `36,095` DOM nodes unpaged (1k steps) | Capped at **456** DOM nodes; closing chat frees the WebView |
+<p align="center">
+  <img src="docs/screenshots/rust-benchmark.en.png" width="920" alt="Kivio Rust Agent Runtime and Desktop Architecture Benchmarks">
+</p>
 
-> Note: Benchmarks were measured over loopback on Apple M4 (16 GB, `rustc 1.99.0 --release` / `Node v24.15` / `Python 3.14`, median of 15 warm runs, peak footprint via `/usr/bin/time -l`) using [`crates/kivio-agent-sdk/examples`](crates/kivio-agent-sdk/examples).
+- **Low-Latency Tool Loop & Concurrency Scaling** — Over loopback HTTP SSE + JSON Schema validation, a 2-turn tool loop finishes in **7.44 ms** median / **4.5 MiB** peak memory (**6.4× faster** than Python, **9.6× faster** than Node.js); at **64 concurrent sub-agents**, Kivio finishes in **12.2 ms** (**20.2× faster** than Node.js) while cutting 32-agent peak RAM by **88%** with zero GC pauses.
+- **~33 MiB Native Installer & Strict Memory Caps** — Built on native OS WebViews (`32.6 MiB` macOS `.dmg`, `82 MiB` unpacked `.app`); long chats load a **60-message / 512 KiB** tail window backed by a **24 MiB** warm cache, cutting 1,000-step live tool DOM nodes from `36,095` to **456** (**79.2× reduction**) and freeing the WebView when the chat window closes.
+
+> Reproducibility: Runtime harnesses live under [`crates/kivio-agent-sdk/examples`](crates/kivio-agent-sdk/examples) (peak footprint via `/usr/bin/time -l`), and UI rendering baselines are documented in [`docs/perf/chat-rendering-baseline.md`](docs/perf/chat-rendering-baseline.md).
 
 ---
 
