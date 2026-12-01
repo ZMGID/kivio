@@ -296,6 +296,7 @@ const BRAND_TOKEN_MAP: Record<string, ToolBrandId> = {
   tinyfish: 'tinyfish',
   tinyfishmcp: 'tinyfish',
   searxng: 'searxng',
+  sofya: 'sofya',
   specstream: 'specstream',
   keenable: 'keenable',
   vercel: 'vercel',

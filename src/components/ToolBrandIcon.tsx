@@ -12,7 +12,7 @@ import PerplexityMono from '@lobehub/icons/es/Perplexity/components/Mono'
 import VercelMono from '@lobehub/icons/es/Vercel/components/Mono'
 
 export type ToolBrandId =
-  // 13 Kivio built-in search providers backed by real assets in public/search-icons/
+  // 14 Kivio built-in search providers backed by real assets in public/search-icons/
   | 'bocha'
   | 'brave'
   | 'deepseek'
@@ -22,6 +22,7 @@ export type ToolBrandId =
   | 'ollama'
   | 'searxng'
   | 'serper'
+  | 'sofya'
   | 'specstream'
   | 'tavily'
   | 'tinyfish'
@@ -55,6 +56,7 @@ const SEARCH_ICON_ASSETS: Partial<Record<ToolBrandId, string>> = {
   ollama: '/search-icons/ollama.png',
   searxng: '/search-icons/searxng.svg',
   serper: '/search-icons/serper.png',
+  sofya: '/search-icons/sofya.svg',
   specstream: '/search-icons/specstream.svg',
   tavily: '/search-icons/tavily.png',
   tinyfish: '/search-icons/tinyfish.png',
