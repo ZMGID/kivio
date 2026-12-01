@@ -77,10 +77,10 @@
   <img src="docs/screenshots/rust-benchmark.png" width="920" alt="Kivio 纯 Rust 引擎对比 Pi Agent 与 OpenCode 实测基准">
 </p>
 
-- **同负载对比主流开源编码 Agent** — 在 Apple M4（16 GB）同一本机回环 OpenAI SSE + 文件读取工具调用负载下，对比 `Pi Agent v1.7.0`（TypeScript · Node.js v24，关闭扩展/MCP 最小模式）与 `OpenCode v1.18.34`（TypeScript · Bun，`--pure` 模式）：单次 2 轮工具循环 Kivio 仅需 **6.77 ms / 4.8 MiB**，较 Pi 快 **23×**（省 **17×** 内存）、较 OpenCode 快 **141×**（省 **131×** 内存）；扩展至 **16 路并行子代理** 时总内存仅 **7.5 MiB** / **8.8 ms**，而 Pi 达 **1.30 GiB**（省 **176×**）、OpenCode `serve+attach` 达 **8.08 GiB**。
-- **完整桌面 GUI 比纯终端 CLI 更轻量** — 独立 `kivio-agent-sdk` 引擎仅 **11.9 MiB**，含完整桌面界面、Rust 核心与 OCR 的 macOS 安装包仅 **32.6 MiB**（解包 `.app` **82.0 MiB**），体积不足 OpenCode 终端单文件（`138 MiB`）的 **1/4**、不足 Pi + Node 运行时（`278 MiB`）的 **1/8**；长对话按 **60 条 / 512 KiB** 尾窗分页（千步工具流 DOM 从 `36,095` 压至 **456**），关闭主窗口默认释放 WebView。
+- **同负载对比主流开源编码 Agent（热态常驻 + 冷启动双场景）** — 在 Apple M4（16 GB）同一本机回环 OpenAI SSE + 4 工具 Schema + 磁盘文件读取负载下，对比 `Pi Agent v1.7.0`（TypeScript · Node.js v24）与 `OpenCode v1.18.34`（TypeScript · Bun）：即便排除冷启动、全部采用各自原生常驻热态（Kivio 进程内 `Tokio` vs Pi 常驻 `--mode rpc` vs OpenCode 单守护 `serve` HTTP `/session`），**16 路并发会话**下 Kivio 仅需 **3.25 ms / 8.8 MiB 总物理内存**，较热态 Pi 快 **7.1×**、省 **212×** 内存（`1.83 GiB`），较 OpenCode 单守护快 **108×**、省 **107×** 内存（`950 MiB`）；单次子进程冷启动执行时 Kivio 仅 **7.15 ms / 4.9 MiB**（较 `pi -p` 快 **22×**，较 `opencode run` 快 **135×**）。
+- **完整桌面 GUI 比纯终端 CLI 更轻量** — 独立 `kivio-agent-sdk` 引擎仅 **12.0 MiB**，含完整桌面界面、Rust 核心与 OCR 的 macOS 安装包仅 **32.6 MiB**（解包 `.app` **82.0 MiB**），体积不足 OpenCode 终端单文件（`138 MiB`）的 **1/4**、不足 Pi + Node 运行时（`278 MiB`）的 **1/8**；长对话按 **60 条 / 512 KiB** 尾窗分页（千步工具流 DOM 从 `36,095` 压至 **456**），关闭主窗口默认释放 WebView。
 
-> 复现说明：测试通过 `/usr/bin/time -l` 采集物理内存足迹，内置引擎基准源码见 [`crates/kivio-agent-sdk/examples`](crates/kivio-agent-sdk/examples)，长会话渲染基线见 [`docs/perf/chat-rendering-baseline.md`](docs/perf/chat-rendering-baseline.md)。
+> 复现说明：常驻热态与单次进程物理内存分别由 macOS `vmmap -summary` 与 `/usr/bin/time -l` 采集；内置引擎基准源码见 [`crates/kivio-agent-sdk/examples`](crates/kivio-agent-sdk/examples)，长会话渲染基线见 [`docs/perf/chat-rendering-baseline.md`](docs/perf/chat-rendering-baseline.md)。
 
 ---
 
