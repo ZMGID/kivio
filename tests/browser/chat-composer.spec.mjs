@@ -82,7 +82,7 @@ test('keeps the empty chat centered when the window gets shorter', async ({ page
   const stack = hero.locator('.chat-empty-hero-stack')
   const editor = hero.getByRole('textbox')
   await expect(editor).toBeVisible()
-  await expect(page.getByRole('button', { name: '面板', exact: true })).toHaveAttribute('aria-expanded', 'true')
+  await expect(page.getByRole('button', { name: /^(面板|关闭面板)$/ })).toHaveAttribute('aria-expanded', 'true')
   const centerOffset = () => stack.evaluate(element => {
     const { top, height } = element.getBoundingClientRect()
     const pane = element.parentElement.getBoundingClientRect()
