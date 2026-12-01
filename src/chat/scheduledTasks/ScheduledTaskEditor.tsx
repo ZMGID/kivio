@@ -31,6 +31,25 @@ function localDateTime(at: number): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}T${clockTime(date.getHours(), date.getMinutes())}`
 }
 
+function parseClockTime(value: string): { hour: number; minute: number } | null {
+  const match = /^(\d{2}):(\d{2})$/.exec(value.trim())
+  if (!match) return null
+  const hour = Number(match[1])
+  const minute = Number(match[2])
+  if (!Number.isInteger(hour) || !Number.isInteger(minute) || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    return null
+  }
+  return { hour, minute }
+}
+
+function parseIntervalMinutes(value: string, unit: string): number | null {
+  if (!value.trim()) return null
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed) || parsed <= 0) return null
+  const minutes = Math.round(parsed * (unit === 'hours' ? 60 : 1))
+  return Math.max(1, Math.min(525600, minutes))
+}
+
 type ConversationChoice = Pick<ConversationListItem, 'id' | 'title' | 'project_id' | 'projectId' | 'folder' | 'updated_at' | 'agent_runtime' | 'agentRuntime'>
 
 export type RegisterTaskLeaveGuard = (guard: (() => Promise<boolean>) | null) => void
@@ -433,7 +452,10 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                           step={intervalUnit === 'hours' ? 'any' : 1}
                           value={String(intervalUnit === 'hours' ? schedule.minutes / 60 : schedule.minutes)}
                           aria-label={intervalUnit === 'hours' ? t.chatSchedulesHours : t.chatSchedulesMinutes}
-                          onChange={value => setSchedule({ ...schedule, minutes: Number(value) * (intervalUnit === 'hours' ? 60 : 1) })}
+                          onChange={value => {
+                            const minutes = parseIntervalMinutes(value, intervalUnit)
+                            if (minutes !== null) setSchedule({ ...schedule, minutes })
+                          }}
                         />
                         <Select
                           value={intervalUnit}
@@ -453,7 +475,10 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                         type="time"
                         value={clockTime(schedule.hour, schedule.minute)}
                         aria-label={t.chatSchedulesTime}
-                        onChange={value => { const [hour, minute] = value.split(':').map(Number); setSchedule({ ...schedule, hour, minute }) }}
+                        onChange={value => {
+                          const parsed = parseClockTime(value)
+                          if (parsed) setSchedule({ ...schedule, ...parsed })
+                        }}
                       />
                     </div>
                   )}
@@ -489,7 +514,10 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                           type="time"
                           value={clockTime(schedule.hour, schedule.minute)}
                           aria-label={t.chatSchedulesTime}
-                          onChange={value => { const [hour, minute] = value.split(':').map(Number); setSchedule({ ...schedule, hour, minute }) }}
+                          onChange={value => {
+                          const parsed = parseClockTime(value)
+                          if (parsed) setSchedule({ ...schedule, ...parsed })
+                        }}
                         />
                       </div>
                     </>
@@ -504,7 +532,10 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                           type="time"
                           value={clockTime(schedule.hour, schedule.minute)}
                           aria-label={t.chatSchedulesTime}
-                          onChange={value => { const [hour, minute] = value.split(':').map(Number); setSchedule({ ...schedule, hour, minute }) }}
+                          onChange={value => {
+                          const parsed = parseClockTime(value)
+                          if (parsed) setSchedule({ ...schedule, ...parsed })
+                        }}
                         />
                       </div>
                       <div className="kv-task-field">
@@ -564,7 +595,10 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                           type="time"
                           value={clockTime(schedule.hour, schedule.minute)}
                           aria-label={t.chatSchedulesTime}
-                          onChange={value => { const [hour, minute] = value.split(':').map(Number); setSchedule({ ...schedule, hour, minute }) }}
+                          onChange={value => {
+                          const parsed = parseClockTime(value)
+                          if (parsed) setSchedule({ ...schedule, ...parsed })
+                        }}
                         />
                       </div>
                     </div>

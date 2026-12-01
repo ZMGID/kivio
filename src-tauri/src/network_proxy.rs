@@ -73,8 +73,25 @@ pub fn sanitize(settings: &mut NetworkProxySettings) {
 pub fn validate(settings: &NetworkProxySettings) -> Result<(), String> {
     if settings.mode.trim() == MODE_CUSTOM {
         parse_url(settings.url.trim())?;
+        for entry in settings
+            .bypass
+            .split([',', ';', '\n', '\r', ' ', '\t'])
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+        {
+            if !is_safe_bypass_entry(entry) {
+                return Err(format!("Invalid proxy bypass entry \"{entry}\""));
+            }
+        }
     }
     Ok(())
+}
+
+fn is_safe_bypass_entry(entry: &str) -> bool {
+    !entry.starts_with("--")
+        && !entry
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\'' | '\\' | '<' | '>' | ' ' | '\t'))
 }
 
 fn parse_url(raw: &str) -> Result<reqwest::Url, String> {
@@ -102,7 +119,10 @@ fn bypass_entries(raw: &str) -> Vec<String> {
     let mut entries: Vec<String> = Vec::new();
     for entry in raw.split([',', ';', '\n', '\r', ' ', '\t']) {
         let entry = entry.trim();
-        if !entry.is_empty() && !entries.iter().any(|e| e.eq_ignore_ascii_case(entry)) {
+        if !entry.is_empty()
+            && is_safe_bypass_entry(entry)
+            && !entries.iter().any(|e| e.eq_ignore_ascii_case(entry))
+        {
             entries.push(entry.to_string());
         }
     }
@@ -332,7 +352,12 @@ fn chromium_args(settings: &NetworkProxySettings) -> Vec<String> {
                 None => format!("{scheme}://{host}"),
             };
             let mut bypass = full_bypass(settings);
-            bypass.push("<-loopback>".into());
+            // Chromium implicitly bypasses loopback unless `<-loopback>` is specified;
+            // keep `[::1]` and `<local>` so local/IPv6 loopback hosts stay direct.
+            if !bypass.iter().any(|e| e.eq_ignore_ascii_case("[::1]")) {
+                bypass.push("[::1]".into());
+            }
+            bypass.push("<local>".into());
             vec![
                 format!("--proxy-server={server}"),
                 format!("--proxy-bypass-list={}", bypass.join(";")),
@@ -467,8 +492,13 @@ mod tests {
         assert!(!args.join(" ").contains("secret"));
         assert_eq!(
             args[1],
-            "--proxy-bypass-list=corp.local;localhost;127.0.0.1;::1;<-loopback>"
+            "--proxy-bypass-list=corp.local;localhost;127.0.0.1;::1;[::1];<local>"
         );
+        assert!(validate(&custom("http://127.0.0.1:7890", "\" --flag")).is_err());
+        assert!(validate(&custom("http://127.0.0.1:7890", "--disable-web-security")).is_err());
+        let mut dirty = custom("http://127.0.0.1:7890", "ok.local, \"bad\", --flag");
+        sanitize(&mut dirty);
+        assert_eq!(dirty.bypass, "ok.local");
     }
 
     /// A custom proxy must carry traffic for external hosts but never for loopback.

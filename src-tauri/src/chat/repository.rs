@@ -939,6 +939,10 @@ impl ConversationRepository {
         Ok(target)
     }
 
+    pub async fn acquire_backup_barrier(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.barrier.clone().write_owned().await
+    }
+
     pub async fn export_chat_backup(&self, app: &AppHandle, path: PathBuf) -> RepositoryResult<()> {
         let barrier = self.barrier.clone().write_owned().await;
         if app

@@ -422,6 +422,15 @@
   }
 }
 
+@media (max-width: 780px) {
+  .kv-automation-save-status {
+    display: none;
+  }
+  .kv-automation-title-sizer-wrap {
+    max-width: 140px;
+  }
+}
+
 /* ── Main Split Workspace (Canvas + Side Inspector) ────────────────────── */
 
 .kv-automation-editor-body {
@@ -2146,7 +2155,7 @@
   font-weight: 650;
   letter-spacing: 0.02em;
   color: var(--text-muted);
-  transform: translate(100%, -50%);
+  transform: translate(100%, -145%);
   pointer-events: none;
   white-space: nowrap;
 }

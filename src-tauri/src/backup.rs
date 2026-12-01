@@ -16,6 +16,9 @@ pub(crate) async fn restore_chat_backup(
     download_id: Option<String>,
 ) -> Result<(), String> {
     use tauri::Manager;
+    let _barrier = crate::chat::repository::repository(&app)
+        .acquire_backup_barrier()
+        .await;
     if app
         .state::<crate::state::AppState>()
         .chat_runtime()

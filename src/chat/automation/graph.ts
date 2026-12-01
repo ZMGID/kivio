@@ -306,29 +306,46 @@ export function autoLayoutNodes<N extends PositionedNode>(
     incomingCount.set(edge.target, (incomingCount.get(edge.target) ?? 0) + 1)
   }
 
-  // Assign columns via longest-path BFS from roots (triggers first).
+  // Assign columns via Kahn topological longest-path layering; cap cycles safely so
+  // unfinished/cyclic drafts still lay out without hanging the UI.
   const column = new Map<string, number>()
+  const remainingIn = new Map<string, number>(incomingCount)
   const roots = mainNodes
-    .filter((node) => (incomingCount.get(node.id) ?? 0) === 0)
+    .filter((node) => (remainingIn.get(node.id) ?? 0) === 0)
     .sort((a, b) => Number(isTriggerType(b.type ?? '')) - Number(isTriggerType(a.type ?? '')) || a.position.y - b.position.y)
   const queue: string[] = []
   for (const root of roots) {
     column.set(root.id, 0)
     queue.push(root.id)
   }
+  const visited = new Set<string>()
   while (queue.length > 0) {
     const id = queue.shift()!
+    visited.add(id)
     const col = column.get(id) ?? 0
     for (const next of outgoing.get(id) ?? []) {
       const nextCol = col + 1
       if ((column.get(next) ?? -1) < nextCol) {
         column.set(next, nextCol)
+      }
+      const deg = (remainingIn.get(next) ?? 0) - 1
+      remainingIn.set(next, deg)
+      if (deg === 0) {
         queue.push(next)
       }
     }
   }
-  for (const node of mainNodes) {
-    if (!column.has(node.id)) column.set(node.id, 0)
+  if (visited.size < mainNodes.length) {
+    let fallbackCol = column.size > 0 ? Math.max(...column.values()) + 1 : 0
+    const cyclicNodes = mainNodes
+      .filter((node) => !visited.has(node.id))
+      .sort((a, b) => a.position.x - b.position.x || a.position.y - b.position.y)
+    for (const node of cyclicNodes) {
+      if (!column.has(node.id)) {
+        column.set(node.id, fallbackCol)
+        fallbackCol += 1
+      }
+    }
   }
 
   const byCol = new Map<number, N[]>()

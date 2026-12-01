@@ -1311,6 +1311,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 />
               ) : (
                 <UsageStatsPanel
+                  key={usageView}
                   lang={lang}
                   view={usageView}
                   providers={settings.providers}

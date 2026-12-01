@@ -92,6 +92,7 @@ pub(crate) fn is_backup_sidecar(relative: &Path) -> bool {
     };
     name.strip_suffix("-wal")
         .or_else(|| name.strip_suffix("-shm"))
+        .or_else(|| name.strip_suffix("-journal"))
         .is_some_and(|db_name| is_index_file(Path::new(db_name)))
 }
 

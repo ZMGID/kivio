@@ -3850,8 +3850,14 @@ mod tests {
             serde_json::json!({"id":"ultrafast","label":"Ultrafast","description":"The fastest available responses"})
         );
         assert_eq!(models[2]["capabilities"]["serviceTiers"][0]["id"], "fast");
-        assert_eq!(models[2]["capabilities"]["serviceTiers"][1]["id"], "ultrafast");
-        assert_eq!(models[2]["capabilities"]["serviceTiers"][1]["label"], "Ultrafast");
+        assert_eq!(
+            models[2]["capabilities"]["serviceTiers"][1]["id"],
+            "ultrafast"
+        );
+        assert_eq!(
+            models[2]["capabilities"]["serviceTiers"][1]["label"],
+            "Ultrafast"
+        );
         assert_eq!(models[0]["capabilities"], models[1]["capabilities"]);
     }
 

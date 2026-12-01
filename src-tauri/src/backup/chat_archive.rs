@@ -79,7 +79,8 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
             zip.start_file(
                 name,
                 zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated),
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .large_file(metadata.len() >= u32::MAX as u64),
             )
             .map_err(error)?;
             let copied = std::io::copy(
@@ -277,6 +278,7 @@ pub(crate) fn prepare(root: &Path, archive: &Path) -> Result<(), String> {
         .sync_all()
         .map_err(error)?;
     fs::rename(temporary.path(), &stage).map_err(error)?;
+    let _ = temporary.keep();
     Ok(())
 }
 
@@ -449,11 +451,7 @@ mod tests {
             b"# Kivio Guide\nFull backup includes knowledge bases.",
         )
         .unwrap();
-        fs::write(
-            target.join("knowledge_base/libraries.json"),
-            b"previous-kb",
-        )
-        .unwrap();
+        fs::write(target.join("knowledge_base/libraries.json"), b"previous-kb").unwrap();
 
         // Build a WAL-mode SQLite store whose newly committed document + vector chunk
         // reside only in `store.db-wal` (autocheckpoint disabled), then copy `store.db`
@@ -543,7 +541,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            fs::read(retained.path().join("previous/knowledge_base/libraries.json")).unwrap(),
+            fs::read(
+                retained
+                    .path()
+                    .join("previous/knowledge_base/libraries.json")
+            )
+            .unwrap(),
             b"previous-kb"
         );
     }

@@ -211,4 +211,19 @@ describe('automation graph', () => {
     expect(byId.c.position.y).toBeGreaterThan(byId.a.position.y)
     expectSpacing(laidOut)
   })
+
+  it('lays out cyclic draft graphs without hanging', () => {
+    const trigger = { ...node('t', 'trigger.manual', 0), id: 't' }
+    const a = { ...node('a', 'action.agent', 100), id: 'a' }
+    const b = { ...node('b', 'action.notify', 200), id: 'b' }
+    const edges = [
+      connectNodes('t', 'a'),
+      connectNodes('a', 'b'),
+      connectNodes('b', 'a'),
+    ]
+    const laidOut = autoLayoutNodes([trigger, a, b], edges)
+    expect(laidOut).toHaveLength(3)
+    const byId = Object.fromEntries(laidOut.map((item) => [item.id, item]))
+    expect(byId.t.position.x).toBeLessThan(byId.a.position.x)
+  })
 })

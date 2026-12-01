@@ -1048,6 +1048,7 @@ function EditorInner({
                 const nextEdges = edgesRef.current.filter(
                   (edge) => !ids.has(edge.source) && !ids.has(edge.target),
                 )
+                setSelectedId((prev) => (prev && ids.has(prev) ? null : prev))
                 setNodes(nextNodes)
                 setEdges(nextEdges)
                 commit(nextNodes, nextEdges)

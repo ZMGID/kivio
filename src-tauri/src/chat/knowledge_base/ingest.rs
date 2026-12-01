@@ -510,6 +510,7 @@ pub(crate) async fn kb_import_url(
     if let Some(prior) = prior {
         let result = async {
             let chunks = build_doc_index(&app, &lib, &doc).await?;
+            let dim = chunks.first().map(|c| c.embedding.len());
             doc.status = DocStatus::Ready;
             doc.chunk_count = chunks.len();
             let root = super::kb_root(&app)?;
@@ -518,13 +519,20 @@ pub(crate) async fn kb_import_url(
                 &prior.id,
                 &doc,
                 &chunks,
-            )
+            )?;
+            Ok::<_, String>(dim)
         }
         .await;
-        if let Err(error) = result {
-            let _ = fs::remove_file(dest);
-            emit_index(&app, &kb_id, &doc.id, "error", 0, 0, Some(error.clone()));
-            return Err(error);
+        let dim = match result {
+            Ok(dim) => dim,
+            Err(error) => {
+                let _ = fs::remove_file(dest);
+                emit_index(&app, &kb_id, &doc.id, "error", 0, 0, Some(error.clone()));
+                return Err(error);
+            }
+        };
+        if let Some(dim) = dim {
+            let _ = super::set_library_dim(&app, &kb_id, dim);
         }
         emit_index(
             &app,

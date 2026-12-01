@@ -1986,7 +1986,7 @@ button.chat-composer-status-item:hover {
   transform: scale(0.96);
 }
 
-.kv-context-trigger:focus-visible {
+html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--kv-focus-ring);
 }

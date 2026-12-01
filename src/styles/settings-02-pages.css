@@ -784,7 +784,7 @@ html[data-focus-source="keyboard"] .kv-btn.primary:focus-visible {
 }
 .kv-input:focus,
 .kv-textarea:focus,
-.kv-select:focus-visible,
+html[data-focus-source="keyboard"] .kv-select:focus-visible,
 .kv-select[aria-expanded="true"] {
   outline: none;
   border-color: var(--kv-focus-border);

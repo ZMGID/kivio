@@ -759,7 +759,7 @@ function HtmlCodePreview({ html }: { html: string }) {
     return (
       <div className="not-prose my-3 flex items-center gap-2 text-[13px] text-[var(--text-muted)]" role="status">
         <Loader2 size={14} className="animate-spin" />
-        {t.chatMdGeneratingPage.replace('{n}', String(html.split('\\n').length))}
+        {t.chatMdGeneratingPage.replace('{n}', String(html.split('\n').length))}
       </div>
     )
   }
@@ -1034,6 +1034,7 @@ function LinkAnchor({
   // 页内锚点（目录跳转）保留默认行为：它不会导航走，只是滚动。
   const isHashOnly = decodedHref.startsWith('#')
   const localTarget = !isWeb && !isSystemScheme && !isHashOnly && decodedHref ? localLinkTarget(decodedHref) : null
+  const safeHref = isWeb || isSystemScheme || isHashOnly || localTarget ? decodedHref : undefined
   const { onContextMenu, menu } = useFileLocationMenu(
     localTarget && !localTarget.folder && (conversationId || /^(?:[a-z]:[\\/]|\/)/i.test(localTarget.path))
       ? () => api.revealLocalFile(localTarget.path, conversationId)
@@ -1044,7 +1045,7 @@ function LinkAnchor({
     <a
       // 不能加 target="_blank"：WRY 的 new-window 处理在 WKWebView 委托层，
       // JS preventDefault 拦不住，会和下面的 openExternal 各开一个网页（双开）。
-      href={decodedHref || undefined}
+      href={safeHref || undefined}
       rel="noopener noreferrer"
       onContextMenu={onContextMenu}
       // Tailwind preflight 会抹掉 <a> 的颜色和下划线，不加样式链接与正文无法区分。
@@ -1057,12 +1058,12 @@ function LinkAnchor({
         if (isSystemScheme || isHashOnly) return
         event.preventDefault()
         if (isWeb) {
-          void api.openExternal(decodedHref).catch((err) => console.error('openExternal failed', err))
+          void api.openExternal(decodedHref).catch((err) => notifyError(t.chatMsgOpenLinkFailed + String(err)))
           return
         }
-        if (!decodedHref) return
-        if (localTarget?.preview && requestDockPreview(localTarget.path, { line: localTarget.line, conversationId })) return
-        const path = localTarget && (localTarget.line !== undefined || !/^file:\/\//i.test(decodedHref))
+        if (!localTarget) return
+        if (localTarget.preview && requestDockPreview(localTarget.path, { line: localTarget.line, conversationId })) return
+        const path = localTarget.line !== undefined || !/^file:\/\//i.test(decodedHref)
           ? localTarget.path : decodedHref
         void api
           .openLocalFile(path, conversationId)

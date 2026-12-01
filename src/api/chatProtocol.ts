@@ -24,6 +24,22 @@ type RunState = {
 }
 
 const MAX_PENDING_EVENTS = 500
+const MAX_TERMINAL_RUNS = 256
+
+function pruneTerminalRuns() {
+  let terminalCount = 0
+  for (const state of runs.values()) {
+    if (state.terminal) terminalCount += 1
+  }
+  if (terminalCount <= MAX_TERMINAL_RUNS) return
+  let toRemove = terminalCount - MAX_TERMINAL_RUNS
+  for (const [runId, state] of runs) {
+    if (!state.terminal) continue
+    runs.delete(runId)
+    toRemove -= 1
+    if (toRemove <= 0) break
+  }
+}
 
 const subscribers = new Set<Subscriber>()
 const issueSubscribers = new Set<(issue: ChatProtocolIssue, conversationId?: string) => void>()
@@ -204,7 +220,10 @@ function applyRunEvent(event: ChatRunEventEnvelope) {
     state.lastSeq = next.seq
     state.terminal = isTerminal(next)
     dispatch(next)
-    if (state.terminal) return
+    if (state.terminal) {
+      pruneTerminalRuns()
+      return
+    }
     next = state.pending.get(state.lastSeq + 1)
     if (next) state.pending.delete(next.seq)
   }
@@ -420,7 +439,10 @@ function conversationIdsToResync(): string[] {
 async function startListener() {
   const generation = ++subscribeGeneration
   const channel = new Channel<unknown>()
-  channel.onmessage = handleLiveEvent
+  channel.onmessage = (payload) => {
+    if (generation !== subscribeGeneration) return
+    handleLiveEvent(payload)
+  }
   const conversationId = subscribeConversationId
   await invoke('chat_protocol_subscribe', {
     channel,
@@ -444,14 +466,21 @@ async function ensureListener() {
 
 /** Channel 投递失败或 filter 订错后重建通道，再对已知会话 sync。 */
 let resubscribeInFlight = false
+let resubscribePending = false
 export async function resubscribeChatProtocol() {
-  if (resubscribeInFlight) return
+  if (resubscribeInFlight) {
+    resubscribePending = true
+    return
+  }
   resubscribeInFlight = true
   try {
-    subscribeGeneration += 1
-    nativeListener = null
-    await ensureListener()
-    await Promise.all(conversationIdsToResync().map((id) => syncChatProtocol(id)))
+    do {
+      resubscribePending = false
+      subscribeGeneration += 1
+      nativeListener = null
+      await ensureListener()
+      await Promise.all(conversationIdsToResync().map((id) => syncChatProtocol(id)))
+    } while (resubscribePending)
   } finally {
     resubscribeInFlight = false
   }

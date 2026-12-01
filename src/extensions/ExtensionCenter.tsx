@@ -7,17 +7,25 @@ import { ExtensionsIcon, StudyIcon } from '../settings/public/icons'
 import type { ExtensionPageProps } from '../../extensions/sdk'
 import { bindExtensionHost, catalog, clearExtensionError, extensionPage, setExtensionEnabled, useExtensions } from './runtime'
 
-class ExtensionBoundary extends Component<{ children: ReactNode }, { error: string }> {
+class ExtensionBoundary extends Component<{ children: ReactNode; zh: boolean }, { error: string }> {
   state = { error: '' }
   static getDerivedStateFromError(error: unknown) { return { error: String(error) } }
-  render() { return this.state.error ? <div className="p-6"><p>扩展运行失败，请返回扩展管理关闭后重试。</p><ErrorNotice message={this.state.error} /></div> : this.props.children }
+  render() {
+    if (!this.state.error) return this.props.children
+    return (
+      <div className="p-6">
+        <p>{this.props.zh ? '扩展运行失败，请返回扩展管理关闭后重试。' : 'Extension crashed. Return to Extensions to disable it and try again.'}</p>
+        <ErrorNotice message={this.state.error} />
+      </div>
+    )
+  }
 }
 
 export function ExtensionCenter({ id, host, onOpen, heading }: { heading: ReactNode; id: string | null; host: ExtensionPageProps; onOpen: (id: string) => void }) {
   const zh = useLang() === 'zh'
   const state = useExtensions()
   const Page = id && state.enabled.includes(id) ? extensionPage(id) : undefined
-  if (Page) return <ExtensionBoundary key={id}><Page {...host} {...bindExtensionHost(id!, host)} /></ExtensionBoundary>
+  if (Page) return <ExtensionBoundary key={id} zh={zh}><Page {...host} {...bindExtensionHost(id!, host)} /></ExtensionBoundary>
   return <>{host.headerControls}<section className="kv-market" data-tauri-drag-region="false">
     <div className="kv-market-scroll custom-scrollbar">
       <div>
@@ -49,7 +57,7 @@ export function ExtensionCenter({ id, host, onOpen, heading }: { heading: ReactN
                   {enabled ? (zh ? '已启用' : 'Enabled') : (zh ? '未启用' : 'Disabled')}
                 </span>
                 {enabled && extensionPage(manifest.id) && <Button size="sm" variant="ghost" disabled={state.busy} onClick={() => { clearExtensionError(); onOpen(manifest.id) }}>{zh ? '打开' : 'Open'}</Button>}
-                <Toggle checked={enabled} disabled={!state.ready || state.busy} onChange={() => { void setExtensionEnabled(manifest.id, !enabled).catch(() => {}) }} ariaLabel={`${enabled ? '关闭' : '启用'} ${manifest.name}`} />
+                <Toggle checked={enabled} disabled={!state.ready || state.busy} onChange={() => { void setExtensionEnabled(manifest.id, !enabled).catch(() => {}) }} ariaLabel={`${enabled ? (zh ? '关闭' : 'Disable') : (zh ? '启用' : 'Enable')} ${manifest.name}`} />
               </div>
             </div>
           })}

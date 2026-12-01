@@ -297,16 +297,23 @@ fn run_git_raw(
             let _ = stdin.write_all(bytes);
         }
     }
+    const MAX_CAPTURE_BYTES: u64 = 4 * 1024 * 1024;
     let mut stdout_pipe = child.stdout.take()?;
     let mut stderr_pipe = child.stderr.take()?;
     let stdout_reader = thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
+        let _ = (&mut stdout_pipe)
+            .take(MAX_CAPTURE_BYTES)
+            .read_to_end(&mut buf);
+        let _ = std::io::copy(&mut stdout_pipe, &mut std::io::sink());
         buf
     });
     let stderr_reader = thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
+        let _ = (&mut stderr_pipe)
+            .take(MAX_CAPTURE_BYTES)
+            .read_to_end(&mut buf);
+        let _ = std::io::copy(&mut stderr_pipe, &mut std::io::sink());
         buf
     });
     let pid = child.id();

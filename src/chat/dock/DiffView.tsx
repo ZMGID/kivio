@@ -67,6 +67,10 @@ function DiffFileCard({
     : (file.newPath || file.oldPath)
 
   useEffect(() => {
+    setOpen(defaultOpen || Boolean(focused))
+  }, [defaultOpen, file, focused])
+
+  useEffect(() => {
     if (!focused) return
     setOpen(true)
     cardRef.current?.scrollIntoView?.({ block: 'start' })

@@ -7,8 +7,9 @@ import globals from 'globals'
 
 export default [
   {
-    // Preserve the legacy config's ignores, including ESLint 8's dotfile default.
-    ignores: ['**/dist/**', '**/output/**', '**/test-ZMGID/**', 'task-GPUI/**', '**/.*'],
+    // Preserve the legacy config's ignores, including ESLint 8's dotfile default,
+    // and skip Rust build artifacts so concurrent cargo runs never trigger ENOENT.
+    ignores: ['**/dist/**', '**/output/**', '**/test-ZMGID/**', 'task-GPUI/**', 'src-tauri/target/**', '**/target/**', '**/.*'],
   },
   {
     files: ['**/*.{ts,tsx}'],

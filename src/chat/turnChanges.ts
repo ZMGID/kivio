@@ -262,7 +262,7 @@ function extractToolFileDeltas(toolCall: ToolCallRecord): RawFileDelta[] {
   }
 
   if (name === 'write' || name === 'write_file') {
-    const content = firstNonEmptyString(args?.content, args?.Content, args?.text)
+    const content = firstNonEmptyString(args?.content, args?.Content, args?.CodeContent, args?.text)
     if (!content) {
       return [{ path, status: 'M', additions: 0, deletions: 0, patch: '' }]
     }
@@ -270,22 +270,26 @@ function extractToolFileDeltas(toolCall: ToolCallRecord): RawFileDelta[] {
     return [{ path, status: 'M', additions: countLines(content), deletions: 0, patch: built.patch }]
   }
 
-  const edits = Array.isArray(args?.edits) ? args.edits : null
+  const edits = Array.isArray(args?.edits)
+    ? args.edits
+    : Array.isArray(args?.ReplacementChunks)
+      ? args.ReplacementChunks
+      : null
   if (edits) {
     const pairs = edits
       .map(asObject)
       .filter((item): item is Record<string, unknown> => Boolean(item))
       .map((item) => ({
-        oldText: asString(item.old_string ?? item.oldText ?? item.Target),
-        newText: asString(item.new_string ?? item.newText ?? item.Replacement),
+        oldText: asString(item.old_string ?? item.oldText ?? item.TargetContent ?? item.Target),
+        newText: asString(item.new_string ?? item.newText ?? item.ReplacementContent ?? item.Replacement),
       }))
       .filter((pair) => pair.oldText || pair.newText)
     const built = synthesizePairPatch(path, 'M', pairs)
     return [{ path, status: 'M', ...built }]
   }
 
-  const oldText = asString(args?.old_string ?? args?.old_str ?? args?.Target)
-  const newText = asString(args?.new_string ?? args?.new_str ?? args?.Replacement)
+  const oldText = asString(args?.old_string ?? args?.old_str ?? args?.TargetContent ?? args?.Target)
+  const newText = asString(args?.new_string ?? args?.new_str ?? args?.ReplacementContent ?? args?.Replacement)
   if (oldText || newText) {
     const built = synthesizePairPatch(path, 'M', [{ oldText, newText }])
     return [{ path, status: 'M', ...built }]
@@ -360,7 +364,12 @@ export function deriveTurnChangesFromToolCalls(toolCalls: readonly ToolCallRecor
         patches.push(latest)
       } else {
         const mergedBody = entry.patches
-          .map((patch, idx) => (idx === 0 ? patch : patch.split('\n').filter((line) => !line.startsWith('diff --git ') && !line.startsWith('--- ') && !line.startsWith('+++ ')).join('\n')))
+          .map((patch, idx) => {
+            if (idx === 0) return patch
+            const lines = patch.split('\n')
+            const firstHunk = lines.findIndex((line) => line.startsWith('@@'))
+            return (firstHunk >= 0 ? lines.slice(firstHunk) : lines).join('\n')
+          })
           .filter(Boolean)
           .join('\n')
         patches.push(mergedBody)

@@ -92,39 +92,41 @@ export function parseDiff(patch: string): DiffFile[] {
     }
     const file = currentFile
 
-    if (line.startsWith('new file mode')) {
-      file.isNew = true
-      continue
-    }
-    if (line.startsWith('deleted file mode')) {
-      file.isDeleted = true
-      continue
-    }
-    if (line.startsWith('rename from ')) {
-      file.oldPath = stripGitPathPrefix(line.slice('rename from '.length))
-      file.isRenamed = true
-      continue
-    }
-    if (line.startsWith('rename to ')) {
-      file.newPath = stripGitPathPrefix(line.slice('rename to '.length))
-      file.isRenamed = true
-      continue
-    }
-    if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) {
-      file.isBinary = true
-      continue
-    }
-    if (line.startsWith('--- ')) {
-      const path = pathFromMarkerLine(line)
-      file.oldPath = path === '/dev/null' ? '' : path
-      if (path === '/dev/null') file.isNew = true
-      continue
-    }
-    if (line.startsWith('+++ ')) {
-      const path = pathFromMarkerLine(line)
-      file.newPath = path === '/dev/null' ? '' : path
-      if (path === '/dev/null') file.isDeleted = true
-      continue
+    if (!currentHunk) {
+      if (line.startsWith('new file mode')) {
+        file.isNew = true
+        continue
+      }
+      if (line.startsWith('deleted file mode')) {
+        file.isDeleted = true
+        continue
+      }
+      if (line.startsWith('rename from ')) {
+        file.oldPath = stripGitPathPrefix(line.slice('rename from '.length))
+        file.isRenamed = true
+        continue
+      }
+      if (line.startsWith('rename to ')) {
+        file.newPath = stripGitPathPrefix(line.slice('rename to '.length))
+        file.isRenamed = true
+        continue
+      }
+      if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) {
+        file.isBinary = true
+        continue
+      }
+      if (line.startsWith('--- ')) {
+        const path = pathFromMarkerLine(line)
+        file.oldPath = path === '/dev/null' ? '' : path
+        if (path === '/dev/null') file.isNew = true
+        continue
+      }
+      if (line.startsWith('+++ ')) {
+        const path = pathFromMarkerLine(line)
+        file.newPath = path === '/dev/null' ? '' : path
+        if (path === '/dev/null') file.isDeleted = true
+        continue
+      }
     }
     if (line.startsWith('@@')) {
       currentHunk = { header: line, lines: [] }

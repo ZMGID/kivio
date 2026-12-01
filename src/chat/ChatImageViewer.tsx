@@ -1,5 +1,5 @@
 import { notifyError } from '../components/appNoticeStore'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { save } from '@tauri-apps/plugin-dialog'
 import { ArrowLeft, Check, Clipboard, Download, Minus, Plus, RotateCcw } from 'lucide-react'
@@ -44,6 +44,10 @@ export function ChatImageViewer({
   const [original, setOriginal] = useState<{ key: string; src: string | null; failed: boolean } | null>(null)
   const [retryOriginal, setRetryOriginal] = useState(0)
   const [copied, setCopied] = useState(false)
+  const copiedTimerRef = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current)
+  }, [])
   const title = item.name || item.alt || t.chatImageAttachment
   const imageKey = `${item.conversationId ?? ''}\u0000${item.path ?? ''}\u0000${item.src.length}:${item.src.slice(-64)}`
   const fullSrc = original?.key === imageKey ? original.src : null
@@ -54,25 +58,37 @@ export function ChatImageViewer({
 
   const handleCopy = async () => {
     if (!base64) return
-    const result = await api.lensCopyImageToClipboard(base64)
-    if (!result.success) {
-      void notifyError(t.chatImageCopyFailed.replace('{error}', () => result.error ?? t.chatUnknownError))
-      return
+    try {
+      const result = await api.lensCopyImageToClipboard(base64)
+      if (!result.success) {
+        void notifyError(t.chatImageCopyFailed.replace('{error}', () => result.error ?? t.chatUnknownError))
+        return
+      }
+      setCopied(true)
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null
+        setCopied(false)
+      }, 1200)
+    } catch (error) {
+      void notifyError(t.chatImageCopyFailed.replace('{error}', () => String(error)))
     }
-    setCopied(true)
-    window.setTimeout(() => setCopied(false), 1200)
   }
 
   const handleSave = async () => {
     if (!base64) return
-    const ext = imageExtension(activeSrc, item.name)
-    const path = await save({
-      defaultPath: item.name || `image.${ext}`,
-      filters: [{ name: 'Image', extensions: [ext] }],
-    })
-    if (!path) return
-    const result = await api.lensSaveAnnotatedPng(base64, path)
-    if (!result.success) void notifyError(t.chatImageSaveFailed.replace('{error}', () => result.error ?? t.chatUnknownError))
+    try {
+      const ext = imageExtension(activeSrc, item.name)
+      const path = await save({
+        defaultPath: item.name || `image.${ext}`,
+        filters: [{ name: 'Image', extensions: [ext] }],
+      })
+      if (!path) return
+      const result = await api.lensSaveAnnotatedPng(base64, path)
+      if (!result.success) void notifyError(t.chatImageSaveFailed.replace('{error}', () => result.error ?? t.chatUnknownError))
+    } catch (error) {
+      void notifyError(t.chatImageSaveFailed.replace('{error}', () => String(error)))
+    }
   }
 
   useEffect(() => {

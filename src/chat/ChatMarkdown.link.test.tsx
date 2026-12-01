@@ -93,6 +93,22 @@ describe('ChatMarkdown 链接点击', () => {
     expect(openExternal).not.toHaveBeenCalled()
   })
 
+  it('拦截 javascript:/data:/未知协议，不写入危险 href 也不回落给 openLocalFile', () => {
+    for (const bad of ['javascript:alert(1)', 'data:text/plain,hello', 'smb://host/share/file.txt']) {
+      openLocalFile.mockClear()
+      openExternal.mockClear()
+      const { container, unmount } = render(<ChatMarkdown content={`[bad](${bad})`} />)
+      const anchor = container.querySelector('a')
+      if (anchor) {
+        expect(anchor.getAttribute('href')).toBeNull()
+        fireEvent.click(anchor)
+      }
+      expect(openLocalFile).not.toHaveBeenCalled()
+      expect(openExternal).not.toHaveBeenCalled()
+      unmount()
+    }
+  })
+
   it('重开相同表格复用已清洗的解析结果，文件仍由当前对话打开', () => {
     const table = '| **文件** | 备注 |\n| --- | --- |\n| [记录](notes/session.md) | <script>unsafe()</script>已确认 [1] |\n| [附件](artifact:art_report) | 已交付 |'
     const parser = vi.spyOn(Object.getPrototypeOf(unified) as typeof unified, 'parse')

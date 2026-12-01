@@ -208,16 +208,23 @@ fn run_with_timeout(
         .map_err(|e| format!("{label} 执行失败：{e}"))?;
     // stdout/stderr 各起一个读取线程：大 diff 会写满 pipe buffer 阻塞子进程，
     // 若等 wait 之后再读会死锁。
+    const MAX_CAPTURE_BYTES: u64 = 8 * 1024 * 1024;
     let mut stdout_pipe = child.stdout.take().expect("stdout piped");
     let mut stderr_pipe = child.stderr.take().expect("stderr piped");
     let stdout_reader = thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
+        let _ = (&mut stdout_pipe)
+            .take(MAX_CAPTURE_BYTES)
+            .read_to_end(&mut buf);
+        let _ = std::io::copy(&mut stdout_pipe, &mut std::io::sink());
         buf
     });
     let stderr_reader = thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
+        let _ = (&mut stderr_pipe)
+            .take(MAX_CAPTURE_BYTES)
+            .read_to_end(&mut buf);
+        let _ = std::io::copy(&mut stderr_pipe, &mut std::io::sink());
         buf
     });
     let pid = child.id();
@@ -734,8 +741,8 @@ pub async fn dock_git_diff(
 
 fn validate_commit(repo_root: &str, value: &str) -> Result<String, String> {
     let commit = value.trim();
-    if commit.is_empty() {
-        return Err("提交引用不能为空。".to_string());
+    if commit.is_empty() || commit.starts_with('-') {
+        return Err("提交引用不合法。".to_string());
     }
     git_success(
         repo_root,
@@ -743,6 +750,7 @@ fn validate_commit(repo_root: &str, value: &str) -> Result<String, String> {
             "rev-parse",
             "--verify",
             "--quiet",
+            "--end-of-options",
             &format!("{commit}^{{commit}}"),
         ],
     )?;
@@ -1677,15 +1685,25 @@ fn git_create_branch_sync(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| {
+            if value.starts_with('-') {
+                return Err("起始引用不合法。".to_string());
+            }
             git_success(
                 &state.repo_root,
-                &["rev-parse", "--verify", "--quiet", value],
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--end-of-options",
+                    &format!("{value}^{{commit}}"),
+                ],
             )
             .map(|_| value.to_string())
         })
         .transpose()?;
     let mut args = vec!["switch", "-c", branch.as_str()];
     if let Some(start_point) = start_point.as_deref() {
+        args.push("--end-of-options");
         args.push(start_point);
     }
     operation_response(
@@ -1792,32 +1810,14 @@ fn git_diff_stat_for_state(state: &GitRepoState) -> Result<GitDiffStatResponse, 
     // 有 HEAD：`diff HEAD` 同时覆盖 staged 与 unstaged；unborn HEAD 时 tracked 改动
     // 只可能是已暂存的新文件，`diff --cached` 自动与空树比较。
     let numstat_args: &[&str] = if ref_exists(repo, "HEAD") {
-        &["diff", "--numstat", "HEAD", "--"]
+        &["diff", "--numstat", "-z", "HEAD", "--"]
     } else {
-        &["diff", "--numstat", "--cached", "--"]
+        &["diff", "--numstat", "-z", "--cached", "--"]
     };
     let output = git_success(repo, numstat_args)?;
-    let mut files: Vec<GitDiffStatFile> = Vec::new();
-    let mut additions = 0usize;
-    let mut deletions = 0usize;
-    for line in output.stdout.lines() {
-        let mut cols = line.split('\t');
-        let (Some(adds), Some(dels), Some(path)) = (cols.next(), cols.next(), cols.next()) else {
-            continue;
-        };
-        // 二进制行是 "-\t-"，numstat 不计入行数但算一个改动文件。
-        let (file_adds, file_dels) = match (adds.parse::<usize>(), dels.parse::<usize>()) {
-            (Ok(a), Ok(d)) => (a, d),
-            _ => (0, 0),
-        };
-        additions += file_adds;
-        deletions += file_dels;
-        files.push(GitDiffStatFile {
-            path: path.to_string(),
-            additions: file_adds,
-            deletions: file_dels,
-        });
-    }
+    let (mut files, _) = parse_commit_numstat(&output.stdout);
+    let mut additions: usize = files.iter().map(|f| f.additions).sum();
+    let deletions: usize = files.iter().map(|f| f.deletions).sum();
     for entry in state.entries.iter().filter(|entry| entry.untracked) {
         let file_adds = match build_untracked_file_patch(repo, &entry.path) {
             Ok(Some(patch)) => patch

@@ -161,6 +161,30 @@ rename to new-name.ts
       [3, 4],
     ])
   })
+
+  it('does not treat "--- " or "+++ " hunk body lines as file headers', () => {
+    const patch = `diff --git a/doc.md b/doc.md
+--- a/doc.md
++++ b/doc.md
+@@ -1,3 +1,3 @@
+ title
+--- removed markdown separator
++++ added plus comment
+ footer
+`
+    const files = parseDiff(patch)
+    expect(files).toHaveLength(1)
+    expect(files[0].oldPath).toBe('doc.md')
+    expect(files[0].newPath).toBe('doc.md')
+    expect(files[0].isNew).toBe(false)
+    expect(files[0].isDeleted).toBe(false)
+    expect(files[0].hunks[0].lines).toEqual([
+      { type: 'context', content: 'title', oldNo: 1, newNo: 1 },
+      { type: 'del', content: '-- removed markdown separator', oldNo: 2 },
+      { type: 'add', content: '++ added plus comment', newNo: 2 },
+      { type: 'context', content: 'footer', oldNo: 3, newNo: 3 },
+    ])
+  })
 })
 
 describe('intralineRanges', () => {

@@ -1,5 +1,6 @@
 import { ErrorNotice } from '../components/AppNotice'
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -1132,7 +1133,7 @@ const TRACK = 'bg-[color-mix(in_srgb,var(--text)_7%,transparent)]'
 const SWATCH = 'h-[7px] w-[7px] shrink-0 rounded-full'
 
 /** 顶部四卡 KPI 概览：消除空白左栏，在零数据与多数据下都均衡可读。 */
-function KpiStrip({
+const KpiStrip = memo(function KpiStrip({
   stats,
   summary,
   metric,
@@ -1252,7 +1253,7 @@ function KpiStrip({
       </div>
     </section>
   )
-}
+})
 
 /** 来源分布卡片：份额条 + 可点击筛选的来源列表，悬停联动趋势图高亮。 */
 function SourceShareCard({
@@ -1391,7 +1392,7 @@ function SourceShareCard({
   )
 }
 
-function TokenCompositionCard({ totals, lang }: { totals: TokenTotals | undefined; lang: string }) {
+const TokenCompositionCard = memo(function TokenCompositionCard({ totals, lang }: { totals: TokenTotals | undefined; lang: string }) {
   const zh = lang === 'zh'
   const isDark = useDocumentDark()
   const [hoverPart, setHoverPart] = useState<string | null>(null)
@@ -1464,7 +1465,7 @@ function TokenCompositionCard({ totals, lang }: { totals: TokenTotals | undefine
       </div>
     </section>
   )
-}
+})
 
 function EmptyRows({ children, action }: { children: ReactNode; action?: ReactNode }) {
   return (
@@ -1565,7 +1566,14 @@ function GroupTable({
             return (
               <tr
                 key={row.id}
+                tabIndex={0}
                 onClick={() => onSelectRow(filterKey)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    onSelectRow(filterKey)
+                  }
+                }}
                 title={active ? (zh ? '点击取消筛选' : 'Click to clear filter') : (zh ? `点击按 ${row.label} 筛选` : `Click to filter by ${row.label}`)}
                 className={`usage-row--clickable ${active ? 'usage-row--active' : ''}`}
                 data-tauri-drag-region="false"
@@ -1614,7 +1622,7 @@ function GroupTable({
   )
 }
 
-function LogsTable({ logs, lang, emptyAction }: { logs: UsageRecord[]; lang: string; emptyAction?: ReactNode }) {
+const LogsTable = memo(function LogsTable({ logs, lang, emptyAction }: { logs: UsageRecord[]; lang: string; emptyAction?: ReactNode }) {
   const zh = lang === 'zh'
   if (logs.length === 0) return <EmptyRows action={emptyAction}>{zh ? '暂无请求日志' : 'No request logs'}</EmptyRows>
   return (
@@ -1694,7 +1702,7 @@ function LogsTable({ logs, lang, emptyAction }: { logs: UsageRecord[]; lang: str
       </div>
     </div>
   )
-}
+})
 
 export function UsageStatsPanel({ lang, view, providers, providerIcons }: UsageStatsPanelProps) {
   const [range, setRange] = useState<UsageRange>('1d')
