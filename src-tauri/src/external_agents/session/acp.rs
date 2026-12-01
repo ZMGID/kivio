@@ -40,6 +40,8 @@ pub struct AcpModelsProbe {
     /// CLI 在 `configOptions` 里自报的推理档位选项（如 kimi 的 `thinking`：low/high/max）。
     /// 空 = 该 CLI 不暴露档位，前端退回 `def.reasoning_options` 静态表。
     pub reasoning_options: Vec<RuntimeModelOption>,
+    /// 按模型自报的推理档位（如 grok 的 `availableModels[]._meta.reasoningEfforts`）。
+    pub reasoning_by_model: HashMap<String, Vec<RuntimeModelOption>>,
 }
 
 /// Handshake timeouts (缺陷 4 / R3): Paseo uses 60s; desktop starts at 30s. `initialize` and
@@ -620,6 +622,34 @@ fn is_boolean_toggle_efforts(options: &[RuntimeModelOption]) -> bool {
     })
 }
 
+fn standard_effort_rank(id: &str) -> Option<u8> {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(0),
+        "off" => Some(1),
+        "minimal" => Some(2),
+        "low" => Some(3),
+        "medium" => Some(4),
+        "high" => Some(5),
+        "xhigh" => Some(6),
+        "max" => Some(7),
+        "ultra" => Some(8),
+        "ultracode" => Some(9),
+        _ => None,
+    }
+}
+
+/// 滑杆从左到右表示思考强度由低到高。部分 ACP CLI（如 grok）按降序上报
+/// `[xhigh, high, medium, low]`；当所有档位都是标准档名时按升序排列，自定义档位保留原序。
+fn sort_acp_reasoning_options(options: &mut [RuntimeModelOption]) {
+    if options.len() > 1
+        && options
+            .iter()
+            .all(|option| standard_effort_rank(&option.id).is_some())
+    {
+        options.sort_by_key(|option| standard_effort_rank(&option.id).unwrap_or(u8::MAX));
+    }
+}
+
 fn extract_acp_reasoning(value: &Value) -> (Vec<RuntimeModelOption>, Option<String>) {
     let Some(config_options) = value.get("configOptions").and_then(|v| v.as_array()) else {
         return (Vec::new(), None);
@@ -687,6 +717,7 @@ fn extract_acp_reasoning(value: &Value) -> (Vec<RuntimeModelOption>, Option<Stri
         if is_boolean_toggle_efforts(&out) {
             continue;
         }
+        sort_acp_reasoning_options(&mut out);
         // 多档优先；同档数取先出现的。
         let take = match &best {
             None => true,
@@ -697,6 +728,71 @@ fn extract_acp_reasoning(value: &Value) -> (Vec<RuntimeModelOption>, Option<Stri
         }
     }
     best.unwrap_or((Vec::new(), None))
+}
+
+fn extract_acp_reasoning_by_model(
+    value: &Value,
+    target: &mut HashMap<String, Vec<RuntimeModelOption>>,
+) {
+    let available = value
+        .get("models")
+        .and_then(|m| m.get("availableModels"))
+        .or_else(|| value.get("availableModels"))
+        .and_then(Value::as_array);
+    let Some(available) = available else {
+        return;
+    };
+    for model in available {
+        let Some(model_id) = model
+            .get("modelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+        else {
+            continue;
+        };
+        let Some(efforts) = model
+            .get("_meta")
+            .and_then(|m| m.get("reasoningEfforts"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for effort in efforts {
+            let Some(id) = effort
+                .get("id")
+                .or_else(|| effort.get("value"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            let label = effort
+                .get("label")
+                .or_else(|| effort.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id);
+            out.push(RuntimeModelOption {
+                capabilities: None,
+                id: id.to_string(),
+                label: label.to_string(),
+                context_window_tokens: None,
+            });
+        }
+        if out.is_empty() || is_boolean_toggle_efforts(&out) {
+            continue;
+        }
+        sort_acp_reasoning_options(&mut out);
+        target.insert(model_id.to_string(), out);
+    }
 }
 
 fn extract_acp_current(value: &Value) -> (Option<String>, Option<String>) {
@@ -772,6 +868,7 @@ pub async fn detect_acp_models(
     let mut catalog = AcpModelCatalog::default();
     let mut current_reasoning: Option<String> = None;
     let mut reasoning_options: Vec<RuntimeModelOption> = Vec::new();
+    let mut reasoning_by_model: HashMap<String, Vec<RuntimeModelOption>> = HashMap::new();
     let deadline = Duration::from_secs(timeout_secs);
 
     write_rpc(
@@ -817,6 +914,7 @@ pub async fn detect_acp_models(
         if value.get("method").and_then(Value::as_str) == Some("_x.ai/models/update") {
             if let Some(models) = value.get("params") {
                 catalog.merge_available_models(models);
+                extract_acp_reasoning_by_model(models, &mut reasoning_by_model);
             }
             continue;
         }
@@ -825,6 +923,7 @@ pub async fn detect_acp_models(
                 if let Some(update) = update.as_object() {
                     catalog.merge(update);
                 }
+                extract_acp_reasoning_by_model(update, &mut reasoning_by_model);
                 let (_, cr) = extract_acp_current(update);
                 current_reasoning = current_reasoning.or(cr);
             }
@@ -863,6 +962,7 @@ pub async fn detect_acp_models(
             if let Some(result) = result.as_object() {
                 catalog.merge(result);
             }
+            extract_acp_reasoning_by_model(result, &mut reasoning_by_model);
             let (_, cr) = extract_acp_current(result);
             current_reasoning = current_reasoning.or(cr);
             // configOptions 里的推理档位（kimi 的 `thinking`）——与 models._meta 那条
@@ -884,6 +984,7 @@ pub async fn detect_acp_models(
         current_model,
         current_reasoning,
         reasoning_options,
+        reasoning_by_model,
     })
 }
 
@@ -5510,6 +5611,78 @@ mod tests {
             "On-only 不应成为 effort 档位: {options:?}"
         );
         assert!(current.is_none(), "On 当前值也不该回填: {current:?}");
+    }
+
+    /// Grok 1.0.92 按降序上报 reasoning_effort（xhigh → high → medium → low），
+    /// 并且 grok-4.7 / grok-4.5 各自支持不同档位。探测必须升序排列并按模型记录。
+    #[test]
+    fn grok_descending_efforts_are_sorted_ascending_and_mapped_per_model() {
+        let result = json!({
+            "models": {
+                "currentModelId": "grok-4.7",
+                "availableModels": [
+                    {
+                        "modelId": "grok-4.7",
+                        "name": "Grok 4.7",
+                        "_meta": {
+                            "reasoningEfforts": [
+                                { "id": "xhigh", "label": "Extra High", "default": false },
+                                { "id": "high", "label": "High", "default": true },
+                                { "id": "medium", "label": "Medium", "default": false },
+                                { "id": "low", "label": "Low", "default": false }
+                            ]
+                        }
+                    },
+                    {
+                        "modelId": "grok-4.5",
+                        "name": "Grok 4.5",
+                        "_meta": {
+                            "reasoningEfforts": [
+                                { "id": "high", "label": "High", "default": true },
+                                { "id": "medium", "label": "Medium", "default": false },
+                                { "id": "low", "label": "Low", "default": false }
+                            ]
+                        }
+                    }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "reasoning_effort",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "xhigh", "name": "Extra High" },
+                        { "value": "high", "name": "High" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "low", "name": "Low" }
+                    ]
+                }
+            ]
+        });
+        let (options, current) = extract_acp_reasoning(&result);
+        assert_eq!(
+            options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(current.as_deref(), Some("high"));
+
+        let mut by_model = HashMap::new();
+        extract_acp_reasoning_by_model(&result, &mut by_model);
+        assert_eq!(
+            by_model["grok-4.7"]
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            by_model["grok-4.5"]
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high"]
+        );
     }
 
     #[test]

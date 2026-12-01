@@ -3499,6 +3499,12 @@ fn codex_model_capabilities(entry: &Value) -> crate::external_agents::types::Mod
                             .and_then(Value::as_str)
                             .unwrap_or(&id)
                             .to_string(),
+                        description: tier
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
                         id,
                     })
                 })
@@ -3514,11 +3520,12 @@ fn codex_model_capabilities(entry: &Value) -> crate::external_agents::types::Mod
                 .filter_map(Value::as_str)
                 .map(|id| ModelServiceTier {
                     id: id.into(),
-                    label: if id == "fast" {
-                        "Fast".into()
-                    } else {
-                        id.into()
+                    label: match id {
+                        "fast" => "Fast".into(),
+                        "ultrafast" => "Ultrafast".into(),
+                        _ => id.into(),
                     },
+                    description: None,
                 })
                 .collect()
         });
@@ -3821,9 +3828,12 @@ mod tests {
     fn model_catalog_preserves_input_and_service_capabilities() {
         let probe = super::parse_codex_model_list_result(&serde_json::json!({"data":[
           {"id":"row","model":"text-only","inputModalities":["text"],
-           "serviceTiers":[{"id":"priority","name":"Fast","description":"Higher speed"}],
+           "serviceTiers":[
+             {"id":"priority","name":"Fast","description":"2x speed, increased usage"},
+             {"id":"ultrafast","name":"Ultrafast","description":"The fastest available responses"}
+           ],
            "defaultServiceTier":"priority","isDefault":true},
-          {"model":"legacy","additionalSpeedTiers":["fast"]}
+          {"model":"legacy","additionalSpeedTiers":["fast","ultrafast"]}
         ]}))
         .unwrap();
         let models = serde_json::to_value(probe.models).unwrap();
@@ -3832,10 +3842,16 @@ mod tests {
             serde_json::json!(["text"])
         );
         assert_eq!(
-            models[1]["capabilities"]["serviceTiers"][0]["id"],
-            "priority"
+            models[1]["capabilities"]["serviceTiers"][0],
+            serde_json::json!({"id":"priority","label":"Fast","description":"2x speed, increased usage"})
+        );
+        assert_eq!(
+            models[1]["capabilities"]["serviceTiers"][1],
+            serde_json::json!({"id":"ultrafast","label":"Ultrafast","description":"The fastest available responses"})
         );
         assert_eq!(models[2]["capabilities"]["serviceTiers"][0]["id"], "fast");
+        assert_eq!(models[2]["capabilities"]["serviceTiers"][1]["id"], "ultrafast");
+        assert_eq!(models[2]["capabilities"]["serviceTiers"][1]["label"], "Ultrafast");
         assert_eq!(models[0]["capabilities"], models[1]["capabilities"]);
     }
 

@@ -1,7 +1,7 @@
 //! Grok CLI (xAI "Grok Build") external agent definition.
 //!
 //! Grok speaks the Agent Client Protocol over `grok agent stdio` (ACP handshake verified
-//! against v0.2.103–0.2.114; launch flags and MCP form elicitation re-checked on grok 1.0.34):
+//! against v0.2.103–0.2.114; launch flags, MCP elicitation, and models re-checked on grok 1.0.92):
 //! `initialize` → `session/new` (result carries `models.availableModels`) → `session/set_model`
 //! → `session/prompt`, with `agent_thought_chunk` / `agent_message_chunk` / `tool_call` /
 //! `tool_call_update` session updates and an async `available_commands_update` push — all
@@ -24,18 +24,21 @@ use super::super::types::{
 
 const FALLBACK_MODELS: &[(&str, &str)] = &[
     ("default", "Default"),
+    ("grok-4.7", "Grok 4.7"),
+    ("grok-4.7-build-fast", "Grok 4.7 Fast"),
     ("grok-4.6", "Grok 4.6"),
     ("grok-4.5", "Grok 4.5"),
 ];
 
-/// Grok reasoning-effort levels (`grok agent --reasoning-effort`). The CLI also accepts
-/// none/minimal/xhigh/max, but the models it ships advertise low/medium/high — keep the
-/// menu to what the server actually differentiates.
+/// Grok reasoning-effort levels (`grok agent --reasoning-effort`). Grok 4.6/4.7 advertise
+/// low/medium/high/xhigh (Grok 4.5 advertises low/medium/high; live ACP probe reports
+/// per-model levels).
 const REASONING: &[(&str, &str)] = &[
     ("default", "Default"),
     ("low", "Low"),
     ("medium", "Medium"),
     ("high", "High"),
+    ("xhigh", "Extra High"),
 ];
 
 pub fn build_grok_args(
@@ -215,6 +218,29 @@ mod tests {
             no_leader < stdio,
             "--no-leader 必须是 agent 的 option，不能落在 stdio 后面：{args:?}"
         );
+    }
+
+    #[test]
+    fn grok_fallback_defaults_to_grok_4_7_and_supports_xhigh() {
+        assert_eq!(FALLBACK_MODELS[0].0, "default");
+        assert_eq!(FALLBACK_MODELS[1], ("grok-4.7", "Grok 4.7"));
+        assert!(FALLBACK_MODELS
+            .iter()
+            .any(|(id, label)| *id == "grok-4.7-build-fast" && *label == "Grok 4.7 Fast"));
+        assert!(REASONING.iter().any(|(id, _)| *id == "xhigh"));
+        let args = build_grok_args(
+            &ctx(),
+            &RuntimeBuildOptions {
+                model: Some("grok-4.7".to_string()),
+                reasoning: Some("xhigh".to_string()),
+                sandbox: None,
+            },
+            None,
+        );
+        assert!(args.windows(2).any(|w| w == ["-m", "grok-4.7"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--reasoning-effort", "xhigh"]));
     }
 
     #[test]

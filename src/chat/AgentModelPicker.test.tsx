@@ -242,25 +242,125 @@ describe('AgentModelPicker · external CLI models and effort', () => {
     else expect(onExternalModelChange).not.toHaveBeenCalled()
   })
 
-  it('toggles the catalog fast tier without changing model or effort', async () => {
+  it('cycles single-tier and multi-tier speed modes (Standard → Fast → Ultrafast → Standard) via the bolt button', async () => {
     const onExternalModelChange = vi.fn()
-    detectModels.mockResolvedValue({ models: [{ id: 'gpt-test', label: 'Test model', capabilities: { serviceTiers: [{ id: 'priority', label: 'Fast' }] } }],
-      reasoningOptions: [], source: 'probed' })
-    const codex: AgentRuntimeConfig = { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-test', externalReasoning: 'high' }
+    detectModels.mockResolvedValue({
+      models: [
+        {
+          id: 'gpt-6.2-sol',
+          label: 'GPT-6.2-Sol',
+          capabilities: {
+            serviceTiers: [
+              { id: 'priority', label: 'Fast', description: '2x speed, increased usage' },
+              { id: 'ultrafast', label: 'Ultrafast', description: 'The fastest available responses' },
+            ],
+          },
+        },
+        {
+          id: 'gpt-6.2-astra',
+          label: 'GPT-6.2-Astra',
+          capabilities: {
+            serviceTiers: [{ id: 'priority', label: 'Fast', description: '2x speed, increased usage' }],
+          },
+        },
+      ],
+      reasoningOptions: [],
+      source: 'probed',
+    })
+    const codex: AgentRuntimeConfig = { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-6.2-sol', externalReasoning: 'high' }
     const view = renderPicker({ agentRuntime: codex, onExternalModelChange, conversationId: 'fast-catalog' })
-    await waitFor(() => expect(trigger()).toHaveTextContent('Test model'))
+    await waitFor(() => expect(trigger()).toHaveTextContent('GPT-6.2-Sol'))
     openPicker()
-    fireEvent.click(await screen.findByRole('button', { name: '快速模式' }))
-    expect(onExternalModelChange).toHaveBeenLastCalledWith('gpt-test', undefined, 'priority')
+    // 只有部分模型支持 Ultrafast 时，列表里标出轻双闪电提示。
+    const solButton = within(panel()).getByRole('button', { name: 'GPT-6.2-Sol' })
+    expect(solButton.querySelector('[data-icon="double-zap"]')).not.toBeNull()
+    const astraButton = within(panel()).getByRole('button', { name: 'GPT-6.2-Astra' })
+    expect(astraButton.querySelector('[data-icon="double-zap"]')).toBeNull()
+
+    const fastBtn = await within(panel()).findByRole('button', { name: '快速模式' })
+    expect(fastBtn).toHaveAttribute('aria-pressed', 'false')
+
+    // 第 1 下：切到 Fast（单闪电）
+    fireEvent.click(fastBtn)
+    expect(onExternalModelChange).toHaveBeenLastCalledWith('gpt-6.2-sol', undefined, 'priority')
     view.rerenderWith({ agentRuntime: { ...codex, externalServiceTier: 'priority' } })
-    expect(trigger()).toHaveAccessibleName(/快速模式/)
-    fireEvent.click(screen.getByRole('button', { name: '快速模式' }))
-    expect(onExternalModelChange).toHaveBeenLastCalledWith('gpt-test', undefined, null)
+    await waitFor(() => expect(trigger()).toHaveAccessibleName(/快速模式/))
+    expect(fastBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(fastBtn.querySelector('[data-icon="double-zap"]')).toBeNull()
+
+    // 第 2 下：切到 Ultrafast（双闪电）
+    fireEvent.click(fastBtn)
+    expect(onExternalModelChange).toHaveBeenLastCalledWith('gpt-6.2-sol', undefined, 'ultrafast')
+    view.rerenderWith({ agentRuntime: { ...codex, externalServiceTier: 'ultrafast' } })
+    await waitFor(() => expect(trigger()).toHaveAccessibleName(/快速模式 · Ultrafast/))
+    expect(fastBtn.querySelector('[data-icon="double-zap"]')).not.toBeNull()
+    expect(trigger().querySelector('[data-icon="double-zap"]')).not.toBeNull()
+
+    // 第 3 下：回到标准
+    fireEvent.click(fastBtn)
+    expect(onExternalModelChange).toHaveBeenLastCalledWith('gpt-6.2-sol', undefined, null)
+
     view.unmount()
     renderPicker({
-      agentRuntime: { ...codex, externalServiceTier: 'priority' }, conversationId: 'fast-catalog', readOnly: true,
+      agentRuntime: { ...codex, externalServiceTier: 'ultrafast' }, conversationId: 'fast-catalog', readOnly: true,
     })
-    expect(trigger()).toHaveAccessibleName(/Test model.*快速模式/)
+    expect(trigger()).toHaveAccessibleName(/GPT-6\.2[- ]Sol.*Ultrafast/)
+    expect(trigger().querySelector('[data-icon="double-zap"]')).not.toBeNull()
+  })
+
+  it('strips duplicate ACP model id suffixes in the list while keeping search bar clean and resetting search across agents', async () => {
+    detectAgents.mockResolvedValue([
+      { id: 'grok', name: 'Grok CLI', version: 'grok 1.0.92 (abc)', available: true, models: [] },
+      { id: 'codex', name: 'Codex CLI', version: 'codex-cli 0.171.0', available: true, models: [] },
+    ])
+    detectModels.mockImplementation((agentId: unknown) => {
+      if (agentId === 'grok') {
+        return Promise.resolve({
+          models: [
+            { id: 'grok-4.7', label: 'Grok 4.7 (grok-4.7)' },
+            { id: 'grok-4.7-build-fast', label: 'Grok 4.7 Fast (grok-4.7-build-fast)' },
+          ],
+          reasoningOptions: [
+            { id: 'low', label: 'Low' },
+            { id: 'medium', label: 'Medium' },
+            { id: 'high', label: 'High' },
+            { id: 'xhigh', label: 'Extra High' },
+          ],
+          currentModel: 'grok-4.7',
+          currentReasoning: 'high',
+          source: 'probed',
+        })
+      }
+      return Promise.resolve({
+        models: [{ id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol' }],
+        reasoningOptions: [],
+        source: 'probed',
+      })
+    })
+    const view = renderPicker({
+      agentRuntime: { kind: 'external', externalAgentId: 'grok', externalModel: 'grok-4.7', externalReasoning: 'high' },
+    })
+    await waitFor(() => expect(trigger()).toHaveTextContent('Grok 4.7'))
+    openPicker()
+    // 搜索框上方不再额外显示代理标题栏。
+    expect(within(panel()).queryByText('Grok CLI')).not.toBeInTheDocument()
+    expect(within(panel()).getByRole('button', { name: 'Grok 4.7' })).toHaveAttribute('title', 'grok-4.7')
+    expect(within(panel()).getByRole('button', { name: 'Grok 4.7 Fast' })).toHaveAttribute('title', 'grok-4.7-build-fast')
+
+    const search = within(panel()).getByRole('textbox')
+    fireEvent.change(search, { target: { value: 'fast' } })
+    expect(within(panel()).queryByRole('button', { name: 'Grok 4.7' })).not.toBeInTheDocument()
+    fireEvent.click(within(panel()).getByRole('button', { name: '清空搜索' }))
+    expect(search).toHaveValue('')
+    expect(within(panel()).getByRole('button', { name: 'Grok 4.7' })).toBeInTheDocument()
+
+    // 切到其他代理时清空残留搜索词。
+    fireEvent.change(search, { target: { value: 'grok' } })
+    view.rerenderWith({
+      agentRuntime: { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-6.2-sol', externalReasoning: null },
+    })
+    await waitFor(() => expect(within(panel()).getByRole('button', { name: 'GPT-6.2-Sol' })).toBeInTheDocument())
+    expect(within(panel()).getByRole('textbox')).toHaveValue('')
   })
 
   it('Antigravity 保留档位名称，清除旧覆盖，切换变体时不携带 effort', async () => {

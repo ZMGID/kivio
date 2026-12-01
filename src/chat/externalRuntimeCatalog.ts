@@ -3,7 +3,7 @@ import { chatApi, type DetectedExternalAgent } from './api'
 import { useT } from '../components/i18n'
 import { modelIncludesEffort, type ExternalModelChange } from './externalModelEffort'
 import type { AgentRuntimeConfig } from './types'
-import type { ExternalAgentModels } from '../api/externalCliSettings'
+import type { ExternalAgentModels, ExternalModelServiceTier } from '../api/externalCliSettings'
 import { concreteCliModelId } from '../api/cliModelId'
 import { matchModelExact } from '../data/modelMatching'
 
@@ -87,6 +87,24 @@ export function useExternalAgents(conversationId?: string | null, enabled = true
   return { agents, availableAgents, status, retry: () => setRefresh(count => count + 1) }
 }
 
+export function formatServiceTierLabel(id: string, label?: string | null): string {
+  const trimmed = label?.trim()
+  if (trimmed) return trimmed
+  switch (id.trim().toLowerCase()) {
+    case 'priority':
+    case 'fast':
+      return 'Fast'
+    case 'ultrafast':
+      return 'Ultrafast'
+    default:
+      return id
+  }
+}
+
+export function isUltrafastTier(id: string | null | undefined): boolean {
+  return !!id && id.trim().toLowerCase().includes('ultra')
+}
+
 export interface ExternalModelCatalog {
   models: ExternalModel[]
   loading: boolean
@@ -101,7 +119,11 @@ export interface ExternalModelCatalog {
   /** 实际生效的档位：显式选择优先，否则是 CLI 当前配置；都没有为 null（Auto）。 */
   reasoningDisplayId: string | null
   reasoningLabel: string | null
-  fastTier: { id: string; label: string } | undefined
+  /** 当前模型可用的全部非默认速度档（如 Fast / Ultrafast）。 */
+  serviceTiers: ExternalModelServiceTier[]
+  /** 当前激活的速度档；null = 标准速度。 */
+  activeServiceTier: ExternalModelServiceTier | null
+  fastTier: ExternalModelServiceTier | undefined
   fastOn: boolean
   reload: (force?: boolean) => void
   /** 打开选择器时用：仅在已有真实探测结果时后台刷新。 */
@@ -109,6 +131,10 @@ export interface ExternalModelCatalog {
   selectModel: (model: ExternalModel) => void
   /** null = 交回 CLI 默认。 */
   selectReasoning: (id: string | null) => void
+  /** null = 切回标准速度。 */
+  selectServiceTier: (id: string | null) => void
+  /** 在 标准 → Fast → Ultrafast → 标准 之间循环切换（单档时在 标准 ↔ Fast 之间切换）。 */
+  cycleServiceTier: () => void
   toggleFast: () => void
 }
 
@@ -239,8 +265,24 @@ export function useExternalModelCatalog({
     return reasoningOptions
   }, [activeModelId, effortInModel, reasoningByModel, reasoningOptions])
 
-  const fastTier = (selectedModel?.capabilities?.serviceTiers ?? []).find(tier => tier.id !== 'default')
-  const fastOn = !!fastTier && agentRuntime.externalServiceTier === fastTier.id
+  const serviceTiers = useMemo(() => {
+    const raw = selectedModel?.capabilities?.serviceTiers ?? []
+    const seen = new Set<string>()
+    const out: ExternalModelServiceTier[] = []
+    for (const tier of raw) {
+      if (!tier.id || tier.id === 'default' || seen.has(tier.id)) continue
+      seen.add(tier.id)
+      out.push(tier)
+    }
+    return out
+  }, [selectedModel])
+  const explicitServiceTier = agentRuntime.externalServiceTier && agentRuntime.externalServiceTier !== 'default'
+    ? agentRuntime.externalServiceTier
+    : null
+  const matchedServiceTier = explicitServiceTier
+    ? serviceTiers.find(tier => tier.id === explicitServiceTier) ?? null
+    : null
+  const fastTier = serviceTiers[0]
 
   const reasoningValue = agentRuntime.externalReasoning
   const explicitReasoning = reasoningValue && reasoningValue.toLowerCase() !== 'default' ? reasoningValue : null
@@ -248,6 +290,13 @@ export function useExternalModelCatalog({
   const effortOption = activeReasoningOptions.find((option) => option.id === effortId)
   const reasoningDisplayId = effortId !== 'default' ? effortOption?.id ?? null : null
   const resolved = source === 'probed' && !!result && !result.refreshing
+  const activeServiceTier = useMemo<ExternalModelServiceTier | null>(() => (
+    matchedServiceTier
+      ?? (!resolved && explicitServiceTier
+        ? { id: explicitServiceTier, label: formatServiceTierLabel(explicitServiceTier) }
+        : null)
+  ), [explicitServiceTier, matchedServiceTier, resolved])
+  const fastOn = activeServiceTier !== null
   const pendingEffort = !resolved && explicitReasoning && !effortInModel
     && (!isAcpSwitchId(explicitReasoning) || (agentId === 'dsh' && explicitReasoning === 'off'))
   const effortLabel = effortOption
@@ -290,11 +339,26 @@ export function useExternalModelCatalog({
     onModelChange(agentRuntime.externalModel ?? 'default', id)
   }, [agentRuntime.externalModel, onModelChange])
 
+  const selectServiceTier = useCallback((id: string | null) => {
+    const next = id && id !== 'default' ? id : null
+    if (next === (agentRuntime.externalServiceTier ?? null)) return
+    modelSelectionRef.current++
+    onModelChange(agentRuntime.externalModel ?? 'default', undefined, next)
+  }, [agentRuntime.externalModel, agentRuntime.externalServiceTier, onModelChange])
+
+  const cycleServiceTier = useCallback(() => {
+    if (serviceTiers.length === 0) return
+    const currentIndex = activeServiceTier
+      ? serviceTiers.findIndex((tier) => tier.id === activeServiceTier.id)
+      : -1
+    const nextTier = currentIndex + 1 < serviceTiers.length ? serviceTiers[currentIndex + 1] : null
+    selectServiceTier(nextTier ? nextTier.id : null)
+  }, [activeServiceTier, selectServiceTier, serviceTiers])
+
   const toggleFast = useCallback(() => {
     if (!fastTier) return
-    modelSelectionRef.current++
-    onModelChange(agentRuntime.externalModel ?? 'default', undefined, fastOn ? null : fastTier.id)
-  }, [agentRuntime.externalModel, fastOn, fastTier, onModelChange])
+    selectServiceTier(fastOn ? null : fastTier.id)
+  }, [fastOn, fastTier, selectServiceTier])
 
   return {
     models,
@@ -307,12 +371,16 @@ export function useExternalModelCatalog({
     reasoningOptions: activeReasoningOptions,
     reasoningDisplayId,
     reasoningLabel,
+    serviceTiers,
+    activeServiceTier,
     fastTier,
     fastOn,
     reload: loadModels,
     refreshOnOpen,
     selectModel,
     selectReasoning,
+    selectServiceTier,
+    cycleServiceTier,
     toggleFast,
   }
 }

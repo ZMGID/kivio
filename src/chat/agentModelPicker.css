@@ -1,5 +1,5 @@
 /* 顶栏「代理 · 模型 · 思考强度」合一选择器。
-   外壳沿用 .kv-menu 的表面、边框、圆角与阴影；这里只管布局与左栏代理项。 */
+   外壳沿用 .kv-menu 的表面、边框、圆角与阴影；这里只管布局、左栏代理项与底部滑杆。 */
 
 .kv-agent-picker {
   position: relative;
@@ -55,6 +55,12 @@
   color: var(--text-faint);
 }
 
+/* 速度图标（单闪电 = Fast，双闪电 = Ultrafast）。 */
+.kv-agent-picker__speed-icon {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
 /* 外壳用 .kv-menu 的表面、边框、圆角与阴影；内边距归各区自己管，
    这样左栏分隔线、搜索与底栏分隔线都能通到边。 */
 .kv-menu.kv-agent-picker__popover {
@@ -68,28 +74,29 @@
 /* 左栏：代理图标列 */
 .kv-agent-picker__rail {
   display: flex;
-  width: 52px;
+  width: 54px;
   flex-shrink: 0;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-height: 0;
   overflow-y: auto;
   padding: 10px 0;
   border-right: 1px solid var(--theme-surface-border);
-  background: color-mix(in srgb, var(--text) 2%, transparent);
+  background: color-mix(in srgb, var(--text) 2.2%, transparent);
 }
 
 .kv-agent-picker__agent {
+  position: relative;
   appearance: none;
   display: grid;
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   flex-shrink: 0;
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: 9px;
   background: transparent;
   cursor: default;
   outline: none;
@@ -103,7 +110,7 @@
   place-items: center;
 }
 
-.kv-agent-picker__agent:hover:not(:disabled),
+.kv-agent-picker__agent:hover:not(:disabled):not(.is-active),
 .kv-agent-picker__agent:focus-visible {
   background: color-mix(in srgb, var(--text) 6%, transparent);
 }
@@ -112,16 +119,31 @@ html[data-focus-source="keyboard"] .kv-agent-picker__agent:focus-visible {
   box-shadow: 0 0 0 2px var(--kv-focus-ring);
 }
 
-/* 当前代理：抬升成一枚小卡片（与分段控件的选中片段同一语言），不跟模型行的悬停灰混淆。 */
+/* 当前代理：抬升小卡片 + 左侧细强调色指示条，明暗主题一眼识别。 */
 .kv-agent-picker__agent.is-active {
   background: var(--theme-surface);
   box-shadow:
     0 0 0 1px var(--theme-surface-border-strong),
-    0 1px 2px rgba(0, 0, 0, 0.06);
+    0 1px 3px rgba(0, 0, 0, 0.07);
+}
+
+.kv-agent-picker__agent.is-active::before {
+  content: '';
+  position: absolute;
+  left: -10px;
+  top: 50%;
+  width: 3px;
+  height: 16px;
+  border-radius: 0 999px 999px 0;
+  background: var(--accent);
+  transform: translateY(-50%);
 }
 
 .dark .kv-agent-picker__agent.is-active {
   background: var(--theme-surface-active);
+  box-shadow:
+    0 0 0 1px var(--theme-surface-border-strong),
+    0 1px 4px rgba(0, 0, 0, 0.32);
 }
 
 .kv-agent-picker__agent:disabled .kv-agent-picker__agent-icon {
@@ -134,7 +156,7 @@ html[data-focus-source="keyboard"] .kv-agent-picker__agent:focus-visible {
 }
 
 .kv-agent-picker__rail-sep {
-  width: 20px;
+  width: 22px;
   height: 1px;
   flex-shrink: 0;
   margin: 4px 0;
@@ -163,20 +185,30 @@ html[data-focus-source="keyboard"] .kv-agent-picker__agent:focus-visible {
   color: var(--text-muted);
 }
 
-/* 底部思考强度：一行 —— 档位名 / 吸附滑杆 / 恢复默认 / 快速模式。 */
+/* 列表行尾的 Ultrafast 轻提示图标（仅少数模型支持时显示）。 */
+.kv-agent-picker__row-ultra {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--text-faint);
+  opacity: 0.72;
+}
+
+/* 底部思考强度：一行 —— 档位名 / 吸附滑杆 / 速度图标。 */
 .kv-agent-picker__effort {
   display: flex;
   flex-shrink: 0;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   margin: 4px -4px -4px;
-  padding: 14px 12px 14px 16px;
+  padding: 12px 12px 12px 14px;
   border-top: 1px solid var(--theme-surface-border);
 }
 
-/* 定宽：Off / Medium / XHigh 切换时轨道不左右跳；超长的 CLI 档位名省略，悬停看全。 */
+/* 定宽：Off / Medium / Extra High / Ultracode 切换时轨道不左右跳。 */
 .kv-effort__value {
-  width: 52px;
+  width: 60px;
   flex-shrink: 0;
   overflow: hidden;
   text-overflow: ellipsis;

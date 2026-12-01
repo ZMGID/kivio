@@ -106,19 +106,21 @@ export function useBuiltinModelCatalog(currentProviderId: string, currentModel: 
 }
 
 /**
- * 菜单里的模型行：外层管悬停洗色，里层按钮管尺寸。内置与外部 CLI 列表共用。
- * 选中项不铺底色，只用字重与行尾对勾表达，避免和悬停的灰条混在一起。
+ * 菜单里的模型行：外层管悬停与选中洗色，里层按钮管尺寸。内置与外部 CLI 列表共用。
  * `enterTarget`：搜索时回车会选中的那一行，预先铺上悬停色作提示。
  */
-export function modelRowClass(enterTarget = false): string {
+export function modelRowClass(enterTarget = false, selected = false): string {
   // 类名写全：Tailwind 只识别源码里完整出现的字符串，不能拼接。
+  if (selected && !enterTarget) {
+    return 'group flex w-full items-center rounded-lg pr-1 transition-colors bg-[color-mix(in_srgb,var(--accent)_8%,transparent)] hover:bg-[color-mix(in_srgb,var(--accent)_11%,transparent)] has-[:focus-visible]:bg-[color-mix(in_srgb,var(--accent)_11%,transparent)]'
+  }
   return enterTarget
-    ? 'group flex w-full items-center rounded-md pr-1 transition-colors bg-[color-mix(in_srgb,var(--text)_5%,transparent)]'
-    : 'group flex w-full items-center rounded-md pr-1 transition-colors hover:bg-[color-mix(in_srgb,var(--text)_5%,transparent)] has-[:focus-visible]:bg-[color-mix(in_srgb,var(--text)_5%,transparent)]'
+    ? 'group flex w-full items-center rounded-lg pr-1 transition-colors bg-[color-mix(in_srgb,var(--text)_6%,transparent)]'
+    : 'group flex w-full items-center rounded-lg pr-1 transition-colors hover:bg-[color-mix(in_srgb,var(--text)_5%,transparent)] has-[:focus-visible]:bg-[color-mix(in_srgb,var(--text)_5%,transparent)]'
 }
 
 export function modelRowButtonClass(selected: boolean): string {
-  return `kv-menu-row kv-menu-row--lg min-w-0 flex-1 outline-none ${selected ? 'font-medium text-neutral-900' : 'text-neutral-700'}`
+  return `kv-menu-row kv-menu-row--lg min-w-0 flex-1 outline-none ${selected ? 'font-medium text-[var(--text)]' : 'text-neutral-700 dark:text-neutral-300'}`
 }
 
 /** 打开时（鼠标触发）把焦点放进搜索框；键盘打开由 usePopoverMenu 落到当前项。 */

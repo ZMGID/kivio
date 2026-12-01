@@ -28,6 +28,12 @@ export interface NativeProviderSummary {
   isDefault: boolean
 }
 
+export interface ExternalModelServiceTier {
+  id: string
+  label: string
+  description?: string | null
+}
+
 export interface DetectedExternalAgent {
   id: string
   name: string
@@ -35,7 +41,7 @@ export interface DetectedExternalAgent {
   nativeProviders?: NativeProviderSummary[]
   path?: string | null
   version?: string | null
-  models: Array<{ id: string; label: string; contextWindowTokens?: number | null; context_window_tokens?: number | null; capabilities?: { inputModalities?: string[] | null; serviceTiers: Array<{ id: string; label: string }>; defaultServiceTier?: string | null } | null }>
+  models: Array<{ id: string; label: string; contextWindowTokens?: number | null; context_window_tokens?: number | null; capabilities?: { inputModalities?: string[] | null; serviceTiers: ExternalModelServiceTier[]; defaultServiceTier?: string | null } | null }>
   reasoningOptions?: Array<{ id: string; label: string }>
   reasoning_options?: Array<{ id: string; label: string }>
   sandboxOptions?: Array<{ id: string; label: string }>
