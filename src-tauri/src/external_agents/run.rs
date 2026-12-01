@@ -5387,20 +5387,62 @@ fn update_existing_acp_tool(
     {
         return false;
     }
-    if name.contains("html_render") {
+    let mut changed = false;
+    if let Some(title) = input
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty() && (*title != "tool" || record.name == "tool"))
+    {
+        if record.name != title {
+            record.name = title.to_string();
+            changed = true;
+        }
+    } else if name.contains("html_render") && record.name != name {
         record.name = name.to_string();
+        changed = true;
     }
     if let Some(payload) = record
         .structured_content
         .as_mut()
         .and_then(serde_json::Value::as_object_mut)
     {
-        let mut changed = false;
-        for key in ["rawInput", "args", "name", "toolName", "kind"] {
+        for key in [
+            "rawInput",
+            "args",
+            "name",
+            "toolName",
+            "kind",
+            "title",
+            "locations",
+        ] {
             if let Some(value) = input.get(key).filter(|value| !value.is_null()) {
+                if key == "locations" && value.as_array().is_some_and(Vec::is_empty) {
+                    continue;
+                }
+                if key == "title" && value.as_str().is_some_and(|title| title.trim().is_empty()) {
+                    continue;
+                }
                 payload.insert(key.to_string(), value.clone());
                 changed = true;
             }
+        }
+        if let Some(incoming_meta) = input
+            .get("_meta")
+            .and_then(serde_json::Value::as_object)
+            .filter(|meta| !meta.is_empty())
+        {
+            let target = payload
+                .entry("_meta".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(existing) = target.as_object_mut() {
+                for (key, value) in incoming_meta {
+                    existing.insert(key.clone(), value.clone());
+                }
+            } else {
+                *target = serde_json::Value::Object(incoming_meta.clone());
+            }
+            changed = true;
         }
         if let Some(metadata) = input.pointer("/rawOutput/metadata") {
             payload.insert(
@@ -5413,7 +5455,7 @@ fn update_existing_acp_tool(
             record.arguments = serde_json::to_string(payload).expect("ACP JSON input serializes");
         }
     }
-    true
+    changed
 }
 
 fn is_qualified_html_render_name(tool_name: &str) -> bool {
@@ -6163,6 +6205,38 @@ mod tests {
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
         ));
         assert!(!state.chat_interactions().cancel_tool_approval("tool"));
+    }
+
+    #[test]
+    fn update_existing_acp_tool_merges_late_title_locations_and_meta() {
+        let mut record = render_test_record(
+            "X search:",
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "title": "X search:",
+                "kind": "other",
+                "_meta": {"x.ai/tool": {"namespace": "grok_build", "name": "x_search"}}
+            }),
+        );
+        let update = serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "title": "X search: grok 4.7",
+            "rawInput": {"query": "grok 4.7"},
+            "locations": [{"path": "/tmp/notes.md"}],
+            "_meta": {"traceId": "t-1"}
+        });
+        assert!(update_existing_acp_tool(
+            &mut record,
+            "X search: grok 4.7",
+            &update
+        ));
+        assert_eq!(record.name, "X search: grok 4.7");
+        let payload = record.structured_content.as_ref().unwrap();
+        assert_eq!(payload["title"], "X search: grok 4.7");
+        assert_eq!(payload["rawInput"]["query"], "grok 4.7");
+        assert_eq!(payload["locations"][0]["path"], "/tmp/notes.md");
+        assert_eq!(payload["_meta"]["x.ai/tool"]["name"], "x_search");
+        assert_eq!(payload["_meta"]["traceId"], "t-1");
     }
 
     fn render_test_record(name: &str, input: serde_json::Value) -> ToolCallRecord {

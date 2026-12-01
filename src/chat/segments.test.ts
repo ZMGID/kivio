@@ -235,11 +235,38 @@ describe('summarizeToolGroup', () => {
     { name: 'view_file', arguments: { path: 'probe.txt' }, text: '读取 1 个文件' },
     { name: 'Read the fixture', arguments: { sessionUpdate: 'tool_call', kind: 'read', rawInput: { path: 'probe.txt' } }, text: '读取 1 个文件' },
     { name: 'Check the output', arguments: { sessionUpdate: 'tool_call', kind: 'execute' }, text: '执行 1 条命令' },
+    { name: 'X search:', arguments: { sessionUpdate: 'tool_call', title: 'X search:', kind: 'other', _meta: { 'x.ai/tool': { name: 'x_search' } } }, text: '搜索 X' },
+    { name: 'image_generation', arguments: { prompt: 'logo' }, text: '处理图像' },
+    { name: 'sleep', arguments: { durationMs: 2000 }, text: '定时与等待' },
+    { name: 'TaskCreate', arguments: { subject: 'Add tests' }, text: '更新任务清单' },
+    { name: 'Run read_url_content', arguments: { sessionUpdate: 'tool_call', title: 'Run read_url_content', kind: 'other', rawInput: { Url: 'https://example.com' } }, text: '读取 1 个网页' },
+    { name: 'Bash', arguments: { command: 'sed -n 1,20p a.ts', commandActions: [{ type: 'read', path: 'a.ts' }] }, text: '读取 1 个文件' },
+    { name: 'SearchWeb', arguments: { query: 'kimi' }, text: '搜索网络' },
+    { name: 'FetchURL', arguments: { url: 'https://moonshot.cn' }, text: '读取 1 个网页' },
+    { name: 'google_web_search', arguments: { query: 'gemini' }, text: '搜索网络' },
+    { name: 'codesearch', arguments: { query: 'foo' }, text: '搜索代码' },
+    { name: 'web_extract', arguments: { urls: ['https://nousresearch.com'] }, text: '读取 1 个网页' },
+    { name: 'session_search', arguments: { query: 'history' }, text: '检索记忆' },
+    { name: 'skill_view', arguments: { name: 'review' }, text: '运行技能' },
+    { name: 'schedule_view', arguments: { id: 's1' }, text: '定时与等待' },
   ])('uses recorded CLI tool metadata for $name', ({ name, arguments: args, text }) => {
     const summary = summarizeToolGroup([toolSegment('t1', 1, 'c1')], [
       tool({ id: 'c1', name, source: 'external_cli', arguments: args }),
     ])
     expect(summary.text).toBe(text)
+  })
+
+  it('summarizes Grok X search alongside Web search without leaking into other actions', () => {
+    const calls = [
+      tool({ id: 'x1', name: 'X search:', source: 'external_cli', arguments: { sessionUpdate: 'tool_call', title: 'X search:' } }),
+      tool({ id: 'x2', name: 'X search:', source: 'external_cli', arguments: { sessionUpdate: 'tool_call', title: 'X search:' } }),
+      tool({ id: 'w1', name: 'Web search', source: 'external_cli', arguments: { sessionUpdate: 'tool_call', title: 'Web search' } }),
+    ]
+    const summary = summarizeToolGroup(
+      [toolSegment('s1', 1, 'x1'), toolSegment('s2', 2, 'x2'), toolSegment('s3', 3, 'w1')],
+      calls,
+    )
+    expect(summary.text).toBe('搜索 X和搜索网络')
   })
 
   it('summarizes a single category with file count (done)', () => {
@@ -484,6 +511,22 @@ describe('summarizeToolGroup', () => {
     const summary = summarizeToolGroup(segments, toolCalls)
     expect(summary.text).toBe('检索 Notion')
     expect(summary.icon).toBe('notion')
+  })
+
+  it('categorizes Kivio native goal, automation, advisor, and config tools cleanly', () => {
+    expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'report_goal_progress', source: 'native' })]).icon).toBe('todo')
+    expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'automation', source: 'native' })])).toMatchObject({
+      text: '运行自动化',
+      icon: 'automation',
+    })
+    expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'advisor', source: 'native' })])).toMatchObject({
+      text: '咨询顾问',
+      icon: 'advisor',
+    })
+    expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'kivio_inspect', source: 'native' })])).toMatchObject({
+      text: '配置 Kivio',
+      icon: 'config',
+    })
   })
 
   it('summarizes a pure thinking group (no tool segments)', () => {

@@ -1377,6 +1377,18 @@ fn apply_acp_session_update_ex(
                 || update.get("rawInput").is_some_and(|input| !input.is_null())
                 || update.get("args").is_some_and(|input| !input.is_null())
                 || update
+                    .get("locations")
+                    .and_then(Value::as_array)
+                    .is_some_and(|locations| !locations.is_empty())
+                || update
+                    .get("_meta")
+                    .and_then(Value::as_object)
+                    .is_some_and(|meta| !meta.is_empty())
+                || update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .is_some_and(|title| !title.trim().is_empty())
+                || update
                     .get("rawOutput")
                     .and_then(|output| output.get("metadata"))
                     .is_some()
@@ -1647,6 +1659,7 @@ fn map_acp_plan_entries(raw: Option<&Value>) -> Vec<Value> {
 /// 部分 ACP CLI 不发标准 `sessionUpdate: "plan"`，而是走普通 `tool_call` / `tool_call_update`：
 /// - Antigravity：`name: "update_steps"`, `rawInput.steps`（`{ title, status: pending|in_progress|done|skipped|failed }`）
 /// - OpenCode：`title: "todowrite"`, `rawInput.todos` / `rawOutput.metadata.todos`（`{ id?, content, status }`）
+/// - Kimi / Hermes：`SetTodoList` / `TodoList` / `todo_list`，`rawInput.todos` / `rawInput.items`
 /// - Grok / 通用 ACP：`name`/`toolName`/`title` 为 `todo_write` / `TodoWrite`，`rawInput.todos`
 pub(crate) fn todo_state_from_acp_tool(
     input: &Value,
@@ -1669,12 +1682,12 @@ pub(crate) fn todo_state_from_acp_tool(
                 .and_then(Value::as_array)?,
             "acp-step",
         ),
-        Some("todowrite" | "todo_write") => (
+        Some("todowrite" | "todo_write" | "settodolist" | "set_todo_list" | "todolist" | "todo_list") => (
             input
                 .pointer("/rawOutput/metadata/todos")
                 .and_then(Value::as_array)
                 .or_else(|| {
-                    args.and_then(|value| value.get("todos"))
+                    args.and_then(|value| value.get("todos").or_else(|| value.get("items")))
                         .and_then(Value::as_array)
                 })?,
             "acp-todo",
@@ -5181,6 +5194,35 @@ mod tests {
             grok_state.items[1].status,
             crate::chat::types::AgentTodoStatus::Pending
         );
+
+        // Kimi `SetTodoList` & Hermes `todo_list` (`todos` / `items`).
+        let kimi = json!({
+            "sessionUpdate": "tool_call",
+            "title": "SetTodoList",
+            "rawInput": {
+                "todos": [
+                    {"title": "Check Kimi tools", "status": "done"},
+                    {"title": "Verify UI", "status": "in_progress"}
+                ]
+            }
+        });
+        let kimi_state = todo_state_from_acp_tool(&kimi).expect("kimi SetTodoList must map");
+        assert_eq!(kimi_state.items.len(), 2);
+        assert_eq!(
+            kimi_state.items[0].status,
+            crate::chat::types::AgentTodoStatus::Completed
+        );
+
+        let hermes = json!({
+            "sessionUpdate": "tool_call",
+            "name": "todo_list",
+            "rawInput": {
+                "items": [{"content": "Inspect Hermes", "status": "pending"}]
+            }
+        });
+        let hermes_state = todo_state_from_acp_tool(&hermes).expect("hermes todo_list must map");
+        assert_eq!(hermes_state.items.len(), 1);
+        assert_eq!(hermes_state.items[0].content, "Inspect Hermes");
     }
 
     /// grok 上游 503 时的静默重试必须变成一行可见状态。样本取自本机 grok 1.0.3

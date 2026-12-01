@@ -1058,13 +1058,37 @@ fn emit_thread_item(
         Some("webSearch") => {
             let patterns = web_search_patterns(item);
             let query = patterns.first().copied().unwrap_or("");
+            let mut input = serde_json::Map::from_iter([
+                ("query".to_string(), json!(query)),
+                ("queries".to_string(), json!(patterns)),
+            ]);
+            if let Some(action) = item.get("action") {
+                match json_str(action, "type") {
+                    Some("openPage" | "open_page") => {
+                        input.insert("action".to_string(), json!("openPage"));
+                        if let Some(url) = json_str(action, "url") {
+                            input.insert("url".to_string(), json!(url));
+                        }
+                    }
+                    Some("findInPage" | "find_in_page") => {
+                        input.insert("action".to_string(), json!("findInPage"));
+                        if let Some(pattern) = json_str(action, "pattern") {
+                            input.insert("pattern".to_string(), json!(pattern));
+                        }
+                        if let Some(url) = json_str(action, "url") {
+                            input.insert("url".to_string(), json!(url));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             emit_named_tool(
                 item,
                 emitted_tools,
                 sink,
                 include_result,
                 "web_search",
-                json!({ "query": query, "queries": patterns }),
+                Value::Object(input),
                 web_search_result(item),
             );
         }
@@ -1095,13 +1119,17 @@ fn emit_thread_item(
         }
         Some("imageGeneration") => {
             let prompt = map_str(item, "revisedPrompt").unwrap_or("");
+            let mut input = serde_json::Map::from_iter([("prompt".to_string(), json!(prompt))]);
+            if let Some(path) = map_str(item, "savedPath") {
+                input.insert("savedPath".to_string(), json!(path));
+            }
             emit_named_tool(
                 item,
                 emitted_tools,
                 sink,
                 include_result,
                 "image_generation",
-                json!({ "prompt": prompt }),
+                Value::Object(input),
                 image_generation_result(item),
             );
         }
@@ -1387,7 +1415,12 @@ fn emit_named_tool(
             name: name.to_string(),
             input,
         });
-    } else if include_result && matches!(map_str(item, "type"), Some("fileChange" | "webSearch")) {
+    } else if include_result
+        && matches!(
+            map_str(item, "type"),
+            Some("fileChange" | "webSearch" | "imageGeneration" | "sleep" | "clock")
+        )
+    {
         sink(UnifiedAgentEvent::ToolInputUpdated {
             tool_use_id: id.clone(),
             input,
@@ -1768,11 +1801,25 @@ fn emit_command_execution(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let command_actions = item
+        .get("commandActions")
+        .and_then(Value::as_array)
+        .filter(|actions| !actions.is_empty())
+        .cloned();
+    let input = match &command_actions {
+        Some(actions) => json!({ "command": command, "commandActions": actions }),
+        None => json!({ "command": command }),
+    };
     if emitted_tools.insert(id.clone()) {
         sink(UnifiedAgentEvent::ToolUse {
             id: id.clone(),
             name: "Bash".to_string(),
-            input: json!({ "command": command }),
+            input,
+        });
+    } else if include_result && command_actions.is_some() {
+        sink(UnifiedAgentEvent::ToolInputUpdated {
+            tool_use_id: id.clone(),
+            input,
         });
     }
     if !include_result {
@@ -6716,6 +6763,69 @@ mod tests {
             event,
             UnifiedAgentEvent::ToolResult { tool_use_id, content, .. }
                 if tool_use_id == "slp-1" && content == "1500ms"
+        )));
+    }
+
+    #[test]
+    fn codex_preserves_web_search_action_and_command_actions() {
+        let open_page = json!({
+            "item": {
+                "type": "webSearch",
+                "id": "ws-open",
+                "query": "https://openai.com/docs",
+                "action": { "type": "openPage", "url": "https://openai.com/docs" }
+            }
+        });
+        let find_in_page = json!({
+            "item": {
+                "type": "webSearch",
+                "id": "ws-find",
+                "query": "ThreadItem",
+                "action": { "type": "findInPage", "pattern": "ThreadItem", "url": "https://openai.com/docs" }
+            }
+        });
+        let cmd_read = json!({
+            "item": {
+                "type": "commandExecution",
+                "id": "cmd-read",
+                "command": "sed -n 1,40p src/lib.rs",
+                "commandActions": [{ "type": "read", "name": "lib.rs", "path": "src/lib.rs" }],
+                "status": "completed",
+                "exitCode": 0,
+                "aggregatedOutput": "fn main() {}"
+            }
+        });
+        let mut events = Vec::new();
+        let mut tools = HashSet::new();
+        for item in [&open_page, &find_in_page, &cmd_read] {
+            map_codex_notification(
+                "item/completed",
+                item,
+                &mut tools,
+                &mut Default::default(),
+                &mut |e| events.push(e),
+            );
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::ToolUse { id, name, input }
+                if id == "ws-open" && name == "web_search"
+                    && input["action"] == "openPage"
+                    && input["url"] == "https://openai.com/docs"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::ToolUse { id, name, input }
+                if id == "ws-find" && name == "web_search"
+                    && input["action"] == "findInPage"
+                    && input["pattern"] == "ThreadItem"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::ToolUse { id, name, input }
+                if id == "cmd-read" && name == "Bash"
+                    && input["commandActions"][0]["type"] == "read"
+                    && input["commandActions"][0]["path"] == "src/lib.rs"
         )));
     }
 
