@@ -116,6 +116,9 @@ impl WorkflowHooks {
             entry.source != binding.source || entry.workflow != binding.workflow
         });
         if hooks.len() >= 128 {
+            hooks.retain(|_, entry| entry.valid());
+        }
+        if hooks.len() >= 128 {
             return Err("Too many active workflow hooks".into());
         }
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -139,13 +142,15 @@ impl WorkflowHooks {
         if !self.0.lock().contains_key(&key) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let Ok(Ok(body)) = tokio::time::timeout(
+        let body = match tokio::time::timeout(
             Duration::from_secs(5),
             to_bytes(request.into_body(), 64 * 1024),
         )
         .await
-        else {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        {
+            Ok(Ok(body)) => body,
+            Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
         };
         let Ok(payload) = serde_json::from_slice::<HookPayload>(&body) else {
             return StatusCode::BAD_REQUEST.into_response();
@@ -153,8 +158,7 @@ impl WorkflowHooks {
         if payload.idempotency_key.trim().is_empty() || payload.idempotency_key.len() > 128 {
             return StatusCode::BAD_REQUEST.into_response();
         }
-        let hooks = self.0.lock();
-        let Some(binding) = hooks.get(&key) else {
+        let Some(binding) = self.0.lock().get(&key).cloned() else {
             return StatusCode::NOT_FOUND.into_response();
         };
         if !binding.valid() {

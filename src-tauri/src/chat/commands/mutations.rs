@@ -1622,6 +1622,106 @@ mod subagent_cleanup_tests {
     }
 }
 
+fn delegated_descendants_for(app: &AppHandle, roots: &[String]) -> Vec<String> {
+    app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+        .map(|queue| queue.delegated_descendants(roots))
+        .unwrap_or_default()
+}
+
+async fn retire_runtime_for_deletion(
+    app: &AppHandle,
+    state: &AppState,
+    conversation_id: &str,
+) -> Result<(), String> {
+    // 删对话即终止其持久外部 CLI 会话（actor 关闭子进程）并清掉跨重启 resume 句柄。
+    state.cancel_chat_generation(conversation_id);
+    let _retirement = state
+        .external_live_sessions()
+        .retire_conversation(conversation_id)
+        .await?;
+    crate::external_agents::session::clear_live_handle(app, conversation_id);
+    Ok(())
+}
+
+async fn delete_single_conversation(
+    app: &AppHandle,
+    state: &AppState,
+    conversation_id: &str,
+) -> Result<Vec<String>, String> {
+    let artifacts = crate::chat::sub_agent::registry::artifacts_dir(app, conversation_id)?;
+    retire_runtime_for_deletion(app, state, conversation_id).await?;
+    forget_subagents(state, conversation_id, || Ok(artifacts)).await?;
+    crate::chat::popout::close_popout_for_conversation(app, conversation_id);
+    crate::chat::repository::repository(app)
+        .delete(app, conversation_id)
+        .await
+        .map_err(crate::chat::repository::repository_error)
+}
+
+/// 删除对话及其全部委派子对话（按最深子对话优先、父对话最后的顺序删除，
+/// 避免中途失败时暴露孤儿子对话）。
+async fn delete_conversation_with_delegations(
+    app: &AppHandle,
+    state: &AppState,
+    conversation_id: &str,
+) -> Result<(Vec<String>, std::collections::HashSet<String>), String> {
+    let root = vec![conversation_id.to_owned()];
+    let mut retired = std::collections::HashSet::new();
+    let initial = delegated_descendants_for(app, &root);
+    for id in std::iter::once(conversation_id.to_owned()).chain(initial) {
+        if retired.insert(id.clone()) {
+            retire_runtime_for_deletion(app, state, &id).await?;
+        }
+    }
+    let mut descendants = Vec::new();
+    for _ in 0..4 {
+        descendants = crate::chat::orchestration::prepare_deletion_scope(app, &root).await?;
+        let unretired: Vec<String> = descendants
+            .iter()
+            .filter(|id| !retired.contains(*id))
+            .cloned()
+            .collect();
+        if unretired.is_empty() {
+            break;
+        }
+        for id in unretired {
+            if retired.insert(id.clone()) {
+                retire_runtime_for_deletion(app, state, &id).await?;
+            }
+        }
+    }
+
+    let mut targets = descendants;
+    targets.push(conversation_id.to_owned());
+
+    let mut warnings = Vec::new();
+    if let Err(error) = crate::app_mcp::remove_thread_watches(app, &targets).await {
+        warnings.push(error);
+    }
+
+    let mut deleted_ids = std::collections::HashSet::new();
+    for target in targets {
+        match delete_single_conversation(app, state, &target).await {
+            Ok(item_warnings) => {
+                deleted_ids.insert(target.clone());
+                for warning in item_warnings {
+                    if target == conversation_id {
+                        warnings.push(warning);
+                    } else {
+                        warnings.push(format!("{target}: {warning}"));
+                    }
+                }
+            }
+            Err(error) => {
+                crate::chat::orchestration::forget_deleted_conversations(app, &deleted_ids);
+                return Err(error);
+            }
+        }
+    }
+    crate::chat::orchestration::forget_deleted_conversations(app, &deleted_ids);
+    Ok((warnings, deleted_ids))
+}
+
 /// 删除对话
 #[tauri::command]
 pub(crate) async fn chat_delete_conversation(
@@ -1629,20 +1729,8 @@ pub(crate) async fn chat_delete_conversation(
     state: tauri::State<'_, crate::state::AppState>,
     conversation_id: String,
 ) -> Result<serde_json::Value, String> {
-    let artifacts = crate::chat::sub_agent::registry::artifacts_dir(&app, &conversation_id)?;
-    // 删对话即终止其持久外部 CLI 会话（actor 关闭子进程）并清掉跨重启 resume 句柄。
-    state.cancel_chat_generation(&conversation_id);
-    let _retirement = state
-        .external_live_sessions()
-        .retire_conversation(&conversation_id)
-        .await?;
-    crate::external_agents::session::clear_live_handle(&app, &conversation_id);
-    forget_subagents(&state, &conversation_id, || Ok(artifacts)).await?;
-    crate::chat::popout::close_popout_for_conversation(&app, &conversation_id);
-    let warnings = crate::chat::repository::repository(&app)
-        .delete(&app, &conversation_id)
-        .await
-        .map_err(crate::chat::repository::repository_error)?;
+    let (warnings, _) =
+        delete_conversation_with_delegations(&app, state.inner(), &conversation_id).await?;
     Ok(serde_json::json!({
         "success": true,
         "warnings": warnings,
@@ -1886,6 +1974,25 @@ pub(crate) async fn chat_update_conversation(
         crate::chat::goal::emit_goal_state(&app, &conversation);
     }
 
+    if let Some(archived) = archived {
+        let descendants: std::collections::HashSet<String> =
+            delegated_descendants_for(&app, std::slice::from_ref(&conversation_id))
+                .into_iter()
+                .collect();
+        if !descendants.is_empty() {
+            crate::chat::repository::repository(&app)
+                .bulk_mutate(&app, |item| {
+                    if !descendants.contains(&item.id) || item.archived == archived {
+                        return Ok(false);
+                    }
+                    item.archived = archived;
+                    Ok(true)
+                })
+                .await
+                .map_err(crate::chat::repository::repository_error)?;
+        }
+    }
+
     strip_transcripts_for_frontend(&mut conversation);
     Ok(serde_json::json!({
         "success": true,
@@ -1909,7 +2016,15 @@ pub(crate) async fn chat_bulk_update_conversations(
     if ids.len() > 500 {
         return Err("单次最多批量更新 500 条对话".into());
     }
-    let id_set: std::collections::HashSet<String> = ids.into_iter().collect();
+    let id_set: std::collections::HashSet<String> = ids.iter().cloned().collect();
+    let cascaded_archive_ids: std::collections::HashSet<String> = if archived.is_some() {
+        delegated_descendants_for(&app, &ids)
+            .into_iter()
+            .filter(|id| !id_set.contains(id))
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
 
     // 预解析归属目标（避免在 mutate 闭包里反复查）
     let project_patch = match project_id.as_deref().map(str::trim) {
@@ -1932,6 +2047,14 @@ pub(crate) async fn chat_bulk_update_conversations(
     let updated = crate::chat::repository::repository(&app)
         .bulk_mutate(&app, |conversation| {
             if !id_set.contains(&conversation.id) {
+                if let Some(a) =
+                    archived.filter(|_| cascaded_archive_ids.contains(&conversation.id))
+                {
+                    if conversation.archived != a {
+                        conversation.archived = a;
+                        return Ok(true);
+                    }
+                }
                 return Ok(false);
             }
             let mut changed = false;
@@ -2002,50 +2125,26 @@ pub(crate) async fn chat_bulk_delete_conversations(
     }
     let mut deleted = 0usize;
     let mut warnings: Vec<String> = Vec::new();
+    let mut already_deleted = std::collections::HashSet::new();
+    let mut seen_requested = std::collections::HashSet::new();
     for conversation_id in ids {
-        let artifacts =
-            match crate::chat::sub_agent::registry::artifacts_dir(&app, &conversation_id) {
-                Ok(artifacts) => artifacts,
-                Err(error) => {
-                    warnings.push(format!("{conversation_id}: {error}"));
-                    continue;
-                }
-            };
-        // 与单条删除一致：外部 CLI 会话 / 后台命令 / 运行态小 map 都先清，
-        // 否则工作区被占着时副产物清理会失败，用户体感「删不掉」。
-        state.cancel_chat_generation(&conversation_id);
-        let _retirement = match state
-            .external_live_sessions()
-            .retire_conversation(&conversation_id)
-            .await
-        {
-            Ok(retirement) => retirement,
-            Err(error) => {
-                warnings.push(format!("{conversation_id}: {error}"));
-                continue;
-            }
-        };
-        crate::external_agents::session::clear_live_handle(&app, &conversation_id);
-        if let Err(error) = forget_subagents(&state, &conversation_id, || Ok(artifacts)).await {
-            warnings.push(format!("{conversation_id}: {error}"));
+        if !seen_requested.insert(conversation_id.clone()) {
             continue;
         }
-        crate::chat::popout::close_popout_for_conversation(&app, &conversation_id);
-        match crate::chat::repository::repository(&app)
-            .delete(&app, &conversation_id)
-            .await
-        {
-            Ok(ws) => {
+        if already_deleted.contains(&conversation_id) {
+            deleted += 1;
+            continue;
+        }
+        match delete_conversation_with_delegations(&app, state.inner(), &conversation_id).await {
+            Ok((ws, removed)) => {
                 deleted += 1;
+                already_deleted.extend(removed);
                 for w in ws {
                     warnings.push(format!("{conversation_id}: {w}"));
                 }
             }
-            Err(err) => {
-                warnings.push(format!(
-                    "{conversation_id}: {}",
-                    crate::chat::repository::repository_error(err)
-                ));
+            Err(error) => {
+                warnings.push(format!("{conversation_id}: {error}"));
             }
         }
     }

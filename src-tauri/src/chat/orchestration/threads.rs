@@ -1388,4 +1388,34 @@ mod reasoning_tests {
             Some("high".into())
         );
     }
+
+    #[test]
+    fn delegation_receipt_includes_next_hint_only_when_pending_and_waking_parent() {
+        let make = |status: &str, wake: bool, delegated: bool| {
+            let entry: QueuedMessage = serde_json::from_value(json!({
+                "id": "msg_1",
+                "owner": "owner",
+                "thread_id": "child",
+                "text": "task",
+                "status": status,
+                "created_at": 1,
+                "updated_at": 1,
+                "delegated": delegated,
+                "wake_grant": wake.then_some("grant"),
+            }))
+            .unwrap();
+            receipt(entry).unwrap()
+        };
+
+        let waking = make("running", true, true);
+        assert_eq!(waking["next"], RUNNING_TASK_NEXT);
+        assert_eq!(waking["work_state"], "working");
+
+        let no_wake = make("running", false, true);
+        assert!(no_wake.get("next").is_none());
+
+        let finished = make("completed", true, true);
+        assert!(finished.get("next").is_none());
+        assert_eq!(finished["work_state"], "result_available");
+    }
 }

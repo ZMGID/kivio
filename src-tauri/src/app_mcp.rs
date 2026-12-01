@@ -149,6 +149,10 @@ impl From<html_render::HtmlToolResult> for ToolOutput {
 pub(crate) trait Backend: Clone + Send + Sync + 'static {
     fn scope(&self) -> ToolScope;
 
+    fn simplify_schemas_for_dsh(&self) -> bool {
+        false
+    }
+
     fn deferred_tools(&self) -> Vec<Value> {
         Vec::new()
     }
@@ -358,6 +362,7 @@ async fn start_server<B: Backend>() -> Result<Server<B>, String> {
 pub(crate) enum ChatMcpClient {
     Standard,
     Antigravity,
+    Dsh,
     Gemini(gemini_questions::GeminiQuestions),
 }
 
@@ -441,6 +446,16 @@ impl Backend for AppBackend {
             #[cfg(test)]
             Self::TestRender { .. } => ToolScope::Chat,
         }
+    }
+
+    fn simplify_schemas_for_dsh(&self) -> bool {
+        matches!(
+            self,
+            Self::Chat {
+                client: ChatMcpClient::Dsh,
+                ..
+            }
+        )
     }
 
     fn deferred_tools(&self) -> Vec<Value> {
@@ -656,6 +671,7 @@ impl Backend for AppBackend {
         }
         if let Some(conversation_id) = self.conversation_id() {
             html_render::clear_pending_renders(conversation_id);
+            developer::device::close_conversation_devices(conversation_id);
         }
     }
 
@@ -1195,6 +1211,9 @@ async fn handle_request<B: Backend>(
         if *state.shutdown.borrow() {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
+        let Ok(_permit) = state.call_slots.clone().try_acquire_owned() else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
         return if workflow_hook {
             state.workflow_hooks.receive(request).await
         } else {
@@ -1388,6 +1407,13 @@ async fn handle_request<B: Backend>(
                 if let Some(names) = &control.discovered {
                     listed.extend(session.catalog.discovered_tools(names));
                 }
+                if session.backend.simplify_schemas_for_dsh() {
+                    let simplified: Vec<Value> = listed
+                        .into_iter()
+                        .map(catalog::simplify_tool_for_dsh)
+                        .collect();
+                    return rpc_result(id, json!({"tools": simplified}));
+                }
                 return rpc_result(id, json!({"tools": listed}));
             }
             let Some(name) = params
@@ -1575,11 +1601,16 @@ mod tests {
         scope: ToolScope,
         started: Arc<Notify>,
         workspace_tools: bool,
+        dsh_schemas: bool,
     }
 
     impl Backend for ScopedBackend {
         fn scope(&self) -> ToolScope {
             self.scope
+        }
+
+        fn simplify_schemas_for_dsh(&self) -> bool {
+            self.dsh_schemas
         }
 
         fn deferred_tools(&self) -> Vec<Value> {
@@ -1637,7 +1668,56 @@ mod tests {
             scope: ToolScope::Chat,
             started: Arc::new(Notify::new()),
             workspace_tools: false,
+            dsh_schemas: false,
         }
+    }
+
+    #[tokio::test]
+    async fn dsh_tools_list_simplifies_input_schemas_over_mcp_wire() {
+        let server = start_server().await.unwrap();
+        let client = client();
+        let credential = server
+            .issue(ScopedBackend {
+                workspace_tools: true,
+                dsh_schemas: true,
+                ..backend("dsh chat")
+            })
+            .unwrap();
+        initialize(&client, &credential).await;
+        let listed: Value = post(
+            &client,
+            &credential,
+            json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let render = tools
+            .iter()
+            .find(|tool| tool["name"] == html_render::HTML_RENDER_TOOL)
+            .expect("html_render listed");
+        assert_eq!(
+            render["inputSchema"]["required"],
+            json!(["html", "title", "height"])
+        );
+        assert!(render["inputSchema"]["properties"]["html"]
+            .get("minLength")
+            .is_none());
+        assert!(render["inputSchema"]["properties"]["height"]
+            .get("minimum")
+            .is_none());
+        let delegate = tools
+            .iter()
+            .find(|tool| tool["name"] == Tool::Delegate.name())
+            .expect("delegate_task listed");
+        assert_eq!(
+            delegate["inputSchema"]["properties"]["mode"]["type"],
+            json!("string")
+        );
     }
 
     #[tokio::test]

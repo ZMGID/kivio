@@ -344,12 +344,14 @@ pub(crate) async fn queue_handoff(
             .insert(source.clone(), status.clone());
         if let (Ok(_), Some(prompt)) = (result, request.continuation_prompt) {
             let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+            let check_writable =
+                || super::workspace_source(&app, &source, grant.as_deref(), true).is_ok();
             if let Err(error) = super::super::commands::send::send_user_message_when_idle(
                 &app,
                 &source,
                 prompt,
                 cancelled,
-                &|| true,
+                &check_writable,
                 &|| {},
                 &|| {},
             )

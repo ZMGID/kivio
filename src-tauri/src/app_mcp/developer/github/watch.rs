@@ -329,6 +329,17 @@ pub(in crate::app_mcp) fn resume(app: &AppHandle) -> Result<Option<WatchWorker>,
     Ok(Some(WatchWorker(job)))
 }
 
+async fn remove_watch(path: &Path, target: &Watch) -> Result<(), String> {
+    let _edit = WATCHES.lock().await;
+    let mut watches: Vec<Watch> = load_json(path)?;
+    let before = watches.len();
+    watches.retain(|watch| watch != target);
+    if watches.len() != before {
+        save_json(path, &watches)?;
+    }
+    Ok(())
+}
+
 async fn poll(app: &AppHandle, path: &Path, old: Watch) -> Result<(), String> {
     if app
         .state::<OrchestrationQueue>()
@@ -338,10 +349,23 @@ async fn poll(app: &AppHandle, path: &Path, old: Watch) -> Result<(), String> {
         remove_thread_watches(app, std::slice::from_ref(&old.conversation)).await?;
         return Ok(());
     }
-    let thread = workspace_source(app, &old.conversation, Some(&old.grant), true)?;
-    let cwd = resolve_loaded_cwd(app, &thread)?;
+    let thread = match workspace_source(app, &old.conversation, Some(&old.grant), true) {
+        Ok(thread) => thread,
+        Err(error) => {
+            let _ = remove_watch(path, &old).await;
+            return Err(error);
+        }
+    };
+    let cwd = match resolve_loaded_cwd(app, &thread) {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            let _ = remove_watch(path, &old).await;
+            return Err(error);
+        }
+    };
     let repo = Repository::resolve(&cwd).await?;
     if !repo.slug.eq_ignore_ascii_case(&old.repository) {
+        let _ = remove_watch(path, &old).await;
         return Err("The watch's GitHub origin changed".into());
     }
     let (current, item) = snapshot(&cwd, &repo, old.number).await?;
@@ -375,7 +399,8 @@ async fn poll(app: &AppHandle, path: &Path, old: Watch) -> Result<(), String> {
         project_id: thread.project_id.as_deref(),
     };
     links::record(&context, &repo, item).await?;
-    if current.terminal() {
+    let finished = current.terminal() || (old.until == Until::Checks && current.checks_finished());
+    if finished {
         watches.remove(index);
     } else {
         watches[index].previous = current;

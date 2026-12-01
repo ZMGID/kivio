@@ -984,17 +984,7 @@ async fn run_external_cli_reply_owned(
                 generation: run_generation,
                 agent_id: &agent_id,
                 auto_allow_tools: std::sync::atomic::AtomicBool::new(
-                    permission_mode_from_args(&args).is_some_and(
-                        crate::external_agents::providers::claude::claude_mode_auto_allows_tools,
-                    ) || (matches!(def.run.approval, ApprovalStrategy::GrokAlwaysApprove)
-                        && args.iter().any(|arg| arg == "--always-approve"))
-                        || crate::external_agents::ask_user::auto_allow_ordinary_tools(&agent_id)
-                        || (matches!(
-                            def.stream_format,
-                            StreamFormat::AcpJsonRpc | StreamFormat::AntigravityAcp
-                        ) && build_options.sandbox.as_deref().map(str::trim).is_none_or(
-                            |mode| mode.is_empty() || def.delegation.is_unrestricted(Some(mode)),
-                        )),
+                    should_auto_allow_external_tools(def, &args, build_options.sandbox.as_deref()),
                 ),
             },
         );
@@ -3202,6 +3192,22 @@ impl<F: Fn(&[String])> Drop for PendingApprovals<F> {
 /// 但语义不同（那个是「新会话的默认档」，这个是「计划批准后要不要继续弹卡」的判据）。
 const FULL_ACCESS_PERMISSION_MODE: &str = "bypassPermissions";
 
+fn should_auto_allow_external_tools(
+    def: &RuntimeAgentDef,
+    args: &[String],
+    sandbox: Option<&str>,
+) -> bool {
+    permission_mode_from_args(args)
+        .is_some_and(crate::external_agents::providers::claude::claude_mode_auto_allows_tools)
+        || (matches!(def.run.approval, ApprovalStrategy::GrokAlwaysApprove)
+            && args.iter().any(|arg| arg == "--always-approve"))
+        || crate::external_agents::ask_user::auto_allow_ordinary_tools(def.id)
+        || (matches!(
+            def.stream_format,
+            StreamFormat::AcpJsonRpc | StreamFormat::AntigravityAcp
+        ) && def.delegation.is_unrestricted(sandbox))
+}
+
 pub(crate) struct ApprovalHost<'a> {
     app: &'a AppHandle,
     state: &'a AppState,
@@ -4345,6 +4351,7 @@ async fn connect_persistent_session(
                 let client = match gemini_questions.clone() {
                     Some(questions) => ChatMcpClient::Gemini(questions),
                     None if protocol == StreamFormat::AntigravityAcp => ChatMcpClient::Antigravity,
+                    None if protocol == StreamFormat::DshJsonRpc => ChatMcpClient::Dsh,
                     None => ChatMcpClient::Standard,
                 };
                 Some(crate::app_mcp::issue_chat_credential(app, conversation_id, client).await?)
@@ -5458,15 +5465,24 @@ fn update_existing_acp_tool(
     changed
 }
 
-fn is_qualified_html_render_name(tool_name: &str) -> bool {
+pub(crate) fn is_qualified_html_render_name(tool_name: &str) -> bool {
     let server = crate::app_mcp::SERVER_NAME;
-    // Keep old names readable in persisted CLI history.
+    let underscored = server.replace('-', "_");
+    // Keep old names readable in persisted CLI history and accept OpenCode's single-underscore
+    // (`Kivio-server_html_render`) and hyphen-normalized (`Kivio_server*`) server prefixes.
     [
         format!("mcp__{server}__html_render"),
         format!("mcp_{server}_html_render"),
         format!("{server}.html_render"),
         format!("{server}/html_render"),
         format!("{server}__html_render"),
+        format!("{server}_html_render"),
+        format!("mcp__{underscored}__html_render"),
+        format!("mcp_{underscored}_html_render"),
+        format!("{underscored}.html_render"),
+        format!("{underscored}/html_render"),
+        format!("{underscored}__html_render"),
+        format!("{underscored}_html_render"),
         "mcp__kivio__html_render".to_string(),
         "kivio.html_render".to_string(),
         "kivio/html_render".to_string(),
@@ -5488,6 +5504,14 @@ fn is_qualified_html_render_name(tool_name: &str) -> bool {
                         .is_some_and(is_name_char)
             })
     })
+}
+
+fn grok_use_tool_name(input: &serde_json::Value) -> Option<&str> {
+    let grok = &input["_meta"]["x.ai/tool"];
+    if grok["namespace"] != "grok_build" || grok["name"] != "use_tool" {
+        return None;
+    }
+    input["rawInput"]["tool_name"].as_str()
 }
 
 fn render_attachment_id(result: &str) -> Option<&str> {
@@ -5529,21 +5553,38 @@ fn attach_external_html_render(
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|name| name == "html_render" || is_qualified_html_render_name(name))
         });
+    let gemini_render_id = acp
+        && input["toolCallId"].as_str().is_some_and(|id| {
+            let server = crate::app_mcp::SERVER_NAME;
+            id.starts_with(&format!(
+                "mcp_{server}_html_render__mcp_{server}_html_render_"
+            ))
+        });
+    // Grok wraps every MCP call in `grok_build::use_tool` with the qualified tool in `rawInput.tool_name`.
+    let grok_arguments = acp
+        .then(|| {
+            let tool_name = grok_use_tool_name(input)?;
+            is_qualified_html_render_name(tool_name).then(|| &input["rawInput"]["tool_input"])
+        })
+        .flatten();
     // OpenCode 2.x code mode wraps MCP calls in one `execute` tool and lists the nested
     // calls in `rawOutput.metadata.toolCalls` (`tool: "Kivio-server.html_render"`).
-    let acp_nested = acp
-        && input
-            .pointer("/rawOutput/metadata/toolCalls")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|calls| {
-                calls.iter().any(|call| {
+    let acp_nested_call = acp
+        .then(|| {
+            input
+                .pointer("/rawOutput/metadata/toolCalls")
+                .and_then(serde_json::Value::as_array)?
+                .iter()
+                .rev()
+                .find(|call| {
                     call.get("status").and_then(serde_json::Value::as_str) == Some("completed")
                         && call
                             .get("tool")
                             .and_then(serde_json::Value::as_str)
                             .is_some_and(is_qualified_html_render_name)
                 })
-            });
+        })
+        .flatten();
     // agy omits the MCP result body from ACP tool updates, but includes the original arguments.
     let antigravity_arguments = acp
         .then(|| {
@@ -5560,16 +5601,21 @@ fn attach_external_html_render(
         })
         .flatten();
     if antigravity_arguments.is_none()
+        && grok_arguments.is_none()
+        && !gemini_render_id
         && !is_qualified_html_render_name(&record.name)
         && !acp_title
         && !acp_name
-        && !acp_nested
+        && acp_nested_call.is_none()
     {
         return;
     }
+    let fallback_arguments = antigravity_arguments
+        .or(grok_arguments)
+        .or_else(|| acp_nested_call.and_then(|call| call.get("input")));
     let reference = match render_attachment_id(result_content) {
         Some(id) => crate::html_render::take_pending_render(conversation_id, id),
-        None => antigravity_arguments.and_then(|args| {
+        None => fallback_arguments.and_then(|args| {
             crate::html_render::take_pending_render_by_arguments(conversation_id, args)
         }),
     };
@@ -5710,10 +5756,12 @@ fn preserve_kivio_mcp_result(
     let Some(input) = record.structured_content.as_mut() else {
         return;
     };
+    let grok_tool = grok_use_tool_name(input);
     let name = [
         Some(record.name.as_str()),
         input["name"].as_str(),
         input["toolName"].as_str(),
+        grok_tool,
     ]
     .into_iter()
     .flatten()
@@ -5729,6 +5777,9 @@ fn preserve_kivio_mcp_result(
         .then_some(name.strip_prefix('_').unwrap_or(name))
     });
     let name = match name {
+        Some("tool_call") if grok_tool.is_some() => {
+            input["rawInput"]["tool_input"]["name"].as_str()
+        }
         Some("tool_call") => input.get("rawInput").unwrap_or(input)["name"].as_str(),
         name => name,
     };
@@ -6447,6 +6498,8 @@ mod tests {
             "Kivio-server.html_render",
             "Kivio-server/html_render",
             "Kivio-server__html_render",
+            "Kivio-server_html_render",
+            "Kivio_server_html_render",
             "mcp__kivio__html_render",
             "kivio.html_render",
             "kivio/html_render",
@@ -6574,6 +6627,174 @@ mod tests {
             assert_eq!(record.structured_content, Some(input), "{tool} {status}");
             let id = reference["attachmentId"].as_str().unwrap();
             assert!(crate::html_render::take_pending_render(&conversation, id).is_some());
+        }
+    }
+
+    #[test]
+    fn dsh_ptc_dispatch_attaches_nested_html_render_and_keeps_run_code() {
+        let conversation = format!("conv_{}", Uuid::new_v4());
+        let reference = queue_render(&conversation);
+        let result_text = render_result(&reference);
+        let run_code_input = serde_json::json!({
+            "code": "await tools['mcp__Kivio-server__html_render']({ title: 'Chart', height: 480, html: '<p>ok</p>' });",
+            "description": "render chart"
+        });
+        let mut run_code = render_test_record("run_code", run_code_input.clone());
+        let mut nested = render_test_record(
+            "mcp__Kivio-server__html_render",
+            serde_json::json!({"title": "Chart", "height": 480, "html": "<p>ok</p>"}),
+        );
+        apply_external_tool_result(&mut nested, &result_text, false, 2);
+        attach_external_html_render(&mut nested, &conversation, &result_text, false);
+        apply_external_tool_result(
+            &mut run_code,
+            "(run_code completed with no output)",
+            false,
+            3,
+        );
+        attach_external_html_render(
+            &mut run_code,
+            &conversation,
+            "(run_code completed with no output)",
+            false,
+        );
+        assert_eq!(nested.structured_content, Some(reference));
+        assert_eq!(run_code.structured_content, Some(run_code_input));
+    }
+
+    #[test]
+    fn grok_opencode_and_gemini_attach_html_render_and_grok_preserves_delegate_result() {
+        let conversation = format!("conv_{}", Uuid::new_v4());
+        let render_args =
+            serde_json::json!({"html": "<p>Brief</p>", "title": "Brief", "height": 420});
+        // 1) Grok wraps html_render in grok_build::use_tool.
+        let grok_ref = queue_render(&conversation);
+        let grok_input = serde_json::json!({
+            "sessionUpdate": "tool_call",
+            "title": "use_tool",
+            "_meta": {"x.ai/tool": {"namespace": "grok_build", "name": "use_tool"}},
+            "rawInput": {
+                "variant": "UseTool",
+                "tool_name": "Kivio-server__html_render",
+                "tool_input": render_args
+            }
+        });
+        let mut grok_record = render_test_record("use_tool", grok_input.clone());
+        attach_external_html_render(
+            &mut grok_record,
+            &conversation,
+            &render_result(&grok_ref),
+            false,
+        );
+        assert_eq!(grok_record.structured_content, Some(grok_ref));
+
+        // Foreign server inside grok_build::use_tool must NOT consume a pending render.
+        let untouched = queue_render(&conversation);
+        let mut foreign = render_test_record(
+            "use_tool",
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "title": "use_tool",
+                "_meta": {"x.ai/tool": {"namespace": "grok_build", "name": "use_tool"}},
+                "rawInput": {"variant": "UseTool", "tool_name": "other__html_render", "tool_input": render_args}
+            }),
+        );
+        attach_external_html_render(
+            &mut foreign,
+            &conversation,
+            &render_result(&untouched),
+            false,
+        );
+        assert_eq!(
+            foreign.structured_content.as_ref().unwrap()["rawInput"]["tool_name"],
+            "other__html_render"
+        );
+        assert!(crate::html_render::take_pending_render(
+            &conversation,
+            untouched["attachmentId"].as_str().unwrap()
+        )
+        .is_some());
+
+        // 2) OpenCode 2.x code mode `execute` attaches via nested input even if script returned no text.
+        let oc_id = format!("htmlrender-{}", Uuid::new_v4());
+        let oc_expected = serde_json::json!({
+            "type": "html_render", "attachmentId": oc_id, "title": "Brief", "height": 420
+        });
+        crate::html_render::record_pending_render(
+            &conversation,
+            serde_json::from_value(oc_expected.clone()).unwrap(),
+            &render_args,
+        );
+        let mut oc_record = render_test_record(
+            "execute",
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "name": "execute",
+                "rawOutput": {"metadata": {"toolCalls": [{
+                    "tool": "Kivio-server_html_render",
+                    "status": "completed",
+                    "input": render_args
+                }]}}
+            }),
+        );
+        attach_external_html_render(&mut oc_record, &conversation, "done", false);
+        assert_eq!(oc_record.structured_content, Some(oc_expected));
+
+        // 3) Gemini qualified toolCallId attaches even when display title is generic.
+        let gemini_ref = queue_render(&conversation);
+        let mut gemini_record = render_test_record(
+            "Render page",
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "title": "Render page",
+                "toolCallId": "mcp_Kivio-server_html_render__mcp_Kivio-server_html_render_1796095000000_0"
+            }),
+        );
+        attach_external_html_render(
+            &mut gemini_record,
+            &conversation,
+            &render_result(&gemini_ref),
+            false,
+        );
+        assert_eq!(gemini_record.structured_content, Some(gemini_ref));
+
+        // 4) Grok direct delegate_task preserves kivioMcpResult.
+        let delegate_receipt = serde_json::json!({"id": "task_1", "thread_id": "conv_child"});
+        let mut grok_delegate = render_test_record(
+            "use_tool",
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "title": "use_tool",
+                "_meta": {"x.ai/tool": {"namespace": "grok_build", "name": "use_tool"}},
+                "rawInput": {"variant": "UseTool", "tool_name": "Kivio-server__delegate_task", "tool_input": {"task": "hi"}}
+            }),
+        );
+        preserve_kivio_mcp_result(&mut grok_delegate, &delegate_receipt.to_string(), None);
+        assert_eq!(
+            grok_delegate.structured_content.as_ref().unwrap()["kivioMcpResult"],
+            delegate_receipt
+        );
+    }
+
+    #[test]
+    fn native_acp_agents_do_not_auto_allow_ordinary_tools_without_sandbox() {
+        for id in ["gemini", "kimi", "hermes"] {
+            let def = crate::external_agents::registry::get_agent_def(id).expect(id);
+            assert!(
+                !should_auto_allow_external_tools(def, &[], None),
+                "{id} with default None sandbox must require host approval"
+            );
+            assert!(
+                !should_auto_allow_external_tools(def, &[], Some("")),
+                "{id} with empty sandbox must require host approval"
+            );
+        }
+        for id in ["opencode", "antigravity", "grok"] {
+            let def = crate::external_agents::registry::get_agent_def(id).expect(id);
+            assert!(
+                should_auto_allow_external_tools(def, &[], None),
+                "{id} unrestricted default should auto-allow ordinary tools"
+            );
         }
     }
 

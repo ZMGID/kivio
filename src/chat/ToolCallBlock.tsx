@@ -1,12 +1,11 @@
 import { type ComponentType, type ReactNode, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useWorkDisclosure } from './workDisclosure'
 import { ChatDisclosureBody } from './ChatDisclosureBody'
-import { FileIcon } from '../components/FileIcon'
 import { Button } from '../components/Button'
 import { ExternalSubagentEvents, SubagentTimelineEvents } from './SubagentTimelineEvents'
 import { McpActionReceipt, ScheduledTasksLink } from './McpActionReceipt'
 import { mcpActionReceipt, scheduleCallLabel, type McpActionReceiptData, type ScheduleCall } from './mcpActionReceipts'
-import { AlertCircle, ChevronDown, CircleSlash, ExternalLink, ImageOff, XCircle } from 'lucide-react'
+import { AlertCircle, Brain, ChevronDown, CircleSlash, ExternalLink, ImageOff, XCircle, type LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
 import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import { normalizeToolCallStatus } from './toolStatus'
@@ -26,7 +25,7 @@ import { ToolAccessIcon, ToolAgentIcon, ToolArtifactsIcon, ToolAskUserIcon, Tool
 import { ToolBrandIcon } from '../components/ToolBrandIcon'
 import { api } from '../api/tauri'
 import { HistoricalToolResult } from './HistoricalToolResult'
-import { useT, type I18n } from '../components/i18n'
+import { useLang, useT, type I18n } from '../components/i18n'
 import { automationHash, setHash } from './chatRoutes'
 import { loadAttachmentDataUrl } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
@@ -135,11 +134,24 @@ function toolPathArgument(args: Record<string, unknown> | null): string {
   )
 }
 
-type ToolGlyphComponent = ComponentType<{ size?: number; strokeWidth?: number; className?: string; 'data-tool-icon'?: string }>
+type ToolGlyphComponent = LucideIcon | ComponentType<{ size?: number; strokeWidth?: number; className?: string; 'data-tool-icon'?: string }>
 
 interface ResolvedToolGlyph {
   Icon: ToolGlyphComponent
   iconId?: string
+}
+
+function isDirectoryReadToolCall(toolCall: ToolCallRecord): boolean {
+  const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
+  if (Array.isArray(structured?.entries)) return true
+  const rawResult = toolCall.result_preview ?? toolCall.resultPreview ?? toolCall.result ?? toolCall.output
+  if (typeof rawResult === 'string') {
+    if (/^\s*\{[\s\S]{0,240}"entries"\s*:\s*\[/.test(rawResult)) return true
+  } else if (Array.isArray(objectValue(rawResult)?.entries)) {
+    return true
+  }
+  const path = toolPathArgument(parsedArguments(toolCall))
+  return Boolean(path && /[\\/]$/.test(path.trim()))
 }
 
 function toolGlyph(toolCall: ToolCallRecord): ResolvedToolGlyph | undefined {
@@ -148,7 +160,7 @@ function toolGlyph(toolCall: ToolCallRecord): ResolvedToolGlyph | undefined {
   switch (raw) {
     case 'read':
     case 'read_file':
-      return toolCall.source === 'external_cli' ? { Icon: ToolReadIcon } : undefined
+      return isDirectoryReadToolCall(toolCall) ? { Icon: ToolFolderIcon } : { Icon: ToolReadIcon }
     case 'image_view':
       return { Icon: LensIcon, iconId: 'lens' }
     case 'view_file_outline':
@@ -158,10 +170,10 @@ function toolGlyph(toolCall: ToolCallRecord): ResolvedToolGlyph | undefined {
       return { Icon: ToolSymbolIcon }
     case 'edit':
     case 'edit_file':
-      return toolCall.source === 'external_cli' ? { Icon: ToolEditIcon } : undefined
+      return { Icon: ToolEditIcon }
     case 'write':
     case 'write_file':
-      return toolCall.source === 'external_cli' ? { Icon: ToolWriteIcon } : undefined
+      return { Icon: ToolWriteIcon }
     case 'bash':
     case 'run_command':
     case 'bash_output':
@@ -265,8 +277,9 @@ function toolGlyph(toolCall: ToolCallRecord): ResolvedToolGlyph | undefined {
     case 'memory_read':
     case 'memory_search':
     case 'memory_modify':
-    case 'think':
       return { Icon: MemoryIcon, iconId: 'memory' }
+    case 'think':
+      return { Icon: Brain, iconId: 'think' }
     case 'save_assistant':
       return { Icon: ToolSaveIcon }
     case 'mixer_vision':
@@ -896,6 +909,7 @@ function InlineDiffStats({ additions, removals }: { additions: number; removals:
 
 function FileMutationDetails({ mutation }: { mutation: FileMutationStructuredContent }) {
   const t = useT()
+  const lang = useLang()
   const files = mutation.files ?? []
   const warnings = mutation.warnings ?? []
   const diagnostics = mutation.diagnostics ?? []
@@ -949,7 +963,7 @@ function FileMutationDetails({ mutation }: { mutation: FileMutationStructuredCon
       )}
       {diff && (
         <div className="custom-scrollbar max-h-96 overflow-auto">
-          <DiffView patch={diff} lang="zh" />
+          <DiffView patch={diff} lang={lang} />
         </div>
       )}
     </div>
@@ -1728,10 +1742,6 @@ function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: 
     return <img src="/kivio-server.png" alt="" aria-hidden="true" width={14} height={14}
       className={`shrink-0 scale-175 object-contain${iconMotion}`} />
   }
-  if (!resolvedGlyph && ['read', 'read_file', 'write', 'write_file', 'edit', 'edit_file'].includes(raw)) {
-    return <FileIcon name={toolPathArgument(parsedArguments(toolCall))} size={14}
-      className={`shrink-0${iconMotion}`} />
-  }
   if (!resolvedGlyph && brand) {
     return <ToolBrandIcon brand={brand} size={14} className={`shrink-0 text-neutral-400 dark:text-neutral-500${iconMotion}`} />
   }
@@ -1802,7 +1812,10 @@ export function ToolCallCluster({
     appliedReveal.current = revealReasoning
     if (!open) setOpen(true)
   }, [open, revealReasoning, setOpen])
-  const summary = summarizeToolGroup(segments, toolCalls, toolCallById, messageStreaming)
+  const summary = useMemo(
+    () => summarizeToolGroup(segments, toolCalls, toolCallById, messageStreaming),
+    [segments, toolCalls, toolCallById, messageStreaming],
+  )
   let activeTool: ToolCallRecord | undefined
   if (messageStreaming) {
     for (let index = toolCalls.length - 1; index >= 0; index -= 1) {
@@ -1843,7 +1856,7 @@ export function ToolCallCluster({
           setOpen(!open)
         }}
       >
-        {showReasoning ? <MemoryIcon size={14} strokeWidth={1.85} data-tool-icon="memory" className="shrink-0 text-neutral-400 dark:text-neutral-500" /> :
+        {showReasoning ? <Brain size={14} className="shrink-0 text-neutral-400 dark:text-neutral-500" /> :
           currentTool && displayStatus ? <ToolTypeIcon toolCall={currentTool} status={displayStatus} /> : <ToolGenericIcon size={14} className="shrink-0" />}
         <span className={`min-w-0 truncate${target || reasoningPreview ? ' max-w-[60%] shrink-0' : ''}${activeTool && currentStatus === 'running' ? ' chat-motion-tool-shimmer' : ''}`}>
           {open ? t.chatToolActivitiesCount.replace('{n}', String(activityCount ?? segments.length)) :

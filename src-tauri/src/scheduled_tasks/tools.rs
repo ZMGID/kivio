@@ -216,9 +216,7 @@ fn dispatch<R: Runtime>(
             Err("编排子对话只能查看定时任务".into())
         }
         ScheduleAction::Create(args) => {
-            if access == ScheduleAccess::McpWrite {
-                validate_automation_prompt(&args.prompt)?;
-            }
+            validate_automation_prompt(&args.prompt)?;
             let now = now_secs();
             let schedule = schedule_from(args.schedule, args.delay_minutes, now)?
                 .ok_or("需要提供 schedule 或 delay_minutes")?;
@@ -249,7 +247,7 @@ fn dispatch<R: Runtime>(
             let schedule = schedule_from(args.schedule, args.delay_minutes, now)?;
             let enabled = args.enabled.unwrap_or(task.enabled);
             let prompt = args.prompt.as_deref().unwrap_or(&task.prompt);
-            if access == ScheduleAccess::McpWrite && (enabled || args.prompt.is_some()) {
+            if enabled || args.prompt.is_some() {
                 validate_automation_prompt(prompt)?;
             }
             let saved = svc.save_checked(
@@ -619,6 +617,54 @@ mod tests {
             Some(5),
             0
         )
+        .is_err());
+    }
+
+    #[test]
+    fn native_write_validates_automation_prompt_on_create_and_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path(), true);
+        let app = app.handle();
+        let call_native = |arguments: Value| {
+            dispatch(
+                app,
+                "caller",
+                ScheduleAccess::NativeWrite,
+                arguments,
+                |task| {
+                    let (run, _) =
+                        service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
+                    Ok(run)
+                },
+            )
+        };
+        let slash_err = call_native(json!({
+            "action": "create",
+            "prompt": "/clear",
+            "delay_minutes": 10
+        }))
+        .unwrap_err();
+        assert!(!slash_err.is_empty());
+        let plan_err = call_native(json!({
+            "action": "create",
+            "prompt": "按计划执行",
+            "delay_minutes": 10
+        }))
+        .unwrap_err();
+        assert!(!plan_err.is_empty());
+
+        let created = call_native(json!({
+            "action": "create",
+            "prompt": "汇总今天的进展",
+            "delay_minutes": 10
+        }))
+        .unwrap();
+        let id = created["created"]["id"].as_str().unwrap();
+        assert!(call_native(json!({
+            "action": "update",
+            "id": id,
+            "prompt": "/compact"
+        }))
         .is_err());
     }
 

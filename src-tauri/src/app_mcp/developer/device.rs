@@ -192,6 +192,16 @@ pub(super) async fn call(
     Ok(result)
 }
 
+pub(crate) fn close_conversation_devices(conversation_id: &str) {
+    let id = conversation_id.to_owned();
+    tauri::async_runtime::spawn(async move {
+        let mut opened = OPEN.lock().await;
+        if let Some(open) = opened.as_mut() {
+            open.remove(&id);
+        }
+    });
+}
+
 async fn control(
     tool: DeveloperTool,
     context: &Context<'_>,
@@ -260,26 +270,33 @@ async fn control(
         }
         return screenshot_result(&device, &bytes);
     }
-    let mut opened = OPEN.lock().await;
-    let open = opened.get_or_insert_with(HashMap::new);
     match tool {
         DeviceOpen => {
             let (devices, status) = tools.inventory(context.cwd).await;
-            let last = open
-                .get(context.conversation_id)
-                .and_then(|open| open.last());
-            let device =
-                pick(&devices, target, args["platform"].as_str(), last).map_err(|error| {
+            let last = OPEN
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|open| open.get(context.conversation_id))
+                .and_then(|open| open.last())
+                .cloned();
+            let device = pick(&devices, target, args["platform"].as_str(), last.as_ref()).map_err(
+                |error| {
                     if devices.is_empty() {
                         format!("{error}. Local toolchain: {status:?}")
                     } else {
                         error
                     }
-                })?;
+                },
+            )?;
             let device = tools.open(context.cwd, device).await?;
-            let selection = open.entry(context.conversation_id.to_owned()).or_default();
-            selection.retain(|item| item.id != device.id || item.platform != device.platform);
-            selection.push(device.clone());
+            {
+                let mut opened = OPEN.lock().await;
+                let open = opened.get_or_insert_with(HashMap::new);
+                let selection = open.entry(context.conversation_id.to_owned()).or_default();
+                selection.retain(|item| item.id != device.id || item.platform != device.platform);
+                selection.push(device.clone());
+            }
             let cli = match device.platform {
                 Platform::Android => {
                     json!({"command":tools.adb()?.to_string_lossy(),"targetArgs":["-s",device.id]})
@@ -298,45 +315,53 @@ async fn control(
             Ok(json!({"device":device.output(),"deviceCli":cli,"quickStart":quick_start}).into())
         }
         DeviceClose => {
-            let selected = open
-                .get(context.conversation_id)
-                .into_iter()
-                .flatten()
-                .filter(|device| target.is_none_or(|id| device.id == id))
-                .cloned()
-                .collect::<Vec<_>>();
             let shutdown = args["shutdown"] == true;
-            for device in &selected {
-                if shutdown
-                    && open.iter().any(|(id, items)| {
-                        id != context.conversation_id
-                            && items.iter().any(|item| {
-                                item.id == device.id && item.platform == device.platform
-                            })
-                    })
-                {
-                    return Err("This device is open in another conversation".into());
+            let selected = {
+                let mut opened = OPEN.lock().await;
+                let open = opened.get_or_insert_with(HashMap::new);
+                let selected = open
+                    .get(context.conversation_id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|device| target.is_none_or(|id| device.id == id))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for device in &selected {
+                    if shutdown
+                        && open.iter().any(|(id, items)| {
+                            id != context.conversation_id
+                                && items.iter().any(|item| {
+                                    item.id == device.id && item.platform == device.platform
+                                })
+                        })
+                    {
+                        return Err("This device is open in another conversation".into());
+                    }
+                    if shutdown
+                        && device.platform == Platform::Android
+                        && !device.id.starts_with("emulator-")
+                    {
+                        return Err(
+                            "Only Android emulators and iOS Simulators can be shut down by this tool"
+                                .into(),
+                        );
+                    }
                 }
-                if shutdown
-                    && device.platform == Platform::Android
-                    && !device.id.starts_with("emulator-")
-                {
-                    return Err(
-                        "Only Android emulators and iOS Simulators can be shut down by this tool"
-                            .into(),
-                    );
-                }
-            }
+                selected
+            };
             for device in &selected {
                 if shutdown {
                     tools.shutdown(context.cwd, device).await?;
                 }
-                if let Some(devices) = open.get_mut(context.conversation_id) {
-                    devices.retain(|item| item != device);
+                let mut opened = OPEN.lock().await;
+                if let Some(open) = opened.as_mut() {
+                    if let Some(devices) = open.get_mut(context.conversation_id) {
+                        devices.retain(|item| item != device);
+                    }
+                    if open.get(context.conversation_id).is_some_and(Vec::is_empty) {
+                        open.remove(context.conversation_id);
+                    }
                 }
-            }
-            if open.get(context.conversation_id).is_some_and(Vec::is_empty) {
-                open.remove(context.conversation_id);
             }
             Ok(json!({"closed":selected.len(),"shutdown":shutdown && !selected.is_empty()}).into())
         }

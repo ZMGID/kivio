@@ -1362,10 +1362,7 @@ fn acp_result_content(
     terminals: Option<&AcpTerminalHost>,
 ) -> Option<String> {
     if let Some(output) = update.get("rawOutput") {
-        if output["type"] == "MCP"
-            && output["server_name"] == crate::app_mcp::SERVER_NAME
-            && output["tool_name"] == "tool_call"
-        {
+        if output["type"] == "MCP" && output["server_name"] == crate::app_mcp::SERVER_NAME {
             if let Some(text) = output.pointer("/output/OkayOutput").and_then(Value::as_str) {
                 return Some(text.to_string());
             }
@@ -1780,6 +1777,7 @@ pub(crate) fn todo_state_from_acp_tool(
     let tool_name = input
         .get("name")
         .or_else(|| input.get("toolName"))
+        .or_else(|| input.pointer("/_meta/x.ai/tool/name"))
         .or_else(|| input.get("title"))
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1795,7 +1793,9 @@ pub(crate) fn todo_state_from_acp_tool(
                 .and_then(Value::as_array)?,
             "acp-step",
         ),
-        Some("todowrite" | "todo_write" | "settodolist" | "set_todo_list" | "todolist" | "todo_list") => (
+        Some(
+            "todowrite" | "todo_write" | "settodolist" | "set_todo_list" | "todolist" | "todo_list",
+        ) => (
             input
                 .pointer("/rawOutput/metadata/todos")
                 .and_then(Value::as_array)
@@ -1836,9 +1836,10 @@ pub(crate) fn todo_state_from_acp_tool(
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("{id_prefix}-{}", index + 1));
-        if !seen.insert(id.clone()) {
-            id = format!("{id_prefix}-{}", index + 1);
-            seen.insert(id.clone());
+        let mut suffix = index + 1;
+        while !seen.insert(id.clone()) {
+            id = format!("{id_prefix}-{suffix}");
+            suffix += 1;
         }
         let status = match entry.get("status").and_then(Value::as_str) {
             Some("in_progress") => crate::chat::types::AgentTodoStatus::InProgress,
@@ -2052,6 +2053,9 @@ pub struct AcpSession {
     /// detection (N3). `None` = agent default.
     current_model: Option<String>,
     current_reasoning: Option<String>,
+    /// Reasoning level advertised by the CLI at handshake or model switch, before any
+    /// explicit override — used to restore CLI default when `"default"` is not offered.
+    default_reasoning: Option<String>,
     model_catalog: AcpModelCatalog,
     terminals: Option<AcpTerminalHost>,
 }
@@ -2222,6 +2226,7 @@ fn reasoning_action(
     desired: &Option<String>,
     config_id: &Option<String>,
     supports_default: bool,
+    default_reasoning: &Option<String>,
 ) -> ReasoningAction {
     if current == desired {
         return ReasoningAction::NoChange;
@@ -2236,8 +2241,15 @@ fn reasoning_action(
             value: "default".to_string(),
         },
         // When the CLI's selector has no "default" option (e.g. Grok 1.0.92, Antigravity),
-        // an unset override must keep the CLI's own effort instead of sending an invalid value.
-        (Some(_), None) => ReasoningAction::NoChange,
+        // an unset override keeps the CLI's advertised default instead of sending "default";
+        // if the session was previously moved to an explicit level, switch back to that default.
+        (Some(cfg), None) => match default_reasoning {
+            Some(def) if current.as_deref() != Some(def.as_str()) => ReasoningAction::SetConfig {
+                config_id: cfg.clone(),
+                value: def.clone(),
+            },
+            _ => ReasoningAction::NoChange,
+        },
         (None, _) => ReasoningAction::Reconnect,
     }
 }
@@ -2552,6 +2564,11 @@ impl AcpSession {
                 model_catalog,
             )) => {
                 // Config options report the applied level; launch-flag effort is already in argv.
+                let default_reasoning = if reasoning_config_id.is_some() {
+                    current_reasoning.clone()
+                } else {
+                    None
+                };
                 let current_reasoning = if reasoning_config_id.is_some() {
                     current_reasoning
                 } else {
@@ -2581,6 +2598,7 @@ impl AcpSession {
                     reasoning_supports_default,
                     current_model,
                     current_reasoning,
+                    default_reasoning,
                     model_catalog,
                     terminals,
                 })
@@ -2654,6 +2672,7 @@ impl AcpSession {
                     (self.model_config_id, self.reasoning_config_id) = find_config_ids(&selected);
                     (self.current_reasoning, self.reasoning_supports_default) =
                         acp_reasoning_state(&selected);
+                    self.default_reasoning = self.current_reasoning.clone();
                 }
             }
             self.current_model = desired_model;
@@ -2665,6 +2684,7 @@ impl AcpSession {
             &desired_reasoning,
             &self.reasoning_config_id,
             self.reasoning_supports_default,
+            &self.default_reasoning,
         ) {
             ReasoningAction::NoChange => {}
             ReasoningAction::SetConfig { config_id, value } => {
@@ -2687,7 +2707,11 @@ impl AcpSession {
                 )
                 .await?
                 .into_result()?;
-                self.current_reasoning = desired_reasoning;
+                self.current_reasoning = if value.eq_ignore_ascii_case("default") {
+                    None
+                } else {
+                    Some(value)
+                };
             }
             // Reasoning is a launch flag (grok) — only a relaunch with new args applies it.
             ReasoningAction::Reconnect => return Err(NEEDS_RECONNECT.to_string()),
@@ -5974,9 +5998,23 @@ mod tests {
     #[test]
     fn grok_kivio_dispatcher_returns_the_nested_mcp_output() {
         let text = r#"{"created":{"id":"fixture-saved","nextRunAt":"09:00"}}"#;
-        for (server, expected) in [("Kivio-server", text), ("calendar", "tool")] {
+        for (server, tool_name, expected) in [
+            ("Kivio-server", "tool_call", text),
+            (
+                "Kivio-server",
+                "html_render",
+                "Rendered page htmlrender-12345678-1234-4234-8234-123456789abc.",
+            ),
+            ("calendar", "tool_call", "tool"),
+            ("calendar", "html_render", "tool"),
+        ] {
+            let body = if tool_name == "html_render" {
+                "Rendered page htmlrender-12345678-1234-4234-8234-123456789abc."
+            } else {
+                text
+            };
             let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"completed",
-                "rawOutput":{"type":"MCP","tool_name":"tool_call","server_name":server,"output":{"OkayOutput":text}}});
+                "rawOutput":{"type":"MCP","tool_name":tool_name,"server_name":server,"output":{"OkayOutput":body}}});
             let mut events = Vec::new();
             apply_acp_session_update(
                 update.as_object().unwrap(),
@@ -5984,7 +6022,8 @@ mod tests {
                 &mut |event| events.push(event),
             );
             assert!(
-                matches!(events.last(), Some(UnifiedAgentEvent::ToolResult { content, is_error:false, .. }) if content == expected)
+                matches!(events.last(), Some(UnifiedAgentEvent::ToolResult { content, is_error:false, .. }) if content == expected),
+                "server={server} tool_name={tool_name} events={events:?}"
             );
         }
     }
@@ -7093,7 +7132,7 @@ mod tests {
         let cur = Some("high".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning".to_string()), false),
+            reasoning_action(&cur, &want, &Some("reasoning".to_string()), false, &None),
             ReasoningAction::NoChange
         );
     }
@@ -7103,7 +7142,13 @@ mod tests {
         let cur = Some("low".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning_effort".to_string()), false),
+            reasoning_action(
+                &cur,
+                &want,
+                &Some("reasoning_effort".to_string()),
+                false,
+                &None,
+            ),
             ReasoningAction::SetConfig {
                 config_id: "reasoning_effort".to_string(),
                 value: "high".to_string(),
@@ -7115,12 +7160,44 @@ mod tests {
     fn reasoning_action_skips_default_when_selector_has_no_default_option() {
         let cur = Some("high".to_string());
         let want = None;
+        // Already at the CLI's advertised default -> no change.
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning_effort".to_string()), false),
+            reasoning_action(
+                &cur,
+                &want,
+                &Some("reasoning_effort".to_string()),
+                false,
+                &Some("high".to_string()),
+            ),
+            ReasoningAction::NoChange
+        );
+        // Previously switched away from the CLI's default -> restore the advertised default.
+        assert_eq!(
+            reasoning_action(
+                &Some("low".to_string()),
+                &want,
+                &Some("reasoning_effort".to_string()),
+                false,
+                &Some("high".to_string()),
+            ),
+            ReasoningAction::SetConfig {
+                config_id: "reasoning_effort".to_string(),
+                value: "high".to_string(),
+            }
+        );
+        // When default is unknown and selector has no "default" option -> keep current.
+        assert_eq!(
+            reasoning_action(
+                &cur,
+                &want,
+                &Some("reasoning_effort".to_string()),
+                false,
+                &None,
+            ),
             ReasoningAction::NoChange
         );
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning".to_string()), true),
+            reasoning_action(&cur, &want, &Some("reasoning".to_string()), true, &None),
             ReasoningAction::SetConfig {
                 config_id: "reasoning".to_string(),
                 value: "default".to_string(),
@@ -7134,7 +7211,7 @@ mod tests {
         let cur = Some("low".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &None, false),
+            reasoning_action(&cur, &want, &None, false, &None),
             ReasoningAction::Reconnect
         );
     }

@@ -234,6 +234,12 @@ impl Webhooks {
         let mut hooks = self.0.lock();
         hooks.retain(|_, b| b.source != binding.source || b.id != binding.id);
         if hooks.len() >= 128 {
+            hooks.retain(|_, b| {
+                task(&b.app, &b.source, &b.id, Some(&b.grant))
+                    .is_ok_and(|current| current.revision == b.revision)
+            });
+        }
+        if hooks.len() >= 128 {
             return Err("Too many active schedule webhooks".into());
         }
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -257,22 +263,26 @@ impl Webhooks {
         if !self.0.lock().contains_key(&key) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(5), to_bytes(request.into_body(), 4096)).await,
-            Ok(Ok(_))
-        ) {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-        }
-        let mut hooks = self.0.lock();
-        let Some(binding) = hooks.get_mut(&key) else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        if binding
-            .last
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        match tokio::time::timeout(Duration::from_secs(5), to_bytes(request.into_body(), 4096))
+            .await
         {
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
         }
+        let binding = {
+            let hooks = self.0.lock();
+            let Some(binding) = hooks.get(&key) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            if binding
+                .last
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+            {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+            binding.clone()
+        };
         let Ok(current) = task(
             &binding.app,
             &binding.source,
@@ -284,12 +294,30 @@ impl Webhooks {
         if current.revision != binding.revision {
             return StatusCode::GONE.into_response();
         }
-        match scheduled_tasks::start_run(&binding.app, current, RunTrigger::Webhook, None) {
-            Ok(run) => {
-                binding.last = Some(Instant::now());
-                (StatusCode::ACCEPTED, Json(json!({"run_id":run.id}))).into_response()
+        {
+            let mut hooks = self.0.lock();
+            let Some(live) = hooks.get_mut(&key) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            if live.revision != binding.revision {
+                return StatusCode::GONE.into_response();
             }
-            Err(_) => StatusCode::CONFLICT.into_response(),
+            if live
+                .last
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+            {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+            live.last = Some(Instant::now());
+        }
+        match scheduled_tasks::start_run(&binding.app, current, RunTrigger::Webhook, None) {
+            Ok(run) => (StatusCode::ACCEPTED, Json(json!({"run_id":run.id}))).into_response(),
+            Err(_) => {
+                if let Some(live) = self.0.lock().get_mut(&key) {
+                    live.last = None;
+                }
+                StatusCode::CONFLICT.into_response()
+            }
         }
     }
 }

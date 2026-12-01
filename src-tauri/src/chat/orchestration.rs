@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -259,13 +261,13 @@ impl Tool {
             Self::Organize => ("Pin, archive, snooze, settle, or mark a thread unread. snooze needs an RFC 3339 snoozed_until. Settling a running thread takes effect only when its turn succeeds with no queued work.", json!({"thread_id":string(),"action":{"enum":["pin","unpin","archive","unarchive","snooze","unsnooze","settle","unsettle","mark_unread","mark_read"]},"snoozed_until":string()}), json!(["action"])),
             Self::Configure => ("Read the thread's current provider, model, reasoning level, and permission mode. Set model or reasoning (or \"default\" to clear reasoning override) with the same runtime. For a built-in thread, provider_id may select a configured provider.", json!({"thread_id":string(),"model":string(),"provider_id":string(),"reasoning":string()}), json!([])),
             Self::Transfer => ("Fork a persisted thread at message_id (default latest saved message). merge_back attaches visible text since that fork to the original thread's next message, up to 16,000 characters. status shows transfers and delivery.", json!({"thread_id":string(),"action":{"enum":["fork","merge_back","status"]},"target_thread_id":string(),"message_id":string()}), json!(["action"])),
-            Self::Wait => ("Wait for an exact queue task_id, a retained run_id, or the currently running replies of a thread. Idle threads return immediately. Timeout returns timed_out and leaves work running.", json!({"thread_id":string(),"task_id":string(),"run_id":string(),"timeout_ms":{"type":"integer","minimum":1,"maximum":60000}}), json!([])),
+            Self::Wait => ("Wait for a delegated task_id, a retained run_id, or the currently running replies of a thread (up to 60s). Idle threads return immediately. On timeout, if the result includes `next`, end your turn to receive the completion wake notice instead of polling; without `next`, call again.", json!({"thread_id":string(),"task_id":string(),"run_id":string(),"timeout_ms":{"type":"integer","minimum":1,"maximum":60000}}), json!([])),
             Self::Launch => ("Create a Kivio thread using an agent from the agents view. Optional model and reasoning configure the target model and effort (pass \"default\" to clear inherited reasoning). The default inherits this thread's workspace. Select project_id or a root, existing_worktree or worktree workspace_strategy with one-time approval.", json!({"title":string()}), json!(["title"])),
             Self::Send => ("Send text to an accessible thread. queue (default) starts a new turn when idle. steer requires a runtime accepting mid-turn input. auto tries steering, then queues. restart interrupts the active reply and queues a new turn. request_id deduplicates queued sends.", json!({"thread_id":string(),"text":string(),"request_id":string(),"mode":{"enum":["auto","queue","steer","restart"]}}), json!(["thread_id","text"])),
             Self::Interrupt => ("Stop a specific run or all active replies in an accessible destination thread.", json!({"thread_id":string(),"run_id":string()}), json!(["thread_id"])),
             Self::Queue => ("List, read, edit, cancel, promote_to_steer, or reorder messages in a destination thread's send queue. Only queued messages can change. Reorder before before_id, or omit before_id to move to the end.", json!({"action":{"type":"string","enum":["list","read","edit","cancel","reorder","promote_to_steer"]},"thread_id":string(),"id":string(),"text":string(),"before_id":string(),"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["action"])),
-            Self::Delegate => ("Create a child thread and queue an independent task. Chat callers receive a completion notice when idle unless wake_on_completion is false. Reading the finished task acknowledges it. Choose an available agent, model, and reasoning (see orchestrator_capabilities; pass \"default\" to clear inherited reasoning), or inherit the current runtime. mode=wait waits up to 45 seconds and returns early when human input is needed.", json!({"task":string(),"title":string(),"request_id":string(),"wake_on_completion":{"type":"boolean"},"mode":{"enum":["async","wait"]},"timeout_ms":{"type":"integer","minimum":1,"maximum":45000}}), json!(["task"])),
-            Self::TaskStatus => ("Get the state and result of an exact delegated task or queued message by its id.", json!({"task_id":string()}), json!(["task_id"])),
+            Self::Delegate => ("Create a child thread and queue an independent task. Default mode=async: chat callers receive a completion wake notice when idle unless wake_on_completion is false; when the receipt includes `next`, continue other work and end your turn instead of polling task_status. Choose an available agent, model, and reasoning (see orchestrator_capabilities; pass \"default\" to clear inherited reasoning), or inherit the current runtime. Use mode=wait (up to 45s) or kivio_thread_wait (up to 60s) only if this turn must block for the result.", json!({"task":string(),"title":string(),"request_id":string(),"wake_on_completion":{"type":"boolean"},"mode":{"enum":["async","wait"]},"timeout_ms":{"type":"integer","minimum":1,"maximum":45000}}), json!(["task"])),
+            Self::TaskStatus => ("Read one delegated task or queued message by id. Do not poll a running task when its receipt says completion wakes this thread; end your turn and wait for the wake notice. Reading a finished task marks it delivered. If you must block in the current turn, use kivio_thread_wait.", json!({"task_id":string()}), json!(["task_id"])),
             Self::TaskCancel => ("Cancel a queued or running task by id. For a delegation, also cancel work dispatched inside its child thread and descendants. Finished results are retained.", json!({"task_id":string()}), json!(["task_id"])),
             Self::Schedule => {
                 let tool = crate::scheduled_tasks::tools::tool_definition();
@@ -414,7 +416,9 @@ impl Tool {
             | Self::TaskStatus => true,
             Self::Queue => matches!(action, Some("list" | "read")),
             Self::Configure => {
-                arguments.get("model").is_none() && arguments.get("provider_id").is_none()
+                arguments.get("model").is_none()
+                    && arguments.get("provider_id").is_none()
+                    && arguments.get("reasoning").is_none()
             }
             Self::Transfer => action == Some("status"),
             Self::Schedule => action == Some("list"),
@@ -1325,15 +1329,52 @@ async fn cancel_task(
     Ok(result)
 }
 
+pub(crate) async fn prepare_deletion_scope(
+    app: &AppHandle,
+    roots: &[String],
+) -> Result<Vec<String>, String> {
+    let Some(queue) = app.try_state::<OrchestrationQueue>() else {
+        return Ok(Vec::new());
+    };
+    let _creation = CREATE_CHILD.lock().await;
+    let _steering = queue.steering_effects.write().await;
+    let descendants = queue.delegated_descendants(roots);
+    let all: HashSet<String> = roots.iter().chain(descendants.iter()).cloned().collect();
+    let reservations = queue.cancel_conversations_for_deletion(&all)?;
+    let state = app.state::<AppState>();
+    for (thread, reservation) in reservations {
+        state
+            .chat_runtime()
+            .cancel_reserved_turn(&thread, Some(&reservation));
+    }
+    Ok(descendants)
+}
+
+pub(crate) fn forget_deleted_conversations(app: &AppHandle, deleted_ids: &HashSet<String>) {
+    if deleted_ids.is_empty() {
+        return;
+    }
+    if let Some(queue) = app.try_state::<OrchestrationQueue>() {
+        if let Err(error) = queue.forget_conversations(deleted_ids) {
+            eprintln!("Failed to forget deleted conversations from orchestration queue: {error}");
+        }
+    }
+}
+
+const RUNNING_TASK_NEXT: &str = "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left.";
+
 fn receipt(entry: QueuedMessage) -> Result<Value, String> {
     let work_state = match entry.status {
         QueueStatus::WaitingForChildren => "waiting_for_children",
         status if status.is_pending() => "working",
         _ => "result_available",
     };
-    Ok(
-        json!({"id":entry.id,"thread_id":entry.thread_id,"status":entry.status,"work_state":work_state,"response":entry.response,"response_truncated":entry.response_truncated,"output_submitted":entry.output.is_some(),"output":entry.output.map(|o|o.value),"error":entry.error}),
-    )
+    let show_next = entry.is_delegation() && entry.status.is_pending() && entry.wakes_parent();
+    let mut payload = json!({"id":entry.id,"thread_id":entry.thread_id,"status":entry.status,"work_state":work_state,"response":entry.response,"response_truncated":entry.response_truncated,"output_submitted":entry.output.is_some(),"output":entry.output.map(|o|o.value),"error":entry.error});
+    if show_next {
+        payload["next"] = json!(RUNNING_TASK_NEXT);
+    }
+    Ok(payload)
 }
 
 async fn queue_action(

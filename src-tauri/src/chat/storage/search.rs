@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, fs};
+use std::{cmp::Ordering, collections::HashSet, fs};
 
 use serde::Serialize;
 use tauri::AppHandle;
@@ -27,6 +27,8 @@ pub struct ConversationLibraryQuery {
     pub provider_id: Option<String>,
     /// builtin | external | 空
     pub runtime_kind: Option<String>,
+    /// 由上层排除的会话 ID（例如父对话仍存在的受管委派子对话）。
+    pub exclude_ids: HashSet<String>,
 }
 
 /// 对话库分页结果。
@@ -47,6 +49,10 @@ pub fn query_conversations(
     let limit = query.limit.clamp(1, 200);
     let offset = query.offset;
     let mut items = load_index_or_scan(app)?.conversations;
+
+    if !query.exclude_ids.is_empty() {
+        items.retain(|c| !query.exclude_ids.contains(&c.id));
+    }
 
     let shelf = query.shelf.trim().to_ascii_lowercase();
     // Conversation timestamps are unix seconds (chrono::Local::now().timestamp()).

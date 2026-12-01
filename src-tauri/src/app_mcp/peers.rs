@@ -49,22 +49,23 @@ struct Connection {
 
 impl Connection {
     async fn post(&self, action: &Action) -> Result<Value, String> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(
-                if matches!(action, Action::Wait { .. } | Action::Catalog { .. }) {
-                    Duration::from_secs(65)
-                } else {
-                    Duration::from_secs(15)
-                },
-            )
-            .build()
-            .map_err(|_| "Could not initialize the peer connection")?;
-        let mut response = client
+        static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("peer loopback client")
+        });
+        let timeout = if matches!(action, Action::Wait { .. } | Action::Catalog { .. }) {
+            Duration::from_secs(65)
+        } else {
+            Duration::from_secs(15)
+        };
+        let mut response = CLIENT
             .post(format!("http://127.0.0.1:{}{PATH}", self.port))
             .header("host", format!("127.0.0.1:{}", self.target_port))
             .bearer_auth(&self.token)
+            .timeout(timeout)
             .json(action)
             .send()
             .await
@@ -197,8 +198,15 @@ impl Outgoing {
                     break;
                 };
                 for job in current {
-                    let Ok(result) = link.connection.post(&Action::Status { id: job }).await else {
-                        continue;
+                    let result = match link.connection.post(&Action::Status { id: job }).await {
+                        Ok(result) => result,
+                        Err(error)
+                            if error.ends_with("HTTP 401") || error.ends_with("HTTP 410") =>
+                        {
+                            outgoing.0.lock().waiting.remove(&environment);
+                            break;
+                        }
+                        Err(_) => continue,
                     };
                     if !terminal(&result) {
                         continue;
@@ -394,9 +402,12 @@ pub(super) fn include_peer_targets(
             return definition;
         }
         let mut remote = remote_delegation_schema();
-        if matches!(client, super::ChatMcpClient::Antigravity) {
-            // Antigravity adds toolSummary to the root before validating direct calls.
-            // Nested closed object variants would reject the CLI's own field.
+        if matches!(
+            client,
+            super::ChatMcpClient::Antigravity | super::ChatMcpClient::Dsh
+        ) {
+            // Antigravity adds toolSummary to the root before validating direct calls;
+            // dsh requires an object root without combining `type: "object"` and `oneOf`.
             definition["inputSchema"]["properties"]["target"] =
                 remote["properties"]["target"].take();
         } else {
