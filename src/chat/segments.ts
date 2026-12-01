@@ -88,9 +88,11 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   readbackgroundoutput: 'task_output',
   taskoutput: 'task_output',
   waittasks: 'wait_tasks',
+  waitagent: 'wait_tasks',
   waitcommandsorsubagents: 'wait_tasks',
   waitfor: 'wait_tasks',
   killtask: 'kill_task',
+  killcommandorsubagent: 'kill_task',
   killterminalcommand: 'kill_task',
   taskstop: 'kill_task',
   taskget: 'task_get',
@@ -731,17 +733,26 @@ export function lifecycleSubagentProvider(toolCall: ToolCallRecord, externalAgen
     if (meta?.is_mcp_tool_call === true || recordObject(meta?.['gemini-cli'])?.mcp) return null
     const title = recordString(args.title) || toolRecordRawName(toolCall)
     const tool = foldToolName(recordString(args.name) || recordString(args.toolName) || name)
-    const rawInput = recordObject(args.rawInput)
+    const rawInput = recordObject(args.rawInput) ?? args
     if (externalAgentId === 'gemini') return args.kind === 'think' && geminiSubagentTitle(title) ? 'gemini' : null
+    if (!externalAgentId && args.kind === 'think' && geminiSubagentTitle(title)) return 'gemini'
     if (externalAgentId === 'kimi') {
-      const agent = typeof rawInput?.description === 'string' && typeof rawInput.prompt === 'string'
+      const kimiLaunchTitle = /^Launching (?:background )?(?:agent swarm|\S+ agent)(?::|$)/i.test(title)
+      const agent = typeof rawInput?.prompt === 'string'
+        && (typeof rawInput.description === 'string'
+          || typeof rawInput.subagent_type === 'string'
+          || typeof rawInput.resume === 'string'
+          || typeof rawInput.run_in_background === 'boolean')
+      const resumeIds = rawInput?.resume_agent_ids
       const swarm = typeof rawInput?.prompt_template === 'string'
-        && (Array.isArray(rawInput.items) || Array.isArray(rawInput.resume_agent_ids))
-      return args.kind === 'other' && (tool === 'agent' || tool === 'agentswarm' || agent || swarm) ? 'kimi' : null
+        && (Array.isArray(rawInput.items) || (resumeIds != null && typeof resumeIds === 'object'))
+      return (!args.kind || args.kind === 'other') && (tool === 'agent' || tool === 'agentswarm' || kimiLaunchTitle || agent || swarm)
+        ? 'kimi' : null
     }
     if (externalAgentId === 'hermes') {
       const action = recordString(rawInput?.action)
-      return /^delegate_task(?:$|:\s)/i.test(title)
+      const hermesDelegate = tool === 'delegatetask' || /^delegate_task(?:$|:\s)/i.test(title)
+      return hermesDelegate
         && !['list', 'steer', 'stop'].includes(action)
         && !/^delegate_task:\s*(?:list|(?:steer|stop)\s+\S+)(?:\s+…)?$/i.test(title) ? 'hermes' : null
     }
@@ -754,6 +765,11 @@ export function lifecycleSubagentProvider(toolCall: ToolCallRecord, externalAgen
         ? 'antigravity' : null
     }
     if (!externalAgentId && antigravitySubagent) return 'antigravity'
+    if (externalAgentId === 'opencode') {
+      const opencodeTaskInput = typeof rawInput?.prompt === 'string'
+        && (typeof rawInput.subagent_type === 'string' || typeof rawInput.agent === 'string')
+      return args.kind === 'think' && (tool === 'subagent' || tool === 'task' || opencodeTaskInput) ? 'opencode' : null
+    }
     if (args.kind === 'think' && tool === 'subagent') return 'opencode'
     if (args.kind && args.kind !== 'think') return null
   }

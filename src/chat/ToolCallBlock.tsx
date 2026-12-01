@@ -1454,8 +1454,11 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'clock':
         return compactText(firstString(args?.currentTime) || durationArgLabel(args), 80)
       case 'wait_tasks': {
-        const ids = Array.isArray(args?.task_ids) ? args.task_ids : Array.isArray(args?.taskIds) ? args.taskIds : null
-        const label = ids?.length ? `${ids.length} tasks` : firstString(args?.task_id, args?.taskId)
+        const ids = Array.isArray(args?.task_ids) ? args.task_ids
+          : Array.isArray(args?.taskIds) ? args.taskIds
+          : Array.isArray(args?.agents) ? args.agents
+          : null
+        const label = ids?.length ? `${ids.length} tasks` : firstString(args?.task_id, args?.taskId, args?.agent)
         return compactText([label, durationArgLabel(args)].filter(Boolean).join(' · '), 120)
       }
       case 'task_get':
@@ -1485,7 +1488,7 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
         return compactText(firstString(args?.team_name, args?.name), 120)
       case 'send_message':
         return compactText([
-          firstString(args?.to, args?.recipient, args?.Recipient),
+          firstString(args?.to, args?.agent, args?.recipient, args?.Recipient),
           firstString(args?.summary, args?.message, args?.Message),
         ].filter(Boolean).join(' · '), 120)
       case 'list_mcp_resources':

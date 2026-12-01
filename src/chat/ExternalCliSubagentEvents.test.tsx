@@ -145,3 +145,85 @@ it.each([
   expect(screen.getByRole('button', { name: /状态未知/ })).toBeVisible()
   expect(screen.queryByRole('button', { name: /已完成/ })).not.toBeInTheDocument()
 })
+
+it('handles Kimi foreground [summary] unwrap, optional description, object resume_agent_ids, and imported ACP records', () => {
+  const kimiForeground = acp('Launching coder agent: Check parser', 'other', {
+    rawInput: { subagent_type: 'coder', prompt: 'Inspect parser edge cases' },
+  })
+  expect(lifecycleSubagentProvider(kimiForeground, 'kimi')).toBe('kimi')
+
+  const kimiSwarmResume = acp('Launching agent swarm', 'other', {
+    rawInput: {
+      prompt_template: 'Follow up on {item}',
+      resume_agent_ids: { parser: 'agent_1', lexer: 'agent_2' },
+    },
+  })
+  expect(lifecycleSubagentProvider(kimiSwarmResume, 'kimi')).toBe('kimi')
+
+  const importedKimi: ToolCallRecord = {
+    id: 'kimi-imported',
+    name: 'Launching coder agent: Check parser',
+    source: 'external_cli',
+    status: 'success',
+    arguments: JSON.stringify({ subagent_type: 'coder', prompt: 'Inspect parser edge cases' }),
+    structured_content: { sessionUpdate: 'tool_call', kind: 'other', title: 'Launching coder agent: Check parser' },
+    result_preview: 'agent_id: a1234567\nactual_subagent_type: coder\nstatus: completed\nstop_reason: end_turn\n\n[summary]\nKIMI_CLEAN_SUMMARY\n\nresume_hint: Call Agent(resume="a1234567", prompt="...") if needed.',
+  }
+  expect(lifecycleSubagentProvider(importedKimi, 'kimi')).toBe('kimi')
+
+  render(<ExternalSubagentRuntimeContext.Provider value="kimi">
+    <ToolCallBlock toolCall={importedKimi} />
+  </ExternalSubagentRuntimeContext.Provider>)
+  const row = screen.getByRole('button', { name: 'Check parser 已完成' })
+  fireEvent.click(row)
+  const dialog = within(screen.getByRole('dialog', { name: 'Check parser' }))
+  expect(dialog.getByText('KIMI_CLEAN_SUMMARY')).toBeVisible()
+  expect(dialog.queryByText(/resume_hint:|actual_subagent_type:/)).not.toBeInTheDocument()
+})
+
+it('extracts Pi subagent details.results and DSH provider/model metadata', () => {
+  const piSingle: ToolCallRecord = {
+    id: 'pi-sub-1',
+    name: 'subagent',
+    source: 'external_cli',
+    status: 'success',
+    arguments: {
+      agent: 'scout',
+      task: 'Locate router',
+      details: {
+        mode: 'single',
+        results: [{ agent: 'scout', task: 'Locate router', model: 'anthropic/claude-haiku-4-5', exitCode: 0, output: 'PI_DETAIL_RESULT' }],
+      },
+    },
+  }
+  const { unmount } = render(<ExternalSubagentRuntimeContext.Provider value="pi">
+    <ToolCallBlock toolCall={piSingle} />
+  </ExternalSubagentRuntimeContext.Provider>)
+  fireEvent.click(screen.getByRole('button', { name: 'scout 已完成' }))
+  const piDialog = within(screen.getByRole('dialog', { name: 'scout' }))
+  expect(piDialog.getByText('anthropic/claude-haiku-4-5')).toBeVisible()
+  expect(piDialog.getByText('PI_DETAIL_RESULT')).toBeVisible()
+  unmount()
+
+  const dshCall: ToolCallRecord = {
+    id: 'dsh-sub-1',
+    name: 'subagent',
+    source: 'external_cli',
+    status: 'success',
+    arguments: {
+      description: 'Audit security',
+      prompt: 'Check auth middleware',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-6',
+      agent_preset: 'standard',
+    },
+    result_preview: 'DSH_AUTH_OK',
+  }
+  render(<ExternalSubagentRuntimeContext.Provider value="dsh">
+    <ToolCallBlock toolCall={dshCall} />
+  </ExternalSubagentRuntimeContext.Provider>)
+  fireEvent.click(screen.getByRole('button', { name: 'Audit security 已完成' }))
+  const dshDialog = within(screen.getByRole('dialog', { name: 'Audit security' }))
+  expect(dshDialog.getByText('standard · anthropic/claude-sonnet-4-6')).toBeVisible()
+  expect(dshDialog.getByText('DSH_AUTH_OK')).toBeVisible()
+})

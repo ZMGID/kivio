@@ -1699,7 +1699,7 @@ fn route_acp_child_update(
         .get("rawOutput")
         .and_then(|output| output.get("metadata"));
     if let Some(id) = metadata
-        .and_then(|meta| meta.get("sessionID"))
+        .and_then(|meta| meta.get("sessionID").or_else(|| meta.get("sessionId")))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
     {
@@ -3199,7 +3199,9 @@ async fn acp_read_prompt(
                                 }
                             }
                         }
-                        "_x.ai/session_notification" | "x.ai/session_notification" => {
+                        "_x.ai/session_notification"
+                        | "x.ai/session_notification"
+                        | "_x.ai/session/update" => {
                             if let Some(update) = acp_session_update(&params, session_id) {
                                 if let Some(text) = acp_retry_state_note(update) {
                                     let _ =

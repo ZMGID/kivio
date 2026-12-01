@@ -49,7 +49,7 @@ import { ModelIcon } from '../components/ModelIcon'
 import { ToolCallBlock, ToolCallCluster, ImageReadCluster } from './ToolCallBlock'
 import { ToolCallErrorBoundary } from './ToolCallErrorBoundary'
 import type { AgentPlanState, ChatMessage, ChatMessageSegment, ChatToolArtifact, ModelRef, ToolCallRecord } from './types'
-import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
+import { ExternalSubagentRuntimeContext, normalizeStoppedExternalSubagent } from './externalSubagentMember'
 import { asyncReplyDisplayText } from './asyncQuestionReply'
 import { buildCitationMap, citationMapsEqual, type CitationKey, type CitationView } from './citations'
 import {
@@ -1465,10 +1465,11 @@ function MessageBubbleComponent({
     }
     const stopped = cancelled && !messageStreaming
     const toolCalls = lifecycleAgentsByCall.size || stopped ? visibleCalls.map((tool): ToolCallRecord => {
-      // ACP can end the prompt on Stop before its native timer or subagent sends a terminal update.
-      if (stopped && (tool.status === 'running' || tool.status === 'pending')
-        && (antigravitySchedule(tool) || lifecycleSubagentProvider(tool, externalAgentId) === 'antigravity')) {
-        return { ...tool, status: 'cancelled' }
+      // ACP / turn-scoped CLIs can end the prompt on Stop before native timers or subagents send a terminal update.
+      if (stopped && (tool.status === 'running' || tool.status === 'pending')) {
+        if (antigravitySchedule(tool)) return { ...tool, status: 'cancelled' }
+        const normalized = normalizeStoppedExternalSubagent(tool, externalAgentId)
+        if (normalized !== tool) return normalized
       }
       if (!isNativeTaskToolCall(tool)) return tool
       const agentIds = lifecycleAgentsByCall.get(toolRecordId(tool))

@@ -652,6 +652,273 @@ pub fn parse_pi_model_thinking(text: &str) -> std::collections::HashMap<String, 
     out
 }
 
+const PI_SUBAGENT_ASYNC_PREFIX: &str = "PI_SUBAGENT_ASYNC_JSON:";
+
+fn pi_subagent_item_output(item: &Value) -> String {
+    if let Some(err) = item
+        .get("errorMessage")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return err.to_string();
+    }
+    if let Some(messages) = item.get("messages").and_then(Value::as_array) {
+        for msg in messages.iter().rev() {
+            if msg.get("role").and_then(Value::as_str) == Some("assistant") {
+                let text = msg
+                    .get("content")
+                    .map(flatten_pi_tool_content)
+                    .unwrap_or_default();
+                if !text.trim().is_empty() {
+                    return text;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn pi_subagent_steps_and_preview(details: &Value) -> (Vec<String>, String) {
+    let mut steps = Vec::new();
+    let mut previews = Vec::new();
+    if let Some(results) = details.get("results").and_then(Value::as_array) {
+        for item in results {
+            let agent = item
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(messages) = item.get("messages").and_then(Value::as_array) {
+                for msg in messages {
+                    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                        for block in blocks {
+                            if block.get("type").and_then(Value::as_str) == Some("toolCall") {
+                                if let Some(tool_name) = block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let label = match agent {
+                                        Some(a) if results.len() > 1 => format!("{a}: {tool_name}"),
+                                        _ => tool_name.to_string(),
+                                    };
+                                    if steps.last() != Some(&label) && steps.len() < 20 {
+                                        steps.push(label);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(a) = agent {
+                let task = item
+                    .get("task")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let label = if task.is_empty() {
+                    a.to_string()
+                } else {
+                    format!("{a}: {}", task.chars().take(80).collect::<String>())
+                };
+                if steps.last() != Some(&label) && steps.len() < 20 {
+                    steps.push(label);
+                }
+            }
+            let out = pi_subagent_item_output(item);
+            if !out.is_empty() {
+                previews.push(match agent {
+                    Some(a) if results.len() > 1 => format!("[{a}] {out}"),
+                    _ => out,
+                });
+            }
+        }
+    }
+    (steps, previews.join("\n\n"))
+}
+
+fn compact_pi_subagent_details(details: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in ["mode", "asyncId"] {
+        if let Some(val) = details
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(key.to_string(), Value::String(val.to_string()));
+        }
+    }
+    if let Some(results) = details.get("results").and_then(Value::as_array) {
+        let compact_results: Vec<Value> = results
+            .iter()
+            .filter_map(|item| {
+                let obj = item.as_object()?;
+                let mut entry = serde_json::Map::new();
+                for key in ["agent", "task", "model", "stopReason", "errorMessage"] {
+                    if let Some(v) = obj.get(key).and_then(Value::as_str) {
+                        entry.insert(key.to_string(), Value::String(v.to_string()));
+                    }
+                }
+                if let Some(code) = obj.get("exitCode").and_then(Value::as_i64) {
+                    entry.insert("exitCode".to_string(), json!(code));
+                }
+                if let Some(done) = obj.get("finished").and_then(Value::as_bool) {
+                    entry.insert("finished".to_string(), json!(done));
+                }
+                let output = pi_subagent_item_output(item);
+                if !output.is_empty() {
+                    entry.insert(
+                        "output".to_string(),
+                        Value::String(output.chars().take(4000).collect()),
+                    );
+                }
+                Some(Value::Object(entry))
+            })
+            .collect();
+        if !compact_results.is_empty() {
+            out.insert("results".to_string(), Value::Array(compact_results));
+        }
+    }
+    Value::Object(out)
+}
+
+fn enrich_pi_subagent_input(args: Option<&Value>, details: &Value) -> Option<Value> {
+    if !details.is_object() {
+        return None;
+    }
+    let mut base = args.and_then(Value::as_object).cloned().unwrap_or_default();
+    if !base.contains_key("model") {
+        if let Some(results) = details.get("results").and_then(Value::as_array) {
+            if results.len() == 1 {
+                if let Some(model) = results[0]
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    base.insert("model".to_string(), Value::String(model.to_string()));
+                }
+            }
+        }
+    }
+    let compact = compact_pi_subagent_details(details);
+    if compact.as_object().is_some_and(|m| !m.is_empty()) {
+        base.insert("details".to_string(), compact);
+    }
+    Some(Value::Object(base))
+}
+
+fn pi_subagent_details_failed(details: &Value) -> bool {
+    let Some(results) = details.get("results").and_then(Value::as_array) else {
+        return false;
+    };
+    !results.is_empty()
+        && results.iter().any(|item| {
+            item.get("exitCode")
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0)
+                || matches!(
+                    item.get("stopReason").and_then(Value::as_str),
+                    Some("error" | "aborted")
+                )
+        })
+}
+
+fn pi_async_subagent_status(state: Option<&str>) -> Option<&'static str> {
+    match state.unwrap_or_default() {
+        "running" | "pending" | "queued" | "in_progress" => Some("running"),
+        "complete" | "completed" | "done" | "ok" | "succeeded" | "success" => Some("completed"),
+        "failed" | "error" | "errored" => Some("failed"),
+        "cancelled" | "canceled" | "aborted" | "stopped" | "interrupted" => Some("cancelled"),
+        _ => None,
+    }
+}
+
+fn emit_pi_async_subagent_widget(
+    lines: &[Value],
+    sink: &mut impl FnMut(UnifiedAgentEvent),
+) -> bool {
+    let mut handled = false;
+    for line in lines {
+        let Some(raw) = line
+            .as_str()
+            .and_then(|s| s.strip_prefix(PI_SUBAGENT_ASYNC_PREFIX))
+        else {
+            continue;
+        };
+        handled = true;
+        let Ok(snapshot) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let Some(runs) = snapshot.get("runs").and_then(Value::as_array) else {
+            continue;
+        };
+        for run in runs {
+            let Some(run_id) = run
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let mut steps = Vec::new();
+            let mut children_settled = true;
+            if let Some(children) = run.get("children").and_then(Value::as_array) {
+                for child in children {
+                    if child.get("kind").and_then(Value::as_str) != Some("step") {
+                        continue;
+                    }
+                    let Some(agent) = child
+                        .get("agent")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let step_status =
+                        pi_async_subagent_status(child.get("state").and_then(Value::as_str));
+                    if step_status == Some("running") {
+                        children_settled = false;
+                    }
+                    if steps.len() < 20 {
+                        steps.push(agent.to_string());
+                    }
+                }
+            }
+            let Some(mut status) =
+                pi_async_subagent_status(run.get("state").and_then(Value::as_str))
+            else {
+                continue;
+            };
+            if status != "running" && !children_settled {
+                status = "running";
+            }
+            let preview = ["summary", "output", "result", "error"]
+                .into_iter()
+                .find_map(|key| {
+                    run.get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default()
+                .to_string();
+            sink(UnifiedAgentEvent::SubagentProgress {
+                task_id: run_id.to_string(),
+                status: status.to_string(),
+                preview,
+                steps,
+            });
+        }
+    }
+    handled
+}
+
 pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) -> PiRpcOutcome {
     let obj = match value.as_object() {
         Some(o) => o,
@@ -768,12 +1035,37 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
         }
         "tool_execution_update" => {
             let tool_use_id = obj.get("toolCallId").and_then(Value::as_str).unwrap_or("");
-            let output = obj
-                .get("partialResult")
-                .and_then(|result| result.get("content"))
+            let tool_name = obj.get("toolName").and_then(Value::as_str).unwrap_or("");
+            let partial = obj.get("partialResult").unwrap_or(&Value::Null);
+            let output = partial
+                .get("content")
                 .filter(|content| !content.is_null())
                 .map(flatten_pi_tool_content)
                 .unwrap_or_default();
+            if !tool_use_id.is_empty() && tool_name == "subagent" {
+                if let Some(details) = partial.get("details").filter(|v| v.is_object()) {
+                    if let Some(input) = enrich_pi_subagent_input(obj.get("args"), details) {
+                        sink(UnifiedAgentEvent::ToolInputUpdated {
+                            tool_use_id: tool_use_id.to_string(),
+                            input,
+                        });
+                    }
+                    let (steps, details_preview) = pi_subagent_steps_and_preview(details);
+                    let preview = if !output.is_empty() {
+                        output.clone()
+                    } else {
+                        details_preview
+                    };
+                    if !steps.is_empty() || !preview.is_empty() {
+                        sink(UnifiedAgentEvent::SubagentProgress {
+                            task_id: tool_use_id.to_string(),
+                            status: "running".to_string(),
+                            preview,
+                            steps,
+                        });
+                    }
+                }
+            }
             if !tool_use_id.is_empty() && !output.is_empty() {
                 sink(UnifiedAgentEvent::ToolPartialOutput {
                     tool_use_id: tool_use_id.to_string(),
@@ -787,8 +1079,9 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let tool_name = obj.get("toolName").and_then(Value::as_str).unwrap_or("");
             let result = &obj["result"];
-            let content = result
+            let mut content = result
                 .get("content")
                 .map(flatten_pi_tool_content)
                 .unwrap_or_default();
@@ -796,10 +1089,44 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
                 .get("structuredContent")
                 .filter(|value| value.is_object())
                 .cloned();
-            let is_error = obj
+            let mut is_error = obj
                 .get("isError")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if !tool_use_id.is_empty() && tool_name == "subagent" {
+                if let Some(details) = result.get("details").filter(|v| v.is_object()) {
+                    if let Some(input) = enrich_pi_subagent_input(obj.get("args"), details) {
+                        sink(UnifiedAgentEvent::ToolInputUpdated {
+                            tool_use_id: tool_use_id.clone(),
+                            input,
+                        });
+                    }
+                    let results_empty = details
+                        .get("results")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty);
+                    if !is_error && results_empty {
+                        if let Some(async_id) = details
+                            .get("asyncId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            content = format!("started subagent {async_id}");
+                        }
+                    } else {
+                        if !is_error && pi_subagent_details_failed(details) {
+                            is_error = true;
+                        }
+                        if content.trim().is_empty() {
+                            let (_, details_preview) = pi_subagent_steps_and_preview(details);
+                            if !details_preview.is_empty() {
+                                content = details_preview;
+                            }
+                        }
+                    }
+                }
+            }
             if !tool_use_id.is_empty() {
                 sink(UnifiedAgentEvent::ToolResult {
                     tool_use_id,
@@ -1053,14 +1380,21 @@ where
                 });
             }
         } else if method == "setWidget" {
-            if let Some(last) = value
-                .get("widgetLines")
-                .and_then(Value::as_array)
-                .and_then(|lines| lines.iter().rev().find_map(Value::as_str))
-            {
-                sink(UnifiedAgentEvent::StatusNote {
-                    text: last.to_string(),
-                });
+            if let Some(lines) = value.get("widgetLines").and_then(Value::as_array) {
+                let is_async_widget = emit_pi_async_subagent_widget(lines, sink)
+                    || value.get("widgetKey").and_then(Value::as_str) == Some("subagent-async");
+                if !is_async_widget {
+                    if let Some(last) = lines
+                        .iter()
+                        .rev()
+                        .find_map(Value::as_str)
+                        .filter(|line| !line.starts_with(PI_SUBAGENT_ASYNC_PREFIX))
+                    {
+                        sink(UnifiedAgentEvent::StatusNote {
+                            text: last.to_string(),
+                        });
+                    }
+                }
             }
         }
         bridge_extension_ui(stdin, value, approvals, cancel_check).await?;
@@ -5637,6 +5971,105 @@ mod tests {
         // 表头缺 thinking 列 → 空表（未知，不隐藏档位）。
         assert!(parse_pi_model_thinking("provider model context\na b 1K").is_empty());
         assert!(parse_pi_model_thinking("").is_empty());
+    }
+
+    #[tokio::test]
+    async fn pi_subagent_tool_and_async_widget_emit_enriched_input_and_progress() {
+        let mut events = Vec::new();
+        map_pi_rpc_event(
+            &json!({
+                "type": "tool_execution_start",
+                "toolCallId": "pi_sub_fg",
+                "toolName": "subagent",
+                "args": { "agent": "scout", "task": "Inspect router" }
+            }),
+            &mut |event| events.push(event),
+        );
+        map_pi_rpc_event(
+            &json!({
+                "type": "tool_execution_end",
+                "toolCallId": "pi_sub_fg",
+                "toolName": "subagent",
+                "args": { "agent": "scout", "task": "Inspect router" },
+                "isError": false,
+                "result": {
+                    "content": [],
+                    "details": {
+                        "mode": "single",
+                        "results": [{
+                            "agent": "scout",
+                            "task": "Inspect router",
+                            "model": "anthropic/claude-haiku-4-5",
+                            "exitCode": 1,
+                            "stopReason": "error",
+                            "errorMessage": "subagent crashed"
+                        }]
+                    }
+                }
+            }),
+            &mut |event| events.push(event),
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::ToolInputUpdated { tool_use_id, input }
+                if tool_use_id == "pi_sub_fg" && input["model"] == "anthropic/claude-haiku-4-5"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: true, .. }
+                if tool_use_id == "pi_sub_fg" && content == "subagent crashed"
+        )));
+
+        // Async launch + subagent-async widget must emit receipt + SubagentProgress, never StatusNote JSON.
+        events.clear();
+        map_pi_rpc_event(
+            &json!({
+                "type": "tool_execution_end",
+                "toolCallId": "pi_sub_bg",
+                "toolName": "subagent",
+                "args": { "agent": "worker", "task": "Background check", "async": true },
+                "isError": false,
+                "result": {
+                    "content": [{ "type": "text", "text": "Queued async subagent" }],
+                    "details": { "asyncId": "async_42", "results": [] }
+                }
+            }),
+            &mut |event| events.push(event),
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false, .. }
+                if tool_use_id == "pi_sub_bg" && content == "started subagent async_42"
+        )));
+
+        let sink_writer: SharedPiWriter<Vec<u8>> = Arc::new(Mutex::new(Vec::new()));
+        let mut widget_events = Vec::new();
+        handle_pi_auxiliary_event(
+            &json!({
+                "type": "extension_ui_request",
+                "id": "w1",
+                "method": "setWidget",
+                "widgetKey": "subagent-async",
+                "widgetLines": [
+                    r#"PI_SUBAGENT_ASYNC_JSON:{"runs":[{"id":"async_42","state":"complete","summary":"Async worker finished","children":[{"kind":"step","id":"s1","agent":"worker","state":"complete"}]}]}"#
+                ]
+            }),
+            &sink_writer,
+            &mut |event| widget_events.push(event),
+            None,
+            None,
+            &|| false,
+        )
+        .await
+        .expect("handle widget");
+        assert!(widget_events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::SubagentProgress { task_id, status, preview, steps }
+                if task_id == "async_42" && status == "completed" && preview == "Async worker finished" && steps == &vec!["worker".to_string()]
+        )));
+        assert!(!widget_events
+            .iter()
+            .any(|event| matches!(event, UnifiedAgentEvent::StatusNote { .. })));
     }
 }
 

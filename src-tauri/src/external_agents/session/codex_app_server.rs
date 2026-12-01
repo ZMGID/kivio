@@ -1473,8 +1473,11 @@ fn emit_plan_update(params: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
 // 状态都记在 `emitted_tools` 里（按键前缀区分），重放 item/started + item/completed 时幂等。
 
 const CODEX_SUBAGENT_THREAD: &str = "codex-subagent-thread:";
+const CODEX_SUBAGENT_BIND: &str = "codex-subagent-bind:";
+const CODEX_SUBAGENT_RESUME: &str = "codex-subagent-resume:";
 const CODEX_SUBAGENT_DONE: &str = "codex-subagent-done:";
 const CODEX_SUBAGENT_TITLE_CHARS: usize = 72;
+const CODEX_CHILD_STEPS_MAX: usize = 20;
 /// 后台任务面板用它认出 Codex 子代理（OpenAI 图标、显示名而不是整段任务）。
 const CODEX_SUBAGENT_TASK_KIND: &str = "codex_agent";
 
@@ -1531,8 +1534,8 @@ fn codex_subagent_title(agent_path: Option<&str>, prompt: &str) -> String {
     title
 }
 
-/// 登记一个子线程：首次见到时建卡（`card_id` 未建过才发 ToolUse），派出回执让卡保持运行
-/// 并绑定线程 id，后台任务面板同步登记。重复调用无副作用。
+/// 登记一张子代理卡与子线程的绑定：首次见到 `card_id` 时建卡，随后若 `item/completed`
+/// 补齐了 `model` / `receiverThreadId` 则更新入参，并发出派出回执与后台任务运行态。
 fn register_codex_subagent(
     card_id: &str,
     thread_id: &str,
@@ -1542,21 +1545,30 @@ fn register_codex_subagent(
     emitted_tools: &mut HashSet<String>,
     sink: &mut dyn FnMut(UnifiedAgentEvent),
 ) {
-    if emitted_tools.insert(card_id.to_string()) {
+    let input = json!({
+        "provider": "codex",
+        "description": title,
+        "prompt": prompt,
+        "model": model,
+        "receiverThreadId": thread_id,
+    });
+    let first_card = emitted_tools.insert(card_id.to_string());
+    if first_card {
         sink(UnifiedAgentEvent::ToolUse {
             id: card_id.to_string(),
             name: "subagent".to_string(),
-            input: json!({
-                "provider": "codex",
-                "description": title,
-                "prompt": prompt,
-                "model": model,
-                "receiverThreadId": thread_id,
-            }),
+            input: input.clone(),
         });
     }
-    if !emitted_tools.insert(format!("{CODEX_SUBAGENT_THREAD}{thread_id}")) {
+    emitted_tools.insert(format!("{CODEX_SUBAGENT_THREAD}{thread_id}"));
+    if !emitted_tools.insert(format!("{CODEX_SUBAGENT_BIND}{card_id}:{thread_id}")) {
         return;
+    }
+    if !first_card {
+        sink(UnifiedAgentEvent::ToolInputUpdated {
+            tool_use_id: card_id.to_string(),
+            input,
+        });
     }
     sink(UnifiedAgentEvent::ToolResult {
         tool_use_id: card_id.to_string(),
@@ -1629,7 +1641,8 @@ fn emit_collab_tool_call(
     let Some(id) = item_id(item) else {
         return;
     };
-    if collab_tool_kind(item) == "spawnagent" {
+    let kind = collab_tool_kind(item);
+    if kind == "spawnagent" {
         let prompt = map_str(item, "prompt").unwrap_or("");
         let title = codex_subagent_title(None, prompt);
         let model = map_str(item, "model");
@@ -1674,6 +1687,42 @@ fn emit_collab_tool_call(
                 sink,
             );
         }
+    } else if matches!(kind.as_str(), "sendinput" | "resumeagent") {
+        let prompt = map_str(item, "prompt")
+            .or_else(|| map_str(item, "message"))
+            .unwrap_or("");
+        let title = codex_subagent_title(None, prompt);
+        let model = map_str(item, "model");
+        let children = collab_child_ids(item);
+        for (index, thread_id) in children.iter().enumerate() {
+            let card_id = if index == 0 {
+                id.clone()
+            } else {
+                format!("{id}:{thread_id}")
+            };
+            let resume_key = format!("{CODEX_SUBAGENT_RESUME}{card_id}:{thread_id}");
+            let done_key = format!("{CODEX_SUBAGENT_DONE}{thread_id}");
+            // 仅当目标子线程尚未登记或上一轮已终态收尾时，为新一轮续跑建卡并清掉终态锁；
+            // 同轮运行中途的 sendInput 只做引导，不抢原卡归属。
+            let restarting = emitted_tools.contains(&resume_key)
+                || !codex_subagent_known(emitted_tools, thread_id)
+                || emitted_tools.remove(&done_key);
+            if restarting {
+                emitted_tools.insert(resume_key);
+                register_codex_subagent(
+                    &card_id,
+                    thread_id,
+                    if title.is_empty() { "subagent" } else { &title },
+                    prompt,
+                    model,
+                    emitted_tools,
+                    sink,
+                );
+            }
+        }
+        // sendInput / resumeAgent 完成帧里的 agentsStates 仍是唤醒前的旧快照（常为上一轮的
+        // completed + 旧回答），不能拿它提前关掉刚唤醒的卡；真正终态由随后的 wait 或子线程事件给出。
+        return;
     }
     if !include_result {
         return;
@@ -1719,21 +1768,80 @@ fn emit_subagent_activity(
     }
 }
 
-/// 子线程（子代理）在这条连接上的状态。子线程的通知不进父回答，只取两样：
-/// 最新一条回答（子代理终态没带摘要时补上，新版协议的 `agentsStates` 常为空），
-/// 以及在跑的 turn（后台任务面板「停止」时打断它）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChildThreadUpdate {
+    thread_id: String,
+    preview: String,
+    steps: Vec<String>,
+}
+
+fn codex_child_tool_step(item: &Value) -> Option<String> {
+    let kind = json_str(item, "type")?;
+    let label = match kind {
+        "commandExecution" => {
+            let cmd = json_str(item, "command")?;
+            format!(
+                "Bash {}",
+                cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        }
+        "mcpToolCall" => {
+            let tool = json_str(item, "tool").unwrap_or("mcp");
+            match json_str(item, "server") {
+                Some(server) if !server.is_empty() => format!("{server}/{tool}"),
+                _ => tool.to_string(),
+            }
+        }
+        "dynamicToolCall" => json_str(item, "tool")?.to_string(),
+        "fileChange" => {
+            let first_path = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .and_then(|changes| changes.first())
+                .and_then(|change| json_str(change, "path"));
+            match first_path {
+                Some(path) => format!("Edit {path}"),
+                None => "Edit".to_string(),
+            }
+        }
+        "webSearch" => match json_str(item, "query") {
+            Some(query) => format!("Search {query}"),
+            None => "Search".to_string(),
+        },
+        _ => return None,
+    };
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let count = trimmed.chars().count();
+    Some(if count <= 240 {
+        trimmed.to_string()
+    } else {
+        let mut head: String = trimmed.chars().take(239).collect();
+        head.push('…');
+        head
+    })
+}
+
+/// 子线程（子代理）在这条连接上的状态。子线程的通知不进父回答，只取：
+/// 最新一条回答（子代理终态没带摘要时补上，新版协议的 `agentsStates` 常为空）、
+/// 工具步骤摘要，以及在跑的 turn（后台任务面板「停止」时打断它）。
 #[derive(Default)]
 struct CodexChildThreads {
     replies: HashMap<String, String>,
+    steps: HashMap<String, Vec<String>>,
     turns: HashMap<String, String>,
 }
 
 impl CodexChildThreads {
-    /// 记下一条子线程通知；子线程的一条回答完成时返回 `(子线程 id, 正文)`。
-    fn observe(&mut self, method: &str, params: &Value) -> Option<(String, String)> {
+    /// 记下一条子线程通知；产生可展示的回答或步骤变化时返回进度快照。
+    fn observe(&mut self, method: &str, params: &Value) -> Option<ChildThreadUpdate> {
         let thread_id = json_str(params, "threadId")?.to_string();
         match method {
             "turn/started" => {
+                self.replies.remove(&thread_id);
+                self.steps.remove(&thread_id);
                 if let Some(turn) = params.pointer("/turn/id").and_then(Value::as_str) {
                     self.turns.insert(thread_id, turn.to_string());
                 }
@@ -1743,6 +1851,26 @@ impl CodexChildThreads {
                 self.turns.remove(&thread_id);
                 None
             }
+            "item/started" => {
+                let item = params.get("item")?;
+                let step = codex_child_tool_step(item)?;
+                let entry = self.steps.entry(thread_id.clone()).or_default();
+                if entry.last() == Some(&step) {
+                    return None;
+                }
+                entry.push(step);
+                if entry.len() > CODEX_CHILD_STEPS_MAX {
+                    let drop = entry.len() - CODEX_CHILD_STEPS_MAX;
+                    entry.drain(0..drop);
+                }
+                let steps = entry.clone();
+                let preview = self.replies.get(&thread_id).cloned().unwrap_or_default();
+                Some(ChildThreadUpdate {
+                    thread_id,
+                    preview,
+                    steps,
+                })
+            }
             "item/completed" => {
                 let item = params.get("item")?;
                 if json_str(item, "type") != Some("agentMessage") {
@@ -1750,7 +1878,12 @@ impl CodexChildThreads {
                 }
                 let text = json_str(item, "text")?.to_string();
                 self.replies.insert(thread_id.clone(), text.clone());
-                Some((thread_id, text))
+                let steps = self.steps.get(&thread_id).cloned().unwrap_or_default();
+                Some(ChildThreadUpdate {
+                    thread_id,
+                    preview: text,
+                    steps,
+                })
             }
             _ => None,
         }
@@ -2550,14 +2683,14 @@ impl CodexAppServerSession {
                         "configWarning" | "deprecationNotice" | "account/rateLimits/updated"
                     );
                 if !own_thread && !connection_notice {
-                    if let Some((thread_id, text)) = self.child_threads.observe(method, &params) {
-                        if codex_subagent_known(&self.emitted_tools, &thread_id) {
+                    if let Some(update) = self.child_threads.observe(method, &params) {
+                        if codex_subagent_known(&self.emitted_tools, &update.thread_id) {
                             let _ = events
                                 .send(UnifiedAgentEvent::SubagentProgress {
-                                    task_id: thread_id,
+                                    task_id: update.thread_id,
                                     status: "running".to_string(),
-                                    preview: text,
-                                    steps: Vec::new(),
+                                    preview: update.preview,
+                                    steps: update.steps,
                                 })
                                 .await;
                         }
@@ -7125,7 +7258,14 @@ mod tests {
             "item/completed",
             &child(json!({"item": {"type": "agentMessage", "id": "m", "text": "Hello."}})),
         );
-        assert_eq!(reply, Some(("thr_child".to_string(), "Hello.".to_string())));
+        assert_eq!(
+            reply,
+            Some(ChildThreadUpdate {
+                thread_id: "thr_child".to_string(),
+                preview: "Hello.".to_string(),
+                steps: Vec::new(),
+            })
+        );
         children.observe("turn/completed", &child(json!({"turn": {"id": "turn_c"}})));
         assert_eq!(children.interrupt_params("thr_child"), None);
 
@@ -7145,6 +7285,66 @@ mod tests {
                 if text == expected)
             );
         }
+    }
+
+    #[test]
+    fn codex_spawn_updates_late_model_and_send_input_restarts_finished_child() {
+        let events = map_codex_frames(&[
+            (
+                "item/started",
+                json!({"item": {"type": "collabAgentToolCall", "id": "call_spawn",
+                    "tool": "spawnAgent", "status": "inProgress", "receiverThreadIds": [],
+                    "prompt": "Initial check", "agentsStates": {}}}),
+            ),
+            (
+                "item/completed",
+                json!({"item": {"type": "collabAgentToolCall", "id": "call_spawn",
+                    "tool": "spawnAgent", "status": "completed", "receiverThreadIds": ["thr_1"],
+                    "prompt": "Initial check", "model": "gpt-5.6-luna",
+                    "agentsStates": {"thr_1": {"status": "pendingInit", "message": null}}}}),
+            ),
+            (
+                "item/completed",
+                json!({"item": {"type": "collabAgentToolCall", "id": "call_wait_1",
+                    "tool": "wait", "status": "completed", "receiverThreadIds": ["thr_1"],
+                    "agentsStates": {"thr_1": {"status": "completed", "message": "initial subagent response"}}}}),
+            ),
+            // Next turn: sendInput carries stale completed state from turn 1 before child turn starts.
+            (
+                "item/started",
+                json!({"item": {"type": "collabAgentToolCall", "id": "call_send",
+                    "tool": "sendInput", "status": "inProgress", "receiverThreadIds": ["thr_1"],
+                    "prompt": "Continue check", "agentsStates": {}}}),
+            ),
+            (
+                "item/completed",
+                json!({"item": {"type": "collabAgentToolCall", "id": "call_send",
+                    "tool": "sendInput", "status": "completed", "receiverThreadIds": ["thr_1"],
+                    "prompt": "Continue check",
+                    "agentsStates": {"thr_1": {"status": "completed", "message": "initial subagent response"}}}}),
+            ),
+            (
+                "item/completed",
+                json!({"item": {"type": "collabAgentToolCall", "id": "call_wait_2",
+                    "tool": "wait", "status": "completed", "receiverThreadIds": ["thr_1"],
+                    "agentsStates": {"thr_1": {"status": "completed", "message": "continued subagent response"}}}}),
+            ),
+        ]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::ToolInputUpdated { tool_use_id, input }
+                if tool_use_id == "call_spawn" && input["model"] == "gpt-5.6-luna" && input["receiverThreadId"] == "thr_1"
+        )));
+        let cards = subagent_cards(&events);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[1]["prompt"], "Continue check");
+        assert_eq!(
+            finished_subagents(&events),
+            vec![
+                ("thr_1", "completed", Some("initial subagent response")),
+                ("thr_1", "completed", Some("continued subagent response")),
+            ]
+        );
     }
 }
 

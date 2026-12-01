@@ -23,20 +23,38 @@ export class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
 
   subscribeSubagentLifecycle() {
     const transport = this.transport
-    const forward = (method, carrier, info) => {
+    const childNames = new Map()
+    const resolveChildName = (info) => {
+      if (typeof info?.name === 'string' && info.name) return info.name
+      const agent = this.ctx.agents?.get?.(info?.id)
+      if (agent && typeof this.ctx.subagents?.namesOf === 'function') {
+        try {
+          const self = this.ctx.subagents.namesOf(agent)?.self
+          if (typeof self === 'string' && self) return self
+        } catch {
+          // Non-tree or already-disposed child falls back to session id.
+        }
+      }
+      return undefined
+    }
+    const forward = (method, carrier, info, childName) => {
       const parent = carrierKeyOf(carrier)
       if (!parent?.session?.id || typeof info?.id !== 'string' || !info.id) return
       transport.notify(method, {
         parentSessionId: String(parent.session.id), childSessionId: info.id,
+        ...(childName ? { childName } : {}),
         runId: info.runId, provider: info.provider,
         stopReason: info.stopReason, lastAssistantMessage: info.lastAssistantMessage,
       })
     }
     const start = this.ctx.on('subagent/start', function (info) {
-      forward('kivio/subagent.started', this, info)
+      const childName = resolveChildName(info)
+      if (childName && typeof info?.id === 'string') childNames.set(info.id, childName)
+      forward('kivio/subagent.started', this, info, childName)
     })
     const end = this.ctx.on('subagent/end', function (info) {
-      forward('kivio/subagent.finished', this, info)
+      const childName = resolveChildName(info) ?? (typeof info?.id === 'string' ? childNames.get(info.id) : undefined)
+      forward('kivio/subagent.finished', this, info, childName)
     })
     return () => { start(); end() }
   }
@@ -307,7 +325,10 @@ export class KivioHarnessSdkJsonRpcServer extends HarnessSdkJsonRpcServer {
     }
     const subagents = this.ctx.subagents
     if (subagents) {
-      subagents.interrupt(jobId, { kind: 'ancestor', agent })
+      const targetId = typeof subagents.resolveName === 'function'
+        ? await subagents.resolveName(agent, jobId, this.lifetime.signal)
+        : jobId
+      subagents.interrupt(targetId, { kind: 'ancestor', agent })
       return { sessionId, jobId, outcome: 'requested', target: 'subagent' }
     }
     throw new Error(`unknown job or subagent: ${jobId}`)
