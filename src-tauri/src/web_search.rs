@@ -852,6 +852,8 @@ fn sofya_web_results(parsed: SofyaSearchResponse, max_results: usize) -> Vec<Web
                 content: content.trim().to_string(),
                 published_date: result.published_date.filter(|d| !d.trim().is_empty()),
                 score: None,
+                // Sofya 的响应里没有图片字段，来源图只能由 fetch 阶段补。
+                image_url: None,
             }
         })
         .collect()
@@ -883,7 +885,7 @@ async fn search_sofya(
     let base = normalized_base_url(&config.sofya_base_url, "https://sofya.co");
     let url = format!("{base}/v1/search");
     let response = send_with_retry("Sofya search", retry_attempts, || {
-        with_standard_request_timeout(state.http.post(&url).bearer_auth(api_key).json(&body)).send()
+        with_standard_request_timeout(state.http().post(&url).bearer_auth(api_key).json(&body)).send()
     })
     .await?;
     let parsed: SofyaSearchResponse = read_search_json("Sofya search", response).await?;
