@@ -350,6 +350,12 @@ impl PreviewBook {
             crate::chat::orchestration::approve_once(app,source,NAME,&json!({"development_origin":url.origin().ascii_serialization(),"access":"Open and interact with this local development server"})).await?;
             crate::chat::orchestration::workspace_source(app, source, grant, true)?;
         }
+        if matches!(
+            action,
+            Action::RecordingStart { .. } | Action::RecordingStop { .. }
+        ) {
+            crate::chat::orchestration::workspace_source(app, source, grant, true)?;
+        }
         let opening = match &action {
             Action::Open { show, .. } | Action::OpenUrl { show, .. } => Some(*show),
             _ => None,
@@ -436,6 +442,10 @@ impl PreviewBook {
             }
             Reply::Info(value) => Ok(value.into()),
             Reply::Recording(bytes) => {
+                if self.0.lock().closed {
+                    return Err("Preview session was revoked".into());
+                }
+                crate::chat::orchestration::workspace_source(app, source, grant, true)?;
                 let path = crate::chat::storage::conversation_attachments_dir(app, source)?
                     .join(format!("preview-{}.gif", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;

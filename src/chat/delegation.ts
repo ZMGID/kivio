@@ -226,6 +226,84 @@ export function asSubagentMember(child: DelegationChild, openConversation?: (id:
 
 export const DelegationProjectionContext = createContext<DelegationProjection>(empty)
 
+function normalizeEpochMs(value: number | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null
+  return value < 1e12 ? value * 1000 : value
+}
+
+function toolResultHaystack(tool: ToolCallRecord): string {
+  const parts: string[] = []
+  if (typeof tool.result_preview === 'string') parts.push(tool.result_preview)
+  if (typeof tool.result === 'string') parts.push(tool.result)
+  const structured = tool.structured_content ?? tool.structuredContent
+  if (structured !== undefined && structured !== null) {
+    try {
+      parts.push(JSON.stringify(structured))
+    } catch {
+      // Ignore non-serializable tool payloads.
+    }
+  }
+  return parts.join('\n')
+}
+
+function toolArgsHaystack(tool: ToolCallRecord): string {
+  if (typeof tool.arguments === 'string') return tool.arguments
+  if (tool.input !== undefined && tool.input !== null) {
+    try {
+      return JSON.stringify(tool.input)
+    } catch {
+      return ''
+    }
+  }
+  return ''
+}
+
+function isToolSearchCall(tool: ToolCallRecord): boolean {
+  const name = kivioMcpInvocation(tool)?.name ?? tool.name
+  return Boolean(name && (name === 'tool_search' || name.endsWith('__tool_search')))
+}
+
+function isStatusCheckOnlyArgs(args: string): boolean {
+  return /\b(task_status|kivio_thread_wait|kivio_thread_read)\b/.test(args)
+    && !/\b(delegate_task|create_threads)\b/.test(args)
+}
+
+/** Locate the wrapper tool (e.g. PTC `run_code`) that dispatched delegated children when no direct
+ * `delegate_task` / `create_threads` tool call matched. Never hides the host tool itself. */
+function findHostDelegationTool(owned: readonly DelegationChild[], tools: readonly ToolCallRecord[]): ToolCallRecord | undefined {
+  if (!owned.length || !tools.length) return undefined
+  const identities = owned.flatMap(child => [child.taskId, child.threadId]).filter(Boolean)
+  if (identities.length) {
+    const byReceipt = tools.find(tool => {
+      if (isStatusCheckOnlyArgs(toolArgsHaystack(tool))) return false
+      const result = toolResultHaystack(tool)
+      return Boolean(result) && identities.some(id => result.includes(id))
+    })
+    if (byReceipt) return byReceipt
+  }
+  const byDispatchArgs = tools.find(tool => {
+    if (isToolSearchCall(tool)) return false
+    const args = toolArgsHaystack(tool)
+    return /\b(delegate_task|create_threads)\b/.test(args)
+  })
+  if (byDispatchArgs) return byDispatchArgs
+
+  const createdTimes = owned.map(child => normalizeEpochMs(child.createdAt)).filter((n): n is number => n !== null)
+  if (!createdTimes.length) return undefined
+  const earliest = Math.min(...createdTimes)
+  const covering = tools.find(tool => {
+    const start = normalizeEpochMs(tool.startedAt ?? tool.started_at)
+    if (start === null || start > earliest) return false
+    const end = normalizeEpochMs(tool.completedAt ?? tool.completed_at)
+    return end === null || end >= earliest
+  })
+  if (covering) return covering
+  return [...tools].reverse().find(tool => {
+    const start = normalizeEpochMs(tool.startedAt ?? tool.started_at)
+    return start !== null && start <= earliest
+  })
+}
+
 export function delegationForMessage(children: readonly DelegationChild[], messageId: string, tools: readonly ToolCallRecord[], live: boolean) {
   const localTasks = new Map<string, string>()
   const batchReceipts = new Map<ToolCallRecord, Extract<McpActionReceiptData, { resource: 'conversation' }>>()
@@ -279,7 +357,10 @@ export function delegationForMessage(children: readonly DelegationChild[], messa
       if (matches.length === 1 && (!agent || matches[0].runtime === agent)) represented.add(tool)
     }
   }
-  return { owned, remote: [...remote.values()], represented, remainingReceipts }
+  const hostAnchorTool = represented.size === 0 && remainingReceipts.size === 0 && owned.length > 0
+    ? findHostDelegationTool(owned, tools)
+    : undefined
+  return { owned, remote: [...remote.values()], represented, remainingReceipts, hostAnchorTool }
 }
 
 export function asRemoteSubagentMember(receipt: PeerReceipt, zh: boolean): SharedSubagentMember {

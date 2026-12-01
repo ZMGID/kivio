@@ -84,7 +84,7 @@ export function FileTreePanel({
    *  计划预览。 */
   const [viewer, setViewer] = useState<
     | { kind: 'file'; workdir: string; path: string; line?: number; readOnly?: boolean; nonce?: number }
-    | { kind: 'diff'; title: string; patch: string }
+    | { kind: 'diff'; title: string; patch: string; truncated?: boolean; focusPath?: string; nonce?: number }
     | { kind: 'markdown'; title: string; text: string }
     | null
   >(null)
@@ -827,7 +827,14 @@ export function FileTreePanel({
             </IconButton>
           </div>
           <div className="custom-scrollbar min-h-0 flex-1 overflow-auto p-2">
-            <DiffView patch={viewer.patch} lang={lang} />
+            <DiffView
+              patch={viewer.patch}
+              truncated={viewer.truncated}
+              focusPath={viewer.focusPath}
+              focusNonce={viewer.nonce}
+              emptyText={t.dockDiffEmpty}
+              lang={lang}
+            />
           </div>
         </div>
       )}

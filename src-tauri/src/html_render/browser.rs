@@ -1027,12 +1027,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
         self.element_refs.clear();
         self.development_origin = None;
         self.body = Some(STANDARD.encode(html));
-        self.call(
-            "Fetch.enable",
-            json!({"patterns":[{"urlPattern":"*","resourceType":"Document"}]}),
-            true,
-        )
-        .await?;
+        self.call("Fetch.enable", inline_html_fetch_patterns(), true)
+            .await?;
         load_page(self, PAGE_URL).await
     }
     pub(super) async fn navigate_development_url(&mut self, url: &url::Url) -> Result<(), String> {
@@ -1155,12 +1151,8 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         true,
     )
     .await?;
-    cdp.call(
-        "Fetch.enable",
-        json!({"patterns":[{"urlPattern":"*", "resourceType":"Document"}]}),
-        true,
-    )
-    .await?;
+    cdp.call("Fetch.enable", inline_html_fetch_patterns(), true)
+        .await?;
     load_page(&mut cdp, PAGE_URL).await?;
     if let Some(session) = live {
         if session.visible {
@@ -1170,6 +1162,25 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         return Ok(None);
     }
     capture_page(&mut cdp, width, steps).await.map(Some)
+}
+
+/// Intercepts document navigations plus loopback/private subresource hosts so inline HTML
+/// previews keep public HTTPS CDNs (Chart.js, ECharts, fonts) working without allowing SSRF
+/// probes against local services.
+fn inline_html_fetch_patterns() -> Value {
+    json!({
+        "patterns": [
+            {"urlPattern": "*", "resourceType": "Document"},
+            {"urlPattern": "*://localhost*"},
+            {"urlPattern": "*://*.localhost*"},
+            {"urlPattern": "*://127.*"},
+            {"urlPattern": "*://[::1]*"},
+            {"urlPattern": "*://0.0.0.0*"},
+            {"urlPattern": "*://169.254.*"},
+            {"urlPattern": "*://10.*"},
+            {"urlPattern": "*://192.168.*"}
+        ]
+    })
 }
 
 pub(super) async fn load_page<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(

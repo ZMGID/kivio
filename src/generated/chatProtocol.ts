@@ -113,6 +113,14 @@ export type TurnModelSelection = { provider: string, provider_name: string, mode
 
 export type TurnModel = { current: TurnModelSelection, previous?: TurnModelSelection, };
 
+export type TurnDiffFile = { path: string, oldPath?: string,
+/**
+ * `"A"` | `"M"` | `"D"` | `"R"`
+ */
+status: string, additions: number, deletions: number, binary: boolean, };
+
+export type TurnDiffSummary = { totalFiles: number, additions: number, deletions: number, files: Array<TurnDiffFile>, truncated: boolean, diffId?: string, };
+
 export type ChatContextStatePayload = { autoCompactThresholdTokens: number | null, estimatedInputTokens: number, contextWindowTokens: number | null, contextWindowEstimated: boolean, usageRatio: number | null, status: string, segments: Array<ChatContextUsageSegmentPayload>, reportedContextTokens: number | null, cacheHitRate: number | null, lastMeasuredAt: number, lastCompressedAt: number | null, compressedMessageCount: number, compressionCount: number, summary: ChatContextSummaryPayload | null, compactionBoundaries: Array<ChatCompactionBoundaryPayload>, clearBoundaries: Array<ChatContextClearBoundaryPayload>, warning: string | null, contextSource: string | null, tokenCountSource: string | null, sessionInputTokens: number | null, sessionOutputTokens: number | null, externalAgentId: string | null, externalModel: string | null, measurementSeq: number, lifecycleId: number, };
 
 export type ChatAskUserOptionPayload = { id: string, label: string, description: string | null, };

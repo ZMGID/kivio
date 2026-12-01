@@ -225,11 +225,17 @@ fn is_gc_managed_html_render(name: &str) -> bool {
         .is_some_and(crate::html_render::is_valid_render_attachment_id)
 }
 
+fn is_gc_managed_turn_diff(name: &str) -> bool {
+    name.strip_suffix(".patch")
+        .is_some_and(crate::chat::turn_diff::is_valid_turn_diff_id)
+}
+
 fn is_gc_managed_attachment(name: &str) -> bool {
     GC_MANAGED_ATTACHMENT_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
         || is_gc_managed_html_render(name)
+        || is_gc_managed_turn_diff(name)
 }
 
 /// 收集一个会话附件目录里**没有任何消息引用**的 GC 托管附件。
@@ -266,7 +272,7 @@ fn unreferenced_attachment_names_inner(
             if has_references {
                 is_gc_managed_attachment(name) && !referenced.contains(name.as_str())
             } else {
-                is_gc_managed_html_render(name)
+                is_gc_managed_html_render(name) || is_gc_managed_turn_diff(name)
             }
         })
         .cloned()
@@ -339,6 +345,14 @@ pub fn referenced_attachment_names(conversation: &super::Conversation) -> HashSe
             if let Some(name) = html_render_attachment_name(tool_call) {
                 referenced.insert(name);
             }
+        }
+        if let Some(diff_id) = message
+            .turn_diff
+            .as_ref()
+            .and_then(|diff| diff.diff_id.as_deref())
+            .filter(|id| crate::chat::turn_diff::is_valid_turn_diff_id(id))
+        {
+            referenced.insert(format!("{diff_id}.patch"));
         }
         for model_message in &message.model_messages {
             for part in &model_message.content {
@@ -923,5 +937,44 @@ mod tests {
             local_attachment_reference("kivio-attachment://image/png/"),
             None
         );
+    }
+
+    #[test]
+    fn turn_diff_patches_keep_referenced_and_sweep_orphans() {
+        let kept = "turndiff-12345678-1234-4234-8234-123456789abc";
+        let orphan = "turndiff-12345678-1234-4234-8234-123456789abd";
+        let files = vec![
+            format!("{kept}.patch"),
+            format!("{orphan}.patch"),
+            "turndiff-not-a-uuid.patch".to_string(),
+            "att_user.txt".to_string(),
+        ];
+        let conversation: super::super::Conversation = serde_json::from_value(serde_json::json!({
+            "id": "conv_turndiff",
+            "title": "t",
+            "provider_id": "p",
+            "model": "m",
+            "created_at": 1,
+            "updated_at": 1,
+            "messages": [{
+                "id": "msg_1",
+                "role": "assistant",
+                "content": "done",
+                "timestamp": 1,
+                "turn_diff": {
+                    "totalFiles": 1,
+                    "additions": 3,
+                    "deletions": 1,
+                    "files": [{ "path": "a.rs", "status": "M", "additions": 3, "deletions": 1, "binary": false }],
+                    "truncated": false,
+                    "diffId": kept
+                }
+            }]
+        }))
+        .unwrap();
+        let referenced = referenced_attachment_names(&conversation);
+        assert!(referenced.contains(&format!("{kept}.patch")));
+        let swept = unreferenced_attachment_names(Path::new("attachments"), &files, &referenced);
+        assert_eq!(swept, vec![format!("{orphan}.patch")]);
     }
 }

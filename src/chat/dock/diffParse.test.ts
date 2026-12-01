@@ -107,6 +107,20 @@ index 1111111..2222222 100644
     const files = parseDiff(patch)
     expect(files[0].oldPath).toBe('before.ts')
     expect(files[0].newPath).toBe('after.ts')
+    expect(files[0].isRenamed).toBe(true)
+  })
+
+  it('keeps pure 100% rename entries without hunks', () => {
+    const patch = `diff --git a/old-name.ts b/new-name.ts
+similarity index 100%
+rename from old-name.ts
+rename to new-name.ts
+`
+    const files = parseDiff(patch)
+    expect(files).toHaveLength(1)
+    expect(files[0].oldPath).toBe('old-name.ts')
+    expect(files[0].newPath).toBe('new-name.ts')
+    expect(files[0].isRenamed).toBe(true)
   })
 
   it('parses a bare patch without diff --git header (synthesized untracked)', () => {
@@ -145,6 +159,30 @@ index 1111111..2222222 100644
       [null, 2],
       [null, 3],
       [3, 4],
+    ])
+  })
+
+  it('does not treat "--- " or "+++ " hunk body lines as file headers', () => {
+    const patch = `diff --git a/doc.md b/doc.md
+--- a/doc.md
++++ b/doc.md
+@@ -1,3 +1,3 @@
+ title
+--- removed markdown separator
++++ added plus comment
+ footer
+`
+    const files = parseDiff(patch)
+    expect(files).toHaveLength(1)
+    expect(files[0].oldPath).toBe('doc.md')
+    expect(files[0].newPath).toBe('doc.md')
+    expect(files[0].isNew).toBe(false)
+    expect(files[0].isDeleted).toBe(false)
+    expect(files[0].hunks[0].lines).toEqual([
+      { type: 'context', content: 'title', oldNo: 1, newNo: 1 },
+      { type: 'del', content: '-- removed markdown separator', oldNo: 2 },
+      { type: 'add', content: '++ added plus comment', newNo: 2 },
+      { type: 'context', content: 'footer', oldNo: 3, newNo: 3 },
     ])
   })
 })

@@ -506,10 +506,12 @@ export function MediaStation({ onOpenSettings }: { onOpenSettings: () => void })
         <IconButton size="sm" variant="ghost" label={text('刷新记录', 'Refresh')} onClick={refreshHistory} disabled={!desktop}><RefreshCw size={15} /></IconButton>
         <Button size="sm" variant="ghost" disabled={deleting || !deletableVisible.length} onClick={() => setMedia((state) => ({ ...state, selection: [...new Set([...state.selection, ...deletableVisible.map((job) => job.id)])] }))}>{text('全选当前结果', 'Select all filtered results')}</Button>
       </div>
-      {loading ? <div className="kv-media-wall is-loading" aria-hidden="true">
+      {loading ? <>
         <p role="status" className="sr-only">{text('正在读取记录…', 'Loading history…')}</p>
-        {[1, 1.78, 0.75, 1, 1.33, 0.56, 1.78, 1].map((ratio, i) => <span key={i} className="kv-media-skeleton kv-skeleton" style={{ '--kv-card-ratio': ratio } as CSSProperties} />)}
-      </div> : visible.length === 0 ? <div className="kv-media-empty">
+        <div className="kv-media-wall is-loading" aria-hidden="true">
+          {[1, 1.78, 0.75, 1, 1.33, 0.56, 1.78, 1].map((ratio, i) => <span key={i} className="kv-media-skeleton kv-skeleton" style={{ '--kv-card-ratio': ratio } as CSSProperties} />)}
+        </div>
+      </> : visible.length === 0 ? <div className="kv-media-empty">
         <span className="kv-media-empty-art" aria-hidden="true"><i /><i /><i /></span>
         <h3>{jobs.length ? text('没有匹配的作品', 'No matching creations') : text('还没有作品', 'No creations yet')}</h3>
         <p>{jobs.length ? text('试试其他关键词或类型。', 'Try another keyword or type.') : text('生成的图片和视频都会收在这里。', 'Every image and video you generate lands here.')}</p>

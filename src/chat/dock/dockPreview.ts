@@ -17,8 +17,14 @@ export function requestDockPreview(path: string, link?: FileLinkPosition): boole
   return listener?.(path, link) ?? false
 }
 
-// diff 预览信道：点工具卡片的 +N -N 徽标 → 右侧栏渲染整份带色 diff。
-export type DockDiffPayload = { title: string; patch: string }
+// diff 预览信道：点工具卡片的 +N -N 徽标或轮次更改卡片 → 右侧栏渲染整份带色 diff。
+export type DockDiffPayload = {
+  title: string
+  patch: string
+  truncated?: boolean
+  focusPath?: string
+  conversationId?: string | null
+}
 type DiffListener = (payload: DockDiffPayload) => void
 
 let diffListener: DiffListener | null = null

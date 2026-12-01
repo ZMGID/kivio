@@ -1,9 +1,10 @@
-import { useRef, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { ChatRouteActiveContext } from './chatRouteActiveContext'
 
 interface ChatRouteKeepAliveProps {
   activeKey: string
-  settingsExiting?: boolean
+  /** 本次离开设置是否已通过保存门禁（true 时释放设置缓存；false 时保留未保存草稿）。 */
+  releaseSettings?: boolean
   children: ReactNode
 }
 /**
@@ -11,31 +12,45 @@ interface ChatRouteKeepAliveProps {
  *
  * 聊天历史包含较大的 React/Markdown 子树。路由分支直接互斥渲染时，
  * 从设置返回聊天会让 MessageList 从零挂载，因此只缓存 conversation。
- * 设置页由关闭流程等待保存并完成退场后卸载；绕过关闭流程时保留未确认的草稿。
+ * 设置页由关闭流程等待保存通过后卸载；绕过关闭流程时保留未确认的草稿。
  *
  * Hidden panes must be a real `display:none` box (`hidden` + `inert`).
  * `display: contents` lets a cached conversation composer leak into the
  * settings layout and swallow the back-button click.
  */
-export function ChatRouteKeepAlive({ activeKey, settingsExiting = false, children }: ChatRouteKeepAliveProps) {
+export function ChatRouteKeepAlive({ activeKey, releaseSettings = false, children }: ChatRouteKeepAliveProps) {
   const cacheRef = useRef(new Map<string, ReactNode>())
   const settingsCanRelease = useRef(false)
+  const [prevActiveKey, setPrevActiveKey] = useState(activeKey)
+  const [fromSettings, setFromSettings] = useState(false)
+  if (prevActiveKey !== activeKey) {
+    setFromSettings(prevActiveKey === 'settings' && activeKey !== 'settings')
+    setPrevActiveKey(activeKey)
+  }
   // External navigation can bypass the settings save gate; retain its draft in that case.
-  if (activeKey === 'settings') settingsCanRelease.current = settingsExiting
-  else if (settingsCanRelease.current) cacheRef.current.delete('settings')
+  if (activeKey === 'settings') {
+    settingsCanRelease.current = releaseSettings
+  } else if (settingsCanRelease.current || releaseSettings) {
+    cacheRef.current.delete('settings')
+    settingsCanRelease.current = false
+  }
   const keep = activeKey === 'conversation' || activeKey === 'settings'
   if (keep) cacheRef.current.set(activeKey, children)
 
   return (
-    // 页面自身会淡入/位移；阅读底色留在常驻层，避免半透明窗口在切换时露出原生材质。
+    // 阅读底色留在常驻层；设置路由挂 is-settings-route 让半透明模式同帧切透明，避免左栏闪白。
     // chat-panel-shift-host：侧面板开合时主区平移动画的宿主（见 usePanelShiftMotion）。
-    <div className="chat-panel-shift-host chat-themed-surface flex min-h-0 min-w-0 flex-1">
+    <div
+      className={`chat-panel-shift-host chat-themed-surface flex min-h-0 min-w-0 flex-1${
+        activeKey === 'settings' ? ' is-settings-route' : ''
+      }`}
+    >
       {[...cacheRef.current.entries()].map(([key, node]) => {
         const active = key === activeKey
         return (
           <div
             key={key}
-            className={active ? 'flex min-h-0 min-w-0 flex-1' : undefined}
+            className={active ? `flex min-h-0 min-w-0 flex-1${fromSettings ? ' chat-route-from-settings' : ''}` : undefined}
             hidden={!active}
             aria-hidden={active ? undefined : true}
             {...(active ? {} : { inert: '' })}
@@ -44,7 +59,11 @@ export function ChatRouteKeepAlive({ activeKey, settingsExiting = false, childre
           </div>
         )
       })}
-      {!keep && <div className="flex min-h-0 min-w-0 flex-1">{children}</div>}
+      {!keep && (
+        <div className={`flex min-h-0 min-w-0 flex-1${fromSettings ? ' chat-route-from-settings' : ''}`}>
+          {children}
+        </div>
+      )}
     </div>
   )
 }

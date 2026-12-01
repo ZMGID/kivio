@@ -320,6 +320,23 @@ impl Host {
                 {
                     return Err("Invalid remote task".into());
                 }
+                link.require_active()?;
+                let approval = match &link.anchor {
+                    Anchor::Conversation {
+                        app, thread, grant, ..
+                    } => {
+                        orchestration::peer_approval(
+                            app,
+                            thread,
+                            grant,
+                            route.agent.as_deref(),
+                            route.project_id.as_deref(),
+                        )
+                        .await?
+                    }
+                    #[cfg(test)]
+                    Anchor::Fixture => Default::default(),
+                };
                 let mut tasks = link.tasks.lock().await;
                 link.require_active()?;
                 if request_id.is_some() {
@@ -338,23 +355,6 @@ impl Host {
                     return Err("Task capacity reached for this link".into());
                 }
                 let id = Uuid::new_v4();
-                let approval = match &link.anchor {
-                    Anchor::Conversation {
-                        app, thread, grant, ..
-                    } => {
-                        orchestration::peer_approval(
-                            app,
-                            thread,
-                            grant,
-                            route.agent.as_deref(),
-                            route.project_id.as_deref(),
-                        )
-                        .await?
-                    }
-                    #[cfg(test)]
-                    Anchor::Fixture => Default::default(),
-                };
-                link.require_active()?;
                 let job = tasks.entry(id).or_insert(Job {
                     approval,
                     route,
@@ -369,7 +369,10 @@ impl Host {
                     && job.title.is_none()
                     && job.output_schema.is_none()
                 {
-                    submit(&link.anchor, id, job).await?;
+                    if let Err(error) = submit(&link.anchor, id, job).await {
+                        tasks.remove(&id);
+                        return Err(error);
+                    }
                 } else {
                     match &link.anchor {
                         Anchor::Conversation { app, .. } => {
@@ -429,6 +432,7 @@ impl Host {
                         "output_submitted",
                         "error",
                         "work_state",
+                        "next",
                         "messages",
                         "next_before_id",
                         "next_after_id",

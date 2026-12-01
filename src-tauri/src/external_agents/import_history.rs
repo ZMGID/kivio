@@ -111,6 +111,7 @@ impl Pending {
         Some(ImportedMessage {
             message: ChatMessage {
                 turn_model: None,
+                turn_diff: None,
                 irc_message: None,
                 id: Uuid::new_v4().to_string(),
                 role: self.role,
@@ -937,18 +938,28 @@ pub fn parse_acp_updates(updates: &[Value]) -> Vec<ImportedMessage> {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "{}".to_string());
                 pending.push_tool(id, name, arguments);
-                if let (Some(record), Some(kind)) = (
-                    pending.tool_calls.last_mut(),
-                    update.get("kind").and_then(Value::as_str),
-                ) {
-                    record.structured_content = Some(serde_json::json!({
-                        "sessionUpdate": "tool_call",
-                        "kind": kind,
-                    }));
+                if let Some(record) = pending.tool_calls.last_mut() {
+                    merge_acp_tool_metadata(record, update);
                 }
                 apply_acp_tool_status(&mut pending, &mut out, update);
             }
-            "tool_call_update" => apply_acp_tool_status(&mut pending, &mut out, update),
+            "tool_call_update" => {
+                if let Some(id) = update.get("toolCallId").and_then(Value::as_str) {
+                    if let Some(record) = pending
+                        .tool_calls
+                        .iter_mut()
+                        .chain(
+                            out.iter_mut()
+                                .rev()
+                                .flat_map(|m| m.message.tool_calls.iter_mut()),
+                        )
+                        .find(|record| record.id == id)
+                    {
+                        merge_acp_tool_metadata(record, update);
+                    }
+                }
+                apply_acp_tool_status(&mut pending, &mut out, update);
+            }
             _ => {}
         }
     }
@@ -1010,6 +1021,65 @@ fn append_acp_text(pending: &mut Pending, update: &Value, is_reasoning: bool) {
             .push_str(&collected);
     } else {
         pending.push_segment(kind, ChatMessageSegmentPhase::Plain, Some(collected), None);
+    }
+}
+
+fn merge_acp_tool_metadata(record: &mut ToolCallRecord, update: &Value) {
+    if let Some(title) = update
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty() && (*title != "tool" || record.name == "tool"))
+    {
+        record.name = title.to_string();
+    }
+    if let Some(raw_input) = update.get("rawInput").filter(|value| !value.is_null()) {
+        record.arguments = raw_input.to_string();
+    } else if let Some(args) = update.get("args").filter(|value| !value.is_null()) {
+        record.arguments = args.to_string();
+    }
+    let mut meta = record
+        .structured_content
+        .take()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    for key in ["kind", "name", "toolName", "title"] {
+        if let Some(value) = update
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            meta.insert(key.into(), Value::String(value.to_string()));
+        }
+    }
+    if let Some(locations) = update
+        .get("locations")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+    {
+        meta.insert("locations".into(), Value::Array(locations.clone()));
+    }
+    if let Some(incoming_meta) = update
+        .get("_meta")
+        .and_then(Value::as_object)
+        .filter(|obj| !obj.is_empty())
+    {
+        let target = meta
+            .entry("_meta".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(existing) = target.as_object_mut() {
+            for (key, value) in incoming_meta {
+                existing.insert(key.clone(), value.clone());
+            }
+        } else {
+            *target = Value::Object(incoming_meta.clone());
+        }
+    }
+    if !meta.is_empty() {
+        meta.entry("sessionUpdate".to_string())
+            .or_insert_with(|| Value::String("tool_call".into()));
+        record.structured_content = Some(Value::Object(meta));
     }
 }
 
@@ -1086,6 +1156,37 @@ mod tests {
                 .and_then(|payload| payload.get("kind")),
             Some(&json!("read"))
         );
+    }
+
+    #[test]
+    fn acp_import_merges_late_title_locations_and_xai_meta() {
+        use serde_json::json;
+        let updates = [
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "x-1",
+                "title": "X search:",
+                "kind": "other",
+                "_meta": {"x.ai/tool": {"namespace": "grok_build", "name": "x_search"}}
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "x-1",
+                "title": "X search: ai news",
+                "rawInput": {"query": "ai news"},
+                "locations": [{"path": "/tmp/report.md"}],
+                "status": "completed",
+                "content": "found 3 posts"
+            }),
+        ];
+        let messages = parse_acp_updates(&updates);
+        let call = &messages[0].message.tool_calls[0];
+        assert_eq!(call.name, "X search: ai news");
+        assert!(call.arguments.contains("ai news"));
+        let payload = call.structured_content.as_ref().unwrap();
+        assert_eq!(payload["_meta"]["x.ai/tool"]["name"], "x_search");
+        assert_eq!(payload["locations"][0]["path"], "/tmp/report.md");
+        assert_eq!(call.result_preview.as_deref(), Some("found 3 posts"));
     }
 
     #[test]

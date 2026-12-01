@@ -1,7 +1,7 @@
 // 轻量 Diff 渲染：文件分组卡片 + hunk 行级着色 + 行号 + 词级差异高亮。
 // 大 patch 按文件默认折叠（点击展开），不做 IntersectionObserver ——
 // 折叠态本来就不渲染 hunk 行，成本已可控。
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { FileIcon } from '../../components/FileIcon'
 import { i18n, type Lang } from '../../components/i18n'
@@ -13,6 +13,21 @@ type DiffViewProps = {
   lang: Lang
   /** patch 为空时的占位文案；不传则不渲染空态。 */
   emptyText?: string
+  /** 打开时自动展开并滚动定位的目标文件路径。 */
+  focusPath?: string
+  focusNonce?: number
+}
+
+function normalizeDiffPath(path: string): string {
+  return path.replace(/\\/g, '/').replace(/^(\/\/\?\/|\.\/*)/, '')
+}
+
+function fileMatchesFocus(file: DiffFile, focusPath?: string): boolean {
+  if (!focusPath) return false
+  const target = normalizeDiffPath(focusPath)
+  if (!target) return false
+  const candidates = [file.newPath, file.oldPath].filter(Boolean).map(normalizeDiffPath)
+  return candidates.some((candidate) => candidate === target || candidate.endsWith(`/${target}`) || target.endsWith(`/${candidate}`))
 }
 
 /** 行内容：有词级差异区间时中段加深色底。 */
@@ -29,15 +44,40 @@ function LineContent({ line, range }: { line: DiffLine; range?: [number, number]
   )
 }
 
-function DiffFileCard({ file, defaultOpen, lang }: { file: DiffFile; defaultOpen: boolean; lang: Lang }) {
+function DiffFileCard({
+  file,
+  defaultOpen,
+  focused,
+  focusNonce,
+  lang,
+}: {
+  file: DiffFile
+  defaultOpen: boolean
+  focused?: boolean
+  focusNonce?: number
+  lang: Lang
+}) {
   const t = i18n[lang]
-  const [open, setOpen] = useState(defaultOpen)
+  const [open, setOpen] = useState(defaultOpen || Boolean(focused))
+  const cardRef = useRef<HTMLDivElement>(null)
   const { adds, dels } = useMemo(() => countDiffStats(file), [file])
   const hunkRanges = useMemo(() => file.hunks.map((hunk) => intralineRanges(hunk.lines)), [file])
-  const displayPath = file.newPath || file.oldPath
+  const displayPath = file.isRenamed && file.oldPath && file.newPath && file.oldPath !== file.newPath
+    ? `${file.oldPath} → ${file.newPath}`
+    : (file.newPath || file.oldPath)
+
+  useEffect(() => {
+    setOpen(defaultOpen || Boolean(focused))
+  }, [defaultOpen, file, focused])
+
+  useEffect(() => {
+    if (!focused) return
+    setOpen(true)
+    cardRef.current?.scrollIntoView?.({ block: 'start' })
+  }, [focused, focusNonce])
 
   return (
-    <div className="overflow-hidden rounded-md border border-neutral-200/80">
+    <div ref={cardRef} className="overflow-hidden rounded-md border border-neutral-200/80" data-diff-file={file.newPath || file.oldPath}>
       <button
         type="button"
         className="flex w-full items-center gap-1.5 bg-neutral-100/60 px-2 py-1.5 text-left transition-colors hover:bg-neutral-100"
@@ -48,7 +88,7 @@ function DiffFileCard({ file, defaultOpen, lang }: { file: DiffFile; defaultOpen
         ) : (
           <ChevronRight size={13} strokeWidth={2} className="shrink-0 text-neutral-400" />
         )}
-        <FileIcon name={file.isDeleted ? file.oldPath : displayPath} size={14} className="shrink-0" />
+        <FileIcon name={file.isDeleted ? file.oldPath : (file.newPath || file.oldPath)} size={14} className="shrink-0" />
         <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-neutral-700">
           {file.isDeleted ? file.oldPath : displayPath}
         </span>
@@ -60,6 +100,11 @@ function DiffFileCard({ file, defaultOpen, lang }: { file: DiffFile; defaultOpen
         {file.isDeleted && (
           <span className="shrink-0 rounded bg-red-500/15 px-1 text-[10px] text-danger">
             {t.dockDiffDeletedFile}
+          </span>
+        )}
+        {file.isRenamed && !file.isNew && !file.isDeleted && (
+          <span className="shrink-0 rounded bg-sky-500/15 px-1 text-[10px] text-sky-700 dark:text-sky-300">
+            {t.dockDiffRenamedFile}
           </span>
         )}
         {file.isBinary && (
@@ -121,9 +166,13 @@ function DiffFileCard({ file, defaultOpen, lang }: { file: DiffFile; defaultOpen
   )
 }
 
-export function DiffView({ patch, truncated = false, lang, emptyText }: DiffViewProps) {
+export function DiffView({ patch, truncated = false, lang, emptyText, focusPath, focusNonce }: DiffViewProps) {
   const t = i18n[lang]
   const files = useMemo(() => parseDiff(patch), [patch])
+  const focusedIndex = useMemo(
+    () => (focusPath ? files.findIndex((file) => fileMatchesFocus(file, focusPath)) : -1),
+    [files, focusPath],
+  )
 
   if (files.length === 0 && !truncated) {
     return emptyText ? (
@@ -146,6 +195,8 @@ export function DiffView({ patch, truncated = false, lang, emptyText }: DiffView
           file={file}
           lang={lang}
           defaultOpen={files.length <= 3}
+          focused={index === focusedIndex}
+          focusNonce={focusNonce}
         />
       ))}
     </div>

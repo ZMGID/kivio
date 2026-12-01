@@ -1,20 +1,17 @@
-import { FolderIcon as FolderOpen } from '../components/FileIcon'
 import { type ComponentType, type ReactNode, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useWorkDisclosure } from './workDisclosure'
 import { ChatDisclosureBody } from './ChatDisclosureBody'
-import { FileIcon } from '../components/FileIcon'
 import { Button } from '../components/Button'
 import { ExternalSubagentEvents, SubagentTimelineEvents } from './SubagentTimelineEvents'
 import { McpActionReceipt, ScheduledTasksLink } from './McpActionReceipt'
 import { mcpActionReceipt, scheduleCallLabel, type McpActionReceiptData, type ScheduleCall } from './mcpActionReceipts'
-import { AlertCircle, Bot, Brain, ChevronDown, CircleSlash, CircleStop, ClipboardList, Clock, Copy, Download, ExternalLink, Eye, Film, FilePenLine, FileSearch, FolderInput, FolderPlus, ImageOff, ImagePlus, ListChecks, MessageCircleQuestion, MessagesSquare, PackageOpen, PanelsTopLeft, Pencil, Plug, Route, Save, ScanLine, ScrollText, Search, Send, SlidersHorizontal, SquareCode, SquareTerminal, Target, Trash2, Workflow, Wrench, XCircle } from 'lucide-react'
-import type { LucideIcon } from 'lucide-react'
+import { AlertCircle, Brain, ChevronDown, CircleSlash, ExternalLink, ImageOff, XCircle, type LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
 import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import { normalizeToolCallStatus } from './toolStatus'
 import { formatToolResultPreview } from './toolResultPreview'
 import { hasAskUserStructuredContent, isAskUserToolName } from './askUserTools'
-import { antigravitySchedule, canonicalToolName, isAcpToolCall, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, summarizeToolGroup, toolCallDiffStats, toolDisplayArguments, toolRecordRawName, toolRecordId } from './segments'
+import { antigravitySchedule, canonicalToolName, formatWorkDuration, isAcpToolCall, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, resolveToolBrand, summarizeToolGroup, toolCallDiffStats, toolDisplayArguments, toolRecordRawName, toolRecordId } from './segments'
 import { requestDockDiffPreview, requestDockPreview } from './dock/dockPreview'
 import { DiffView } from './dock/DiffView'
 import { knowledgeSearchHits, type KbHitView } from './knowledgeBaseHits'
@@ -23,10 +20,12 @@ import { AskUserBlock } from './AskUserBlock'
 import { ChatMarkdown } from './ChatMarkdown'
 import { messageFromKivioTool } from './artifactPresentation'
 import { kivioMcpInvocation, kivioMcpResultText, kivioMcpWorkLabel, kivioMcpWorkTarget } from './kivioMcpTool'
-import { KnowledgeIcon, WebSearchIcon } from '../settings/public/icons'
+import { CliIcon, KnowledgeIcon, LensIcon, McpIcon, MediaIcon, MemoryIcon, MixerIcon, NotesIcon, ScheduleIcon, SearchNavIcon, SessionsIcon, SkillIcon, TasksIcon, WebSearchIcon } from '../settings/public/icons'
+import { ToolAccessIcon, ToolAgentIcon, ToolArtifactsIcon, ToolAskUserIcon, ToolBatchIcon, ToolBrowserIcon, ToolCodeEvalIcon, ToolCopyIcon, ToolDeleteIcon, ToolEditIcon, ToolFetchIcon, ToolFlowIcon, ToolFolderIcon, ToolFolderPlusIcon, ToolGenericIcon, ToolGlobIcon, ToolGoalIcon, ToolHtmlIcon, ToolImageEditIcon, ToolImageGenIcon, ToolMonitorIcon, ToolMoveIcon, ToolNotifyIcon, ToolOutlineIcon, ToolReadIcon, ToolRouteIcon, ToolSaveIcon, ToolSendIcon, ToolStopIcon, ToolSymbolIcon, ToolTeamIcon, ToolTriggerIcon, ToolWorktreeIcon, ToolWriteIcon } from '../components/ToolActionIcons'
+import { ToolBrandIcon } from '../components/ToolBrandIcon'
 import { api } from '../api/tauri'
 import { HistoricalToolResult } from './HistoricalToolResult'
-import { useT, type I18n } from '../components/i18n'
+import { useLang, useT, type I18n } from '../components/i18n'
 import { automationHash, setHash } from './chatRoutes'
 import { loadAttachmentDataUrl } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
@@ -126,111 +125,200 @@ function toolPathArgument(args: Record<string, unknown> | null): string {
     args?.notebookPath,
     args?.relative_path,
     args?.relativePath,
+    args?.target_file,
+    args?.TargetFile,
+    args?.AbsolutePath,
+    args?.DirectoryPath,
+    args?.dir_path,
+    args?.directory,
   )
 }
 
-function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?: number; strokeWidth?: number; className?: string }> | undefined {
-  if (antigravitySchedule(toolCall)) return Clock
+type ToolGlyphComponent = LucideIcon | ComponentType<{ size?: number; strokeWidth?: number; className?: string; 'data-tool-icon'?: string }>
+
+interface ResolvedToolGlyph {
+  Icon: ToolGlyphComponent
+  iconId?: string
+}
+
+function isDirectoryReadToolCall(toolCall: ToolCallRecord): boolean {
+  const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
+  if (Array.isArray(structured?.entries)) return true
+  const rawResult = toolCall.result_preview ?? toolCall.resultPreview ?? toolCall.result ?? toolCall.output
+  if (typeof rawResult === 'string') {
+    if (/^\s*\{[\s\S]{0,240}"entries"\s*:\s*\[/.test(rawResult)) return true
+  } else if (Array.isArray(objectValue(rawResult)?.entries)) {
+    return true
+  }
+  const path = toolPathArgument(parsedArguments(toolCall))
+  return Boolean(path && /[\\/]$/.test(path.trim()))
+}
+
+function toolGlyph(toolCall: ToolCallRecord): ResolvedToolGlyph | undefined {
+  if (antigravitySchedule(toolCall)) return { Icon: ScheduleIcon, iconId: 'schedule' }
   const raw = toolRawName(toolCall)
   switch (raw) {
     case 'read':
     case 'read_file':
-      return toolCall.source === 'external_cli' ? Eye : undefined
+      return isDirectoryReadToolCall(toolCall) ? { Icon: ToolFolderIcon } : { Icon: ToolReadIcon }
     case 'image_view':
-      return Eye
+      return { Icon: LensIcon, iconId: 'lens' }
+    case 'view_file_outline':
+      return { Icon: ToolOutlineIcon }
+    case 'view_code_item':
+    case 'lsp':
+      return { Icon: ToolSymbolIcon }
     case 'edit':
     case 'edit_file':
-      return toolCall.source === 'external_cli' ? Pencil : undefined
+      return { Icon: ToolEditIcon }
     case 'write':
     case 'write_file':
-      return toolCall.source === 'external_cli' ? FilePenLine : undefined
+      return { Icon: ToolWriteIcon }
     case 'bash':
     case 'run_command':
     case 'bash_output':
-      return SquareTerminal
+    case 'task_output':
+    case 'write_stdin':
+    case 'command_status':
+    case 'send_command_input':
+    case 'manage_task':
+      return { Icon: CliIcon, iconId: 'terminal' }
     case 'kill_background':
-      return CircleStop
+    case 'kill_task':
+      return { Icon: ToolStopIcon }
+    case 'monitor':
+      return { Icon: ToolMonitorIcon }
     case 'eval':
-      return SquareCode
+      return { Icon: ToolCodeEvalIcon }
     case 'grep':
     case 'search_files':
+    case 'code_search':
     case 'tool_search':
-      return Search
+    case 'web_find_in_page':
+    case 'session_search':
+    case 'search_marketplace':
+      return { Icon: SearchNavIcon, iconId: 'search' }
+    case 'batch':
+      return { Icon: ToolBatchIcon }
     case 'tool_call':
-      return Route
+      return { Icon: ToolRouteIcon }
     case 'find':
     case 'glob':
     case 'glob_files':
-      return FileSearch
+      return { Icon: ToolGlobIcon }
     case 'ls':
     case 'list_dir':
-      return FolderOpen
+      return { Icon: ToolFolderIcon }
     case 'delete':
-      return Trash2
+      return { Icon: ToolDeleteIcon }
     case 'move':
-      return FolderInput
+      return { Icon: ToolMoveIcon }
     case 'copy':
-      return Copy
+      return { Icon: ToolCopyIcon }
     case 'create_dir':
-      return FolderPlus
+      return { Icon: ToolFolderPlusIcon }
     case 'stat':
     case 'stat_path':
-      return FileSearch
+      return { Icon: ToolGlobIcon }
     case 'web_search':
     case 'search_web':
-      return WebSearchIcon
+    case 'google_web_search':
+      return { Icon: WebSearchIcon, iconId: 'web-search' }
     case 'web_fetch':
-      return Download
+      return { Icon: ToolFetchIcon }
+    case 'browser_subagent':
+      return { Icon: ToolBrowserIcon }
     case 'knowledge_search':
-      return KnowledgeIcon
+      return { Icon: KnowledgeIcon, iconId: 'knowledge' }
     case 'advisor':
-      return MessagesSquare
+      return { Icon: SessionsIcon, iconId: 'advisor' }
     case 'html_render':
     case 'html_preview':
-      return PanelsTopLeft
+      return { Icon: ToolHtmlIcon }
     case 'present_artifacts':
-      return PackageOpen
+      return { Icon: ToolArtifactsIcon }
     case 'kivio_inspect':
-      return ScanLine
+      return { Icon: LensIcon, iconId: 'lens' }
     case 'kivio_configure':
-      return SlidersHorizontal
+      return { Icon: MixerIcon, iconId: 'configure' }
     case 'skill':
     case 'skill_activate':
-      return ScrollText
+    case 'skill_view':
+    case 'skill_manage':
+    case 'skills_list':
+      return { Icon: SkillIcon, iconId: 'skill' }
     case 'todo_write':
+    case 'todo_read':
     case 'todo_update':
     case 'taskcreate':
     case 'taskupdate':
     case 'tasklist':
-      return ListChecks
+    case 'task_get':
+      return { Icon: TasksIcon, iconId: 'tasks' }
     case 'save_plan':
-      return ClipboardList
+    case 'enter_plan_mode':
+    case 'exit_plan_mode':
+      return { Icon: NotesIcon, iconId: 'plan' }
     case 'initialize_goal_criteria':
     case 'report_goal_progress':
     case 'goal_complete':
     case 'goal_blocked':
     case 'goal_wait':
-      return Target
+    case 'create_goal':
+    case 'get_goal':
+    case 'update_goal':
+    case 'update_focus':
+    case 'update_topic':
+      return { Icon: ToolGoalIcon }
     case 'yield':
-      return Send
+    case 'send_message':
+      return { Icon: ToolSendIcon }
+    case 'memory':
     case 'memory_read':
     case 'memory_search':
     case 'memory_modify':
-      return Brain
+      return { Icon: MemoryIcon, iconId: 'memory' }
+    case 'think':
+      return { Icon: Brain, iconId: 'think' }
     case 'save_assistant':
-      return Save
+      return { Icon: ToolSaveIcon }
     case 'mixer_vision':
-      return Eye
+      return { Icon: LensIcon, iconId: 'lens' }
     case 'mixer_video_analysis':
-      return Film
+    case 'video_gen':
+      return { Icon: MediaIcon, iconId: 'video' }
     case 'mixer_generate_image':
-      return ImagePlus
+    case 'image_generation':
+      return { Icon: ToolImageGenIcon }
+    case 'image_edit':
+      return { Icon: ToolImageEditIcon }
     case 'agent':
     case 'task':
     case 'wait':
-      return Bot
+    case 'define_subagent':
+    case 'manage_subagents':
+    case 'swarm':
+    case 'list_subagent_models':
+      return { Icon: ToolAgentIcon }
+    case 'team_create':
+    case 'team_delete':
+      return { Icon: ToolTeamIcon }
+    case 'enter_worktree':
+    case 'exit_worktree':
+      return { Icon: ToolWorktreeIcon }
+    case 'list_mcp_resources':
+    case 'read_mcp_resource':
+    case 'list_plugin_accounts':
+      return { Icon: McpIcon, iconId: 'mcp' }
+    case 'request_access':
+    case 'get_access':
+      return { Icon: ToolAccessIcon }
+    case 'remote_trigger':
+      return { Icon: ToolTriggerIcon }
+    case 'push_notification':
+      return { Icon: ToolNotifyIcon }
     case 'ask_user':
-      return MessageCircleQuestion
+      return { Icon: ToolAskUserIcon }
     case 'automation':
     case 'automation_run':
     case 'automation_list':
@@ -239,14 +327,24 @@ function toolGlyph(toolCall: ToolCallRecord): LucideIcon | ComponentType<{ size?
     case 'automation_set_enabled':
     case 'automation_runs':
     case 'automation_delete':
-      return Workflow
+    case 'run_workflow':
+      return { Icon: ToolFlowIcon }
     case 'schedule':
     case 'schedule_create':
     case 'schedule_list':
     case 'schedule_update':
     case 'schedule_delete':
-      return Clock
+    case 'schedule_view':
+    case 'cron_create':
+    case 'cron_delete':
+    case 'cron_list':
+    case 'schedule_wakeup':
+    case 'sleep':
+    case 'clock':
+    case 'wait_tasks':
+      return { Icon: ScheduleIcon, iconId: 'schedule' }
   }
+  if (structuredTodoState(toolCall)) return { Icon: TasksIcon, iconId: 'tasks' }
 }
 
 function isKivioServerToolName(name: unknown): boolean {
@@ -295,16 +393,26 @@ function normalizeTodoItem(value: unknown): AgentTodoItem | null {
   const item = objectValue(value)
   if (!item) return null
   const id = typeof item.id === 'string' ? item.id.trim() : ''
-  const content = typeof item.content === 'string' ? item.content.trim() : ''
-  const status = typeof item.status === 'string' ? item.status : ''
+  const content = typeof item.content === 'string'
+    ? item.content.trim()
+    : typeof item.title === 'string'
+      ? item.title.trim()
+      : ''
+  const rawStatus = typeof item.status === 'string' ? item.status : ''
   if (!id && !content) return null
+  const status: AgentTodoStatus =
+    rawStatus === 'completed' || rawStatus === 'done'
+      ? 'completed'
+      : rawStatus === 'in_progress'
+        ? 'in_progress'
+        : rawStatus === 'cancelled' || rawStatus === 'canceled' || rawStatus === 'skipped' || rawStatus === 'failed'
+          ? 'cancelled'
+          : 'pending'
   return {
     // dsh 的 todo_write 没有 id，官方用 content 当身份。
     id: id || content,
     content,
-    status: (status === 'completed' || status === 'in_progress' || status === 'pending' || status === 'cancelled'
-      ? status
-      : 'pending') as AgentTodoStatus,
+    status,
   }
 }
 
@@ -745,7 +853,7 @@ function fileMutationPreview(t: I18n, mutation: FileMutationStructuredContent): 
 /** 从参数里抽出 Edit/Write 的新旧文本对（外部 CLI 的记录没有后端 structured 统计时用）。 */
 function argEditPairs(rawName: string, args: Record<string, unknown> | null): Array<{ old: string; new: string }> {
   if (rawName === 'write' || rawName === 'write_file') {
-    const content = stringValue(args?.content) || stringValue(args?.text)
+    const content = stringValue(args?.content) || stringValue(args?.text) || stringValue(args?.CodeContent)
     return content ? [{ old: '', new: content }] : []
   }
   const edits = Array.isArray(args?.edits) ? args.edits : null
@@ -756,8 +864,16 @@ function argEditPairs(rawName: string, args: Record<string, unknown> | null): Ar
       .map((edit) => ({ old: stringValue(edit.old_string), new: stringValue(edit.new_string) }))
       .filter((pair) => pair.old || pair.new)
   }
-  const oldString = stringValue(args?.old_string)
-  const newString = stringValue(args?.new_string)
+  const chunks = Array.isArray(args?.ReplacementChunks) ? args.ReplacementChunks : null
+  if (chunks) {
+    return chunks
+      .map((chunk) => objectValue(chunk))
+      .filter((chunk): chunk is Record<string, unknown> => Boolean(chunk))
+      .map((chunk) => ({ old: stringValue(chunk.TargetContent), new: stringValue(chunk.ReplacementContent) }))
+      .filter((pair) => pair.old || pair.new)
+  }
+  const oldString = stringValue(args?.old_string) || stringValue(args?.TargetContent)
+  const newString = stringValue(args?.new_string) || stringValue(args?.ReplacementContent)
   return oldString || newString ? [{ old: oldString, new: newString }] : []
 }
 
@@ -793,6 +909,7 @@ function InlineDiffStats({ additions, removals }: { additions: number; removals:
 
 function FileMutationDetails({ mutation }: { mutation: FileMutationStructuredContent }) {
   const t = useT()
+  const lang = useLang()
   const files = mutation.files ?? []
   const warnings = mutation.warnings ?? []
   const diagnostics = mutation.diagnostics ?? []
@@ -846,7 +963,7 @@ function FileMutationDetails({ mutation }: { mutation: FileMutationStructuredCon
       )}
       {diff && (
         <div className="custom-scrollbar max-h-96 overflow-auto">
-          <DiffView patch={diff} lang="zh" />
+          <DiffView patch={diff} lang={lang} />
         </div>
       )}
     </div>
@@ -965,7 +1082,11 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
     const provider = stringValue(structured.provider)
     return provider ? `Web search · ${provider}` : 'Web search'
   }
+  if (raw === 'google_web_search') return 'Google search'
+  if (raw === 'x_search') return 'X search'
   if (raw === 'web_fetch') return 'Fetch'
+  if (raw === 'web_find_in_page') return 'Find in page'
+  if (raw === 'browser_subagent') return 'Browser'
   if (raw === 'knowledge_search') return 'Knowledge search'
   if (raw === 'advisor') return 'Advisor'
   if (raw === 'automation_run') return 'Run automation'
@@ -979,15 +1100,119 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
   if (raw === 'schedule_list') return t.chatToolScheduleList
   if (raw === 'schedule_update') return t.chatToolScheduleUpdate
   if (raw === 'schedule_delete') return t.chatToolScheduleDelete
+  if (raw === 'schedule_view') return 'View schedule'
+  if (raw === 'cron_create') return 'Create cron'
+  if (raw === 'cron_delete') return 'Delete cron'
+  if (raw === 'cron_list') return 'List crons'
+  if (raw === 'schedule_wakeup') return 'Schedule wakeup'
+  if (raw === 'sleep') return 'Wait'
+  if (raw === 'clock') return 'Clock'
+  if (raw === 'wait_tasks') return 'Wait tasks'
   if (raw === 'mixer_vision') return 'Vision'
   if (raw === 'mixer_video_analysis') return 'Video analysis'
-  if (raw === 'mixer_generate_image') return 'Generate image'
+  if (raw === 'mixer_generate_image' || raw === 'image_generation') return 'Generate image'
+  if (raw === 'image_edit') return 'Edit image'
+  if (raw === 'video_gen') return 'Generate video'
+  if (raw === 'code_search') return 'Code search'
+  if (raw === 'tool_search') return 'Tool search'
+  if (raw === 'batch') return 'Batch'
+  if (raw === 'eval') return 'Run code'
+  if (raw === 'lsp') return 'LSP'
+  if (raw === 'view_file_outline') return 'File outline'
+  if (raw === 'view_code_item') return 'View symbol'
+  if (raw === 'enter_plan_mode') return 'Enter plan mode'
+  if (raw === 'exit_plan_mode') return 'Exit plan mode'
   if (raw === 'todo_write' || raw === 'todo_update') return 'Update todos'
+  if (raw === 'todo_read') return 'Read todos'
   if (structuredTodoState(toolCall)) return 'Update todos'
   if (raw === 'taskcreate') return 'Create task'
   if (raw === 'taskupdate') return 'Update task'
   if (raw === 'tasklist') return 'List tasks'
+  if (raw === 'task_get') return 'Get task'
+  if (raw === 'task_output') return 'Task output'
+  if (raw === 'bash_output') return 'Command output'
+  if (raw === 'kill_task') return 'Stop task'
+  if (raw === 'kill_background') return 'Stop command'
+  if (raw === 'monitor') return 'Monitor'
+  if (raw === 'write_stdin' || raw === 'send_command_input') return 'Send input'
+  if (raw === 'command_status') return 'Command status'
+  if (raw === 'manage_task') return 'Manage task'
+  if (raw === 'enter_worktree') return 'Enter worktree'
+  if (raw === 'exit_worktree') return 'Exit worktree'
+  if (raw === 'team_create') return 'Create team'
+  if (raw === 'team_delete') return 'Delete team'
+  if (raw === 'send_message') return 'Send message'
+  if (raw === 'list_mcp_resources') return 'List MCP resources'
+  if (raw === 'read_mcp_resource') return 'Read MCP resource'
+  if (raw === 'update_focus') return 'Focus'
+  if (raw === 'update_topic') return 'Update topic'
+  if (raw === 'save_plan') return 'Save plan'
+  if (raw === 'save_assistant') return 'Save assistant'
+  if (raw === 'kivio_inspect') return 'Inspect Kivio'
+  if (raw === 'kivio_configure') return 'Configure Kivio'
+  if (raw === 'create_goal') return 'Create goal'
+  if (raw === 'get_goal') return 'Get goal'
+  if (raw === 'update_goal') return 'Update goal'
+  if (raw === 'initialize_goal_criteria') return 'Set goal criteria'
+  if (raw === 'report_goal_progress') return 'Report goal progress'
+  if (raw === 'goal_complete') return 'Complete goal'
+  if (raw === 'goal_blocked') return 'Goal blocked'
+  if (raw === 'goal_wait') return 'Wait on goal'
+  if (raw === 'memory') return 'Memory'
+  if (raw === 'memory_read') return 'Read memory'
+  if (raw === 'memory_search') return 'Memory search'
+  if (raw === 'memory_modify') return 'Update memory'
+  if (raw === 'session_search') return 'Search sessions'
+  if (raw === 'skill_view') return 'View skill'
+  if (raw === 'skill_manage') return 'Manage skill'
+  if (raw === 'skills_list') return 'List skills'
+  if (raw === 'present_artifacts' && toolCall.source === 'external_cli') return 'Present files'
+  if (raw === 'list_subagent_models') return 'Subagent models'
+  if (raw === 'define_subagent') return 'Define subagent'
+  if (raw === 'manage_subagents') return 'Manage subagents'
+  if (raw === 'run_workflow') return 'Run workflow'
+  if (raw === 'swarm') return 'Swarm'
+  if (raw === 'search_marketplace') return 'Search marketplace'
+  if (raw === 'list_plugin_accounts') return 'Plugin accounts'
+  if (raw === 'request_access') return 'Request access'
+  if (raw === 'get_access') return 'Check access'
+  if (raw === 'remote_trigger') return 'Remote trigger'
+  if (raw === 'push_notification') return 'Notify'
+  if (raw === 'think') return 'Think'
   return displayName
+}
+
+function stringListTarget(value: unknown): string {
+  if (!Array.isArray(value)) return ''
+  return value
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map((item) => item.trim())
+    .join(' · ')
+}
+
+function durationArgLabel(args: Record<string, unknown> | null): string {
+  const ms = typeof args?.durationMs === 'number' && Number.isFinite(args.durationMs)
+    ? args.durationMs
+    : typeof args?.duration_ms === 'number' && Number.isFinite(args.duration_ms)
+      ? args.duration_ms
+      : undefined
+  if (ms !== undefined && ms >= 0) return formatWorkDuration(ms)
+  const seconds = typeof args?.delaySeconds === 'number' && Number.isFinite(args.delaySeconds)
+    ? args.delaySeconds
+    : typeof args?.seconds === 'number' && Number.isFinite(args.seconds)
+      ? args.seconds
+      : undefined
+  if (seconds !== undefined && seconds >= 0) return formatWorkDuration(seconds * 1000)
+  return firstString(args?.duration)
+}
+
+function urlHostLabel(url: string): string {
+  if (!url) return ''
+  try {
+    return new URL(url).hostname.replace(/^www\./, '')
+  } catch {
+    return url
+  }
 }
 
 function firstString(...values: unknown[]): string {
@@ -1110,8 +1335,15 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'skill_activate':
         return firstString(args?.name, args?.skill)
       case 'read':
-      case 'read_file':
-        return [fileDisplayPath(toolCall, path), readLineLabel(toolCall, args)].filter(Boolean).join(' ')
+      case 'read_file': {
+        if (path) return [fileDisplayPath(toolCall, path), readLineLabel(toolCall, args)].filter(Boolean).join(' ')
+        const paths = Array.isArray(args?.paths)
+          ? args.paths.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          : []
+        if (paths.length === 1) return basename(paths[0])
+        if (paths.length > 1) return fill(t.toolCardFileCount, 'n', paths.length)
+        return ''
+      }
       case 'image_view':
         return basename(path)
       case 'write':
@@ -1138,12 +1370,12 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       }
       case 'grep':
       case 'search_files':
-        return compactText(firstString(args?.query, args?.pattern), 140)
+        return compactText(firstString(args?.query, args?.pattern, args?.search_term, args?.SearchTerm), 140)
       case 'glob':
       case 'glob_files':
       case 'find': {
         const pattern = compactText(firstString(args?.pattern, args?.glob), 140)
-        const dir = firstString(args?.path)
+        const dir = firstString(args?.path, args?.SearchDirectory)
         return dir && dir !== '.' ? `${pattern} in ${basename(dir)}` : pattern
       }
       case 'ls':
@@ -1153,6 +1385,16 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'delete':
       case 'create_dir':
         return path
+      case 'view_file_outline':
+        return basename(path)
+      case 'view_code_item': {
+        const symbol = firstString(stringListTarget(args?.nodePaths ?? args?.NodePaths), args?.symbol, args?.name)
+        return compactText([symbol, basename(path)].filter(Boolean).join(' · '), 140)
+      }
+      case 'lsp': {
+        const op = firstString(args?.operation, args?.action, args?.method)
+        return compactText([op, basename(path)].filter(Boolean).join(' · '), 140)
+      }
       case 'move':
       case 'copy': {
         const from = firstString(args?.source, args?.from, args?.src, args?.path)
@@ -1160,17 +1402,150 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
         return [from, to].filter(Boolean).join(' → ')
       }
       case 'web_fetch':
-        return compactText(firstString(args?.url), 140)
+        return compactText(firstString(args?.url, args?.Url), 140)
+      case 'web_find_in_page': {
+        const pattern = firstString(args?.pattern, args?.query)
+        const host = urlHostLabel(firstString(args?.url, args?.Url))
+        return compactText([pattern, host].filter(Boolean).join(' · '), 140)
+      }
+      case 'browser_subagent':
+        return compactText(firstString(args?.taskName, args?.TaskName, args?.task, args?.Task), 140)
       case 'web_search':
       case 'search_web':
+      case 'google_web_search':
+      case 'x_search':
+      case 'code_search':
       case 'knowledge_search':
-        return compactText(firstString(args?.query), 140)
+      case 'tool_search':
+      case 'memory_search':
+      case 'session_search':
+      case 'search_marketplace':
+        return compactText(firstString(args?.query, stringListTarget(args?.queries)), 140)
+      case 'memory':
+        return compactText([firstString(args?.action), firstString(args?.target, args?.key, args?.content)].filter(Boolean).join(' · '), 140)
+      case 'memory_read':
+      case 'memory_modify':
+        return compactText(firstString(args?.key, args?.topic, args?.path, args?.query), 140)
+      case 'skill_view':
+      case 'skill_manage':
+      case 'skills_list':
+        return compactText([firstString(args?.action), firstString(args?.name, args?.skill, args?.category)].filter(Boolean).join(' · '), 140)
+      case 'batch': {
+        const calls = Array.isArray(args?.tool_calls) ? args.tool_calls : Array.isArray(args?.calls) ? args.calls : null
+        return calls?.length ? `${calls.length} calls` : ''
+      }
+      case 'eval':
+        return compactText(firstString(args?.description, args?.language, args?.code), 140)
       case 'advisor':
         return compactText(firstString(args?.question), 140)
       case 'schedule_create':
       case 'schedule_update':
       case 'schedule_delete':
+      case 'schedule_view':
         return compactText(firstString(args?.name, args?.id, args?.prompt), 140)
+      case 'cron_create':
+      case 'cron_delete':
+      case 'cron_list':
+        return compactText(firstString(args?.cron, args?.schedule, args?.prompt, args?.id), 140)
+      case 'schedule_wakeup':
+        return compactText([durationArgLabel(args), firstString(args?.reason, args?.prompt)].filter(Boolean).join(' · '), 140)
+      case 'sleep':
+        return compactText(durationArgLabel(args), 80)
+      case 'clock':
+        return compactText(firstString(args?.currentTime) || durationArgLabel(args), 80)
+      case 'wait_tasks': {
+        const ids = Array.isArray(args?.task_ids) ? args.task_ids : Array.isArray(args?.taskIds) ? args.taskIds : null
+        const label = ids?.length ? `${ids.length} tasks` : firstString(args?.task_id, args?.taskId)
+        return compactText([label, durationArgLabel(args)].filter(Boolean).join(' · '), 120)
+      }
+      case 'task_get':
+      case 'task_output':
+      case 'kill_task':
+        return compactText(firstString(args?.subject, args?.taskId, args?.task_id, args?.id), 120)
+      case 'bash_output':
+      case 'kill_background':
+        return compactText(firstString(args?.job_id, args?.jobId), 120)
+      case 'monitor':
+        return compactText(firstString(args?.description, args?.command), 140)
+      case 'write_stdin':
+      case 'send_command_input':
+        return compactText(firstString(args?.chars, args?.input, args?.Input, args?.commandId, args?.CommandId), 120)
+      case 'command_status':
+        return compactText(firstString(args?.commandId, args?.CommandId), 120)
+      case 'manage_task':
+        return compactText([firstString(args?.action, args?.Action), firstString(args?.taskId, args?.TaskId, args?.session_id, args?.pid)].filter(Boolean).join(' · '), 120)
+      case 'enter_plan_mode':
+      case 'exit_plan_mode':
+        return compactText(firstString(args?.reason), 120)
+      case 'enter_worktree':
+      case 'exit_worktree':
+        return compactText(firstString(args?.name, args?.branch, path), 120)
+      case 'team_create':
+      case 'team_delete':
+        return compactText(firstString(args?.team_name, args?.name), 120)
+      case 'send_message':
+        return compactText(firstString(args?.to, args?.recipient, args?.Recipient, args?.summary), 120)
+      case 'list_mcp_resources':
+      case 'read_mcp_resource':
+        return compactText([firstString(args?.server), firstString(args?.uri)].filter(Boolean).join(' · '), 140)
+      case 'update_focus':
+        return compactText(firstString(args?.focus), 140)
+      case 'update_topic':
+        return compactText(firstString(args?.topic, args?.title, args?.summary), 140)
+      case 'present_artifacts': {
+        const files = Array.isArray(args?.paths) ? args.paths : Array.isArray(args?.files) ? args.files : null
+        if (files?.length === 1 && typeof files[0] === 'string') return basename(files[0])
+        if (files?.length) return fill(t.toolCardFileCount, 'n', files.length)
+        return basename(path)
+      }
+      case 'list_subagent_models':
+        return compactText(firstString(args?.provider), 120)
+      case 'save_plan':
+        return compactText(firstString(args?.title, args?.plan_id), 140)
+      case 'save_assistant':
+        return compactText(firstString(args?.name), 120)
+      case 'kivio_inspect':
+        return compactText(firstString(args?.topic), 80)
+      case 'kivio_configure': {
+        const action = firstString(args?.action).replaceAll('_', ' ')
+        const subject = firstString(args?.id, args?.source)
+        return compactText([action, subject].filter(Boolean).join(' · '), 140)
+      }
+      case 'create_goal':
+      case 'get_goal':
+      case 'update_goal':
+        return compactText(firstString(args?.objective, args?.goal, args?.title, args?.content), 140)
+      case 'initialize_goal_criteria': {
+        const criteria = Array.isArray(args?.criteria) ? args.criteria : null
+        if (criteria?.length === 1) {
+          const single = objectValue(criteria[0])
+          return compactText(firstString(single?.text) || '1 criterion', 140)
+        }
+        return criteria?.length ? `${criteria.length} criteria` : ''
+      }
+      case 'report_goal_progress':
+      case 'goal_complete':
+        return compactText(firstString(args?.summary), 140)
+      case 'goal_blocked':
+      case 'goal_wait':
+        return compactText(firstString(args?.reason), 140)
+      case 'define_subagent':
+        return compactText(firstString(args?.Name, args?.name), 120)
+      case 'manage_subagents':
+        return compactText(firstString(args?.Action, args?.action), 120)
+      case 'run_workflow':
+        return compactText(firstString(args?.Description, args?.description, args?.ScriptPath), 140)
+      case 'swarm':
+        return compactText([firstString(args?.action), firstString(args?.name, args?.title)].filter(Boolean).join(' · '), 120)
+      case 'request_access':
+      case 'get_access':
+        return compactText(firstString(path, args?.reason), 140)
+      case 'remote_trigger':
+        return compactText(firstString(args?.action, args?.name, args?.id), 120)
+      case 'push_notification':
+        return compactText(firstString(args?.title, args?.message), 120)
+      case 'think':
+        return compactText(firstString(args?.thought, args?.content), 120)
       case 'automation_run':
       case 'automation_get':
       case 'automation_set_enabled':
@@ -1187,7 +1562,7 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'todo_write': {
         // 清单被清空（全部完成）时结构化快照是空表，计数改看本次写入的参数。
         const snapshot = structuredTodoState(toolCall)?.items
-        const counts = formatTodoCounts(snapshot?.length ? snapshot : normalizeTodoItems(args?.todos))
+        const counts = formatTodoCounts(snapshot?.length ? snapshot : normalizeTodoItems(args?.todos ?? args?.steps ?? args?.items))
         return counts || compactText(firstString(args?.objective, args?.content), 140)
       }
       case 'taskcreate': {
@@ -1207,16 +1582,20 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
         return compactText(firstString(args?.content, args?.id), 120)
       case 'mixer_vision': {
         const count = numberValue(args?.images)
-        return count > 0 ? countLabel(count, t.toolCardImageOne, t.toolCardImageMany) : ''
+        if (count > 0) return countLabel(count, t.toolCardImageOne, t.toolCardImageMany)
+        return compactText(basename(path) || firstString(args?.image_url, args?.url, args?.question, args?.prompt), 120)
       }
       case 'mixer_video_analysis': {
         const count = numberValue(args?.videos)
         return count > 0 ? countLabel(count, t.toolCardVideoOne, t.toolCardVideoMany) : ''
       }
       case 'mixer_generate_image':
-        return compactText(firstString(args?.prompt), 140)
+      case 'image_generation':
+      case 'image_edit':
+      case 'video_gen':
+        return compactText(firstString(args?.prompt, args?.revisedPrompt), 140)
       default:
-        return ''
+        return formatTodoCounts(structuredTodoState(toolCall)?.items)
     }
   })()
   return primary || (isAcpToolCall(toolCall) ? '' : getArgumentPreview(t, toolCall))
@@ -1245,7 +1624,7 @@ function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
     }
   }
   if (rawName === 'todo_write') {
-    const todos = normalizeTodoItems(args?.todos)
+    const todos = normalizeTodoItems(args?.todos ?? args?.steps)
     const counts = formatTodoCounts(todos)
     return counts
       ? fill(t.toolCardTodoList, 'counts', counts)
@@ -1351,27 +1730,35 @@ function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: 
   if (status === 'cancelled') {
     return <XCircle className={`shrink-0${justFailed ? ' chat-motion-pop' : ''}`} size={14} strokeWidth={1.9} />
   }
-  const actionIcon = toolGlyph(toolCall)
-  if (!actionIcon && isKivioServerToolCall(toolCall)) {
-    return <img src="/kivio-server.png" alt="" aria-hidden="true" width={14} height={14}
-      className={`shrink-0 scale-175 object-contain${status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''}`} />
+  const resolvedGlyph = toolGlyph(toolCall)
+  const raw = toolRawName(toolCall)
+  const brand = resolveToolBrand(toolCall)
+  const isBrandPrimary = raw === 'x_search' || raw === 'google_web_search' || raw === 'web_search' || raw === 'search_web'
+  const iconMotion = status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''
+  if (brand && isBrandPrimary) {
+    return <ToolBrandIcon brand={brand} size={14} className={`shrink-0 text-neutral-400 dark:text-neutral-500${iconMotion}`} />
   }
-  if (!actionIcon && ['read', 'read_file', 'write', 'write_file', 'edit', 'edit_file'].includes(toolRawName(toolCall))) {
-    return <FileIcon name={toolPathArgument(parsedArguments(toolCall))} size={14}
-      className={`shrink-0${status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''}`} />
+  if (!resolvedGlyph && isKivioServerToolCall(toolCall)) {
+    return <img src="/kivio-server.png" alt="" aria-hidden="true" width={14} height={14}
+      className={`shrink-0 scale-175 object-contain${iconMotion}`} />
+  }
+  if (!resolvedGlyph && brand) {
+    return <ToolBrandIcon brand={brand} size={14} className={`shrink-0 text-neutral-400 dark:text-neutral-500${iconMotion}`} />
   }
   const isMcp = toolCall.source === 'mcp' ||
     ((toolCall.server_name || toolCall.serverName) &&
       toolCall.source !== 'native' &&
       toolCall.source !== 'skill' &&
       toolCall.source !== 'mixer')
-  const Glyph = actionIcon ?? (isMcp ? Plug : Wrench)
+  const Glyph = resolvedGlyph?.Icon ?? (isMcp ? McpIcon : ToolGenericIcon)
+  const iconId = resolvedGlyph ? resolvedGlyph.iconId : (isMcp ? 'mcp' : undefined)
   if (status === 'running') {
     return (
       <Glyph
         className="shrink-0 text-neutral-400 dark:text-neutral-500 animate-pulse"
         size={14}
-        strokeWidth={1.9}
+        strokeWidth={1.85}
+        data-tool-icon={iconId}
       />
     )
   }
@@ -1380,7 +1767,8 @@ function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: 
       <Glyph
         className={`shrink-0 text-neutral-400 dark:text-neutral-500${justCompleted ? ' chat-motion-pop' : ''}`}
         size={14}
-        strokeWidth={1.9}
+        strokeWidth={1.85}
+        data-tool-icon={iconId}
       />
     )
   }
@@ -1388,7 +1776,8 @@ function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: 
     <Glyph
       className="shrink-0 text-neutral-400 dark:text-neutral-500"
       size={14}
-      strokeWidth={1.9}
+      strokeWidth={1.85}
+      data-tool-icon={iconId}
     />
   )
 }
@@ -1423,7 +1812,10 @@ export function ToolCallCluster({
     appliedReveal.current = revealReasoning
     if (!open) setOpen(true)
   }, [open, revealReasoning, setOpen])
-  const summary = summarizeToolGroup(segments, toolCalls, toolCallById, messageStreaming)
+  const summary = useMemo(
+    () => summarizeToolGroup(segments, toolCalls, toolCallById, messageStreaming),
+    [segments, toolCalls, toolCallById, messageStreaming],
+  )
   let activeTool: ToolCallRecord | undefined
   if (messageStreaming) {
     for (let index = toolCalls.length - 1; index >= 0; index -= 1) {
@@ -1465,7 +1857,7 @@ export function ToolCallCluster({
         }}
       >
         {showReasoning ? <Brain size={14} className="shrink-0 text-neutral-400 dark:text-neutral-500" /> :
-          currentTool && displayStatus ? <ToolTypeIcon toolCall={currentTool} status={displayStatus} /> : <Wrench size={14} className="shrink-0" />}
+          currentTool && displayStatus ? <ToolTypeIcon toolCall={currentTool} status={displayStatus} /> : <ToolGenericIcon size={14} className="shrink-0" />}
         <span className={`min-w-0 truncate${target || reasoningPreview ? ' max-w-[60%] shrink-0' : ''}${activeTool && currentStatus === 'running' ? ' chat-motion-tool-shimmer' : ''}`}>
           {open ? t.chatToolActivitiesCount.replace('{n}', String(activityCount ?? segments.length)) :
             showReasoning ? (messageStreaming && latestReasoning?.streaming ? 'Thinking…' : 'Thought') :
@@ -1508,7 +1900,10 @@ function DefaultToolCallBlock({
   const raw = toolRawName(toolCall)
   const webSources = webSearch?.citations.length ? webSearch.citations : undefined
   const question = advisor?.question || (raw === 'advisor' ? stringValue(args?.question) : '')
-  const searchQuery = webSearch?.queries.join(' · ') || (['web_search', 'search_web', 'knowledge_search'].includes(raw) ? stringValue(args?.query) : '')
+  const searchQuery = webSearch?.queries.join(' · ')
+    || (['web_search', 'search_web', 'google_web_search', 'x_search', 'knowledge_search', 'memory_search'].includes(raw)
+      ? firstString(args?.query, stringListTarget(args?.queries))
+      : '')
   const argumentSummary = question || searchQuery
   const target = useMemo(
     () => scheduleCall ? compactText(scheduleCall.target, 140)
@@ -1778,10 +2173,10 @@ export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = fals
         data-chat-disclosure
         className="max-w-full min-w-0 inline-flex items-center gap-1.5 rounded-md py-0 text-[15px] leading-6 text-neutral-500 transition-colors hover:text-neutral-700"
       >
-        <Eye
+        <ToolReadIcon
           className="shrink-0 text-neutral-400 dark:text-neutral-500"
           size={14}
-          strokeWidth={1.9}
+          strokeWidth={1.85}
         />
         <span
           className={`shrink-0 font-medium text-neutral-700${

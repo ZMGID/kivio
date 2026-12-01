@@ -119,6 +119,7 @@ pub(super) async fn complete_direct_image_generation_reply(
                 None,
                 None,
                 None,
+                None,
             )
             .await?;
             crate::chat::protocol::finish_run(

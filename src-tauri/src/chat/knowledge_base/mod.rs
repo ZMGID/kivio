@@ -19,8 +19,9 @@
 //! ```
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::MutexGuard;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -42,9 +43,97 @@ mod eval_tests;
 #[cfg(test)]
 mod live_e2e_tests;
 
+pub(crate) const DIRECTORY: &str = "knowledge_base";
+
 // Catalog read-modify-write operations are serialized independently of per-library indexing.
 // Listing reads an atomically published snapshot and never waits for this writer lock.
 static LIBRARY_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Shared by active KB operations (indexing/mutations); exclusive write lock guards backup/restore.
+static KB_OPERATIONS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+pub(super) async fn operation_guard() -> tokio::sync::RwLockReadGuard<'static, ()> {
+    KB_OPERATIONS.read().await
+}
+
+pub(crate) fn try_lock_for_backup() -> Result<tokio::sync::RwLockWriteGuard<'static, ()>, String> {
+    KB_OPERATIONS.try_write().map_err(|_| {
+        "请等待知识库索引或变更完成后再备份 / Wait for knowledge base indexing to finish before backing up"
+            .to_string()
+    })
+}
+
+pub(crate) fn try_lock_for_restore() -> Result<tokio::sync::RwLockWriteGuard<'static, ()>, String> {
+    KB_OPERATIONS.try_write().map_err(|_| {
+        "请等待知识库索引或变更完成后再恢复 / Wait for knowledge base indexing to finish before restoring"
+            .to_string()
+    })
+}
+
+pub(crate) fn lock_storage() -> MutexGuard<'static, ()> {
+    LIBRARY_WRITES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn is_backup_sidecar(relative: &Path) -> bool {
+    let mut parts = relative.components();
+    let (
+        Some(Component::Normal(top)),
+        Some(Component::Normal(_kb)),
+        Some(Component::Normal(file)),
+        None,
+    ) = (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if top != DIRECTORY {
+        return false;
+    }
+    let Some(name) = file.to_str() else {
+        return false;
+    };
+    name.strip_suffix("-wal")
+        .or_else(|| name.strip_suffix("-shm"))
+        .or_else(|| name.strip_suffix("-journal"))
+        .is_some_and(|db_name| is_index_file(Path::new(db_name)))
+}
+
+/// Checkpoint any SQLite WAL/journal sidecars under `kb_dir` before zipping so
+/// every archived `store*.db` is self-contained.
+pub(crate) fn checkpoint_for_backup(kb_dir: &Path) -> Result<(), String> {
+    if !kb_dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(kb_dir).map_err(|e| format!("read knowledge_base dir: {e}"))? {
+        let entry = entry.map_err(|e| format!("read knowledge_base entry: {e}"))?;
+        let dir = entry.path();
+        if !entry
+            .file_type()
+            .map_err(|e| format!("stat {}: {e}", dir.display()))?
+            .is_dir()
+        {
+            continue;
+        }
+        for child in fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+            let child = child.map_err(|e| format!("read {} entry: {e}", dir.display()))?;
+            let path = child.path();
+            if !is_index_file(&path) {
+                continue;
+            }
+            let wal = path.with_extension("db-wal");
+            let shm = path.with_extension("db-shm");
+            let journal = path.with_extension("db-journal");
+            if wal.exists() || shm.exists() || journal.exists() {
+                store::checkpoint_wal(&path)?;
+                if wal.exists() && fs::metadata(&wal).map(|m| m.len()).unwrap_or(1) > 0 {
+                    return Err(format!(
+                        "知识库数据库存在未刷盘的日志，请稍后重试备份 / Knowledge base database still has pending WAL data: {}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 /// A knowledge library. `embedding_dim` is 0 until the first chunk is indexed
 /// (the dimension is learned from the first embedding response).
@@ -163,7 +252,7 @@ pub fn kb_root(app: &AppHandle) -> Result<PathBuf, String> {
         .path()
         .app_data_dir()
         .map_err(|e| format!("app_data_dir unavailable: {e}"))?;
-    let dir = base.join("knowledge_base");
+    let dir = base.join(DIRECTORY);
     if !dir.exists() {
         fs::create_dir_all(&dir).map_err(|e| format!("create knowledge_base dir: {e}"))?;
     }
@@ -1207,5 +1296,17 @@ mod tests {
         // Bad file is backed up, not silently destroyed.
         assert!(root.join("libraries.json.bak").exists());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn backup_and_restore_locks_reject_active_kb_operations() {
+        let op = operation_guard().await;
+        assert!(try_lock_for_backup().is_err());
+        assert!(try_lock_for_restore().is_err());
+        drop(op);
+        let backup_guard = try_lock_for_backup().unwrap();
+        drop(backup_guard);
+        let restore_guard = try_lock_for_restore().unwrap();
+        drop(restore_guard);
     }
 }

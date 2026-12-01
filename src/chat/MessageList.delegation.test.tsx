@@ -190,3 +190,83 @@ it('shows each prompted batch child once and preserves failures and promptless r
   expect(screen.getByText('Project unavailable')).toBeVisible()
   expect(open.mock.calls).toEqual([[task.threadId], ['notes'], ['older-child']])
 })
+
+it('anchors subagents dispatched inside a wrapper tool after that tool instead of hoisting above earlier prose', async () => {
+  const secondTask: DelegationChild = {
+    ...task,
+    taskId: 'job-2',
+    threadId: 'conv-child-2',
+    title: 'AI news',
+    runtime: 'grok',
+    createdAt: 20_000,
+  }
+  const firstTask: DelegationChild = {
+    ...task,
+    taskId: 'job-1',
+    threadId: 'conv-child-1',
+    title: 'World news',
+    runtime: 'grok',
+    createdAt: 19_500,
+  }
+  projection(() => [firstTask, secondTask])
+  const schemaTool: ToolCallRecord = {
+    id: 'call-schema',
+    name: 'run_code',
+    source: 'external_cli',
+    status: 'success',
+    arguments: JSON.stringify({ code: 'tool_search("delegate_task")' }),
+    startedAt: 10_000,
+    completedAt: 12_000,
+  }
+  const dispatchTool: ToolCallRecord = {
+    id: 'call-dispatch',
+    name: 'run_code',
+    source: 'external_cli',
+    status: 'success',
+    arguments: JSON.stringify({ code: 'delegate_task({ agent: "grok", task: "..." })' }),
+    result_preview: JSON.stringify({ ids: ['job-1', 'job-2'] }),
+    startedAt: 19_000,
+    completedAt: 21_000,
+  }
+  const waitTool: ToolCallRecord = {
+    id: 'call-wait',
+    name: 'run_code',
+    source: 'external_cli',
+    status: 'running',
+    arguments: JSON.stringify({ code: 'task_status({ task_id: "job-1" })' }),
+    startedAt: 25_000,
+  }
+  const messages: ChatMessage[] = [
+    { id: 'q', role: 'user', content: 'Delegate two grok subagents', timestamp: 1 },
+    {
+      id: 'reply',
+      role: 'assistant',
+      content: 'Checked schema.\n\nQueued two tasks.',
+      timestamp: 2,
+      tool_calls: [schemaTool, dispatchTool, waitTool],
+      segments: [
+        { id: 'r1', kind: 'reasoning', phase: 'tool_loop', order: 0, text: 'Let me check schema first.' },
+        { id: 't1', kind: 'text', phase: 'tool_loop', order: 1, text: 'Checked schema.' },
+        { id: 's-schema', kind: 'tool', phase: 'tool_loop', order: 2, tool_call_id: 'call-schema' },
+        { id: 's-dispatch', kind: 'tool', phase: 'tool_loop', order: 3, tool_call_id: 'call-dispatch' },
+        { id: 't2', kind: 'text', phase: 'tool_loop', order: 4, text: 'Queued two tasks.' },
+        { id: 's-wait', kind: 'tool', phase: 'tool_loop', order: 5, tool_call_id: 'call-wait' },
+      ],
+    },
+  ]
+
+  const resolved = delegationForMessage([firstTask, secondTask], 'reply', [schemaTool, dispatchTool, waitTool], true)
+  expect(resolved.represented.size).toBe(0)
+  expect(resolved.hostAnchorTool).toBe(dispatchTool)
+
+  render(
+    <LangContext.Provider value="en">
+      <MessageList conversationId="conv-parent" messages={messages} onOpenConversation={vi.fn()} />
+    </LangContext.Provider>,
+  )
+  const group = await screen.findByRole('button', { name: '2 subagents' })
+  const firstProse = screen.getByText('Checked schema.')
+  const secondProse = screen.getByText('Queued two tasks.')
+  expect(firstProse.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(group.compareDocumentPosition(secondProse) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+})

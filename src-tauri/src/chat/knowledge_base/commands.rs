@@ -7,7 +7,9 @@ use super::{KnowledgeDocument, KnowledgeLibrary};
 
 #[tauri::command]
 pub(crate) async fn kb_list_libraries(app: AppHandle) -> Result<Vec<KnowledgeLibrary>, String> {
+    let op = super::operation_guard().await;
     tauri::async_runtime::spawn_blocking(move || {
+        let _op = op;
         // 懒触发：首次打开知识库面板时才复位上次中断的 indexing 状态（避免在启动时同步开 SQLite）。
         super::heal_stale_indexing_once(&app);
         super::load_libraries(&app)
@@ -23,7 +25,9 @@ pub(crate) async fn kb_create_library(
     provider_id: String,
     model: String,
 ) -> Result<KnowledgeLibrary, String> {
+    let op = super::operation_guard().await;
     tauri::async_runtime::spawn_blocking(move || {
+        let _op = op;
         // 防呆：库引用的 embedding 供应商必须已保存（存在于运行时设置）。否则会留下
         // 悬空 provider 引用 —— 检索时静默查不到模型（代码审查发现的根因）。
         {
@@ -47,13 +51,18 @@ pub(crate) async fn kb_rename_library(
     kb_id: String,
     name: String,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || super::rename_library(&app, &kb_id, &name))
-        .await
-        .map_err(|error| format!("kb_rename_library failed: {error}"))?
+    let op = super::operation_guard().await;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _op = op;
+        super::rename_library(&app, &kb_id, &name)
+    })
+    .await
+    .map_err(|error| format!("kb_rename_library failed: {error}"))?
 }
 
 #[tauri::command]
 pub(crate) async fn kb_delete_library(app: AppHandle, kb_id: String) -> Result<(), String> {
+    let _op = super::operation_guard().await;
     let _guard = super::ingest::kb_lock_for(&kb_id).lock_owned().await;
     tauri::async_runtime::spawn_blocking(move || super::delete_library(&app, &kb_id))
         .await
@@ -81,6 +90,7 @@ pub(crate) async fn kb_delete_document(
     kb_id: String,
     doc_id: String,
 ) -> Result<(), String> {
+    let _op = super::operation_guard().await;
     let _guard = super::ingest::kb_lock_for(&kb_id).lock_owned().await;
     tauri::async_runtime::spawn_blocking(move || super::delete_document(&app, &kb_id, &doc_id))
         .await

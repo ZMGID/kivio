@@ -1,4 +1,4 @@
-import { lazy, memo, Profiler, Suspense, useRef, type ProfilerOnRenderCallback, type ReactNode } from 'react'
+import { lazy, memo, Profiler, Suspense, useRef, useState, type ProfilerOnRenderCallback, type ReactNode } from 'react'
 import { TriangleAlert, X } from 'lucide-react'
 import { ChatImageViewer } from './ChatImageViewer'
 import { ConversationLoadingState } from './ConversationLoadingState'
@@ -51,6 +51,7 @@ function EmptyHeroHeading({
   active: boolean
 }) {
   const blobRef = useRef<KivioBlobHandle>(null)
+  const [enteredOnce, setEnteredOnce] = useState(false)
   const { jab, onPoke } = useEmptyHeroJab(lang)
   const greeting = useEmptyHeroLine({
     lang,
@@ -62,7 +63,10 @@ function EmptyHeroHeading({
   })
   const text = jab ?? greeting
   return (
-    <div className="chat-motion-fade-up chat-empty-hero-heading">
+    <div
+      className={`${enteredOnce ? '' : 'chat-motion-fade-up '}chat-empty-hero-heading`}
+      onAnimationEnd={() => setEnteredOnce(true)}
+    >
       {externalAgentId ? (
         <button type="button" className="flex size-14 shrink-0 cursor-pointer items-center justify-center" onClick={onPoke} aria-label={externalAgentId}>
           <AgentIcon id={externalAgentId} size={36} />
@@ -161,6 +165,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   onRender,
 }: ChatConversationPaneProps) {
   const transition = useConversationTransition()
+  const [heroComposerEntered, setHeroComposerEntered] = useState(false)
   // 目标会话的数据到达前才遮挡；到达后同一个 MessageList 直接换内容，不再铺底色等排版稳定。
   const awaitingConversation = transition.loading && transition.targetConversationId !== currentConversationId
   const { streaming, streamFrozen } = useStreamCoarse()
@@ -213,7 +218,11 @@ export const ChatConversationPane = memo(function ChatConversationPane({
                 seed={currentConversationId}
                 active={showEmptyHero}
               />
-              <div className="chat-motion-fade-up" style={{ ['--chat-motion-delay' as string]: '120ms' }}>
+              <div
+                className={heroComposerEntered ? undefined : 'chat-motion-fade-up'}
+                style={heroComposerEntered ? undefined : { ['--chat-motion-delay' as string]: '120ms' }}
+                onAnimationEnd={() => setHeroComposerEntered(true)}
+              >
                 <InputBar {...inputBarProps} goalSlot={goalSlot} layout="inline" />
               </div>
             </div>

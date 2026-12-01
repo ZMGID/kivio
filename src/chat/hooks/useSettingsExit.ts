@@ -1,9 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from 'react'
 import type { SettingsShellHandle } from '../../settings/public/shell'
 
-/** 退场下滑动画时长，与 Settings 入场容器的 CSS 对齐。 */
-const SETTINGS_EXIT_MS = 220
-
 type ChatView = import('../routeCodec').ChatView
 
 interface PendingSettingsAction {
@@ -23,7 +20,7 @@ export interface UseSettingsExitOptions {
 }
 
 /**
- * 设置页退场与「先关设置再导航」的排队。settingsRef 仍归页面（传给 SettingsShell）。
+ * 设置页关闭与「先保存再离开设置」的排队（无退场动画，保存通过后直接切换）。
  */
 export function useSettingsExit({
   chatView,
@@ -33,15 +30,14 @@ export function useSettingsExit({
   syncConversationRoute,
   onReturnedToConversation,
 }: UseSettingsExitOptions) {
-  const [settingsExiting, setSettingsExiting] = useState(false)
+  const [releaseSettings, setReleaseSettings] = useState(false)
   const pendingAfterSettingsCloseRef = useRef<PendingSettingsAction | null>(null)
-  const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const prevChatViewRef = useRef(chatView)
 
   const finishExit = useCallback(() => {
     const pending = pendingAfterSettingsCloseRef.current
     pendingAfterSettingsCloseRef.current = null
-    setSettingsExiting(false)
+    setReleaseSettings(true)
     setChatView('conversation')
     if (!pending || pending.restoreCurrentRoute) {
       syncConversationRoute(currentConversationIdRef.current)
@@ -50,18 +46,11 @@ export function useSettingsExit({
   }, [currentConversationIdRef, setChatView, syncConversationRoute])
 
   const closeSettings = useCallback(() => {
-    if (prevChatViewRef.current !== 'settings' || exitTimerRef.current !== null) return
-    // 保存确认后只启动一次退场；保活页面仅切换可见性。
-    setSettingsExiting(true)
-    exitTimerRef.current = setTimeout(() => {
-      exitTimerRef.current = null
-      finishExit()
-    }, SETTINGS_EXIT_MS)
+    if (prevChatViewRef.current !== 'settings') return
+    finishExit()
   }, [finishExit])
 
   useEffect(() => () => {
-    if (exitTimerRef.current !== null) clearTimeout(exitTimerRef.current)
-    exitTimerRef.current = null
     pendingAfterSettingsCloseRef.current = null
   }, [])
 
@@ -71,11 +60,10 @@ export function useSettingsExit({
   useEffect(() => {
     const prev = prevChatViewRef.current
     prevChatViewRef.current = chatView
-    if (chatView !== 'settings') {
-      if (exitTimerRef.current !== null) clearTimeout(exitTimerRef.current)
-      exitTimerRef.current = null
+    if (chatView === 'settings') {
+      setReleaseSettings(false)
+    } else {
       pendingAfterSettingsCloseRef.current = null
-      setSettingsExiting(false)
     }
     if (chatView !== 'conversation' || prev === chatView) return
     if (prev === 'skill' || prev === 'mcp' || prev === 'assistants' || prev === 'knowledge' || prev === 'settings') {
@@ -102,5 +90,5 @@ export function useSettingsExit({
     else finishExit()
   }, [chatView, finishExit, settingsRef])
 
-  return { settingsExiting, closeSettings, runAfterLeavingSettings }
+  return { releaseSettings, closeSettings, runAfterLeavingSettings }
 }

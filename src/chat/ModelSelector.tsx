@@ -1,7 +1,7 @@
 import { providerModelLabel } from '../data/modelCatalog'
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, ChevronDown, Search, Star } from 'lucide-react'
+import { Check, ChevronDown, Search, Star, X } from 'lucide-react'
 import { useT } from '../components/i18n'
 import { ModelIcon } from '../components/ModelIcon'
 import {
@@ -52,9 +52,10 @@ export function ModelSearchField({
   /** 搜索框右侧的附加信息（如「已绑定」标记）。 */
   trailing?: ReactNode
 }) {
+  const t = useT()
   return (
     <div className="-mx-1 -mt-1 mb-1 flex h-10 shrink-0 items-center gap-2 border-b border-[var(--theme-surface-border)] px-4 text-neutral-400 dark:text-neutral-500">
-      <Search size={14} strokeWidth={1.8} className="shrink-0" />
+      <Search size={14} strokeWidth={1.8} className="shrink-0" aria-hidden="true" />
       <input
         ref={inputRef}
         value={value}
@@ -76,9 +77,25 @@ export function ModelSearchField({
         }}
         placeholder={placeholder}
         aria-label={placeholder}
-        className="min-w-0 flex-1 border-0 bg-transparent text-[13px] text-neutral-800 outline-none placeholder:text-neutral-400 dark:placeholder:text-neutral-500"
+        className="min-w-0 flex-1 border-0 bg-transparent text-[13px] text-[var(--text)] outline-none placeholder:text-neutral-400 dark:placeholder:text-neutral-500"
         data-tauri-drag-region="false"
       />
+      {value && (
+        <button
+          type="button"
+          onClick={() => {
+            onChange('')
+            inputRef?.current?.focus({ preventScroll: true })
+          }}
+          aria-label={t.chatClearSearch}
+          title={t.chatClearSearch}
+          data-menu-skip=""
+          data-tauri-drag-region="false"
+          className="grid size-5 shrink-0 place-items-center rounded-full text-neutral-400 transition-colors hover:bg-[color-mix(in_srgb,var(--text)_8%,transparent)] hover:text-[var(--text)] dark:text-neutral-500"
+        >
+          <X size={12} strokeWidth={2.2} aria-hidden="true" />
+        </button>
+      )}
       {trailing}
     </div>
   )
@@ -151,7 +168,7 @@ export function BuiltinModelList({
         ? 'text-amber-500 opacity-0 focus-visible:opacity-100 group-hover:opacity-100'
         : 'text-neutral-400 opacity-0 hover:text-amber-500 focus-visible:opacity-100 group-hover:opacity-100 dark:text-neutral-500'
     return (
-      <div key={`${providerId}:${model}:${inFavorites ? 'fav' : 'grp'}`} className={modelRowClass(isEnterTarget)}>
+      <div key={`${providerId}:${model}:${inFavorites ? 'fav' : 'grp'}`} className={modelRowClass(isEnterTarget, selected)}>
         <button
           type="button"
           aria-current={selected ? 'true' : undefined}

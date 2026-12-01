@@ -628,11 +628,12 @@ where
                         total,
                         err_msg
                     );
-                    let budget = RetryBudget::current_or_new(attempts);
-                    let Some((retry, _)) = budget.schedule(None, "Switching API key", true) else {
-                        return Err(err_msg);
-                    };
-                    report_retry_progress(retry);
+                    report_retry_progress(crate::chat::protocol::ChatRetryStatusPayload {
+                        attempt: tried.len() as u32,
+                        max_retries: total.saturating_sub(1) as u32,
+                        retry_at_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+                        reason: "Switching API key".to_string(),
+                    });
                     last_err = Some(err_msg);
                     continue;
                 }
@@ -2122,6 +2123,56 @@ mod tests {
         assert!(result.is_err());
         // 关闭自动重试时，429 也必须只请求一次。
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failover_tries_backup_keys_even_when_retry_disabled_or_many_keys() {
+        // retry_enabled=false (attempts=1): key#0 返回 401 必须切换到 key#1 成功。
+        let state = crate::state::test_app_state();
+        let keys = vec!["key0".to_string(), "key1".to_string()];
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let s = Arc::clone(&seen);
+        let result = send_with_failover(&state, "Test", 1, "prov-disabled", &keys, |key| {
+            let s = Arc::clone(&s);
+            let key = key.to_string();
+            async move {
+                s.lock().push(key.clone());
+                if key == "key0" {
+                    Ok(make_response(401, None))
+                } else {
+                    Ok(make_response(200, None))
+                }
+            }
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(*seen.lock(), vec!["key0", "key1"]);
+
+        // 4 把 key 且 attempts=2：前 3 把 401 仍必须触达第 4 把 key。
+        let state = crate::state::test_app_state();
+        let four = vec![
+            "k0".to_string(),
+            "k1".to_string(),
+            "k2".to_string(),
+            "k3".to_string(),
+        ];
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let s = Arc::clone(&seen);
+        let result = send_with_failover(&state, "Test", 2, "prov-four", &four, |key| {
+            let s = Arc::clone(&s);
+            let key = key.to_string();
+            async move {
+                s.lock().push(key.clone());
+                if key == "k3" {
+                    Ok(make_response(200, None))
+                } else {
+                    Ok(make_response(401, None))
+                }
+            }
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(*seen.lock(), vec!["k0", "k1", "k2", "k3"]);
     }
 
     // ===== LensEventSink / CombinedTranslateSplitter（StreamPart → 事件桥）=====

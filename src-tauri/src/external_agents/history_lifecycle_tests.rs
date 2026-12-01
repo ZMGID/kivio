@@ -86,6 +86,7 @@ async fn save_answer(
         None,
         Some(attempt),
         None,
+        None,
     )
     .await
 }

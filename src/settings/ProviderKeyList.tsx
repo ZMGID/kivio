@@ -65,7 +65,11 @@ export function ProviderKeyList({ provider, t, lang, onUpdateProvider }: {
                   aria-label={label} value={value} placeholder="sk-…" autoComplete="off" spellCheck={false}
                   onChange={text => {
                     if (visible) setRevealed(new Map(revealed).set(i, text))
-                    onUpdateProvider(provider.id, { apiKeys: keys.map((key, j) => i === j ? text : key) })
+                    if (!text.trim() && !enabled) {
+                      writeRows(rows.map((row, j) => i === j ? { value: text, enabled: true } : row))
+                    } else {
+                      onUpdateProvider(provider.id, { apiKeys: keys.map((key, j) => i === j ? text : key) })
+                    }
                   }} />
                 {!visible && value.length >= 12 && <span aria-hidden="true"
                   className="pointer-events-none absolute inset-y-1 right-1 flex items-center bg-[var(--bg-input)] px-2 font-mono text-[var(--text-muted)] peer-focus:hidden">

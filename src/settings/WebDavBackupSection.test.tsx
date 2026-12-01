@@ -25,7 +25,7 @@ describe('WebDAV configuration form', () => {
     expect(screen.getByRole('button', { name: 'Export configuration' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Export full backup' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Restore full backup' })).toBeEnabled()
-    expect(screen.getByText(/notes, note folders and Trash/)).toBeInTheDocument()
+    expect(screen.getByText(/notes, note folders and Trash, plus L1\/L2 memory and knowledge bases/)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Export everything' })).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Remote backup type')).not.toBeInTheDocument()
   })

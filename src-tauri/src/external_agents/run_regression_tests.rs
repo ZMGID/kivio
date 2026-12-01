@@ -843,7 +843,7 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
                 &client,
                 &owner,
                 "kivio_thread_launch",
-                json!({"title":"Queue fixture","provider_id":"grok","model":"grok-4.6"}),
+                json!({"title":"Queue fixture","provider_id":"grok","model":"grok-4.6","reasoning":"high"}),
             )
             .await;
             let thread = launched["thread_id"].as_str().unwrap();
@@ -890,18 +890,35 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
             .await;
             assert_eq!(config["thread_id"], thread);
             assert_eq!(config["model"], "grok-4.6");
-            for (provider, model) in [
-                ("unknown-profile", "grok-4.6"),
-                ("grok", "unavailable-model"),
+            assert_eq!(config["reasoning"], "high");
+            let reconfigured = mcp_successful(
+                &client,
+                &owner,
+                "kivio_thread_configure",
+                json!({"thread_id":thread,"reasoning":"low"}),
+            )
+            .await;
+            assert_eq!(reconfigured["reasoning"], "low");
+            let cleared = mcp_successful(
+                &client,
+                &owner,
+                "kivio_thread_configure",
+                json!({"thread_id":thread,"reasoning":"default"}),
+            )
+            .await;
+            assert!(cleared["reasoning"].is_null());
+            for (provider, model, reasoning) in [
+                ("unknown-profile", "grok-4.6", None),
+                ("grok", "unavailable-model", None),
+                ("grok", "grok-4.6", Some("unsupported-effort")),
             ] {
+                let mut payload =
+                    json!({"task":"incompatible","provider_id":provider,"model":model});
+                if let Some(level) = reasoning {
+                    payload["reasoning"] = json!(level);
+                }
                 assert_eq!(
-                    mcp_call(
-                        &client,
-                        &owner,
-                        "delegate_task",
-                        json!({"task":"incompatible","provider_id":provider,"model":model})
-                    )
-                    .await["isError"],
+                    mcp_call(&client, &owner, "delegate_task", payload).await["isError"],
                     true
                 );
             }

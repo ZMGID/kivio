@@ -7,7 +7,7 @@ import { concreteCliModelId } from '../../api/cliModelId'
 import type { ScheduledTaskTarget } from '../../api/scheduledTaskContracts'
 import { ModelSelector } from '../ModelSelector'
 import { withExternalModel } from '../externalModelEffort'
-import { formatEffortLabel, useExternalAgents, useExternalModelCatalog } from '../externalRuntimeCatalog'
+import { formatEffortLabel, formatServiceTierLabel, useExternalAgents, useExternalModelCatalog } from '../externalRuntimeCatalog'
 import { deriveDshPresetModes, derivePermissionModes, useDshCustomPresets } from '../permissionModes'
 import type { AgentRuntimeConfig, DetectedExternalAgent } from '../types'
 
@@ -96,10 +96,27 @@ function CliFields({ runtime, agents, projectId, onChange }: {
         )}
       </div>
     )}
-    {catalog.fastTier && (
+    {catalog.serviceTiers.length === 1 && (
       <div className="kv-task-toggle-row">
         <span>{t.chatFastMode}</span>
         <Toggle checked={catalog.fastOn} ariaLabel={t.chatFastMode} onChange={catalog.toggleFast} />
+      </div>
+    )}
+    {catalog.serviceTiers.length > 1 && (
+      <div className="kv-task-field">
+        <span className="kv-task-field-label">{t.chatSpeedMode}</span>
+        <Select
+          value={catalog.activeServiceTier?.id ?? ''}
+          ariaLabel={t.chatSpeedMode}
+          onChange={value => catalog.selectServiceTier(value || null)}
+          options={[
+            { value: '', label: t.chatSpeedStandard },
+            ...catalog.serviceTiers.map(tier => ({
+              value: tier.id,
+              label: formatServiceTierLabel(tier.id, tier.label),
+            })),
+          ]}
+        />
       </div>
     )}
   </>

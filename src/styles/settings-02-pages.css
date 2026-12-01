@@ -247,6 +247,87 @@
 .kv-content--wide {
   --settings-content-max: 1200px;
 }
+.kv-content--usage {
+  --settings-content-max: 960px;
+}
+.kv-page-header.kv-page-header--usage {
+  padding-bottom: 0;
+}
+.kv-page-header.kv-page-header--usage + .kv-scroll {
+  padding-top: 14px;
+}
+.settings-usage-title {
+  width: 100%;
+  min-width: 0;
+}
+.usage-header-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 24px;
+  border-bottom: 1px solid var(--theme-surface-border);
+}
+.usage-header-bar .kv-page-title {
+  padding-bottom: 10px;
+  line-height: 1.2;
+}
+.usage-nav-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 20px;
+  margin-bottom: -1px;
+}
+.usage-nav-tab {
+  position: relative;
+  padding: 6px 2px 11px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--kv-dur-fast) var(--kv-ease-out);
+}
+.usage-nav-tab::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--text);
+  opacity: 0;
+  transform: scaleX(0.55);
+  transition:
+    opacity var(--kv-dur-fast) var(--kv-ease-out),
+    transform var(--kv-dur-fast) var(--kv-ease-standard);
+}
+.usage-nav-tab:hover {
+  color: var(--text);
+}
+.usage-nav-tab.active {
+  color: var(--text);
+  font-weight: 600;
+}
+.usage-nav-tab.active::after {
+  opacity: 1;
+  transform: scaleX(1);
+}
+.usage-header-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 5px;
+}
+.usage-header-actions:empty {
+  display: none;
+}
 .kv-scroll.kv-scroll--fill {
   display: flex;
   flex-direction: column;
@@ -590,7 +671,7 @@ summary.kv-group-title {
    禁用降低不透明度并换成禁止光标。页面样式只负责布局，不在外部重写这些状态。 */
 
 /* 键盘聚焦环。鼠标操作期间由 shared-surfaces.css 的 data-focus-source 规则统一隐藏。 */
-html[data-focus-source="keyboard"] :is(.kv-btn, .kv-icon-btn, .kv-toggle, .kv-seg button, .kv-checkbox, .kv-suggest-input-toggle, .kv-hotkey-clear, .kv-chip-x, .kv-search-clear):focus-visible {
+html[data-focus-source="keyboard"] :is(.kv-btn, .kv-icon-btn, .kv-toggle, .kv-seg button, .kv-checkbox, .kv-suggest-input-toggle, .kv-hotkey-clear, .kv-chip-x, .kv-search-clear, .usage-nav-tab, .usage-range-btn, .usage-chart-mode-btn):focus-visible {
   outline: 2px solid var(--kv-focus-ring);
   outline-offset: 1px;
 }
@@ -703,7 +784,7 @@ html[data-focus-source="keyboard"] .kv-btn.primary:focus-visible {
 }
 .kv-input:focus,
 .kv-textarea:focus,
-.kv-select:focus-visible,
+html[data-focus-source="keyboard"] .kv-select:focus-visible,
 .kv-select[aria-expanded="true"] {
   outline: none;
   border-color: var(--kv-focus-border);

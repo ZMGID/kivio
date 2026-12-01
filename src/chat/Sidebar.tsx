@@ -21,7 +21,7 @@ import { SetContextMenu } from './SetContextMenu'
 import { SetDialog } from './SetDialog'
 import { SidebarAccountMenu } from './SidebarAccountMenu'
 import { VoiceTrigger } from './voice/VoiceTrigger'
-import { getSettingsCached } from '../api/settingsCache'
+import { getSettingsCached, peekSettingsSnapshot } from '../api/settingsCache'
 import { IconButton } from '../components/Button'
 import { api } from '../api/tauri'
 import { Select } from '../settings/public/controls'
@@ -287,7 +287,7 @@ function SidebarUserFooter({
 
   return (
     <div
-      className="shrink-0 border-t border-neutral-200/60 p-1.5"
+      className="chat-sidebar-footer shrink-0 border-t border-neutral-200/60 p-1.5"
       data-tauri-drag-region="false"
     >
       <div
@@ -358,7 +358,7 @@ export function SettingsNavFooter({ lang, onOpenSettings, onSelectLang, onOpenUs
   onSelectLang: (lang: Lang) => void
   onOpenUsage: () => void
 }) {
-  const [profile, setProfile] = useState(() => resolveChatUserProfile())
+  const [profile, setProfile] = useState(() => resolveChatUserProfile(peekSettingsSnapshot()?.settings.chat))
   useEffect(() => {
     let cancelled = false
     void getSettingsCached().then((settings) => {
@@ -691,11 +691,16 @@ export const Sidebar = memo(function Sidebar({
   useLayoutEffect(() => {
     applySidebarWidthCss(asideRef.current, width)
   }, [width])
+  const stopResizeRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => {
+    stopResizeRef.current?.()
+  }, [])
   const handleResizeStart = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
       if (event.button !== 0) return
       event.preventDefault()
       event.stopPropagation()
+      stopResizeRef.current?.()
       const aside = asideRef.current
       const measured = aside?.getBoundingClientRect().width ?? 0
       const startWidth = measured > 0 ? measured : width
@@ -714,19 +719,29 @@ export const Sidebar = memo(function Sidebar({
           })
         }
       }
-      const onUp = () => {
+      const cleanup = (commit: boolean) => {
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointercancel', onCancel)
+        window.removeEventListener('blur', onCancel)
+        stopResizeRef.current = null
         const state = dragStateRef.current
         dragStateRef.current = null
-        setSidebarResizing(asideRef.current, false)
+        setSidebarResizing(asideRef.current ?? aside, false)
         if (!state) return
         if (state.raf) window.cancelAnimationFrame(state.raf)
-        applySidebarWidthCss(asideRef.current, state.width)
-        if (state.width !== Math.round(startWidth)) onWidthChange?.(state.width)
+        if (commit) {
+          applySidebarWidthCss(asideRef.current, state.width)
+          if (state.width !== Math.round(startWidth)) onWidthChange?.(state.width)
+        }
       }
+      const onUp = () => cleanup(true)
+      const onCancel = () => cleanup(true)
+      stopResizeRef.current = () => cleanup(false)
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
+      window.addEventListener('pointercancel', onCancel)
+      window.addEventListener('blur', onCancel)
     },
     [onWidthChange, width],
   )
@@ -942,6 +957,7 @@ export const Sidebar = memo(function Sidebar({
       await loadSidebarData({ silent: true })
     } catch (err) {
       console.error('Failed to rename conversation:', err)
+      void notifyError(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -1001,21 +1017,33 @@ export const Sidebar = memo(function Sidebar({
     }
   }
 
+  const delegatedScopeIds = (parentId: string): string[] => {
+    const ids = [parentId]
+    for (const [childId, parent] of Object.entries(delegatedParents)) {
+      if (parent.id === parentId) ids.push(childId)
+    }
+    return ids
+  }
+
   /** 归档：侧栏「最近」不再显示；只在对话库「归档」书架可见。 */
   const handleArchiveConversation = async (id: string) => {
+    const affectedIds = delegatedScopeIds(id)
+    const affectedSet = new Set(affectedIds)
     setSuppressedConversationIds((prev) => {
-      if (prev.has(id)) return prev
+      if (affectedIds.every((targetId) => prev.has(targetId))) return prev
       const next = new Set(prev)
-      next.add(id)
+      for (const targetId of affectedIds) next.add(targetId)
       return next
     })
     // 1) 立刻从侧栏真实列表摘掉
-    setConversations((items) => items.filter((item) => item.id !== id))
+    setConversations((items) => items.filter((item) => !affectedSet.has(item.id)))
     // 2) 清父组件乐观条目 / in-flight，否则 visibleConversations 会因「真实列表没有」又把乐观项并回来
-    onForceDropConversation?.(id)
-    // 3) 当前打开的就是这条 → 主区清空（与删除一致）
-    if (currentConversationId === id) {
-      onConversationDeleted?.(id)
+    for (const targetId of affectedIds) {
+      onForceDropConversation?.(targetId)
+    }
+    // 3) 当前打开的就是这条或其委派子对话 → 主区清空（与删除一致）
+    if (currentConversationId && affectedSet.has(currentConversationId)) {
+      onConversationDeleted?.(currentConversationId)
     }
     try {
       await chatApi.updateConversation(id, { archived: true })
@@ -1025,9 +1053,9 @@ export const Sidebar = memo(function Sidebar({
       await loadSidebarData({ silent: true })
     } finally {
       setSuppressedConversationIds((prev) => {
-        if (!prev.has(id)) return prev
+        if (!affectedIds.some((targetId) => prev.has(targetId))) return prev
         const next = new Set(prev)
-        next.delete(id)
+        for (const targetId of affectedIds) next.delete(targetId)
         return next
       })
     }
@@ -1035,10 +1063,16 @@ export const Sidebar = memo(function Sidebar({
 
   const handleDeleteConversation = async (id: string) => {
     if (!(await confirmDialog({ message: t.chatDeleteConversationConfirm, confirmLabel: t.dialogDelete, danger: true }))) return
+    const affectedIds = delegatedScopeIds(id)
+    const affectedSet = new Set(affectedIds)
     // B3：删"generating"会话先强制清父组件 in-flight/乐观状态，
     // 让乐观合并（visibleConversations）不再保留它。
+    for (const targetId of affectedIds) {
+      if (generatingConversationIds.has(targetId)) {
+        onForceDropConversation?.(targetId)
+      }
+    }
     if (generatingConversationIds.has(id)) {
-      onForceDropConversation?.(id)
       try {
         await chatApi.cancelStream(id)
       } catch (err) {
@@ -1057,11 +1091,13 @@ export const Sidebar = memo(function Sidebar({
       const message = err instanceof Error ? err.message : String(err)
       void notifyError(t.chatDeleteConversationFailed + message)
     } finally {
-      // 无论后端删除成功或抛错，都本地剔除该 id 并刷新侧栏，确保 ghost 立即消失。
-      setConversations((items) => items.filter((item) => item.id !== id))
-      onForceDropConversation?.(id)
-      if (currentConversationId === id) {
-        onConversationDeleted?.(id)
+      // 无论后端删除成功或抛错，都本地剔除该 id 及受管子对话并刷新侧栏，确保 ghost 立即消失。
+      setConversations((items) => items.filter((item) => !affectedSet.has(item.id)))
+      for (const targetId of affectedIds) {
+        onForceDropConversation?.(targetId)
+      }
+      if (currentConversationId && affectedSet.has(currentConversationId)) {
+        onConversationDeleted?.(currentConversationId)
       }
       await loadSidebarData({ silent: true })
     }
@@ -1234,6 +1270,7 @@ export const Sidebar = memo(function Sidebar({
       await loadSidebarData({ silent: true })
     } catch (err) {
       console.error('Failed to delete project:', err)
+      void notifyError(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -1250,7 +1287,14 @@ export const Sidebar = memo(function Sidebar({
     if (!(await confirmDialog({ message: confirmText.replace('{count}', String(targetConversations.length)), confirmLabel: t.dialogDelete, danger: true }))) return
     try {
       await Promise.all(targetConversations.map((conv) => chatApi.deleteConversation(conv.id)))
-      if (currentConversationId && targetConversations.some((conv) => conv.id === currentConversationId)) {
+      const affectedIds = new Set<string>()
+      for (const conv of targetConversations) {
+        for (const targetId of delegatedScopeIds(conv.id)) {
+          affectedIds.add(targetId)
+          onForceDropConversation?.(targetId)
+        }
+      }
+      if (currentConversationId && affectedIds.has(currentConversationId)) {
         onConversationDeleted?.(currentConversationId)
       }
       await loadSidebarData({ silent: true })
@@ -1554,13 +1598,25 @@ export const Sidebar = memo(function Sidebar({
     ? projects.find((project) => project.id === projectMenuState.projectId)
     : undefined
 
+  const [prevSettingsActive, setPrevSettingsActive] = useState(settingsActive)
+  const [uncoveringSettings, setUncoveringSettings] = useState(false)
+  if (prevSettingsActive !== settingsActive) {
+    setUncoveringSettings(Boolean(prevSettingsActive && !settingsActive))
+    setPrevSettingsActive(settingsActive)
+  }
+  useEffect(() => {
+    if (!uncoveringSettings) return
+    const timer = window.setTimeout(() => setUncoveringSettings(false), 220)
+    return () => window.clearTimeout(timer)
+  }, [uncoveringSettings])
+
   return (
     <>
       <aside
         ref={asideRef}
         className={`chat-sidebar-shell relative flex shrink-0 flex-col overflow-hidden${
           collapsed ? ' is-collapsed' : ''
-        }${settingsActive ? ' is-settings-cover' : ''}`}
+        }${settingsActive ? ' is-settings-cover' : ''}${uncoveringSettings && !collapsed ? ' is-settings-uncover' : ''}`}
         aria-hidden={collapsed}
       >
         {!collapsed && (

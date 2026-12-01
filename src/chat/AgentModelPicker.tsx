@@ -13,10 +13,13 @@ import { initialExternalRuntime } from './lastAgentRuntime'
 import { useThinkingLevel } from './useThinkingLevel'
 import {
   formatEffortLabel,
+  formatServiceTierLabel,
+  isUltrafastTier,
   useExternalAgents,
   useExternalModelCatalog,
   type ExternalModelCatalog,
 } from './externalRuntimeCatalog'
+import type { ExternalModelServiceTier } from '../api/externalCliSettings'
 import { BuiltinModelList, ModelRowCheck, ModelSearchField } from './ModelSelector'
 import {
   modelRowButtonClass,
@@ -34,7 +37,8 @@ interface ModelPresentation {
   modelLabel: string
   modelId: string | null
   effortLabel: string | null
-  fastOn: boolean
+  serviceTierId: string | null
+  serviceTierLabel: string | null
 }
 
 const recentModelPresentations = new Map<string, ModelPresentation>()
@@ -66,6 +70,37 @@ function KivioMark({ size = 18, variant = 'agent' }: { size?: number; variant?: 
       height={size}
       draggable={false}
     />
+  )
+}
+
+/** 双闪电图标（前实心闪电 + 右侧平行描边残影）：用于 Ultrafast。 */
+function DoubleZapIcon({ size = 15, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+      data-icon="double-zap"
+    >
+      <path
+        d="M12.2 2.4 2.4 13.8h7.1L8.1 21.6l9.5-11.4h-6.9l1.5-7.8Z"
+        fill="currentColor"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M15.7 3.1 16.4 2.4 14.9 10.2h6.9L12.3 21.6"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
   )
 }
 
@@ -102,8 +137,8 @@ export interface AgentModelPickerProps {
 }
 
 /**
- * 顶栏的「代理 · 模型 · 思考强度」合一选择器：左栏选代理，右侧选模型，底部调思考强度。
- * 选模型后关闭；换代理、调强度不关闭，方便连续设置。
+ * 顶栏的「代理 · 模型 · 思考强度」合一选择器：左栏选代理，右侧选模型，底部调思考强度与速度档。
+ * 选模型后关闭；换代理、调强度与速度不关闭，方便连续设置。
  */
 function AgentModelPickerBase({
   agentRuntime,
@@ -177,7 +212,10 @@ function AgentModelPickerBase({
     ? external.reasoningLabel
     : !thinking.loaded && thinkingLevel ? formatEffortLabel(thinkingLevel, thinkingLevel)
       : thinking.hidden ? null : thinking.effectiveLabel
-  const liveFastOn = usesExternal && external.fastOn
+  const liveServiceTierId = usesExternal && external.activeServiceTier ? external.activeServiceTier.id : null
+  const liveServiceTierLabel = usesExternal && external.activeServiceTier
+    ? formatServiceTierLabel(external.activeServiceTier.id, external.activeServiceTier.label)
+    : null
   const liveModelId = usesExternal
     ? external.activeModelId
     : model || null
@@ -187,29 +225,42 @@ function AgentModelPickerBase({
     : [conversationId, agentRuntime.kind, providerId, model, thinkingLevel, lang]) : null
   const presentationReady = !readOnly && (usesExternal ? !external.loading : thinking.loaded)
   const remembered = presentationKey && !presentationReady ? recentModelPresentations.get(presentationKey) : undefined
-  const { modelLabel, modelId, effortLabel, fastOn } = remembered ?? {
-    modelLabel: liveModelLabel, modelId: liveModelId, effortLabel: liveEffortLabel, fastOn: liveFastOn,
+  const { modelLabel, modelId, effortLabel, serviceTierId, serviceTierLabel } = remembered ?? {
+    modelLabel: liveModelLabel,
+    modelId: liveModelId,
+    effortLabel: liveEffortLabel,
+    serviceTierId: liveServiceTierId,
+    serviceTierLabel: liveServiceTierLabel,
   }
   useLayoutEffect(() => {
     if (!presentationKey || !presentationReady) return
     recentModelPresentations.delete(presentationKey)
     recentModelPresentations.set(presentationKey, {
-      modelLabel: liveModelLabel, modelId: liveModelId, effortLabel: liveEffortLabel, fastOn: liveFastOn,
+      modelLabel: liveModelLabel,
+      modelId: liveModelId,
+      effortLabel: liveEffortLabel,
+      serviceTierId: liveServiceTierId,
+      serviceTierLabel: liveServiceTierLabel,
     })
     const oldest = recentModelPresentations.keys().next().value
     if (recentModelPresentations.size > MAX_MODEL_PRESENTATIONS && oldest !== undefined) {
       recentModelPresentations.delete(oldest)
     }
-  }, [presentationKey, presentationReady, liveModelLabel, liveModelId, liveEffortLabel, liveFastOn])
+  }, [presentationKey, presentationReady, liveModelLabel, liveModelId, liveEffortLabel, liveServiceTierId, liveServiceTierLabel])
 
   // 认不出品牌的模型不画首字母方块，也不带「/」。
   const pillModelId = modelId && hasModelIcon(modelId) ? modelId : null
   const providerName = !usesExternal && model ? builtinCatalog.currentProvider?.name : undefined
+  const speedSummary = serviceTierId
+    ? isUltrafastTier(serviceTierId)
+      ? `${t.chatFastMode} · ${serviceTierLabel ?? formatServiceTierLabel(serviceTierId)}`
+      : t.chatFastMode
+    : null
   const summary = [
     agentLabel,
     providerName ? `${providerName}：${modelLabel}` : modelLabel,
     effortLabel ? t.chatThinkingLevel.replace('{level}', effortLabel) : null,
-    fastOn ? t.chatFastMode : null,
+    speedSummary,
     locked ? t.chatRuntimeBoundHint : null,
   ].filter(Boolean).join(' · ')
 
@@ -258,6 +309,8 @@ function AgentModelPickerBase({
         title: option.value === 'off' && thinking.notice ? `${option.label} · ${thinking.notice}` : undefined,
       }))
 
+  const ultrafastActive = isUltrafastTier(serviceTierId)
+
   return (
     <div className="kv-agent-picker" data-tauri-drag-region="false">
       <button
@@ -279,7 +332,7 @@ function AgentModelPickerBase({
         title={summary}
         className={`${chatTitlebarPillButtonClass} max-w-full min-w-0`}
       >
-        {/* 胶囊像面包屑：代理图标 / 模型图标 模型名 强度。代理图标直接按 externalAgentId 取，不等检测结果；
+        {/* 胶囊像面包屑：代理图标 / 模型图标 模型名 强度 速度图标。代理图标直接按 externalAgentId 取，不等检测结果；
             CLI 未定具体模型（Auto）时只留代理图标。 */}
         {usesExternal && agentRuntime.externalAgentId
           ? <AgentIcon id={agentRuntime.externalAgentId} size={16} />
@@ -300,7 +353,11 @@ function AgentModelPickerBase({
         {effortLabel && (
           <span className="chat-thinking-level-label kv-agent-picker__effort-label">{effortLabel}</span>
         )}
-        {fastOn && <Zap size={13} fill="currentColor" className="shrink-0 text-[var(--accent)]" aria-hidden="true" />}
+        {serviceTierId && (
+          ultrafastActive
+            ? <DoubleZapIcon size={14} className="kv-agent-picker__speed-icon" />
+            : <Zap size={13} fill="currentColor" className="kv-agent-picker__speed-icon" aria-hidden="true" />
+        )}
       </button>
 
       {open && position && createPortal(
@@ -353,8 +410,8 @@ function AgentModelPickerBase({
             <div className="kv-agent-picker__pane">
               {usesExternal ? (
                 <ExternalModelList
+                  key={agentRuntime.externalAgentId ?? 'external'}
                   catalog={external}
-                  agentId={agentRuntime.externalAgentId ?? ''}
                   autoFocusSearch
                   searchPlaceholder={searchPlaceholder}
                   searchTrailing={boundBadge}
@@ -362,6 +419,7 @@ function AgentModelPickerBase({
                 />
               ) : (
                 <BuiltinModelList
+                  key={agentRuntime.kind}
                   catalog={builtinCatalog}
                   currentProviderId={providerId}
                   providerLocked={locked || busy}
@@ -386,9 +444,9 @@ function AgentModelPickerBase({
                   else onThinkingLevelChange(value as ThinkingLevel)
                 }}
                 pending={usesExternal && external.initialLoading}
-                fastTier={usesExternal ? external.fastTier : undefined}
-                fastOn={liveFastOn}
-                onToggleFast={external.toggleFast}
+                serviceTiers={usesExternal ? external.serviceTiers : []}
+                activeServiceTier={usesExternal ? external.activeServiceTier : null}
+                onCycleServiceTier={external.cycleServiceTier}
               />
             </div>
           </div>
@@ -444,16 +502,36 @@ function useDelayedFlag(active: boolean, delayMs: number): boolean {
   return active && shown
 }
 
+/** ACP 探测会拼出 `Grok 4.7 (grok-4.7)`；当去掉 ` (id)` 后在列表内仍唯一时，只展示干净的模型名，原始 id 放进 title。 */
+function cleanExternalModelLabels(models: ExternalModelCatalog['models']): Map<string, string> {
+  const stripped = models.map((item) => {
+    const suffix = ` (${item.id})`
+    const clean = item.label.endsWith(suffix) && item.label.length > suffix.length
+      ? item.label.slice(0, -suffix.length).trim()
+      : item.label
+    return { id: item.id, raw: item.label, clean }
+  })
+  const counts = new Map<string, number>()
+  for (const entry of stripped) {
+    const key = entry.clean.toLowerCase()
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  const map = new Map<string, string>()
+  for (const entry of stripped) {
+    const unique = (counts.get(entry.clean.toLowerCase()) ?? 0) === 1
+    map.set(entry.id, unique ? entry.clean : entry.raw)
+  }
+  return map
+}
+
 function ExternalModelList({
   catalog,
-  agentId,
   autoFocusSearch,
   searchPlaceholder,
   searchTrailing,
   onSelected,
 }: {
   catalog: ExternalModelCatalog
-  agentId: string
   autoFocusSearch: boolean
   searchPlaceholder: string
   searchTrailing: ReactNode
@@ -471,10 +549,23 @@ function ExternalModelList({
   const showProbing = useDelayedFlag(probing, 300)
   useAutoFocusSearch(autoFocusSearch, searchRef)
   useRevealCurrentRow(listRef)
+  const displayLabels = useMemo(() => cleanExternalModelLabels(models), [models])
   const normalizedQuery = query.trim().toLowerCase()
   const visibleModels = useMemo(() => normalizedQuery
-    ? models.filter((item) => item.id.toLowerCase().includes(normalizedQuery) || item.label.toLowerCase().includes(normalizedQuery))
-    : models, [models, normalizedQuery])
+    ? models.filter((item) => {
+      const display = displayLabels.get(item.id) ?? item.label
+      return item.id.toLowerCase().includes(normalizedQuery)
+        || item.label.toLowerCase().includes(normalizedQuery)
+        || display.toLowerCase().includes(normalizedQuery)
+    })
+    : models, [displayLabels, models, normalizedQuery])
+
+  // 仅当一部分（而非全部）模型支持 Ultrafast 时在行尾放一枚轻双闪电标，突出差异不喧宾夺主。
+  const ultraCount = useMemo(
+    () => models.filter((item) => (item.capabilities?.serviceTiers ?? []).some((tier) => isUltrafastTier(tier.id))).length,
+    [models],
+  )
+  const showUltraHint = ultraCount > 0 && ultraCount < models.length
 
   const select = (item: (typeof models)[number]) => {
     catalog.selectModel(item)
@@ -502,7 +593,7 @@ function ExternalModelList({
       {source === 'fallback' && !loading && probeError && (
         <p className="mx-2 mb-2 break-words text-[11px] text-neutral-500" role="status">{probeError}</p>
       )}
-      <div ref={listRef} className="custom-scrollbar min-h-0 flex-1 overflow-y-auto px-1 pb-1" key={agentId}>
+      <div ref={listRef} className="custom-scrollbar min-h-0 flex-1 overflow-y-auto px-1 pb-1">
         {models.length === 0 ? (
           probing && !showProbing ? null : (
             <div className={`kv-menu-row ${loading ? 'reasoning-shimmer-text' : 'text-neutral-500'}`}>
@@ -514,18 +605,35 @@ function ExternalModelList({
         ) : (
           visibleModels.map((item, index) => {
             const selected = catalog.activeModelId === item.id
+            const label = displayLabels.get(item.id) ?? item.label
             const textOnly = item.capabilities?.inputModalities && !item.capabilities.inputModalities.includes('image')
+            const ultraTier = showUltraHint
+              ? (item.capabilities?.serviceTiers ?? []).find((tier) => isUltrafastTier(tier.id))
+              : undefined
             return (
-              <div key={item.id} className={modelRowClass(Boolean(normalizedQuery) && index === 0)}>
+              <div key={item.id} className={modelRowClass(Boolean(normalizedQuery) && index === 0, selected)}>
                 <button
                   type="button"
                   aria-current={selected ? 'true' : undefined}
+                  title={item.id !== label ? item.id : undefined}
                   onClick={() => select(item)}
                   className={modelRowButtonClass(selected)}
                 >
                   <ModelIcon model={item.id} size={16} />
-                  <span className="min-w-0 truncate">{item.label}</span>
-                  {textOnly && <span className="ml-auto shrink-0 text-[11px] font-normal text-neutral-400">{zh ? '仅文本' : 'Text only'}</span>}
+                  <span className="min-w-0 truncate">{label}</span>
+                  {ultraTier && (
+                    <span
+                      className="kv-agent-picker__row-ultra"
+                      title={ultraTier.description ?? formatServiceTierLabel(ultraTier.id, ultraTier.label)}
+                    >
+                      <DoubleZapIcon size={12} />
+                    </span>
+                  )}
+                  {textOnly && (
+                    <span className={`${ultraTier ? 'ml-1.5' : 'ml-auto'} shrink-0 text-[11px] font-normal text-neutral-400`}>
+                      {zh ? '仅文本' : 'Text only'}
+                    </span>
+                  )}
                 </button>
                 <ModelRowCheck selected={selected} />
               </div>
@@ -556,7 +664,7 @@ function stepPosition(ratio: number): string {
 }
 
 /**
- * 思考强度滑杆（一行）：左侧档位名，中间轨道按档位等距落点，右侧快速模式；
+ * 思考强度滑杆（一行）：左侧档位名，中间轨道按档位等距落点，右侧速度按钮（单档开关 / 多档按两下切 Ultrafast）；
  * 拖动或点击吸附到最近的可用档，松手才提交。档位列表由模型库决定，这里只负责呈现。
  */
 function EffortSlider({
@@ -566,9 +674,9 @@ function EffortSlider({
   disabled,
   onSelect,
   pending,
-  fastTier,
-  fastOn,
-  onToggleFast,
+  serviceTiers,
+  activeServiceTier,
+  onCycleServiceTier,
 }: {
   steps: EffortStep[]
   /** 当前所在档；null = 未落在任何档（Auto / CLI 默认）。 */
@@ -578,16 +686,17 @@ function EffortSlider({
   onSelect: (value: string) => void
   /** 外部 CLI 首次探测中：档位未到，先占住底栏（空凹槽），到了再填，弹层不跳。 */
   pending: boolean
-  fastTier: { id: string; label: string } | undefined
-  fastOn: boolean
-  onToggleFast: () => void
+  serviceTiers: ExternalModelServiceTier[]
+  activeServiceTier: ExternalModelServiceTier | null
+  onCycleServiceTier: () => void
 }) {
   const t = useT()
   const zh = useLang() === 'zh'
   const trackRef = useRef<HTMLDivElement>(null)
   const dotRefs = useRef<(HTMLButtonElement | null)[]>([])
   const [dragIndex, setDragIndex] = useState<number | null>(null)
-  if (steps.length === 0 && !fastTier) {
+  const hasSpeed = serviceTiers.length > 0
+  if (steps.length === 0 && !hasSpeed) {
     if (!pending) return null
     return (
       <div className="kv-agent-picker__effort" aria-hidden="true">
@@ -634,27 +743,48 @@ function EffortSlider({
     dotRefs.current[index]?.focus()
   }
 
-  const fastButton = fastTier && (
+  const activeIndex = activeServiceTier
+    ? serviceTiers.findIndex((tier) => tier.id === activeServiceTier.id)
+    : -1
+  const nextTier = activeIndex + 1 < serviceTiers.length ? serviceTiers[activeIndex + 1] : null
+  const activeTierLabel = activeServiceTier
+    ? formatServiceTierLabel(activeServiceTier.id, activeServiceTier.label)
+    : null
+  const nextTierLabel = nextTier ? formatServiceTierLabel(nextTier.id, nextTier.label) : null
+  const ultrafastOn = isUltrafastTier(activeServiceTier?.id)
+  const speedTooltip = hasSpeed
+    ? activeServiceTier
+      ? (zh
+        ? `${t.chatFastMode}：${activeTierLabel}${activeServiceTier.description ? `（${activeServiceTier.description}）` : ''} · ${nextTierLabel ? `再点切换 ${nextTierLabel}` : '再点关闭'}`
+        : `${t.chatFastMode}: ${activeTierLabel}${activeServiceTier.description ? ` (${activeServiceTier.description})` : ''} · ${nextTierLabel ? `click for ${nextTierLabel}` : 'click to turn off'}`)
+      : (zh
+        ? `${t.chatFastMode}（${serviceTiers.map((tier) => formatServiceTierLabel(tier.id, tier.label)).join(' / ')}）：点击切换，计费与可用性取决于 CLI 账号`
+        : `${t.chatFastMode} (${serviceTiers.map((tier) => formatServiceTierLabel(tier.id, tier.label)).join(' / ')}): click to cycle; pricing and availability depend on the CLI account`)
+    : undefined
+
+  const speedButton = hasSpeed && (
     <IconButton
       size="sm"
       variant="ghost"
-      aria-pressed={fastOn}
+      aria-pressed={activeServiceTier !== null}
       label={t.chatFastMode}
-      title={zh
-        ? `${t.chatFastMode}（${fastTier.label}）：由当前模型提供，计费与可用性取决于 CLI 账号`
-        : `${t.chatFastMode} (${fastTier.label}): provided by the model catalog; pricing and availability depend on the CLI account`}
-      onClick={onToggleFast}
+      title={speedTooltip}
+      onClick={onCycleServiceTier}
     >
-      <Zap size={14} fill={fastOn ? 'currentColor' : 'none'} />
+      {ultrafastOn
+        ? <DoubleZapIcon size={15} className="kv-agent-picker__speed-icon" />
+        : <Zap size={14} fill={activeServiceTier ? 'currentColor' : 'none'} className={activeServiceTier ? 'kv-agent-picker__speed-icon' : undefined} />}
     </IconButton>
   )
 
   return (
     <div className="kv-agent-picker__effort">
-      {/* 一行：档位名（定宽，换档时轨道不跳）→ 滑杆 → 快速模式。 */}
-      <span className={`kv-effort__value${count > 0 ? '' : ' kv-effort__value--solo'}`} title={t.chatThinkingEffort} aria-live="polite">
+      {/* 一行：档位名（定宽，换档时轨道不跳）→ 滑杆 → 速度图标（单档开关 / 多档循环）。 */}
+      <span className={`kv-effort__value${count > 0 ? '' : ' kv-effort__value--solo'}`} title={count > 0 ? `${t.chatThinkingEffort}：${shownTitle}` : t.chatFastMode} aria-live="polite">
         {/* 换档时文字重新淡入（按文字换 key 重挂）。 */}
-        <span key={count > 0 ? shownTitle : 'fast'} className="kv-effort__value-text">{count > 0 ? shownTitle : t.chatFastMode}</span>
+        <span key={count > 0 ? shownTitle : (activeTierLabel ?? 'fast')} className="kv-effort__value-text">
+          {count > 0 ? shownTitle : (activeTierLabel ?? t.chatFastMode)}
+        </span>
       </span>
       {count > 0 && (
         <div
@@ -722,7 +852,7 @@ function EffortSlider({
           ))}
         </div>
       )}
-      {fastButton}
+      {speedButton}
     </div>
   )
 }

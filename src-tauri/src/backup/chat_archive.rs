@@ -5,16 +5,17 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const DIRECTORY_VERSIONS: [(&str, u64); 6] = [
+const DIRECTORY_VERSIONS: [(&str, u64); 7] = [
     ("conversations", 1),
     ("external-agent-sessions", 1),
     ("subagents", 1),
     ("artifacts", 1),
     (crate::notes::DIRECTORY, 2),
     (crate::chat::memory::DIRECTORY, 3),
+    (crate::chat::knowledge_base::DIRECTORY, 4),
 ];
 const FORMAT: &str = "kivio-chat-backup";
-const VERSION: u64 = 3;
+const VERSION: u64 = 4;
 pub(super) const MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 
 fn error(e: impl std::fmt::Display) -> String {
@@ -54,9 +55,10 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
         path: &Path,
         remaining: &mut u64,
     ) -> Result<(), String> {
-        if crate::chat::history_projection::is_archive_sidecar(
-            path.strip_prefix(root).map_err(error)?,
-        ) {
+        let relative = path.strip_prefix(root).map_err(error)?;
+        if crate::chat::history_projection::is_archive_sidecar(relative)
+            || crate::chat::knowledge_base::is_backup_sidecar(relative)
+        {
             return Ok(());
         }
         let metadata = fs::symlink_metadata(path).map_err(error)?;
@@ -77,7 +79,8 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
             zip.start_file(
                 name,
                 zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated),
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .large_file(metadata.len() >= u32::MAX as u64),
             )
             .map_err(error)?;
             let copied = std::io::copy(
@@ -98,6 +101,8 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
     let mut remaining = MAX_BYTES;
     for (directory, _) in DIRECTORY_VERSIONS {
         let _notes = (directory == crate::notes::DIRECTORY).then(crate::notes::lock_storage);
+        let _kb = (directory == crate::chat::knowledge_base::DIRECTORY)
+            .then(crate::chat::knowledge_base::lock_storage);
         let path = root.join(directory);
         let _memory = (directory == crate::chat::memory::DIRECTORY && root.is_dir())
             .then(|| crate::chat::memory::lock_memory(&path))
@@ -105,6 +110,9 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
         if path.exists() {
             if target.starts_with(path.canonicalize().map_err(error)?) {
                 return Err("请将备份保存到聊天数据目录之外".into());
+            }
+            if directory == crate::chat::knowledge_base::DIRECTORY {
+                crate::chat::knowledge_base::checkpoint_for_backup(&path)?;
             }
             append(&mut zip, root, &path, &mut remaining)?;
         }
@@ -205,7 +213,9 @@ pub(crate) fn prepare(root: &Path, archive: &Path) -> Result<(), String> {
         {
             return Err(format!("无效或重复的备份路径：{name}"));
         }
-        if crate::chat::history_projection::is_archive_sidecar(path) {
+        if crate::chat::history_projection::is_archive_sidecar(path)
+            || crate::chat::knowledge_base::is_backup_sidecar(path)
+        {
             continue;
         }
         let destination = data.join(path);
@@ -268,6 +278,7 @@ pub(crate) fn prepare(root: &Path, archive: &Path) -> Result<(), String> {
         .sync_all()
         .map_err(error)?;
     fs::rename(temporary.path(), &stage).map_err(error)?;
+    let _ = temporary.keep();
     Ok(())
 }
 
@@ -419,6 +430,170 @@ mod tests {
     }
 
     #[test]
+    fn full_archive_roundtrips_knowledge_base_flushes_wal_and_preserves_previous() {
+        use crate::chat::knowledge_base::{store, DocStatus, KnowledgeChunk, KnowledgeDocument};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let source = workspace.path().join("source");
+        let target = workspace.path().join("target");
+        let scratch = workspace.path().join("scratch");
+        let kb_id = "kb_demo";
+        let kb_dir = source.join("knowledge_base").join(kb_id);
+        fs::create_dir_all(kb_dir.join("sources")).unwrap();
+        fs::create_dir_all(target.join("knowledge_base")).unwrap();
+        fs::write(
+            source.join("knowledge_base/libraries.json"),
+            r#"[{"id":"kb_demo","name":"手册","embeddingProviderId":"openai","embeddingModel":"text-embedding-3-small","embeddingDim":2,"createdAt":1,"updatedAt":1,"docCount":1,"chunkCount":1,"embedBatchSize":0}]"#,
+        )
+        .unwrap();
+        fs::write(
+            kb_dir.join("sources/doc_1__guide.md"),
+            b"# Kivio Guide\nFull backup includes knowledge bases.",
+        )
+        .unwrap();
+        fs::write(target.join("knowledge_base/libraries.json"), b"previous-kb").unwrap();
+
+        // Build a WAL-mode SQLite store whose newly committed document + vector chunk
+        // reside only in `store.db-wal` (autocheckpoint disabled), then copy `store.db`
+        // and `store.db-wal` to simulate an uncheckpointed WAL on disk before backup.
+        let scratch_db = scratch.join("store.db");
+        let conn = store::open_db(&scratch_db).unwrap();
+        conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        let doc = KnowledgeDocument {
+            id: "doc_1".into(),
+            name: "guide.md".into(),
+            size_bytes: 51,
+            hash: "abc".into(),
+            chunk_count: 1,
+            status: DocStatus::Ready,
+            error: None,
+            created_at: 1,
+            source_url: None,
+        };
+        store::insert_doc(&conn, &doc).unwrap();
+        let chunk = KnowledgeChunk {
+            id: "chk_1".into(),
+            doc_id: "doc_1".into(),
+            doc_name: "guide.md".into(),
+            text: "全量备份包含知识库与向量索引".into(),
+            heading_path: Some("备份".into()),
+            page: None,
+            char_start: 0,
+            char_end: 14,
+            order_index: 0,
+            embedding: vec![1.0, 0.0],
+        };
+        store::replace_doc_chunks(&conn, "doc_1", 2, &[chunk]).unwrap();
+        let scratch_wal = scratch_db.with_extension("db-wal");
+        assert!(
+            fs::metadata(&scratch_wal).unwrap().len() > 0,
+            "expected committed WAL frames before copying into source"
+        );
+        fs::copy(&scratch_db, kb_dir.join("store.db")).unwrap();
+        fs::copy(&scratch_wal, kb_dir.join("store.db-wal")).unwrap();
+        drop(conn);
+
+        let archive = workspace.path().join("full-kb.zip");
+        export(&source, &archive).unwrap();
+
+        let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+        assert!(zip.by_name("knowledge_base/libraries.json").is_ok());
+        assert!(zip.by_name("knowledge_base/kb_demo/store.db").is_ok());
+        assert!(zip
+            .by_name("knowledge_base/kb_demo/sources/doc_1__guide.md")
+            .is_ok());
+        assert!(zip.by_name("knowledge_base/kb_demo/store.db-wal").is_err());
+        assert!(zip.by_name("knowledge_base/kb_demo/store.db-shm").is_err());
+        drop(zip);
+
+        prepare(&target, &archive).unwrap();
+        restore_at_startup(&target).unwrap();
+
+        assert_eq!(
+            fs::read(target.join("knowledge_base/libraries.json")).unwrap(),
+            fs::read(source.join("knowledge_base/libraries.json")).unwrap()
+        );
+        assert_eq!(
+            fs::read(target.join("knowledge_base/kb_demo/sources/doc_1__guide.md")).unwrap(),
+            b"# Kivio Guide\nFull backup includes knowledge bases."
+        );
+        let restored_conn =
+            store::open_db(&target.join("knowledge_base/kb_demo/store.db")).unwrap();
+        let docs = store::load_docs(&restored_conn).unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].id, "doc_1");
+        let hits =
+            store::hybrid_search(&restored_conn, &[1.0, 0.0], "知识库", 5, 0.7, 0.3).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0.doc_id, "doc_1");
+
+        let retained = workspace
+            .path()
+            .read_dir()
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("target.chat-before-restore-")
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read(
+                retained
+                    .path()
+                    .join("previous/knowledge_base/libraries.json")
+            )
+            .unwrap(),
+            b"previous-kb"
+        );
+    }
+
+    #[test]
+    fn export_rejects_busy_knowledge_base_wal_without_overwriting_archive() {
+        use crate::chat::knowledge_base::{store, DocStatus, KnowledgeDocument};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let source = workspace.path().join("source");
+        let db_path = source.join("knowledge_base/kb_busy/store.db");
+        let writer = store::open_db(&db_path).unwrap();
+        writer
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        let reader = store::open_db(&db_path).unwrap();
+        // Hold an active read transaction so TRUNCATE checkpoint cannot complete.
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
+            .unwrap();
+        store::insert_doc(
+            &writer,
+            &KnowledgeDocument {
+                id: "doc_busy".into(),
+                name: "busy.md".into(),
+                size_bytes: 10,
+                hash: "h".into(),
+                chunk_count: 0,
+                status: DocStatus::Ready,
+                error: None,
+                created_at: 1,
+                source_url: None,
+            },
+        )
+        .unwrap();
+
+        let archive = workspace.path().join("existing.zip");
+        fs::write(&archive, b"keep-existing").unwrap();
+        let err = export(&source, &archive).unwrap_err();
+        assert!(err.contains("busy") || err.contains("占用"), "got: {err}");
+        assert_eq!(fs::read(&archive).unwrap(), b"keep-existing");
+        drop(reader);
+        drop(writer);
+    }
+
+    #[test]
     fn older_archives_preserve_data_outside_their_scope() {
         let workspace = tempfile::tempdir().unwrap();
         let source = workspace.path().join("source");
@@ -427,8 +602,14 @@ mod tests {
         fs::write(target.join("notes/current.md"), b"keep me").unwrap();
         let memory = memory_dir_at(&target).unwrap();
         save_layer_at(&memory, MemoryLayer::L1, "keep memory").unwrap();
+        fs::create_dir_all(target.join("knowledge_base")).unwrap();
+        fs::write(target.join("knowledge_base/libraries.json"), b"keep kb").unwrap();
         let archive = workspace.path().join("old.zip");
-        for (version, note) in [(1, "keep me"), (2, "from version 2")] {
+        for (version, note, mem) in [
+            (1, "keep me", "keep memory"),
+            (2, "from version 2", "keep memory"),
+            (3, "from version 3", "from version 3 memory"),
+        ] {
             let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
             let options = zip::write::SimpleFileOptions::default();
             zip.start_file("manifest.json", options).unwrap();
@@ -438,9 +619,13 @@ mod tests {
                 serde_json::json!({"type": FORMAT, "version": version, "sourceRoot": source})
             )
             .unwrap();
-            if version == 2 {
+            if version >= 2 {
                 zip.start_file("notes/current.md", options).unwrap();
                 zip.write_all(note.as_bytes()).unwrap();
+            }
+            if version >= 3 {
+                zip.start_file("chat-memory/L1.md", options).unwrap();
+                zip.write_all(mem.as_bytes()).unwrap();
             }
             zip.finish().unwrap();
 
@@ -452,7 +637,11 @@ mod tests {
             );
             assert_eq!(
                 read_layer_at(&memory, MemoryLayer::L1).unwrap().content,
-                "keep memory"
+                mem
+            );
+            assert_eq!(
+                fs::read_to_string(target.join("knowledge_base/libraries.json")).unwrap(),
+                "keep kb"
             );
         }
 
@@ -462,6 +651,7 @@ mod tests {
         restore_at_startup(&target).unwrap();
         assert_eq!(target.join("notes").read_dir().unwrap().count(), 0);
         assert_eq!(memory.read_dir().unwrap().count(), 0);
+        assert_eq!(target.join("knowledge_base").read_dir().unwrap().count(), 0);
     }
     #[test]
     fn restart_resumes_after_old_directory_was_moved() {

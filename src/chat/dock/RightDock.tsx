@@ -45,7 +45,7 @@ export type DockRevealRequest = {
  *  文件用其所在目录）；点 +N -N 徽标预览整份带色 diff；claude 提交计划时预览整份计划。 */
 export type DockPreviewRequest =
   | { kind: 'file'; workdir: string; path: string; line?: number; readOnly?: boolean; nonce: number }
-  | { kind: 'diff'; title: string; patch: string; nonce: number }
+  | { kind: 'diff'; title: string; patch: string; truncated?: boolean; focusPath?: string; nonce: number }
   | { kind: 'markdown'; title: string; text: string; nonce: number }
   | null
 
@@ -155,10 +155,16 @@ export const RightDock = memo(function RightDock({
   const t = i18n[lang]
   const shellRef = useRef<HTMLElement>(null)
   const dragStateRef = useRef<{ startX: number; startWidth: number; width: number; raf: number } | null>(null)
+  const stopResizeRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => () => {
+    stopResizeRef.current?.()
+  }, [])
 
   const handleResizeStart = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
       e.preventDefault()
+      stopResizeRef.current?.()
       const startWidth = shellRef.current?.getBoundingClientRect().width ?? width
       dragStateRef.current = { startX: e.clientX, startWidth, width: startWidth, raf: 0 }
 
@@ -181,18 +187,28 @@ export const RightDock = memo(function RightDock({
           })
         }
       }
-      const onUp = () => {
+      const cleanup = (commit: boolean) => {
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointercancel', onCancel)
+        window.removeEventListener('blur', onCancel)
+        stopResizeRef.current = null
         const state = dragStateRef.current
         dragStateRef.current = null
         if (!state) return
         if (state.raf) window.cancelAnimationFrame(state.raf)
-        applyWidth(state.width)
-        if (state.width !== Math.round(startWidth)) onWidthChange(state.width)
+        if (commit) {
+          applyWidth(state.width)
+          if (state.width !== Math.round(startWidth)) onWidthChange(state.width)
+        }
       }
+      const onUp = () => cleanup(true)
+      const onCancel = () => cleanup(true)
+      stopResizeRef.current = () => cleanup(false)
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
+      window.addEventListener('pointercancel', onCancel)
+      window.addEventListener('blur', onCancel)
     },
     [width, onWidthChange, toolbarHost],
   )

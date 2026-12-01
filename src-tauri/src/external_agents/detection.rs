@@ -182,12 +182,9 @@ pub async fn detect_agent_models(def: &RuntimeAgentDef, cwd: &Path) -> AgentMode
             } else {
                 probed_reasoning
             };
-            // kimi / codex：当前模型若有 per-model effort 表，用该表作为全局 reasoning_options
-            // （胶囊默认档位列表）。kimi 空列表 = always_thinking；codex 无表则保留探测默认模型档。
-            if matches!(
-                def.current_config,
-                CurrentConfigStrategy::Kimi | CurrentConfigStrategy::Codex
-            ) {
+            // 当前模型若有 per-model effort 表（kimi / codex / grok 等 ACP），
+            // 用该表作为全局 reasoning_options（胶囊默认档位列表）。
+            if !reasoning_by_model.is_empty() {
                 if let Some(model) = current_model.as_deref() {
                     if let Some(opts) = reasoning_by_model.get(model) {
                         reasoning_options = opts.clone();
@@ -1263,7 +1260,7 @@ async fn probe_models(
                     probe.current_model,
                     probe.current_reasoning,
                     probe.reasoning_options,
-                    HashMap::new(),
+                    probe.reasoning_by_model,
                 )
             })
             .ok_or_else(|| "ACP 模型探测未返回模型（可能未登录或握手失败）".to_string());

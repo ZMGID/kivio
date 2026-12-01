@@ -8,9 +8,10 @@ interface IconProps {
   size?: number
   strokeWidth?: number
   className?: string
+  'data-tool-icon'?: string
 }
 
-function svgProps({ size = 24, strokeWidth = 2, className }: IconProps) {
+function svgProps({ size = 24, strokeWidth = 2, className, 'data-tool-icon': dataToolIcon }: IconProps) {
   return {
     width: size,
     height: size,
@@ -20,6 +21,8 @@ function svgProps({ size = 24, strokeWidth = 2, className }: IconProps) {
     strokeWidth,
     strokeLinecap: 'round' as const,
     strokeLinejoin: 'round' as const,
+    'aria-hidden': true as const,
+    'data-tool-icon': dataToolIcon,
     className,
   }
 }

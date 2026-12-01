@@ -80,31 +80,45 @@ it.each([
 
 describe('file tool icons', () => {
   it.each([
-    ['read_file', 'main.py', 'python'],
-    ['write_file', 'main.rs', 'rust'],
-    ['edit_file', 'App.tsx', 'react'],
-  ])('uses the file type for %s', (toolName, path, token) => {
+    ['read_file', 'main.py', 'read'],
+    ['write_file', 'main.rs', 'write'],
+    ['edit_file', 'App.tsx', 'edit'],
+  ])('uses the unified linear action icon for %s', (toolName, path, icon) => {
     const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName, arguments: { path } })} />)
-    expect(container.querySelector('use')).toHaveAttribute('href', `#file-tree-builtin-${token}`)
+    expect(container.querySelector(`svg[data-tool-icon="${icon}"]`)).toBeVisible()
+    expect(container.querySelector('use')).toBeNull()
+  })
+  it('uses the folder icon when native read returns a directory listing', () => {
+    const { container } = render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'read',
+          source: 'native',
+          arguments: { path: '/Users/zmair/Desktop' },
+          result_preview: '{ "entries": [ { "path": "/Users/zmair/Desktop/docs" } ], "path": "/Users/zmair/Desktop" }',
+        })}
+      />,
+    )
+    expect(container.querySelector('svg[data-tool-icon="folder"]')).toBeVisible()
   })
   it('preserves the failure indicator for file operations', () => {
     const { container } = render(<ToolCallBlock toolCall={buildToolCall({ status: 'error', arguments: { path: 'main.py' } })} />)
     expect(container.querySelector('.lucide-circle-alert')).not.toBeNull()
-    expect(container.querySelector('use')).toBeNull()
+    expect(container.querySelector('svg[data-tool-icon="read"]')).toBeNull()
   })
 })
 
 it.each([
   { name: 'Grep', kind: 'read', rawInput: { pattern: 'TODO' }, label: 'Grep', target: 'TODO', icon: 'search' },
-  { name: 'glob', kind: 'search', rawInput: { pattern: '**/*.ts' }, label: 'Glob', target: '**/*.ts', icon: 'file-search' },
-  { name: 'Write', kind: 'edit', rawInput: { file_path: 'notes.txt' }, label: 'Write', target: 'notes.txt', icon: 'file-pen-line' },
-  { name: 'Write `notes.txt`', kind: 'edit', rawInput: { variant: 'Write', file_path: 'notes.txt' }, label: 'Write', target: 'notes.txt', icon: 'file-pen-line' },
-  { name: 'write_file: notes.txt', kind: 'edit', rawInput: { path: 'notes.txt' }, label: 'Write', target: 'notes.txt', icon: 'file-pen-line' },
-  { name: 'git status', kind: 'execute', label: 'Run', target: 'git status', icon: 'square-terminal' },
-  { name: 'delegate_task: Check the build', kind: 'execute', rawInput: { goal: 'Check the build' }, label: 'delegate_task: Check the build', icon: 'wrench' },
-  { name: 'Read', rawInput: { file_path: 'notes.txt' }, label: 'Read', target: 'notes.txt', icon: 'eye' },
-  { name: 'Edit', rawInput: { file_path: 'notes.txt' }, label: 'Edit', target: 'notes.txt', icon: 'pencil' },
-  { name: 'image_view', rawInput: { path: 'preview.png' }, label: 'View image', target: 'preview.png', icon: 'eye' },
+  { name: 'glob', kind: 'search', rawInput: { pattern: '**/*.ts' }, label: 'Glob', target: '**/*.ts', icon: 'glob' },
+  { name: 'Write', kind: 'edit', rawInput: { file_path: 'notes.txt' }, label: 'Write', target: 'notes.txt', icon: 'write' },
+  { name: 'Write `notes.txt`', kind: 'edit', rawInput: { variant: 'Write', file_path: 'notes.txt' }, label: 'Write', target: 'notes.txt', icon: 'write' },
+  { name: 'write_file: notes.txt', kind: 'edit', rawInput: { path: 'notes.txt' }, label: 'Write', target: 'notes.txt', icon: 'write' },
+  { name: 'git status', kind: 'execute', label: 'Run', target: 'git status', icon: 'terminal' },
+  { name: 'delegate_task: Check the build', kind: 'execute', rawInput: { goal: 'Check the build' }, label: 'delegate_task: Check the build', icon: 'tool' },
+  { name: 'Read', rawInput: { file_path: 'notes.txt' }, label: 'Read', target: 'notes.txt', icon: 'read' },
+  { name: 'Edit', rawInput: { file_path: 'notes.txt' }, label: 'Edit', target: 'notes.txt', icon: 'edit' },
+  { name: 'image_view', rawInput: { path: 'preview.png' }, label: 'View image', target: 'preview.png', icon: 'lens' },
 ])('shows the reported local CLI action $name', ({ name, kind, rawInput, label, target, icon }) => {
   const frame = kind ? { sessionUpdate: 'tool_call', kind, title: name, rawInput } : undefined
   const { container } = render(<ToolCallBlock toolCall={buildToolCall({
@@ -115,7 +129,7 @@ it.each([
   })} />)
   expect(screen.getByText(label, { exact: true })).toBeVisible()
   if (target) expect(screen.getByText(target, { exact: true })).toBeVisible()
-  expect(container.querySelector(`svg.lucide-${icon}`)).toBeVisible()
+  expect(container.querySelector(`svg[data-tool-icon="${icon}"]`)).toBeVisible()
   expect(container).not.toHaveTextContent('sessionUpdate')
 })
 
@@ -124,7 +138,7 @@ describe('tool-specific icons', () => {
     ['knowledge_search', 'native', {}, 'svg:has([data-nav-motion="knowledge"])'],
     ['mcp__Kivio-server__kivio_knowledge_search', 'external_cli', {}, 'svg:has([data-nav-motion="knowledge"])'],
     ['mcp__Kivio-server__tool_call', 'external_cli', { name: 'kivio_knowledge_search', arguments: {} }, 'svg:has([data-nav-motion="knowledge"])'],
-    ['advisor', 'native', {}, 'svg.lucide-messages-square'],
+    ['advisor', 'native', {}, 'svg[data-tool-icon="advisor"]'],
   ] as const)('shows the action icon for %s', (toolName, source, args, icon) => {
     const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName, source, arguments: args })} />)
     expect(container.querySelector(icon)).toBeInTheDocument()
@@ -1458,6 +1472,99 @@ describe('ToolCallBlock', () => {
     expect(within(button).getByText('0/2')).toBeInTheDocument()
   })
 
+  it('renders antigravity update_steps as the shared todo card while running and after completion', () => {
+    const frame = {
+      sessionUpdate: 'tool_call',
+      name: 'update_steps',
+      title: 'Run update_steps',
+      kind: 'other',
+      rawInput: {
+        steps: [
+          { title: 'Inspect adapter', status: 'done' },
+          { title: 'Wire todo bar', status: 'in_progress' },
+          { title: 'Skip old path', status: 'skipped' },
+        ],
+      },
+    }
+    const { rerender } = render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'Run update_steps',
+          source: 'external_cli',
+          status: 'running',
+          arguments: JSON.stringify(frame),
+          structured_content: frame,
+        })}
+      />,
+    )
+    let button = screen.getByRole('button')
+    expect(within(button).getByText('Update todos')).toBeInTheDocument()
+    expect(within(button).getByText('1/2')).toBeInTheDocument()
+
+    rerender(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'Run update_steps',
+          source: 'external_cli',
+          status: 'success',
+          arguments: JSON.stringify(frame),
+          structured_content: {
+            ...frame,
+            todoState: {
+              items: [
+                { id: 'acp-step-1', content: 'Inspect adapter', status: 'completed' },
+                { id: 'acp-step-2', content: 'Wire todo bar', status: 'completed' },
+                { id: 'acp-step-3', content: 'Skip old path', status: 'cancelled' },
+              ],
+              updated_at: 2,
+            },
+          },
+        })}
+      />,
+    )
+    button = screen.getByRole('button')
+    expect(within(button).getByText('Update todos')).toBeInTheDocument()
+    expect(within(button).getByText('2/2')).toBeInTheDocument()
+  })
+
+  it('renders opencode todowrite with late title replacement as the shared todo card', () => {
+    render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: '1 todos',
+          source: 'external_cli',
+          status: 'success',
+          arguments: JSON.stringify({
+            sessionUpdate: 'tool_call_update',
+            title: '1 todos',
+            rawOutput: {
+              metadata: {
+                todos: [
+                  { id: '1', content: 'Inspect ACP', status: 'completed' },
+                  { id: '2', content: 'Wire todowrite', status: 'in_progress' },
+                ],
+              },
+            },
+          }),
+          structured_content: {
+            sessionUpdate: 'tool_call_update',
+            title: '1 todos',
+            todoState: {
+              items: [
+                { id: '1', content: 'Inspect ACP', status: 'completed' },
+                { id: '2', content: 'Wire todowrite', status: 'in_progress' },
+              ],
+              updated_at: 3,
+            },
+          },
+        })}
+      />,
+    )
+    const button = screen.getByRole('button')
+    expect(within(button).getByText('Update todos')).toBeInTheDocument()
+    expect(within(button).getByText('1/2')).toBeInTheDocument()
+  })
+
   it('keeps MCP tool names verbatim (normalization must not lowercase the display name)', () => {
     // 归一化只用于 switch 匹配。MCP 工具名的大小写有意义，把它小写化会改坏显示。
     render(
@@ -1510,5 +1617,401 @@ describe('ToolCallBlock', () => {
     await user.click(header)
     expect(header).toHaveAttribute('aria-expanded', 'true')
     expect(await screen.findAllByRole('button', { name: '预览图片' })).toHaveLength(2)
+  })
+
+  describe('local CLI tool adaptation (Grok / Codex / Claude Code / Antigravity)', () => {
+    it('renders Grok X search with the X icon, clean label, and query from rawInput or title', () => {
+      const frame = {
+        sessionUpdate: 'tool_call',
+        title: 'X search:',
+        kind: 'other',
+        rawInput: { query: 'xai grok 4.7' },
+        _meta: { 'x.ai/tool': { namespace: 'grok_build', name: 'x_search', kind: 'search' } },
+      }
+      const { container, rerender } = render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName: 'X search:',
+            source: 'external_cli',
+            arguments: frame,
+            structured_content: frame,
+          })}
+        />,
+      )
+      expect(screen.getByText('X search', { exact: true })).toBeVisible()
+      expect(screen.getByText('xai grok 4.7')).toBeVisible()
+      expect(container.querySelector('svg[data-tool-icon="x-brand"]')).toBeVisible()
+
+      const titleOnlyFrame = { sessionUpdate: 'tool_call', title: 'X search: lab announcements', kind: 'other' }
+      rerender(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName: 'X search: lab announcements',
+            source: 'external_cli',
+            arguments: titleOnlyFrame,
+            structured_content: titleOnlyFrame,
+          })}
+        />,
+      )
+      expect(screen.getByText('X search', { exact: true })).toBeVisible()
+      expect(screen.getByText('lab announcements')).toBeVisible()
+      expect(container.querySelector('svg[data-tool-icon="x-brand"]')).toBeVisible()
+    })
+
+    it.each([
+      {
+        label: 'Web search',
+        target: 'latest benchmarks',
+        icon: 'svg[data-tool-icon="web-search"]',
+        toolCall: {
+          toolName: 'Web search:',
+          arguments: { sessionUpdate: 'tool_call', title: 'Web search:', rawInput: { queries: ['latest benchmarks'] } },
+        },
+      },
+      {
+        label: 'Fetch',
+        target: 'https://x.ai/news',
+        icon: 'svg[data-tool-icon="fetch"]',
+        toolCall: {
+          toolName: 'Fetch: https://x.ai/news',
+          arguments: { sessionUpdate: 'tool_call', title: 'Fetch: https://x.ai/news', kind: 'fetch' },
+        },
+      },
+      {
+        label: 'Grep',
+        target: 'canonicalToolName',
+        icon: 'svg[data-tool-icon="search"]',
+        toolCall: {
+          toolName: 'hashline_grep',
+          arguments: {
+            sessionUpdate: 'tool_call',
+            title: 'Grep',
+            rawInput: { search_term: 'canonicalToolName' },
+            _meta: { 'x.ai/tool': { namespace: 'grok_build', name: 'hashline_grep' } },
+          },
+        },
+      },
+      {
+        label: 'Generate image',
+        target: 'a sunlit desk',
+        icon: 'svg[data-tool-icon="image-gen"]',
+        toolCall: {
+          toolName: 'imagine: a sunlit desk',
+          arguments: { sessionUpdate: 'tool_call', title: 'imagine: a sunlit desk' },
+        },
+      },
+      {
+        label: 'Edit image',
+        target: 'warm lighting',
+        icon: 'svg[data-tool-icon="image-edit"]',
+        toolCall: {
+          toolName: 'imagine-edit: warm lighting',
+          arguments: { sessionUpdate: 'tool_call', title: 'imagine-edit: warm lighting' },
+        },
+      },
+      {
+        label: 'Generate video',
+        target: 'pan across studio',
+        icon: 'svg[data-tool-icon="video"]',
+        toolCall: {
+          toolName: 'reference-to-video: pan across studio',
+          arguments: { sessionUpdate: 'tool_call', title: 'reference-to-video: pan across studio' },
+        },
+      },
+      {
+        label: 'View image',
+        target: 'shot.png',
+        icon: 'svg[data-tool-icon="lens"]',
+        toolCall: {
+          toolName: 'view_image',
+          arguments: { path: '/tmp/shot.png' },
+        },
+      },
+      {
+        label: 'Memory search',
+        target: 'user preferences',
+        icon: 'svg[data-tool-icon="memory"]',
+        toolCall: {
+          toolName: 'Memory search: user preferences',
+          arguments: { sessionUpdate: 'tool_call', title: 'Memory search: user preferences' },
+        },
+      },
+      {
+        label: 'LSP',
+        target: 'definition · segments.ts',
+        icon: 'svg[data-tool-icon="symbol"]',
+        toolCall: {
+          toolName: 'lsp',
+          arguments: { operation: 'definition', filePath: 'src/chat/segments.ts' },
+        },
+      },
+    ])('adapts Grok tool $label', ({ label, target, icon, toolCall }) => {
+      const { container } = render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            source: 'external_cli',
+            structured_content: toolCall.arguments as Record<string, unknown>,
+            ...toolCall,
+          })}
+        />,
+      )
+      expect(screen.getByText(label, { exact: true })).toBeVisible()
+      expect(screen.getByText(target)).toBeVisible()
+      expect(container.querySelector(icon)).toBeVisible()
+    })
+
+    it.each([
+      { toolName: 'image_generation', args: { prompt: 'an isometric icon' }, label: 'Generate image', target: 'an isometric icon', icon: 'svg[data-tool-icon="image-gen"]' },
+      { toolName: 'sleep', args: { durationMs: 1500 }, label: 'Wait', target: '1.5s', icon: 'svg[data-tool-icon="schedule"]' },
+      { toolName: 'clock', args: { currentTime: '2026-12-01T01:00:00Z' }, label: 'Clock', target: '2026-12-01T01:00:00Z', icon: 'svg[data-tool-icon="schedule"]' },
+      { toolName: 'web_search', args: { action: 'openPage', url: 'https://openai.com/docs', query: 'https://openai.com/docs' }, label: 'Fetch', target: 'https://openai.com/docs', icon: 'svg[data-tool-icon="fetch"]' },
+      { toolName: 'web_search', args: { action: 'findInPage', pattern: 'ThreadItem', url: 'https://developers.openai.com/codex' }, label: 'Find in page', target: 'ThreadItem · developers.openai.com', icon: 'svg[data-tool-icon="search"]' },
+      { toolName: 'Bash', args: { command: 'sed -n 1,40p src/app.ts', commandActions: [{ type: 'read', path: 'src/app.ts' }] }, label: 'Read', target: 'app.ts', icon: 'svg[data-tool-icon="read"]' },
+      { toolName: 'Bash', args: { command: 'rg TODO src', commandActions: [{ type: 'search', query: 'TODO', path: 'src' }] }, label: 'Grep', target: 'TODO', icon: 'svg[data-tool-icon="search"]' },
+      { toolName: 'apply_patch', args: { file_path: 'src/lib.rs' }, label: 'Edit', target: 'lib.rs', icon: 'svg[data-tool-icon="edit"]' },
+    ])('adapts Codex tool $toolName -> $label', ({ toolName, args, label, target, icon }) => {
+      const { container } = render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName,
+            source: 'external_cli',
+            arguments: args,
+            structured_content: args,
+          })}
+        />,
+      )
+      expect(screen.getByText(label, { exact: true })).toBeVisible()
+      expect(screen.getByText(target)).toBeVisible()
+      expect(container.querySelector(icon)).toBeVisible()
+    })
+
+    it.each([
+      { toolName: 'NotebookRead', args: { notebook_path: 'analysis/exp.ipynb' }, label: 'Read', target: 'exp.ipynb', icon: 'svg[data-tool-icon="read"]' },
+      { toolName: 'ToolSearch', args: { query: 'select:Read,Edit' }, label: 'Tool search', target: 'select:Read,Edit', icon: 'svg[data-tool-icon="search"]' },
+      { toolName: 'EnterPlanMode', args: {}, label: 'Enter plan mode', target: '', icon: 'svg[data-tool-icon="plan"]' },
+      { toolName: 'CronCreate', args: { cron: '0 9 * * *' }, label: 'Create cron', target: '0 9 * * *', icon: 'svg[data-tool-icon="schedule"]' },
+      { toolName: 'EnterWorktree', args: { name: 'fix-cli-tools' }, label: 'Enter worktree', target: 'fix-cli-tools', icon: 'svg[data-tool-icon="worktree"]' },
+      { toolName: 'Monitor', args: { description: 'Watch build logs' }, label: 'Monitor', target: 'Watch build logs', icon: 'svg[data-tool-icon="monitor"]' },
+      { toolName: 'ReadMcpResourceTool', args: { server: 'docs', uri: 'file:///guide.md' }, label: 'Read MCP resource', target: 'docs · file:///guide.md', icon: 'svg[data-tool-icon="mcp"]' },
+    ])('adapts Claude Code tool $toolName -> $label', ({ toolName, args, label, target, icon }) => {
+      const { container } = render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName,
+            source: 'external_cli',
+            arguments: args,
+          })}
+        />,
+      )
+      expect(screen.getByText(label, { exact: true })).toBeVisible()
+      if (target) expect(screen.getByText(target)).toBeVisible()
+      expect(container.querySelector(icon)).toBeVisible()
+    })
+
+    it.each([
+      {
+        title: 'Run replace_file_content',
+        rawInput: { TargetFile: '/repo/src/chat/segments.ts', TargetContent: 'a', ReplacementContent: 'b\nc' },
+        label: 'Edit',
+        target: 'segments.ts',
+        icon: 'svg[data-tool-icon="edit"]',
+      },
+      {
+        title: 'Running view_file_outline',
+        rawInput: { AbsolutePath: '/repo/src/chat/ToolCallBlock.tsx' },
+        label: 'File outline',
+        target: 'ToolCallBlock.tsx',
+        icon: 'svg[data-tool-icon="outline"]',
+      },
+      {
+        title: 'Run read_url_content',
+        rawInput: { Url: 'https://antigravity.google/docs' },
+        label: 'Fetch',
+        target: 'https://antigravity.google/docs',
+        icon: 'svg[data-tool-icon="fetch"]',
+      },
+      {
+        title: 'Run browser_subagent',
+        rawInput: { TaskName: 'Check release notes' },
+        label: 'Browser',
+        target: 'Check release notes',
+        icon: 'svg[data-tool-icon="browser"]',
+      },
+      {
+        title: 'Run update_focus',
+        rawInput: { focus: 'Running unit tests' },
+        label: 'Focus',
+        target: 'Running unit tests',
+        icon: 'svg[data-tool-icon="goal"]',
+      },
+      {
+        title: 'Run generate_image',
+        rawInput: { Prompt: 'minimalist X icon' },
+        label: 'Generate image',
+        target: 'minimalist X icon',
+        icon: 'svg[data-tool-icon="image-gen"]',
+      },
+    ])('adapts Antigravity tool $title -> $label', ({ title, rawInput, label, target, icon }) => {
+      const frame = { sessionUpdate: 'tool_call', title, kind: 'other', rawInput }
+      const { container } = render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName: title,
+            source: 'external_cli',
+            arguments: frame,
+            structured_content: frame,
+          })}
+        />,
+      )
+      expect(screen.getByText(label, { exact: true })).toBeVisible()
+      expect(screen.getByText(target)).toBeVisible()
+      expect(container.querySelector(icon)).toBeVisible()
+    })
+
+    it.each([
+      { cli: 'Kimi', toolName: 'SearchWeb', args: { query: 'moonshot kimi acp' }, label: 'Web search', target: 'moonshot kimi acp', icon: 'svg[data-tool-icon="web-search"]' },
+      { cli: 'Kimi', toolName: 'FetchURL', args: { url: 'https://platform.moonshot.cn/docs' }, label: 'Fetch', target: 'https://platform.moonshot.cn/docs', icon: 'svg[data-tool-icon="fetch"]' },
+      { cli: 'Kimi', toolName: 'StrReplaceFile', args: { path: 'src/chat/segments.ts', old_string: 'a', new_string: 'b' }, label: 'Edit', target: 'segments.ts', icon: 'svg[data-tool-icon="edit"]' },
+      { cli: 'Kimi', toolName: 'SetTodoList', args: { todos: [{ title: 'One', status: 'done' }, { title: 'Two', status: 'pending' }] }, label: 'Update todos', target: '1/2', icon: 'svg[data-tool-icon="tasks"]' },
+      { cli: 'Kimi', toolName: 'WaitFor', args: { task_ids: ['a', 'b'] }, label: 'Wait tasks', target: '2 tasks', icon: 'svg[data-tool-icon="schedule"]' },
+      { cli: 'Kimi', toolName: 'NotifyUser', args: { title: 'Build finished' }, label: 'Notify', target: 'Build finished', icon: 'svg[data-tool-icon="notify"]' },
+      { cli: 'Gemini', toolName: 'google_web_search', args: { query: 'gemini cli acp' }, label: 'Google search', target: 'gemini cli acp', icon: 'svg[data-tool-icon="google-brand"]' },
+      { cli: 'Gemini', toolName: 'read_many_files', args: { paths: ['a.ts', 'b.ts'] }, label: 'Read', target: '2 个文件', icon: 'svg[data-tool-icon="read"]' },
+      { cli: 'Gemini', toolName: 'replace', args: { file_path: 'src/app.ts', old_string: 'x', new_string: 'y' }, label: 'Edit', target: 'app.ts', icon: 'svg[data-tool-icon="edit"]' },
+      { cli: 'Gemini', toolName: 'list_directory', args: { dir_path: 'src/chat' }, label: 'List', target: 'src/chat', icon: 'svg[data-tool-icon="folder"]' },
+      { cli: 'Gemini', toolName: 'run_shell_command', args: { command: 'npm test' }, label: 'Run', target: 'npm test', icon: 'svg[data-tool-icon="terminal"]' },
+      { cli: 'Gemini', toolName: 'activate_skill', args: { name: 'caveman' }, label: 'Activate skill', target: 'caveman', icon: 'svg[data-tool-icon="skill"]' },
+      { cli: 'Gemini', toolName: 'update_topic', args: { topic: 'CLI tool normalization' }, label: 'Update topic', target: 'CLI tool normalization', icon: 'svg[data-tool-icon="goal"]' },
+      { cli: 'OpenCode', toolName: 'list', args: { path: 'src-tauri' }, label: 'List', target: 'src-tauri', icon: 'svg[data-tool-icon="folder"]' },
+      { cli: 'OpenCode', toolName: 'codesearch', args: { query: 'canonicalToolName' }, label: 'Code search', target: 'canonicalToolName', icon: 'svg[data-tool-icon="search"]' },
+      { cli: 'OpenCode', toolName: 'todoread', args: {}, label: 'Read todos', target: '', icon: 'svg[data-tool-icon="tasks"]' },
+      { cli: 'OpenCode', toolName: 'plan_enter', args: {}, label: 'Enter plan mode', target: '', icon: 'svg[data-tool-icon="plan"]' },
+      { cli: 'OpenCode', toolName: 'batch', args: { tool_calls: [{}, {}, {}] }, label: 'Batch', target: '3 calls', icon: 'svg[data-tool-icon="batch"]' },
+      { cli: 'Hermes', toolName: 'terminal', args: { command: 'cargo check' }, label: 'Run', target: 'cargo check', icon: 'svg[data-tool-icon="terminal"]' },
+      { cli: 'Hermes', toolName: 'web_extract', args: { urls: ['https://nousresearch.com'] }, label: 'Fetch', target: 'https://nousresearch.com', icon: 'svg[data-tool-icon="fetch"]' },
+      { cli: 'Hermes', toolName: 'execute_code', args: { language: 'python' }, label: 'Run code', target: 'python', icon: 'svg[data-tool-icon="eval"]' },
+      { cli: 'Hermes', toolName: 'memory', args: { action: 'add', key: 'preferred_lang' }, label: 'Memory', target: 'add · preferred_lang', icon: 'svg[data-tool-icon="memory"]' },
+      { cli: 'Hermes', toolName: 'session_search', args: { query: 'acp replay' }, label: 'Search sessions', target: 'acp replay', icon: 'svg[data-tool-icon="search"]' },
+      { cli: 'Hermes', toolName: 'skill_view', args: { name: 'web-research' }, label: 'View skill', target: 'web-research', icon: 'svg[data-tool-icon="skill"]' },
+      { cli: 'Hermes', toolName: 'vision_analyze', args: { path: '/tmp/chart.png' }, label: 'Vision', target: 'chart.png', icon: 'svg[data-tool-icon="lens"]' },
+      { cli: 'Hermes', toolName: 'process_manage', args: { action: 'poll', session_id: 'proc-1' }, label: 'Manage task', target: 'poll · proc-1', icon: 'svg[data-tool-icon="terminal"]' },
+      { cli: 'dsh', toolName: 'schedule_view', args: { id: 'daily-brief' }, label: 'View schedule', target: 'daily-brief', icon: 'svg[data-tool-icon="schedule"]' },
+      { cli: 'dsh', toolName: 'present', args: { paths: ['/tmp/report.pdf'] }, label: 'Present files', target: 'report.pdf', icon: 'svg[data-tool-icon="artifacts"]' },
+      { cli: 'dsh', toolName: 'list_subagent_models', args: { provider: 'deepseek' }, label: 'Subagent models', target: 'deepseek', icon: 'svg[data-tool-icon="agent"]' },
+      { cli: 'Pi', toolName: 'find', args: { pattern: '*.rs', path: 'src-tauri' }, label: 'Glob', target: '*.rs in src-tauri', icon: 'svg[data-tool-icon="glob"]' },
+    ])('adapts $cli tool $toolName -> $label', ({ toolName, args, label, target, icon }) => {
+      const frame = { sessionUpdate: 'tool_call', title: toolName, kind: 'other', rawInput: args }
+      const { container } = render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName,
+            source: 'external_cli',
+            arguments: frame,
+            structured_content: frame,
+          })}
+        />,
+      )
+      expect(screen.getByText(label, { exact: true })).toBeVisible()
+      if (target) expect(screen.getByText(target)).toBeVisible()
+      expect(container.querySelector(icon)).toBeVisible()
+    })
+
+    it('treats Kimi ReadMediaFile on an image as an image read thumbnail row', () => {
+      render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName: 'ReadMediaFile',
+            source: 'external_cli',
+            arguments: { path: '/tmp/diagram.png' },
+          })}
+        />,
+      )
+      expect(screen.getByRole('button', { name: /已查看 1 张图像/ })).toBeVisible()
+    })
+
+    it.each([
+      { provider: 'Tavily', brand: 'tavily', src: '/search-icons/tavily.png' },
+      { provider: 'Exa', brand: 'exa', src: '/search-icons/exa.png' },
+      { provider: 'Exa MCP', brand: 'exa', src: '/search-icons/exa.png' },
+      { provider: 'Brave', brand: 'brave', src: '/search-icons/brave.svg' },
+      { provider: 'Serper', brand: 'serper', src: '/search-icons/serper.png' },
+      { provider: 'Bocha', brand: 'bocha', src: '/search-icons/bocha.png' },
+      { provider: 'Zhipu', brand: 'zhipu', src: '/search-icons/zhipu.png' },
+      { provider: 'Kimi', brand: 'kimi', src: '/search-icons/kimi.svg' },
+      { provider: 'DeepSeek', brand: 'deepseek', src: '/search-icons/deepseek.svg' },
+      { provider: 'Grok', brand: 'grok', src: '/search-icons/grok.png' },
+      { provider: 'TinyFish', brand: 'tinyfish', src: '/search-icons/tinyfish.png' },
+      { provider: 'TinyFish MCP', brand: 'tinyfish', src: '/search-icons/tinyfish.png' },
+      { provider: 'Ollama', brand: 'ollama', src: '/search-icons/ollama.png' },
+      { provider: 'SearXNG', brand: 'searxng', src: '/search-icons/searxng.svg' },
+      { provider: 'Sofya', brand: 'sofya', src: '/search-icons/sofya.svg' },
+      { provider: 'SpecStream', brand: 'specstream', src: '/search-icons/specstream.svg' },
+    ] as const)('uses the official search-icons asset for Kivio web_search provider $provider', ({ provider, brand, src }) => {
+      const { container } = render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName: 'web_search',
+            source: 'native',
+            structured_content: { provider },
+          })}
+        />,
+      )
+      const img = container.querySelector(`img[data-tool-icon="${brand}-brand"]`)
+      expect(img).toBeVisible()
+      expect(img).toHaveAttribute('src', src)
+    })
+
+    it.each([
+      { toolName: 'web_search', source: 'native', structured_content: { provider: 'Keenable' }, brand: 'keenable' },
+      { toolName: 'web_search', source: 'native', structured_content: { provider: 'OpenAI' }, brand: 'openai' },
+      { toolName: 'mcp__notion__searchPages', source: 'mcp', brand: 'notion' },
+      { toolName: 'mcp__github__create_pull_request', source: 'external_cli', brand: 'github' },
+      { toolName: 'mcp__figma__get_design_context', source: 'external_cli', brand: 'figma' },
+      { toolName: 'mcp__linear__list_issues', source: 'external_cli', brand: 'linear' },
+      { toolName: 'mcp__slack__post_message', source: 'external_cli', brand: 'slack' },
+      { toolName: 'mcp__chrome-devtools__take_screenshot', source: 'external_cli', brand: 'chrome' },
+      { toolName: 'mcp__cloudflare__deploy_worker', source: 'external_cli', brand: 'cloudflare' },
+      { toolName: 'mcp__vercel__list_deployments', source: 'external_cli', brand: 'vercel' },
+      { toolName: 'mcp__gdocs__read_doc', source: 'external_cli', brand: 'google' },
+    ] as const)('uses the $brand vector brand icon for $toolName', ({ toolName, source, brand, ...rest }) => {
+      const { container } = render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName,
+            source,
+            ...rest,
+          })}
+        />,
+      )
+      expect(container.querySelector(`svg[data-tool-icon="${brand}-brand"]`)).toBeVisible()
+    })
+
+    it.each([
+      { toolName: 'bash_output', args: { job_id: 'bg-dev-server' }, label: 'Command output', target: 'bg-dev-server', icon: 'svg[data-tool-icon="terminal"]' },
+      { toolName: 'kill_background', args: { job_id: 'bg-dev-server' }, label: 'Stop command', target: 'bg-dev-server', icon: 'svg[data-tool-icon="stop"]' },
+      { toolName: 'save_plan', args: { title: 'Refactor auth flow' }, label: 'Save plan', target: 'Refactor auth flow', icon: 'svg[data-tool-icon="plan"]' },
+      { toolName: 'save_assistant', args: { name: 'SQL Reviewer' }, label: 'Save assistant', target: 'SQL Reviewer', icon: 'svg[data-tool-icon="save"]' },
+      { toolName: 'kivio_inspect', args: { topic: 'mcp' }, label: 'Inspect Kivio', target: 'mcp', icon: 'svg[data-tool-icon="lens"]' },
+      { toolName: 'kivio_configure', args: { action: 'mcp_upsert', id: 'github', token: 'secret-should-not-show' }, label: 'Configure Kivio', target: 'mcp upsert · github', icon: 'svg[data-tool-icon="configure"]' },
+      { toolName: 'initialize_goal_criteria', args: { criteria: [{ text: 'Tests pass' }, { text: 'UI verified' }] }, label: 'Set goal criteria', target: '2 criteria', icon: 'svg[data-tool-icon="goal"]' },
+      { toolName: 'report_goal_progress', args: { summary: 'Unit tests green' }, label: 'Report goal progress', target: 'Unit tests green', icon: 'svg[data-tool-icon="goal"]' },
+      { toolName: 'goal_complete', args: { summary: 'All acceptance criteria verified' }, label: 'Complete goal', target: 'All acceptance criteria verified', icon: 'svg[data-tool-icon="goal"]' },
+      { toolName: 'goal_blocked', args: { reason: 'Missing staging credentials' }, label: 'Goal blocked', target: 'Missing staging credentials', icon: 'svg[data-tool-icon="goal"]' },
+      { toolName: 'goal_wait', args: { reason: 'Waiting for PR approval' }, label: 'Wait on goal', target: 'Waiting for PR approval', icon: 'svg[data-tool-icon="goal"]' },
+    ])('renders readable labels and targets for Kivio native tool $toolName', ({ toolName, args, label, target, icon }) => {
+      const { container } = render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName,
+            source: 'native',
+            arguments: args,
+          })}
+        />,
+      )
+      expect(screen.getByText(label, { exact: true })).toBeVisible()
+      expect(screen.getByText(target)).toBeVisible()
+      expect(container.querySelector(icon)).toBeVisible()
+      expect(container).not.toHaveTextContent('secret-should-not-show')
+    })
   })
 })

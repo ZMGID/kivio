@@ -637,6 +637,7 @@ mod tests {
     fn test_chat_message(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
             turn_model: None,
+            turn_diff: None,
             irc_message: None,
             id: format!("msg_{role}"),
             role: role.to_string(),

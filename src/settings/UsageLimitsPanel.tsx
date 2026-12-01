@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { CircleAlert, Clock, RefreshCw, Ticket, X } from 'lucide-react'
 import { cliCountdown, cliCreditAmount, cliPlanTone, cliRemaining, cliResetTime, cliWindowLabel } from '../api/cliAccountFormat'
 import {
@@ -372,10 +373,11 @@ function ProviderLimits({ usageKey, provider, iconKey, refreshSignal, lang, now 
   )
 }
 
-export function UsageLimitsPanel({ lang, providers = [], providerIcons }: {
+export function UsageLimitsPanel({ lang, providers = [], providerIcons, headerActionsHost }: {
   lang: Lang
   providers?: ModelProvider[]
   providerIcons?: Record<string, string>
+  headerActionsHost?: HTMLElement | null
 }) {
   const t = i18n[lang]
   const { agents, failed: scanFailed } = useSyncExternalStore(subscribeRoster, getRoster, getRoster)
@@ -423,14 +425,24 @@ export function UsageLimitsPanel({ lang, providers = [], providerIcons }: {
     }
   }
 
+  const refreshButton = (
+    <IconButton
+      size="sm"
+      variant="ghost"
+      label={t.cliLimitsRefresh}
+      disabled={refreshing || (!agents && !scanFailed && !providerReadings.length)}
+      onClick={() => void refresh()}
+      data-tauri-drag-region="false"
+    >
+      <RefreshCw size={14} aria-hidden="true" className={refreshing ? 'animate-spin' : ''} />
+    </IconButton>
+  )
+
   return (
     <div className="cli-limits-page" aria-label={t.cliLimitsTitle}>
-      <div className="cli-limits-toolbar">
-        <Button size="sm" variant="ghost" aria-label={t.cliLimitsRefresh} disabled={refreshing || (!agents && !scanFailed && !providerReadings.length)} onClick={() => void refresh()}>
-          <RefreshCw size={14} aria-hidden="true" className={refreshing ? 'animate-spin' : ''} />
-          {lang === 'zh' ? '刷新' : 'Refresh'}
-        </Button>
-      </div>
+      {headerActionsHost === undefined
+        ? <div className="cli-limits-toolbar">{refreshButton}</div>
+        : headerActionsHost && createPortal(refreshButton, headerActionsHost)}
       {available.length || providerReadings.length
         ? <div className="cli-limits-list">
             {readings}

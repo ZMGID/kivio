@@ -1,5 +1,5 @@
-import { act, render, screen, waitFor } from '@testing-library/react'
-import { StrictMode } from 'react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { StrictMode, useState } from 'react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getSettingsCached } from '../api/settingsCache'
@@ -289,6 +289,170 @@ describe('Sidebar delegated conversations', () => {
     const row = await screen.findByRole('button', { name: parent.title })
     expect(row.closest('.kv-conv-row')).toHaveClass('is-active')
     expect(screen.getByRole('button', { name: ordinary.title })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: child.title })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: running.title })).not.toBeInTheDocument()
+  })
+
+  it('drops and clears an open or running delegated child when its parent is archived', async () => {
+    const user = userEvent.setup()
+    const parent = conversation('root', '父对话', project1)
+    const child = conversation('worker', '打开的子对话', project1)
+    const running = conversation('running-worker', '运行中的子对话', project1)
+    const ordinary = conversation('ordinary', '普通对话', project1)
+    let archived = false
+    vi.spyOn(chatApi, 'getSidebarConversations').mockImplementation(async () => ({
+      conversations: archived ? [ordinary] : [parent, ordinary],
+      delegatedParents: archived ? {} : { [child.id]: parent, [running.id]: parent },
+    }))
+    vi.spyOn(chatApi, 'getProjects').mockResolvedValue([project1])
+    vi.spyOn(chatApi, 'getSets').mockResolvedValue([])
+    vi.spyOn(chatApi, 'getAssistants').mockResolvedValue([])
+    vi.spyOn(chatApi, 'getConversationPins').mockResolvedValue({})
+    vi.spyOn(chatApi, 'updateConversation').mockImplementation(async (id, patch) => {
+      if (id === parent.id && patch.archived) archived = true
+      return { ...parent, archived: true } as never
+    })
+    const onConversationDeleted = vi.fn()
+    const onForceDropConversation = vi.fn()
+
+    function Harness() {
+      const [currentId, setCurrentId] = useState<string | undefined>(child.id)
+      const [openConv, setOpenConv] = useState<ConversationListItem | null>(child)
+      const [optimistic, setOptimistic] = useState<ConversationListItem[]>([running])
+      const [generating, setGenerating] = useState<Set<string>>(() => new Set([running.id]))
+      return (
+        <Sidebar
+          lang="zh"
+          currentConversationId={currentId}
+          openConversation={openConv}
+          optimisticConversations={optimistic}
+          generatingConversationIds={generating}
+          onSelectProject={vi.fn()}
+          onSelectSet={vi.fn()}
+          onSelectConversation={vi.fn()}
+          onConversationDeleted={(id) => {
+            onConversationDeleted(id)
+            setCurrentId(undefined)
+            setOpenConv(null)
+          }}
+          onForceDropConversation={(id) => {
+            onForceDropConversation(id)
+            setOptimistic((items) => items.filter((item) => item.id !== id))
+            setGenerating((prev) => {
+              const next = new Set(prev)
+              next.delete(id)
+              return next
+            })
+          }}
+          onNewConversation={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenExtensionsItem={vi.fn()}
+          onSelectLang={vi.fn()}
+          onOpenUsage={vi.fn()}
+          collapsed={false}
+          onToggleCollapsed={vi.fn()}
+          refreshKey={0}
+          searchOpen={false}
+          onSearchOpenChange={vi.fn()}
+        />
+      )
+    }
+
+    render(<Harness />)
+
+    const row = (await screen.findByRole('button', { name: parent.title })).closest('.kv-conv-row') as HTMLElement
+    await user.click(within(row).getByRole('button', { name: '归档' }))
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: parent.title })).not.toBeInTheDocument()
+    })
+    expect(onConversationDeleted).toHaveBeenCalledWith(child.id)
+    expect(onForceDropConversation).toHaveBeenCalledWith(parent.id)
+    expect(onForceDropConversation).toHaveBeenCalledWith(child.id)
+    expect(onForceDropConversation).toHaveBeenCalledWith(running.id)
+    expect(screen.queryByRole('button', { name: child.title })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: running.title })).not.toBeInTheDocument()
+  })
+
+  it('drops and clears an open delegated child when its parent is deleted from the sidebar', async () => {
+    const user = userEvent.setup()
+    const parent = conversation('root', '父对话', project1)
+    const child = conversation('worker', '打开的子对话', project1)
+    const running = conversation('running-worker', '运行中的子对话', project1)
+    const ordinary = conversation('ordinary', '普通对话', project1)
+    let deleted = false
+    vi.spyOn(dialogs, 'confirmDialog').mockResolvedValue(true)
+    vi.spyOn(chatApi, 'getSidebarConversations').mockImplementation(async () => ({
+      conversations: deleted ? [ordinary] : [parent, ordinary],
+      delegatedParents: deleted ? {} : { [child.id]: parent, [running.id]: parent },
+    }))
+    vi.spyOn(chatApi, 'getProjects').mockResolvedValue([project1])
+    vi.spyOn(chatApi, 'getSets').mockResolvedValue([])
+    vi.spyOn(chatApi, 'getAssistants').mockResolvedValue([])
+    vi.spyOn(chatApi, 'getConversationPins').mockResolvedValue({})
+    vi.spyOn(chatApi, 'deleteConversation').mockImplementation(async (id) => {
+      if (id === parent.id) deleted = true
+      return []
+    })
+    const onConversationDeleted = vi.fn()
+    const onForceDropConversation = vi.fn()
+
+    function Harness() {
+      const [currentId, setCurrentId] = useState<string | undefined>(child.id)
+      const [openConv, setOpenConv] = useState<ConversationListItem | null>(child)
+      const [optimistic, setOptimistic] = useState<ConversationListItem[]>([running])
+      const [generating, setGenerating] = useState<Set<string>>(() => new Set([running.id]))
+      return (
+        <Sidebar
+          lang="zh"
+          currentConversationId={currentId}
+          openConversation={openConv}
+          optimisticConversations={optimistic}
+          generatingConversationIds={generating}
+          onSelectProject={vi.fn()}
+          onSelectSet={vi.fn()}
+          onSelectConversation={vi.fn()}
+          onConversationDeleted={(id) => {
+            onConversationDeleted(id)
+            setCurrentId(undefined)
+            setOpenConv(null)
+          }}
+          onForceDropConversation={(id) => {
+            onForceDropConversation(id)
+            setOptimistic((items) => items.filter((item) => item.id !== id))
+            setGenerating((prev) => {
+              const next = new Set(prev)
+              next.delete(id)
+              return next
+            })
+          }}
+          onNewConversation={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenExtensionsItem={vi.fn()}
+          onSelectLang={vi.fn()}
+          onOpenUsage={vi.fn()}
+          collapsed={false}
+          onToggleCollapsed={vi.fn()}
+          refreshKey={0}
+          searchOpen={false}
+          onSearchOpenChange={vi.fn()}
+        />
+      )
+    }
+
+    render(<Harness />)
+
+    const parentBtn = await screen.findByRole('button', { name: parent.title })
+    await user.pointer({ keys: '[MouseRight]', target: parentBtn })
+    await user.click(await screen.findByRole('menuitem', { name: '删除' }))
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: parent.title })).not.toBeInTheDocument()
+    })
+    expect(onConversationDeleted).toHaveBeenCalledWith(child.id)
+    expect(onForceDropConversation).toHaveBeenCalledWith(parent.id)
+    expect(onForceDropConversation).toHaveBeenCalledWith(child.id)
+    expect(onForceDropConversation).toHaveBeenCalledWith(running.id)
     expect(screen.queryByRole('button', { name: child.title })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: running.title })).not.toBeInTheDocument()
   })

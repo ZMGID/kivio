@@ -182,6 +182,10 @@ impl QueuedMessage {
                 .is_some_and(|r| r.id.starts_with("delegate:"))
     }
 
+    pub(super) fn wakes_parent(&self) -> bool {
+        self.wake_grant.is_some()
+    }
+
     pub(crate) fn matches_original_text(&self, text: &str) -> bool {
         self.request
             .as_ref()
@@ -791,15 +795,19 @@ impl OrchestrationQueue {
             .threads
             .values_mut()
             .flat_map(|thread| thread.messages.iter_mut())
-            .filter(|message| {
-                matches!(message.status, QueueStatus::Running | QueueStatus::Steering)
-            })
         {
-            message.finish(
-                QueueStatus::Interrupted,
-                Some("Kivio stopped before recording this turn's result".into()),
-            );
-            interrupted = true;
+            if matches!(message.status, QueueStatus::Running | QueueStatus::Steering) {
+                message.finish(
+                    QueueStatus::Interrupted,
+                    Some("Kivio stopped before recording this turn's result".into()),
+                );
+                interrupted = true;
+            }
+            if message.delivering_notice {
+                message.delivering_notice = false;
+                message.reservation = None;
+                interrupted = true;
+            }
         }
         if interrupted {
             Self::persist(&path, &snapshot)?;
@@ -1186,6 +1194,164 @@ impl OrchestrationQueue {
                     .map(|(child, admission)| (child.clone(), admission.owner.clone())),
             )
             .collect()
+    }
+
+    /// Returns all transitive delegated child conversations owned by `roots`,
+    /// ordered deepest-first so deleting children before their parent cannot
+    /// expose surviving descendants if deletion fails partway through.
+    pub(crate) fn delegated_descendants(&self, roots: &[String]) -> Vec<String> {
+        let owners = self.delegation_owners();
+        if owners.is_empty() || roots.is_empty() {
+            return Vec::new();
+        }
+        let mut by_owner: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (child, owner) in &owners {
+            by_owner
+                .entry(owner.as_str())
+                .or_default()
+                .push(child.as_str());
+        }
+        let mut visited: HashSet<&str> = roots.iter().map(String::as_str).collect();
+        let mut frontier: Vec<&str> = roots.iter().map(String::as_str).collect();
+        let mut ordered = Vec::new();
+        while !frontier.is_empty() {
+            let mut next = Vec::new();
+            for parent in frontier {
+                if let Some(children) = by_owner.get(parent) {
+                    for &child in children {
+                        if visited.insert(child) {
+                            ordered.push(child.to_owned());
+                            next.push(child);
+                        }
+                    }
+                }
+            }
+            frontier = next;
+        }
+        ordered.reverse();
+        ordered
+    }
+
+    pub(crate) fn cancel_conversations_for_deletion(
+        &self,
+        ids: &HashSet<String>,
+    ) -> Result<Vec<(String, String)>, String> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut state = self.state.lock().unwrap();
+        let has_changes = {
+            let snapshot = &state.snapshot;
+            snapshot
+                .child_admissions
+                .iter()
+                .any(|(child, admission)| ids.contains(child) || ids.contains(&admission.owner))
+                || snapshot.threads.iter().any(|(thread, queue)| {
+                    let thread_removed = ids.contains(thread);
+                    queue.messages.iter().any(|message| {
+                        let affected = thread_removed || ids.contains(&message.owner);
+                        affected
+                            && (message.wake_grant.is_some()
+                                || message.delivering_notice
+                                || (thread_removed
+                                    && (message.status.is_pending()
+                                        || snapshot.waiting_for_children(message))))
+                    })
+                })
+        };
+        if !has_changes {
+            return Ok(Vec::new());
+        }
+        self.commit(&mut state, |snapshot| {
+            let mut reservations = Vec::new();
+            let waiting: HashSet<_> = snapshot
+                .threads
+                .values()
+                .flat_map(|q| &q.messages)
+                .filter(|m| m.wake_grant.is_some())
+                .filter_map(|m| m.parent_task_id.clone())
+                .collect();
+            snapshot
+                .child_admissions
+                .retain(|child, admission| !ids.contains(child) && !ids.contains(&admission.owner));
+            for (thread, queue) in &mut snapshot.threads {
+                let thread_removed = ids.contains(thread);
+                for message in &mut queue.messages {
+                    let owner_removed = ids.contains(&message.owner);
+                    if !thread_removed && !owner_removed {
+                        continue;
+                    }
+                    message.wake_grant = None;
+                    if message.delivering_notice {
+                        if let Some(token) = message.reservation.take() {
+                            reservations.push((message.owner.clone(), token));
+                        }
+                        message.delivering_notice = false;
+                    }
+                    if thread_removed
+                        && (message.status.is_pending() || waiting.contains(&message.id))
+                    {
+                        message.finish(QueueStatus::Cancelled, None);
+                        if let Some(reservation) = message.reservation.take() {
+                            reservations.push((message.thread_id.clone(), reservation));
+                        }
+                    }
+                }
+            }
+            reservations
+        })
+    }
+
+    pub(crate) fn forget_conversations(&self, ids: &HashSet<String>) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.lock().unwrap();
+        let has_changes = {
+            let snapshot = &state.snapshot;
+            ids.iter().any(|id| {
+                snapshot.threads.contains_key(id)
+                    || snapshot.child_admissions.contains_key(id)
+                    || snapshot.triage.contains_key(id)
+            }) || snapshot
+                .child_admissions
+                .values()
+                .any(|admission| ids.contains(&admission.owner))
+                || snapshot
+                    .transfers
+                    .iter()
+                    .any(|t| ids.contains(&t.source) || ids.contains(&t.target))
+                || snapshot.batches.iter().any(|b| ids.contains(&b.owner))
+                || snapshot.threads.values().any(|q| {
+                    q.messages.iter().any(|m| {
+                        ids.contains(&m.owner) && (m.wake_grant.is_some() || m.delivering_notice)
+                    })
+                })
+        };
+        if !has_changes {
+            return Ok(());
+        }
+        self.commit(&mut state, |snapshot| {
+            snapshot.threads.retain(|id, _| !ids.contains(id));
+            snapshot
+                .child_admissions
+                .retain(|child, admission| !ids.contains(child) && !ids.contains(&admission.owner));
+            snapshot
+                .transfers
+                .retain(|t| !ids.contains(&t.source) && !ids.contains(&t.target));
+            snapshot.batches.retain(|b| !ids.contains(&b.owner));
+            snapshot.triage.retain(|id, _| !ids.contains(id));
+            for message in snapshot
+                .threads
+                .values_mut()
+                .flat_map(|q| &mut q.messages)
+                .filter(|m| ids.contains(&m.owner))
+            {
+                message.wake_grant = None;
+                message.delivering_notice = false;
+                message.reservation = None;
+            }
+        })
     }
 
     pub(super) fn delegation_projection(
@@ -1848,7 +2014,7 @@ impl OrchestrationQueue {
         // The stable notice id closes the crash window between saving the parent
         // turn and acknowledging the child. A restarted app sees the saved notice.
         let mut recovered = None;
-        let result = send_automation_message_when_idle(app,parent,|reservation| {
+        let result = match send_automation_message_when_idle(app,parent,|reservation| {
             let target = super::storage::load_conversation(app,parent)?;
             if target.messages.iter().any(|m| m.id == wake_id) {
                 let reply = serde_json::json!({"conversation":target});
@@ -1866,8 +2032,27 @@ impl OrchestrationQueue {
                 prompt=parent_task.inputs.prompt(prompt);
             }
             Ok(Some((wake_id.clone(),prompt)))
-        }, &|_,target| check(target)).await?;
+        }, &|_,target| check(target)).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = self.abort_notice(parent, id);
+                return Err(error);
+            }
+        };
         self.settle_notice(parent, id, result.map(|(_, outcome)| outcome).or(recovered))
+    }
+
+    fn abort_notice(&self, owner: &str, id: &str) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let (thread, index) = state.snapshot.message_location(owner, id)?;
+        if !state.snapshot.threads[&thread].messages[index].delivering_notice {
+            return Ok(());
+        }
+        self.commit(&mut state, |snapshot| {
+            let child = &mut snapshot.threads.get_mut(&thread).unwrap().messages[index];
+            child.delivering_notice = false;
+            child.reservation = None;
+        })
     }
 
     fn begin_notice(&self, owner: &str, id: &str, reservation: &str) -> Result<bool, String> {
@@ -3222,5 +3407,199 @@ mod tests {
         assert!(queue
             .register_scoped_thread("parent", "scoped-child", "different-scope", None)
             .is_err());
+    }
+
+    #[test]
+    fn delegated_descendants_orders_deepest_first_and_skips_independent_and_voice_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+
+        // Delegated tree: parent -> child -> grandchild, plus an in-flight admission.
+        let child = queue
+            .admit_child(
+                "parent",
+                "scope",
+                None,
+                Some(ChildTask {
+                    text: "child work".into(),
+                    request_id: Some("delegate:child".into()),
+                    options: "{}".into(),
+                    wake_grant: Some("grant".into()),
+                    inputs: DeliveryInputs::default(),
+                    dispatch: None,
+                }),
+            )
+            .unwrap();
+        queue.publish_child(&child, None, None).unwrap();
+
+        let grandchild = queue
+            .admit_child(
+                &child.id,
+                "scope",
+                None,
+                Some(ChildTask {
+                    text: "grandchild work".into(),
+                    request_id: Some("delegate:grandchild".into()),
+                    options: "{}".into(),
+                    wake_grant: Some("grant".into()),
+                    inputs: DeliveryInputs::default(),
+                    dispatch: None,
+                }),
+            )
+            .unwrap();
+        queue.publish_child(&grandchild, None, None).unwrap();
+
+        let admitted = queue
+            .admit_child(
+                "parent",
+                "scope",
+                None,
+                Some(ChildTask {
+                    text: "in-flight child".into(),
+                    request_id: Some("delegate:admitted".into()),
+                    options: "{}".into(),
+                    wake_grant: None,
+                    inputs: DeliveryInputs::default(),
+                    dispatch: None,
+                }),
+            )
+            .unwrap();
+
+        // Independently launched (non-delegation) and voice-owned threads must be excluded.
+        queue.register_thread("parent", "launched").unwrap();
+        queue
+            .save_enqueued("parent", "launched", "manual follow-up", None)
+            .unwrap();
+        let voice = queue
+            .admit_child(
+                VOICE_OWNER,
+                "",
+                None,
+                Some(ChildTask {
+                    text: "voice work".into(),
+                    request_id: Some("delegate:voice".into()),
+                    options: "{}".into(),
+                    wake_grant: None,
+                    inputs: DeliveryInputs::default(),
+                    dispatch: None,
+                }),
+            )
+            .unwrap();
+        queue.publish_child(&voice, None, None).unwrap();
+
+        let descendants = queue.delegated_descendants(&["parent".into()]);
+        assert_eq!(descendants.len(), 3);
+        assert_eq!(descendants[0], grandchild.id);
+        assert!(descendants[1..].contains(&child.id));
+        assert!(descendants[1..].contains(&admitted.id));
+        assert!(!descendants.contains(&"launched".to_string()));
+        assert!(!descendants.contains(&voice.id));
+
+        // Providing both parent and child as roots omits roots without duplicating grandchild.
+        let combined = queue.delegated_descendants(&["parent".into(), child.id.clone()]);
+        assert_eq!(combined.len(), 2);
+        assert!(combined.contains(&grandchild.id));
+        assert!(combined.contains(&admitted.id));
+    }
+
+    #[test]
+    fn deletion_prepare_and_forget_cancel_pending_work_and_clean_queue_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+
+        let child = queue
+            .admit_child(
+                "parent",
+                "scope",
+                None,
+                Some(ChildTask {
+                    text: "child work".into(),
+                    request_id: Some("delegate:child".into()),
+                    options: "{}".into(),
+                    wake_grant: Some("grant".into()),
+                    inputs: DeliveryInputs::default(),
+                    dispatch: None,
+                }),
+            )
+            .unwrap();
+        let child_msg = queue.publish_child(&child, None, None).unwrap().unwrap();
+        assert_eq!(
+            queue
+                .claim_for_reservation(&child.id, Some(&child_msg.id), Ok(()), Some("res-child"))
+                .unwrap(),
+            Some((child_msg.id.clone(), "child work".into()))
+        );
+
+        let admitted = queue
+            .admit_child(
+                "parent",
+                "scope",
+                None,
+                Some(ChildTask {
+                    text: "pending admission".into(),
+                    request_id: Some("delegate:admitted".into()),
+                    options: "{}".into(),
+                    wake_grant: None,
+                    inputs: DeliveryInputs::default(),
+                    dispatch: None,
+                }),
+            )
+            .unwrap();
+
+        // Independent thread where parent queued a message; deleting parent must not cancel it.
+        queue.register_thread("parent", "launched").unwrap();
+        let launched_msg = queue
+            .save_enqueued("parent", "launched", "keep running", None)
+            .unwrap();
+
+        queue
+            .store_transfer(ContextTransfer {
+                id: "xfer-1".into(),
+                source: "parent".into(),
+                target: child.id.clone(),
+                message_id: "m1".into(),
+                text: "ctx".into(),
+                target_scope: "scope".into(),
+                delivered_to: None,
+            })
+            .unwrap();
+        queue.update_triage("parent", |t| t.unread = true).unwrap();
+        queue.update_triage(&child.id, |t| t.unread = true).unwrap();
+        queue
+            .batch_item("parent", "batch-1", "digest", 1, 0)
+            .unwrap();
+
+        let ids = HashSet::from(["parent".into(), child.id.clone(), admitted.id.clone()]);
+        let reservations = queue.cancel_conversations_for_deletion(&ids).unwrap();
+        assert_eq!(reservations, vec![(child.id.clone(), "res-child".into())]);
+        assert_eq!(
+            queue.get("parent", &child_msg.id).unwrap().status,
+            QueueStatus::Cancelled
+        );
+        // Thread ownership remains intact until files are actually deleted.
+        assert_eq!(
+            queue.delegation_owners().get(&child.id).map(String::as_str),
+            Some("parent")
+        );
+        // Unrelated launched thread stays queued.
+        assert_eq!(
+            queue.get("parent", &launched_msg.id).unwrap().status,
+            QueueStatus::Queued
+        );
+
+        queue.forget_conversations(&ids).unwrap();
+        drop(queue);
+
+        let reopened = OrchestrationQueue::load(dir.path()).unwrap();
+        assert!(!reopened.contains_thread(&child.id));
+        assert!(reopened.delegation_owners().is_empty());
+        assert!(reopened.transfers("parent").is_empty());
+        assert!(!reopened.has_triage("parent"));
+        assert!(!reopened.has_triage(&child.id));
+        assert!(reopened.contains_thread("launched"));
+        assert_eq!(
+            reopened.get("parent", &launched_msg.id).unwrap().status,
+            QueueStatus::Queued
+        );
     }
 }

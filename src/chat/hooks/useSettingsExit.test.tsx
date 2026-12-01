@@ -1,6 +1,6 @@
 import { act, renderHook } from '@testing-library/react'
 import { useState } from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { Settings, SettingsSnapshot } from '../../api/tauri'
 import { SettingsEditorController } from '../../settings/SettingsEditorController'
 import { useSettingsExit } from './useSettingsExit'
@@ -27,27 +27,11 @@ function setup(initialView: View = 'settings') {
   return { ...rendered, currentConversationIdRef, settingsRef, syncConversationRoute, onReturnedToConversation }
 }
 
-beforeEach(() => {
-  vi.useFakeTimers()
-})
-
-afterEach(() => {
-  vi.useRealTimers()
-})
-
 describe('useSettingsExit', () => {
-  it('plays the 220ms exit, then returns to conversation and flushes the pending action', () => {
+  it('returns to conversation immediately on closeSettings and marks settings for release', () => {
     const { result, onReturnedToConversation, syncConversationRoute, currentConversationIdRef } = setup()
     act(() => { result.current.exit.closeSettings() })
-    expect(result.current.exit.settingsExiting).toBe(true)
-    expect(result.current.chatView).toBe('settings')
-    expect(onReturnedToConversation).not.toHaveBeenCalled()
-
-    act(() => { vi.advanceTimersByTime(219) })
-    expect(result.current.exit.settingsExiting).toBe(true)
-
-    act(() => { vi.advanceTimersByTime(1) })
-    expect(result.current.exit.settingsExiting).toBe(false)
+    expect(result.current.exit.releaseSettings).toBe(true)
     expect(result.current.chatView).toBe('conversation')
     expect(syncConversationRoute.mock.calls).toEqual([['c1']])
     expect(onReturnedToConversation).toHaveBeenCalledOnce()
@@ -70,7 +54,6 @@ describe('useSettingsExit', () => {
     expect(settingsRef.current.requestClose).toHaveBeenCalledTimes(1)
 
     act(() => { result.current.exit.closeSettings() })
-    act(() => { vi.advanceTimersByTime(220) })
     expect(syncConversationRoute.mock.calls).toEqual([['target']])
     expect(action).toHaveBeenCalledOnce()
     expect(onReturnedToConversation).toHaveBeenCalledOnce()
@@ -107,9 +90,8 @@ describe('useSettingsExit', () => {
     const { result, syncConversationRoute, currentConversationIdRef } = setup()
     const action = vi.fn(() => expect(syncConversationRoute.mock.calls).toEqual([['c2']]))
     act(() => { result.current.exit.runAfterLeavingSettings(action) })
-    act(() => { result.current.exit.closeSettings() })
     currentConversationIdRef.current = 'c2'
-    act(() => { vi.advanceTimersByTime(220) })
+    act(() => { result.current.exit.closeSettings() })
     expect(action).toHaveBeenCalledOnce()
   })
 
@@ -119,69 +101,51 @@ describe('useSettingsExit', () => {
       result.current.exit.runAfterLeavingSettings(() => result.current.setChatView('mcp'))
       result.current.exit.closeSettings()
     })
-    act(() => { vi.advanceTimersByTime(220) })
     expect(result.current.chatView).toBe('mcp')
     expect(onReturnedToConversation).not.toHaveBeenCalled()
     act(() => { result.current.setChatView('conversation') })
     expect(onReturnedToConversation).toHaveBeenCalledOnce()
   })
 
-  it('coalesces repeated close callbacks and executes only the latest queued action', () => {
+  it('replaces an earlier queued action before close completes', () => {
     const { result, onReturnedToConversation } = setup()
     const first = vi.fn()
     const latest = vi.fn()
     act(() => {
       result.current.exit.runAfterLeavingSettings(first)
-      result.current.exit.closeSettings()
-    })
-    act(() => { vi.advanceTimersByTime(100) })
-    act(() => {
       result.current.exit.runAfterLeavingSettings(latest)
       result.current.exit.closeSettings()
     })
-    act(() => { vi.advanceTimersByTime(120) })
-    expect(latest).toHaveBeenCalledOnce()
-    act(() => { vi.advanceTimersByTime(220) })
     expect(first).not.toHaveBeenCalled()
     expect(latest).toHaveBeenCalledOnce()
     expect(onReturnedToConversation).toHaveBeenCalledOnce()
   })
 
-  it('cancels the old exit when another view takes over, including a keep-alive reopen', () => {
+  it('clears queued action when another view takes over externally, including a keep-alive reopen', () => {
     const { result, syncConversationRoute } = setup()
     const staleAction = vi.fn()
-    act(() => {
-      result.current.exit.runAfterLeavingSettings(staleAction)
-      result.current.exit.closeSettings()
-    })
+    act(() => { result.current.exit.runAfterLeavingSettings(staleAction) })
     act(() => { result.current.setChatView('notes') })
-    expect(result.current.exit.settingsExiting).toBe(false)
+    expect(result.current.exit.releaseSettings).toBe(false)
     act(() => { result.current.setChatView('settings') })
-    act(() => { vi.advanceTimersByTime(220) })
-    expect(result.current.chatView).toBe('settings')
     expect(staleAction).not.toHaveBeenCalled()
     expect(syncConversationRoute).not.toHaveBeenCalled()
     act(() => { result.current.exit.closeSettings() })
-    act(() => { vi.advanceTimersByTime(220) })
     expect(result.current.chatView).toBe('conversation')
     expect(staleAction).not.toHaveBeenCalled()
   })
 
-  it('cancels pending navigation when the host unmounts', () => {
+  it('clears pending navigation when the host unmounts', () => {
     const { result, unmount, syncConversationRoute, onReturnedToConversation } = setup()
     const action = vi.fn()
-    act(() => {
-      result.current.exit.runAfterLeavingSettings(action)
-      result.current.exit.closeSettings()
-    })
+    act(() => { result.current.exit.runAfterLeavingSettings(action) })
     unmount()
-    act(() => { vi.advanceTimersByTime(220) })
     expect(action).not.toHaveBeenCalled()
     expect(syncConversationRoute).not.toHaveBeenCalled()
     expect(onReturnedToConversation).not.toHaveBeenCalled()
   })
 
-  it('keeps navigation queued on save failure and leaves only after the retry commits', async () => {
+  it('keeps navigation queued on save failure and leaves immediately once the retry commits', async () => {
     const initial: SettingsSnapshot = {
       settings: { theme: 'light', providers: [], chatTools: { servers: [] } } as unknown as Settings,
       version: { epoch: 'test', revision: 1 },
@@ -210,22 +174,18 @@ describe('useSettingsExit', () => {
         result.current.exit.runAfterLeavingSettings(action)
         await closing
       })
-      act(() => { vi.advanceTimersByTime(500) })
       expect(result.current.chatView).toBe('settings')
-      expect(result.current.exit.settingsExiting).toBe(false)
+      expect(result.current.exit.releaseSettings).toBe(false)
       expect(controller.snapshot.saveError).toContain('disk unavailable')
       expect(action).not.toHaveBeenCalled()
 
       act(() => { result.current.exit.runAfterLeavingSettings(action) })
-      expect(result.current.exit.settingsExiting).toBe(false)
       await act(async () => {
         commit({ settings: { ...initial.settings, theme: 'dark' }, version: { epoch: 'test', revision: 2 } })
         await closing
       })
       expect(controller.snapshot.hasUnsavedChanges).toBe(false)
-      expect(result.current.exit.settingsExiting).toBe(true)
-      expect(action).not.toHaveBeenCalled()
-      act(() => { vi.advanceTimersByTime(220) })
+      expect(result.current.exit.releaseSettings).toBe(true)
       expect(result.current.chatView).toBe('conversation')
       expect(action).toHaveBeenCalledOnce()
       expect(onReturnedToConversation).toHaveBeenCalledOnce()

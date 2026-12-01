@@ -217,6 +217,7 @@ pub(super) fn build_assistant_message(
 
     ChatMessage {
         turn_model: None,
+        turn_diff: None,
         irc_message: None,
         id: message_id,
         role: "assistant".to_string(),
@@ -298,6 +299,7 @@ pub(crate) async fn push_assistant_message(
     degraded: Option<crate::chat::recovery_policy::DegradedAnswer>,
     history_attempt: Option<&crate::external_agents::session::HistoryAttempt>,
     history_commit: Option<ReplyHistoryCommit>,
+    turn_diff: Option<crate::chat::turn_diff::TurnDiffSummary>,
 ) -> Result<(), String> {
     let mut message = build_assistant_message(
         message_id,
@@ -320,6 +322,7 @@ pub(crate) async fn push_assistant_message(
     message.provider_id = Some(conversation.provider_id.clone());
     message.model = Some(conversation.model.clone());
     message.degraded = degraded;
+    message.turn_diff = turn_diff;
     if let Some(live) = state
         .chat_runtime()
         .context_measurement(&conversation.id)
@@ -563,6 +566,7 @@ pub(super) fn build_partial_assistant_snapshot(
     );
     let draft = ChatMessage {
         turn_model: None,
+        turn_diff: None,
         irc_message: None,
         id: message_id.to_string(),
         role: "assistant".to_string(),

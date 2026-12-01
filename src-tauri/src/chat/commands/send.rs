@@ -1128,6 +1128,7 @@ async fn send_reserved(
     // 创建用户消息
     let user_message = ChatMessage {
         turn_model: None,
+        turn_diff: None,
         irc_message: None,
         id: user_message_id,
         role: "user".to_string(),

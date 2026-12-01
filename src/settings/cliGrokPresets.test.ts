@@ -1,12 +1,21 @@
 import { describe, expect, it } from 'vitest'
 import {
+  DEFAULT_GROK_FIELDS,
   buildGrokConfigToml,
+  initialGrokToml,
   parseGrokConfigToml,
   setGrokStructuredFields,
   validateGrokConfigToml,
 } from './cliGrokPresets'
 
 describe('cliGrokPresets', () => {
+  it('defaults new Grok configs to grok-4.7', () => {
+    expect(DEFAULT_GROK_FIELDS.model).toBe('grok-4.7')
+    const toml = initialGrokToml()
+    expect(toml).toContain('default = "grok-4.7"')
+    expect(toml).toContain('[model."grok-4.7"]')
+  })
+
   it('builds a minimal config.toml with model routing', () => {
     const toml = buildGrokConfigToml({
       baseUrl: 'https://relay.example/v1',

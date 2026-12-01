@@ -40,6 +40,7 @@ pub(super) async fn batch(
             "agent",
             "provider_id",
             "model",
+            "reasoning",
             "project_id",
             "workspace_strategy",
         ] {
@@ -600,9 +601,16 @@ pub(super) struct Configure {
     thread_id: Option<String>,
     model: Option<String>,
     provider_id: Option<String>,
+    reasoning: Option<String>,
 }
 
-pub(super) async fn model_catalog(
+pub(super) struct RuntimeSelection {
+    pub(super) provider_id: String,
+    pub(super) model: Option<String>,
+    pub(super) reasoning: Option<String>,
+}
+
+pub(in crate::chat) async fn model_catalog(
     app: &AppHandle,
     agent: &str,
     thread: Option<String>,
@@ -619,15 +627,137 @@ pub(super) async fn model_catalog(
     .await
 }
 
-/// Resolve explicit choices against the same configured model catalog as the chat picker.
-pub(super) async fn select_model(
+pub(in crate::chat) fn catalog_reasoning_choices(
+    catalog: &Value,
+    model: Option<&str>,
+) -> Vec<String> {
+    let extract = |items: &Value| -> Vec<String> {
+        items
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("default"))
+            .map(str::to_owned)
+            .collect()
+    };
+    if let Some(model) = model.filter(|m| !m.is_empty() && *m != "default") {
+        if let Some(per_model) = catalog
+            .get("reasoningByModel")
+            .and_then(Value::as_object)
+            .and_then(|map| map.get(model))
+        {
+            return extract(per_model);
+        }
+    }
+    extract(&catalog["reasoningOptions"])
+}
+
+pub(in crate::chat) fn builtin_reasoning_choices(
+    provider: Option<&crate::settings::ModelProvider>,
+    model: &str,
+) -> Vec<String> {
+    let capabilities =
+        crate::chat::model_metadata::thinking_capabilities_for_model(provider, model);
+    if capabilities.off_mode == crate::chat::model_metadata::ThinkingOffMode::NotApplicable {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if capabilities.off_mode != crate::chat::model_metadata::ThinkingOffMode::Unsupported {
+        out.push("off".to_owned());
+    }
+    out.extend(capabilities.levels);
+    out
+}
+
+pub(in crate::chat) fn finalize_external_reasoning(
+    agent_id: &str,
+    effective_model: Option<&str>,
+    requested: Option<&str>,
+    resolved: Option<String>,
+) -> Result<Option<String>, String> {
+    if agent_id != "antigravity" {
+        return Ok(resolved);
+    }
+    let Some(level) = resolved.as_deref() else {
+        return Ok(None);
+    };
+    if crate::external_agents::providers::antigravity::effective_reasoning(
+        effective_model,
+        Some(level),
+    )
+    .is_some()
+    {
+        return Ok(resolved);
+    }
+    let suffixed = effective_model
+        .and_then(|m| m.trim().rsplit_once('-').map(|(_, s)| s))
+        .unwrap_or_default();
+    if requested.is_some() && !suffixed.eq_ignore_ascii_case(level) {
+        return Err(format!(
+            "Model '{}' already encodes reasoning level '{}'; select the matching model variant or omit reasoning",
+            effective_model.unwrap_or_default(),
+            suffixed
+        ));
+    }
+    Ok(None)
+}
+
+pub(in crate::chat) fn resolve_reasoning_choice(
+    requested: Option<&str>,
+    inherited: Option<&str>,
+    inherit_on_unset: bool,
+    choices: &[String],
+    target_label: &str,
+) -> Result<Option<String>, String> {
+    if let Some(raw) = requested {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err("Invalid reasoning level".into());
+        }
+        if trimmed.eq_ignore_ascii_case("default") {
+            return Ok(None);
+        }
+        if choices.is_empty() {
+            return Err(format!(
+                "Model '{target_label}' does not support reasoning levels"
+            ));
+        }
+        if let Some(matched) = choices
+            .iter()
+            .find(|choice| choice.eq_ignore_ascii_case(trimmed))
+        {
+            return Ok(Some(matched.clone()));
+        }
+        return Err(format!(
+            "Reasoning level '{trimmed}' is unavailable for '{target_label}'; supported: {} (or \"default\")",
+            choices.join(", ")
+        ));
+    }
+    if !inherit_on_unset {
+        return Ok(None);
+    }
+    Ok(inherited.and_then(|prev| {
+        choices
+            .iter()
+            .find(|choice| choice.eq_ignore_ascii_case(prev.trim()))
+            .cloned()
+    }))
+}
+
+/// Resolve explicit model and reasoning choices against the same catalog and capability
+/// snapshots as the chat picker.
+pub(super) async fn select_runtime_config(
     app: &AppHandle,
     thread: &Conversation,
     runtime: &AgentRuntimeConfig,
     provider: Option<&str>,
     model: Option<&str>,
-) -> Result<Option<(String, String)>, String> {
-    if provider.is_none() && model.is_none() {
+    reasoning: Option<&str>,
+    clear_reasoning_on_model_change: bool,
+) -> Result<Option<RuntimeSelection>, String> {
+    if provider.is_none() && model.is_none() && reasoning.is_none() {
         return Ok(None);
     }
     let model = model.map(str::trim);
@@ -651,7 +781,26 @@ pub(super) async fn select_model(
                 .or_else(|| p.enabled_models.first()),
         }
         .ok_or("Model is unavailable for the selected provider")?;
-        return Ok(Some((p.id.clone(), m.clone())));
+        let same_runtime = !thread.agent_runtime.is_external();
+        let same_target = same_runtime && p.id == thread.provider_id && m == &thread.model;
+        let inherit_on_unset = if clear_reasoning_on_model_change {
+            same_target
+        } else {
+            same_runtime
+        };
+        let choices = builtin_reasoning_choices(Some(p), m);
+        let resolved_reasoning = resolve_reasoning_choice(
+            reasoning,
+            thread.thinking_level.as_deref(),
+            inherit_on_unset,
+            &choices,
+            m,
+        )?;
+        return Ok(Some(RuntimeSelection {
+            provider_id: p.id.clone(),
+            model: Some(m.clone()),
+            reasoning: resolved_reasoning,
+        }));
     }
     use crate::external_agents::types::ProviderProfileStrategy::{Dsh, OpenCode, Pi};
     let id = runtime
@@ -659,58 +808,98 @@ pub(super) async fn select_model(
         .as_deref()
         .ok_or("Missing CLI agent")?;
     let def = registry::get_agent_def(id).ok_or("Unknown CLI agent")?;
-    let mut selected = model
-        .or(runtime.external_model.as_deref())
-        .map(str::to_owned);
-    // A shared CLI profile can only be changed per thread when the native model ID encodes it.
-    if let Some(provider) = provider.filter(|provider| *provider != id) {
-        let config = overrides::agent_config(id).unwrap_or_default();
-        let profile = config
-            .providers
-            .iter()
-            .filter(|p| !p.disabled)
-            .find(|p| p.id == provider || p.native_provider_id == provider);
-        if matches!(def.provider_profile, OpenCode | Pi | Dsh) {
-            let native = match profile {
-                Some(p) => crate::external_agents::provider_profile::resolve_native_provider_id(p)?,
-                None => provider.to_owned(), // The native CLI catalog also contains unmanaged profiles.
-            };
-            let sep = if matches!(def.provider_profile, Dsh) {
-                ':'
-            } else {
-                '/'
-            };
-            let bare = model
-                .or_else(|| {
-                    profile
-                        .map(|p| p.default_model.as_str())
-                        .filter(|m| !m.is_empty())
-                })
-                .or(selected.as_deref())
-                .ok_or("Choose a model for this native provider")?;
-            let prefix = format!("{native}{sep}");
-            selected = Some(if bare.starts_with(&prefix) {
-                bare.to_owned()
-            } else {
-                format!("{prefix}{bare}")
-            });
-        } else if !profile.is_some_and(|p| config.current_provider == p.id) {
-            return Err(
-                "This CLI supports only its current configured provider per conversation".into(),
-            );
-        }
-    }
-    let selected = selected.unwrap_or_else(|| "default".into());
     let catalog = model_catalog(app, id, Some(thread.id.clone())).await?;
-    if !catalog["models"].as_array().is_some_and(|rows| {
-        rows.iter()
-            .any(|m| m["id"].as_str() == Some(selected.as_str()))
-    }) && catalog["currentModel"].as_str() != Some(&selected)
-        && runtime.external_model.as_deref() != Some(&selected)
-    {
-        return Err("Model is unavailable for the selected CLI provider".into());
-    }
-    Ok(Some((id.to_owned(), selected)))
+    let model_out = if provider.is_some() || model.is_some() {
+        let mut selected = model
+            .or(runtime.external_model.as_deref())
+            .map(str::to_owned);
+        // A shared CLI profile can only be changed per thread when the native model ID encodes it.
+        if let Some(provider) = provider.filter(|provider| *provider != id) {
+            let config = overrides::agent_config(id).unwrap_or_default();
+            let profile = config
+                .providers
+                .iter()
+                .filter(|p| !p.disabled)
+                .find(|p| p.id == provider || p.native_provider_id == provider);
+            if matches!(def.provider_profile, OpenCode | Pi | Dsh) {
+                let native = match profile {
+                    Some(p) => {
+                        crate::external_agents::provider_profile::resolve_native_provider_id(p)?
+                    }
+                    None => provider.to_owned(), // The native CLI catalog also contains unmanaged profiles.
+                };
+                let sep = if matches!(def.provider_profile, Dsh) {
+                    ':'
+                } else {
+                    '/'
+                };
+                let bare = model
+                    .or_else(|| {
+                        profile
+                            .map(|p| p.default_model.as_str())
+                            .filter(|m| !m.is_empty())
+                    })
+                    .or(selected.as_deref())
+                    .ok_or("Choose a model for this native provider")?;
+                let prefix = format!("{native}{sep}");
+                selected = Some(if bare.starts_with(&prefix) {
+                    bare.to_owned()
+                } else {
+                    format!("{prefix}{bare}")
+                });
+            } else if !profile.is_some_and(|p| config.current_provider == p.id) {
+                return Err(
+                    "This CLI supports only its current configured provider per conversation"
+                        .into(),
+                );
+            }
+        }
+        let selected = selected.unwrap_or_else(|| "default".into());
+        if !catalog["models"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|m| m["id"].as_str() == Some(selected.as_str()))
+        }) && catalog["currentModel"].as_str() != Some(&selected)
+            && runtime.external_model.as_deref() != Some(&selected)
+        {
+            return Err("Model is unavailable for the selected CLI provider".into());
+        }
+        Some(selected)
+    } else {
+        runtime.external_model.clone()
+    };
+    let effective_model = model_out
+        .as_deref()
+        .filter(|m| !m.is_empty() && *m != "default")
+        .or_else(|| catalog["currentModel"].as_str());
+    let base_effective_model = thread
+        .agent_runtime
+        .external_model
+        .as_deref()
+        .filter(|m| !m.is_empty() && *m != "default")
+        .or_else(|| catalog["currentModel"].as_str());
+    let same_runtime = thread.agent_runtime.is_external()
+        && thread.agent_runtime.external_agent_id.as_deref() == Some(id);
+    let same_target = same_runtime && effective_model == base_effective_model;
+    let inherit_on_unset = if clear_reasoning_on_model_change {
+        same_target
+    } else {
+        same_runtime
+    };
+    let choices = catalog_reasoning_choices(&catalog, effective_model);
+    let resolved_reasoning = resolve_reasoning_choice(
+        reasoning,
+        thread.agent_runtime.external_reasoning.as_deref(),
+        inherit_on_unset,
+        &choices,
+        effective_model.unwrap_or(id),
+    )?;
+    let resolved_reasoning =
+        finalize_external_reasoning(id, effective_model, reasoning, resolved_reasoning)?;
+    Ok(Some(RuntimeSelection {
+        provider_id: id.to_owned(),
+        model: model_out,
+        reasoning: resolved_reasoning,
+    }))
 }
 
 pub(super) async fn configure(
@@ -721,17 +910,19 @@ pub(super) async fn configure(
     args: Configure,
 ) -> Result<Value, String> {
     let mut thread = target(app, queue, caller, source, args.thread_id.as_deref())?;
-    if let Some((provider, model)) = select_model(
+    if let Some(selection) = select_runtime_config(
         app,
         &thread,
         &thread.agent_runtime,
         args.provider_id.as_deref(),
         args.model.as_deref(),
+        args.reasoning.as_deref(),
+        false,
     )
     .await?
     {
         if thread.agent_runtime.is_external() {
-            // Only change the selected model in this conversation; the adapter's
+            // Only change the selected model/reasoning in this conversation; the adapter's
             // provider profile belongs to the user's global CLI settings.
             thread = repository(app)
                 .mutate(app, &thread.id, |current| {
@@ -741,16 +932,21 @@ pub(super) async fn configure(
                     {
                         return Err("The thread's runtime changed".into());
                     }
-                    crate::external_agents::context::reset_changed_external_meter(
-                        &mut current.context_state,
-                        current
-                            .agent_runtime
-                            .external_agent_id
-                            .as_deref()
-                            .unwrap_or_default(),
-                        &model,
-                    );
-                    current.agent_runtime.external_model = Some(model.to_owned());
+                    if let Some(model) = selection.model.as_deref() {
+                        if current.agent_runtime.external_model.as_deref() != Some(model) {
+                            crate::external_agents::context::reset_changed_external_meter(
+                                &mut current.context_state,
+                                current
+                                    .agent_runtime
+                                    .external_agent_id
+                                    .as_deref()
+                                    .unwrap_or_default(),
+                                model,
+                            );
+                        }
+                        current.agent_runtime.external_model = Some(model.to_owned());
+                    }
+                    current.agent_runtime.external_reasoning = selection.reasoning.clone();
                     Ok(())
                 })
                 .await
@@ -766,15 +962,15 @@ pub(super) async fn configure(
                 None,
                 None,
                 None,
-                Some(provider),
-                Some(model.into()),
+                Some(selection.provider_id),
+                selection.model,
                 None,
                 None,
                 None,
                 None,
                 None,
                 None,
-                None,
+                Some(selection.reasoning.unwrap_or_default()),
                 None,
                 None,
             )
@@ -782,9 +978,15 @@ pub(super) async fn configure(
             thread = load_conversation(app, &thread.id)?;
         }
     }
+    let reasoning = if thread.agent_runtime.is_external() {
+        thread.agent_runtime.external_reasoning.as_deref()
+    } else {
+        thread.thinking_level.as_deref()
+    };
     Ok(
         json!({"thread_id":thread.id,"provider_id":thread.provider_id,"runtime":thread.agent_runtime.external_agent_id.as_deref().unwrap_or("kivio"),
         "model":if thread.agent_runtime.is_external(){thread.agent_runtime.external_model.as_deref()}else{Some(thread.model.as_str())},
+        "reasoning":reasoning,
         "sandbox":thread.agent_runtime.external_sandbox,"mode":thread.agent_plan_state.mode}),
     )
 }
@@ -1040,4 +1242,180 @@ pub(super) async fn wait(
         .is_err();
     Ok(json!({"thread_id":thread.id,"timed_out":timed_out,
         "status": if timed_out {"running"} else if idle {"idle"} else {"ended"}}))
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_reasoning_choices_prefers_per_model_entries_including_empty_lists() {
+        let catalog = json!({
+            "reasoningOptions": [
+                {"id": "default", "label": "Default"},
+                {"id": "low", "label": "Low"},
+                {"id": "high", "label": "High"}
+            ],
+            "reasoningByModel": {
+                "grok-4.7": [
+                    {"id": "low"}, {"id": "medium"}, {"id": "high"}, {"id": "xhigh"}
+                ],
+                "grok-4.5": [
+                    {"id": "low"}, {"id": "medium"}, {"id": "high"}
+                ],
+                "opencode/no-effort": []
+            }
+        });
+        assert_eq!(
+            catalog_reasoning_choices(&catalog, Some("grok-4.7")),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            catalog_reasoning_choices(&catalog, Some("grok-4.5")),
+            vec!["low", "medium", "high"]
+        );
+        assert!(catalog_reasoning_choices(&catalog, Some("opencode/no-effort")).is_empty());
+        assert_eq!(
+            catalog_reasoning_choices(&catalog, Some("unknown-model")),
+            vec!["low", "high"]
+        );
+        assert_eq!(
+            catalog_reasoning_choices(&catalog, None),
+            vec!["low", "high"]
+        );
+    }
+
+    #[test]
+    fn resolve_reasoning_choice_handles_override_clear_inherit_and_validation() {
+        let choices: Vec<String> = ["low", "medium", "high"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // Explicit override normalizes case against catalog choices.
+        assert_eq!(
+            resolve_reasoning_choice(Some("HIGH"), Some("low"), true, &choices, "grok-4.5")
+                .unwrap(),
+            Some("high".to_owned())
+        );
+
+        // Explicit "default" clears inherited reasoning.
+        assert_eq!(
+            resolve_reasoning_choice(Some("default"), Some("high"), true, &choices, "grok-4.5")
+                .unwrap(),
+            None
+        );
+
+        // Unset keeps inherited reasoning only when same target and still supported.
+        assert_eq!(
+            resolve_reasoning_choice(None, Some("high"), true, &choices, "grok-4.5").unwrap(),
+            Some("high".to_owned())
+        );
+        assert_eq!(
+            resolve_reasoning_choice(None, Some("xhigh"), true, &choices, "grok-4.5").unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_reasoning_choice(None, Some("high"), false, &choices, "grok-4.5").unwrap(),
+            None
+        );
+
+        // Unsupported explicit reasoning reports allowed values.
+        let err =
+            resolve_reasoning_choice(Some("xhigh"), None, false, &choices, "grok-4.5").unwrap_err();
+        assert!(err.contains("low, medium, high"), "{err}");
+
+        // Models with no reasoning options reject explicit non-default levels.
+        let unsupported =
+            resolve_reasoning_choice(Some("high"), None, false, &[], "plain-model").unwrap_err();
+        assert!(unsupported.contains("does not support"), "{unsupported}");
+        assert_eq!(
+            resolve_reasoning_choice(Some("default"), Some("high"), true, &[], "plain-model")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn orchestration_tool_schemas_expose_reasoning_parameter() {
+        for tool in [Tool::Delegate, Tool::Launch, Tool::Configure] {
+            let def = tool.definition();
+            assert!(
+                def["inputSchema"]["properties"]["reasoning"].is_object(),
+                "{} must expose reasoning property",
+                tool.name()
+            );
+        }
+        let batch = Tool::CreateThreads.definition();
+        assert!(
+            batch["inputSchema"]["properties"]["threads"]["items"]["properties"]["reasoning"]
+                .is_object()
+        );
+    }
+
+    #[test]
+    fn antigravity_suffixed_model_rejects_conflicting_explicit_reasoning() {
+        let err = finalize_external_reasoning(
+            "antigravity",
+            Some("gemini-4-neon-low"),
+            Some("high"),
+            Some("high".into()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("already encodes reasoning level 'low'"),
+            "{err}"
+        );
+
+        assert_eq!(
+            finalize_external_reasoning(
+                "antigravity",
+                Some("gemini-4-neon-low"),
+                Some("low"),
+                Some("low".into()),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            finalize_external_reasoning(
+                "antigravity",
+                Some("gemini-4-neon"),
+                Some("high"),
+                Some("high".into()),
+            )
+            .unwrap(),
+            Some("high".into())
+        );
+    }
+
+    #[test]
+    fn delegation_receipt_includes_next_hint_only_when_pending_and_waking_parent() {
+        let make = |status: &str, wake: bool, delegated: bool| {
+            let entry: QueuedMessage = serde_json::from_value(json!({
+                "id": "msg_1",
+                "owner": "owner",
+                "thread_id": "child",
+                "text": "task",
+                "status": status,
+                "created_at": 1,
+                "updated_at": 1,
+                "delegated": delegated,
+                "wake_grant": wake.then_some("grant"),
+            }))
+            .unwrap();
+            receipt(entry).unwrap()
+        };
+
+        let waking = make("running", true, true);
+        assert_eq!(waking["next"], RUNNING_TASK_NEXT);
+        assert_eq!(waking["work_state"], "working");
+
+        let no_wake = make("running", false, true);
+        assert!(no_wake.get("next").is_none());
+
+        let finished = make("completed", true, true);
+        assert!(finished.get("next").is_none());
+        assert_eq!(finished["work_state"], "result_available");
+    }
 }

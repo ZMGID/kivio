@@ -24,8 +24,10 @@ async fn offline_replay_grok_subagent_finishes_in_the_launching_turns_card() {
         next_id: 7,
         model_config_id: None,
         reasoning_config_id: None,
+        reasoning_supports_default: false,
         current_model: None,
         current_reasoning: None,
+        default_reasoning: None,
         model_catalog: AcpModelCatalog::default(),
         terminals: None,
     };

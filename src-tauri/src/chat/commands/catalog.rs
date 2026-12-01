@@ -90,7 +90,21 @@ pub(crate) async fn chat_get_conversations(
             .as_ref()
             .map(|queue| queue.delegation_owners())
             .unwrap_or_default();
-        let parents = sidebar_delegated_parents(&conversations, &owners);
+        let active_ids: HashSet<&str> = conversations.iter().map(|c| c.id.as_str()).collect();
+        let missing_owners: HashSet<String> = owners
+            .values()
+            .filter(|owner| !active_ids.contains(owner.as_str()))
+            .cloned()
+            .collect();
+        let extra_ancestors = if missing_owners.is_empty() {
+            Vec::new()
+        } else {
+            crate::chat::repository::repository(&app)
+                .list_by_ids(&app, missing_owners)
+                .await
+                .map_err(crate::chat::repository::repository_error)?
+        };
+        let parents = sidebar_delegated_parents(&conversations, &extra_ancestors, &owners);
         conversations = conversations
             .into_iter()
             .filter(|item| !parents.contains_key(&item.id))
@@ -125,10 +139,12 @@ pub(crate) async fn chat_get_conversations(
 
 fn sidebar_delegated_parents(
     conversations: &[ConversationListItem],
+    extra_ancestors: &[ConversationListItem],
     owners: &BTreeMap<String, String>,
 ) -> BTreeMap<String, ConversationListItem> {
     let by_id: HashMap<_, _> = conversations
         .iter()
+        .chain(extra_ancestors.iter())
         .map(|conversation| (conversation.id.as_str(), conversation))
         .collect();
     owners
@@ -166,31 +182,62 @@ pub(crate) async fn chat_get_conversation_summaries(
 mod sidebar_tests {
     use super::*;
 
+    fn list_item(id: &str, archived: bool) -> ConversationListItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "title": id, "preview": "", "provider_id": "", "model": "",
+            "message_count": 0, "created_at": 0, "updated_at": 0, "archived": archived
+        }))
+        .unwrap()
+    }
+
     #[test]
-    fn sidebar_delegations_follow_the_visible_ancestor_and_keep_orphans() {
-        let conversations: Vec<ConversationListItem> = ["parent", "child", "grandchild", "orphan"]
-            .into_iter()
-            .map(|id| {
-                serde_json::from_value(serde_json::json!({
-                    "id": id, "title": id, "preview": "", "provider_id": "", "model": "",
-                    "message_count": 0, "created_at": 0, "updated_at": 0
-                }))
-                .unwrap()
-            })
-            .collect();
+    fn sidebar_delegations_follow_existing_ancestors_including_archived_and_keep_deleted_orphans() {
+        let active = vec![
+            list_item("parent", false),
+            list_item("child", false),
+            list_item("grandchild", false),
+            list_item("child-of-archived", false),
+            list_item("orphan", false),
+        ];
+        let extra = vec![list_item("archived-parent", true)];
         let owners = BTreeMap::from([
             ("child".into(), "parent".into()),
             ("grandchild".into(), "child".into()),
-            ("orphan".into(), "archived-parent".into()),
+            ("child-of-archived".into(), "archived-parent".into()),
+            ("orphan".into(), "deleted-parent".into()),
             ("archived-child".into(), "parent".into()),
         ]);
-        let parents = sidebar_delegated_parents(&conversations, &owners);
+        let parents = sidebar_delegated_parents(&active, &extra, &owners);
 
-        assert_eq!(parents.len(), 3);
+        assert_eq!(parents.len(), 4);
         assert_eq!(parents["child"].id, "parent");
         assert_eq!(parents["grandchild"].id, "parent");
+        assert_eq!(parents["child-of-archived"].id, "archived-parent");
         assert_eq!(parents["archived-child"].id, "parent");
         assert!(!parents.contains_key("orphan"));
+    }
+
+    #[test]
+    fn library_exclusion_hides_children_with_existing_parents_and_keeps_orphans() {
+        let existing_owners = vec![
+            list_item("parent", false),
+            list_item("archived-parent", true),
+            list_item("orphan-parent", false),
+        ];
+        let owners = BTreeMap::from([
+            ("child".into(), "parent".into()),
+            ("archived-child".into(), "archived-parent".into()),
+            ("orphan-parent".into(), "deleted-root".into()),
+            ("orphan-grandchild".into(), "orphan-parent".into()),
+        ]);
+        let excluded: HashSet<String> = sidebar_delegated_parents(&existing_owners, &[], &owners)
+            .into_keys()
+            .collect();
+
+        assert!(excluded.contains("child"));
+        assert!(excluded.contains("archived-child"));
+        assert!(excluded.contains("orphan-grandchild"));
+        assert!(!excluded.contains("orphan-parent"));
     }
 }
 
@@ -230,6 +277,25 @@ pub(crate) async fn chat_query_conversations(
     provider_id: Option<String>,
     runtime_kind: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let exclude_ids = if let Some(queue) =
+        app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+    {
+        let owners = queue.delegation_owners();
+        if owners.is_empty() {
+            HashSet::new()
+        } else {
+            let owner_ids: HashSet<String> = owners.values().cloned().collect();
+            let existing_owners = crate::chat::repository::repository(&app)
+                .list_by_ids(&app, owner_ids)
+                .await
+                .map_err(crate::chat::repository::repository_error)?;
+            sidebar_delegated_parents(&existing_owners, &[], &owners)
+                .into_keys()
+                .collect()
+        }
+    } else {
+        HashSet::new()
+    };
     let query = crate::chat::storage::ConversationLibraryQuery {
         offset: offset.unwrap_or(0),
         limit: limit.unwrap_or(80),
@@ -243,6 +309,7 @@ pub(crate) async fn chat_query_conversations(
         assistant_id,
         provider_id,
         runtime_kind,
+        exclude_ids,
     };
     let page = crate::chat::repository::repository(&app)
         .query_library(&app, query)
@@ -1001,6 +1068,7 @@ pub(crate) async fn chat_import_external_conversation(
         }
         conversation.messages.push(ChatMessage {
             turn_model: None,
+            turn_diff: None,
             irc_message: None,
             id: format!("msg_{}", Uuid::new_v4()),
             role: role.to_string(),

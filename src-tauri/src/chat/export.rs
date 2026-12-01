@@ -286,6 +286,7 @@ mod tests {
             messages: vec![
                 ChatMessage {
                     turn_model: None,
+                    turn_diff: None,
                     irc_message: None,
                     id: "user_1".to_string(),
                     role: "user".to_string(),
@@ -320,6 +321,7 @@ mod tests {
                 },
                 ChatMessage {
                     turn_model: None,
+                    turn_diff: None,
                     irc_message: None,
                     id: "assistant_1".to_string(),
                     role: "assistant".to_string(),
@@ -414,6 +416,7 @@ mod tests {
         let before = render_conversation_markdown(&conversation, "en");
         conversation.messages.push(ChatMessage {
             turn_model: None,
+            turn_diff: None,
             irc_message: None,
             id: "assistant_empty".to_string(),
             role: "assistant".to_string(),

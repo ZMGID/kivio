@@ -40,6 +40,8 @@ pub struct AcpModelsProbe {
     /// CLI 在 `configOptions` 里自报的推理档位选项（如 kimi 的 `thinking`：low/high/max）。
     /// 空 = 该 CLI 不暴露档位，前端退回 `def.reasoning_options` 静态表。
     pub reasoning_options: Vec<RuntimeModelOption>,
+    /// 按模型自报的推理档位（如 grok 的 `availableModels[]._meta.reasoningEfforts`）。
+    pub reasoning_by_model: HashMap<String, Vec<RuntimeModelOption>>,
 }
 
 /// Handshake timeouts (缺陷 4 / R3): Paseo uses 60s; desktop starts at 30s. `initialize` and
@@ -256,10 +258,23 @@ fn acp_initialize_params(mode: AcpClientMode) -> Value {
     })
 }
 
+fn format_rpc_error_message(error: &Value) -> Option<String> {
+    let message = error.get("message").and_then(Value::as_str)?;
+    let detail = error
+        .get("data")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty() && *detail != message);
+    Some(match detail {
+        Some(detail) => format!("{message}: {detail}"),
+        None => message.to_owned(),
+    })
+}
+
 fn rpc_error_message(value: &Value) -> Option<String> {
     let error = value.get("error")?;
-    if let Some(message) = error.get("message").and_then(|v| v.as_str()) {
-        return Some(message.to_string());
+    if let Some(message) = format_rpc_error_message(error) {
+        return Some(message);
     }
     error.get("code").map(|c| c.to_string())
 }
@@ -324,9 +339,8 @@ fn decode_acp_frame(line: &str) -> Result<AcpFrame, String> {
             let code = error
                 .get("code")
                 .filter(|code| code.is_i64() || code.is_u64());
-            let message = error.get("message").and_then(Value::as_str);
-            match (code, message) {
-                (Some(_), Some(message)) => Err(message.to_owned()),
+            match (code, format_rpc_error_message(&error)) {
+                (Some(_), Some(message)) => Err(message),
                 _ => return Err(invalid()),
             }
         }
@@ -620,6 +634,34 @@ fn is_boolean_toggle_efforts(options: &[RuntimeModelOption]) -> bool {
     })
 }
 
+fn standard_effort_rank(id: &str) -> Option<u8> {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(0),
+        "off" => Some(1),
+        "minimal" => Some(2),
+        "low" => Some(3),
+        "medium" => Some(4),
+        "high" => Some(5),
+        "xhigh" => Some(6),
+        "max" => Some(7),
+        "ultra" => Some(8),
+        "ultracode" => Some(9),
+        _ => None,
+    }
+}
+
+/// 滑杆从左到右表示思考强度由低到高。部分 ACP CLI（如 grok）按降序上报
+/// `[xhigh, high, medium, low]`；当所有档位都是标准档名时按升序排列，自定义档位保留原序。
+fn sort_acp_reasoning_options(options: &mut [RuntimeModelOption]) {
+    if options.len() > 1
+        && options
+            .iter()
+            .all(|option| standard_effort_rank(&option.id).is_some())
+    {
+        options.sort_by_key(|option| standard_effort_rank(&option.id).unwrap_or(u8::MAX));
+    }
+}
+
 fn extract_acp_reasoning(value: &Value) -> (Vec<RuntimeModelOption>, Option<String>) {
     let Some(config_options) = value.get("configOptions").and_then(|v| v.as_array()) else {
         return (Vec::new(), None);
@@ -687,6 +729,7 @@ fn extract_acp_reasoning(value: &Value) -> (Vec<RuntimeModelOption>, Option<Stri
         if is_boolean_toggle_efforts(&out) {
             continue;
         }
+        sort_acp_reasoning_options(&mut out);
         // 多档优先；同档数取先出现的。
         let take = match &best {
             None => true,
@@ -697,6 +740,71 @@ fn extract_acp_reasoning(value: &Value) -> (Vec<RuntimeModelOption>, Option<Stri
         }
     }
     best.unwrap_or((Vec::new(), None))
+}
+
+fn extract_acp_reasoning_by_model(
+    value: &Value,
+    target: &mut HashMap<String, Vec<RuntimeModelOption>>,
+) {
+    let available = value
+        .get("models")
+        .and_then(|m| m.get("availableModels"))
+        .or_else(|| value.get("availableModels"))
+        .and_then(Value::as_array);
+    let Some(available) = available else {
+        return;
+    };
+    for model in available {
+        let Some(model_id) = model
+            .get("modelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+        else {
+            continue;
+        };
+        let Some(efforts) = model
+            .get("_meta")
+            .and_then(|m| m.get("reasoningEfforts"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for effort in efforts {
+            let Some(id) = effort
+                .get("id")
+                .or_else(|| effort.get("value"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            let label = effort
+                .get("label")
+                .or_else(|| effort.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id);
+            out.push(RuntimeModelOption {
+                capabilities: None,
+                id: id.to_string(),
+                label: label.to_string(),
+                context_window_tokens: None,
+            });
+        }
+        if out.is_empty() || is_boolean_toggle_efforts(&out) {
+            continue;
+        }
+        sort_acp_reasoning_options(&mut out);
+        target.insert(model_id.to_string(), out);
+    }
 }
 
 fn extract_acp_current(value: &Value) -> (Option<String>, Option<String>) {
@@ -772,6 +880,7 @@ pub async fn detect_acp_models(
     let mut catalog = AcpModelCatalog::default();
     let mut current_reasoning: Option<String> = None;
     let mut reasoning_options: Vec<RuntimeModelOption> = Vec::new();
+    let mut reasoning_by_model: HashMap<String, Vec<RuntimeModelOption>> = HashMap::new();
     let deadline = Duration::from_secs(timeout_secs);
 
     write_rpc(
@@ -817,6 +926,7 @@ pub async fn detect_acp_models(
         if value.get("method").and_then(Value::as_str) == Some("_x.ai/models/update") {
             if let Some(models) = value.get("params") {
                 catalog.merge_available_models(models);
+                extract_acp_reasoning_by_model(models, &mut reasoning_by_model);
             }
             continue;
         }
@@ -825,6 +935,7 @@ pub async fn detect_acp_models(
                 if let Some(update) = update.as_object() {
                     catalog.merge(update);
                 }
+                extract_acp_reasoning_by_model(update, &mut reasoning_by_model);
                 let (_, cr) = extract_acp_current(update);
                 current_reasoning = current_reasoning.or(cr);
             }
@@ -863,6 +974,7 @@ pub async fn detect_acp_models(
             if let Some(result) = result.as_object() {
                 catalog.merge(result);
             }
+            extract_acp_reasoning_by_model(result, &mut reasoning_by_model);
             let (_, cr) = extract_acp_current(result);
             current_reasoning = current_reasoning.or(cr);
             // configOptions 里的推理档位（kimi 的 `thinking`）——与 models._meta 那条
@@ -884,6 +996,7 @@ pub async fn detect_acp_models(
         current_model,
         current_reasoning,
         reasoning_options,
+        reasoning_by_model,
     })
 }
 
@@ -1249,10 +1362,7 @@ fn acp_result_content(
     terminals: Option<&AcpTerminalHost>,
 ) -> Option<String> {
     if let Some(output) = update.get("rawOutput") {
-        if output["type"] == "MCP"
-            && output["server_name"] == crate::app_mcp::SERVER_NAME
-            && output["tool_name"] == "tool_call"
-        {
+        if output["type"] == "MCP" && output["server_name"] == crate::app_mcp::SERVER_NAME {
             if let Some(text) = output.pointer("/output/OkayOutput").and_then(Value::as_str) {
                 return Some(text.to_string());
             }
@@ -1375,6 +1485,19 @@ fn apply_acp_session_update_ex(
             };
             if emitted_tool_ids.insert(id.clone())
                 || update.get("rawInput").is_some_and(|input| !input.is_null())
+                || update.get("args").is_some_and(|input| !input.is_null())
+                || update
+                    .get("locations")
+                    .and_then(Value::as_array)
+                    .is_some_and(|locations| !locations.is_empty())
+                || update
+                    .get("_meta")
+                    .and_then(Value::as_object)
+                    .is_some_and(|meta| !meta.is_empty())
+                || update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .is_some_and(|title| !title.trim().is_empty())
                 || update
                     .get("rawOutput")
                     .and_then(|output| output.get("metadata"))
@@ -1641,6 +1764,107 @@ fn map_acp_plan_entries(raw: Option<&Value>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// ACP 工具调用载荷 → Kivio 对话 Todo 快照。
+///
+/// 部分 ACP CLI 不发标准 `sessionUpdate: "plan"`，而是走普通 `tool_call` / `tool_call_update`：
+/// - Antigravity：`name: "update_steps"`, `rawInput.steps`（`{ title, status: pending|in_progress|done|skipped|failed }`）
+/// - OpenCode：`title: "todowrite"`, `rawInput.todos` / `rawOutput.metadata.todos`（`{ id?, content, status }`）
+/// - Kimi / Hermes：`SetTodoList` / `TodoList` / `todo_list`，`rawInput.todos` / `rawInput.items`
+/// - Grok / 通用 ACP：`name`/`toolName`/`title` 为 `todo_write` / `TodoWrite`，`rawInput.todos`
+pub(crate) fn todo_state_from_acp_tool(
+    input: &Value,
+) -> Option<crate::chat::types::AgentTodoState> {
+    let tool_name = input
+        .get("name")
+        .or_else(|| input.get("toolName"))
+        .or_else(|| input.pointer("/_meta/x.ai/tool/name"))
+        .or_else(|| input.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase);
+    let args = input
+        .get("rawInput")
+        .filter(|value| !value.is_null())
+        .or_else(|| input.get("args"));
+
+    let (raw_items, id_prefix) = match tool_name.as_deref() {
+        Some("update_steps") => (
+            args.and_then(|value| value.get("steps"))
+                .and_then(Value::as_array)?,
+            "acp-step",
+        ),
+        Some(
+            "todowrite" | "todo_write" | "settodolist" | "set_todo_list" | "todolist" | "todo_list",
+        ) => (
+            input
+                .pointer("/rawOutput/metadata/todos")
+                .and_then(Value::as_array)
+                .or_else(|| {
+                    args.and_then(|value| value.get("todos").or_else(|| value.get("items")))
+                        .and_then(Value::as_array)
+                })?,
+            "acp-todo",
+        ),
+        _ => (
+            input
+                .pointer("/rawOutput/metadata/todos")
+                .and_then(Value::as_array)?,
+            "acp-todo",
+        ),
+    };
+
+    let mut items = Vec::with_capacity(raw_items.len());
+    let mut seen = HashSet::with_capacity(raw_items.len());
+    for (index, entry) in raw_items.iter().enumerate() {
+        let Some(text) = entry
+            .get("title")
+            .or_else(|| entry.get("content"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        let content = if text.is_empty() {
+            format!("Step {}", index + 1)
+        } else {
+            text.to_string()
+        };
+        let mut id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{id_prefix}-{}", index + 1));
+        let mut suffix = index + 1;
+        while !seen.insert(id.clone()) {
+            id = format!("{id_prefix}-{suffix}");
+            suffix += 1;
+        }
+        let status = match entry.get("status").and_then(Value::as_str) {
+            Some("in_progress") => crate::chat::types::AgentTodoStatus::InProgress,
+            Some("done" | "completed") => crate::chat::types::AgentTodoStatus::Completed,
+            Some("skipped" | "cancelled" | "canceled" | "failed") => {
+                crate::chat::types::AgentTodoStatus::Cancelled
+            }
+            _ => crate::chat::types::AgentTodoStatus::Pending,
+        };
+        items.push(crate::chat::types::AgentTodoItem {
+            id,
+            content,
+            status,
+            ..Default::default()
+        });
+    }
+    if items.is_empty() && !raw_items.is_empty() {
+        return None;
+    }
+    Some(crate::chat::types::AgentTodoState {
+        items,
+        updated_at: chrono::Local::now().timestamp(),
+    })
+}
+
 /// 把一条 ACP `session/update` 映射为事件并维护本轮去重与上下文状态。
 fn acp_apply_session_update(
     update: &serde_json::Map<String, Value>,
@@ -1818,13 +2042,20 @@ pub struct AcpSession {
     /// The `configOptions` id for the model selector, if this agent exposes one (used by
     /// `session/set_config_option`); `None` → fall back to `session/set_model`.
     model_config_id: Option<String>,
-    /// The `configOptions` id for reasoning/thinking level, if any. `None` (e.g. grok, whose
-    /// reasoning is a launch flag) → a reasoning change forces a reconnect instead.
+    /// The `configOptions` id for reasoning/thinking level, if any. `None` (launch-flag-only CLIs)
+    /// → a reasoning change forces a reconnect instead.
     reasoning_config_id: Option<String>,
+    /// Whether the advertised reasoning `configOption` lists `"default"` as a selectable value.
+    /// CLIs like Grok 1.0.92 and Antigravity only list concrete effort levels and reject
+    /// `value: "default"` with `-32602 Invalid params`.
+    reasoning_supports_default: bool,
     /// Normalized model/reasoning the live session currently reflects, for mid-turn change
     /// detection (N3). `None` = agent default.
     current_model: Option<String>,
     current_reasoning: Option<String>,
+    /// Reasoning level advertised by the CLI at handshake or model switch, before any
+    /// explicit override — used to restore CLI default when `"default"` is not offered.
+    default_reasoning: Option<String>,
     model_catalog: AcpModelCatalog,
     terminals: Option<AcpTerminalHost>,
 }
@@ -1866,7 +2097,28 @@ fn find_config_ids(result: &Value) -> (Option<String>, Option<String>) {
                     || category == "thought"
                     || category == "thought_level")
             {
-                reasoning_id = Some(id.to_string());
+                let choices: Vec<RuntimeModelOption> = option
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| {
+                        let value = entry
+                            .get("value")
+                            .or_else(|| entry.get("id"))
+                            .and_then(|v| v.as_str())?
+                            .trim();
+                        (!value.is_empty()).then(|| RuntimeModelOption {
+                            capabilities: None,
+                            id: value.to_string(),
+                            label: value.to_string(),
+                            context_window_tokens: None,
+                        })
+                    })
+                    .collect();
+                if !is_boolean_toggle_efforts(&choices) {
+                    reasoning_id = Some(id.to_string());
+                }
             }
         }
     }
@@ -1952,8 +2204,16 @@ fn mode_set_rpc(
     )))
 }
 
+fn acp_reasoning_state(value: &Value) -> (Option<String>, bool) {
+    let (options, current) = extract_acp_reasoning(value);
+    let supports_default = options
+        .iter()
+        .any(|option| option.id.eq_ignore_ascii_case("default"));
+    (normalize_opt(current.as_deref()), supports_default)
+}
+
 /// What a mid-turn reasoning change needs (N3): nothing, an in-session `set_config_option`, or a
-/// full relaunch (agents whose reasoning is a launch flag, e.g. grok).
+/// full relaunch (agents whose reasoning is a launch flag only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReasoningAction {
     NoChange,
@@ -1965,16 +2225,32 @@ fn reasoning_action(
     current: &Option<String>,
     desired: &Option<String>,
     config_id: &Option<String>,
+    supports_default: bool,
+    default_reasoning: &Option<String>,
 ) -> ReasoningAction {
     if current == desired {
         return ReasoningAction::NoChange;
     }
-    match config_id {
-        Some(cfg) => ReasoningAction::SetConfig {
+    match (config_id, desired) {
+        (Some(cfg), Some(value)) => ReasoningAction::SetConfig {
             config_id: cfg.clone(),
-            value: desired.clone().unwrap_or_else(|| "default".to_string()),
+            value: value.clone(),
         },
-        None => ReasoningAction::Reconnect,
+        (Some(cfg), None) if supports_default => ReasoningAction::SetConfig {
+            config_id: cfg.clone(),
+            value: "default".to_string(),
+        },
+        // When the CLI's selector has no "default" option (e.g. Grok 1.0.92, Antigravity),
+        // an unset override keeps the CLI's advertised default instead of sending "default";
+        // if the session was previously moved to an explicit level, switch back to that default.
+        (Some(cfg), None) => match default_reasoning {
+            Some(def) if current.as_deref() != Some(def.as_str()) => ReasoningAction::SetConfig {
+                config_id: cfg.clone(),
+                value: def.clone(),
+            },
+            _ => ReasoningAction::NoChange,
+        },
+        (None, _) => ReasoningAction::Reconnect,
     }
 }
 
@@ -2192,7 +2468,8 @@ impl AcpSession {
                 host.set_session_id(session_id.clone());
             }
             let (mut model_config_id, mut reasoning_config_id) = find_config_ids(&result);
-            let mut current_reasoning = normalize_opt(extract_acp_reasoning(&result).1.as_deref());
+            let (mut current_reasoning, mut reasoning_supports_default) =
+                acp_reasoning_state(&result);
 
             // Optional model selection (set_config_option / set_model), mirroring run_acp_session.
             let chosen_model = normalize_opt(model);
@@ -2214,8 +2491,8 @@ impl AcpSession {
                 .into_result()?;
                 if selected.get("configOptions").is_some() {
                     (model_config_id, reasoning_config_id) = find_config_ids(&selected);
-                    current_reasoning =
-                        normalize_opt(extract_acp_reasoning(&selected).1.as_deref());
+                    (current_reasoning, reasoning_supports_default) =
+                        acp_reasoning_state(&selected);
                 }
                 next_id += 1;
             }
@@ -2265,6 +2542,7 @@ impl AcpSession {
                 next_id,
                 model_config_id,
                 reasoning_config_id,
+                reasoning_supports_default,
                 chosen_model,
                 current_reasoning,
                 model_catalog,
@@ -2280,16 +2558,18 @@ impl AcpSession {
                 next_id,
                 model_config_id,
                 reasoning_config_id,
+                reasoning_supports_default,
                 current_model,
                 current_reasoning,
                 model_catalog,
             )) => {
                 // Config options report the applied level; launch-flag effort is already in argv.
-                // Antigravity's model selection also sets its thought level. Its
-                // selector has no "default" value to send for an unset override.
-                let current_reasoning = if antigravity && normalize_opt(reasoning).is_none() {
+                let default_reasoning = if reasoning_config_id.is_some() {
+                    current_reasoning.clone()
+                } else {
                     None
-                } else if reasoning_config_id.is_some() {
+                };
+                let current_reasoning = if reasoning_config_id.is_some() {
                     current_reasoning
                 } else {
                     normalize_opt(reasoning)
@@ -2315,8 +2595,10 @@ impl AcpSession {
                     stderr_tail,
                     model_config_id,
                     reasoning_config_id,
+                    reasoning_supports_default,
                     current_model,
                     current_reasoning,
+                    default_reasoning,
                     model_catalog,
                     terminals,
                 })
@@ -2388,8 +2670,9 @@ impl AcpSession {
                 .into_result()?;
                 if selected.get("configOptions").is_some() {
                     (self.model_config_id, self.reasoning_config_id) = find_config_ids(&selected);
-                    self.current_reasoning =
-                        normalize_opt(extract_acp_reasoning(&selected).1.as_deref());
+                    (self.current_reasoning, self.reasoning_supports_default) =
+                        acp_reasoning_state(&selected);
+                    self.default_reasoning = self.current_reasoning.clone();
                 }
             }
             self.current_model = desired_model;
@@ -2400,6 +2683,8 @@ impl AcpSession {
             &self.current_reasoning,
             &desired_reasoning,
             &self.reasoning_config_id,
+            self.reasoning_supports_default,
+            &self.default_reasoning,
         ) {
             ReasoningAction::NoChange => {}
             ReasoningAction::SetConfig { config_id, value } => {
@@ -2422,7 +2707,11 @@ impl AcpSession {
                 )
                 .await?
                 .into_result()?;
-                self.current_reasoning = desired_reasoning;
+                self.current_reasoning = if value.eq_ignore_ascii_case("default") {
+                    None
+                } else {
+                    Some(value)
+                };
             }
             // Reasoning is a launch flag (grok) — only a relaunch with new args applies it.
             ReasoningAction::Reconnect => return Err(NEEDS_RECONNECT.to_string()),
@@ -4934,6 +5223,187 @@ mod tests {
         assert!(state.items.is_empty());
     }
 
+    #[test]
+    fn antigravity_update_steps_tool_maps_to_todo_state() {
+        let frame = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_1",
+            "name": "update_steps",
+            "title": "Run update_steps",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": {
+                "steps": [
+                    {"title": " Inspect schema ", "status": "done"},
+                    {"title": "Wire ACP todo", "status": "in_progress"},
+                    {"title": "Old attempt", "status": "skipped"},
+                    {"title": "Broken branch", "status": "failed"},
+                    {"title": "  ", "status": "pending"},
+                    null
+                ]
+            }
+        });
+        let state = todo_state_from_acp_tool(&frame).expect("update_steps must map to todo state");
+        assert_eq!(state.items.len(), 5);
+        assert_eq!(state.items[0].id, "acp-step-1");
+        assert_eq!(state.items[0].content, "Inspect schema");
+        assert_eq!(
+            state.items[0].status,
+            crate::chat::types::AgentTodoStatus::Completed
+        );
+        assert_eq!(
+            state.items[1].status,
+            crate::chat::types::AgentTodoStatus::InProgress
+        );
+        assert_eq!(
+            state.items[2].status,
+            crate::chat::types::AgentTodoStatus::Cancelled
+        );
+        assert_eq!(
+            state.items[3].status,
+            crate::chat::types::AgentTodoStatus::Cancelled
+        );
+        assert_eq!(state.items[4].content, "Step 5");
+        assert_eq!(
+            state.items[4].status,
+            crate::chat::types::AgentTodoStatus::Pending
+        );
+
+        let via_args = json!({
+            "toolName": "update_steps",
+            "args": {"steps": [{"title": "Ship", "status": "completed"}]}
+        });
+        let mapped = todo_state_from_acp_tool(&via_args).expect("args fallback must work");
+        assert_eq!(mapped.items.len(), 1);
+        assert_eq!(
+            mapped.items[0].status,
+            crate::chat::types::AgentTodoStatus::Completed
+        );
+
+        let cleared = json!({"name": "update_steps", "rawInput": {"steps": []}});
+        assert!(todo_state_from_acp_tool(&cleared)
+            .expect("empty steps must clear todo state")
+            .items
+            .is_empty());
+
+        assert!(todo_state_from_acp_tool(&json!({
+            "name": "update_steps",
+            "rawInput": {"steps": [null]}
+        }))
+        .is_none());
+        assert!(todo_state_from_acp_tool(&json!({
+            "name": "run_command",
+            "rawInput": {"steps": [{"title": "Nope", "status": "pending"}]}
+        }))
+        .is_none());
+    }
+
+    #[test]
+    fn opencode_and_grok_acp_todo_tools_map_to_todo_state() {
+        // OpenCode `tool_call` carries `title: "todowrite"` + `rawInput.todos`, and its
+        // `tool_call_update` appends `rawOutput.metadata.todos` (authoritative final list).
+        let opencode = json!({
+            "sessionUpdate": "tool_call",
+            "title": "todowrite",
+            "kind": "other",
+            "rawInput": {
+                "todos": [
+                    {"id": "1", "content": "Stale input", "status": "pending"}
+                ]
+            },
+            "rawOutput": {
+                "metadata": {
+                    "todos": [
+                        {"id": "1", "content": "Inspect ACP", "status": "completed", "priority": "high"},
+                        {"id": "2", "content": "Wire todowrite", "status": "in_progress", "priority": "medium"},
+                        {"id": "3", "content": "Old step", "status": "cancelled", "priority": "low"}
+                    ]
+                }
+            }
+        });
+        let state = todo_state_from_acp_tool(&opencode).expect("opencode todowrite must map");
+        assert_eq!(state.items.len(), 3);
+        assert_eq!(state.items[0].id, "1");
+        assert_eq!(state.items[0].content, "Inspect ACP");
+        assert_eq!(
+            state.items[0].status,
+            crate::chat::types::AgentTodoStatus::Completed
+        );
+        assert_eq!(
+            state.items[1].status,
+            crate::chat::types::AgentTodoStatus::InProgress
+        );
+        assert_eq!(
+            state.items[2].status,
+            crate::chat::types::AgentTodoStatus::Cancelled
+        );
+
+        // OpenCode late `completed` frame where `title` was replaced by `"2 todos"`.
+        let opencode_late = json!({
+            "sessionUpdate": "tool_call_update",
+            "title": "2 todos",
+            "rawOutput": {
+                "metadata": {
+                    "todos": [
+                        {"content": "Verify", "status": "pending"}
+                    ]
+                }
+            }
+        });
+        let late = todo_state_from_acp_tool(&opencode_late).expect("metadata.todos must map");
+        assert_eq!(late.items[0].id, "acp-todo-1");
+        assert_eq!(late.items[0].content, "Verify");
+
+        // Grok / generic ACP `todo_write` / `TodoWrite` tool call.
+        let grok = json!({
+            "sessionUpdate": "tool_call",
+            "name": "todo_write",
+            "title": "TodoWrite",
+            "rawInput": {
+                "todos": [
+                    {"content": "Step one", "status": "completed"},
+                    {"content": "Step two", "status": "pending"}
+                ]
+            }
+        });
+        let grok_state = todo_state_from_acp_tool(&grok).expect("grok todo_write must map");
+        assert_eq!(grok_state.items.len(), 2);
+        assert_eq!(grok_state.items[0].content, "Step one");
+        assert_eq!(
+            grok_state.items[1].status,
+            crate::chat::types::AgentTodoStatus::Pending
+        );
+
+        // Kimi `SetTodoList` & Hermes `todo_list` (`todos` / `items`).
+        let kimi = json!({
+            "sessionUpdate": "tool_call",
+            "title": "SetTodoList",
+            "rawInput": {
+                "todos": [
+                    {"title": "Check Kimi tools", "status": "done"},
+                    {"title": "Verify UI", "status": "in_progress"}
+                ]
+            }
+        });
+        let kimi_state = todo_state_from_acp_tool(&kimi).expect("kimi SetTodoList must map");
+        assert_eq!(kimi_state.items.len(), 2);
+        assert_eq!(
+            kimi_state.items[0].status,
+            crate::chat::types::AgentTodoStatus::Completed
+        );
+
+        let hermes = json!({
+            "sessionUpdate": "tool_call",
+            "name": "todo_list",
+            "rawInput": {
+                "items": [{"content": "Inspect Hermes", "status": "pending"}]
+            }
+        });
+        let hermes_state = todo_state_from_acp_tool(&hermes).expect("hermes todo_list must map");
+        assert_eq!(hermes_state.items.len(), 1);
+        assert_eq!(hermes_state.items[0].content, "Inspect Hermes");
+    }
+
     /// grok 上游 503 时的静默重试必须变成一行可见状态。样本取自本机 grok 1.0.3
     /// `_x.ai/session_notification` 的原样 update。
     #[test]
@@ -5221,6 +5691,78 @@ mod tests {
         assert!(current.is_none(), "On 当前值也不该回填: {current:?}");
     }
 
+    /// Grok 1.0.92 按降序上报 reasoning_effort（xhigh → high → medium → low），
+    /// 并且 grok-4.7 / grok-4.5 各自支持不同档位。探测必须升序排列并按模型记录。
+    #[test]
+    fn grok_descending_efforts_are_sorted_ascending_and_mapped_per_model() {
+        let result = json!({
+            "models": {
+                "currentModelId": "grok-4.7",
+                "availableModels": [
+                    {
+                        "modelId": "grok-4.7",
+                        "name": "Grok 4.7",
+                        "_meta": {
+                            "reasoningEfforts": [
+                                { "id": "xhigh", "label": "Extra High", "default": false },
+                                { "id": "high", "label": "High", "default": true },
+                                { "id": "medium", "label": "Medium", "default": false },
+                                { "id": "low", "label": "Low", "default": false }
+                            ]
+                        }
+                    },
+                    {
+                        "modelId": "grok-4.5",
+                        "name": "Grok 4.5",
+                        "_meta": {
+                            "reasoningEfforts": [
+                                { "id": "high", "label": "High", "default": true },
+                                { "id": "medium", "label": "Medium", "default": false },
+                                { "id": "low", "label": "Low", "default": false }
+                            ]
+                        }
+                    }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "reasoning_effort",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "xhigh", "name": "Extra High" },
+                        { "value": "high", "name": "High" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "low", "name": "Low" }
+                    ]
+                }
+            ]
+        });
+        let (options, current) = extract_acp_reasoning(&result);
+        assert_eq!(
+            options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(current.as_deref(), Some("high"));
+
+        let mut by_model = HashMap::new();
+        extract_acp_reasoning_by_model(&result, &mut by_model);
+        assert_eq!(
+            by_model["grok-4.7"]
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            by_model["grok-4.5"]
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high"]
+        );
+    }
+
     #[test]
     fn reasoning_options_are_empty_when_the_cli_exposes_none() {
         // cursor/grok 那种只给 model+mode 的形态：不得凭空造出档位。
@@ -5438,27 +5980,53 @@ mod tests {
     }
 
     fn which_bin(name: &str) -> Option<std::path::PathBuf> {
-        let out = std::process::Command::new("which")
+        let out = std::process::Command::new(if cfg!(windows) { "where" } else { "which" })
             .arg(name)
             .output()
             .ok()?;
         if !out.status.success() {
             return None;
         }
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if p.is_empty() {
-            None
-        } else {
-            Some(std::path::PathBuf::from(p))
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let candidates: Vec<std::path::PathBuf> = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_file())
+            .collect();
+        if cfg!(windows) {
+            if let Some(exe) = candidates.iter().find(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            }) {
+                return Some(exe.clone());
+            }
         }
+        candidates.into_iter().next()
     }
 
     #[test]
     fn grok_kivio_dispatcher_returns_the_nested_mcp_output() {
         let text = r#"{"created":{"id":"fixture-saved","nextRunAt":"09:00"}}"#;
-        for (server, expected) in [("Kivio-server", text), ("calendar", "tool")] {
+        for (server, tool_name, expected) in [
+            ("Kivio-server", "tool_call", text),
+            (
+                "Kivio-server",
+                "html_render",
+                "Rendered page htmlrender-12345678-1234-4234-8234-123456789abc.",
+            ),
+            ("calendar", "tool_call", "tool"),
+            ("calendar", "html_render", "tool"),
+        ] {
+            let body = if tool_name == "html_render" {
+                "Rendered page htmlrender-12345678-1234-4234-8234-123456789abc."
+            } else {
+                text
+            };
             let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"completed",
-                "rawOutput":{"type":"MCP","tool_name":"tool_call","server_name":server,"output":{"OkayOutput":text}}});
+                "rawOutput":{"type":"MCP","tool_name":tool_name,"server_name":server,"output":{"OkayOutput":body}}});
             let mut events = Vec::new();
             apply_acp_session_update(
                 update.as_object().unwrap(),
@@ -5466,7 +6034,8 @@ mod tests {
                 &mut |event| events.push(event),
             );
             assert!(
-                matches!(events.last(), Some(UnifiedAgentEvent::ToolResult { content, is_error:false, .. }) if content == expected)
+                matches!(events.last(), Some(UnifiedAgentEvent::ToolResult { content, is_error:false, .. }) if content == expected),
+                "server={server} tool_name={tool_name} events={events:?}"
             );
         }
     }
@@ -6575,7 +7144,7 @@ mod tests {
         let cur = Some("high".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning".to_string())),
+            reasoning_action(&cur, &want, &Some("reasoning".to_string()), false, &None),
             ReasoningAction::NoChange
         );
     }
@@ -6585,7 +7154,13 @@ mod tests {
         let cur = Some("low".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning_effort".to_string())),
+            reasoning_action(
+                &cur,
+                &want,
+                &Some("reasoning_effort".to_string()),
+                false,
+                &None,
+            ),
             ReasoningAction::SetConfig {
                 config_id: "reasoning_effort".to_string(),
                 value: "high".to_string(),
@@ -6594,14 +7169,279 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_action_skips_default_when_selector_has_no_default_option() {
+        let cur = Some("high".to_string());
+        let want = None;
+        // Already at the CLI's advertised default -> no change.
+        assert_eq!(
+            reasoning_action(
+                &cur,
+                &want,
+                &Some("reasoning_effort".to_string()),
+                false,
+                &Some("high".to_string()),
+            ),
+            ReasoningAction::NoChange
+        );
+        // Previously switched away from the CLI's default -> restore the advertised default.
+        assert_eq!(
+            reasoning_action(
+                &Some("low".to_string()),
+                &want,
+                &Some("reasoning_effort".to_string()),
+                false,
+                &Some("high".to_string()),
+            ),
+            ReasoningAction::SetConfig {
+                config_id: "reasoning_effort".to_string(),
+                value: "high".to_string(),
+            }
+        );
+        // When default is unknown and selector has no "default" option -> keep current.
+        assert_eq!(
+            reasoning_action(
+                &cur,
+                &want,
+                &Some("reasoning_effort".to_string()),
+                false,
+                &None,
+            ),
+            ReasoningAction::NoChange
+        );
+        assert_eq!(
+            reasoning_action(&cur, &want, &Some("reasoning".to_string()), true, &None),
+            ReasoningAction::SetConfig {
+                config_id: "reasoning".to_string(),
+                value: "default".to_string(),
+            }
+        );
+    }
+
+    #[test]
     fn reasoning_action_reconnects_when_launch_flag_only() {
-        // grok: reasoning is a launch flag → no config id → change forces a reconnect.
+        // Launch-flag-only CLI → no config id → change forces a reconnect.
         let cur = Some("low".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &None),
+            reasoning_action(&cur, &want, &None, false, &None),
             ReasoningAction::Reconnect
         );
+    }
+
+    #[test]
+    fn acp_reasoning_state_detects_whether_default_value_is_offered() {
+        let grok = json!({
+            "configOptions": [{
+                "id": "reasoning_effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    { "value": "xhigh", "name": "Extra High" },
+                    { "value": "high", "name": "High" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "low", "name": "Low" }
+                ]
+            }]
+        });
+        assert_eq!(
+            acp_reasoning_state(&grok),
+            (Some("high".to_string()), false)
+        );
+
+        let with_default = json!({
+            "configOptions": [{
+                "id": "reasoning",
+                "category": "reasoning",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    { "value": "default", "name": "Default" },
+                    { "value": "low", "name": "Low" },
+                    { "value": "high", "name": "High" }
+                ]
+            }]
+        });
+        assert_eq!(
+            acp_reasoning_state(&with_default),
+            (Some("high".to_string()), true)
+        );
+    }
+
+    #[test]
+    fn decode_acp_frame_preserves_jsonrpc_error_data_string() {
+        let line = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Invalid params","data":"unknown reasoning_effort value"}}"#;
+        match decode_acp_frame(line).expect("valid error frame") {
+            AcpFrame::Response { id, result } => {
+                assert_eq!(id, json!(3));
+                assert_eq!(
+                    result.unwrap_err(),
+                    "Invalid params: unknown reasoning_effort value"
+                );
+            }
+            _ => panic!("expected response frame"),
+        }
+    }
+
+    /// Regression test for Grok CLI 1.0.92 delegated/default sessions (`reasoning: None`):
+    /// `session/new` advertises `configOptions` with `reasoning_effort` (`currentValue: "high"`,
+    /// concrete options only, no `"default"`). `run_turn` with `reasoning: None` must keep the
+    /// CLI default instead of sending `value: "default"` and failing with `-32602 Invalid params`.
+    #[tokio::test]
+    async fn acp_grok_unset_reasoning_does_not_send_invalid_default_config_option() {
+        let node = which_bin("node").expect("node must be available in test environment");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("mock-grok-acp.mjs");
+        let peer_script = r#"
+import readline from 'node:readline'
+
+const CONFIG_OPTIONS = [
+  {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    currentValue: 'grok-4.7',
+    options: [{ value: 'grok-4.7', name: 'Grok 4.7' }],
+  },
+  {
+    id: 'reasoning_effort',
+    name: 'Reasoning Effort',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: 'high',
+    options: [
+      { value: 'xhigh', name: 'Extra High' },
+      { value: 'high', name: 'High' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'low', name: 'Low' },
+    ],
+  },
+]
+
+function send(obj) {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n')
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const req = JSON.parse(line)
+  const rid = req.id
+  const method = req.method
+  const params = req.params ?? {}
+  if (method === 'initialize') {
+    send({ id: rid, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  } else if (method === 'session/new') {
+    send({ id: rid, result: { sessionId: 'grok-sess-1', configOptions: CONFIG_OPTIONS } })
+  } else if (method === 'session/set_config_option') {
+    if (params.configId === 'reasoning_effort') {
+      const val = params.value
+      if (!['xhigh', 'high', 'medium', 'low'].includes(val)) {
+        send({ id: rid, error: { code: -32602, message: 'Invalid params', data: 'unknown reasoning_effort value' } })
+        return
+      }
+      CONFIG_OPTIONS[1].currentValue = val
+    }
+    send({ id: rid, result: { configOptions: CONFIG_OPTIONS } })
+  } else if (method === 'session/prompt') {
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: 'grok-sess-1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } },
+      },
+    })
+    send({ id: rid, result: { stopReason: 'end_turn' } })
+  } else if (rid !== undefined && rid !== null) {
+    send({ id: rid, result: {} })
+  }
+})
+"#;
+        std::fs::write(&script_path, peer_script).expect("write mock ACP script");
+        let args = vec![script_path.to_string_lossy().into_owned()];
+        let mut session = AcpSession::connect(
+            "grok",
+            &node,
+            &args,
+            dir.path(),
+            Some("grok-4.7"),
+            None,
+            Some("full"),
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("connect mock grok ACP");
+
+        let (_tx, mut control) = mpsc::channel(4);
+        let mut approvals = None;
+
+        // Turn 1: delegated/default turn with reasoning=None must succeed without sending "default".
+        let (etx, mut erx) = mpsc::channel(16);
+        session
+            .run_turn(
+                "check world news",
+                Some("grok-4.7"),
+                None,
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect("turn with unset reasoning must not send invalid default");
+        drop(etx);
+        let mut reply = String::new();
+        while let Some(ev) = erx.recv().await {
+            if let UnifiedAgentEvent::TextDelta { delta } = ev {
+                reply.push_str(&delta);
+            }
+        }
+        assert_eq!(reply, "ok");
+
+        // Turn 2: explicit reasoning override still updates via session/set_config_option.
+        let (etx, _erx) = mpsc::channel(16);
+        session
+            .run_turn(
+                "switch to low",
+                Some("grok-4.7"),
+                Some("low"),
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect("explicit reasoning level must succeed");
+        assert_eq!(session.current_reasoning.as_deref(), Some("low"));
+
+        // Turn 3: clearing override back to None must also not send invalid "default".
+        let (etx, _erx) = mpsc::channel(16);
+        session
+            .run_turn(
+                "back to unset",
+                Some("grok-4.7"),
+                None,
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect("unsetting reasoning when default is unsupported must not fail");
+
+        session.close().await;
     }
 
     #[test]
@@ -6621,6 +7461,23 @@ mod tests {
     fn find_config_ids_none_when_absent() {
         let (model_id, reasoning_id) = find_config_ids(&json!({}));
         assert!(model_id.is_none());
+        assert!(reasoning_id.is_none());
+    }
+
+    #[test]
+    fn find_config_ids_skips_boolean_thinking_toggles() {
+        let result = json!({
+            "configOptions": [
+                { "id": "model", "options": [] },
+                {
+                    "id": "always_thinking",
+                    "category": "thought_level",
+                    "options": [{ "value": "on" }, { "value": "off" }]
+                }
+            ]
+        });
+        let (model_id, reasoning_id) = find_config_ids(&result);
+        assert_eq!(model_id.as_deref(), Some("model"));
         assert!(reasoning_id.is_none());
     }
 

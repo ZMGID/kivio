@@ -1,7 +1,7 @@
 import { parsedRecord, record, text } from '../api/subagents'
 import type { ToolCallRecord } from './types'
 
-const prefix = /^(?:Run |Running |Calling )?(?:mcp__|mcp_)?(?:kivio[-_]server|kivio)(?:__|[./_])([a-z0-9_]+)(?: \(MCP\))?$/i
+const prefix = /^(?:Run |Running |Calling )?(?:(?:mcp__|mcp_)?kivio[-_]server(?:__|[./_])|(?:mcp__|mcp_)?kivio(?:__|[./]))([a-z0-9_]+)(?: \(MCP\))?$/i
 const isKivioServer = (value: unknown) => typeof value === 'string' && /^(kivio[-_]server|kivio)$/i.test(value)
 const geminiDispatcherId = /^mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_\d+_\d+$/
 
@@ -33,8 +33,9 @@ function codeModeSchedule(structured: Record<string, unknown>): Invocation | nul
 export function kivioMcpInvocation(tool: ToolCallRecord): Invocation | null {
   const rawName = tool.tool_name || tool.toolName || tool.name || ''
   const structured = record(tool.structured_content ?? tool.structuredContent)
-  const hasKivioServer = isKivioServer(tool.server_id ?? tool.serverId)
-    || isKivioServer(tool.server_name ?? tool.serverName)
+  const hasKivioServer = tool.source !== 'native'
+    && (isKivioServer(tool.server_id ?? tool.serverId)
+      || isKivioServer(tool.server_name ?? tool.serverName))
   const acp = structured.sessionUpdate === 'tool_call' || structured.sessionUpdate === 'tool_call_update'
   const input = parsedRecord(tool.arguments ?? tool.args ?? tool.input)
   const args = record(structured.rawInput ?? input.rawInput ?? (Object.keys(input).length ? input : structured))

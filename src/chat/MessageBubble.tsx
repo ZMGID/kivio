@@ -18,6 +18,8 @@ import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
 import { messageBodySegments, messageBodyText } from './messageBody'
 import { AssistantMessageMeta } from './AssistantMessageMeta'
+import { TurnChangesCard } from './TurnChangesCard'
+import { resolveTurnChanges } from './turnChanges'
 import { ChatAttachments } from './ChatAttachments'
 import { ChatDotGridBackground } from './ChatDotGridBackground'
 import { ChatMarkdown, type ChatMarkdownOutlineSource, type MarkdownOutlineSourceUpdate } from './ChatMarkdown'
@@ -155,8 +157,11 @@ function artifactDisplayKey(name: string): string {
   }
 }
 
-function artifactIsReferenced(content: string, artifact: ChatToolArtifact): boolean {
-  const sources = markdownImageSources(content)
+function artifactIsReferenced(
+  content: string,
+  sources: ReadonlySet<string>,
+  artifact: ChatToolArtifact,
+): boolean {
   if (sources.size === 0) return false
   const dataUrl = artifactDataUrl(artifact)
   if (dataUrl && content.includes(dataUrl)) return true
@@ -266,11 +271,16 @@ function selectGalleryImageArtifacts(
   toolCalls: ToolCallRecord[],
   contentForRefs: string,
 ): ChatToolArtifact[] {
+  const messageImages = messageArtifacts.filter(isImageArtifact)
+  let cachedSources: ReadonlySet<string> | null = null
+  const sources = () => (cachedSources ??= markdownImageSources(contentForRefs))
   const notReferenced = (a: ChatToolArtifact) =>
-    isImageArtifact(a) && !artifactIsReferenced(contentForRefs, a)
+    isImageArtifact(a) && !artifactIsReferenced(contentForRefs, sources(), a)
 
-  const fromMessage = messageArtifacts.filter(notReferenced)
-  if (fromMessage.length > 0) return fromMessage
+  if (messageImages.length > 0) {
+    const fromMessage = messageImages.filter(notReferenced)
+    if (fromMessage.length > 0) return fromMessage
+  }
 
   // 找最后一个产生图片的 round，只展示该轮（通常是最终 screenshot 验收）
   let lastImageRound: number | null = null
@@ -1032,6 +1042,7 @@ function TimelineSegments({
   toolCalls,
   actionReceipts,
   delegationAnchorId,
+  delegationHostAnchorId,
   delegationRow,
   artifacts,
   conversationId,
@@ -1053,6 +1064,7 @@ function TimelineSegments({
   toolCalls: ToolCallRecord[]
   actionReceipts?: ReadonlyMap<ToolCallRecord, McpActionReceiptData>
   delegationAnchorId?: string
+  delegationHostAnchorId?: string
   delegationRow?: ReactElement
   artifacts: ChatToolArtifact[]
   conversationId?: string | null
@@ -1233,7 +1245,19 @@ function TimelineSegments({
       />
     )
   }
-  const rows = groupItems.map((item: TimelineGroupItem, index) => {
+  const hasHostAnchor = (item: TimelineGroupItem) => Boolean(
+    delegationHostAnchorId && (
+      item.type === 'presentation'
+        ? item.segment.id === delegationHostAnchorId
+        : item.type === 'group'
+          ? item.segments.some(segment => segment.id === delegationHostAnchorId)
+          : false
+    ),
+  )
+  let delegationPlaced = false
+  let lastTextRowIndex = -1
+  const rows: ReactElement[] = []
+  groupItems.forEach((item: TimelineGroupItem, index) => {
     if (item.type === 'presentation') {
       const tool = toolCallById.get(segmentToolCallId(item.segment))
       const receipt = tool ? <TimelineToolSegment
@@ -1245,12 +1269,22 @@ function TimelineSegments({
         conversationId={conversationId}
         excludedArtifactIds={presentationExclusions.get(item.segment.id)}
       /> : null
-      if (item.segment.id !== delegationAnchorId) return receipt
-      return receipt ? <Fragment key={item.segment.id}>{delegationRow}{receipt}</Fragment> : delegationRow ?? null
+      if (item.segment.id === delegationAnchorId) {
+        delegationPlaced = true
+        const el = receipt ? <Fragment key={item.segment.id}>{delegationRow}{receipt}</Fragment> : delegationRow ?? null
+        if (el) rows.push(el)
+        return
+      }
+      if (receipt) rows.push(receipt)
+      if (delegationRow && !delegationPlaced && hasHostAnchor(item)) {
+        delegationPlaced = true
+        rows.push(delegationRow)
+      }
+      return
     }
     if (item.type === 'text') {
-      if (!showAnswer) return null
-      if (!segmentText(item.segment).trim()) return null
+      if (!showAnswer) return
+      if (!segmentText(item.segment).trim()) return
       // Keep live answers and the trailing reply mounted. Earlier sections of a
       // completed reply can use the same offscreen blocks as work between tools.
       if (item.segment.phase === 'tool_loop' || item.segment.phase === 'auxiliary'
@@ -1260,7 +1294,8 @@ function TimelineSegments({
       const sourceId = JSON.stringify([ownerMessageId, item.segment.id])
       // Segments can be regrouped as tools arrive; entrance fades would
       // briefly hide text the user has already read.
-      return (
+      lastTextRowIndex = rows.length
+      rows.push(
         <div key={item.segment.id} data-chat-work-source={timelineOutline?.sources.has(sourceId) ? sourceId : undefined}>
           <TimelineTextSegment
             segment={item.segment}
@@ -1278,17 +1313,34 @@ function TimelineSegments({
                 : undefined
             }
           />
-        </div>
+        </div>,
       )
+      return
     }
-    if (item === leadingGroup && showWorkHeader) return null
+    const anchorHere = delegationRow && !delegationPlaced && hasHostAnchor(item)
+    if (item === leadingGroup && showWorkHeader) {
+      if (anchorHere) {
+        delegationPlaced = true
+        rows.push(delegationRow)
+      }
+      return
+    }
     const firstGroup = item === processGroups[0]
-    if (!(turnWork?.open ?? userOpen ?? defaultOpen)) return null
-    const key = `work-after-${item.segments[0].id}`
-    if (!firstGroup) deferredKeys.add(key)
-    return renderWorkGroup(item.segments, key, false)
-  }).filter(row => row !== null)
-  if (delegationRow && !delegationAnchorId) rows.unshift(delegationRow)
+    if (turnWork?.open ?? userOpen ?? defaultOpen) {
+      const key = `work-after-${item.segments[0].id}`
+      if (!firstGroup) deferredKeys.add(key)
+      rows.push(renderWorkGroup(item.segments, key, false))
+    }
+    if (anchorHere) {
+      delegationPlaced = true
+      rows.push(delegationRow)
+    }
+  })
+  if (delegationRow && !delegationPlaced) {
+    if (messageStreaming && rows.length > 0) rows.push(delegationRow)
+    else if (lastTextRowIndex >= 0) rows.splice(lastTextRowIndex, 0, delegationRow)
+    else rows.push(delegationRow)
+  }
   return (
     <section aria-label={t.chatMsgAnswerTimeline} className="space-y-1.5">
       {showWorkHeader && renderWorkGroup(leadingGroup?.segments ?? [], `work-${ownerMessageId}`, true)}
@@ -1389,10 +1441,13 @@ function MessageBubbleComponent({
   // 在这里作为完整可变能力信号；MessageGroup 的在飞列不传它们，从而一次关掉这些入口。
   // 气泡上不再放编辑入口。多答组里每一条的删除在组页脚，不在这条操作行上。
   const canMutate = Boolean(onUpdateMessage && onDeleteMessage && onRegenerateMessage)
+  const recordedCalls = message.tool_calls ?? message.toolCalls ?? EMPTY_TOOL_CALLS
+  const delegated = useMemo(
+    () => delegationForMessage(delegations, message.id, recordedCalls, messageStreaming),
+    [delegations, message.id, messageStreaming, recordedCalls],
+  )
   const prepared = useMemo(() => {
     const attachments = message.attachments ?? []
-    const recordedCalls = message.tool_calls ?? message.toolCalls ?? EMPTY_TOOL_CALLS
-    const delegated = delegationForMessage(delegations, message.id, recordedCalls, messageStreaming)
     const deliveredMessageIds = new Set(recordedCalls.filter(messageFromKivioTool).map(toolRecordId))
     const hiddenCalls = new Set(recordedCalls.filter(tool => delegated.represented.has(tool)
       || (deliveredMessageIds.size > 0 && deliveredMessageIds.has(kivioMessageReceiptId(tool) ?? ''))
@@ -1428,6 +1483,11 @@ function MessageBubbleComponent({
     const delegationCallIds = new Set([...delegated.represented, ...delegated.remainingReceipts.keys()].map(toolRecordId).filter(Boolean))
     const delegationAnchorId = bodySegments.find(segment => segment.kind === 'tool'
       && delegationCallIds.has(segmentToolCallId(segment)))?.id
+    const hostAnchorCallId = delegated.hostAnchorTool ? toolRecordId(delegated.hostAnchorTool) : ''
+    const delegationHostAnchorId = !delegationAnchorId && hostAnchorCallId
+      ? bodySegments.find(segment => segment.kind === 'tool'
+        && segmentToolCallId(segment) === hostAnchorCallId)?.id
+      : undefined
     // 旧消息只有 reasoning/tool_calls/content 时也投影为同一个 Work。
     const visibleBody = bodySegments.some(segment => !isSubagentTimelineSegment(segment)
       && (segment.kind !== 'tool' || segment.id === delegationAnchorId || !hiddenCallIds.has(segmentToolCallId(segment))))
@@ -1498,8 +1558,8 @@ function MessageBubbleComponent({
     const hasGeneratedFiles = generatedFileArtifacts.length > 0
 
     return {
-      delegated,
       delegationAnchorId,
+      delegationHostAnchorId,
       attachments,
       toolCalls,
       timelineSegments,
@@ -1512,10 +1572,10 @@ function MessageBubbleComponent({
       hasGeneratedImages,
       hasGeneratedFiles,
     }
-  }, [bodyText, cancelled, conversationArtifactsById, delegations, isUser, message, messageStreaming])
+  }, [bodyText, cancelled, conversationArtifactsById, delegated, isUser, message, messageStreaming, recordedCalls])
   const {
-    delegated,
     delegationAnchorId,
+    delegationHostAnchorId,
     attachments,
     toolCalls,
     timelineSegments,
@@ -1591,6 +1651,16 @@ function MessageBubbleComponent({
   const toolsCollapsible = toolCalls.length > 4
   const agentPlan = message.agent_plan ?? message.agentPlan ?? agentPlanOverride
   const isAgentPlanMessage = Boolean(agentPlan?.document) || hasAgentPlanText(agentPlan?.plan)
+  const turnSettledForChanges = !isUser
+    && !messageStreaming
+    && !markdownStreaming
+    && !turnWork?.active
+    && !turnWork?.foldAnswer
+    && !isDirectImageGenerationPending
+  const turnChanges = useMemo(
+    () => (turnSettledForChanges ? resolveTurnChanges(message) : null),
+    [message, turnSettledForChanges],
+  )
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(message.content)
@@ -1680,7 +1750,7 @@ function MessageBubbleComponent({
       ...delegated.remote.map(receipt => asRemoteSubagentMember(receipt, zh)),
     ]} /> : undefined
   if (message.degraded && !hasAnswerContent && !hasTimelineSegments && !toolCalls.length && !hasDelegations
-    && !message.reasoning && !hasGeneratedImages && !hasGeneratedFiles && !isAgentPlanMessage) return null
+    && !message.reasoning && !hasGeneratedImages && !hasGeneratedFiles && !isAgentPlanMessage && !turnChanges) return null
 
   return (
     <MarkdownStreamingContext.Provider value={markdownStreaming}>
@@ -1759,6 +1829,7 @@ function MessageBubbleComponent({
               toolCalls={toolCalls}
               actionReceipts={delegated.remainingReceipts}
               delegationAnchorId={delegationAnchorId}
+              delegationHostAnchorId={delegationHostAnchorId}
               delegationRow={delegationRow}
               artifacts={renderArtifacts}
               conversationId={conversationId}
@@ -1818,6 +1889,14 @@ function MessageBubbleComponent({
             planState={agentPlan}
             disabled={messageStreaming}
             onExecute={onExecuteAgentPlan}
+          />
+        )}
+
+        {turnChanges && (
+          <TurnChangesCard
+            messageId={message.id}
+            conversationId={conversationId}
+            changes={turnChanges}
           />
         )}
 

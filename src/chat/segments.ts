@@ -1,10 +1,11 @@
 import type { ChatMessageSegment, ToolCallRecord } from './types'
+import type { ToolBrandId } from '../components/ToolBrandIcon'
 import remarkParse from 'remark-parse'
 import { unified } from 'unified'
 import { foldToolName } from './askUserTools'
 import { normalizeToolCallStatus } from './toolStatus'
 import { isImageArtifact } from './artifacts'
-import { kivioMcpInvocation } from './kivioMcpTool'
+import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
 
 export function segmentToolCallId(segment: ChatMessageSegment): string {
   return segment.tool_call_id ?? segment.toolCallId ?? ''
@@ -20,27 +21,140 @@ export function toolRecordRawName(toolCall: ToolCallRecord): string {
  */
 const TOOL_NAME_ALIASES: Record<string, string> = {
   webfetch: 'web_fetch',
+  fetchurl: 'web_fetch',
+  webextract: 'web_fetch',
+  readurlcontent: 'web_fetch',
   websearch: 'web_search',
+  searchweb: 'web_search',
+  googlewebsearch: 'google_web_search',
+  googlesearch: 'google_web_search',
+  xsearch: 'x_search',
+  webfindinpage: 'web_find_in_page',
   todowrite: 'todo_write',
+  todoread: 'todo_read',
+  settodolist: 'todo_write',
+  todolist: 'todo_write',
+  updatesteps: 'todo_write',
   multiedit: 'edit',
   notebookedit: 'edit',
+  notebookread: 'read',
+  applypatch: 'edit',
+  patch: 'edit',
+  replace: 'edit',
+  strreplacefile: 'edit',
+  searchreplace: 'edit',
+  hashlineedit: 'edit',
+  replacefilecontent: 'edit',
+  multireplacefilecontent: 'edit',
+  writetofile: 'write',
+  hashlineread: 'read',
+  codexreadfile: 'read',
+  readmanyfiles: 'read',
+  readmediafile: 'read',
+  hashlinegrep: 'grep',
+  codexgrepfiles: 'grep',
+  grepsearch: 'grep',
+  codesearch: 'code_search',
+  findbyname: 'glob',
+  codexlistdir: 'list_dir',
+  listdirectory: 'list_dir',
+  list: 'list_dir',
+  viewfileoutline: 'view_file_outline',
+  viewcodeitem: 'view_code_item',
   askuserquestion: 'ask_user',
+  question: 'ask_user',
+  clarify: 'ask_user',
   pwsh: 'bash',
   powershell: 'bash',
   cmd: 'bash',
   shell: 'bash',
+  terminal: 'bash',
+  runshellcommand: 'bash',
+  runterminalcmd: 'bash',
+  runterminalcommand: 'bash',
+  executecode: 'eval',
+  writestdin: 'write_stdin',
+  commandstatus: 'command_status',
+  sendcommandinput: 'send_command_input',
+  managetask: 'manage_task',
+  listbackgroundprocesses: 'manage_task',
+  process: 'manage_task',
+  processmanage: 'manage_task',
   joboutput: 'run_command',
   joblist: 'run_command',
   jobkill: 'run_command',
-  getgoal: 'todo_write',
-  creategoal: 'todo_write',
-  updategoal: 'todo_write',
+  gettaskoutput: 'task_output',
+  getcommandorsubagentoutput: 'task_output',
+  readbackgroundoutput: 'task_output',
+  taskoutput: 'task_output',
+  waittasks: 'wait_tasks',
+  waitcommandsorsubagents: 'wait_tasks',
+  waitfor: 'wait_tasks',
+  killtask: 'kill_task',
+  killterminalcommand: 'kill_task',
+  taskstop: 'kill_task',
+  taskget: 'task_get',
+  getgoal: 'get_goal',
+  creategoal: 'create_goal',
+  updategoal: 'update_goal',
   readimage: 'read',
   viewfile: 'read',
+  viewimage: 'image_view',
   readfile: 'read_file',
   writefile: 'write_file',
   editfile: 'edit_file',
+  visionanalyze: 'mixer_vision',
+  imagegen: 'image_generation',
+  imagegeneration: 'image_generation',
+  generateimage: 'image_generation',
+  imageedit: 'image_edit',
+  imagetovideo: 'video_gen',
+  referencetovideo: 'video_gen',
+  videogen: 'video_gen',
   runcode: 'bash',
+  toolsearch: 'tool_search',
+  searchtool: 'tool_search',
+  usetool: 'tool_call',
+  activateskill: 'skill',
+  skillview: 'skill_view',
+  skillmanage: 'skill_manage',
+  skillslist: 'skills_list',
+  sessionsearch: 'session_search',
+  enterplanmode: 'enter_plan_mode',
+  exitplanmode: 'exit_plan_mode',
+  planenter: 'enter_plan_mode',
+  planexit: 'exit_plan_mode',
+  schedulercreate: 'schedule_create',
+  schedulerlist: 'schedule_list',
+  schedulerdelete: 'schedule_delete',
+  scheduleedit: 'schedule_update',
+  scheduleview: 'schedule_view',
+  croncreate: 'cron_create',
+  crondelete: 'cron_delete',
+  cronlist: 'cron_list',
+  schedulewakeup: 'schedule_wakeup',
+  enterworktree: 'enter_worktree',
+  exitworktree: 'exit_worktree',
+  teamcreate: 'team_create',
+  teamdelete: 'team_delete',
+  listmcpresourcestool: 'list_mcp_resources',
+  readmcpresourcetool: 'read_mcp_resource',
+  remotetrigger: 'remote_trigger',
+  pushnotification: 'push_notification',
+  notifyuser: 'push_notification',
+  requestaccess: 'request_access',
+  getaccess: 'get_access',
+  present: 'present_artifacts',
+  listsubagentmodels: 'list_subagent_models',
+  browsersubagent: 'browser_subagent',
+  updatefocus: 'update_focus',
+  updatetopic: 'update_topic',
+  definesubagent: 'define_subagent',
+  managesubagents: 'manage_subagents',
+  sendsubagentmessage: 'send_message',
+  runworkflow: 'run_workflow',
+  searchmarketplace: 'search_marketplace',
+  listpluginaccounts: 'list_plugin_accounts',
   subagent: 'agent',
   subagentfork: 'agent',
   listagents: 'agent',
@@ -52,6 +166,47 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   cordisrun: 'run_command',
   cordisstop: 'run_command',
   cordisundefine: 'run_command',
+}
+
+const KNOWN_ACP_RUN_TOOLS = new Set([
+  'read_file', 'view_file', 'write_file', 'write_to_file', 'edit_file',
+  'replace_file_content', 'multi_replace_file_content', 'view_file_outline', 'view_code_item',
+  'grep_search', 'find_by_name', 'list_dir', 'search_web', 'read_url_content',
+  'run_command', 'command_status', 'send_command_input', 'manage_task',
+  'generate_image', 'browser_subagent', 'update_steps', 'update_focus',
+  'ask_question', 'define_subagent', 'manage_subagents', 'send_message',
+  'run_workflow', 'swarm', 'search_marketplace', 'list_plugin_accounts',
+  'x_search', 'web_search', 'web_fetch', 'image_gen', 'image_edit', 'video_gen',
+  'view_image', 'lsp', 'monitor', 'sleep', 'clock',
+  'scheduler_create', 'scheduler_list', 'scheduler_delete',
+  'enter_plan_mode', 'exit_plan_mode', 'memory_search', 'update_goal',
+])
+
+interface CodexCommandAction {
+  type: 'read' | 'listFiles' | 'search'
+  path?: string
+  query?: string
+}
+
+function codexSingleCommandAction(args: Record<string, unknown> | null): CodexCommandAction | null {
+  const actions = Array.isArray(args?.commandActions) ? args.commandActions : null
+  if (!actions || actions.length !== 1) return null
+  const action = recordObject(actions[0])
+  const type = recordString(action?.type)
+  if (type === 'read') {
+    const path = recordString(action?.path).trim()
+    return path ? { type: 'read', path } : null
+  }
+  if (type === 'listFiles') {
+    const path = recordString(action?.path).trim()
+    return { type: 'listFiles', path: path || '.' }
+  }
+  if (type === 'search') {
+    const query = recordString(action?.query).trim()
+    const path = recordString(action?.path).trim()
+    return query ? { type: 'search', query, path: path || undefined } : null
+  }
+  return null
 }
 
 function foldedToolName(toolCall: ToolCallRecord): string {
@@ -67,18 +222,140 @@ export function canonicalToolName(toolCall: ToolCallRecord): string {
     case 'kivio_generate_image': return 'mixer_generate_image'
   }
   const reportedName = toolRecordRawName(toolCall)
-  const frame = kivio ? null : acpToolFrame(toolCall)
-  const raw = (acpToolAction(frame, reportedName) ?? reportedName).toLowerCase()
+  const parsed = parsedToolArguments(toolCall)
+  const frame = kivio ? null : acpToolFrame(toolCall, parsed)
+  const resolved = acpToolAction(frame, reportedName)
+    ?? (toolCall.source === 'external_cli' ? acpTitleAction(reportedName) : undefined)
+    ?? reportedName
+  const raw = resolved.toLowerCase()
   if (toolCall.source === 'native' && (raw === 'native__task' || raw === 'native__wait')) return raw.slice(8)
   const folded = foldToolName(raw)
   if (folded === 'strreplaceeditor') {
-    const command = recordString(parsedToolArguments(toolCall)?.command)
+    const command = recordString(parsed?.command)
     if (command === 'view') return 'read'
     if (command === 'create') return 'write'
     return 'edit'
   }
   if (folded.startsWith('cordisinspect')) return 'read'
-  return TOOL_NAME_ALIASES[folded] ?? raw
+  const canonical = TOOL_NAME_ALIASES[folded] ?? raw
+  if (toolCall.source === 'external_cli') {
+    if (canonical === 'web_search') {
+      const action = recordString(parsed?.action)
+      if (action === 'openPage' || action === 'open_page') return 'web_fetch'
+      if (action === 'findInPage' || action === 'find_in_page') return 'web_find_in_page'
+    }
+    if (canonical === 'bash' || canonical === 'run_command') {
+      const action = codexSingleCommandAction(parsed)
+      if (action?.type === 'read') return 'read'
+      if (action?.type === 'listFiles') return 'list_dir'
+      if (action?.type === 'search') return 'grep'
+    }
+  }
+  return canonical
+}
+
+const BRAND_TOKEN_MAP: Record<string, ToolBrandId> = {
+  x: 'x',
+  twitter: 'x',
+  google: 'google',
+  gdocs: 'google',
+  gsheets: 'google',
+  gslides: 'google',
+  gmail: 'google',
+  gcal: 'google',
+  gdrive: 'google',
+  gemini: 'google',
+  github: 'github',
+  gh: 'github',
+  notion: 'notion',
+  figma: 'figma',
+  linear: 'linear',
+  slack: 'slack',
+  chrome: 'chrome',
+  chromedevtools: 'chrome',
+  tavily: 'tavily',
+  exa: 'exa',
+  examcp: 'exa',
+  perplexity: 'perplexity',
+  grok: 'grok',
+  xai: 'grok',
+  openai: 'openai',
+  claude: 'claude',
+  anthropic: 'claude',
+  kimi: 'kimi',
+  moonshot: 'kimi',
+  deepseek: 'deepseek',
+  ollama: 'ollama',
+  zhipu: 'zhipu',
+  chatglm: 'zhipu',
+  glm: 'zhipu',
+  brave: 'brave',
+  bravesearch: 'brave',
+  bocha: 'bocha',
+  serper: 'serper',
+  tinyfish: 'tinyfish',
+  tinyfishmcp: 'tinyfish',
+  searxng: 'searxng',
+  sofya: 'sofya',
+  specstream: 'specstream',
+  keenable: 'keenable',
+  vercel: 'vercel',
+  cloudflare: 'cloudflare',
+  huggingface: 'huggingface',
+  hf: 'huggingface',
+}
+
+function matchBrandToken(value: string): ToolBrandId | null {
+  const trimmed = value.trim().toLowerCase()
+  if (!trimmed) return null
+  const compact = trimmed.replace(/[_\-\s]+/g, '')
+  if (BRAND_TOKEN_MAP[compact]) return BRAND_TOKEN_MAP[compact]
+  for (const part of trimmed.split(/[^a-z0-9]+/)) {
+    if (!part || part === 'mcp' || part === 'server' || part === 'plugin' || part === 'official') continue
+    if (BRAND_TOKEN_MAP[part]) return BRAND_TOKEN_MAP[part]
+  }
+  return null
+}
+
+function mcpQualifiedServer(rawName: string): string {
+  const lower = rawName.trim().toLowerCase()
+  const mcpPrefixed = /^mcp__([a-z0-9_-]+)__/.exec(lower)?.[1]
+  if (mcpPrefixed) return mcpPrefixed
+  const sep = /^([a-z0-9_-]+)(?:__|\/|\.)[a-z0-9_-]+/.exec(lower)?.[1]
+  if (sep && sep !== 'mcp' && sep !== 'native') return sep
+  return ''
+}
+
+/** 识别工具对应的专属品牌图标：优先原生品牌工具（X search / Google search）和
+ *  带明确服务商的 web_search，其次识别第三方 MCP 服务或品牌前缀工具。 */
+export function resolveToolBrand(toolCall: ToolCallRecord): ToolBrandId | null {
+  const canonical = canonicalToolName(toolCall)
+  if (canonical === 'x_search') return 'x'
+  if (canonical === 'google_web_search') return 'google'
+  if (canonical === 'web_search' || canonical === 'search_web') {
+    const structured = kivioMcpInvocation(toolCall)?.name === 'kivio_web_search'
+      ? kivioMcpResult(toolCall)
+      : recordObject(toolCall.structured_content ?? toolCall.structuredContent)
+    const provider = recordString(structured?.provider)
+    return provider ? matchBrandToken(provider) : null
+  }
+  const server = recordString(toolCall.server_name || toolCall.serverName || toolCall.server_id || toolCall.serverId)
+  if (/^(?:kivio-server|kivio)$/i.test(server)) return null
+  if (server) {
+    const serverBrand = matchBrandToken(server)
+    if (serverBrand) return serverBrand
+  }
+  const rawName = toolRecordRawName(toolCall)
+  const qualifiedServer = mcpQualifiedServer(rawName)
+  if (qualifiedServer && !/^(?:kivio-server|kivio)$/i.test(qualifiedServer)) {
+    const qualifiedBrand = matchBrandToken(qualifiedServer)
+    if (qualifiedBrand) return qualifiedBrand
+  }
+  const prefix = /^([a-z0-9]+)_/.exec(rawName.trim().toLowerCase())?.[1]
+  if (prefix && prefix !== 'x' && prefix !== 'gh' && prefix !== 'hf' && BRAND_TOKEN_MAP[prefix]) {
+    return BRAND_TOKEN_MAP[prefix]
+  }
+  return null
 }
 
 /** Edit/Write 类工具名（含外部 CLI 的 Edit/Write/MultiEdit/NotebookEdit 变体）。 */
@@ -119,13 +396,49 @@ export function isAcpToolCall(toolCall: ToolCallRecord): boolean {
   return acpToolFrame(toolCall) !== null
 }
 
+function acpTitleAction(title: string): string | undefined {
+  const trimmed = title.trim()
+  if (!trimmed) return undefined
+  if (/^x[\s_]+search(?=$|[:\s])/i.test(trimmed)) return 'x_search'
+  if (/^web[\s_]?search(?=$|[:\s])/i.test(trimmed)) return 'web_search'
+  if (/^(?:web[\s_]?fetch|fetch)(?=$|[:\s])/i.test(trimmed)) return 'web_fetch'
+  if (/^imagine-edit(?=$|[:\s])/i.test(trimmed)) return 'image_edit'
+  if (/^imagine(?=$|[:\s])/i.test(trimmed)) return 'image_generation'
+  if (/^(?:reference-to-video|image-to-video)(?=$|[:\s])/i.test(trimmed)) return 'video_gen'
+  if (/^memory[\s_]+search(?=$|[:\s])/i.test(trimmed)) return 'memory_search'
+  if (/^apply[\s_]+patch(?=$|[:\s])/i.test(trimmed)) return 'edit'
+  if (/^task[\s_]+output(?=$|[:\s])/i.test(trimmed)) return 'task_output'
+  if (/^(?:wait[\s_]+tasks|await)(?=$|[:\s])/i.test(trimmed)) return 'wait_tasks'
+  if (/^kill[\s_]+task(?=$|[:\s])/i.test(trimmed)) return 'kill_task'
+  if (/^sleep(?=$|[:\s])/i.test(trimmed)) return 'sleep'
+  if (/^skill(?=$|:)/i.test(trimmed)) return 'skill'
+  const runMatch = /^(?:run|running)\s+([a-z][a-z0-9_]+)\??$/i.exec(trimmed)
+  if (runMatch) {
+    const candidate = runMatch[1].toLowerCase()
+    if (KNOWN_ACP_RUN_TOOLS.has(candidate)) return candidate
+  }
+  const action = /^(read(?:_file)?|edit(?:_file)?|write(?:_file)?|grep|glob(?:_files)?|search_files|list_dir|view_file|web_?search|web_?fetch)(?=$|[:\s])/i.exec(trimmed)?.[1]
+  return action || undefined
+}
+
+function acpTitleSuffix(title: string): string {
+  const colon = title.indexOf(':')
+  if (colon < 0) return ''
+  return title.slice(colon + 1).trim()
+}
+
 function acpToolAction(frame: Record<string, unknown> | null, title: string): string | undefined {
   if (!frame) return undefined
   const input = recordObject(frame.rawInput) ?? recordObject(frame.args)
-  const name = [frame.toolName, frame.name, input?.variant].map(recordString).find(value => value.trim())
+  const meta = recordObject(frame._meta)
+  const xaiTool = recordObject(meta?.['x.ai/tool'])
+  const name = [xaiTool?.name, frame.toolName, frame.name, input?.variant]
+    .map(recordString)
+    .find(value => value.trim())
   if (name) return name.trim()
-  // ACP kinds are broad. A title can still identify the actual tool (e.g. Glob or Write).
-  const action = /^(read(?:_file)?|edit(?:_file)?|write(?:_file)?|grep|glob(?:_files)?|search_files|web_?search|web_?fetch)(?=$|[:\s])/i.exec(title)?.[1]
+  // ACP kinds are broad. A title can still identify the actual tool (e.g. Glob, Write, or X search).
+  const titleText = recordString(frame.title).trim() || title
+  const action = acpTitleAction(titleText)
   if (action) return action
   switch (frame.kind) {
     case 'read': return 'read'
@@ -134,6 +447,10 @@ function acpToolAction(frame: Record<string, unknown> | null, title: string): st
       // Gemini can send the command as its title with no rawInput.
       return !input || Object.keys(input).length === 0 || acpCommand(input) ? 'run_command' : undefined
     case 'search': return 'search_files'
+    case 'fetch': return 'web_fetch'
+    case 'delete': return 'delete'
+    case 'move': return 'move'
+    case 'think': return 'think'
     default: return undefined
   }
 }
@@ -143,11 +460,30 @@ function acpCommand(input: Record<string, unknown>): string | undefined {
     .map(recordString).find(value => value.trim())
 }
 
+function joinedStringList(value: unknown): string {
+  if (!Array.isArray(value)) return ''
+  return value
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map(item => item.trim())
+    .join(' · ')
+}
+
 export function toolDisplayArguments(toolCall: ToolCallRecord): Record<string, unknown> | null {
   const parsed = parsedToolArguments(toolCall)
   if (toolCall.sensitive) return parsed
   const frame = acpToolFrame(toolCall, parsed)
-  if (!frame) return parsed
+  if (!frame) {
+    if (toolCall.source === 'external_cli') {
+      const codexAction = codexSingleCommandAction(parsed)
+      if (codexAction && parsed) {
+        const args: Record<string, unknown> = { ...parsed }
+        if (codexAction.path) args.path = codexAction.path
+        if (codexAction.query) args.query = codexAction.query
+        return args
+      }
+    }
+    return parsed
+  }
   // Imported ACP history stores the provider arguments directly. Live calls and saved
   // Kivio turns carry them inside the event, including its file locations.
   const standaloneArgs = parsed?.sessionUpdate === 'tool_call' || parsed?.sessionUpdate === 'tool_call_update' ? null : parsed
@@ -155,18 +491,64 @@ export function toolDisplayArguments(toolCall: ToolCallRecord): Record<string, u
   const location = Array.isArray(frame.locations)
     ? frame.locations.map(recordObject).find(item => recordString(item?.path).trim())
     : undefined
-  const path = location?.path ?? input?.Path ?? input?.path ?? input?.filePath ?? input?.file_path ?? input?.target_file
-  if (!input) return path ? { path } : null
-  const args = { ...input }
-  const command = acpCommand(input)
-  if (command) {
-    args.command = command
-    for (const key of ['CommandLine', 'commandLine', 'command_line']) delete args[key]
+  const rawOutputFiles = recordObject(recordObject(frame.rawOutput)?.metadata)?.files
+  const outputFile = Array.isArray(rawOutputFiles)
+    ? rawOutputFiles.map(recordObject).find(item => recordString(item?.relativePath || item?.filePath || item?.path).trim())
+    : undefined
+  const path = location?.path
+    ?? input?.Path ?? input?.path
+    ?? input?.filePath ?? input?.file_path
+    ?? input?.target_file ?? input?.TargetFile
+    ?? input?.AbsolutePath ?? input?.absolute_path
+    ?? input?.DirectoryPath ?? input?.directory_path
+    ?? input?.dir_path ?? input?.directory
+    ?? input?.SearchPath ?? input?.SearchDirectory
+    ?? outputFile?.relativePath ?? outputFile?.filePath ?? outputFile?.path
+  const args: Record<string, unknown> = input ? { ...input } : {}
+  if (input) {
+    const command = acpCommand(input)
+    if (command) {
+      args.command = command
+      for (const key of ['CommandLine', 'commandLine', 'command_line']) delete args[key]
+    }
+    if (input.Query && !args.query) args.query = input.Query
+    if (input.search_term && !args.query) args.query = input.search_term
+    if (input.SearchTerm && !args.query) args.query = input.SearchTerm
+    if (!args.query && Array.isArray(input.queries)) {
+      const joined = joinedStringList(input.queries)
+      if (joined) args.query = joined
+    }
+    if (input.Pattern && !args.pattern) args.pattern = input.Pattern
+    if (input.Url && !args.url) args.url = input.Url
+    if (!args.url && Array.isArray(input.urls)) {
+      const firstUrl = input.urls.find((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      if (firstUrl) args.url = firstUrl.trim()
+    }
+    if (input.Prompt && !args.prompt) args.prompt = input.Prompt
+    if (input.revisedPrompt && !args.prompt) args.prompt = input.revisedPrompt
+    if (input.CommandId && !args.commandId) args.commandId = input.CommandId
+    if (input.TaskId && !args.taskId) args.taskId = input.TaskId
+    if (input.Action && !args.action) args.action = input.Action
+    if (input.TaskName && !args.taskName) args.taskName = input.TaskName
+    if (input.NodePaths && !args.nodePaths) args.nodePaths = input.NodePaths
   }
   if (path) args.path = path
-  if (input.Query) args.query = input.Query
-  if (input.Pattern) args.pattern = input.Pattern
-  return args
+  const titleText = recordString(frame.title).trim() || toolRecordRawName(toolCall)
+  const suffix = acpTitleSuffix(titleText)
+  if (suffix) {
+    const titleAction = acpTitleAction(titleText)
+    const canonical = titleAction ? (TOOL_NAME_ALIASES[foldToolName(titleAction)] ?? titleAction) : ''
+    if ((canonical === 'x_search' || canonical === 'web_search' || canonical === 'memory_search') && !args.query) {
+      args.query = suffix
+    } else if (canonical === 'web_fetch' && !args.url) {
+      args.url = suffix
+    } else if ((canonical === 'image_generation' || canonical === 'image_edit' || canonical === 'video_gen') && !args.prompt) {
+      args.prompt = suffix
+    } else if (canonical === 'skill' && !args.name) {
+      args.name = suffix
+    }
+  }
+  return Object.keys(args).length ? args : null
 }
 
 export function antigravitySchedule(toolCall: ToolCallRecord): { seconds?: number; prompt: string } | null {
@@ -215,22 +597,31 @@ export function toolCallDiffStats(toolCall: ToolCallRecord): DiffStats | null {
   let additions = 0
   let removals = 0
   const edits = Array.isArray(args?.edits) ? args.edits : null
+  const chunks = Array.isArray(args?.ReplacementChunks) ? args.ReplacementChunks : null
   if (edits) {
     for (const edit of edits) {
       const pair = recordObject(edit)
       additions += lines(recordString(pair?.new_string))
       removals += lines(recordString(pair?.old_string))
     }
+  } else if (chunks) {
+    for (const chunk of chunks) {
+      const pair = recordObject(chunk)
+      additions += lines(recordString(pair?.ReplacementContent))
+      removals += lines(recordString(pair?.TargetContent))
+    }
   } else if (
     recordString(args?.old_string)
     || recordString(args?.new_string)
     || recordString(args?.old_str)
     || recordString(args?.new_str)
+    || recordString(args?.TargetContent)
+    || recordString(args?.ReplacementContent)
   ) {
-    additions = lines(recordString(args?.new_string) || recordString(args?.new_str))
-    removals = lines(recordString(args?.old_string) || recordString(args?.old_str))
+    additions = lines(recordString(args?.new_string) || recordString(args?.new_str) || recordString(args?.ReplacementContent))
+    removals = lines(recordString(args?.old_string) || recordString(args?.old_str) || recordString(args?.TargetContent))
   } else {
-    additions = lines(recordString(args?.content) || recordString(args?.text))
+    additions = lines(recordString(args?.content) || recordString(args?.text) || recordString(args?.CodeContent))
   }
   return additions || removals ? { additions, removals } : null
 }
@@ -731,10 +1122,15 @@ export type ToolGroupCategory =
   | 'runCommand'
   | 'webFetch'
   | 'webSearch'
+  | 'xSearch'
   | 'knowledge'
   | 'listDir'
   | 'fileOps'
   | 'todo'
+  | 'schedule'
+  | 'automation'
+  | 'advisor'
+  | 'config'
   | 'memory'
   | 'subAgent'
   | 'skill'
@@ -748,15 +1144,19 @@ export type ToolGroupIcon = ToolGroupCategory | 'reasoning'
 
 function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
   const raw = canonicalToolName(toolCall)
-  if (isNativeTaskToolCall(toolCall) || (toolCall.source === 'external_cli' && (raw === 'agent' || raw === 'task'))) {
+  if (isNativeTaskToolCall(toolCall) || (toolCall.source === 'external_cli' && (raw === 'agent' || raw === 'task' || raw === 'define_subagent' || raw === 'manage_subagents' || raw === 'swarm' || raw === 'list_subagent_models'))) {
     return 'subAgent'
   }
   switch (raw) {
     case 'read':
     case 'read_file':
+    case 'view_file_outline':
+    case 'view_code_item':
       return 'read'
     case 'grep':
     case 'search_files':
+    case 'code_search':
+    case 'lsp':
       return 'codeSearch'
     case 'find':
     case 'glob':
@@ -769,11 +1169,27 @@ function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
       return 'fileWrite'
     case 'bash':
     case 'run_command':
+    case 'bash_output':
+    case 'kill_background':
+    case 'eval':
+    case 'write_stdin':
+    case 'command_status':
+    case 'send_command_input':
+    case 'manage_task':
+    case 'task_output':
+    case 'kill_task':
+    case 'monitor':
       return 'runCommand'
     case 'web_fetch':
+    case 'web_find_in_page':
+    case 'browser_subagent':
       return 'webFetch'
     case 'web_search':
+    case 'search_web':
+    case 'google_web_search':
       return 'webSearch'
+    case 'x_search':
+      return 'xSearch'
     case 'knowledge_search':
       return 'knowledge'
     case 'ls':
@@ -787,17 +1203,75 @@ function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
     case 'stat_path':
       return 'fileOps'
     case 'todo_write':
+    case 'todo_read':
     case 'todo_update':
+    case 'taskcreate':
+    case 'taskupdate':
+    case 'tasklist':
+    case 'task_get':
+    case 'enter_plan_mode':
+    case 'exit_plan_mode':
+    case 'save_plan':
+    case 'create_goal':
+    case 'get_goal':
+    case 'update_goal':
+    case 'initialize_goal_criteria':
+    case 'report_goal_progress':
+    case 'goal_complete':
+    case 'goal_blocked':
+    case 'goal_wait':
+    case 'update_focus':
+    case 'update_topic':
       return 'todo'
+    case 'automation':
+    case 'automation_run':
+    case 'automation_list':
+    case 'automation_get':
+    case 'automation_upsert':
+    case 'automation_set_enabled':
+    case 'automation_runs':
+    case 'automation_delete':
+    case 'run_workflow':
+      return 'automation'
+    case 'advisor':
+      return 'advisor'
+    case 'kivio_inspect':
+    case 'kivio_configure':
+    case 'save_assistant':
+      return 'config'
+    case 'schedule':
+    case 'schedule_create':
+    case 'schedule_list':
+    case 'schedule_update':
+    case 'schedule_delete':
+    case 'schedule_view':
+    case 'cron_create':
+    case 'cron_delete':
+    case 'cron_list':
+    case 'schedule_wakeup':
+    case 'sleep':
+    case 'clock':
+    case 'wait_tasks':
+      return 'schedule'
+    case 'memory':
     case 'memory_read':
     case 'memory_search':
     case 'memory_modify':
+    case 'session_search':
       return 'memory'
     case 'skill':
     case 'skill_activate':
+    case 'skill_view':
+    case 'skill_manage':
+    case 'skills_list':
       return 'skill'
     case 'mixer_vision':
+    case 'mixer_video_analysis':
     case 'mixer_generate_image':
+    case 'image_generation':
+    case 'image_edit':
+    case 'video_gen':
+    case 'image_view':
       return 'image'
     default:
       break
@@ -852,12 +1326,22 @@ function categoryFragment(category: ToolGroupCategory, count: number, fileCountK
       return '搜索代码'
     case 'webSearch':
       return '搜索网络'
+    case 'xSearch':
+      return '搜索 X'
     case 'knowledge':
       return '检索知识库'
     case 'globFiles':
       return '查找文件'
     case 'todo':
       return '更新任务清单'
+    case 'schedule':
+      return '定时与等待'
+    case 'automation':
+      return '运行自动化'
+    case 'advisor':
+      return '咨询顾问'
+    case 'config':
+      return '配置 Kivio'
     case 'memory':
       return '检索记忆'
     case 'subAgent':

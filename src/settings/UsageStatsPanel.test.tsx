@@ -156,3 +156,75 @@ it('updates the totals after a CLI sync changed the ledger and keeps them when p
   expect(screen.getByText('16 requests')).toBeVisible()
   expect(api.usageSyncCli).toHaveBeenCalledTimes(1)
 })
+
+it('shows an actionable empty-range overlay instead of fake ticks when usage is zero', async () => {
+  const zeroReport: UsageStatsResponse = {
+    ...report,
+    summary: {
+      ...report.summary,
+      totalRequests: 0,
+      successfulRequests: 0,
+      totalTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      cacheCreationInputTokens: 0,
+      totalCostUsd: 0,
+      sessionCount: 0,
+      unpricedRequests: 0,
+    },
+    trend: [
+      { date: '2026-11-30 00', label: '00:00', requests: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, costUsd: 0 },
+      { date: '2026-11-30 12', label: '12:00', requests: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, costUsd: 0 },
+    ],
+    providerStats: [],
+    modelStats: [],
+    totalLogs: 0,
+  }
+  vi.mocked(api.usageGetStats).mockResolvedValue(zeroReport)
+  vi.mocked(api.usageSyncCli).mockResolvedValue({ revision: 1, sources: [] })
+  render(<UsageStatsPanel lang="zh" view="app" providers={[]} />)
+  await waitFor(() => expect(screen.getByText('当前时间范围内暂无用量记录')).toBeVisible())
+  expect(screen.queryByText('$0.01')).toBeNull()
+  fireEvent.click(screen.getAllByRole('button', { name: '查看近 7 日' })[0])
+  await waitFor(() => expect(api.usageGetStats).toHaveBeenLastCalledWith(expect.objectContaining({ range: '7d' })))
+})
+
+it('supports sorting breakdown columns, active filter chips when collapsed, and reasoning token display', async () => {
+  const richReport: UsageStatsResponse = {
+    ...report,
+    summary: { ...report.summary, reasoningTokens: 450 },
+    modelStats: [
+      { id: 'm1', label: 'gpt-5', model: 'gpt-5', providerName: 'OpenAI', requestCount: 2, successCount: 2, totalTokens: 5000, inputTokens: 4000, outputTokens: 1000, cachedInputTokens: 2000, cacheCreationInputTokens: 0, costUsd: 4.5, sessionCount: 1 },
+      { id: 'm2', label: 'claude-sonnet', model: 'claude-sonnet', providerName: 'Anthropic', requestCount: 12, successCount: 12, totalTokens: 2000, inputTokens: 1500, outputTokens: 500, cachedInputTokens: 500, cacheCreationInputTokens: 0, costUsd: 1.2, sessionCount: 3 },
+    ],
+  }
+  vi.mocked(api.usageGetStats).mockResolvedValue(richReport)
+  vi.mocked(api.usageSyncCli).mockResolvedValue({ revision: 1, sources: [] })
+  render(<UsageStatsPanel lang="zh" view="app" providers={[]} />)
+  await waitFor(() => expect(screen.getByText('其中推理 Token（计入输出）')).toBeVisible())
+  expect(screen.getByText('450')).toBeVisible()
+
+  // 默认按费用降序：gpt-5 在前；点击「请求」列改为按请求数降序：claude-sonnet 在前
+  const getBodyRows = () => screen.getAllByRole('row').slice(1)
+  expect(getBodyRows()[0]).toHaveTextContent('gpt-5')
+  fireEvent.click(screen.getByRole('button', { name: '按请求排序' }))
+  expect(getBodyRows()[0]).toHaveTextContent('claude-sonnet')
+  fireEvent.click(screen.getByRole('button', { name: '按请求排序' }))
+  expect(getBodyRows()[0]).toHaveTextContent('gpt-5')
+
+  // 点击来源筛选后收起筛选栏，仍显示筛选标签且可一键清除
+  fireEvent.click(screen.getByTitle('筛选 Codex'))
+  fireEvent.click(screen.getByRole('button', { name: '筛选' }))
+  expect(screen.getByRole('region', { name: '已启用的筛选条件' })).toHaveTextContent('Codex')
+  fireEvent.click(screen.getByRole('button', { name: '清除筛选' }))
+  await waitFor(() => expect(api.usageGetStats).toHaveBeenLastCalledWith(expect.objectContaining({ providerSearch: '' })))
+
+  // 图表样式可在柱状图与面积图之间切换
+  const barBtn = screen.getByRole('button', { name: '柱状图' })
+  const areaBtn = screen.getByRole('button', { name: '面积图' })
+  expect(barBtn).toHaveAttribute('aria-pressed', 'true')
+  fireEvent.click(areaBtn)
+  expect(areaBtn).toHaveAttribute('aria-pressed', 'true')
+  expect(barBtn).toHaveAttribute('aria-pressed', 'false')
+})

@@ -1,4 +1,4 @@
-import { memo, useState, type ReactNode } from 'react'
+import { memo, useEffect, useState, type ReactNode } from 'react'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { WindowControls } from './WindowControls'
 import { IconButton } from '../components/Button'
@@ -60,10 +60,24 @@ export const ChatTitlebar = memo(function ChatTitlebar({
 }: ChatTitlebarProps) {
   const t = useT()
   const [strip, setStrip] = useState<HTMLDivElement | null>(null)
+  const [prevSettingsMode, setPrevSettingsMode] = useState(settingsMode)
+  const [uncoveringSettings, setUncoveringSettings] = useState(false)
+  if (prevSettingsMode !== settingsMode) {
+    setUncoveringSettings(prevSettingsMode && !settingsMode)
+    setPrevSettingsMode(settingsMode)
+  }
+  useEffect(() => {
+    if (!uncoveringSettings) return
+    const timer = window.setTimeout(() => setUncoveringSettings(false), 220)
+    return () => window.clearTimeout(timer)
+  }, [uncoveringSettings])
   usePanelShiftMotion(strip, sidebarVisible ? '1' : '0', settingsMode ? 'settings' : 'main', 'start')
-  // 进设置页时侧栏直接让位（见 .is-settings-cover），底色也不在设置页上方淡出。
+  // 进出设置页时侧栏骨架保持原地衔接（见 .is-settings-cover / .is-settings-uncover），底色不做水平滑移。
+  const instantSidebarBg = settingsMode || uncoveringSettings
   const panelBgClass = (side: 'sidebar' | 'dock', visible: boolean) =>
-    `chat-titlebar-panel-bg chat-titlebar-panel-bg--${side}${visible ? ' is-visible' : ''}${settingsMode ? ' is-instant' : ''}`
+    `chat-titlebar-panel-bg chat-titlebar-panel-bg--${side}${visible ? ' is-visible' : ''}${
+      (side === 'sidebar' ? instantSidebarBg : settingsMode) ? ' is-instant' : ''
+    }`
   return (
     <div
       ref={setStrip}

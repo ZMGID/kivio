@@ -331,7 +331,35 @@ fn fs_search_impl(
     }
     let max_results = max_results.unwrap_or(FS_SEARCH_DEFAULT_MAX_RESULTS).max(1);
     let show_hidden = show_hidden.unwrap_or(false);
-    let normally_visible = show_hidden.then(|| visible_paths(workdir, None));
+    let normally_visible = show_hidden.then(|| {
+        let mut visible = WalkBuilder::new(workdir);
+        visible
+            .hidden(true)
+            .ignore(true)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .require_git(false)
+            .follow_links(false)
+            .filter_entry(|entry| {
+                !entry.file_type().is_some_and(|ft| ft.is_dir())
+                    || entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| !FS_SEARCH_SKIP_DIRS.contains(&name))
+            });
+        visible
+            .build()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry.path() != workdir
+                    && rel_to_workdir_str(workdir, entry.path())
+                        .to_lowercase()
+                        .contains(&query)
+            })
+            .map(|entry| entry.into_path())
+            .collect::<HashSet<PathBuf>>()
+    });
 
     let mut candidates: Vec<DockFsEntry> = Vec::new();
     let mut truncated = false;
@@ -639,7 +667,8 @@ fn fs_move_impl(
     to_dir: String,
 ) -> Result<FsWriteResponse, String> {
     let from_rel = sanitize_rel_path(&from_path)?;
-    let source = resolve_target(workdir, &from_rel)?;
+    let (parent, name) = resolve_parent_for_write(workdir, &from_rel)?;
+    let source = parent.join(&name);
     let target_dir = match sanitize_optional_rel_path(Some(to_dir))? {
         Some(rel) => resolve_target(workdir, &rel)?,
         None => workdir.to_path_buf(),
@@ -647,18 +676,18 @@ fn fs_move_impl(
     if !target_dir.is_dir() {
         return Err("目标不是目录。".to_string());
     }
-    let name = from_rel
-        .file_name()
-        .ok_or_else(|| "源路径不合法。".to_string())?
-        .to_os_string();
     let target = target_dir.join(&name);
     if target == source {
         return Err("目标位置与源相同。".to_string());
     }
-    if target.starts_with(&source) {
-        return Err("不能把目录移动到它自身内部。".to_string());
-    }
     let meta = fs::symlink_metadata(&source).map_err(|e| format!("源路径不存在：{e}"))?;
+    if !meta.file_type().is_symlink() {
+        let canonical_source =
+            fs::canonicalize(&source).map_err(|e| format!("读取源路径失败：{e}"))?;
+        if target_dir.starts_with(&canonical_source) {
+            return Err("不能把目录移动到它自身内部。".to_string());
+        }
+    }
     let kind = if meta.file_type().is_symlink() {
         "symlink"
     } else if meta.is_file() {

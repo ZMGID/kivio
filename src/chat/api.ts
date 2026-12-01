@@ -1414,6 +1414,10 @@ export const chatApi = {
     return invoke<string>('chat_get_tool_result', { ...reference })
   },
 
+  getTurnDiff(conversationId: string, diffId: string): Promise<string> {
+    return invoke<string>('chat_get_turn_diff', { conversationId, diffId })
+  },
+
   async syncConversation(conversationId: string, after?: ChatHistoryCursor): Promise<ChatSyncCheckpoint | undefined> {
     if (isTauriRuntime()) return syncChatProtocol(conversationId, after)
     const revision = loadMockConversations().find(item => item.id === conversationId)?.revision ?? null

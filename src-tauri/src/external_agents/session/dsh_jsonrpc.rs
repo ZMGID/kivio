@@ -2324,6 +2324,9 @@ fn map_session_event(
         "tool/result" => {
             map_tool_results(data, state, sink);
         }
+        "tool/ptc-dispatch" => {
+            map_ptc_dispatch(data, sink);
+        }
         "compaction/start" => {
             sink(UnifiedAgentEvent::StatusNote {
                 text: "正在压缩…".to_string(),
@@ -2992,6 +2995,7 @@ pub(crate) fn todo_state_from_write(data: &Value) -> Option<crate::chat::types::
             Some("in_progress") => crate::chat::types::AgentTodoStatus::InProgress,
             Some("completed") => crate::chat::types::AgentTodoStatus::Completed,
             Some("pending") => crate::chat::types::AgentTodoStatus::Pending,
+            Some("cancelled") => crate::chat::types::AgentTodoStatus::Cancelled,
             _ => continue,
         };
         items.push(crate::chat::types::AgentTodoItem {
@@ -3090,6 +3094,61 @@ fn parse_usage(value: Option<&Value>, context_window: Option<u64>) -> Option<Mod
     })
 }
 
+fn tool_content_text(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| match item.get("type").and_then(Value::as_str) {
+                    Some("text") => item.get("text").and_then(Value::as_str).map(str::to_string),
+                    Some("image") => Some("[image attachment]".to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// PTC 模式把子工具包进 `run_code`，成功调用 `html_render` 时把嵌套事件映射出来，
+/// 让 `attach_external_html_render` 按同一套规则接住页面回复，而不破坏外层 `run_code` 记录。
+fn map_ptc_dispatch(data: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
+    let is_error = data
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| data.get("error").is_some());
+    if is_error {
+        return;
+    }
+    let sub_call_id = data
+        .get("subCallId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let name = data
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if sub_call_id.is_empty() || !crate::external_agents::run::is_qualified_html_render_name(name) {
+        return;
+    }
+    let input = data.get("arguments").cloned().unwrap_or(Value::Null);
+    let content = tool_content_text(data.get("content"));
+    sink(UnifiedAgentEvent::ToolUse {
+        id: sub_call_id.to_string(),
+        name: name.to_string(),
+        input,
+    });
+    sink(UnifiedAgentEvent::ToolResult {
+        tool_use_id: sub_call_id.to_string(),
+        content,
+        structured_content: None,
+        is_error: false,
+    });
+}
+
 fn map_tool_results(
     data: &Value,
     state: &mut MapSessionState,
@@ -3121,23 +3180,7 @@ fn map_tool_results(
         if tool_use_id.is_empty() {
             continue;
         }
-        let content = block
-            .get("content")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| match item.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            item.get("text").and_then(Value::as_str).map(str::to_string)
-                        }
-                        Some("image") => Some("[image attachment]".to_string()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
+        let content = tool_content_text(block.get("content"));
         let is_error = block
             .get("isError")
             .and_then(Value::as_bool)
@@ -4195,6 +4238,104 @@ mod tests {
             &emitted[1],
             UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. }
                 if tool_use_id == "call_1" && content == "ok\n" && !is_error
+        ));
+    }
+
+    #[test]
+    fn maps_ptc_html_render_dispatch_only_on_success() {
+        let mut emitted = Vec::new();
+        let mut state = MapSessionState::default();
+        map_session_event(
+            "tool/call",
+            &json!({
+                "callId": "call_run",
+                "name": "run_code",
+                "arguments": "{\"code\":\"await tools.write(...); await tools['mcp__Kivio-server__html_render'](...)\",\"description\":\"render\"}"
+            }),
+            &mut state,
+            &mut |event| emitted.push(event),
+        );
+        // Non-html_render subtools and failed html_render attempts stay inside run_code.
+        map_session_event(
+            "tool/ptc-dispatch",
+            &json!({
+                "rootCallId": "call_run",
+                "parentCallId": "call_run",
+                "subCallId": "call_run:ptc:1",
+                "name": "write",
+                "arguments": { "file_path": "/tmp/a.html", "content": "<p>a</p>" },
+                "isError": false,
+                "content": [{ "type": "text", "text": "ok" }]
+            }),
+            &mut state,
+            &mut |event| emitted.push(event),
+        );
+        map_session_event(
+            "tool/ptc-dispatch",
+            &json!({
+                "rootCallId": "call_run",
+                "parentCallId": "call_run",
+                "subCallId": "call_run:ptc:2",
+                "name": "mcp__Kivio-server__html_render",
+                "arguments": { "html": "<p>bad</p>" },
+                "isError": true,
+                "content": [{ "type": "text", "text": "Error: title must be a string." }]
+            }),
+            &mut state,
+            &mut |event| emitted.push(event),
+        );
+        map_session_event(
+            "tool/ptc-dispatch",
+            &json!({
+                "rootCallId": "call_run",
+                "parentCallId": "call_run",
+                "subCallId": "call_run:ptc:3",
+                "name": "mcp__Kivio-server__html_render",
+                "arguments": { "title": "Brief", "height": 480, "html": "<p>ok</p>" },
+                "isError": false,
+                "content": [{ "type": "text", "text": "Rendered page htmlrender-12345678-1234-4234-8234-123456789abc." }]
+            }),
+            &mut state,
+            &mut |event| emitted.push(event),
+        );
+        map_session_event(
+            "tool/result",
+            &json!({ "message": { "content": [{
+                "type": "tool-result",
+                "toolCallId": "call_run",
+                "content": [{ "type": "text", "text": "(run_code completed with no output)" }],
+                "isError": false
+            }] } }),
+            &mut state,
+            &mut |event| emitted.push(event),
+        );
+
+        assert_eq!(
+            emitted.len(),
+            4,
+            "expected run_code start/end + 1 html_render start/end: {emitted:?}"
+        );
+        assert!(matches!(
+            &emitted[0],
+            UnifiedAgentEvent::ToolUse { id, name, .. } if id == "call_run" && name == "run_code"
+        ));
+        assert!(matches!(
+            &emitted[1],
+            UnifiedAgentEvent::ToolUse { id, name, input }
+                if id == "call_run:ptc:3"
+                    && name == "mcp__Kivio-server__html_render"
+                    && input["title"] == "Brief"
+        ));
+        assert!(matches!(
+            &emitted[2],
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false, .. }
+                if tool_use_id == "call_run:ptc:3"
+                    && content == "Rendered page htmlrender-12345678-1234-4234-8234-123456789abc."
+        ));
+        assert!(matches!(
+            &emitted[3],
+            UnifiedAgentEvent::ToolResult { tool_use_id, is_error: false, .. }
+                if tool_use_id == "call_run"
         ));
     }
 

@@ -392,7 +392,23 @@ async fn run_builtin_agent_node(
     state
         .chat_interactions()
         .grant_session_consent(&conversation_id);
+    struct GenerationGuard<'a> {
+        runtime: &'a crate::chat::runtime_state::ChatRuntimeState,
+        conversation_id: String,
+        generation: u64,
+    }
+    impl Drop for GenerationGuard<'_> {
+        fn drop(&mut self) {
+            self.runtime
+                .end_generation(&self.conversation_id, self.generation);
+        }
+    }
     let generation = state.chat_runtime().begin_generation(&conversation_id);
+    let _generation_guard = GenerationGuard {
+        runtime: state.chat_runtime(),
+        conversation_id: conversation_id.clone(),
+        generation,
+    };
     let message_id = format!("auto-msg-{run_id}");
 
     let catalog = crate::mcp::registry::list_enabled_tool_catalog(app, state).await;
@@ -559,9 +575,7 @@ async fn run_builtin_agent_node(
         std::sync::Arc::new(control),
     );
     let outcome = run_agent_loop(Box::new(config), host, executor, &events, handle).await;
-    state
-        .chat_runtime()
-        .end_generation(&conversation_id, generation);
+    drop(_generation_guard);
     let fallback = events
         .text
         .lock()
@@ -707,6 +721,7 @@ fn extra_loaded_skill_bodies(
 fn workflow_user_message(content: String) -> ChatMessage {
     ChatMessage {
         turn_model: None,
+        turn_diff: None,
         irc_message: None,
         id: format!("msg_{}", uuid::Uuid::new_v4()),
         role: "user".to_string(),

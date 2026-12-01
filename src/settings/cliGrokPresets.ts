@@ -26,7 +26,7 @@ export const GROK_API_BACKENDS: GrokApiBackend[] = [
 export const DEFAULT_GROK_FIELDS: GrokProviderFields = {
   baseUrl: 'https://api.example.com/v1',
   apiKey: '',
-  model: 'grok-4.6',
+  model: 'grok-4.7',
   displayName: '',
   apiBackend: 'responses',
   contextWindow: '500000',
@@ -35,14 +35,14 @@ export const DEFAULT_GROK_FIELDS: GrokProviderFields = {
 const tomlString = (value: string): string => JSON.stringify(value)
 
 function escapeTomlKey(key: string): string {
-  // 简单 id 直接写；含点/横线等用引号键（与 grok 官方示例 `[model."grok-4.5"]` 一致）。
+  // 简单 id 直接写；含点/横线等用引号键（与 grok 官方示例 `[model."grok-4.7"]` 一致）。
   if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return key
   return tomlString(key)
 }
 
 /** 生成可落盘的 Grok config.toml 片段（只含 models / model）。 */
 export function buildGrokConfigToml(fields: GrokProviderFields): string {
-  const model = fields.model.trim() || 'grok-4.6'
+  const model = fields.model.trim() || 'grok-4.7'
   const key = escapeTomlKey(model)
   const lines = [
     '[models]',

@@ -55,7 +55,7 @@ export function hostOf(url: string): string {
  *  名字走 `canonicalToolName` 折叠，外部 CLI 的 `WebSearch`/`websearch` 也能对上。 */
 export function webSearchCardView(toolCall: ToolCallRecord): WebSearchCardView | null {
   const name = canonicalToolName(toolCall)
-  if (name !== 'web_search' && name !== 'search_web') return null
+  if (name !== 'web_search' && name !== 'search_web' && name !== 'google_web_search') return null
   const structured = kivioMcpInvocation(toolCall)?.name === 'kivio_web_search'
     ? kivioMcpResult(toolCall)
     : asObject(toolCall.structured_content ?? toolCall.structuredContent)

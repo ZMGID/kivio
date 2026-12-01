@@ -49,22 +49,23 @@ struct Connection {
 
 impl Connection {
     async fn post(&self, action: &Action) -> Result<Value, String> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(
-                if matches!(action, Action::Wait { .. } | Action::Catalog { .. }) {
-                    Duration::from_secs(65)
-                } else {
-                    Duration::from_secs(15)
-                },
-            )
-            .build()
-            .map_err(|_| "Could not initialize the peer connection")?;
-        let mut response = client
+        static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("peer loopback client")
+        });
+        let timeout = if matches!(action, Action::Wait { .. } | Action::Catalog { .. }) {
+            Duration::from_secs(65)
+        } else {
+            Duration::from_secs(15)
+        };
+        let mut response = CLIENT
             .post(format!("http://127.0.0.1:{}{PATH}", self.port))
             .header("host", format!("127.0.0.1:{}", self.target_port))
             .bearer_auth(&self.token)
+            .timeout(timeout)
             .json(action)
             .send()
             .await
@@ -197,8 +198,15 @@ impl Outgoing {
                     break;
                 };
                 for job in current {
-                    let Ok(result) = link.connection.post(&Action::Status { id: job }).await else {
-                        continue;
+                    let result = match link.connection.post(&Action::Status { id: job }).await {
+                        Ok(result) => result,
+                        Err(error)
+                            if error.ends_with("HTTP 401") || error.ends_with("HTTP 410") =>
+                        {
+                            outgoing.0.lock().waiting.remove(&environment);
+                            break;
+                        }
+                        Err(_) => continue,
                     };
                     if !terminal(&result) {
                         continue;
@@ -331,6 +339,8 @@ struct PeerRoute {
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
 }
 impl PeerRoute {
@@ -347,6 +357,10 @@ impl PeerRoute {
         .into_iter()
         .flatten()
         .all(|s| !s.trim().is_empty() && s.len() <= 256)
+            && self
+                .reasoning
+                .as_deref()
+                .is_none_or(|s| !s.trim().is_empty() && s.len() <= 64)
     }
 }
 #[derive(Deserialize)]
@@ -365,7 +379,7 @@ fn remote_delegation_schema() -> Value {
     json!({
         "type":"object","additionalProperties":false,"required":["target","task"],
         "properties":{
-            "target":{"type":"object","additionalProperties":false,"required":["environment_id"],"properties":{"environment_id":{"type":"string","format":"uuid"},"agent":{"type":"string","maxLength":256},"model":{"type":"string","maxLength":256},"provider_id":{"type":"string","maxLength":256},"project_id":{"type":"string","maxLength":256}}},
+            "target":{"type":"object","additionalProperties":false,"required":["environment_id"],"properties":{"environment_id":{"type":"string","format":"uuid"},"agent":{"type":"string","maxLength":256},"model":{"type":"string","maxLength":256},"provider_id":{"type":"string","maxLength":256},"reasoning":{"type":"string","maxLength":64},"project_id":{"type":"string","maxLength":256}}},
             "task":{"type":"string","minLength":1,"maxLength":16384,"description":"Task prompt, at most 16 KiB."},
             "title":{"type":"string","minLength":1,"maxLength":200},
             "request_id":{"type":"string","minLength":1,"maxLength":128},
@@ -388,9 +402,12 @@ pub(super) fn include_peer_targets(
             return definition;
         }
         let mut remote = remote_delegation_schema();
-        if matches!(client, super::ChatMcpClient::Antigravity) {
-            // Antigravity adds toolSummary to the root before validating direct calls.
-            // Nested closed object variants would reject the CLI's own field.
+        if matches!(
+            client,
+            super::ChatMcpClient::Antigravity | super::ChatMcpClient::Dsh
+        ) {
+            // Antigravity adds toolSummary to the root before validating direct calls;
+            // dsh requires an object root without combining `type: "object"` and `oneOf`.
             definition["inputSchema"]["properties"]["target"] =
                 remote["properties"]["target"].take();
         } else {
@@ -398,7 +415,7 @@ pub(super) fn include_peer_targets(
             definition["inputSchema"] = json!({"type":"object","oneOf":[local,remote]});
         }
         let local_help = definition["description"].as_str().unwrap_or_default();
-        definition["description"]=json!(format!("{local_help} For a linked environment pass target.environment_id with task, optional title, request_id, wake_on_completion and output_schema. Optional target.agent, target.provider_id, target.model and target.project_id select the remote runtime and project for review."));
+        definition["description"]=json!(format!("{local_help} For a linked environment pass target.environment_id with task, optional title, request_id, wake_on_completion and output_schema. Optional target.agent, target.provider_id, target.model, target.reasoning and target.project_id select the remote runtime, effort and project for review."));
     }
     definition
 }
