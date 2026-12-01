@@ -68,7 +68,7 @@ pub struct UsageRecord {
     pub error_kind: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageStatsQuery {
     #[serde(default = "default_range")]
@@ -161,6 +161,10 @@ pub struct UsageGroupStats {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageStatsResponse {
+    pub revision: i64,
+    pub sampled_at: i64,
+    pub valid_until: i64,
+    pub utc_offset: i32,
     pub summary: UsageSummary,
     pub trend: Vec<UsageTrendPoint>,
     pub logs: Vec<UsageRecord>,
@@ -431,29 +435,6 @@ pub fn today_usage(dir: &Path) -> Result<TodayUsage, String> {
     store::today(dir)
 }
 
-#[tauri::command]
-pub async fn usage_get_conversation_cost(
-    app: AppHandle,
-    conversation_id: String,
-) -> Result<ConversationCost, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        state
-            .usage_ledger
-            .conversation_cost(&state.usage_dir, &conversation_id)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[derive(Debug, Default, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationCost {
-    pub cost_usd: Option<f64>,
-    pub unpriced_requests: usize,
-    pub skipped_records: usize,
-}
-
 mod native;
 mod pricing;
 mod store;
@@ -546,8 +527,10 @@ pub async fn usage_sync_cli(
         .err();
     tauri::async_runtime::spawn_blocking(move || {
         let mut report = native::scan(&dir)?;
-        let providers = app.state::<AppState>().settings_read().providers.clone();
+        let state = app.state::<AppState>();
+        let providers = state.settings_read().providers.clone();
         pricing::reprice(&mut store::open(&dir)?, &providers, false)?;
+        report.revision = state.usage_ledger.stats_revision(&dir)?;
         if let Some(error) = price_error {
             report.sources.push(native::SourceReport {
                 id: "prices".into(),
@@ -617,23 +600,28 @@ fn filter_records(mut records: Vec<UsageRecord>, query: &UsageStatsQuery) -> Vec
     records
 }
 
-fn range_start(range: &str) -> Option<i64> {
-    let now = Local::now().timestamp();
+fn range_start_at(range: &str, now: &chrono::DateTime<Local>) -> Option<i64> {
+    let timestamp = now.timestamp();
     match range {
         // 「当天」= 本地日历日起点（今日 00:00），随后各档为滚动窗口。
-        "today" => Local::now()
+        "today" => now
             .date_naive()
             .and_hms_opt(0, 0, 0)
             .and_then(|naive| Local.from_local_datetime(&naive).single())
             .map(|dt| dt.timestamp()),
-        "1d" => Some(now.saturating_sub(86_400)),
-        "30d" => Some(now.saturating_sub(30 * 86_400)),
-        "90d" => Some(now.saturating_sub(90 * 86_400)),
-        "365d" => Some(now.saturating_sub(365 * 86_400)),
+        "1d" => Some(timestamp.saturating_sub(86_400)),
+        "30d" => Some(timestamp.saturating_sub(30 * 86_400)),
+        "90d" => Some(timestamp.saturating_sub(90 * 86_400)),
+        "365d" => Some(timestamp.saturating_sub(365 * 86_400)),
         "all" => None,
         // default 7d
-        _ => Some(now.saturating_sub(7 * 86_400)),
+        _ => Some(timestamp.saturating_sub(7 * 86_400)),
     }
+}
+
+#[cfg(test)]
+fn range_start(range: &str) -> Option<i64> {
+    range_start_at(range, &Local::now())
 }
 
 fn normalized_filter(value: Option<&str>) -> Option<String> {
@@ -738,14 +726,13 @@ fn record_total_tokens(record: &UsageRecord) -> u64 {
     })
 }
 
-fn empty_trend(range: &str) -> Vec<UsageTrendPoint> {
+fn empty_trend(range: &str, now: &chrono::DateTime<Local>) -> Vec<UsageTrendPoint> {
     let mut points: BTreeMap<String, UsageTrendPoint> = BTreeMap::new();
     // 「当天」按小时分桶（今日 00:00 至当前小时），其余档位按天分桶。
     let hourly = matches!(range, "today" | "1d");
     if range == "1d" {
-        let now = Local::now();
         for offset in (0..=24).rev() {
-            let dt = now - ChronoDuration::hours(offset);
+            let dt = *now - ChronoDuration::hours(offset);
             let key = dt.format("%Y-%m-%d %H").to_string();
             points.insert(
                 key.clone(),
@@ -757,7 +744,6 @@ fn empty_trend(range: &str) -> Vec<UsageTrendPoint> {
             );
         }
     } else if hourly {
-        let now = Local::now();
         let today = now.date_naive();
         for hour in 0..=now.hour() {
             let key = format!("{} {:02}", today.format("%Y-%m-%d"), hour);
@@ -771,7 +757,7 @@ fn empty_trend(range: &str) -> Vec<UsageTrendPoint> {
             );
         }
     } else if let Some(days) = range_days(range) {
-        let today = Local::now().date_naive();
+        let today = now.date_naive();
         for offset in (0..days).rev() {
             let date = today - ChronoDuration::days(offset as i64);
             let key = date.format("%Y-%m-%d").to_string();
@@ -791,7 +777,7 @@ fn empty_trend(range: &str) -> Vec<UsageTrendPoint> {
 #[cfg(test)]
 fn build_trend(records: &[UsageRecord], range: &str) -> Vec<UsageTrendPoint> {
     let hourly = matches!(range, "today" | "1d");
-    let mut points: BTreeMap<_, _> = empty_trend(range)
+    let mut points: BTreeMap<_, _> = empty_trend(range, &Local::now())
         .into_iter()
         .map(|p| (p.date.clone(), p))
         .collect();
@@ -1299,7 +1285,16 @@ mod tests {
         let second = ledger.stats(dir.path(), query(1)).unwrap();
         assert_eq!(first.total_logs, 3);
         assert_eq!(first.summary.total_requests, second.summary.total_requests);
+        assert_eq!(first.revision, second.revision);
         assert_ne!(first.logs[0].id, second.logs[0].id);
+        store::open(dir.path())
+            .unwrap()
+            .execute("UPDATE records SET cost_usd=2.5 WHERE id='record-1'", [])
+            .unwrap();
+        let repriced = ledger.stats(dir.path(), query(1)).unwrap();
+        assert_ne!(repriced.revision, first.revision);
+        assert_eq!(repriced.summary.total_cost_usd, 2.5);
+        assert_eq!(repriced.logs[0].cost_usd, Some(2.5));
         ledger
             .append(dir.path(), &base_record("openai_responses"))
             .unwrap();
@@ -1311,114 +1306,9 @@ mod tests {
     }
 
     #[test]
-    fn conversation_cost_tracks_appends_and_clear() {
+    fn concurrent_appends_and_failed_writes_preserve_usage_stats() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = UsageLedger::default();
-        let usage_dir = dir.path().join("usage");
-        for (id, cost) in [
-            ("parent", Some(0.125)),
-            ("subagent-parent-child", Some(0.25)),
-            ("subagent-parent-child", Some(0.5)),
-            ("subagent-parent-child", None),
-            ("subagent-other-child", Some(99.0)),
-        ] {
-            let mut record = base_record("openai_chat");
-            record.conversation_id = Some(id.into());
-            record.cost_usd = cost;
-            ledger.append(&usage_dir, &record).unwrap();
-        }
-        let cost = ledger.conversation_cost(&usage_dir, "parent").unwrap();
-        assert_eq!(cost.cost_usd, Some(0.875));
-        assert_eq!(cost.unpriced_requests, 1);
-        let mut extra = base_record("openai_chat");
-        extra.conversation_id = Some("subagent-parent-child-2".into());
-        extra.cost_usd = Some(0.125);
-        ledger.append(&usage_dir, &extra).unwrap();
-        assert_eq!(
-            ledger
-                .conversation_cost(&usage_dir, "parent")
-                .unwrap()
-                .cost_usd,
-            Some(1.0)
-        );
-        let restart = UsageLedger::default();
-        assert_eq!(
-            restart
-                .conversation_cost(&usage_dir, "parent")
-                .unwrap()
-                .cost_usd,
-            Some(1.0)
-        );
-        ledger.clear(&usage_dir).unwrap();
-        assert_eq!(
-            ledger
-                .conversation_cost(&usage_dir, "parent")
-                .unwrap()
-                .cost_usd,
-            None
-        );
-        ledger.append(&usage_dir, &extra).unwrap();
-        assert_eq!(
-            ledger
-                .conversation_cost(&usage_dir, "parent")
-                .unwrap()
-                .cost_usd,
-            Some(0.125)
-        );
-    }
-
-    #[test]
-    fn conversation_cost_recovers_root_prefix_nested_and_continued_usage() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = UsageLedger::default();
-        let root = "conv_00000000-0000-4000-8000-000000000001";
-        let other = "conv_00000000-0000-4000-8000-000000000002";
-        let similar = format!("{root}2");
-        let child = format!("subagent-{root}-Worker");
-        let nested = format!("{child}.Nested");
-        let next_child = format!("{child}-2");
-        let other_child = format!("subagent-{other}-Worker");
-        let similar_child = format!("subagent-{similar}-Worker");
-        let missing_separator = format!("subagent-{root}");
-        // Query before writing, then verify both existing and restarted readers.
-        ledger.conversation_cost(dir.path(), root).unwrap();
-        for (id, cost) in [
-            (root, Some(1.0)),
-            (child.as_str(), Some(0.25)),
-            (child.as_str(), Some(0.5)),
-            (nested.as_str(), Some(0.125)),
-            (nested.as_str(), Some(0.0625)),
-            (next_child.as_str(), Some(0.03125)),
-            (child.as_str(), None),
-            (other, Some(4.0)),
-            (other_child.as_str(), Some(8.0)),
-            (similar.as_str(), Some(16.0)),
-            (similar_child.as_str(), Some(32.0)),
-            (missing_separator.as_str(), Some(64.0)),
-        ] {
-            let mut record = base_record("openai_chat");
-            record.conversation_id = Some(id.into());
-            record.cost_usd = cost;
-            ledger.append(dir.path(), &record).unwrap();
-        }
-        let restart = UsageLedger::default();
-        for index in [&ledger, &restart] {
-            let cost = index.conversation_cost(dir.path(), root).unwrap();
-            assert_eq!(cost.cost_usd, Some(1.96875));
-            assert_eq!(cost.unpriced_requests, 1);
-            assert_eq!(cost.skipped_records, 0);
-            assert_eq!(
-                index.conversation_cost(dir.path(), other).unwrap().cost_usd,
-                Some(12.0)
-            );
-        }
-    }
-
-    #[test]
-    fn concurrent_appends_and_failed_writes_preserve_the_cost_aggregate() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = UsageLedger::default();
-        ledger.conversation_cost(dir.path(), "parent").unwrap();
         let mut record = base_record("openai_chat");
         record.conversation_id = Some("parent".into());
         record.cost_usd = Some(0.125);
@@ -1433,63 +1323,18 @@ mod tests {
                 });
             }
         });
-        assert_eq!(
-            ledger
-                .conversation_cost(dir.path(), "parent")
-                .unwrap()
-                .cost_usd,
-            Some(16.0)
-        );
-        assert_eq!(
-            UsageLedger::default()
-                .conversation_cost(dir.path(), "parent")
-                .unwrap()
-                .cost_usd,
-            Some(16.0)
-        );
+        let query = UsageStatsQuery {
+            range: "all".into(),
+            ..Default::default()
+        };
+        for reader in [&ledger, &UsageLedger::default()] {
+            let stats = reader.stats(dir.path(), query.clone()).unwrap();
+            assert_eq!(stats.summary.total_requests, 128);
+            assert_eq!(stats.summary.total_cost_usd, 16.0);
+        }
         let invalid = dir.path().join("not-a-directory");
         fs::write(&invalid, "").unwrap();
         assert!(ledger.append(&invalid, &record).is_err());
-        assert!(ledger.conversation_cost(&invalid, "parent").is_err());
-    }
-
-    #[test]
-    fn conversation_cost_covers_all_recorded_requests_without_conflating_unknown_and_free() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = UsageLedger::default();
-        for (id, age_days, cost, usage_source) in [
-            ("a", 400, Some(0.125), "provider_reported"),
-            ("a", 0, Some(0.25), "provider_reported"),
-            ("a", 0, None, "provider_reported"),
-            ("a", 0, Some(0.0), "missing"),
-            ("other", 0, Some(999.0), "provider_reported"),
-            ("free", 0, Some(0.0), "provider_reported"),
-        ] {
-            let mut record = base_record("openai_chat");
-            record.conversation_id = Some(id.into());
-            record.created_at -= age_days * 86400;
-            record.cost_usd = cost;
-            record.usage_source = usage_source.into();
-            ledger.append(dir.path(), &record).unwrap();
-        }
-        let cost = ledger.conversation_cost(dir.path(), "a").unwrap();
-        assert_eq!(cost.cost_usd, Some(0.375));
-        assert_eq!(cost.unpriced_requests, 2);
-        assert_eq!(cost.skipped_records, 0);
-        assert_eq!(
-            ledger
-                .conversation_cost(dir.path(), "free")
-                .unwrap()
-                .cost_usd,
-            Some(0.0)
-        );
-        assert_eq!(
-            ledger
-                .conversation_cost(dir.path(), "absent")
-                .unwrap()
-                .cost_usd,
-            None
-        );
     }
 
     #[test]

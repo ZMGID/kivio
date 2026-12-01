@@ -17,10 +17,7 @@ use crate::chat::vision::{
     auxiliary_vision_tool_record, finish_auxiliary_vision_tool_record,
     user_content_with_auxiliary_vision_result,
 };
-use crate::chat::{
-    chat_missing_model_error, format_chat_login_required_error, session_model_for_conversation,
-    Conversation, ToolCallStatus,
-};
+use crate::chat::{session_model_for_conversation, Conversation, ToolCallStatus};
 use crate::state::AppState;
 
 #[cfg(debug_assertions)]
@@ -36,7 +33,9 @@ use super::messages::{
     auxiliary_tool_segments, build_assistant_message, push_assistant_message,
     tool_segment_for_record,
 };
-use super::reply_runtime::{ArmReplyOutcome, ChatReplyGuard, ReplyArm, ReplyHistoryCommit};
+use super::reply_runtime::{
+    resolve_reply_provider, ArmReplyOutcome, ChatReplyGuard, ReplyArm, ReplyHistoryCommit,
+};
 use super::resolve_thinking;
 use super::tooling::{
     allowed_mcp_server_ids, append_agent_ask_user_tools, append_agent_todo_tools,
@@ -55,7 +54,7 @@ pub(super) async fn complete_assistant_reply(
     active_skill_id: Option<&str>,
     entry: crate::chat::agent::AgentRunEntry,
     resumed_jobs: Option<&[String]>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let mut outcome = complete_assistant_reply_inner(
         app,
         state,
@@ -70,7 +69,9 @@ pub(super) async fn complete_assistant_reply(
         resumed_jobs,
     )
     .await;
-    while outcome.is_ok() {
+    let supports_goal =
+        conversation.agent_runtime.kind == crate::chat::types::AgentRuntimeKind::Builtin;
+    while supports_goal && outcome.as_ref().is_ok_and(|reply| reply.error.is_none()) {
         if !conversation
             .goal_state
             .as_ref()
@@ -101,7 +102,13 @@ pub(super) async fn complete_assistant_reply(
         .await;
         outcome = next;
     }
-    if let Err(error) = &outcome {
+    let error = match &outcome {
+        Err(error) => Some(error.as_str()),
+        Ok(reply) => reply.error.as_deref(),
+    };
+    if let Some(error) =
+        error.or_else(|| (!supports_goal).then_some("Goal mode is available only for Kivio Agent"))
+    {
         if let Some(goal) = conversation
             .goal_state
             .as_ref()
@@ -121,7 +128,7 @@ pub(super) async fn complete_assistant_reply(
             }
         }
     }
-    if outcome.is_ok()
+    if error.is_none()
         && !conversation
             .goal_state
             .as_ref()
@@ -133,7 +140,7 @@ pub(super) async fn complete_assistant_reply(
             conversation,
         );
     }
-    outcome.map(|_| ())
+    outcome.map(|reply| reply.error)
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +172,7 @@ struct PreparedReplySession<'a> {
 }
 
 struct ReplyCompletion<'a> {
+    started_at: Instant,
     settings: std::sync::Arc<crate::settings::Settings>,
     run_id: String,
     assistant_message_id: String,
@@ -188,12 +196,15 @@ struct ReplyAdmission<'a> {
 fn admit_reply_generation<'a>(
     state: &'a AppState,
     conversation_id: &str,
+    registered_run_id: Option<&str>,
 ) -> Result<ReplyAdmission<'a>, String> {
     let run_generation = state
         .chat_runtime()
         .begin_reply_generation(conversation_id)
         .ok_or_else(|| "cancelled".to_string())?;
-    let run_id = format!("chat-run-{}-{}", run_generation, Uuid::new_v4());
+    let run_id = registered_run_id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("chat-run-{}-{}", run_generation, Uuid::new_v4()));
     // Install cleanup before Goal claiming or any other fallible await.
     let guard = ChatReplyGuard::try_new(state, conversation_id, &run_id, run_generation)
         .expect("new reply run ID is unique");
@@ -309,21 +320,20 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             )
             .await
             .map(|outcome| {
-                PreparedReply::Finished(match outcome {
-                    crate::external_agents::ExternalCliTurnOutcome::Completed
-                    | crate::external_agents::ExternalCliTurnOutcome::Failed(_)
-                    | crate::external_agents::ExternalCliTurnOutcome::Cancelled => {
-                        ArmReplyOutcome {
-                            history: None,
-                            message: None,
-                            run_id: None,
-                            error: None,
+                PreparedReply::Finished(ArmReplyOutcome {
+                    history: None,
+                    message: None,
+                    error: match outcome {
+                        crate::external_agents::ExternalCliTurnOutcome::Failed(summary) => {
+                            Some(summary)
                         }
-                    }
+                        _ => None,
+                    },
                 })
             });
         }
 
+        let started_at = Instant::now();
         if conversation.builtin_history.is_none()
             || crate::chat::session_history::needs_report_admission(conversation)
         {
@@ -350,16 +360,8 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         let resolved_model = arm
             .map(|a| a.model.clone())
             .unwrap_or_else(|| conversation.model.clone());
-        let provider = settings
-            .get_provider(&resolved_provider_id)
-            .ok_or_else(|| "Chat provider not found".to_string())?
-            .clone();
-        if !provider.authentication_ready() {
-            return Err(format_chat_login_required_error(&provider.name));
-        }
-        if resolved_model.trim().is_empty() {
-            return Err(chat_missing_model_error());
-        }
+        let provider =
+            resolve_reply_provider(&settings, &resolved_provider_id, &resolved_model)?.clone();
 
         let last_user_idx = conversation.messages.iter().rposition(|m| m.role == "user");
         let video_plan =
@@ -404,8 +406,14 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             run_generation,
             run_id,
             _reply_guard,
-        } = admit_reply_generation(state.inner(), &conversation.id)?;
-        let assistant_message_id = format!("msg_{}", Uuid::new_v4());
+        } = admit_reply_generation(
+            state.inner(),
+            &conversation.id,
+            arm.map(|arm| arm.run_id.as_str()),
+        )?;
+        let assistant_message_id = arm
+            .map(|arm| arm.message_id.clone())
+            .unwrap_or_else(|| format!("msg_{}", Uuid::new_v4()));
         if let Some(goal) = conversation
             .goal_state
             .as_ref()
@@ -421,29 +429,25 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             )
             .await?;
         }
-        let recovery = arm.map(|arm| crate::chat::protocol::ChatRunRecoveryMetadata {
-            group_id: arm.group_id.clone(),
-            group_size: arm.group_size as u32,
-            arm_index: arm.arm_index as u32,
-            provider_id: arm.provider_id.clone(),
-            model: arm.model.clone(),
-        });
-        crate::chat::protocol::register_run_with_recovery(
-            app,
-            &conversation.id,
-            &run_id,
-            &assistant_message_id,
-            conversation.revision,
-            recovery,
-        );
+        if arm.is_none() {
+            crate::chat::protocol::register_run(
+                app,
+                &conversation.id,
+                &run_id,
+                &assistant_message_id,
+                conversation.revision,
+            );
+        }
         let mut protocol_guard =
             crate::chat::protocol::RegisteredRunGuard::new(app, &run_id, conversation.revision);
+        if arm.is_some() {
+            protocol_guard.defer_terminal();
+        }
         if direct_image_model && arm.is_some() {
             protocol_guard.defer_terminal();
             return Ok(PreparedReply::Finished(ArmReplyOutcome {
                 history: None,
                 message: None,
-                run_id: Some(run_id),
                 error: Some(
                     "多模型并行回答暂不支持直接生图模型，请在多答选择中移除该模型。".to_string(),
                 ),
@@ -471,7 +475,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 PreparedReply::Finished(ArmReplyOutcome {
                     history: None,
                     message: None,
-                    run_id: None,
                     error: None,
                 })
             });
@@ -527,7 +530,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                         return Ok(PreparedReply::Finished(ArmReplyOutcome {
                     history: None,
                             message: None,
-                            run_id: Some(run_id),
                             error: Some("cancelled".to_string()),
                         }));
                     }
@@ -569,7 +571,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                         return Ok(PreparedReply::Finished(ArmReplyOutcome {
                             history: None,
                             message: None,
-                            run_id: Some(run_id),
                             error: Some(err),
                         }));
                     }
@@ -601,7 +602,15 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 false,
             )
             .await?;
-        let skill_registry = resources.skills.clone();
+        let builder_mode = is_builder_conversation(conversation);
+        let skill_registry = if builder_mode {
+            std::sync::Arc::default()
+        } else {
+            crate::skills::for_assistant(
+                &resources.skills,
+                conversation.assistant_snapshot.as_ref(),
+            )
+        };
         let mut effective_chat_tools = settings.chat_tools.clone();
         // Read the stored text, before attachment/vision augmentation, so those
         // documents never become slash arguments. This also covers edited retries.
@@ -625,13 +634,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         if let Some(record) = requested_skill.and_then(|id| skill_registry.find(id)) {
             selected.push(record.meta.id.clone());
         }
-        selected.retain(|id| {
-            agent_prepare::skill_allowed_for_conversation(
-                &effective_chat_tools,
-                conversation.assistant_snapshot.as_ref(),
-                id,
-            )
-        });
+        selected.retain(|id| crate::settings::skill_globally_available(&effective_chat_tools, id));
         selected.sort();
         selected.dedup();
         let request_registry = if selected.is_empty() {
@@ -649,7 +652,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         let (skill_id, active_skill_detail) = resolve_request_skill(
             &request_registry,
             &mut effective_chat_tools,
-            conversation.assistant_snapshot.as_ref(),
             if conversation.agent_runtime.is_chat() {
                 ""
             } else {
@@ -714,13 +716,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         if video_plan.model.is_some() {
             tools.push(crate::chat::video_analysis::tool_definition());
         }
-        if !is_brain {
-            agent_prepare::apply_assistant_mcp_restrictions(
-                &mut tools,
-                conversation.assistant_snapshot.as_ref(),
-            );
-        }
-        let builder_mode = is_builder_conversation(conversation);
         if builder_mode {
             // 搭建会话只暴露 save_assistant,屏蔽文件/命令/MCP/技能等,保持聚焦。
             tools.clear();
@@ -739,13 +734,13 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             crate::chat::types::WebSearchMode::resolve(conversation.web_search_mode, &settings)
                 .for_provider(&provider);
         if !builder_mode {
-            apply_web_search_mode_tool_filter(&mut tools, web_search_mode, &settings);
+            let attachments = last_user_idx
+                .map(|index| conversation.messages[index].attachments.as_slice())
+                .unwrap_or_default();
+            apply_web_search_mode_tool_filter(&mut tools, web_search_mode, &settings, attachments);
         }
         append_voice_orchestration_tools(&mut tools, is_brain);
-        crate::chat::plan_document::append_tools(
-            &mut tools,
-            plan_mode && !is_builder_conversation(conversation),
-        );
+        crate::chat::plan_document::append_tools(&mut tools, plan_mode && !builder_mode);
         let user_tools_available = (tools_capable || is_brain) && !tools.is_empty();
         agent_prepare::apply_skill_fallback_when_tools_unavailable(
             &mut effective_chat_tools,
@@ -763,6 +758,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             &resources.agents,
             chat_mode,
             builder_mode,
+            arm.is_some(),
         );
         if settings.chat_tools.native_tools.scheduled_tasks
             && !plan_mode
@@ -776,6 +772,9 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         } else {
             false
         };
+        if let Some(assistant) = &conversation.assistant_snapshot {
+            agent_prepare::apply_assistant_mcp_preferences(&mut tools, assistant);
+        }
         super::tooling::move_mcp_tools_to_end(&mut tools);
         crate::chat::tool_on_demand::configure_tools(
             &mut tools,
@@ -1006,10 +1005,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         };
         let executor = std::sync::Arc::new(RegistryToolExecutor {
             app: app.clone(),
-            skills: crate::skills::for_run(
-                skill_registry.clone(),
-                conversation.assistant_snapshot.as_ref(),
-            ),
+            skills: crate::skills::for_run(skill_registry.clone()),
             video_analysis: tokio::sync::Mutex::new(crate::chat::video_analysis::VideoTool::new(
                 conversation.clone(),
                 video_plan,
@@ -1108,6 +1104,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             events,
             handle,
             completion: Box::new(ReplyCompletion {
+                started_at,
                 settings,
                 run_id,
                 assistant_message_id,
@@ -1175,6 +1172,7 @@ fn finish_prepared_reply<'a, 'state: 'a>(
             ..
         } = request;
         let ReplyCompletion {
+            started_at,
             settings,
             run_id,
             assistant_message_id,
@@ -1188,10 +1186,16 @@ fn finish_prepared_reply<'a, 'state: 'a>(
             mut protocol_guard,
             _reply_guard,
         } = *completion;
+        let run_duration_ms = started_at.elapsed().as_millis() as u64;
         let (mut result, run_error) = match result {
             Ok(result) => (result, None),
             Err(crate::chat::session_policy::ApplicationRunError::Failed { cause, partial }) => {
-                (*partial, Some(cause.to_string()))
+                let error = partial
+                    .degraded
+                    .as_ref()
+                    .and_then(|card| card.detail.clone())
+                    .unwrap_or_else(|| cause.to_string());
+                (*partial, Some(error))
             }
             Err(error) => {
                 return finish_reply_failure(
@@ -1214,8 +1218,6 @@ fn finish_prepared_reply<'a, 'state: 'a>(
                     kind: "unknown".into(),
                     reason: error.clone(),
                     detail: None,
-                    tool_summaries: Vec::new(),
-                    total_tool_calls: Some(result.tool_records.len()),
                     text: error.clone(),
                 });
         }
@@ -1232,7 +1234,6 @@ fn finish_prepared_reply<'a, 'state: 'a>(
                     return Ok(ArmReplyOutcome {
                         history: None,
                         message: None,
-                        run_id: Some(run_id),
                         error: Some(error),
                     });
                 }
@@ -1272,7 +1273,7 @@ fn finish_prepared_reply<'a, 'state: 'a>(
         };
         if let Some(arm) = arm {
             // 多模型臂：构造 assistant 消息但**不落盘**，交协调者统一合并 + 一次性 save。
-            let message = build_assistant_message(
+            let mut message = build_assistant_message(
                 assistant_message_id,
                 result.content,
                 result.reasoning,
@@ -1293,7 +1294,7 @@ fn finish_prepared_reply<'a, 'state: 'a>(
                 )),
             );
             // 降级兜底的结构化描述挂到消息上，前端渲染成独立错误卡片（正文不再混故障文案）。
-            let mut message = message;
+            message.run_duration_ms = Some(run_duration_ms);
             message.cache_pair_input = result.cache_pairs.map(|pair| pair.0);
             message.cache_pair_read = result.cache_pairs.map(|pair| pair.1);
             message.degraded = result.degraded;
@@ -1301,7 +1302,6 @@ fn finish_prepared_reply<'a, 'state: 'a>(
             return Ok(ArmReplyOutcome {
                 history: Some(history_commit),
                 message: Some(message),
-                run_id: Some(run_id),
                 error: run_error,
             });
         }
@@ -1339,7 +1339,6 @@ fn finish_prepared_reply<'a, 'state: 'a>(
                 conversation.context_state.compression_count,
             );
         }
-        let terminal_content = result.content.clone();
         let terminal_outcome =
             crate::chat::agent_presentation::run_status(&result.status).to_string();
         let goal_assistant_message_id = assistant_message_id.clone();
@@ -1347,7 +1346,16 @@ fn finish_prepared_reply<'a, 'state: 'a>(
             .goal_state
             .as_ref()
             .filter(|g| g.active_run_id.as_deref() == Some(run_id.as_str()))
-            .map(|g| g.id.clone());
+            .map(|g| (g.id.clone(), result.content.clone()));
+        let terminal_content = if result
+            .degraded
+            .as_ref()
+            .is_some_and(|card| card.text == result.content)
+        {
+            String::new()
+        } else {
+            crate::chat::protocol::terminal_content(&result.content).to_owned()
+        };
         let goal_usage = result.usage.clone();
         let run_plan_update = message_plan.clone();
         push_assistant_message(
@@ -1366,6 +1374,7 @@ fn finish_prepared_reply<'a, 'state: 'a>(
             title_from_first_user,
             Some(run_entry),
             Some(crate::chat::agent_presentation::run_status(&result.status)),
+            run_duration_ms,
             result.usage,
             result.last_step_usage,
             message_plan,
@@ -1374,14 +1383,14 @@ fn finish_prepared_reply<'a, 'state: 'a>(
             Some(history_commit),
         )
         .await?;
-        if let Some(goal_id) = goal_run {
+        if let Some((goal_id, content)) = goal_run {
             *conversation = crate::chat::goal::record_run(
                 app,
                 &conversation.id,
                 &goal_id,
                 &run_id,
                 &goal_assistant_message_id,
-                &terminal_content,
+                &content,
                 goal_usage.as_ref(),
                 last_user_api_content.is_none(),
             )
@@ -1409,7 +1418,6 @@ fn finish_prepared_reply<'a, 'state: 'a>(
         Ok(ArmReplyOutcome {
             history: None,
             message: None,
-            run_id: None,
             error: None,
         })
     })
@@ -1420,15 +1428,10 @@ fn append_voice_orchestration_tools(
     is_brain: bool,
 ) {
     if is_brain {
-        tools.extend([
-            crate::mcp::types::native_kivio_list_agents_tool(),
-            crate::mcp::types::native_kivio_list_projects_tool(),
-            crate::mcp::types::native_kivio_list_conversations_tool(),
-            crate::mcp::types::native_kivio_read_conversation_tool(),
-            crate::mcp::types::native_kivio_create_conversation_tool(),
-            crate::mcp::types::native_kivio_send_message_tool(),
-            crate::mcp::types::native_kivio_interrupt_tool(),
-        ]);
+        tools.extend(
+            [crate::app_mcp::TOOL_SEARCH, crate::app_mcp::TOOL_CALL]
+                .map(crate::app_mcp::native_voice_gateway),
+        );
     }
 }
 
@@ -1448,7 +1451,6 @@ async fn finish_reply_failure(
         return Ok(ArmReplyOutcome {
             history: None,
             message: None,
-            run_id: Some(run_id.to_string()),
             error: Some(error),
         });
     }
@@ -1521,9 +1523,15 @@ fn append_main_subagent_tools(
     agents: &[crate::agents::AgentDefinition],
     chat_mode: bool,
     builder_mode: bool,
+    parallel_answer: bool,
 ) {
     if !chat_mode && !builder_mode {
         crate::chat::sub_agent::append_tool_definitions(tools, settings, agents);
+        if parallel_answer {
+            tools.retain(|tool| {
+                tool.source != "native" || tool.name != crate::chat::sub_agent::TASK_TOOL_NAME
+            });
+        }
     }
 }
 
@@ -1535,8 +1543,8 @@ mod tests {
     #[tokio::test]
     async fn dropped_preparation_retires_admitted_generation_and_preserves_sibling_run() {
         let state = crate::state::test_app_state();
-        let first = admit_reply_generation(&state, "conversation").unwrap();
-        let sibling = admit_reply_generation(&state, "conversation").unwrap();
+        let first = admit_reply_generation(&state, "conversation", None).unwrap();
+        let sibling = admit_reply_generation(&state, "conversation", None).unwrap();
         let generation = first.run_generation;
         let sibling_generation = sibling.run_generation;
         let preparation = async move {
@@ -1557,7 +1565,7 @@ mod tests {
             .is_generation_active("conversation", sibling_generation));
         drop(sibling);
         assert!(!state.chat_runtime().has_active_reply("conversation"));
-        assert!(admit_reply_generation(&state, "conversation").is_ok());
+        assert!(admit_reply_generation(&state, "conversation", None).is_ok());
     }
 
     #[test]
@@ -1567,16 +1575,24 @@ mod tests {
             ..Default::default()
         };
         let mut settings = crate::settings::Settings::default();
-        for (chat_mode, builder_mode, depth, expected_task, expected_wait) in [
-            (false, false, 2, true, true),
-            (false, false, 0, false, true),
-            (false, false, -1, true, true),
-            (true, false, 2, false, false),
-            (false, true, 2, false, false),
+        for (chat_mode, builder_mode, parallel_answer, depth, expected_task, expected_wait) in [
+            (false, false, false, 2, true, true),
+            (false, false, false, 0, false, true),
+            (false, false, false, -1, true, true),
+            (true, false, false, 2, false, false),
+            (false, true, false, 2, false, false),
+            (false, false, true, 2, false, true),
         ] {
             settings.chat_tools.task_max_recursion_depth = depth;
             let mut tools = Vec::new();
-            append_main_subagent_tools(&mut tools, &settings, &[], chat_mode, builder_mode);
+            append_main_subagent_tools(
+                &mut tools,
+                &settings,
+                &[],
+                chat_mode,
+                builder_mode,
+                parallel_answer,
+            );
             let task = tools
                 .iter()
                 .any(|tool| tool.name == crate::chat::sub_agent::TASK_TOOL_NAME);
@@ -1585,6 +1601,13 @@ mod tests {
                 .any(|tool| tool.name == crate::chat::sub_agent::WAIT_TOOL_NAME);
             assert_eq!(task, expected_task);
             assert_eq!(wait, expected_wait);
+            assert_eq!(
+                crate::chat::sub_agent::task::require_task_tool(&tools).is_ok(),
+                expected_task,
+            );
+            if parallel_answer {
+                assert!(tools.iter().any(|tool| tool.name == "eval"));
+            }
             assert_eq!(
                 crate::chat::plan::format_prompt(&plan, task.then_some("# Delegation"))
                     .contains("read-only planning investigations"),
@@ -1623,16 +1646,7 @@ mod tests {
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            [
-                "web_fetch",
-                "kivio_list_agents",
-                "kivio_list_projects",
-                "kivio_list_conversations",
-                "kivio_read_conversation",
-                "kivio_create_conversation",
-                "kivio_send_message",
-                "kivio_interrupt",
-            ]
+            ["web_fetch", "tool_search", "tool_call",]
         );
     }
 

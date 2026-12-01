@@ -1,4 +1,4 @@
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useT, type I18n } from '../components/i18n'
 import { AsyncQuestionsContext } from './asyncQuestionsContext'
 import { codexAsyncReplyEnvelope } from './asyncQuestionReply'
@@ -25,6 +25,7 @@ import type {
   AskUserStructuredContent,
   ToolCallRecord,
 } from './types'
+import { createAskUserDraftStorage, type AskUserDraft, type AskUserDraftStorage, type DraftAnswer } from './askUserTools'
 
 interface AskUserBlockProps {
   toolCall: ToolCallRecord
@@ -33,14 +34,9 @@ interface AskUserBlockProps {
    *  `inline` = 消息流里的痕迹，待答时只留一行「等待你回答」，答完显示答案摘要。
    *  两处同时渲染整张卡会出现两个可作答的副本。 */
   variant?: 'docked' | 'inline'
+  draftStorage?: AskUserDraftStorage | null
   /** 作答/跳过成功后通知宿主收起这张面板。 */
   onResolved?: () => void
-}
-
-interface DraftAnswer {
-  selectedOptionIds: string[]
-  customText: string
-  customTextEdited?: boolean
 }
 
 interface ParsedAskUser {
@@ -100,6 +96,7 @@ function normalizeQuestions(value: unknown): AskUserQuestion[] {
     questions.push({
       id,
       prompt,
+      isSecret: question.isSecret === true || question.is_secret === true,
       required: question.required !== false,
       value_schema: valueSchema,
       valueSchema,
@@ -210,11 +207,12 @@ function allowCustom(question: AskUserQuestion): boolean {
 }
 
 function stringValue(question: AskUserQuestion): boolean {
-  return (question.value_schema ?? question.valueSchema)?.type === 'string'
+  return question.options.length === 0 && (question.value_schema ?? question.valueSchema)?.type === 'string'
 }
 
 function draftCustomText(question: AskUserQuestion, answer: DraftAnswer): string | null {
   if (!allowCustom(question)) return null
+  if (question.isSecret) return answer.customText || null
   // Schema and prefilled strings preserve explicit empty values and whitespace.
   if ((stringValue(question) || question.defaultValue !== undefined) && answer.customTextEdited) return answer.customText
   return answer.customText.trim() || null
@@ -225,6 +223,25 @@ function draftHasAnswer(question: AskUserQuestion, answer?: DraftAnswer): boolea
   const hasSelection = answer.selectedOptionIds.length > 0
   const hasCustom = draftCustomText(question, answer) !== null
   return hasSelection || hasCustom
+}
+
+function canSubmitQuestion(question: AskUserQuestion, answer?: DraftAnswer): boolean {
+  const schema = question.valueSchema
+  if (!draftHasAnswer(question, answer)) {
+    return question.required === false || (schema?.type === 'array' && !schema.minItems)
+  }
+  if (schema?.type !== 'array') return true
+  const count = answer?.selectedOptionIds.length ?? 0
+  return !(typeof schema.minItems === 'number' && count < schema.minItems)
+    && !(typeof schema.maxItems === 'number' && count > schema.maxItems)
+}
+
+function multipleChoiceHint(question: AskUserQuestion, t: I18n): string {
+  const schema = question.valueSchema
+  if (typeof schema?.minItems !== 'number' && typeof schema?.maxItems !== 'number') return t.chatAskMultiple
+  const min = typeof schema.minItems === 'number' ? schema.minItems : 0
+  const max = Math.min(Number(schema.maxItems ?? question.options.length), question.options.length)
+  return t.chatAskSelectCount.replace('{count}', min === max ? String(min) : `${min}–${max}`)
 }
 
 function createDraft(parsed: ParsedAskUser | null): Record<string, DraftAnswer> {
@@ -251,11 +268,11 @@ function firstUnansweredIndex(parsed: ParsedAskUser | null, draft: Record<string
   return index >= 0 ? index : 0
 }
 
-function promptSignature(parsed: ParsedAskUser | null): string {
-  if (!parsed) return ''
-  return parsed.questions
-    .map((question) => `${question.id}:${question.options.map((option) => option.id).join(',')}`)
-    .join('|')
+function loadAskUserDraft(parsed: ParsedAskUser | null, signature: string, storage: AskUserDraftStorage): AskUserDraft {
+  const saved = storage.read()
+  if (saved?.signature === signature) return saved
+  const answers = createDraft(parsed)
+  return { signature, answers, questionIndex: firstUnansweredIndex(parsed, answers) }
 }
 
 function phaseLabel(phase: string, t: I18n): string {
@@ -277,7 +294,8 @@ function optionLabel(question: AskUserQuestion, optionId: string): string {
   return question.options.find((option) => option.id === optionId)?.label ?? optionId
 }
 
-function readonlySummary(question: AskUserQuestion, answer: AskUserAnswer | undefined, t: I18n): string {
+function readonlySummary(question: AskUserQuestion, answer: AskUserAnswer | undefined, phase: string, t: I18n): string {
+  if (question.isSecret) return phase === 'answered' ? t.chatAskPrivateAnswer : t.chatAskUnanswered
   const labels = answerSelectedIds(answer).map((optionId) => optionLabel(question, optionId))
   const custom = answerCustomText(answer)
   return [...labels, custom].filter(Boolean).join(' · ') || t.chatAskUnanswered
@@ -300,43 +318,46 @@ function preventMouseFocus(event: ReactMouseEvent<HTMLButtonElement>) {
   event.preventDefault()
 }
 
-export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onResolved }: AskUserBlockProps) {
+export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onResolved, draftStorage }: AskUserBlockProps) {
   const t = useT()
   const asyncQuestions = useContext(AsyncQuestionsContext)
   const parsed = useMemo(() => parseAskUser(toolCall, t.chatAskNeedsConfirm), [toolCall, t.chatAskNeedsConfirm])
   const parsedRef = useRef(parsed)
   parsedRef.current = parsed
   const docked = variant === 'docked'
-  const signature = promptSignature(parsed)
+  const signature = useMemo(() => JSON.stringify([
+    toolCall.id,
+    parsed?.questions.map((question) => [question.id, question.options.map((option) => option.id)]),
+  ]), [toolCall.id, parsed?.questions])
   const optionsRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const customInputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null)
-  const [draft, setDraft] = useState<Record<string, DraftAnswer>>(() => createDraft(parsed))
-  /** 草稿的同步镜像。两个用途，都是「不能等下一次渲染」：
-   *  ① 单题单选点一下就提交，要**当场**拿到含这次选择的草稿（`draft` 还是旧值）；
-   *  ② 同一批次里连点两下（React 会把它们合并成一次渲染）时，第二下要基于第一下的结果 ——
-   *     只读 `draft` 的话第二下会把第一下覆盖掉（多选实测：连点两项只剩后一项）。 */
+  const [localInteraction] = useState(createAskUserDraftStorage)
+  const interaction = draftStorage ?? localInteraction
+  const { submitting, error: submitError } = useSyncExternalStore(interaction.subscribe, interaction.submission, interaction.submission)
+  const [draft, setDraft] = useState(() => loadAskUserDraft(parsed, signature, interaction))
   const draftRef = useRef(draft)
-  const [currentIndex, setCurrentIndex] = useState(() => firstUnansweredIndex(parsed, createDraft(parsed)))
-  const submitRef = useRef<(skipped: boolean, draftOverride?: Record<string, DraftAnswer>) => void>(() => {})
   /** 键盘光标（与「已选中」是两回事：光标只是高亮，Enter 才落选）。 */
   const [activeIndex, setActiveIndex] = useState(0)
-  const [submitting, setSubmitting] = useState(false)
-  const submittingRef = useRef(false)
-  const [submitError, setSubmitError] = useState('')
   const questionCount = parsed?.questions.length ?? 0
-  const visibleIndex = questionCount > 0 ? Math.min(currentIndex, questionCount - 1) : 0
+  const visibleIndex = questionCount > 0 ? Math.min(draft.questionIndex, questionCount - 1) : 0
+  const updateDraft = (answers: AskUserDraft['answers'], questionIndex: number) => {
+    const next = { signature, answers, questionIndex }
+    draftRef.current = next
+    setDraft(next)
+    const sharedAnswers = { ...answers }
+    for (const question of parsed?.questions ?? []) {
+      if (question.isSecret) delete sharedAnswers[question.id]
+    }
+    interaction.write({ ...next, answers: sharedAnswers })
+  }
 
-  // 只在**换了另一条询问**时重置草稿。依赖里刻意不放 `parsed`：它是按 `toolCall` 记忆的，
-  // 而调用方常常每次渲染都新建 toolCall 对象（docked 面板就是从事件载荷现拼的），
-  // 放进去就变成「每次渲染都清空用户选到一半的答案」。`id + signature` 已经能唯一标定一条询问。
   useEffect(() => {
-    const nextDraft = createDraft(parsedRef.current)
+    if (draftRef.current.signature === signature) return
+    const nextDraft = loadAskUserDraft(parsedRef.current, signature, interaction)
     draftRef.current = nextDraft
     setDraft(nextDraft)
-    setCurrentIndex(firstUnansweredIndex(parsedRef.current, nextDraft))
-    setSubmitError('')
-  }, [toolCall.id, signature])
+  }, [interaction, signature])
 
   useLayoutEffect(() => {
     const el = listRef.current
@@ -380,10 +401,10 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
     && (!parsed.async || Boolean(asyncQuestions && !asyncQuestions.closedIds.has(toolCall.id)))
   const currentQuestion = parsed.questions[visibleIndex]
   const currentAnswer = currentQuestion
-    ? draft[currentQuestion.id] ?? { selectedOptionIds: [], customText: '' }
+    ? draft.answers[currentQuestion.id] ?? { selectedOptionIds: [], customText: '' }
     : { selectedOptionIds: [], customText: '' }
-  const allAnswered = parsed.questions.every((question) => question.required === false || draftHasAnswer(question, draft[question.id]))
-  const currentAnswered = currentQuestion ? draftHasAnswer(currentQuestion, currentAnswer) : false
+  const allAnswered = parsed.questions.every((question) => canSubmitQuestion(question, draft.answers[question.id]))
+  const currentAnswered = currentQuestion ? canSubmitQuestion(currentQuestion, currentAnswer) : false
   const isLastQuestion = visibleIndex >= parsed.questions.length - 1
   /** 单题（绝大多数情况）不显示进度条与上一题/下一题 —— 一道题的「1/1」和翻页键是纯噪声。 */
   const multiQuestion = parsed.questions.length > 1
@@ -393,8 +414,10 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
   const optionCount = currentQuestion?.options.length ?? 0
   /** 键盘光标可停的行数：选项 +（有自定义时）那一行。 */
   const rowCount = optionCount + (currentQuestion && allowCustom(currentQuestion) ? 1 : 0)
-  const multiline = (toolCall.name ?? toolCall.toolName ?? toolCall.tool_name ?? '').toLowerCase() === 'piextensioneditor'
+  const multiline = !currentQuestion?.isSecret && (
+    (toolCall.name ?? toolCall.toolName ?? toolCall.tool_name ?? '').toLowerCase() === 'piextensioneditor'
     || /[\r\n]/.test(currentQuestion?.defaultValue ?? '')
+  )
   const CustomInput = multiline ? 'textarea' : 'input'
 
   /** 纯函数：把「这一题选了这个选项」应用到草稿上。抽出来是因为「选中即提交」要**同步**拿到
@@ -412,7 +435,6 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
       : [optionId]
     // 单选题的选项与自定义文字互斥：否则「先打了字、又点了选项」会把两个答案一起交上去。
     const exclusive = !allowMultiple(question)
-      && (!(question.value_schema ?? question.valueSchema) || question.defaultValue !== undefined)
     return {
       ...current,
       [question.id]: exclusive
@@ -423,17 +445,12 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
 
   /** 点一行选项。单题单选时**直接落答案**（把新草稿同步传下去），不用再点提交。 */
   const pickOption = (question: AskUserQuestion, optionId: string) => {
-    if (submittingRef.current) return
-    const next = draftWithSelection(draftRef.current, question, optionId)
-    draftRef.current = next
-    setDraft(next)
-    if (!allowMultiple(question)) {
-      const questionIndex = parsed.questions.findIndex((item) => item.id === question.id)
-      if (questionIndex >= 0 && questionIndex < parsed.questions.length - 1) {
-        setCurrentIndex(questionIndex + 1)
-      }
-    }
-    if (answerOnPick) submitRef.current(false, next)
+    if (interaction.submission().submitting) return
+    const next = draftWithSelection(draftRef.current.answers, question, optionId)
+    const questionIndex = parsed.questions.findIndex((item) => item.id === question.id)
+    updateDraft(next, !allowMultiple(question) && questionIndex >= 0
+      ? Math.min(questionIndex + 1, parsed.questions.length - 1) : draftRef.current.questionIndex)
+    if (answerOnPick) void submit(false, next)
   }
 
   const handleListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -470,41 +487,35 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
   }
 
   const setCustomText = (questionId: string, customText: string) => {
-    if (submittingRef.current) return
+    if (interaction.submission().submitting) return
     const question = parsed.questions.find((item) => item.id === questionId)
-    const exclusive = Boolean(question)
-      && !allowMultiple(question!)
-      && (!(question!.value_schema ?? question!.valueSchema) || question!.defaultValue !== undefined)
+    const exclusive = question && !allowMultiple(question)
     const next = {
-      ...draftRef.current,
+      ...draftRef.current.answers,
       [questionId]: {
         selectedOptionIds: exclusive && (customText.trim() || question?.defaultValue !== undefined)
           ? []
-          : draftRef.current[questionId]?.selectedOptionIds ?? [],
+          : draftRef.current.answers[questionId]?.selectedOptionIds ?? [],
         customText,
         customTextEdited: true,
       },
     }
-    draftRef.current = next
-    setDraft(next)
+    updateDraft(next, draftRef.current.questionIndex)
   }
 
   const goPrevious = () => {
-    setCurrentIndex((index) => Math.max(0, index - 1))
+    updateDraft(draftRef.current.answers, Math.max(0, draftRef.current.questionIndex - 1))
   }
 
   const goNext = () => {
-    setCurrentIndex((index) => Math.min(parsed.questions.length - 1, index + 1))
+    updateDraft(draftRef.current.answers, Math.min(parsed.questions.length - 1, draftRef.current.questionIndex + 1))
   }
 
   const submit = async (skipped: boolean, draftOverride?: Record<string, DraftAnswer>) => {
-    if (submittingRef.current || (!parsed.async && !interactionId)) return
+    if (!parsed.async && !interactionId) return
     // 用镜像而不是 `draft`：自定义输入框按 Enter 时，那一次 onChange 的值还没进渲染。
-    const source = draftOverride ?? draftRef.current
-    submittingRef.current = true
-    setSubmitting(true)
-    setSubmitError('')
-    try {
+    const source = draftOverride ?? draftRef.current.answers
+    await interaction.submit(async () => {
       const answers = Object.fromEntries(parsed.questions
         .filter((question) => question.required !== false || draftHasAnswer(question, source[question.id]))
         .map((question) => {
@@ -532,19 +543,13 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
           ?? replies.map((reply) => `${reply.question}\n${reply.answer}`).join('\n\n')
         await asyncQuestions.reply(toolCall.id, skipped ? null : text)
       } else if (interactionId) {
-        await api.chatSubmitUserChoice(interactionId, answers, skipped)
+        await api.chatSubmitUserChoice(interactionId, skipped ? {} : answers, skipped)
       }
       // 答复成功后立即通知宿主收起面板；失败则保留面板供用户重试。
+      if (parsed.questions.some((question) => question.isSecret)) updateDraft({}, 0)
       onResolved?.()
-    } catch (error) {
-      setSubmitError(error instanceof Error ? error.message : String(error))
-    } finally {
-      submittingRef.current = false
-      setSubmitting(false)
-    }
+    })
   }
-
-  submitRef.current = (skipped, draftOverride) => { void submit(skipped, draftOverride) }
 
   return (
     <div aria-busy={submitting} className={`not-prose w-full overflow-hidden rounded-2xl border border-neutral-200/70 bg-[var(--theme-surface)]/95 text-[12px] leading-5 text-neutral-700 ${
@@ -562,9 +567,9 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
           {awaiting && currentQuestion?.required === false && (
             <span className="ml-1.5 text-[11px] font-normal text-neutral-400 dark:text-neutral-500">{t.chatAskOptional}</span>
           )}
-          {awaiting && multiSelect && (
+          {awaiting && currentQuestion && multiSelect && (
             <span className="ml-1.5 align-[1px] text-[11px] font-normal text-neutral-400 dark:text-neutral-500">
-              {t.chatAskMultiple}
+              {multipleChoiceHint(currentQuestion, t)}
             </span>
           )}
         </div>
@@ -588,7 +593,7 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
                 label={t.chatAskNext}
                 size="xs"
                 variant="ghost"
-                disabled={(!currentAnswered && currentQuestion?.required !== false) || isLastQuestion || submitting}
+                disabled={!currentAnswered || isLastQuestion || submitting}
                 onMouseDown={preventMouseFocus}
                 onClick={goNext}
               >
@@ -692,6 +697,7 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
                   </span>
                   <CustomInput
                     ref={(element: HTMLInputElement | HTMLTextAreaElement | null) => { customInputRef.current = element }}
+                    type={currentQuestion.isSecret ? 'password' : undefined}
                     value={currentAnswer.customText}
                     disabled={submitting}
                     rows={multiline ? 4 : undefined}
@@ -714,7 +720,7 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
                         listRef.current?.focus({ preventScroll: true })
                         return
                       }
-                      if (event.key !== 'Enter' || !draftHasAnswer(currentQuestion, draftRef.current[currentQuestion.id])) return
+                      if (event.key !== 'Enter' || !draftHasAnswer(currentQuestion, draftRef.current.answers[currentQuestion.id])) return
                       event.preventDefault()
                       // 与点选项同一套流转：单题单选直接提交；多题则翻到下一题，最后一题凑齐了再提交。
                       if (answerOnPick) void submit(false)
@@ -761,7 +767,7 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
                   {question.prompt}
                 </div>
                 <div className="mt-0.5 break-words text-[12px] leading-5 text-neutral-500">
-                  {parsed.async ? t.chatAskQuestionCollapsed : readonlySummary(question, parsed.answers[question.id], t)}
+                  {parsed.async ? t.chatAskQuestionCollapsed : readonlySummary(question, parsed.answers[question.id], parsed.phase, t)}
                 </div>
               </div>
             ))}

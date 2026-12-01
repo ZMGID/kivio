@@ -8,12 +8,12 @@ import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window'
 import {
   subscribeChatProtocol,
   subscribeChatProtocolIssues,
-  syncChatProtocol,
   type ChatProtocolDelivery,
   type ChatProtocolIssue,
 } from './chatProtocol'
 import type {
   ChatProtocolEvent,
+  ChatPendingInteractionSnapshot,
   ChatRetryStatusPayload,
   ChatRunEventEnvelope,
   ChatSegmentPayload as GeneratedChatSegmentPayload,
@@ -84,8 +84,11 @@ export type ChatStreamSegment = GeneratedChatSegmentPayload
 
 export type ChatStreamPayload = Extract<
   ChatRunEventEnvelope,
-  { type: 'run_started' | 'text_delta' | 'text_segment_replaced' | 'reasoning_delta' | 'stream_attempt_discarded' | 'run_completed' | 'run_cancelled' | 'run_failed' }
-> & { restoredFromSnapshot?: boolean }
+  { type: 'run_started' | 'text_delta' | 'text_segment_replaced' | 'reasoning_delta' | 'stream_attempt_discarded' | 'cli_connection_updated' | 'run_completed' | 'run_cancelled' | 'run_failed' }
+> & {
+  restoredFromSnapshot?: boolean
+  snapshotPendingInteractions?: readonly ChatPendingInteractionSnapshot[]
+}
 
 export type ChatExternalSendAttachment = {
   id: string
@@ -349,6 +352,8 @@ export type AskUserOption = {
 }
 
 export type AskUserQuestion = {
+  isSecret?: boolean
+  is_secret?: boolean
   id: string
   prompt: string
   required?: boolean
@@ -545,19 +550,8 @@ export type SkillFileEntry = {
   sizeBytes: number
 }
 
-export type AgentRuntimeConfig = {
-  kind: 'builtin' | 'external'
-  externalAgentId?: string | null
-  external_agent_id?: string | null
-  externalModel?: string | null
-  external_model?: string | null
-  externalReasoning?: string | null
-  external_reasoning?: string | null
-  externalSandbox?: string | null
-  external_sandbox?: string | null
-  externalAgentPreset?: string | null
-  external_agent_preset?: string | null
-}
+import type { AgentRuntimeConfig } from './externalCliSettings'
+export type { AgentRuntimeConfig } from './externalCliSettings'
 
 export type ChatModeConfig = {
   systemPrompt?: string
@@ -582,6 +576,7 @@ export type ChatConfig = {
   defaultAgentRuntime?: AgentRuntimeConfig
   /** 本地 CLI Agent 的每-CLI 覆盖，key = agent id。 */
   externalCliAgents?: Record<string, ExternalCliAgentConfig>
+  antigravityQuotaEnabled?: boolean
   /** Kivio Chat 运行时专属设置（与 Agent 分离）。 */
   chatMode?: ChatModeConfig
 }
@@ -757,6 +752,14 @@ export type SkillDetail = SkillMeta & {
 }
 
 /** Background tasks 面板的一条任务：内置后台命令或外部 CLI 后台任务（后台 Bash / 后台子代理）。 */
+export type ThreadWorkflowRun = {
+  id: string
+  workflow: string
+  status: 'waiting' | 'running' | 'succeeded' | 'paused' | 'cancelled'
+  wait: { name: string; question: { prompt: string } | null } | null
+  error: string | null
+}
+
 export type BackgroundTaskInfo = {
   id: string
   source: 'builtin' | 'external'
@@ -969,6 +972,7 @@ export type ModelInfo = {
   displayName?: string
   /** Latest upstream capability, separate from the user's explicit override. */
   advertisedVideoInput?: boolean
+  advertisedDisplayName?: string
   contextWindow?: number
   maxOutput?: number
   /** 模型级采样温度；未设置时请求不发送 temperature。 */
@@ -999,7 +1003,7 @@ export type ModelInfo = {
     cacheWrite?: number
     cacheWriteLong?: number
   }
-  /** 每模型额外请求体字段（原样 merge 进 chat/completions body 根部）。用于给严格 OpenAI-compat
+  /** 所选协议的模型级请求体默认字段。模型标识和传输模式由适配器决定。用于给严格 OpenAI-compat
    *  端点塞标准 schema 之外的私有旋钮，如 NVIDIA NIM / vLLM 的 chat_template_kwargs。仅用于 modelOverrides。 */
   extraBody?: Record<string, unknown>
   /** 该模型可选的思考等级（reasoning effort）。undefined=跟随模型库；`[]`=没有等级旋钮（请求不带
@@ -1008,11 +1012,11 @@ export type ModelInfo = {
 }
 
 // AI 模型提供商配置
-// apiKeys 是密钥池；activeKeyIndex 是用户点选的当前 Key。
-// 鉴权/配额失败时后端仍会自动切到池里其它 Key。
-export type ProviderOAuthConfig = { provider: 'codex' | 'kimi' | 'antigravity'; credentialId?: string }
+export type ProviderOAuthConfig = { provider: 'chatgpt' | 'codex' | 'kimi' | 'antigravity'; credentialId?: string; requiresReauthorization?: boolean }
+export type ChatGPTAccount = { credentialId: string; clientId: string; subject: string | null; email?: string | null; connected: boolean; planEnabled: boolean }
+export const CHATGPT_USAGE_URL = 'https://chatgpt.com/settings/usage'
 export type ProviderOAuthAccount = { email: string | null; name: string | null; accountId: string | null }
-export type ProviderOAuthUsage = { plan: string | null; fetchedAt: number; windows: { label: string; usedPercent: number | null; used: number | null; limit: number | null; resetsAt: number | null; resetHint?: string | null }[] }
+export type ProviderOAuthUsage = { plan: string | null; fetchedAt: number; balances?: { label: string; amount: number; currency: string }[]; windows: { label: string; usedPercent: number | null; used: number | null; limit: number | null; resetsAt: number | null; resetHint?: string | null }[] }
 export type ProviderOAuthLogin = { loginId: string; userCode: string; verificationUrl: string; interval: number; expiresAt: number }
 export type ProviderOAuthPoll = { status: 'pending' | 'authorized'; interval: number; auth: ProviderOAuthConfig | null }
 
@@ -1032,7 +1036,9 @@ export function isOpenCodeFree(provider: ModelProvider): boolean {
 
 export function providerAuthenticationReady(provider: ModelProvider): boolean {
   // API keys are optional for local/anonymous endpoints; OAuth still requires login.
-  return !provider.request.oauth || Boolean(provider.request.oauth.credentialId)
+  const auth = provider.request.oauth
+  if (auth) return Boolean(auth.credentialId && !auth.requiresReauthorization)
+  return !provider.apiKeys.some(key => key.trim()) || preferredApiKey(provider) !== null
 }
 
 export type SubagentRoleSummary = {
@@ -1043,12 +1049,13 @@ export type SubagentRoleSummary = {
   unsupported: string[]
 }
 
+export type ProviderProxyMode = 'inherit' | 'direct'
+
 export type ProviderRequestConfig = {
   oauth?: ProviderOAuthConfig | null
+  proxyMode: ProviderProxyMode
   /** 附加到该供应商所有请求上的自定义头。同名时覆盖 CLI 身份预设。 */
   customHeaders: { key: string; value: string }[]
-  /** 是否跟随系统代理。默认 true；关掉走直连。 */
-  useSystemProxy: boolean
   /**
    * 遗留 on/off。sanitize/normalize 时迁移进 `promptCacheRetention`，新配置不再写入。
    * @deprecated 使用 promptCacheRetention
@@ -1069,8 +1076,7 @@ export type ModelProvider = {
   id: string
   name: string
   apiKeys: string[]
-  /** 用户点选的当前 Key 下标。缺省 / 越界按 0。 */
-  activeKeyIndex?: number
+  disabledKeyIndices?: number[]
   baseUrl: string
   availableModels: string[]
   enabledModels: string[]
@@ -1089,8 +1095,7 @@ export type ProviderConnectionInput = {
   id?: string
   baseUrl: string
   apiKeys: string[]
-  /** 测试 / 拉模型时用这条；不传则后端回落已保存的点选下标。 */
-  activeKeyIndex?: number
+  disabledKeyIndices?: number[]
   model?: string
   apiFormat?: string
   /** 编辑中（可能尚未保存）的请求配置。不传则后端回落已保存的那份。 */
@@ -1232,6 +1237,18 @@ export type WebSearchConfig = {
   searchDepth: 'ultra-fast' | 'fast' | 'basic' | 'advanced'
 }
 
+export type NetworkProxyMode = 'system' | 'none' | 'custom'
+
+export type NetworkProxySettings = {
+  mode: NetworkProxyMode
+  /** http / https / socks5 / socks5h 代理地址，可含账号密码。切到其它模式时保留。 */
+  url: string
+  /** 不走代理的主机，逗号分隔。本机地址始终直连。 */
+  bypass: string
+}
+
+export type NetworkProxyTestResult = { latencyMs: number; status: number }
+
 export type Settings = {
   hotkey: string
   chatHotkey: string
@@ -1256,6 +1273,8 @@ export type Settings = {
   launchMinimizedToTray: boolean
   /** 关闭聊天窗口时隐藏复用（默认 false = 销毁）。下次打开无需重新加载，占用更多内存。 */
   keepChatWindowAlive?: boolean
+  /** 全局网络代理：所有出网请求、子进程与（Windows）窗口内网页内容都按它走。旧快照可省略。 */
+  networkProxy?: NetworkProxySettings
   /** 回复完成时发送系统通知，默认关闭；开启后正在查看该对话时不提醒。 */
   chatCompletionNotifications: boolean
   translatorProviderId: string
@@ -1464,6 +1483,8 @@ export type Note = {
   updatedAt: string
 }
 
+export type NoteEdit = Partial<Record<'title' | 'content' | 'folder', { before: string; after: string }>>
+
 /** 交给 Kivio AI 的安装任务（含官方 README URL + Kivio 契约） */
 export type PluginInstallBrief = {
   pluginId: string
@@ -1475,12 +1496,6 @@ export type PluginInstallBrief = {
 }
 
 export type UsageRange = 'today' | '1d' | '7d' | '30d' | '90d' | '365d' | 'all'
-
-export type ConversationCost = {
-  costUsd: number | null
-  unpricedRequests: number
-  skippedRecords: number
-}
 
 export type UsageStatsQuery = {
   range?: UsageRange
@@ -1582,6 +1597,10 @@ export type UsageGroupStats = {
 }
 
 export type UsageStatsResponse = {
+  revision: number
+  sampledAt: number
+  validUntil: number
+  utcOffset: number
   summary: UsageSummary
   trend: UsageTrendPoint[]
   logs: UsageRecord[]
@@ -1589,6 +1608,11 @@ export type UsageStatsResponse = {
   modelStats: UsageGroupStats[]
   totalLogs: number
   skippedRecords: number
+}
+
+export type UsageScanReport = {
+  revision: number
+  sources: { id: string; label: string; files: number; records: number; skipped: number; errors: string[] }[]
 }
 
 /** 一条 provider 请求调试记录（内存环形缓冲，脱敏，仅开发者面板可见）。 */
@@ -1708,19 +1732,8 @@ export type OfflineModelProgress = {
   error?: string | null
 }
 
-/** 把点选下标夹到密钥池范围内；空池为 0。 */
-export function clampedActiveKeyIndex(apiKeys: string[], index?: number): number {
-  if (apiKeys.length <= 0) return 0
-  if (!Number.isFinite(index) || (index ?? 0) < 0) return 0
-  return Math.min(Math.floor(index ?? 0), apiKeys.length - 1)
-}
-
-/** 删掉一条 Key 后，当前点选下标怎么跟着挪。 */
-export function activeKeyIndexAfterRemove(current: number, removedIdx: number, remaining: number): number {
-  if (remaining <= 0) return 0
-  if (removedIdx < current) return Math.max(0, current - 1)
-  if (removedIdx === current) return Math.min(current, remaining - 1)
-  return Math.min(current, remaining - 1)
+export function preferredApiKey(provider: ModelProvider): string | null {
+  return provider.apiKeys.find((key, i) => key.trim() && !provider.disabledKeyIndices?.includes(i))?.trim() || null
 }
 
 /**
@@ -1730,15 +1743,18 @@ export function activeKeyIndexAfterRemove(current: number, removedIdx: number, r
  * 即使协议仍是 Chat Completions，也可以开内置（请求改走 Responses 的服务端 web_search）。
  * 与 Rust 侧 `model_metadata::builtin_web_search_supported` 保持一致。
  */
-export function isOfficialDeepSeekApi(baseUrl?: string): boolean {
+function providerHostname(baseUrl?: string): string {
   const raw = (baseUrl ?? '').trim()
-  if (!raw) return false
+  if (!raw) return ''
   try {
-    const host = new URL(raw.includes('://') ? raw : `https://${raw}`).hostname.toLowerCase()
-    return host === 'api.deepseek.com'
+    return new URL(raw.includes('://') ? raw : `https://${raw}`).hostname
   } catch {
-    return false
+    return ''
   }
+}
+
+export function isOfficialDeepSeekApi(baseUrl?: string): boolean {
+  return providerHostname(baseUrl) === 'api.deepseek.com'
 }
 
 export function resolveProviderWebSearchMode<T extends 'off' | 'builtin' | 'third_party' | undefined>(mode: T, oauthProvider?: string): T | 'third_party' {
@@ -1755,7 +1771,7 @@ export function builtinWebSearchSupported(apiFormat?: string, baseUrl?: string, 
   ) {
     return true
   }
-  return apiFormat === 'openai_chat' && isOfficialDeepSeekApi(baseUrl)
+  return apiFormat === 'openai_chat' && ['api.deepseek.com', 'api.openai.com'].includes(providerHostname(baseUrl))
 }
 
 export type PromptCacheRetention = 'none' | 'short' | 'long'
@@ -1886,7 +1902,21 @@ export type VoiceCodexEvent = { sessionId: string } & (
 )
 
 
+export const peerSettingsApi = {
+    list: () => invoke<{
+      requests: { id: string; hint: string; thread: string }[]
+      incoming: { id: string; name: string; paired: boolean; repeatable_task: string | null; tasks: { id: string; title: string | null; text: string; execution?: { cwd?: string; sandbox?: string; project?: string; agent?: string }; route?: { agent?: string; model?: string; provider_id?: string; project_id?: string }; output_schema: Record<string, unknown> | null }[] }[]
+    }>('kivio_peer_settings', { action: { action: 'list' } }),
+    targets: () => invoke<{ targets: { id: string; name: string }[] }>('kivio_peer_settings', { action: { action: 'targets' } }),
+    invite: (thread: string, repeatableTask: string | null) => invoke<{ invitation: string; port: string; id: string }>('kivio_peer_settings', { action: { action: 'invite', thread, repeatable_task: repeatableTask } }),
+    connect: (requestId: string, invitation: string, port: number | null) => invoke<{ linked: string; notified: boolean }>('kivio_peer_settings', { action: { action: 'connect', request_id: requestId, invitation, port } }),
+    dismiss: (requestId: string) => invoke('kivio_peer_settings', { action: { action: 'dismiss', request_id: requestId } }),
+    revoke: (id: string) => invoke('kivio_peer_settings', { action: { action: 'revoke', id } }),
+    decide: (linkId: string, taskId: string, approve: boolean) => invoke('kivio_peer_settings', { action: { action: 'decide', link_id: linkId, task_id: taskId, approve } }),
+}
+
 export const api = {
+  onPeerReview: (listener: (kind: 'link' | 'task') => void) => on('kivio-peer-review', listener),
   voiceLiveStart: (args: { offerSdp: string; providerId?: string | null; model?: string | null }) =>
     invoke<VoiceLiveStart>('voice_live_start', args),
   voiceDelegate: (args: { conversationId: string; request: string }) =>
@@ -1906,13 +1936,15 @@ export const api = {
     }
   },
 
-  providerOAuthStart: (provider: ProviderOAuthConfig['provider'], useSystemProxy = true) =>
-    invoke<ProviderOAuthLogin>('provider_oauth_start', { provider, useSystemProxy }),
+  providerOAuthChatGPTAccounts: () => invoke<ChatGPTAccount[]>('provider_oauth_chatgpt_accounts'),
+  providerOAuthStart: (args: { provider: ProviderOAuthConfig['provider']; proxyMode: ProviderProxyMode; credentialId?: string }) =>
+    invoke<ProviderOAuthLogin>('provider_oauth_start', args),
   providerOAuthPoll: (loginId: string) => invoke<ProviderOAuthPoll>('provider_oauth_poll', { loginId }),
   providerOAuthCancel: (loginId: string) => invoke<void>('provider_oauth_cancel', { loginId }),
   providerOAuthAccount: (provider: ModelProvider) => invoke<ProviderOAuthAccount>('provider_oauth_account', { provider }),
   providerOAuthUsage: (provider: ModelProvider) => invoke<ProviderOAuthUsage>('provider_oauth_usage', { provider }),
-  providerOAuthDisconnect: (credentialId: string) => invoke<void>('provider_oauth_disconnect', { credentialId }),
+  providerOAuthDisconnect: (args: { credentialId: string; proxyMode: ProviderProxyMode }) =>
+    invoke<string | null>('provider_oauth_disconnect', args),
   desktopPetGetEnabled: () => invoke<boolean>('desktop_pet_get_enabled'),
   desktopPetSetEnabled: (enabled: boolean) =>
     invoke<boolean>('desktop_pet_set_enabled', { enabled }),
@@ -1947,6 +1979,8 @@ export const api = {
   webdavLoad: () => invoke<WebDavConfig>('webdav_load'),
   webdavSave: (input: WebDavConfigInput) => invoke<WebDavConfig>('webdav_save', { input }),
   webdavTest: (input: WebDavConfigInput) => invoke<void>('webdav_test', { input }),
+  networkProxyTest: (settings: NetworkProxySettings) =>
+    invoke<NetworkProxyTestResult>('network_proxy_test', { settings }),
   webdavList: () => invoke<WebDavBackup[]>('webdav_list'),
   webdavUpload: (kind: WebDavBackupKind) => invoke<void>('webdav_upload', { kind }),
   webdavDownload: (name: string) => invoke<WebDavDownload>('webdav_download', { name }),
@@ -1959,10 +1993,8 @@ export const api = {
     normalizeSettingsSnapshot(await invoke<SettingsSnapshot>('import_settings', { path, expectedVersion, trusted })),
   usageGetStats: (query?: UsageStatsQuery) =>
     invoke<UsageStatsResponse>('usage_get_stats', { query }),
-  usageGetConversationCost: (conversationId: string) =>
-    invoke<ConversationCost>('usage_get_conversation_cost', { conversationId }),
   usageClear: () => invoke<void>('usage_clear'),
-  usageSyncCli: (forcePrices = false) => invoke<{ sources: { id: string; label: string; files: number; records: number; skipped: number; errors: string[] }[] }>('usage_sync_cli', { forcePrices }),
+  usageSyncCli: (forcePrices = false) => invoke<UsageScanReport>('usage_sync_cli', { forcePrices }),
   getRequestDebugRecords: () =>
     invoke<RequestDebugRecord[]>('get_request_debug_records'),
   clearRequestDebugRecords: () => invoke<void>('clear_request_debug_records'),
@@ -1971,18 +2003,18 @@ export const api = {
   fetchModels: (providerId: string, provider?: ProviderConnectionInput) =>
     invoke<string[]>('fetch_models', { providerId, provider }),
   fetchModelCatalog: (providerId: string, provider?: ProviderConnectionInput) =>
-    invoke<{ models: string[]; capabilities: Record<string, NonNullable<ModelInfo['capabilities']>> }>('fetch_models', { providerId, provider, includeCapabilities: true }),
+    invoke<{ models: string[]; displayNames?: Record<string, string>; capabilities: Record<string, NonNullable<ModelInfo['capabilities']>> }>('fetch_models', { providerId, provider, includeCapabilities: true }),
   testProviderConnection: (providerId: string, provider?: ProviderConnectionInput) =>
     invoke<{ success: boolean; error?: string }>('test_provider_connection', { providerId, provider }),
 
   // 测试网络搜索：用传入的（可能未保存的）配置真实跑一次搜索
-  testWebSearch: (config: NonNullable<Settings['lens']['webSearch']>, query: string) =>
+  testWebSearch: (config: NonNullable<Settings['lens']['webSearch']>, query: string, imagePath?: string) =>
     invoke<{
       success: boolean
       provider?: string
-      results?: { title: string; url: string; content: string }[]
+      results?: { title: string; url: string; content: string; imageUrl?: string }[]
       error?: string
-    }>('test_web_search', { config, query }),
+    }>('test_web_search', { config, query, imagePath }),
 
   // 权限相关（macOS）
   getPermissionStatus: () => invoke<PermissionStatus>('get_permission_status'),
@@ -2007,7 +2039,13 @@ export const api = {
    */
   openLocalFile: (href: string, conversationId?: string | null) =>
     invoke<void>('open_local_file', { href, conversationId: conversationId ?? null }),
+  revealLocalFile: (path: string, conversationId?: string | null) =>
+    invoke<void>('reveal_local_file', { path, conversationId: conversationId ?? null }),
   openHtmlPreview: (html: string) => invoke<void>('open_html_preview', { html }),
+  /** 用系统默认程序打开工具生成的文件。 */
+  openGeneratedArtifact: (path: string) => invoke<void>('chat_open_generated_artifact', { path }),
+  /** 没有本地路径的旧产物：后端写成临时文件再交给默认程序。 */
+  openDataUrlFile: (name: string, dataUrl: string) => invoke<void>('open_data_url_file', { name, dataUrl }),
   openHtmlRender: (conversationId: string, attachmentId: string, themeCss: string) =>
     invoke<void>('open_html_render', { conversationId, attachmentId, themeCss }),
 
@@ -2045,17 +2083,19 @@ export const api = {
 
   /** 扩展 → 笔记 */
   notesList: () => invoke<NoteMeta[]>('notes_list'),
+  notesSearch: (query: string) => invoke<NoteMeta[]>('notes_search', { query }),
   notesRead: (id: string) => invoke<Note>('notes_read', { id }),
   notesCreate: (title: string, content: string, folder: string, origin: string) =>
     invoke<Note>('notes_create', { title, content, folder, origin }),
-  notesUpdate: (id: string, title: string, content: string, folder: string) =>
-    invoke<Note>('notes_update', { id, title, content, folder }),
+  notesUpdate: (id: string, edit: NoteEdit) => invoke<Note>('notes_update', { id, edit }),
   notesFoldersList: () => invoke<string[]>('notes_folders_list'),
   notesFolderCreate: (name: string) => invoke<string[]>('notes_folder_create', { name }),
   notesFolderRename: (oldName: string, newName: string) =>
     invoke<string[]>('notes_folder_rename', { old: oldName, new: newName }),
   notesFolderDelete: (name: string) => invoke<string[]>('notes_folder_delete', { name }),
   notesDelete: (id: string) => invoke<void>('notes_delete', { id }),
+  notesTrashList: () => invoke<NoteMeta[]>('notes_trash_list'),
+  notesRestore: (id: string) => invoke<void>('notes_restore', { id }),
   /** 在系统文件管理器里打开笔记目录（用户可直接拖入外部 .md）。返回该目录路径。 */
   notesOpenFolder: () => invoke<string>('notes_open_folder'),
   /** 笔记目录的绝对路径，用于订阅 workspace:activity 自动刷新。 */
@@ -2076,6 +2116,8 @@ export const api = {
     invoke<void>('automation_export', { id, path }),
   automationImport: (path: string) => invoke<Automation>('automation_import', { path }),
   automationRunsList: (id: string) => invoke<AutomationRunSummary[]>('automation_runs_list', { id }),
+  chatWorkflowRuns: (conversationId: string) => invoke<{ runs: ThreadWorkflowRun[] }>('chat_workflow_runs', { conversationId }),
+  onThreadWorkflowsChanged: (listener: (conversationId: string) => void) => on<string>('thread-workflows-changed', listener),
   automationActiveRun: (id: string) => invoke<AutomationRun | null>('automation_active_run', { id }),
   automationRunGet: (id: string, runId: string) => invoke<AutomationRun>('automation_run_get', { id, runId }),
   automationTestNode: (id: string, nodeId: string, input: NodeOutput) =>
@@ -2171,12 +2213,25 @@ export const api = {
         || event.type === 'text_segment_replaced'
         || event.type === 'reasoning_delta'
         || event.type === 'stream_attempt_discarded'
+        || event.type === 'cli_connection_updated'
         || event.type === 'run_completed'
         || event.type === 'run_cancelled'
         || event.type === 'run_failed'
       ) {
-        listener({ ...event, restoredFromSnapshot: delivery.source === 'snapshot' })
+        listener({
+          ...event,
+          restoredFromSnapshot: delivery.source === 'snapshot',
+          snapshotPendingInteractions: event.type === 'run_started' && delivery.source === 'snapshot'
+            ? delivery.pendingInteractions
+            : undefined,
+        })
       }
+    })
+  },
+  onTurnModelUpdated: (listener: (event: Extract<ChatProtocolEvent, { type: 'turn_model_updated' }>) => void) => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {})
+    return onChatProtocol(event => {
+      if (event.type === 'turn_model_updated') listener(event)
     })
   },
   onChatContext: (listener: (payload: ChatContextPayload) => void) => {
@@ -2403,7 +2458,6 @@ export const api = {
       listener({ issue, conversationId })
     }))
   },
-  chatSyncState: (conversationId: string) => syncChatProtocol(conversationId),
   onChatConversationsChanged: (listener: (payload: null) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
     return on<null>('chat-conversations-changed', listener)
@@ -2524,8 +2578,8 @@ export const api = {
     invoke<void>('chat_kill_background_command', { jobId }),
   chatMemoryGet: () =>
     invoke<ChatMemoryState>('chat_memory_get'),
-  chatMemorySave: (layer: 'l1' | 'l2', content: string) =>
-    invoke<ChatMemoryLayerContent>('chat_memory_save', { layer, content }),
+  chatMemorySave: (layer: 'l1' | 'l2', content: string, expectedContent: string) =>
+    invoke<ChatMemoryLayerContent>('chat_memory_save', { layer, content, expectedContent }),
   chatMemoryOpenFolder: () =>
     invoke<{ success: boolean; path?: string | null; error?: string | null }>(
       'chat_memory_open_folder',
@@ -2535,7 +2589,7 @@ export const api = {
   chatSavePastedAttachment: (name: string, dataBase64: string) =>
     invoke<ChatPastedImageResult>('chat_save_pasted_attachment', { name, dataBase64 }),
   chatInspectAttachmentPaths: (paths: string[]) =>
-    invoke<Array<{ path: string; name: string; type: 'image' | 'file' | 'video' | 'folder' }>>(
+    invoke<Array<{ path: string; name: string; type: 'image' | 'file' | 'video' | 'folder'; sizeBytes?: number }>>(
       'chat_inspect_attachment_paths',
       { paths },
     ),

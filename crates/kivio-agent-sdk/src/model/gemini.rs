@@ -11,9 +11,59 @@ use serde_json::Value;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GeminiThinkingMode {
     #[default]
+    ModelDefault,
     IncludeThoughts,
     Budget(i64),
     Level,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeminiThinkingProfile {
+    Unsupported,
+    Budget { maximum: i64, supports_off: bool },
+    Level,
+    Summaries,
+}
+
+impl GeminiThinkingProfile {
+    pub fn supports_off(self) -> bool {
+        matches!(
+            self,
+            Self::Budget {
+                supports_off: true,
+                ..
+            }
+        )
+    }
+}
+
+pub fn gemini_thinking_profile(model: &str) -> Option<GeminiThinkingProfile> {
+    use GeminiThinkingProfile::*;
+    let id = model.trim().rsplit('/').next()?.to_ascii_lowercase();
+    if id.starts_with("gemini-2.5-flash-image") {
+        Some(Unsupported)
+    } else if id.starts_with("gemini-2.5-flash") {
+        Some(Budget {
+            maximum: 24_576,
+            supports_off: true,
+        })
+    } else if id.starts_with("gemini-2.5-pro") {
+        Some(Budget {
+            maximum: 32_768,
+            supports_off: false,
+        })
+    } else if id.starts_with("gemini-3-pro-image") {
+        Some(Summaries)
+    } else if gemini_major_version(&id).is_some_and(|major| major >= 3) && !id.contains("live")
+        || matches!(
+            id.as_str(),
+            "gemini-flash-latest" | "gemini-flash-lite-latest"
+        )
+    {
+        Some(Level)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,10 +78,15 @@ pub enum GeminiResponseFormat {
 pub struct GeminiOptions {
     pub temperature: Option<f64>,
     pub thinking: GeminiThinkingMode,
+    /// Host metadata can mark the model as unable to accept generated thinking settings.
+    pub omit_thinking_config: bool,
     pub zero_budget_when_disabled: bool,
     pub image_output: bool,
+    /// Use the legacy OpenAPI Schema field for bridges that do not accept JSON Schema.
+    pub legacy_tool_parameters: bool,
+    /// Force IDs for compatible non-Gemini models; Gemini 3+ enables them automatically.
     pub include_tool_ids: bool,
-    /// Opaque host identity for native signature replay isolation.
+    /// Opaque host identity for native response and signature replay isolation.
     pub provider_id: Option<String>,
     pub response_format: GeminiResponseFormat,
     pub extra_body: Value,
@@ -83,6 +138,7 @@ impl GeminiProvider {
             ..self.config.options.clone()
         };
         let body = request_body(request, &options);
+        validate_request_body(&request.model, &body)?;
         if request.messages.iter().any(|message| {
             message
                 .content
@@ -167,12 +223,10 @@ impl crate::agent::provider_runtime::ModelRuntime for GeminiProvider {
 
 pub fn request_body(request: &GenerateRequest, options: &GeminiOptions) -> Value {
     let mut body = serde_json::json!({});
-    if let Some(extra) = options.extra_body.as_object() {
-        body.as_object_mut().unwrap().extend(extra.clone());
-    }
+    super::apply_body_options(&mut body, &options.extra_body, false);
     body["contents"] = Value::Array(contents_with_tool_ids(
         request,
-        options.include_tool_ids,
+        options.include_tool_ids || gemini_major_version(&request.model).is_some_and(|v| v >= 3),
         options.provider_id.as_deref(),
     ));
     if !body["generationConfig"].is_object() {
@@ -190,7 +244,7 @@ pub fn request_body(request: &GenerateRequest, options: &GeminiOptions) -> Value
     if options.image_output {
         body["generationConfig"]["responseModalities"] = serde_json::json!(["TEXT", "IMAGE"]);
     }
-    let declarations = gemini_function_declarations(&request.tools);
+    let declarations = function_declarations(&request.tools, options.legacy_tool_parameters);
     let mut tools = Vec::new();
     if !declarations.is_empty() {
         tools.push(serde_json::json!({"functionDeclarations":declarations}));
@@ -202,29 +256,123 @@ pub fn request_body(request: &GenerateRequest, options: &GeminiOptions) -> Value
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
-    if request.options.thinking_enabled {
-        let mut thinking = serde_json::json!({"includeThoughts":true});
-        match options.thinking {
-            GeminiThinkingMode::IncludeThoughts => {}
-            GeminiThinkingMode::Budget(budget) => thinking["thinkingBudget"] = Value::from(budget),
-            GeminiThinkingMode::Level => {
-                if let Some(level) = &request.options.thinking_level {
-                    thinking["thinkingLevel"] = Value::String(level.clone());
-                }
-            }
-        }
+    if let Some(thinking) = thinking_config(request, options) {
         body["generationConfig"]["thinkingConfig"] = thinking;
-    } else if options.zero_budget_when_disabled {
-        body["generationConfig"]["thinkingConfig"] = serde_json::json!({"thinkingBudget":0});
     }
-    if let Some(overrides) = request.options.provider_options.as_object() {
-        body.as_object_mut().unwrap().extend(overrides.clone());
-    }
+    super::apply_body_options(&mut body, &request.options.provider_options, false);
     if request.options.tool_choice == super::ToolChoice::None {
         body.as_object_mut().unwrap().remove("tools");
         body["toolConfig"] = serde_json::json!({"functionCallingConfig":{"mode":"NONE"}});
+    } else if has_combined_tools(&body) {
+        // Normalize final wire tools, including overrides. AUTO is unsupported
+        // with tool context circulation; explicit ANY/NONE choices remain intact.
+        if !body["toolConfig"].is_object() {
+            body["toolConfig"] = serde_json::json!({});
+        }
+        body["toolConfig"]["includeServerSideToolInvocations"] = Value::Bool(true);
+        if !body["toolConfig"]["functionCallingConfig"].is_object() {
+            body["toolConfig"]["functionCallingConfig"] = serde_json::json!({});
+        }
+        let mode = &mut body["toolConfig"]["functionCallingConfig"]["mode"];
+        if mode.is_null() || matches!(mode.as_str(), Some("AUTO" | "MODE_UNSPECIFIED")) {
+            *mode = Value::String("VALIDATED".into());
+        }
     }
     body
+}
+
+fn thinking_config(request: &GenerateRequest, options: &GeminiOptions) -> Option<Value> {
+    if options.omit_thinking_config {
+        return None;
+    }
+    let profile = if options.thinking == GeminiThinkingMode::ModelDefault {
+        gemini_thinking_profile(&request.model)
+    } else {
+        None
+    };
+    if profile == Some(GeminiThinkingProfile::Unsupported) {
+        return None;
+    }
+    if !request.options.thinking_enabled {
+        return (options.zero_budget_when_disabled || profile.is_some_and(|p| p.supports_off()))
+            .then(|| serde_json::json!({"thinkingBudget":0}));
+    }
+    let level = request.options.thinking_level.as_deref();
+    let mode = match profile {
+        Some(GeminiThinkingProfile::Level) => GeminiThinkingMode::Level,
+        Some(GeminiThinkingProfile::Budget { maximum, .. }) => match level {
+            Some("low") => GeminiThinkingMode::Budget(1024),
+            Some("medium") => GeminiThinkingMode::Budget(8192),
+            Some("high") => GeminiThinkingMode::Budget(maximum),
+            _ => GeminiThinkingMode::IncludeThoughts,
+        },
+        _ => options.thinking,
+    };
+    let mut thinking = serde_json::json!({"includeThoughts":true});
+    match mode {
+        GeminiThinkingMode::Budget(tokens) => thinking["thinkingBudget"] = tokens.into(),
+        GeminiThinkingMode::Level if level.is_some() => thinking["thinkingLevel"] = level.into(),
+        _ => {}
+    }
+    Some(thinking)
+}
+
+fn gemini_major_version(model: &str) -> Option<u32> {
+    let lower = model.to_ascii_lowercase();
+    let name = lower
+        .trim_start_matches("models/")
+        .strip_prefix("gemini-")?;
+    let name = name.strip_prefix("live-").unwrap_or(name);
+    name.chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+fn has_combined_tools(body: &Value) -> bool {
+    let Some(tools) = body["tools"].as_array() else {
+        return false;
+    };
+    let functions = tools.iter().any(|tool| {
+        tool.get("functionDeclarations")
+            .or_else(|| tool.get("function_declarations"))
+            .and_then(Value::as_array)
+            .is_some_and(|declarations| !declarations.is_empty())
+    });
+    functions
+        && tools.iter().any(|tool| {
+            [
+                "googleSearch",
+                "google_search",
+                "googleMaps",
+                "google_maps",
+                "urlContext",
+                "url_context",
+                "fileSearch",
+                "file_search",
+            ]
+            .iter()
+            .any(|key| tool.get(*key).is_some())
+        })
+}
+
+/// Known older models cannot combine built-in tools and function declarations.
+/// Unknown gateway aliases remain server-resolved; do not guess their capabilities.
+pub fn validate_request_body(model: &str, body: &Value) -> Result<(), ModelError> {
+    if has_combined_tools(body) && gemini_major_version(model).is_some_and(|v| v < 3) {
+        return Err(ModelError::new("当前 Gemini 模型不支持内置搜索与函数工具混用。请切换到 Gemini 3 或更新模型，或关闭内置联网搜索。"));
+    }
+    Ok(())
+}
+
+fn native_part(part: &Value, model: &str, provider_id: Option<&str>) -> MessagePart {
+    MessagePart::GeminiNativePart {
+        part: part.clone(),
+        path: None,
+        source_model: model.into(),
+        source_provider_id: provider_id.map(str::to_string),
+    }
 }
 
 pub fn decode_gemini_body(
@@ -245,6 +393,20 @@ pub fn decode_gemini_body(
     for call in &mut output.tool_calls {
         scope_signature(call, model, provider_id);
     }
+    let mut calls = output.tool_calls.iter();
+    let content = gemini_response_parts(&value)
+        .filter_map(|part| {
+            if part.get("functionCall").is_some() {
+                calls.next().map(PendingToolCall::replay_part)
+            } else {
+                Some(native_part(part, model, provider_id))
+            }
+        })
+        .collect();
+    output.canonical_message = Some(ModelMessage {
+        role: ModelRole::Assistant,
+        content,
+    });
     Ok(output)
 }
 
@@ -281,8 +443,7 @@ pub async fn decode_gemini_stream(
     let mut full = String::new();
     let mut reasoning_full = String::new();
     let mut tool_calls: Vec<PendingToolCall> = Vec::new();
-    // thoughtSignature 兜底（跨 chunk 记住，functionCall 自身没有时回退用它）。
-    let mut carry_sig: Option<String> = None;
+    let mut replay = Vec::new();
     let mut finish_reason = None;
     let mut usage: Option<ModelUsage> = None;
     let mut saw_terminal = false;
@@ -315,18 +476,15 @@ pub async fn decode_gemini_stream(
                 let code = provider_error_code(&value["error"]);
                 return Err(ModelError::from_provider_stream(code.as_deref(), err));
             }
-            // 逐 part：text/thought → 增量；functionCall → 完整工具调用。
-            // 先整块预扫一个候选签名（thoughtSignature 可能在 functionCall 兄弟 part 上、
-            // 且顺序不定），functionCall 自身无签名时回退用它。
-            if let Some(sig) = gemini_candidate_signature(&value) {
-                carry_sig = Some(sig);
-            }
+            // Keep signed parts in order. Server tools are replay data, never
+            // local executable calls; signatures must not move between parts.
             for part in gemini_response_parts(&value) {
+                if part.get("functionCall").is_none() {
+                    replay.push(native_part(part, model, provider_id));
+                }
                 if let Some(mut call) = gemini_tool_call_from_part(part) {
-                    if call.signature.is_none() {
-                        call.signature = carry_sig.clone().map(Into::into);
-                    }
                     scope_signature(&mut call, model, provider_id);
+                    replay.push(call.replay_part());
                     sink.emit(StreamPart::ToolCallStart {
                         id: call.id.clone(),
                         name: call.function_name.clone(),
@@ -396,6 +554,10 @@ pub async fn decode_gemini_stream(
     let mut output = stream_output(full, reasoning_full, tool_calls, finish_reason, usage);
     output.web_search = web_search;
     output.images = images;
+    output.canonical_message = Some(ModelMessage {
+        role: ModelRole::Assistant,
+        content: replay,
+    });
     Ok(output)
 }
 
@@ -471,6 +633,30 @@ fn gemini_parts_from_message(
     let mut parts = Vec::new();
     for part in &message.content {
         match part {
+            MessagePart::GeminiNativePart {
+                part,
+                source_model,
+                source_provider_id,
+                path,
+            } => {
+                let same_origin =
+                    source_model == model && source_provider_id.as_deref() == provider_id;
+                if same_origin && message.role == ModelRole::Assistant {
+                    if path.is_some()
+                        && part["inlineData"]["data"]
+                            .as_str()
+                            .is_none_or(str::is_empty)
+                    {
+                        parts.push(serde_json::json!({"text":super::MISSING_IMAGE_PLACEHOLDER}));
+                    } else {
+                        parts.push(part.clone());
+                    }
+                } else if part["thought"] != true {
+                    if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
+                        parts.push(serde_json::json!({"text":text}));
+                    }
+                }
+            }
             MessagePart::Video {
                 mime_type, data, ..
             } => {
@@ -546,6 +732,7 @@ fn gemini_parts_from_message(
             MessagePart::ToolResult {
                 tool_call_id,
                 content,
+                is_error,
                 ..
             } => {
                 // Gemini 按函数名关联；用 id→name 映射还原，回退用 id 本身。
@@ -554,10 +741,15 @@ fn gemini_parts_from_message(
                     .cloned()
                     .unwrap_or_else(|| tool_call_id.clone());
                 // response 必须是 JSON 对象；字符串输出包进 { output }。
-                let response = serde_json::from_str::<Value>(content)
+                let object = serde_json::from_str::<Value>(content)
                     .ok()
-                    .filter(|v| v.is_object())
-                    .unwrap_or_else(|| serde_json::json!({ "output": content }));
+                    .filter(Value::is_object);
+                let response = match object {
+                    Some(object) if !is_error || object.get("error").is_some() => object,
+                    Some(object) => serde_json::json!({ "error": object }),
+                    None if *is_error => serde_json::json!({ "error": content }),
+                    None => serde_json::json!({ "output": content }),
+                };
                 let mut part = serde_json::json!({
                     "functionResponse": { "name": name, "response": response }
                 });
@@ -577,7 +769,8 @@ fn gemini_parts_from_message(
                 }
             }
             // OpenAI Responses 专属的原生推理项：其它协议不识别，回放时忽略。
-            MessagePart::ReasoningItem { .. }
+            MessagePart::XaiOutput { .. }
+            | MessagePart::ReasoningItem { .. }
             | MessagePart::ChatReasoning { .. }
             | MessagePart::AnthropicThinking { .. }
             | MessagePart::AnthropicRedactedThinking { .. } => {}
@@ -619,7 +812,12 @@ fn merge_consecutive_gemini_roles(contents: &mut Vec<Value>) {
     }
 }
 
+/// Encode function declarations for a legacy OpenAPI-compatible bridge.
 pub fn gemini_function_declarations(tools: &[ModelTool]) -> Vec<Value> {
+    function_declarations(tools, true)
+}
+
+fn function_declarations(tools: &[ModelTool], legacy_parameters: bool) -> Vec<Value> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for tool in tools {
@@ -627,16 +825,80 @@ pub fn gemini_function_declarations(tools: &[ModelTool]) -> Vec<Value> {
         if name.is_empty() || !seen.insert(name) {
             continue;
         }
-        out.push(serde_json::json!({
+        let mut declaration = serde_json::json!({
             "name": name,
             "description": tool.description,
-            "parameters": normalize_gemini_schema(tool.input_schema.clone()),
-        }));
+        });
+        let mut schema = tool.input_schema.clone();
+        if legacy_parameters {
+            declaration["parameters"] = normalize_gemini_schema(schema);
+        } else {
+            normalize_json_schema_constants(&mut schema);
+            declaration["parametersJsonSchema"] = schema;
+        }
+        out.push(declaration);
     }
     out
 }
 
-/// Gemini 只收 OpenAPI 子集：剥 JSON Schema 专有键（`$schema`/`additionalProperties`/
+fn normalize_json_schema_constants(schema: &mut Value) {
+    if let Some(schemas) = schema.as_array_mut() {
+        for schema in schemas {
+            normalize_json_schema_constants(schema);
+        }
+        return;
+    }
+    let Some(schema) = schema.as_object_mut() else {
+        return;
+    };
+    if !schema.contains_key("enum")
+        && schema
+            .get("const")
+            .is_some_and(|value| value.is_string() || value.is_number())
+    {
+        // Gemini enforces enum constraints when sampling function arguments.
+        let value = schema.remove("const").unwrap();
+        schema.insert("enum".into(), Value::Array(vec![value]));
+    }
+    for key in [
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "dependencies",
+    ] {
+        if let Some(children) = schema.get_mut(key).and_then(Value::as_object_mut) {
+            for child in children.values_mut() {
+                normalize_json_schema_constants(child);
+            }
+        }
+    }
+    for key in [
+        "additionalProperties",
+        "unevaluatedProperties",
+        "propertyNames",
+        "items",
+        "prefixItems",
+        "additionalItems",
+        "unevaluatedItems",
+        "contains",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "not",
+        "if",
+        "then",
+        "else",
+        "contentSchema",
+    ] {
+        if let Some(child) = schema.get_mut(key) {
+            normalize_json_schema_constants(child);
+        }
+    }
+}
+
+/// 旧版 `parameters` 只收 OpenAPI 子集：剥 JSON Schema 专有键（`$schema`/`additionalProperties`/
 /// `$defs` 等），nullable `anyOf` 折成非空分支。递归处理 properties/items/组合子。
 /// `required` 只允许出现在 `type: object` 上，否则 Gemini 400
 ///（`required: only allowed for OBJECT type`，issue #33）。
@@ -732,13 +994,8 @@ fn output_from_gemini_response(value: &Value, label: &str) -> Result<GenerateOut
     let mut reasoning_parts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<PendingToolCall> = Vec::new();
     let mut images: Vec<GeneratedImageData> = Vec::new();
-    // thoughtSignature 可能在 functionCall 兄弟 part 上：先扫全 parts 取一个候选签名兜底。
-    let carry_sig = gemini_candidate_signature(value);
     for part in gemini_response_parts(value) {
-        if let Some(mut call) = gemini_tool_call_from_part(part) {
-            if call.signature.is_none() {
-                call.signature = carry_sig.clone().map(Into::into);
-            }
+        if let Some(call) = gemini_tool_call_from_part(part) {
             tool_calls.push(call);
         } else if let Some(image) = gemini_image_from_part(part) {
             images.push(image);
@@ -977,12 +1234,6 @@ fn gemini_part_thought_signature(part: &Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// 扫一个候选（或流片段）里所有 part，取第一个 thoughtSignature——签名可能不在
-/// functionCall part 自身上，而在同轮兄弟 part 上，且顺序不定。
-fn gemini_candidate_signature(value: &Value) -> Option<String> {
-    gemini_response_parts(value).find_map(gemini_part_thought_signature)
-}
-
 fn gemini_finish_reason_str(value: &Value) -> Option<String> {
     value
         .get("candidates")
@@ -1144,9 +1395,9 @@ mod tests {
             output
                 .tool_calls
                 .iter()
-                .map(|call| call.signature.as_ref().unwrap().value())
+                .map(|call| call.signature.as_ref().map(ProviderSignature::value))
                 .collect::<Vec<_>>(),
-            ["one", "two", "fallback"]
+            [Some("one"), Some("two"), None]
         );
         let saved = serde_json::to_vec(&output.replay_message()).unwrap();
         let mut request = GenerateRequest {
@@ -1171,7 +1422,12 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let call = &body["contents"][0]["parts"][0];
+            let call = body["contents"][0]["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|part| part.get("functionCall").is_some())
+                .unwrap();
             assert_eq!(call["thoughtSignature"].as_str(), expected);
             assert_eq!(call["functionCall"]["name"], "echo");
         }
@@ -1282,7 +1538,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_carries_signatures_and_preserves_images_reasoning_and_usage() {
+    async fn stream_keeps_signatures_on_their_parts_and_preserves_images_reasoning_and_usage() {
         let (parts, output) = streamed(vec![
             serde_json::json!({"response":{"candidates":[{"content":{"parts":[{"text":"plan", "thought":true, "thoughtSignature":"previous"}]}}]}}),
             serde_json::json!({"response":{"candidates":[{"content":{"parts":[
@@ -1309,13 +1565,7 @@ mod tests {
                 }
             })
             .unwrap();
-        assert_eq!(
-            call.signature
-                .as_ref()
-                .unwrap()
-                .replay_for("custom-model", Some("account-a")),
-            Some("previous")
-        );
+        assert!(call.signature.is_none());
         assert_eq!(
             parts
                 .iter()
@@ -1551,11 +1801,8 @@ mod tests {
         assert_eq!(body["toolConfig"]["functionCallingConfig"]["mode"], "AUTO");
         let decl = &body["tools"][0]["functionDeclarations"][0];
         assert_eq!(decl["name"], "glob");
-        // schema 归一化：JSON Schema 专有键被剥掉。
-        assert!(decl["parameters"].get("$schema").is_none());
-        assert!(decl["parameters"].get("additionalProperties").is_none());
         assert_eq!(
-            decl["parameters"]["properties"]["pattern"]["type"],
+            decl["parametersJsonSchema"]["properties"]["pattern"]["type"],
             "string"
         );
         // 绝不含 OpenAI 专有字段（撞 Gemini 400 的元凶）。

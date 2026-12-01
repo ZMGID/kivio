@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Local;
@@ -12,6 +13,7 @@ use crate::chat::commands::{
 };
 use crate::chat::memory::l1_prompt_block;
 use crate::chat::model::ModelUsage;
+use crate::chat::protocol::{emit_run_event, ChatRunEvent, ChatSegmentPayload};
 use crate::chat::storage::live_set_system_prompt;
 use crate::chat::types::{
     AgentTodoState, ChatMessageSegment, ChatMessageSegmentKind, ChatMessageSegmentPhase,
@@ -24,10 +26,9 @@ use crate::external_agents::prompt::{
 };
 use crate::external_agents::providers::claude::append_system_prompt_file_args;
 use crate::external_agents::registry::get_agent_def;
-use crate::external_agents::session::acp::AcpMcpServer;
-use crate::external_agents::session::live::LaunchConfig;
+use crate::external_agents::session::live::{LaunchConfig, SessionLease};
 use crate::external_agents::session::{
-    persist_delivered_session, resolve_agent_resume_context, stable_prompt_hash,
+    persist_delivered_session, resolve_agent_resume_context, save_live_binding, stable_prompt_hash,
 };
 use crate::external_agents::skill_stage::{skill_cwd_alias_segment, stage_active_skill};
 use crate::external_agents::slash::{self};
@@ -196,6 +197,7 @@ pub(crate) async fn run_external_cli_reply_in(
             state.external_live_sessions().reserve(&conversation.id)
         })
         .await?;
+    let cancellation = lease.cancel_on_drop();
     let conversation_id = conversation.id.clone();
     let finalizes_reply = std::sync::atomic::AtomicBool::new(false);
     let run = Box::pin(run_external_cli_reply_owned(
@@ -233,6 +235,7 @@ pub(crate) async fn run_external_cli_reply_in(
         }
     };
     lease.complete();
+    cancellation.disarm();
     result
 }
 
@@ -250,9 +253,10 @@ async fn run_external_cli_reply_owned(
     working_directory: Option<&std::path::Path>,
     run_generation: u64,
     run_id: &str,
-    lease: &crate::external_agents::session::live::SessionLease<'_>,
+    lease: &Arc<SessionLease>,
     finalizes_reply: &std::sync::atomic::AtomicBool,
 ) -> Result<ExternalCliTurnOutcome, String> {
+    let reply_started_at = Instant::now();
     let settings = state.settings_read().clone();
     let agent_id = conversation
         .agent_runtime
@@ -289,6 +293,11 @@ async fn run_external_cli_reply_owned(
             def.name
         )
     })?;
+    let workspace_only =
+        match app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>() {
+            Some(queue) => queue.delegated_workspace_only(app, conversation, &resolved_bin)?,
+            None => false,
+        };
     let launch_identity =
         crate::external_agents::overrides::LaunchIdentity::capture(def, &resolved_bin);
     if crate::external_agents::overrides::launch_revision(def.id) != Some(launch_revision) {
@@ -375,7 +384,7 @@ async fn run_external_cli_reply_owned(
     } else {
         live_set_system_prompt(app, conversation)
     };
-    let daemon_instructions = build_external_daemon_instructions(
+    let mut daemon_instructions = build_external_daemon_instructions(
         if is_slash {
             ""
         } else {
@@ -388,6 +397,15 @@ async fn run_external_cli_reply_owned(
             .as_ref(),
         &conversation.additional_directories,
     );
+    let schedule_mcp = settings.chat_tools.native_tools.scheduled_tasks
+        && !crate::external_agents::wsl::is_wsl_target(&resolved_bin)
+        && app
+            .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+            .is_some();
+    if !is_slash && schedule_mcp {
+        daemon_instructions.push_str("\n\n");
+        daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
+    }
 
     // A1：部分 CLI（目前只有 claude）的系统指令走**启动 flag** 而不是 prompt 正文。
     //
@@ -414,10 +432,14 @@ async fn run_external_cli_reply_owned(
     use crate::chat::types::ExternalHistoryMethod;
     let history_transition =
         prepare_history_transition(app, conversation, run_generation, is_slash).await?;
+    let (returning, coverage) =
+        super::session::handoff::take_for_turn(app, conversation, def, &cwd, is_slash)?;
     let rewind = history_transition
         .as_ref()
         .map(|history| match history.method {
-            ExternalHistoryMethod::Replay => NativeRewind::Replay,
+            ExternalHistoryMethod::Replay | ExternalHistoryMethod::ProviderHandoff => {
+                NativeRewind::Replay
+            }
             ExternalHistoryMethod::NativeRewind => plan_native_rewind(
                 app,
                 def,
@@ -425,7 +447,13 @@ async fn run_external_cli_reply_owned(
                 &visible_user_prompts(conversation),
             ),
         });
-    if rewind == Some(NativeRewind::Replay) {
+    if (rewind == Some(NativeRewind::Replay) && returning.is_none())
+        || (is_slash
+            && conversation
+                .external_history
+                .as_ref()
+                .is_some_and(|h| h.method == ExternalHistoryMethod::ProviderHandoff))
+    {
         crate::external_agents::session::forget_native_session(app, &conversation.id)?;
     }
     let mut history_attempt = None;
@@ -498,6 +526,21 @@ async fn run_external_cli_reply_owned(
             resume_ctx.skip_instructions,
             latest_user_message,
         )
+    };
+    let mut return_prompt = match (&returning, &history_transition) {
+        (Some((_, seen)), Some(history)) => {
+            let delta = super::prompt::provider_handoff_delta(
+                conversation,
+                history.prefix(conversation)?,
+                *seen,
+            );
+            Some(super::prompt::compose_provider_prompt(
+                composed.clone(),
+                &delta,
+                latest_user_message,
+            ))
+        }
+        _ => None,
     };
     let mut composed = composed;
     // A fresh native session that replaces a rewound one carries the remaining visible history
@@ -602,13 +645,18 @@ async fn run_external_cli_reply_owned(
         for prompt in pi_regenerate_root_prompt
             .iter_mut()
             .chain(rewind_first_prompt.iter_mut())
+            .chain(return_prompt.iter_mut())
         {
             prompt.full_prompt.push_str(&image_note);
             prompt.full_prompt.push_str(&file_note);
         }
     }
 
-    let mut extra_dirs = extra_allowed_dirs_for_agent(def, &settings.chat_tools.skill_scan_paths);
+    let mut extra_dirs = if workspace_only {
+        Vec::new()
+    } else {
+        extra_allowed_dirs_for_agent(def, &settings.chat_tools.skill_scan_paths)
+    };
     // 降级图片 / 文件需要 CLI 自己从磁盘读 → 把本会话附件目录加进 allowed-dir。
     if include_attachments && (!degraded_image_paths.is_empty() || !file_paths.is_empty()) {
         if let Ok(dir) = crate::chat::storage::conversation_attachments_dir(app, &conversation.id) {
@@ -661,6 +709,9 @@ async fn run_external_cli_reply_owned(
         include_partial_messages: true,
     };
 
+    // Discovery can initialize a profile. Take the reuse snapshot alongside argv resolution,
+    // including Claude's native model aliases, before opening a process for this turn.
+    let launch_identity = launch_identity.snapshot_for_argv(def, &resolved_bin)?;
     // Claude: external_model is catalog id (picker); wire value is settings-mapped runtime.
     // Resolve once at the boundary so launch argv and mid-session set_model share one id space.
     let wire_model = match def.run.model_selection {
@@ -675,9 +726,18 @@ async fn run_external_cli_reply_owned(
             .clone()
             .filter(|m| !m.is_empty() && m != "default"),
     };
+    let requested_reasoning = conversation.agent_runtime.external_reasoning.as_deref();
+    let wire_reasoning = if def.stream_format == StreamFormat::AntigravityAcp {
+        super::providers::antigravity::effective_reasoning(
+            wire_model.as_deref(),
+            requested_reasoning,
+        )
+    } else {
+        requested_reasoning
+    };
     let build_options = RuntimeBuildOptions {
         model: wire_model.clone(),
-        reasoning: conversation.agent_runtime.external_reasoning.clone(),
+        reasoning: wire_reasoning.map(str::to_owned),
         sandbox: conversation.agent_runtime.external_sandbox.clone(),
     };
 
@@ -784,7 +844,7 @@ async fn run_external_cli_reply_owned(
             | StreamFormat::AcpJsonRpc
             | StreamFormat::DshJsonRpc
             | StreamFormat::PiRpc
-            | StreamFormat::AntigravityStreamJson
+            | StreamFormat::AntigravityAcp
     );
     if lease.is_cancelled()
         || !state
@@ -793,9 +853,10 @@ async fn run_external_cli_reply_owned(
     {
         return Err("cancelled".into());
     }
-    if !launch_identity.still_current(def, &resolved_bin) {
+    if crate::external_agents::overrides::launch_revision(def.id) != Some(launch_revision) {
         return Err("external CLI configuration changed; retry".into());
     }
+    launch_identity.owner().ensure_current(def, &resolved_bin)?;
     let mut spawned_opt = if persistent {
         None
     } else {
@@ -844,14 +905,35 @@ async fn run_external_cli_reply_owned(
         crate::external_agents::workspace::resolve_detection_cwd(app, Some(&conversation.id))
             .map(|detection_cwd| slash::cache_key(&agent_id, &detection_cwd.to_string_lossy()))
             .unwrap_or_else(|_| slash::cache_key(&agent_id, &cwd.to_string_lossy()));
-    // 实时用量推送：**只推分子**。分母不实时——它在一轮内是常量，且唯一权威来源是 CLI 轮末
-    // 实报的 `result.modelUsage[model].contextWindow`（claude 的 `[1m]` beta / 环境覆盖 /
-    // 第三方 router 都只有它知道）。这里若拿静态表算个兜底分母下发，就会出现「回答中
-    // `claude-sonnet-5` ⇒ 200K、答完跳回 1M」。前端 `contextPanel.ts::applyLiveContextUsage`
-    // 对 `null` 分母保留已知旧窗口，所以不下发就是「沿用上一轮的分母」——正是要的语义。
+    let mut context_state = conversation.context_state.clone();
+    let context_model = conversation
+        .agent_runtime
+        .external_model
+        .clone()
+        .unwrap_or_default();
 
+    crate::external_agents::context::reset_changed_external_meter(
+        &mut context_state,
+        &agent_id,
+        &context_model,
+    );
     let mut emit_event = |event: UnifiedAgentEvent, actor_id: Option<Uuid>| {
+        if let Some(usage) = crate::external_agents::context::apply_external_context_event(
+            &mut context_state,
+            &agent_id,
+            &context_model,
+            &event,
+        ) {
+            crate::chat::protocol::emit_run_event(
+                app,
+                &run_id,
+                crate::chat::protocol::ChatRunEvent::ContextUsageUpdated { usage },
+            );
+        }
         if let Some(commands) = slash::slash_commands_from_event(&event) {
+            if def.slash_strategy == super::types::SlashStrategy::Antigravity {
+                return;
+            }
             state
                 .external_discovery()
                 .set_cached_external_slash_commands(slash_cache_key.clone(), commands);
@@ -889,21 +971,30 @@ async fn run_external_cli_reply_owned(
     // （`--permission-prompt-tool stdio`），从 argv 读回来就不可能与 `build_args` 分叉。
     // 没有这条 flag 的 CLI（dsh 的 `session/ask`）靠 `ask_user::needs_host` 开通道，
     // 否则问用户会卡在 `NO_PROVIDER`。
-    let approval_host = turn_needs_approval_host(&args, def).then(|| ApprovalHost {
-        app,
-        state,
-        conversation_id: &conversation_id,
-        run_id: &run_id,
-        generation: run_generation,
-        agent_id: &agent_id,
-        auto_allow_tools: std::sync::atomic::AtomicBool::new(
-            permission_mode_from_args(&args).is_some_and(
-                crate::external_agents::providers::claude::claude_mode_auto_allows_tools,
-            ) || (matches!(def.run.approval, ApprovalStrategy::GrokAlwaysApprove)
-                && args.iter().any(|arg| arg == "--always-approve"))
-                || crate::external_agents::ask_user::auto_allow_ordinary_tools(&agent_id),
-        ),
-    });
+    let approval_host =
+        (turn_needs_approval_host(&args, def) || use_chat_mcp_questions(def, &resolved_bin)).then(
+            || ApprovalHost {
+                app,
+                state,
+                conversation_id: &conversation_id,
+                run_id: &run_id,
+                generation: run_generation,
+                agent_id: &agent_id,
+                auto_allow_tools: std::sync::atomic::AtomicBool::new(
+                    permission_mode_from_args(&args).is_some_and(
+                        crate::external_agents::providers::claude::claude_mode_auto_allows_tools,
+                    ) || (matches!(def.run.approval, ApprovalStrategy::GrokAlwaysApprove)
+                        && args.iter().any(|arg| arg == "--always-approve"))
+                        || crate::external_agents::ask_user::auto_allow_ordinary_tools(&agent_id)
+                        || (matches!(
+                            def.stream_format,
+                            StreamFormat::AcpJsonRpc | StreamFormat::AntigravityAcp
+                        ) && build_options.sandbox.as_deref().map(str::trim).is_none_or(
+                            |mode| mode.is_empty() || def.delegation.is_unrestricted(Some(mode)),
+                        )),
+                ),
+            },
+        );
 
     // Drain stderr concurrently with the stdout read below: keeps a full stderr pipe from
     // blocking the child, and captures failure text a silent (non-JSON, empty-stdout) run would
@@ -915,13 +1006,21 @@ async fn run_external_cli_reply_owned(
     finalizes_reply.store(true, std::sync::atomic::Ordering::Release);
     let read_result = finish_turn_after_cancel(
         async {
+            if is_slash && def.id == "antigravity" {
+                if let Some(delta) = super::antigravity_slash::local_reply(
+                    &resolved_bin, &cwd, &runtime_ctx, &build_options, latest_user_message,
+                ).await {
+                    emit_event(UnifiedAgentEvent::TextDelta { delta }, None);
+                    return Ok(());
+                }
+            }
             if persistent {
                 // 本轮的启动配置指纹：变了就换进程（spec 第 8 条）。指令哈希只在**真的注入了**
                 // `--append-system-prompt-file` 时才有值——斜杠命令那一轮不注入，不参与判定。
                 let mut launch_config = launch_config_for_turn(
                     def.stream_format,
                     conversation.agent_runtime.external_model.as_deref(),
-                    conversation.agent_runtime.external_reasoning.as_deref(),
+                    wire_reasoning,
                     conversation.agent_runtime.external_sandbox.as_deref(),
                     conversation.agent_runtime.external_agent_preset.as_deref(),
                     system_prompt_file
@@ -931,45 +1030,72 @@ async fn run_external_cli_reply_owned(
                     &additional_dirs_key,
                 );
                 launch_config.identity = Some(launch_identity.clone());
+                // The MCP catalog is fixed when the resident CLI receives its credential.
+                if schedule_mcp {
+                    launch_config.flags.push_str("|kivio-schedule");
+                }
                 if def.stream_format == StreamFormat::CodexAppServer {
                     crate::external_agents::providers::codex::append_service_tier_fingerprint(
                         &mut launch_config.flags,
                         conversation.agent_runtime.external_service_tier.as_deref(),
                     );
                 }
-                run_persistent_turn(
+                let recover_antigravity_prompt = (!is_slash
+                    && def.stream_format == StreamFormat::AntigravityAcp)
+                    .then_some(|recovery: &Conversation| {
+                        let request = format!("{latest_user_message}{attachment_note}");
+                        let first_prompt = compose_external_prompt(
+                            &daemon_instructions,
+                            skill_body.as_deref(),
+                            skill_dir.as_deref(),
+                            skill_folder.as_deref(),
+                            false,
+                            &request,
+                        );
+                        crate::external_agents::prompt::compose_history_handoff(
+                            recovery,
+                            first_prompt,
+                            &request,
+                        )
+                        .map(|prompt| prompt.full_prompt)
+                    });
+                let mut wire_since = (!is_slash && def.usage_fallback == super::types::UsageFallbackStrategy::KimiWireLog)
+                    .then(|| chrono::Utc::now().timestamp_millis());
+                let result = run_persistent_turn(
                     app,
+                    &run_id,
                     state,
                     lease,
                     run_generation,
-                    &conversation_id,
-                    &agent_id,
-                    def.stream_format,
+                    conversation,
+                    def,
                     &resolved_bin,
                     &args,
                     &cwd,
                     // Claude: already resolved to runtime id above; other agents keep external_model.
                     wire_model.clone(),
-                    conversation.agent_runtime.external_reasoning.clone(),
+                    build_options.reasoning.clone(),
                     conversation.agent_runtime.external_sandbox.clone(),
                     conversation.agent_runtime.external_agent_preset.clone(),
                     &launch_config,
+                    resume_ctx.is_resuming,
                     rewind_first_prompt
                         .as_ref()
                         .map_or(composed.full_prompt.as_str(), |prompt| {
                             prompt.full_prompt.as_str()
                         }),
-                    &persistent_turn_prompt(
+                    &return_prompt.as_ref().map_or_else(|| persistent_turn_prompt(
                         def.stream_format,
                         &composed.full_prompt,
                         latest_user_message,
                         &attachment_note,
-                    ),
+                    ), |delta| std::borrow::Cow::Borrowed(delta.full_prompt.as_str())),
                     &image_blocks,
                     &extra_writable_roots,
                     &additional_cli_dirs,
                     pi_regenerate.as_ref(),
                     PersistentRewind {
+                        expected_resume_id: returning.as_ref().map(|(id, _)| id.clone()),
                         // The live process still holds the removed turns in memory.
                         reconnect: matches!(
                             rewind,
@@ -982,13 +1108,29 @@ async fn run_external_cli_reply_owned(
                         codex_visible_users: (rewind == Some(NativeRewind::CodexRevert))
                             .then(|| visible_user_prompts(conversation)),
                     },
-                    history_transition.as_ref().map(|history| history.id.as_str()),
+                    history_transition.as_ref().map(|history| history.id.clone()),
+                    recover_antigravity_prompt,
                     &mut history_attempt,
-                    &mut emit_event,
+                    &mut |event, actor| {
+                        if matches!(&event, UnifiedAgentEvent::Usage { usage } if usage.context_tokens.is_some())
+                            || matches!(&event, UnifiedAgentEvent::CliCompacted { .. })
+                        {
+                            wire_since = None;
+                        }
+                        emit_event(event, actor);
+                    },
                     &cancel_check,
                     approval_host.as_ref(),
                 )
-                .await
+                .await;
+                if let Some(start) = wire_since.filter(|_| result.is_ok() && !cancel_check()) {
+                    if let Some(event) = super::kimi_usage::completed_turn_context(
+                        app.clone(), conversation_id.clone(), cwd.clone(), start,
+                    ).await {
+                        if !cancel_check() { emit_event(event, None); }
+                    }
+                }
+                result
             } else {
                 // Defensive fallback for any future protocol intentionally left outside the live registry.
                 debug_assert_eq!(def.stream_format, StreamFormat::PiRpc);
@@ -1014,6 +1156,7 @@ async fn run_external_cli_reply_owned(
         },
     )
     .await;
+    let run_duration_ms = reply_started_at.elapsed().as_millis() as u64;
     if read_result.as_ref().err().map(String::as_str)
         == Some(crate::external_agents::session::live::CANCELLED_SESSION_LOST)
     {
@@ -1145,38 +1288,40 @@ async fn run_external_cli_reply_owned(
     let rewind_settled = rewind.is_some() && stream_outcome == "completed";
     // A Claude rewind resumed into a fork with a new id; keep resuming that fork from now on.
     let claude_forked = rewind_settled && matches!(rewind, Some(NativeRewind::ClaudeResumeAt(_)));
-    let actual_native_session_id = (matches!(
+    let use_live_native_id = matches!(
         def.stream_format,
-        StreamFormat::PiRpc | StreamFormat::AntigravityStreamJson
-    ) || claude_forked)
-        .then(|| crate::external_agents::session::load_live_handle(app, &conversation_id))
-        .flatten()
-        .map(|handle| handle.native_id);
+        StreamFormat::PiRpc | StreamFormat::AntigravityAcp
+    ) || claude_forked;
     if state
         .chat_runtime()
         .is_generation_active(&conversation_id, run_generation)
     {
         crate::chat::repository::repository(app)
-            .with_existing_conversation(app, &conversation_id, || {
-                state
+            .with_existing_conversation_storage(app, &conversation_id, move |app, id| {
+                let actual_native_session_id = use_live_native_id
+                    .then(|| crate::external_agents::session::load_live_handle(app, id))
+                    .flatten()
+                    .map(|handle| handle.native_id);
+                app.state::<AppState>()
                     .chat_runtime()
-                    .while_generation_active(&conversation_id, run_generation, || {
+                    .while_generation_active(id, run_generation, || {
                         persist_delivered_session(
                             app,
-                            &conversation_id,
+                            id,
                             def.id,
                             &resume_ctx,
                             actual_native_session_id.as_deref(),
                             // Skill content is per-turn; only session constants belong in this hash.
                             &daemon_instructions,
                             is_slash,
-                        )?;
-                        Ok(())
+                        )
                     })
                     .unwrap_or(Ok(()))
             })
             .await?;
     }
+
+    conversation.context_state = context_state;
 
     // A7：把 CLI 自压的边界落到会话上。此前只发了实时压缩更新、从不落盘，
     // 于是「已压缩 N 次」永远不涨、刷新或重开会话后分隔线消失（那条注释说要记一次压缩，
@@ -1195,8 +1340,26 @@ async fn run_external_cli_reply_owned(
             .push(boundary.clone());
     }
 
-    let terminal_content = content.clone();
+    let terminal_content = crate::chat::protocol::terminal_content(&content).to_owned();
     let terminal_outcome = stream_outcome.clone();
+    // An ACP process can disconnect after the user answers and before its tool result.
+    for record in tool_calls.iter_mut().filter(|record| {
+        matches!(
+            record.status,
+            ToolCallStatus::Running | ToolCallStatus::Pending
+        )
+    }) {
+        if let Some(answer) = state
+            .chat_interactions()
+            .take_answered_ask_user(&run_id, &record.id)
+        {
+            record.structured_content = Some(answer);
+        }
+    }
+    merge_cli_messages(
+        &mut tool_calls,
+        state.chat_protocol().take_cli_messages(&run_id),
+    );
     push_assistant_message(
         app,
         state,
@@ -1209,7 +1372,7 @@ async fn run_external_cli_reply_owned(
         } else {
             Some(reasoning)
         },
-        vec![],
+        state.chat_protocol().take_cli_artifacts(&run_id),
         tool_calls,
         vec![],
         segments,
@@ -1220,6 +1383,7 @@ async fn run_external_cli_reply_owned(
             AgentRunEntry::Regenerate => "regenerate",
         }),
         Some(&stream_outcome),
+        run_duration_ms,
         usage,
         None,
         None,
@@ -1230,6 +1394,16 @@ async fn run_external_cli_reply_owned(
     )
     .await?;
 
+    if terminal_outcome == "completed"
+        && !is_slash
+        && (entry == AgentRunEntry::Send || history_transition.is_some())
+    {
+        if let Err(error) =
+            super::session::handoff::remember_answer(app, conversation, def, coverage)
+        {
+            eprintln!("Could not checkpoint native handoff: {error}");
+        }
+    }
     crate::chat::protocol::finish_run(
         app,
         &run_id,
@@ -1289,11 +1463,10 @@ impl StreamSegmentTracker {
         segments: &mut Vec<ChatMessageSegment>,
         segment_order: &mut u32,
         tool_calls_len: usize,
-    ) -> ChatMessageSegment {
+    ) -> usize {
         if let Some(index) = self.native_text_items.get(id).copied() {
-            let segment = &mut segments[index];
-            segment.text.get_or_insert_default().push_str(delta);
-            return segment.clone();
+            segments[index].text.get_or_insert_default().push_str(delta);
+            return index;
         }
         self.reset_text();
         let segment = self.append(
@@ -1303,8 +1476,7 @@ impl StreamSegmentTracker {
             tool_calls_len,
             delta,
         );
-        self.native_text_items
-            .insert(id.to_string(), segments.len() - 1);
+        self.native_text_items.insert(id.to_string(), segment);
         self.reset_text();
         segment
     }
@@ -1317,17 +1489,18 @@ impl StreamSegmentTracker {
         segments: &mut Vec<ChatMessageSegment>,
         segment_order: &mut u32,
         tool_calls_len: usize,
-        is_answer: bool,
-    ) -> Option<(ChatMessageSegment, Option<String>)> {
+        phase: Option<ChatMessageSegmentPhase>,
+    ) -> Option<(usize, Option<String>)> {
         if let Some(index) = self.native_text_items.get(id).copied() {
-            let phase_changed =
-                is_answer && segments[index].phase != ChatMessageSegmentPhase::Answer;
-            if is_answer {
-                segments[index].phase = ChatMessageSegmentPhase::Answer;
+            let phase_changed = phase
+                .as_ref()
+                .is_some_and(|phase| &segments[index].phase != phase);
+            if let Some(phase) = phase {
+                segments[index].phase = phase;
             }
             let previous = segments[index].text.as_deref().unwrap_or_default();
             if previous == text {
-                return phase_changed.then(|| (segments[index].clone(), Some(String::new())));
+                return phase_changed.then(|| (index, Some(String::new())));
             }
             if let Some(suffix) = text.strip_prefix(previous) {
                 let delta = suffix.to_string();
@@ -1339,15 +1512,14 @@ impl StreamSegmentTracker {
                 return Some((segment, tail.then_some(delta)));
             }
             segments[index].text = Some(text.to_string());
-            return Some((segments[index].clone(), None));
+            return Some((index, None));
         }
         if text.is_empty() {
             return None;
         }
-        let mut segment = self.append_text_item(id, text, segments, segment_order, tool_calls_len);
-        if is_answer {
-            segment.phase = ChatMessageSegmentPhase::Answer;
-            segments.last_mut().unwrap().phase = ChatMessageSegmentPhase::Answer;
+        let segment = self.append_text_item(id, text, segments, segment_order, tool_calls_len);
+        if let Some(phase) = phase {
+            segments[segment].phase = phase;
         }
         Some((segment, Some(text.to_string())))
     }
@@ -1367,7 +1539,7 @@ impl StreamSegmentTracker {
         segment_order: &mut u32,
         tool_calls_len: usize,
         delta: &str,
-    ) -> ChatMessageSegment {
+    ) -> usize {
         let phase = segment_phase_for_tool_count(&kind, tool_calls_len);
         let active = match kind {
             ChatMessageSegmentKind::Reasoning => &mut self.active_reasoning_idx,
@@ -1376,15 +1548,15 @@ impl StreamSegmentTracker {
         if let Some(idx) = *active {
             if let Some(segment) = segments.get_mut(idx) {
                 if segment.kind == kind && segment.phase == phase {
-                    let merged = format!("{}{}", segment.text.as_deref().unwrap_or(""), delta);
-                    segment.text = Some(merged);
-                    return segment.clone();
+                    segment.text.get_or_insert_default().push_str(delta);
+                    return idx;
                 }
             }
         }
 
         *segment_order += 1;
-        let segment = ChatMessageSegment {
+        let index = segments.len();
+        segments.push(ChatMessageSegment {
             id: format!("seg_{}", Uuid::new_v4()),
             kind,
             phase,
@@ -1393,10 +1565,24 @@ impl StreamSegmentTracker {
             round: if tool_calls_len == 0 { None } else { Some(1) },
             text: Some(delta.to_string()),
             tool_call_id: None,
-        };
-        *active = Some(segments.len());
-        segments.push(segment.clone());
-        segment
+        });
+        *active = Some(index);
+        index
+    }
+}
+
+fn cli_stream_delta(segment: &ChatMessageSegment, delta: String) -> ChatRunEvent {
+    let payload = Some(ChatSegmentPayload::for_delta(segment));
+    if segment.kind == ChatMessageSegmentKind::Reasoning {
+        ChatRunEvent::ReasoningDelta {
+            delta,
+            segment: payload,
+        }
+    } else {
+        ChatRunEvent::TextDelta {
+            delta,
+            segment: payload,
+        }
     }
 }
 
@@ -1471,9 +1657,7 @@ pub(crate) async fn prepare_history_transition(
     run_generation: u64,
     is_slash: bool,
 ) -> Result<Option<crate::chat::types::ExternalHistoryTransition>, String> {
-    use crate::chat::types::{
-        ExternalHistoryDelivery, ExternalHistoryMethod, ExternalHistoryTransition,
-    };
+    use crate::chat::types::ExternalHistoryDelivery;
     if crate::external_agents::session::has_legacy_rewind(app, &conversation.id)
         && crate::chat::repository::repository(app)
             .get(app, &conversation.id)
@@ -1498,38 +1682,45 @@ pub(crate) async fn prepare_history_transition(
             || (conversation.external_history.is_none()
                 && crate::external_agents::session::has_legacy_rewind(app, &conversation.id)))
     {
-        let expected_history = conversation.external_history.clone();
-        let updated = crate::chat::repository::repository(app)
-            .mutate_expected(
-                app,
-                &conversation.id,
-                Some(conversation.revision),
-                |latest| {
-                    if !app
-                        .state::<AppState>()
-                        .chat_runtime()
-                        .is_generation_active(&conversation.id, run_generation)
-                        || latest.external_history != expected_history
-                    {
-                        return Err("External history transition changed".into());
-                    }
-                    let mut history =
-                        ExternalHistoryTransition::new(latest, ExternalHistoryMethod::Replay);
-                    history.through_message_id = history_before_request(&latest.messages)
-                        .last()
-                        .map(|message| message.id.clone());
-                    latest.external_history = Some(history);
-                    Ok(())
-                },
-            )
-            .await
-            .map_err(crate::chat::repository::repository_error)?;
-        *conversation = updated;
+        *conversation = persist_visible_history_replay(app, conversation, run_generation).await?;
         crate::external_agents::session::clear_history_rewound(app, &conversation.id);
     }
     Ok((!is_slash)
         .then(|| conversation.external_history.clone())
         .flatten())
+}
+
+async fn persist_visible_history_replay(
+    app: &AppHandle,
+    conversation: &Conversation,
+    run_generation: u64,
+) -> Result<Conversation, String> {
+    use crate::chat::types::{ExternalHistoryMethod, ExternalHistoryTransition};
+    crate::chat::repository::repository(app)
+        .mutate_expected(
+            app,
+            &conversation.id,
+            Some(conversation.revision),
+            |latest| {
+                if !app
+                    .state::<AppState>()
+                    .chat_runtime()
+                    .is_generation_active(&conversation.id, run_generation)
+                    || latest.external_history != conversation.external_history
+                {
+                    return Err("External history transition changed".into());
+                }
+                let mut history =
+                    ExternalHistoryTransition::new(latest, ExternalHistoryMethod::Replay);
+                history.through_message_id = history_before_request(&latest.messages)
+                    .last()
+                    .map(|message| message.id.clone());
+                latest.external_history = Some(history);
+                Ok(())
+            },
+        )
+        .await
+        .map_err(crate::chat::repository::repository_error)
 }
 
 /// The visible history before the request being sent (everything before the last user message).
@@ -1545,6 +1736,7 @@ fn history_before_request(
 
 /// Rewind work that must happen while the persistent connection is established.
 struct PersistentRewind {
+    expected_resume_id: Option<String>,
     /// Replace the live process: it still holds the removed turns in memory.
     reconnect: bool,
     /// Codex: revert the resumed thread to these visible prompts before the turn.
@@ -1583,12 +1775,12 @@ struct PiRegenerateRequest {
 #[allow(clippy::too_many_arguments)]
 async fn run_persistent_turn<E, C>(
     app: &AppHandle,
+    run_id: &str,
     state: &State<'_, AppState>,
-    lease: &crate::external_agents::session::live::SessionLease<'_>,
+    lease: &Arc<SessionLease>,
     run_generation: u64,
-    conversation_id: &str,
-    agent_id: &str,
-    protocol: StreamFormat,
+    conversation: &Conversation,
+    def: &RuntimeAgentDef,
     resolved_bin: &std::path::Path,
     args: &[String],
     cwd: &std::path::Path,
@@ -1597,6 +1789,7 @@ async fn run_persistent_turn<E, C>(
     sandbox: Option<String>,
     preset: Option<String>,
     launch_config: &LaunchConfig,
+    argv_resumes: bool,
     first_prompt: &str,
     reuse_prompt: &str,
     images: &[crate::external_agents::attachments::ImageBlock],
@@ -1604,7 +1797,8 @@ async fn run_persistent_turn<E, C>(
     additional_directories: &[String],
     pi_regenerate: Option<&PiRegenerateRequest>,
     rewind: PersistentRewind,
-    history_transition: Option<&str>,
+    mut history_transition: Option<String>,
+    recover_antigravity_prompt: Option<impl FnOnce(&Conversation) -> Result<String, String>>,
     history_attempt: &mut Option<crate::external_agents::session::HistoryAttempt>,
     emit: &mut E,
     cancel: &C,
@@ -1616,9 +1810,13 @@ where
     E: FnMut(UnifiedAgentEvent, Option<Uuid>),
     C: Fn() -> bool,
 {
+    use crate::external_agents::providers::antigravity::MISSING_RESUME_TARGET;
     use crate::external_agents::session::live::LiveSession;
     use crate::external_agents::session::{load_live_handle, LiveSessionHandle};
 
+    let conversation_id = conversation.id.as_str();
+    let agent_id = def.id;
+    let protocol = def.stream_format;
     let cwd_str = cwd.to_string_lossy().to_string();
     let protocol_tag = persistent_protocol_tag(protocol);
 
@@ -1639,7 +1837,7 @@ where
         .map(|h| h.native_id);
 
     if let (Some(transition), Some(native_id)) = (
-        history_transition,
+        history_transition.as_deref(),
         crate::external_agents::session::bound_native_session_id(app, conversation_id),
     ) {
         *history_attempt = Some(
@@ -1665,13 +1863,27 @@ where
     if cancel() {
         return Err("cancelled".into());
     }
-    let mut _busy = None;
-    let reusable_control = match state.external_live_sessions().claim_control(
+    let claimed_control = state.external_live_sessions().claim_control(
         conversation_id,
         agent_id,
         &cwd_str,
         launch_config,
-    )? {
+    )?;
+    let report_connection = |connecting: bool| {
+        emit_run_event(
+            app,
+            run_id,
+            ChatRunEvent::CliConnectionUpdated {
+                agent: connecting.then(|| def.name.to_owned()),
+            },
+        );
+    };
+    let mut connecting = force_reconnect || !matches!(&claimed_control, Some((_, _, true)));
+    if connecting {
+        report_connection(true);
+    }
+    let mut _busy = None;
+    let reusable_control = match claimed_control {
         Some((control, claimed, true)) if !force_reconnect => {
             _busy = Some(claimed);
             Some(control)
@@ -1690,15 +1902,25 @@ where
         pi_regenerate.filter(|_| matches!(protocol, StreamFormat::PiRpc))
     {
         let chat_credential = if !crate::external_agents::wsl::is_wsl_target(resolved_bin) {
-            Some(crate::app_mcp::issue_chat_credential(app, conversation_id).await?)
+            Some(
+                crate::app_mcp::issue_chat_credential(
+                    app,
+                    conversation_id,
+                    crate::app_mcp::ChatMcpClient::Standard,
+                )
+                .await?,
+            )
         } else {
             None
         };
+        let imported_source =
+            super::import::imported_pi_source(app, conversation_id, resumable_native.as_deref());
         let mut session = crate::external_agents::session::pi_rpc::PiRpcSession::connect(
             resolved_bin,
             &turn_args,
             cwd,
             resumable_native.as_deref(),
+            imported_source.as_deref(),
             chat_credential
                 .as_ref()
                 .map(|credential| (credential.url.as_str(), credential.authorization.as_str())),
@@ -1718,7 +1940,7 @@ where
             app,
             lease,
             conversation_id,
-            cancel,
+            run_generation,
             resolved_bin,
             LiveSession {
                 control: control.clone(),
@@ -1732,6 +1954,7 @@ where
                 busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             },
             LiveSessionHandle {
+                supports_load: true,
                 agent_id: agent_id.into(),
                 protocol: protocol_tag.into(),
                 native_id: native_id.clone(),
@@ -1755,10 +1978,22 @@ where
                 // We intended to continue an existing native session iff a matching handle was
                 // persisted. If the resume then fails and we fall back to fresh, the prior context
                 // is lost and the user must be told (R4) rather than silently getting a blank slate.
-                let mut intended_resume = resume_native.is_some();
+                let mut intended_resume = match protocol {
+                    StreamFormat::ClaudeStreamJson
+                        if turn_args
+                            .iter()
+                            .any(|arg| arg == "--session-id" || arg == "--resume") =>
+                    {
+                        turn_args.iter().any(|arg| arg == "--resume")
+                    }
+                    StreamFormat::PiRpc => resume_native.is_some() || argv_resumes,
+                    _ => resume_native.is_some(),
+                };
+                let mut recovered_prompt = None;
                 let connected = match connect_persistent_session(
                     app,
                     conversation_id,
+                    agent_id,
                     protocol,
                     resolved_bin,
                     &turn_args,
@@ -1774,21 +2009,51 @@ where
                 .await
                 {
                     Ok(connected) => connected,
-                    // Resume can fail during connect before the first turn: Claude reports a missing
-                    // conversation on stderr; dsh returns `session \"...\" not found` from session/open.
-                    // Clear the stale handle and retry fresh exactly once, with the normal reset notice.
-                    Err(err) if !dropped_resume && is_missing_resume_target(&err, agent_id) => {
+                    Err(err)
+                        if !dropped_resume
+                            && intended_resume
+                            && (is_missing_resume_target(&err, agent_id)
+                                || (rewind.expected_resume_id.is_some()
+                                    && protocol == StreamFormat::AcpJsonRpc
+                                    && err.contains("session/load")
+                                    && err.to_ascii_lowercase().contains("method not found"))
+                                || (protocol == StreamFormat::AntigravityAcp
+                                    && resume_native.is_some()
+                                    && err == MISSING_RESUME_TARGET)) =>
+                    {
                         dropped_resume = true;
-                        turn_args = drop_resume_for_fresh_session(
-                            app,
-                            conversation_id,
-                            agent_id,
-                            protocol,
-                            &turn_args,
-                        );
+                        if protocol == StreamFormat::AntigravityAcp {
+                            let recover = recover_antigravity_prompt.ok_or(
+                                "Antigravity 原生会话已不存在。请先发送一条普通消息恢复上下文，再运行命令。",
+                            )?;
+                            // A parked thread already has a committed handoff. Keep its history
+                            // boundary and let dispatch record the replacement native ID.
+                            recovered_prompt = Some(if history_transition.is_some() {
+                                recover(conversation)?
+                            } else {
+                                let recovery = persist_visible_history_replay(
+                                    app,
+                                    conversation,
+                                    run_generation,
+                                )
+                                .await?;
+                                let prompt = recover(&recovery)?;
+                                history_transition = recovery.external_history.map(|h| h.id);
+                                prompt
+                            });
+                        } else {
+                            turn_args = drop_resume_for_fresh_session(
+                                app,
+                                conversation_id,
+                                agent_id,
+                                protocol,
+                                &turn_args,
+                            );
+                        }
                         connect_persistent_session(
                             app,
                             conversation_id,
+                            agent_id,
                             protocol,
                             resolved_bin,
                             &turn_args,
@@ -1813,6 +2078,7 @@ where
                         connect_persistent_session(
                             app,
                             conversation_id,
+                            agent_id,
                             protocol,
                             resolved_bin,
                             &turn_args,
@@ -1829,7 +2095,44 @@ where
                     }
                     Err(err) => return Err(err),
                 };
+                // A resume acknowledgement for another native thread cannot receive even the full
+                // handoff. Close that connection without sending, then explicitly start a fresh one.
+                let connected = if connected.resumed
+                    && rewind
+                        .expected_resume_id
+                        .as_ref()
+                        .is_some_and(|expected| expected != &connected.native_id)
+                {
+                    close_live_control(&connected.control).await?;
+                    turn_args = drop_resume_for_fresh_session(
+                        app,
+                        conversation_id,
+                        agent_id,
+                        protocol,
+                        &turn_args,
+                    );
+                    connect_persistent_session(
+                        app,
+                        conversation_id,
+                        agent_id,
+                        protocol,
+                        resolved_bin,
+                        &turn_args,
+                        cwd,
+                        model.as_deref(),
+                        reasoning.as_deref(),
+                        sandbox.as_deref(),
+                        preset.as_deref(),
+                        None,
+                        additional_directories,
+                        None,
+                    )
+                    .await?
+                } else {
+                    connected
+                };
                 let PersistentConnection {
+                    supports_load,
                     control,
                     native_id,
                     resumed,
@@ -1842,7 +2145,7 @@ where
                     app,
                     lease,
                     conversation_id,
-                    cancel,
+                    run_generation,
                     resolved_bin,
                     LiveSession {
                         control: control.clone(),
@@ -1856,6 +2159,7 @@ where
                         busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                     },
                     LiveSessionHandle {
+                        supports_load,
                         agent_id: agent_id.into(),
                         protocol: protocol_tag.into(),
                         native_id,
@@ -1867,16 +2171,21 @@ where
                 // A resumed session already holds history → send only the latest message.
                 let prompt = if resumed {
                     reuse_prompt.to_string()
+                } else if let Some(prompt) = recovered_prompt {
+                    emit(
+                        UnifiedAgentEvent::StatusNote {
+                            text: "Antigravity 原生会话已不存在，正在用最近的可见文字历史继续。"
+                                .into(),
+                        },
+                        None,
+                    );
+                    prompt
                 } else {
+                    if intended_resume || dropped_resume {
+                        emit(context_reset_notice_event(), None);
+                    }
                     first_prompt.to_string()
                 };
-                // Intended to resume but ended up fresh → warn about the lost context.
-                // `dropped_resume` 走的也是这一条：resume 的目标会话被 claude 清理掉了，我们换了个
-                // 新会话继续 —— 用户该看到的正是这条**已有的**「上下文已重置」提示，
-                // 而不是 claude 那句英文原文（别为它新写一条文案，spec 第 2 条）。
-                if !resumed && (intended_resume || dropped_resume) {
-                    emit(context_reset_notice_event(), None);
-                }
                 (control, prompt)
             }
         }
@@ -1910,11 +2219,14 @@ where
         let outcome = drive_persistent_turn(
             &control,
             &delivery,
-            &|| {
-                launch_config.identity.as_ref().is_none_or(|identity| {
-                    get_agent_def(agent_id)
-                        .is_some_and(|def| identity.still_current(def, resolved_bin))
-                })
+            &|| match launch_config.identity.as_ref() {
+                Some(identity) => identity.owner().ensure_current(def, resolved_bin),
+                None => Ok(()),
+            },
+            || {
+                if std::mem::take(&mut connecting) {
+                    report_connection(false);
+                }
             },
             state
                 .chat_runtime()
@@ -1930,12 +2242,14 @@ where
             emit,
             cancel,
             approvals,
-            history_transition.map(|transition_id| HistoryDispatch {
-                app,
-                transition_id,
-                native_id: resumable_native.as_deref().unwrap_or_default(),
-                attempt: &mut *history_attempt,
-            }),
+            history_transition
+                .as_deref()
+                .map(|transition_id| HistoryDispatch {
+                    app,
+                    transition_id,
+                    native_id: resumable_native.as_deref().unwrap_or_default(),
+                    attempt: &mut *history_attempt,
+                }),
         )
         .await;
 
@@ -1944,9 +2258,6 @@ where
             Err(e) => e,
         };
 
-        // 会话是否还能留在注册表里。默认丢弃（entry 落地 ⇒ control sender 关闭 ⇒ actor 关停
-        // 子进程）；只有「协议级取消之后会话仍可用」的协议例外 —— 否则用户点一次「停止」
-        // 就把常驻进程连带杀掉，上下文延续与 0.1s 冷启动全部作废（见 `cancel_keeps_live_session`）。
         if !cancel_keeps_live_session(&err, protocol) {
             state
                 .external_live_sessions()
@@ -1996,15 +2307,13 @@ where
             // the conversation forever.
             PersistentFailureAction::RetryFresh => {
                 retried_after_failure = true;
-                emit(
-                    UnifiedAgentEvent::StatusNote {
-                        text: "reconnect".to_string(),
-                    },
-                    None,
-                );
             }
         }
 
+        if !connecting {
+            connecting = true;
+            report_connection(true);
+        }
         // Removing the registry entry does not close the actor while this local sender still
         // exists. dsh now enforces one writer per native session, so wait for the old process
         // before reopening that same id after a failed turn.
@@ -2015,7 +2324,7 @@ where
         let (next_control, resumed, reconnect_native) = reconnect_fresh(
             app,
             lease,
-            cancel,
+            run_generation,
             conversation_id,
             agent_id,
             protocol,
@@ -2056,40 +2365,39 @@ where
 
 async fn publish_live_session(
     app: &AppHandle,
-    lease: &crate::external_agents::session::live::SessionLease<'_>,
+    lease: &Arc<SessionLease>,
     conversation_id: &str,
-    cancel: &impl Fn() -> bool,
+    generation: u64,
     resolved_bin: &Path,
     session: crate::external_agents::session::live::LiveSession,
-    handle: crate::external_agents::session::LiveSessionHandle,
+    mut handle: crate::external_agents::session::LiveSessionHandle,
 ) -> Result<(), String> {
     let control = session.control.clone();
     lease.track(&control);
+    let lease = Arc::clone(lease);
+    let resolved_bin = resolved_bin.to_owned();
     crate::chat::repository::repository(app)
-        .with_existing_conversation(app, conversation_id, || {
-            if cancel() {
-                return Err("cancelled".into());
-            }
-            if session
-                .launch_config
-                .identity
-                .as_ref()
-                .is_some_and(|identity| {
-                    get_agent_def(&session.agent_id)
-                        .is_none_or(|def| !identity.still_current(def, resolved_bin))
+        .with_existing_conversation_storage(app, conversation_id, move |app, id| {
+            app.state::<AppState>()
+                .chat_runtime()
+                .while_generation_active(id, generation, || {
+                    if lease.is_cancelled() {
+                        return Err("cancelled".into());
+                    }
+                    if let Some(identity) = session.launch_config.identity.as_ref() {
+                        identity.owner().ensure_current(
+                            get_agent_def(&session.agent_id).ok_or("unknown external CLI")?,
+                            &resolved_bin,
+                        )?;
+                    }
+                    if handle.agent_id == "pi" && handle.native_path.is_none() {
+                        handle.native_path =
+                            super::import::imported_pi_source(app, id, Some(&handle.native_id))
+                                .map(|path| path.to_string_lossy().into_owned());
+                    }
+                    lease.publish(session, || save_live_binding(app, id, &handle))
                 })
-            {
-                return Err("external CLI launch configuration changed; retry".into());
-            }
-            lease.publish(session, || {
-                crate::external_agents::session::save_live_handle(app, conversation_id, &handle)?;
-                crate::external_agents::session::update_stored_session_id(
-                    app,
-                    conversation_id,
-                    &handle.agent_id,
-                    &handle.native_id,
-                )
-            })
+                .ok_or_else(|| "cancelled".to_string())?
         })
         .await?;
     let app = app.clone();
@@ -2118,10 +2426,10 @@ async fn close_live_control(
 /// `resume_native` 是 ACP / codex 的续接凭据（claude 的在 argv 里）。**不传 = 保证开新会话**，
 /// 也就保证了一条「上下文已重置」；而走到这里的原因常常只是上游 503 或改了 reasoning 档位。
 #[allow(clippy::too_many_arguments)]
-async fn reconnect_fresh<C: Fn() -> bool>(
+async fn reconnect_fresh(
     app: &AppHandle,
-    lease: &crate::external_agents::session::live::SessionLease<'_>,
-    cancel: &C,
+    lease: &Arc<SessionLease>,
+    generation: u64,
     conversation_id: &str,
     agent_id: &str,
     protocol: StreamFormat,
@@ -2149,6 +2457,7 @@ async fn reconnect_fresh<C: Fn() -> bool>(
     use crate::external_agents::session::LiveSessionHandle;
 
     let PersistentConnection {
+        supports_load,
         control,
         native_id,
         resumed,
@@ -2157,6 +2466,7 @@ async fn reconnect_fresh<C: Fn() -> bool>(
     } = connect_persistent_session(
         app,
         conversation_id,
+        agent_id,
         protocol,
         resolved_bin,
         args,
@@ -2174,7 +2484,7 @@ async fn reconnect_fresh<C: Fn() -> bool>(
         app,
         lease,
         conversation_id,
-        cancel,
+        generation,
         resolved_bin,
         LiveSession {
             control: control.clone(),
@@ -2188,6 +2498,7 @@ async fn reconnect_fresh<C: Fn() -> bool>(
             busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         },
         LiveSessionHandle {
+            supports_load,
             agent_id: agent_id.into(),
             protocol: protocol_tag.into(),
             native_id: native_id.clone(),
@@ -2225,7 +2536,7 @@ fn launch_config_for_turn(
             model, reasoning, sandbox, preset,
         );
     }
-    if matches!(protocol, StreamFormat::AntigravityStreamJson) {
+    if matches!(protocol, StreamFormat::AntigravityAcp) {
         let env: std::collections::BTreeMap<_, _> =
             crate::external_agents::overrides::env_for("antigravity")
                 .into_iter()
@@ -2319,7 +2630,7 @@ fn persistent_turn_prompt<'a>(
         StreamFormat::ClaudeStreamJson
         | StreamFormat::DshJsonRpc
         | StreamFormat::PiRpc
-        | StreamFormat::AntigravityStreamJson => composed_prompt.into(),
+        | StreamFormat::AntigravityAcp => composed_prompt.into(),
         _ if !attachment_note.is_empty() => {
             format!("{latest_user_message}{attachment_note}").into()
         }
@@ -2410,6 +2721,10 @@ fn persistent_failure_action(
     if possibly_sent {
         return PersistentFailureAction::Fatal;
     }
+    // Replaying the same launch recipe cannot repair a change of owner or host settings.
+    if crate::external_agents::errors::is_launch_configuration_error(err) {
+        return PersistentFailureAction::Fatal;
+    }
     if err == crate::external_agents::session::acp::NEEDS_RECONNECT {
         // Only relaunch once for a config change; a repeat means the relaunch didn't help.
         return if reconnected_for_config {
@@ -2428,8 +2743,6 @@ fn persistent_failure_action(
             PersistentFailureAction::ReconnectWithoutResume
         };
     }
-    // agy has no request ids or prompt acknowledgement. Replaying a failed in-flight
-    // turn could execute tools twice. Preserve the binding and let the user retry.
     if matches!(
         get_agent_def(agent_id).map(|def| def.run.retry),
         Some(RetryStrategy::NeverReplay)
@@ -2469,7 +2782,7 @@ fn is_missing_resume_target(err: &str, agent_id: &str) -> bool {
         Some(StreamFormat::AcpJsonRpc) => {
             crate::external_agents::session::acp::is_missing_acp_session_error(err)
         }
-        Some(StreamFormat::AntigravityStreamJson) | None => false,
+        Some(StreamFormat::AntigravityAcp) | None => false,
     }
 }
 
@@ -2557,6 +2870,10 @@ fn claude_elicitation_url(
     (url.starts_with("https://") || url.starts_with("http://")).then(|| url.to_string())
 }
 
+fn use_chat_mcp_questions(def: &RuntimeAgentDef, binary: &Path) -> bool {
+    def.run.chat_mcp_questions && !crate::external_agents::wsl::is_wsl_target(binary)
+}
+
 /// 本轮要不要建审批 / 问用户宿主。claude 看 argv 上的 `--permission-prompt-tool`；
 /// 没有这条 flag 的 CLI（dsh 的 `session/ask`）靠 `ask_user::needs_host` —— 加了
 /// codec 就会开通道。
@@ -2587,7 +2904,8 @@ pub(crate) struct HistoryDispatch<'a> {
 pub(crate) async fn drive_persistent_turn<E, C>(
     control: &crate::external_agents::session::live::SessionControl,
     delivery: &crate::external_agents::session::live::TurnDelivery,
-    launch_is_current: &impl Fn() -> bool,
+    validate_launch: &impl Fn() -> Result<(), String>,
+    on_dispatched: impl FnOnce(),
     cancelled: Option<tokio_util::sync::CancellationToken>,
     state: &AppState,
     conversation_id: &str,
@@ -2614,21 +2932,24 @@ where
     let (done_tx, done_rx) = oneshot::channel::<Result<(), String>>();
     // 审批通道只在宿主接得住时才建。会话侧据此决定 `can_use_tool` 是「问用户」还是走那条
     // fail-closed 的 error 兜底 —— 两种都绝不沉默（沉默 = 那一轮永久挂死）。
-    let (bridge, mut ask_rx, decision_tx) = match approvals {
-        Some(_) => {
-            let (ask_tx, ask_rx) = mpsc::channel(8);
-            let (decision_tx, decision_rx) = mpsc::channel(8);
-            (
-                Some(ApprovalBridge {
-                    requests: ask_tx,
-                    decisions: decision_rx,
-                }),
-                Some(ask_rx),
-                Some(decision_tx),
-            )
-        }
-        None => (None, None, None),
-    };
+    // Gemini asks through its session-scoped MCP tool. Its native ACP permission policy
+    // remains independent of this extra interactive tool.
+    let (bridge, mut ask_rx, decision_tx) =
+        match approvals.filter(|_| control.gemini_questions.is_none()) {
+            Some(_) => {
+                let (ask_tx, ask_rx) = mpsc::channel(8);
+                let (decision_tx, decision_rx) = mpsc::channel(8);
+                (
+                    Some(ApprovalBridge {
+                        requests: ask_tx,
+                        decisions: decision_rx,
+                    }),
+                    Some(ask_rx),
+                    Some(decision_tx),
+                )
+            }
+            None => (None, None, None),
+        };
     let permit = tokio::select! {
         permit = control.reserve() => permit.map_err(|_| "external CLI session ended".to_string())?,
         _ = async {
@@ -2641,9 +2962,7 @@ where
     if cancel() {
         return Err("cancelled".into());
     }
-    if !launch_is_current() {
-        return Err("external CLI launch configuration changed; retry".into());
-    }
+    validate_launch()?;
     if let Some(history) = history {
         if history
             .attempt
@@ -2662,6 +2981,12 @@ where
             );
         }
     }
+    let mut mcp_questions = control
+        .gemini_questions
+        .as_ref()
+        .zip(approvals)
+        .map(|(questions, _)| questions.begin_turn());
+    let mut mcp_answers = FuturesUnordered::new();
     let _observation = control.observe_generation(run_generation);
     state
         .chat_runtime()
@@ -2680,6 +3005,7 @@ where
             })
         })
         .ok_or_else(|| "cancelled".to_string())?;
+    on_dispatched();
 
     // 在飞的审批（可以有多条：claude 会并行调工具）。放 `FuturesUnordered` 而不是 spawn：
     // 借用 `app`/`state` 就够，不需要 `'static`，而且本函数返回时它们自然被丢弃。
@@ -2695,7 +3021,20 @@ where
     let mut resolved_interactions = std::collections::HashSet::new();
     let identity = SessionIdentity::from_control(control);
     let actor_id = identity.instance_id();
-    let mut handle_event = |event, resolved: &mut std::collections::HashSet<String>| {
+    use crate::app_mcp::gemini_questions::QuestionReceipts;
+    let mut mcp_receipts = QuestionReceipts::default();
+    let mut handle_event = |mut event,
+                            resolved: &mut std::collections::HashSet<String>,
+                            receipts: &mut QuestionReceipts| {
+        if control.gemini_questions.is_some() {
+            if let Some((id, card)) = receipts.observe(&mut event) {
+                if let Some(host) = approvals {
+                    state
+                        .chat_interactions()
+                        .remember_answered_ask_user(host.run_id, id, card);
+                }
+            }
+        }
         match event {
             UnifiedAgentEvent::InteractionResolved { interaction_id } => {
                 resolved.insert(interaction_id.clone());
@@ -2737,7 +3076,7 @@ where
                 // Invariant (A4): the actor sends every `event` before `done`, and mpsc preserves
                 // order, so all remaining events are already queued — drain them before returning.
                 while let Ok(event) = events_rx.try_recv() {
-                    handle_event(event, &mut resolved_interactions);
+                    handle_event(event, &mut resolved_interactions, &mut mcp_receipts);
                 }
                 break result.unwrap_or_else(|_| {
                     delivery.mark_possibly_sent();
@@ -2746,9 +3085,19 @@ where
             }
             maybe_event = events_rx.recv(), if events_open => {
                 match maybe_event {
-                    Some(event) => handle_event(event, &mut resolved_interactions),
+                    Some(event) => handle_event(event, &mut resolved_interactions, &mut mcp_receipts),
                     None => events_open = false,
                 }
+            }
+            Some(request) = async { mcp_questions.as_mut()?.recv().await }, if mcp_questions.is_some() => {
+                if let Some(host) = approvals {
+                    let id = Uuid::new_v4().to_string();
+                    pending_approvals.ids.push(id.clone());
+                    mcp_answers.push(host.answer_mcp_question(id, request));
+                }
+            }
+            Some(answer) = mcp_answers.next(), if !mcp_answers.is_empty() => {
+                mcp_receipts.deliver(answer);
             }
             // 会话侧送来一条「这个工具能用吗」⇒ 复用内置 agent 那条审批链路去问用户
             // （typed approval event + `chat_confirm_tool_call` 命令 + 同一张挂起表），
@@ -2762,11 +3111,22 @@ where
                 if let Some(host) = approvals {
                     if resolved_interactions.contains(&ask.interaction_id) { continue; }
                     pending_approvals.ids.push(ask.interaction_id.clone());
-                    in_flight.push(host.ask(ask));
+                    in_flight.push(async move {
+                        let mut question = None;
+                        let decision = host.ask(ask, |record| {
+                            question = record.structured_content.map(|card| UnifiedAgentEvent::QuestionResolved {
+                                id: record.id, name: record.name, card,
+                            });
+                        }).await;
+                        (decision, question)
+                    });
                 }
             }
             // 用户答了 ⇒ 把答复送回会话，由它写 `control_response`。
-            Some(decision) = in_flight.next(), if !in_flight.is_empty() => {
+            Some((decision, question)) = in_flight.next(), if !in_flight.is_empty() => {
+                if let Some(question) = question {
+                    handle_event(question, &mut resolved_interactions, &mut mcp_receipts);
+                }
                 if let Some(tx) = decision_tx.as_ref() {
                     let _: Result<_, _> = tx.send(decision).await;
                 }
@@ -2780,6 +3140,32 @@ where
     };
     // 未消费的答复对应的询问已经被会话侧拒掉了，丢弃即可。
     drop(decision_tx);
+    // The agent may disconnect after receiving the answer but before publishing its tool result.
+    // Keep that card using its local ID. Normal replies have already claimed their receipt.
+    if let Some(host) = approvals {
+        for (id, card) in mcp_receipts.unclaimed() {
+            emit(
+                UnifiedAgentEvent::ToolUse {
+                    id: id.clone(),
+                    name: "ask_user".into(),
+                    input: card.clone(),
+                },
+                actor_id,
+            );
+            state
+                .chat_interactions()
+                .remember_answered_ask_user(host.run_id, id.clone(), card);
+            emit(
+                UnifiedAgentEvent::ToolResult {
+                    tool_use_id: id,
+                    content: String::new(),
+                    structured_content: None,
+                    is_error: false,
+                },
+                actor_id,
+            );
+        }
+    }
     outcome
 }
 
@@ -2822,22 +3208,13 @@ pub(crate) struct ApprovalHost<'a> {
 }
 
 impl ApprovalHost<'_> {
-    /// 用户点停止 / 通道断开时 `request_tool_approval` 返回 false 并清掉挂起条目
-    /// —— **默认拒**。不设墙钟超时：60s 会把晚到的「允许」变成 Codex 的
-    /// `Rejected("rejected by user")`，原生 CLI 不会这样。
-    async fn ask(
-        &self,
-        ask: crate::external_agents::session::live::ApprovalAsk,
-    ) -> crate::external_agents::session::live::ApprovalDecision {
-        // 复用 `ToolCallRecord` 作为审批卡的载体：`request_tool_approval` 的入参就是它，
-        // 而它的 `format_tool_approval_summary` 已经会把 claude 的 `Write`/`file_path`
-        // 摘成人看得懂的一两行。只填审批需要的字段，其余留默认。
-        let record = ToolCallRecord {
-            id: ask.tool_call_id.clone(),
-            name: ask.tool_name.clone(),
+    fn tool_record(id: &str, name: &str, input: &serde_json::Value) -> ToolCallRecord {
+        ToolCallRecord {
+            id: id.to_string(),
+            name: name.to_string(),
             source: "external_cli".to_string(),
             server_id: None,
-            arguments: serde_json::to_string(&ask.input).unwrap_or_else(|_| "{}".to_string()),
+            arguments: serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string()),
             status: ToolCallStatus::Running,
             result_preview: None,
             error: None,
@@ -2850,7 +3227,49 @@ impl ApprovalHost<'_> {
             trace_id: None,
             span_id: None,
             structured_content: None,
+        }
+    }
+
+    async fn answer_mcp_question(
+        &self,
+        id: String,
+        request: crate::app_mcp::gemini_questions::Question,
+    ) -> crate::app_mcp::gemini_questions::Answer {
+        let crate::app_mcp::gemini_questions::Question { prompt, mut reply } = request;
+        let record = Self::tool_record(&id, "ask_user", &serde_json::json!(prompt));
+        let answer = tokio::select! {
+            answer = crate::chat::commands::interaction::request_user_response(
+                self.app, self.state, self.conversation_id, self.run_id, self.generation, &record, &id, prompt.clone(),
+            ) => answer,
+            _ = reply.closed() => {
+                self.forget(std::slice::from_ref(&id));
+                crate::chat::ask_user::cancelled_response()
+            },
         };
+        crate::app_mcp::gemini_questions::Answer {
+            id,
+            card: crate::chat::ask_user::structured_content(
+                &prompt,
+                &answer.phase,
+                &answer.answers,
+            ),
+            response: answer,
+            reply,
+        }
+    }
+
+    /// 用户点停止 / 通道断开时 `request_tool_approval` 返回 false 并清掉挂起条目
+    /// —— **默认拒**。不设墙钟超时：60s 会把晚到的「允许」变成 Codex 的
+    /// `Rejected("rejected by user")`，原生 CLI 不会这样。
+    async fn ask(
+        &self,
+        ask: crate::external_agents::session::live::ApprovalAsk,
+        on_answer: impl FnOnce(ToolCallRecord),
+    ) -> crate::external_agents::session::live::ApprovalDecision {
+        // 复用 `ToolCallRecord` 作为审批卡的载体：`request_tool_approval` 的入参就是它，
+        // 而它的 `format_tool_approval_summary` 已经会把 claude 的 `Write`/`file_path`
+        // 摘成人看得懂的一两行。只填审批需要的字段，其余留默认。
+        let record = Self::tool_record(&ask.tool_call_id, &ask.tool_name, &ask.input);
         // 问用户不是「要不要放行这个工具」，而是 CLI 在问用户一个问题。
         // 官方答法走各 CLI 自己的线（claude: 同一条 `can_use_tool` 回
         // `allow + updatedInput`；dsh: `session/ask` 回 `{ answers }`），
@@ -2860,7 +3279,7 @@ impl ApprovalHost<'_> {
         {
             if let Some(prompt) = (codec.parse)(&ask.input) {
                 return self
-                    .present_ask_user(&ask, record, prompt, |prompt, answered| {
+                    .present_ask_user(&ask, record, prompt, on_answer, |prompt, answered| {
                         (codec.encode)(&ask.input, prompt, answered)
                     })
                     .await;
@@ -2993,6 +3412,7 @@ impl ApprovalHost<'_> {
         // 例外是 CLI 标了必须人工确认的安全检查（危险 `rm` 等）：bypass 下 CLI 仍然问，
         // 正是要等一个人，宿主替他点「允许」就把这道保护拆了。
         if !ask.requires_manual_approval
+            && !ask.requires_user_interaction
             && self
                 .auto_allow_tools
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -3006,7 +3426,8 @@ impl ApprovalHost<'_> {
                 always: false,
             };
         }
-        let outcome = crate::chat::commands::interaction::request_tool_approval_outcome(
+        // A generic approval form has no stable per-tool grant key.
+        let outcome = crate::chat::commands::interaction::request_scoped_tool_approval(
             self.app,
             self.state,
             self.conversation_id,
@@ -3014,6 +3435,7 @@ impl ApprovalHost<'_> {
             self.generation,
             &record,
             &ask.interaction_id,
+            ask.tool_name != crate::external_agents::session::MCP_TOOL_APPROVAL,
         )
         .await;
         // 「总是允许」也告诉 claude 自己（t3code 同款），否则它在本会话里照样每次都来问，
@@ -3041,13 +3463,13 @@ impl ApprovalHost<'_> {
     /// 少了这一步，那条工具卡的载荷永远停在「等待作答」，而 CLI 随后回的
     /// `tool_result` 又不带结构化内容 ⇒ 看着像「答完什么都没留下」。
     /// 内置 agent 那条路早就这么做了（`agent/execute.rs` 的 ask_user 分支）。
-    /// 同一份载荷再留一份给**落盘记录**：流解析层建的 tool 记录只有原始入参，
-    /// 答案只有这里知道。不留的话刷新一次「问了什么 + 选了什么」就没了。
+    /// 由调用方在放行 CLI 前把公开答复写入本轮或后台子代理所属的历史记录。
     async fn present_ask_user(
         &self,
         ask: &crate::external_agents::session::live::ApprovalAsk,
         record: ToolCallRecord,
         prompt: crate::chat::ask_user::AskUserPromptPayload,
+        on_answer: impl FnOnce(ToolCallRecord),
         encode: impl FnOnce(
             &crate::chat::ask_user::AskUserPromptPayload,
             &crate::chat::ask_user::AskUserResponseResult,
@@ -3073,18 +3495,7 @@ impl ApprovalHost<'_> {
             &answered.phase,
             &answered.answers,
         ));
-        crate::chat::commands::interaction::emit_chat_tool_record(
-            self.app,
-            self.run_id,
-            &answered_record,
-        );
-        if let Some(content) = answered_record.structured_content.clone() {
-            self.state.chat_interactions().remember_answered_ask_user(
-                self.run_id,
-                answered_record.id.clone(),
-                content,
-            );
-        }
+        on_answer(answered_record);
         let approved = answered.phase == crate::chat::ask_user::ASK_USER_PHASE_ANSWERED;
         crate::external_agents::session::live::ApprovalDecision {
             interaction_id: ask.interaction_id.clone(),
@@ -3116,14 +3527,14 @@ impl ApprovalHost<'_> {
     }
 }
 
-fn persistent_protocol_tag(protocol: StreamFormat) -> &'static str {
+pub(super) fn persistent_protocol_tag(protocol: StreamFormat) -> &'static str {
     match protocol {
         StreamFormat::ClaudeStreamJson => "claude_stream_json",
         StreamFormat::CodexAppServer => "codex_app_server",
         StreamFormat::AcpJsonRpc => "acp_json_rpc",
         StreamFormat::PiRpc => "pi_rpc",
         StreamFormat::DshJsonRpc => "dsh_json_rpc",
-        StreamFormat::AntigravityStreamJson => "antigravity_stream_json",
+        StreamFormat::AntigravityAcp => "antigravity_acp",
     }
 }
 
@@ -3132,6 +3543,7 @@ fn persistent_protocol_tag(protocol: StreamFormat) -> &'static str {
 /// `child_pid` 是纯元数据（写进注册表条目供诊断 / 判定「两轮是不是同一个进程」），
 /// 任何关停路径都走 actor 的 `Close`，绝不按 pid 杀。
 struct PersistentConnection {
+    supports_load: bool,
     control: crate::external_agents::session::live::SessionControl,
     native_id: String,
     resumed: bool,
@@ -3228,7 +3640,7 @@ fn dsh_idle_sink(
             .external_live_sessions()
             .with_current(&conversation_id, &identity, || match effect {
                 DshIdleEffect::Event(event) => {
-                    apply_idle_dsh_event(&app, &conversation_id, event, &identity)
+                    apply_idle_external_event(&app, &conversation_id, event, &identity)
                 }
                 DshIdleEffect::Wake { text, model, usage } => {
                     let app = app.clone();
@@ -3354,20 +3766,21 @@ async fn present_dsh_idle_ask(
     let current = state
         .external_live_sessions()
         .is_identity_current(&conversation_id, &identity);
+    let mut answered_card = None;
     let decision = if persisted.is_some() && current {
         tokio::select! {
             biased;
             _ = identity.closed() => denied,
-            decision = host.ask(ask) => decision,
+            decision = host.ask(ask, |record| {
+                emit_chat_tool_record(&app, &run_id, &record);
+                answered_card = record.structured_content;
+            }) => decision,
         }
     } else {
         denied
     };
     if let Some(mut revision) = persisted {
-        if let Some(content) = state
-            .chat_interactions()
-            .take_answered_ask_user(&run_id, &tool_call_id)
-        {
+        if let Some(content) = answered_card {
             match crate::chat::repository::repository(&app)
                 .mutate(&app, &conversation_id, |conversation| {
                     let record = conversation
@@ -3447,7 +3860,7 @@ async fn persist_dsh_idle_ask_message(
     }
 }
 
-fn apply_idle_dsh_event(
+fn apply_idle_external_event(
     app: &AppHandle,
     conversation_id: &str,
     event: UnifiedAgentEvent,
@@ -3491,6 +3904,7 @@ fn apply_idle_dsh_event(
             preview,
             steps,
         } => {
+            let summary = (status != "running" && !preview.is_empty()).then(|| preview.clone());
             emit_live_subagent_progress(
                 app,
                 conversation_id,
@@ -3507,7 +3921,7 @@ fn apply_idle_dsh_event(
                 status,
                 preview,
                 steps,
-                None,
+                summary,
                 identity.clone(),
             ));
         }
@@ -3528,7 +3942,7 @@ fn apply_idle_dsh_event(
 
 /// 轮间到达的子代理卡更新怎么对应到卡。
 enum SubagentCardKey {
-    /// dsh / codex：精确匹配任务或子会话 id。
+    /// dsh / codex / grok：精确匹配任务、派工调用或子会话 id。
     Task(String),
     /// claude：任务帧直接带派出它的 `tool_use_id`，只认这一张卡。
     LaunchedBy(String),
@@ -3864,6 +4278,7 @@ async fn append_wake_turn_message(
 async fn connect_persistent_session(
     app: &AppHandle,
     conversation_id: &str,
+    agent_id: &str,
     protocol: StreamFormat,
     resolved_bin: &std::path::Path,
     args: &[String],
@@ -3902,16 +4317,26 @@ async fn connect_persistent_session(
             let dsh_idle_approvals =
                 dsh_idle_approvals_for(protocol, app, conversation_id, identity.clone());
             // WSL loopback may not reach the Windows-hosted MCP server.
+            let gemini_questions = get_agent_def(agent_id)
+                .filter(|def| use_chat_mcp_questions(def, resolved_bin))
+                .map(|_| crate::app_mcp::gemini_questions::GeminiQuestions::default());
             let chat_credential = if matches!(
                 protocol,
                 StreamFormat::ClaudeStreamJson
                     | StreamFormat::CodexAppServer
                     | StreamFormat::AcpJsonRpc
+                    | StreamFormat::AntigravityAcp
                     | StreamFormat::PiRpc
                     | StreamFormat::DshJsonRpc
             ) && !crate::external_agents::wsl::is_wsl_target(resolved_bin)
             {
-                Some(crate::app_mcp::issue_chat_credential(app, conversation_id).await?)
+                use crate::app_mcp::ChatMcpClient;
+                let client = match gemini_questions.clone() {
+                    Some(questions) => ChatMcpClient::Gemini(questions),
+                    None if protocol == StreamFormat::AntigravityAcp => ChatMcpClient::Antigravity,
+                    None => ChatMcpClient::Standard,
+                };
+                Some(crate::app_mcp::issue_chat_credential(app, conversation_id, client).await?)
             } else {
                 None
             };
@@ -3920,28 +4345,6 @@ async fn connect_persistent_session(
                 .map(|credential| (credential.url.as_str(), credential.authorization.as_str()));
 
             match protocol {
-                StreamFormat::AntigravityStreamJson => {
-                    use crate::external_agents::session::antigravity::{
-                        spawn_antigravity_session_actor, AntigravitySession,
-                    };
-                    let session = AntigravitySession::connect(
-                        resolved_bin,
-                        args,
-                        cwd,
-                        resume_native.as_deref(),
-                    )
-                    .await?;
-                    let native_id = session.session_id().to_string();
-                    let child_pid = session.child_pid();
-                    Ok(PersistentConnection {
-                        control: spawn_antigravity_session_actor(session),
-                        native_id,
-                        resumed: resume_native.is_some(),
-                        child_pid,
-                        chat_credential,
-                    }
-                    .identified(&identity))
-                }
                 StreamFormat::ClaudeStreamJson => {
                     // claude 的会话 id 走**启动参数**，不像 codex / ACP 在握手 RPC 里传 ——
                     // 所以这里要看/改 argv 而不是传参。
@@ -3997,6 +4400,7 @@ async fn connect_persistent_session(
                     let id = session.session_id().to_string();
                     let child_pid = session.child_pid();
                     Ok(PersistentConnection {
+                        supports_load: true,
                         control: spawn_claude_stream_session_actor_with_sink(
                             session,
                             background_task_sink,
@@ -4043,6 +4447,7 @@ async fn connect_persistent_session(
                         let id = session.thread_id().to_string();
                         let child_pid = session.child_pid();
                         return Ok(PersistentConnection {
+                            supports_load: true,
                             control: spawn_codex_session_actor(session),
                             native_id: id,
                             resumed: true,
@@ -4064,6 +4469,7 @@ async fn connect_persistent_session(
                     let id = session.thread_id().to_string();
                     let child_pid = session.child_pid();
                     Ok(PersistentConnection {
+                        supports_load: true,
                         control: spawn_codex_session_actor(session),
                         native_id: id,
                         resumed: false,
@@ -4072,71 +4478,51 @@ async fn connect_persistent_session(
                     }
                     .identified(&identity))
                 }
-                StreamFormat::AcpJsonRpc => {
-                    let mcp_servers: Vec<AcpMcpServer> = chat_credential
-                        .as_ref()
-                        .map(|credential| AcpMcpServer::Http {
-                            name: crate::app_mcp::SERVER_NAME.to_string(),
-                            url: credential.url.clone(),
-                            headers: vec![(
-                                "Authorization".to_string(),
-                                credential.authorization.clone(),
-                            )],
-                        })
-                        .into_iter()
-                        .collect();
-                    if let Some(sid) = resume_native
+                StreamFormat::AcpJsonRpc | StreamFormat::AntigravityAcp => {
+                    let sid = resume_native
                         .as_deref()
                         .map(str::trim)
-                        .filter(|id| !id.is_empty())
-                    {
-                        // Same contract as Codex: resume failure must surface. Swallowing it
-                        // and calling session/new made save_live_handle overwrite the real id.
-                        let session = AcpSession::connect(
-                            resolved_bin,
-                            args,
-                            cwd,
-                            model,
-                            reasoning,
-                            sandbox,
-                            &mcp_servers,
-                            Some(sid),
-                            additional_directories,
-                        )
-                        .await
-                        .map_err(|err| {
-                            eprintln!("[external-agent] acp resume failed (session {sid}): {err}");
-                            err
-                        })?;
-                        let id = session.session_id().to_string();
-                        let child_pid = session.child_pid();
-                        return Ok(PersistentConnection {
-                            control: spawn_acp_session_actor(session),
-                            native_id: id,
-                            resumed: true,
-                            child_pid,
-                            chat_credential,
-                        }
-                        .identified(&identity));
-                    }
-                    let session = AcpSession::connect(
+                        .filter(|id| !id.is_empty());
+                    let mut session = AcpSession::connect(
+                        agent_id,
                         resolved_bin,
                         args,
                         cwd,
                         model,
                         reasoning,
                         sandbox,
-                        &mcp_servers,
-                        None,
+                        chat_credential.as_ref(),
+                        sid,
                         additional_directories,
                     )
                     .await?;
+                    if agent_id == "grok" {
+                        let app = app.clone();
+                        let conversation_id = conversation_id.to_owned();
+                        let identity = identity.clone();
+                        session.set_late_subagent_sink(std::sync::Arc::new(move |event| {
+                            app.state::<AppState>()
+                                .external_live_sessions()
+                                .with_current(&conversation_id, &identity, || {
+                                    apply_idle_external_event(
+                                        &app,
+                                        &conversation_id,
+                                        event,
+                                        &identity,
+                                    );
+                                });
+                        }));
+                    }
                     let id = session.session_id().to_string();
                     let child_pid = session.child_pid();
+                    let supports_load = session.supports_load;
+                    let mut control = spawn_acp_session_actor(session);
+                    control.gemini_questions = gemini_questions;
                     Ok(PersistentConnection {
-                        control: spawn_acp_session_actor(session),
+                        supports_load,
+                        control,
                         native_id: id,
-                        resumed: false,
+                        resumed: sid.is_some(),
                         child_pid,
                         chat_credential,
                     }
@@ -4151,6 +4537,10 @@ async fn connect_persistent_session(
                         // Same contract as Codex / ACP: resume failure must surface. Swallowing
                         // `session/open` and creating a fresh `kivio-*` id made save_live_handle
                         // overwrite the real binding. Missing-session is classified one layer up.
+                        let imported = super::import::load_import_record(app, conversation_id)
+                            .is_some_and(|record| {
+                                record.agent_id == "dsh" && record.session_id == sid
+                            });
                         let session = DshJsonRpcSession::connect(
                             resolved_bin,
                             args,
@@ -4160,7 +4550,8 @@ async fn connect_persistent_session(
                             reasoning,
                             sandbox,
                             preset,
-                            mcp,
+                            chat_credential.as_ref(),
+                            imported,
                         )
                         .await
                         .map_err(|err| {
@@ -4170,6 +4561,7 @@ async fn connect_persistent_session(
                         let id = session.session_id().to_string();
                         let child_pid = session.child_pid();
                         return Ok(PersistentConnection {
+                            supports_load: true,
                             control: spawn_dsh_session_actor_with_sink(
                                 session,
                                 dsh_idle_sink,
@@ -4191,13 +4583,15 @@ async fn connect_persistent_session(
                         reasoning,
                         sandbox,
                         preset,
-                        mcp,
+                        chat_credential.as_ref(),
+                        false,
                     )
                     .await?;
                     let id = session.session_id().to_string();
                     let resumed = session.resumed();
                     let child_pid = session.child_pid();
                     Ok(PersistentConnection {
+                        supports_load: true,
                         control: spawn_dsh_session_actor_with_sink(
                             session,
                             dsh_idle_sink,
@@ -4211,11 +4605,17 @@ async fn connect_persistent_session(
                     .identified(&identity))
                 }
                 StreamFormat::PiRpc => {
+                    let imported_source = super::import::imported_pi_source(
+                        app,
+                        conversation_id,
+                        resume_native.as_deref(),
+                    );
                     let session = crate::external_agents::session::pi_rpc::PiRpcSession::connect(
                         resolved_bin,
                         args,
                         cwd,
                         resume_native.as_deref(),
+                        imported_source.as_deref(),
                         mcp,
                     )
                     .await?;
@@ -4223,6 +4623,7 @@ async fn connect_persistent_session(
                     let resumed = session.resumed();
                     let child_pid = session.child_pid();
                     Ok(PersistentConnection {
+                        supports_load: true,
                         control:
                             crate::external_agents::session::pi_rpc::spawn_pi_rpc_session_actor(
                                 session,
@@ -4442,9 +4843,9 @@ fn apply_unified_event(
                 tool_calls.len(),
                 &delta,
             );
-            emit_chat_stream_delta(app, run_id, &delta, None, Some(&segment));
+            emit_run_event(app, run_id, cli_stream_delta(&segments[segment], delta));
         }
-        UnifiedAgentEvent::TextItemDelta { id, delta } => {
+        UnifiedAgentEvent::TextItemDelta { id, delta, phase } => {
             let segment = segment_tracker.append_text_item(
                 &id,
                 &delta,
@@ -4452,14 +4853,16 @@ fn apply_unified_event(
                 segment_order,
                 tool_calls.len(),
             );
-            let tail = segments
+            if let Some(phase) = phase {
+                segments[segment].phase = phase;
+            }
+            let tail = !segments[segment + 1..]
                 .iter()
-                .rev()
-                .find(|segment| segment.kind == ChatMessageSegmentKind::Text)
-                .is_some_and(|last| last.id == segment.id);
+                .any(|segment| segment.kind == ChatMessageSegmentKind::Text);
+            let segment = &segments[segment];
             if tail {
                 content.push_str(&delta);
-                emit_chat_stream_delta(app, run_id, &delta, None, Some(&segment));
+                emit_run_event(app, run_id, cli_stream_delta(segment, delta));
             } else {
                 *content = segments
                     .iter()
@@ -4470,31 +4873,28 @@ fn apply_unified_event(
                     app,
                     run_id,
                     crate::chat::protocol::ChatRunEvent::TextSegmentReplaced {
-                        segment_id: segment.id,
-                        text: segment.text.unwrap_or_default(),
+                        segment_id: segment.id.clone(),
+                        text: segment.text.clone().unwrap_or_default(),
                         content: content.clone(),
                     },
                 );
             }
         }
-        UnifiedAgentEvent::TextItemCompleted {
-            id,
-            text,
-            is_answer,
-        } => {
+        UnifiedAgentEvent::TextItemCompleted { id, text, phase } => {
             if let Some((segment, delta)) = segment_tracker.complete_text_item(
                 &id,
                 &text,
                 segments,
                 segment_order,
                 tool_calls.len(),
-                is_answer,
+                phase,
             ) {
+                let segment = &segments[segment];
                 if let Some(delta) = delta {
                     content.push_str(&delta);
-                    emit_chat_stream_delta(app, run_id, &delta, None, Some(&segment));
+                    emit_run_event(app, run_id, cli_stream_delta(segment, delta));
                 } else {
-                    emit_chat_stream_delta(app, run_id, "", None, Some(&segment));
+                    emit_run_event(app, run_id, cli_stream_delta(segment, String::new()));
                     *content = segments
                         .iter()
                         .filter(|segment| segment.kind == ChatMessageSegmentKind::Text)
@@ -4504,7 +4904,7 @@ fn apply_unified_event(
                         app,
                         run_id,
                         crate::chat::protocol::ChatRunEvent::TextSegmentReplaced {
-                            segment_id: segment.id,
+                            segment_id: segment.id.clone(),
                             text,
                             content: content.clone(),
                         },
@@ -4522,7 +4922,18 @@ fn apply_unified_event(
                 tool_calls.len(),
                 &delta,
             );
-            emit_chat_stream_delta(app, run_id, "", Some(&delta), Some(&segment));
+            emit_run_event(app, run_id, cli_stream_delta(&segments[segment], delta));
+        }
+        UnifiedAgentEvent::QuestionResolved { id, name, card } => {
+            let (idx, inserted) =
+                record_answered_question(tool_calls, tool_map, &id, &name, card, now);
+            if inserted {
+                segment_tracker.reset_text();
+                segment_tracker.reset_reasoning();
+                let segment = push_tool_segment(segments, segment_order, &id);
+                emit_chat_stream_delta(app, run_id, "", None, Some(&segment));
+            }
+            emit_chat_tool_record(app, run_id, &tool_calls[idx]);
         }
         UnifiedAgentEvent::ToolUse {
             id,
@@ -4571,6 +4982,21 @@ fn apply_unified_event(
             tool_calls.push(record.clone());
             emit_chat_tool_record(app, run_id, &record);
         }
+        UnifiedAgentEvent::ToolInputUpdated { tool_use_id, input } => {
+            if let Some(record) = tool_map
+                .get(&tool_use_id)
+                .and_then(|idx| tool_calls.get_mut(*idx))
+                .filter(|record| {
+                    matches!(
+                        record.status,
+                        ToolCallStatus::Pending | ToolCallStatus::Running
+                    )
+                })
+            {
+                record.arguments = input.to_string();
+                record.structured_content = Some(input);
+            }
+        }
         UnifiedAgentEvent::ToolPartialOutput {
             tool_use_id,
             output,
@@ -4587,12 +5013,16 @@ fn apply_unified_event(
         UnifiedAgentEvent::ToolResult {
             tool_use_id,
             content: result_content,
+            structured_content,
             is_error,
         } => {
             if let Some(idx) = tool_map.get(&tool_use_id).copied() {
                 if let Some(record) = tool_calls.get_mut(idx) {
                     apply_external_tool_result(record, &result_content, is_error, now);
                     attach_external_html_render(record, conversation_id, &result_content, is_error);
+                    if !is_error {
+                        preserve_kivio_mcp_result(record, &result_content, structured_content);
+                    }
                     // 问用户答完时留下的 `askUser` 载荷（问题 + 用户选的答案）在这里落进记录，
                     // 覆盖流解析层塞的原始入参 —— 否则消息流里那块刷新一次就只剩一行灰字。
                     if let Some(answered) = app
@@ -4635,14 +5065,7 @@ fn apply_unified_event(
             }
         }
         UnifiedAgentEvent::Usage { usage: u } => {
-            // 只累积，不下发。上下文占用**一轮更新一次**，由轮末那次权威计算发出
-            // （`compute_context_state` → `context_updated`）。
-            //
-            // 曾经这里有一条 350ms 节流的「实时」通道，删掉的理由是它三分之二不是真值：
-            // 分子是**单次请求**的快照（工具循环里每请求一变、压缩后还会掉，看着就是在跳），
-            // 分母是上一轮留下的粘滞值（claude 只在轮末 `result` 里报窗口），进度条里的分段
-            // 构成则是前端按比例硬缩放出来的。而这个数字唯一能驱动的动作（压缩 / 换会话）
-            // 只发生在两轮之间 —— 轮中看到也用不上。要改回来先想清楚这三点。
+            // Billing is accumulated separately; the context owner publishes request snapshots.
             *usage = Some(merge_cli_usage(usage.as_ref(), u));
         }
         UnifiedAgentEvent::Error { message, .. } => {
@@ -4679,8 +5102,7 @@ fn apply_unified_event(
             //      「对话突然变短了」而没有任何解释；
             //   2. 把同一条记录攒起来，读流结束后落到 `context_state`
             //      （计数 + 边界持久化，见调用方注释）。
-            // 分子仍由 `message_start.message.usage` / `result` 上报（服务端算的），
-            // 这里不推算用量。
+            // 上下文负责人已采用 post_tokens；没有新数值时使旧占用失效。
             if cfg!(debug_assertions) {
                 eprintln!(
                     "[external-agent] cli compaction trigger={trigger} pre={pre_tokens:?} post={post_tokens:?} dropped={dropped_tokens:?} duration_ms={duration_ms:?}"
@@ -4817,7 +5239,26 @@ fn apply_unified_event(
                         )
                 })
             {
-                merge_subagent_progress(record, &preview, &steps, &status, &task_id);
+                if status != "running"
+                    && record
+                        .structured_content
+                        .as_ref()
+                        .is_some_and(|input| input["provider"] == "grok")
+                {
+                    apply_subagent_card_update(
+                        record,
+                        &SubagentCardKey::Task(task_id.clone()),
+                        &SubagentCardUpdate {
+                            summary: Some(preview.clone()),
+                            status: status.clone(),
+                            preview: preview.clone(),
+                            steps: steps.clone(),
+                        },
+                        now,
+                    );
+                } else {
+                    merge_subagent_progress(record, &preview, &steps, &status, &task_id);
+                }
                 emit_chat_tool_record(app, run_id, record);
                 crate::chat::protocol::emit_run_event(
                     app,
@@ -4884,6 +5325,47 @@ fn apply_unified_event(
     }
 }
 
+fn record_answered_question(
+    records: &mut Vec<ToolCallRecord>,
+    index: &mut HashMap<String, usize>,
+    id: &str,
+    name: &str,
+    card: serde_json::Value,
+    now: i64,
+) -> (usize, bool) {
+    let next = records.len();
+    let idx = *index.entry(id.to_owned()).or_insert(next);
+    if idx == next {
+        let mut record = ApprovalHost::tool_record(id, name, &serde_json::json!({}));
+        record.started_at = Some(now);
+        records.push(record);
+    }
+    let record = &mut records[idx];
+    if matches!(
+        record.status,
+        ToolCallStatus::Running | ToolCallStatus::Pending
+    ) {
+        record.status = ToolCallStatus::Success;
+        record.completed_at = Some(now);
+    }
+    record.sensitive = false;
+    if has_private_question(&card) {
+        // The normalized card includes the question and its public answers. A CLI may echo a
+        // private answer back through a tool result or an input update.
+        record.arguments = "{}".to_string();
+        record.result_preview = None;
+        record.error = None;
+    }
+    record.structured_content = Some(card);
+    (idx, idx == next)
+}
+
+fn has_private_question(card: &serde_json::Value) -> bool {
+    card.pointer("/askUser/questions")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|questions| questions.iter().any(|q| q["is_secret"] == true))
+}
+
 fn update_existing_acp_tool(
     record: &mut ToolCallRecord,
     name: &str,
@@ -4934,6 +5416,7 @@ fn is_qualified_html_render_name(tool_name: &str) -> bool {
     // Keep old names readable in persisted CLI history.
     [
         format!("mcp__{server}__html_render"),
+        format!("mcp_{server}_html_render"),
         format!("{server}.html_render"),
         format!("{server}/html_render"),
         format!("{server}__html_render"),
@@ -5014,12 +5497,36 @@ fn attach_external_html_render(
                             .is_some_and(is_qualified_html_render_name)
                 })
             });
-    if !is_qualified_html_render_name(&record.name) && !acp_title && !acp_name && !acp_nested {
+    // agy omits the MCP result body from ACP tool updates, but includes the original arguments.
+    let antigravity_arguments = acp
+        .then(|| {
+            let name = record.name.strip_prefix("Run ").unwrap_or(&record.name);
+            let server = crate::app_mcp::SERVER_NAME;
+            let args = input.get("rawInput")?;
+            if name == format!("mcp_{server}_html_render") {
+                Some(args)
+            } else if name == format!("mcp_{server}_tool_call") && args["name"] == "html_render" {
+                args.get("arguments")
+            } else {
+                None
+            }
+        })
+        .flatten();
+    if antigravity_arguments.is_none()
+        && !is_qualified_html_render_name(&record.name)
+        && !acp_title
+        && !acp_name
+        && !acp_nested
+    {
         return;
     }
-    if let Some(reference) = render_attachment_id(result_content)
-        .and_then(|id| crate::html_render::take_pending_render(conversation_id, id))
-    {
+    let reference = match render_attachment_id(result_content) {
+        Some(id) => crate::html_render::take_pending_render(conversation_id, id),
+        None => antigravity_arguments.and_then(|args| {
+            crate::html_render::take_pending_render_by_arguments(conversation_id, args)
+        }),
+    };
+    if let Some(reference) = reference {
         if let Ok(reference) = serde_json::to_value(reference) {
             record.structured_content = Some(reference);
         }
@@ -5081,8 +5588,160 @@ fn apply_external_tool_result(
     } else {
         ToolCallStatus::Success
     };
-    record.result_preview = Some(truncate_for_preview(result_content, 800));
+    record.result_preview = if record
+        .structured_content
+        .as_ref()
+        .is_some_and(has_private_question)
+    {
+        None
+    } else {
+        Some(truncate_for_preview(result_content, 800))
+    };
     record.completed_at = Some(now);
+}
+
+fn merge_cli_messages(tool_calls: &mut Vec<ToolCallRecord>, messages: Vec<ToolCallRecord>) {
+    for mut message in messages {
+        if let Some(call) = tool_calls.iter_mut().find(|call| {
+            call.structured_content.as_ref().is_some_and(|value| {
+                let receipt = &value["kivioMcpResult"];
+                receipt["sent"].as_bool() == Some(true)
+                    && receipt["message_id"].as_str() == Some(message.id.as_str())
+            })
+        }) {
+            // Keep the CLI segment's position when the adapter returned the delivery receipt.
+            message.id = std::mem::take(&mut call.id);
+            message.started_at = call.started_at.or(message.started_at);
+            message.completed_at = call.completed_at;
+            message.round = call.round;
+            *call = message;
+        } else {
+            tool_calls.push(message);
+        }
+    }
+}
+
+fn acp_wrapped_schedule(input: &serde_json::Value) -> bool {
+    if !matches!(
+        input["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    ) {
+        return false;
+    }
+    let raw = &input["rawInput"];
+    let grok = &input["_meta"]["x.ai/tool"];
+    if grok["namespace"] == "grok_build" && grok["name"] == "use_tool" {
+        return raw["tool_name"] == "Kivio-server__tool_call"
+            && raw["tool_input"]["name"] == "schedule";
+    }
+    // Gemini's generated ID repeats the dispatcher name before a timestamp and index.
+    let qualified_id = input["toolCallId"]
+        .as_str()
+        .and_then(|id| id.strip_prefix("mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_"))
+        .and_then(|tail| tail.split_once('_'))
+        .is_some_and(|(stamp, index)| {
+            [stamp, index]
+                .into_iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        });
+    if !qualified_id {
+        return false;
+    }
+    if !raw.is_null() {
+        return raw["name"] == "schedule";
+    }
+    input["title"].as_str().is_some_and(|title| {
+        title == "tool_call(name: schedule)" || title.starts_with("tool_call(name: schedule,")
+    })
+}
+
+fn preserve_kivio_mcp_result(
+    record: &mut ToolCallRecord,
+    content: &str,
+    structured_content: Option<serde_json::Value>,
+) {
+    let Some(input) = record.structured_content.as_mut() else {
+        return;
+    };
+    let name = [
+        Some(record.name.as_str()),
+        input["name"].as_str(),
+        input["toolName"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|name| {
+        let name = name.strip_prefix("Run ").unwrap_or(name);
+        let name = name
+            .strip_prefix("mcp__")
+            .or_else(|| name.strip_prefix("mcp_"))
+            .unwrap_or(name);
+        let (server, name) = name.split_once(['_', '.', '/'])?;
+        (server.eq_ignore_ascii_case(crate::app_mcp::SERVER_NAME)
+            || server.eq_ignore_ascii_case("kivio"))
+        .then_some(name.strip_prefix('_').unwrap_or(name))
+    });
+    let name = match name {
+        Some("tool_call") => input.get("rawInput").unwrap_or(input)["name"].as_str(),
+        name => name,
+    };
+    if !acp_wrapped_schedule(input)
+        && !matches!(
+            name,
+            Some(
+                "delegate_task"
+                    | "kivio_thread_launch"
+                    | "create_threads"
+                    | "kivio_thread_transfer"
+                    | "schedule"
+                    | "kivio_web_search"
+                    | "kivio_web_fetch"
+                    | "kivio_knowledge_search"
+                    | "kivio_generate_image"
+                    | "send_to_user"
+            )
+        )
+    {
+        return;
+    }
+    let envelope: serde_json::Value = if structured_content.is_none() {
+        serde_json::from_str(content).unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::Value::Null
+    };
+    let blocks = envelope
+        .as_array()
+        .or_else(|| envelope["content"].as_array());
+    let text = blocks.map(|blocks| {
+        blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let text = text.as_deref().unwrap_or(content);
+    let structured = structured_content
+        .or_else(|| {
+            envelope
+                .get("structuredContent")
+                .filter(|value| value.is_object())
+                .cloned()
+        })
+        .or_else(|| {
+            serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .filter(|value| value.is_object())
+        });
+    if let Some(input) = input.as_object_mut() {
+        if let Some(structured) = structured {
+            input.insert("kivioMcpResult".into(), structured);
+        }
+        input.insert(
+            "kivioMcpText".into(),
+            truncate_for_preview(text, 800).into(),
+        );
+    }
 }
 
 fn attach_background_task_id(record: &mut ToolCallRecord, task_id: &str) {
@@ -5391,6 +6050,63 @@ pub(crate) mod regression_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn reverse_question_creates_one_card_and_reuses_native_tool_entries() {
+        let mut records = Vec::new();
+        let mut index = HashMap::new();
+        let card = serde_json::json!({"askUser":{"phase":"skipped","answers":{}}});
+        assert_eq!(
+            record_answered_question(&mut records, &mut index, "solo", "clarify", card.clone(), 5),
+            (0, true)
+        );
+        assert_eq!(
+            record_answered_question(&mut records, &mut index, "solo", "clarify", card.clone(), 7),
+            (0, false)
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].completed_at, Some(5));
+        assert_eq!(records[0].structured_content, Some(card.clone()));
+
+        let mut native = ApprovalHost::tool_record("native", "original", &serde_json::json!({}));
+        native.started_at = Some(2);
+        index.insert(native.id.clone(), records.len());
+        records.push(native);
+        assert_eq!(
+            record_answered_question(&mut records, &mut index, "native", "session/ask", card, 9),
+            (1, false)
+        );
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].started_at, Some(2));
+        assert_eq!(records[1].name, "original");
+        assert_eq!(records[1].status, ToolCallStatus::Success);
+    }
+
+    #[test]
+    fn private_question_history_drops_native_input_and_result_echoes() {
+        let mut record = ApprovalHost::tool_record(
+            "item",
+            "requestUserInput",
+            &serde_json::json!({"input":"private-example"}),
+        );
+        apply_external_tool_result(&mut record, "private-example", false, 3);
+        let mut records = vec![record];
+        let mut index = HashMap::from([("item".to_string(), 0)]);
+        let card = serde_json::json!({"askUser":{"phase":"answered","questions":[{"id":"pin","is_secret":true}],"answers":{}}});
+        record_answered_question(
+            &mut records,
+            &mut index,
+            "item",
+            "requestUserInput",
+            card.clone(),
+            4,
+        );
+        apply_external_tool_result(&mut records[0], "private-example", false, 5);
+        assert!(!serde_json::to_string(&records[0])
+            .unwrap()
+            .contains("private-example"));
+        assert_eq!(records[0].structured_content, Some(card));
+    }
+
     #[tokio::test]
     async fn dropping_an_approval_wait_removes_the_pending_request() {
         let state = crate::state::test_app_state();
@@ -5439,6 +6155,108 @@ mod tests {
             span_id: None,
             structured_content: Some(input),
         }
+    }
+
+    #[test]
+    fn grok_and_gemini_keep_complete_schedule_receipts_only_for_their_kivio_dispatcher() {
+        let result = serde_json::json!({"created":{"id":"fixture-saved","prompt":"x".repeat(1200),"nextRunAt":"09:00"}});
+        let content = result.to_string();
+        let title = "tool_call(name: schedule, arguments: (action: create))";
+        for (name, input, expected) in [
+            (
+                "use_tool",
+                serde_json::json!({"sessionUpdate":"tool_call","title":"use_tool","_meta":{"x.ai/tool":{"name":"use_tool","namespace":"grok_build"}},
+                "rawInput":{"variant":"UseTool","tool_name":"Kivio-server__tool_call","tool_input":{"name":"schedule","arguments":{"action":"create"}}}}),
+                true,
+            ),
+            (
+                title,
+                serde_json::json!({"sessionUpdate":"tool_call","title":title,
+                "toolCallId":"mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}),
+                true,
+            ),
+            (
+                title,
+                serde_json::json!({"sessionUpdate":"tool_call","title":title,
+                "toolCallId":"mcp_Calendar_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}),
+                false,
+            ),
+            (
+                title,
+                serde_json::json!({"sessionUpdate":"tool_call","title":title,"rawInput":{"name":"other"},
+                "toolCallId":"mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"}),
+                false,
+            ),
+        ] {
+            let mut record = render_test_record(name, input);
+            apply_external_tool_result(&mut record, &content, false, 3);
+            preserve_kivio_mcp_result(&mut record, &content, None);
+            let saved = record
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("kivioMcpResult");
+            assert_eq!(saved, expected.then_some(&result));
+        }
+    }
+
+    #[test]
+    fn pi_mcp_image_results_keep_the_plain_preview_and_structured_links() {
+        let result =
+            serde_json::json!({"images":[{"id":"art_pi_image","url":"artifact://art_pi_image"}]});
+        let text = "Generated 1 image.\n[image.png](artifact://art_pi_image)";
+        for (tool, arguments) in [
+            (
+                "kivio_generate_image",
+                serde_json::json!({"prompt":"a marigold"}),
+            ),
+            (
+                "tool_call",
+                serde_json::json!({"name":"kivio_generate_image","arguments":{"prompt":"a marigold"}}),
+            ),
+        ] {
+            let name = format!("mcp__Kivio-server__{tool}");
+            let frame = serde_json::json!({
+                "type":"tool_execution_end","toolCallId":"tool-1","toolName":name,
+                "result":{"content":[{"type":"text","text":text}],"structuredContent":result},
+                "isError":false,
+            });
+            let mut events = Vec::new();
+            crate::external_agents::session::pi_rpc::map_pi_rpc_event(&frame, &mut |event| {
+                events.push(event)
+            });
+            let Some(UnifiedAgentEvent::ToolResult {
+                content,
+                structured_content,
+                is_error,
+                ..
+            }) = events.pop()
+            else {
+                panic!("expected Pi tool result");
+            };
+            let mut record = render_test_record(&name, arguments);
+            apply_external_tool_result(&mut record, &content, is_error, 3);
+            preserve_kivio_mcp_result(&mut record, &content, structured_content);
+            assert_eq!(record.result_preview.as_deref(), Some(text));
+            assert_eq!(
+                record.structured_content.as_ref().unwrap()["kivioMcpResult"],
+                result
+            );
+        }
+    }
+
+    #[test]
+    fn chat_mcp_questions_require_a_native_binary_with_the_capability() {
+        let gemini = get_agent_def("gemini").unwrap();
+        assert!(use_chat_mcp_questions(gemini, Path::new("gemini")));
+        assert!(!use_chat_mcp_questions(
+            gemini,
+            Path::new("//wsl$/Ubuntu/bin/gemini")
+        ));
+        assert!(!use_chat_mcp_questions(
+            get_agent_def("opencode").unwrap(),
+            Path::new("opencode")
+        ));
     }
 
     #[test]
@@ -5505,6 +6323,7 @@ mod tests {
         crate::html_render::record_pending_render(
             conversation_id,
             serde_json::from_value(reference.clone()).unwrap(),
+            &serde_json::Value::Null,
         );
         reference
     }
@@ -5574,6 +6393,43 @@ mod tests {
             );
             assert_eq!(record.structured_content, Some(reference), "{key}");
         }
+    }
+
+    #[test]
+    fn antigravity_proxy_attaches_the_page_without_a_result_body() {
+        let conversation = format!("conv_{}", Uuid::new_v4());
+        let render_args =
+            serde_json::json!({"html": "<p>Chart</p>", "title": "Chart", "height": 480});
+        let attachment_id = format!("htmlrender-{}", Uuid::new_v4());
+        let expected = serde_json::json!({
+            "type": "html_render", "attachmentId": attachment_id, "title": "Chart", "height": 480
+        });
+        crate::html_render::record_pending_render(
+            &conversation,
+            serde_json::from_value(expected.clone()).unwrap(),
+            &render_args,
+        );
+        let name = "Run mcp_Kivio-server_tool_call";
+        let input = serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "status": "completed",
+            "rawInput": {"name": "html_render", "arguments": render_args, "toolSummary": "Publish chart"},
+        });
+        let mut wrong_args = input.clone();
+        wrong_args["rawInput"]["arguments"]["html"] = serde_json::json!("<p>Other chart</p>");
+        for (name, input, error) in [
+            ("Run mcp_other_tool_call", &input, false),
+            (name, &wrong_args, false),
+            (name, &input, true),
+        ] {
+            let mut record = render_test_record(name, input.clone());
+            attach_external_html_render(&mut record, &conversation, name, error);
+            assert_eq!(record.structured_content.as_ref(), Some(input));
+        }
+        let mut record = render_test_record(name, input.clone());
+        attach_external_html_render(&mut record, &conversation, name, false);
+        assert_eq!(record.structured_content, Some(expected));
+        assert!(crate::html_render::take_pending_render(&conversation, &attachment_id).is_none());
     }
 
     #[test]
@@ -5822,7 +6678,7 @@ mod tests {
 
     #[test]
     fn antigravity_preserves_turn_context_and_restarts_for_launch_changes() {
-        let protocol = StreamFormat::AntigravityStreamJson;
+        let protocol = StreamFormat::AntigravityAcp;
         let original =
             launch_config_for_turn(protocol, Some("a"), Some("low"), None, None, None, "dir");
         for (model, effort, sandbox, dirs) in [
@@ -6587,9 +7443,20 @@ mod tests {
         );
 
         assert_eq!(segments.len(), 1);
-        assert_eq!(first.id, second.id);
+        assert_eq!(first, second);
         assert_eq!(segments[0].text.as_deref(), Some("你好"));
         assert_eq!(segments[0].phase, ChatMessageSegmentPhase::Plain);
+        match cli_stream_delta(&segments[second], "好".into()) {
+            ChatRunEvent::TextDelta {
+                delta,
+                segment: Some(segment),
+            } => {
+                assert_eq!(delta, "好");
+                assert_eq!(segment.id, segments[first].id);
+                assert_eq!(segment.text, None);
+            }
+            _ => panic!("expected the CLI text chunk on its existing segment"),
+        }
     }
 
     #[test]
@@ -6608,7 +7475,7 @@ mod tests {
         tracker.append_text_item("second", "后续", &mut segments, &mut order, 1);
         let ids: Vec<_> = segments.iter().map(|s| s.id.clone()).collect();
         let (_, delta) = tracker
-            .complete_text_item("first", "最终🌱", &mut segments, &mut order, 1, false)
+            .complete_text_item("first", "最终🌱", &mut segments, &mut order, 1, None)
             .unwrap();
         assert!(delta.is_none());
         assert_eq!(
@@ -6623,14 +7490,14 @@ mod tests {
             vec!["最终🌱", "thought", "后续"]
         );
         assert!(tracker
-            .complete_text_item("first", "最终🌱", &mut segments, &mut order, 1, false)
+            .complete_text_item("first", "最终🌱", &mut segments, &mut order, 1, None)
             .is_none());
         let (_, delta) = tracker
-            .complete_text_item("second", "后续补全", &mut segments, &mut order, 1, false)
+            .complete_text_item("second", "后续补全", &mut segments, &mut order, 1, None)
             .unwrap();
         assert_eq!(delta.as_deref(), Some("补全"));
         let (_, delta) = tracker
-            .complete_text_item("first", "最终🌱追加", &mut segments, &mut order, 1, false)
+            .complete_text_item("first", "最终🌱追加", &mut segments, &mut order, 1, None)
             .unwrap();
         assert!(
             delta.is_none(),
@@ -6647,19 +7514,52 @@ mod tests {
         tracker.append_text_item("reply", "Answer", &mut segments, &mut order, 0);
         push_tool_segment(&mut segments, &mut order, "todo");
         let (answer, delta) = tracker
-            .complete_text_item("reply", "Answer", &mut segments, &mut order, 1, true)
+            .complete_text_item(
+                "reply",
+                "Answer",
+                &mut segments,
+                &mut order,
+                1,
+                Some(ChatMessageSegmentPhase::Answer),
+            )
             .unwrap();
-        assert_eq!(answer.phase, ChatMessageSegmentPhase::Answer);
         assert_eq!(delta.as_deref(), Some(""));
-        assert_eq!(segments[0].phase, ChatMessageSegmentPhase::Answer);
+        assert_eq!(segments[answer].phase, ChatMessageSegmentPhase::Answer);
         assert_eq!(segments[1].kind, ChatMessageSegmentKind::Tool);
         assert!(tracker
-            .complete_text_item("reply", "Answer", &mut segments, &mut order, 1, true)
+            .complete_text_item(
+                "reply",
+                "Answer",
+                &mut segments,
+                &mut order,
+                1,
+                Some(ChatMessageSegmentPhase::Answer)
+            )
             .is_none());
         let (answer, _) = tracker
-            .complete_text_item("cold", "Cold answer", &mut segments, &mut order, 1, true)
+            .complete_text_item(
+                "cold",
+                "Cold answer",
+                &mut segments,
+                &mut order,
+                1,
+                Some(ChatMessageSegmentPhase::Answer),
+            )
             .unwrap();
-        assert_eq!(answer.phase, ChatMessageSegmentPhase::Answer);
+        assert_eq!(segments[answer].phase, ChatMessageSegmentPhase::Answer);
+        tracker.append_text_item("note", "Progress", &mut segments, &mut order, 1);
+        let (note, delta) = tracker
+            .complete_text_item(
+                "note",
+                "Progress",
+                &mut segments,
+                &mut order,
+                1,
+                Some(ChatMessageSegmentPhase::ToolLoop),
+            )
+            .unwrap();
+        assert_eq!(segments[note].phase, ChatMessageSegmentPhase::ToolLoop);
+        assert_eq!(delta.as_deref(), Some(""));
     }
 
     #[test]
@@ -6704,7 +7604,7 @@ mod tests {
         assert_eq!(segments[1].text.as_deref(), Some("after"));
         // 工具之后的**正文**必须是 Synthesis：`content` 累加了所有 TextDelta，正文段标
         // ToolLoop 会让落库的 normalize 以为正文没落段而再补一条 → 气泡显示两遍。
-        assert_eq!(after.phase, ChatMessageSegmentPhase::Synthesis);
+        assert_eq!(segments[after].phase, ChatMessageSegmentPhase::Synthesis);
     }
 
     #[test]
@@ -6722,7 +7622,7 @@ mod tests {
             "还得再看一眼",
         );
 
-        assert_eq!(thinking.phase, ChatMessageSegmentPhase::ToolLoop);
+        assert_eq!(segments[thinking].phase, ChatMessageSegmentPhase::ToolLoop);
     }
 
     #[test]
@@ -6863,12 +7763,15 @@ mod tests {
 
         let state = crate::state::test_app_state();
         let generation = state.chat_runtime().begin_generation("conversation");
-        for (write_prompt, report_outcome, expected) in [
-            (false, true, PersistentFailureAction::ReconnectConfig),
-            (true, true, PersistentFailureAction::Fatal),
-            (false, false, PersistentFailureAction::Fatal),
+        for (write_prompt, report_outcome, valid_launch, expected) in [
+            (false, true, true, PersistentFailureAction::ReconnectConfig),
+            (true, true, true, PersistentFailureAction::Fatal),
+            (false, false, true, PersistentFailureAction::Fatal),
+            (false, true, false, PersistentFailureAction::Fatal),
         ] {
             let (sender, mut commands) = tokio::sync::mpsc::channel(1);
+            let dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let received = dispatched.clone();
             let control = SessionControl::spawn(sender, async move {
                 let Some(SessionCommand::RunTurn {
                     delivery,
@@ -6878,8 +7781,9 @@ mod tests {
                     ..
                 }) = commands.recv().await
                 else {
-                    panic!("expected a user turn");
+                    return;
                 };
+                received.store(true, std::sync::atomic::Ordering::Release);
                 assert_eq!(prompt, "execute this prompt once");
                 if write_prompt {
                     delivery.mark_possibly_sent();
@@ -6898,7 +7802,17 @@ mod tests {
             let error = drive_persistent_turn(
                 &control,
                 &delivery,
-                &|| true,
+                &|| {
+                    if valid_launch {
+                        Ok(())
+                    } else {
+                        Err(
+                            "external CLI launch configuration changed (native profile); retry"
+                                .into(),
+                        )
+                    }
+                },
+                || {},
                 None,
                 &state,
                 "conversation",
@@ -6930,6 +7844,11 @@ mod tests {
                 emitted.is_empty(),
                 "resolved interactions must be consumed even during done drain"
             );
+            assert_eq!(
+                dispatched.load(std::sync::atomic::Ordering::Acquire),
+                valid_launch
+            );
+            control.close().await.unwrap();
         }
     }
 
@@ -7495,7 +8414,7 @@ mod tests {
         assert!(with(Some("sonnet")).accepts(&with(None)));
     }
 
-    /// Codex sandbox 切档需重连以重新解析策略：未选与「工作区写」是同一档。
+    /// Codex sandbox 切档需重连以重新解析策略：未选与「完全」是同一档。
     /// model / effort 每轮都能带，换它们不该重连。
     #[test]
     fn codex_sandbox_change_forces_a_reconnect() {
@@ -7510,15 +8429,16 @@ mod tests {
                 "",
             )
         };
-        let workspace = with(None, None, None);
+        let workspace = with(None, None, Some("workspace-write"));
         assert_eq!(workspace.flags, "workspace-write");
         assert!(workspace.instructions.is_none());
         assert!(workspace.accepts(&with(None, None, Some("workspace-write"))));
-        assert!(workspace.accepts(&with(Some("gpt-5.6-sol"), Some("high"), None)));
+        assert!(!workspace.accepts(&with(Some("gpt-5.6-sol"), Some("high"), None)));
         assert!(!workspace.accepts(&with(None, None, Some("danger-full-access"))));
         assert!(!workspace.accepts(&with(None, None, Some("read-only"))));
         let full = with(None, None, Some("danger-full-access"));
         assert_eq!(full.flags, "danger-full-access");
+        assert!(full.accepts(&with(None, None, None)));
         assert!(full.accepts(&with(
             Some("gpt-5.5"),
             Some("low"),

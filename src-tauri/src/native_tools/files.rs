@@ -2621,6 +2621,36 @@ mod tests {
     }
 
     #[test]
+    fn workspace_read_consent_checks_the_link_target_and_keeps_authorized_search_behavior() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let outside = temp.path().join("outside.txt");
+        fs::create_dir(&root).unwrap();
+        fs::write(&outside, "outside-marker").unwrap();
+        let link = root.join("link.txt");
+        if let Err(error) = symlink(&outside, &link) {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("create test link: {error}");
+        }
+        let workspace = NativeToolWorkspace::conversation(root);
+        assert!(!workspace.contains_read_targets("read", &json!({"path":"link.txt"})));
+        assert!(!workspace.contains_read_targets("grep", &json!({"path":"link.txt"})));
+        assert!(!workspace.contains_read_targets("grep", &json!({"path":"."})));
+        let output: Value = serde_json::from_str(
+            &search_files(&workspace, &json!({"query":"outside-marker"})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(output["matches"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn search_files_accepts_single_file_paths() {
         let root = std::env::temp_dir().join(format!("kivio_search_file_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).expect("mkdir");

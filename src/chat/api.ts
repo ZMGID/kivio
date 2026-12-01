@@ -1,18 +1,24 @@
+import { sessionTokenUsage } from './sessionTokenUsage'
+import { bundledExperts } from './bundledExperts'
 // Chat API 调用封装
 import { invoke } from '@tauri-apps/api/core'
 import { isPlaceholderTitle, optimisticConversationTitle } from './conversationTitle'
 import { estimateTokens } from '../utils/tokens'
 import { isTauriRuntime } from './utils'
+import { syncChatProtocol, type ChatSyncCheckpoint } from '../api/chatProtocol'
+import type { ChatHistoryCursor } from '../generated/chatProtocol'
 import { recordChatPerfSample } from './chatPerformanceProbe'
-import { historyReferenceArtifacts, historyWindowStart, type ConversationHistoryPage } from './conversationHistoryWindow'
+import { historyReferenceArtifacts, historyWindowEnd, historyWindowStart, type ConversationHistoryPage } from './conversationHistoryWindow'
 import { resolveCompactionBoundaries } from './compactionBoundary'
 import { externalCliSettingsApi } from '../api/externalCliSettings'
 import { notifyError } from '../components/appNoticeStore'
 import type { ConversationPin } from './conversationPins'
 import type {
+  AgentIdentity,
   AgentRuntimeConfig,
   ChatAssistant,
   ChatAssistantSnapshot,
+  ChatMessage,
   ChatProject,
   ChatSet,
   Conversation,
@@ -21,12 +27,13 @@ import type {
   ConversationLibraryQuery,
   ConversationListItem,
   ConversationSearchHit,
+  DeferredToolResult,
   AgentPlanMode,
   GoalState,
   PendingAttachment,
 } from './types'
 import type { ThinkingLevel, WebSearchMode, ModelRef, AdditionalDirectory } from './types'
-import type { CliImportResult, ImportableCliSession } from './types'
+import { assistantToolPolicy, type CliImportResult, type ImportableCliSession } from './types'
 
 export type { AgentRuntimeConfig }
 export interface ConversationBranch {
@@ -35,6 +42,22 @@ export interface ConversationBranch {
   active: boolean
 }
 export type { DetectedExternalAgent } from '../api/externalCliSettings'
+
+type HistoryToolResults = { deferred_tool_results?: Record<string, Record<string, string>> }
+
+function historyMessages(conversationId: string, messages: ChatMessage[], hashes: HistoryToolResults['deferred_tool_results']) {
+  if (!hashes) return messages
+  return messages.map(message => {
+    const tools = message.tool_calls ?? message.toolCalls
+    if (!tools || !Object.hasOwn(hashes, message.id)) return message
+    const byId = hashes[message.id]
+    const projected = tools.map(tool => {
+      if (!Object.hasOwn(byId, tool.id)) return tool
+      return { ...tool, deferredToolResult: { conversationId, messageId: message.id, toolCallId: tool.id, expectedHash: byId[tool.id] } }
+    })
+    return message.tool_calls ? { ...message, tool_calls: projected } : { ...message, toolCalls: projected }
+  })
+}
 
 async function invokeGoalMutation(command: string, conversationId: string, extra: Record<string, unknown> = {}): Promise<Conversation> {
   const result = await invoke<{ success: boolean; conversation?: Conversation; error?: string }>(command, { conversationId, ...extra })
@@ -143,6 +166,34 @@ function saveMockConversations(conversations: Conversation[]) {
   window.localStorage.setItem(mockStorageKey, JSON.stringify(conversations))
 }
 
+// The browser preview stores the same timeline boundary returned by the desktop commands.
+function mockAgentIdentity(conversation: Conversation): AgentIdentity {
+  const runtime = normalizeAgentRuntime(conversation)
+  if (runtime.kind === 'external' && runtime.externalAgentId) {
+    return { kind: 'external', agent_id: runtime.externalAgentId, model: runtime.externalModel || undefined }
+  }
+  return { kind: runtime.kind === 'chat' ? 'chat' : 'builtin', provider_id: conversation.provider_id, model: conversation.model }
+}
+
+function recordMockHandoff(previous: Conversation, next: Conversation) {
+  const from = mockAgentIdentity(previous)
+  const to = mockAgentIdentity(next)
+  const identity = (agent: AgentIdentity) => agent.kind === 'external' ? `cli:${agent.agent_id}` : `${agent.kind}:${agent.provider_id}`
+  const changed = identity(from) !== identity(to)
+  if (previous.runtime_locked && changed) throw new Error('导入的会话只能由原 CLI 继续')
+  const anchor = [...previous.messages].reverse().find(message =>
+    !message.id.startsWith('subagent-result-') && !(message.irc_message ?? message.ircMessage))?.id
+  if (!anchor) return
+  const records = previous.agent_handoffs ?? []
+  const latest = records.at(-1)
+  const pending = latest?.after_message_id === anchor ? latest : undefined
+  if (!changed && !pending) return
+  const source = pending?.from ?? from
+  const retained = pending ? records.slice(0, -1) : records
+  next.agent_handoffs = identity(source) === identity(to)
+    ? retained : [...retained, { after_message_id: anchor, from: source, to }]
+}
+
 function loadMockProjects(): ChatProject[] {
   try {
     const raw = window.localStorage.getItem(mockProjectsStorageKey)
@@ -162,7 +213,17 @@ function loadMockAssistants(): ChatAssistant[] {
   try {
     const raw = window.localStorage.getItem(mockAssistantsStorageKey)
     const parsed = raw ? JSON.parse(raw) : []
-    const assistants = Array.isArray(parsed) ? parsed : []
+    const stored: ChatAssistant[] = Array.isArray(parsed) ? parsed.map((item: ChatAssistant) => ({
+      ...item, tool_policy: assistantToolPolicy(item),
+    })) : []
+    const assistants = stored.filter((item) => !item.built_in || bundledExperts.some((expert) => expert.id === item.id))
+    for (const template of bundledExperts) {
+      const index = assistants.findIndex((item) => item.id === template.id)
+      if (index < 0) assistants.push({ ...template })
+      else if (assistants[index].built_in && assistants[index].updated_at === 0) {
+        assistants[index] = { ...template, installed: assistants[index].installed, archived: assistants[index].archived }
+      }
+    }
     assistants.sort((a, b) => b.updated_at - a.updated_at || a.name.localeCompare(b.name, 'zh-CN'))
     return assistants
   } catch {
@@ -188,6 +249,8 @@ function normalizeAssistant(assistant: ChatAssistant): ChatAssistant {
     model: (assistant.model ?? '').trim(),
     mcp_server_ids: assistant.mcp_server_ids ?? assistant.mcpServerIds ?? [],
     skill_ids: assistant.skill_ids ?? assistant.skillIds ?? [],
+    tool_policy: assistantToolPolicy(assistant),
+    knowledge_base_ids: assistant.knowledge_base_ids ?? assistant.knowledgeBaseIds ?? [],
     enabled: assistant.enabled ?? true,
     installed: assistant.installed ?? true,
     archived: assistant.archived ?? false,
@@ -208,6 +271,9 @@ function assistantSnapshot(assistant: ChatAssistant): ChatAssistantSnapshot {
     model: assistant.model ?? '',
     mcp_server_ids: assistant.mcp_server_ids ?? assistant.mcpServerIds ?? [],
     skill_ids: assistant.skill_ids ?? assistant.skillIds ?? [],
+    tool_policy: assistantToolPolicy(assistant),
+    mounted_default_ids: assistant.knowledge_base_ids ?? assistant.knowledgeBaseIds ?? [],
+    knowledge_base_ids: assistant.knowledge_base_ids ?? assistant.knowledgeBaseIds ?? [],
   }
 }
 
@@ -263,6 +329,11 @@ function toListItem(conversation: Conversation): ConversationListItem {
       conversation.assistant_snapshot?.name
       ?? conversation.assistantSnapshot?.name
       ?? null,
+    agent_runtime: conversation.agent_runtime ?? conversation.agentRuntime,
+    agentRuntime: conversation.agent_runtime ?? conversation.agentRuntime,
+    forked_from: conversation.forked_from ?? conversation.forkedFrom ?? null,
+    forkedFrom: conversation.forked_from ?? conversation.forkedFrom ?? null,
+    worktree: conversation.worktree ?? null,
   }
 }
 
@@ -324,6 +395,29 @@ function withMockContext(conversation: Conversation): Conversation {
   }
 }
 
+function mockHistoryDirectory(conversation: Conversation) {
+  const directory: NonNullable<Conversation['history_directory']> = conversation.messages.flatMap((message, index) => message.role === 'user'
+    ? [{ kind: 'turn' as const, id: `turn-${message.id}`, message_id: message.id, message_index: index, title: message.content.slice(0, 120) }]
+    : [])
+  const indexById = new Map(conversation.messages.map((message, index) => [message.id, index]))
+  const context = conversation.context_state ?? conversation.contextState
+  for (const { record, afterIndex: index } of resolveCompactionBoundaries(conversation.messages, context)) {
+    const anchor = conversation.messages[index].id
+    directory.push({ kind: 'compaction', id: `compaction-${record.id}`, message_id: anchor,
+      message_index: index, title: '已压缩此前上下文',
+      answer_preview: (record.summary_content ?? record.summaryContent ?? '').slice(0, 120) })
+  }
+  for (const record of context?.clear_boundaries ?? context?.clearBoundaries ?? []) {
+    const anchor = record.source_until_message_id ?? record.sourceUntilMessageId
+    const index = anchor ? indexById.get(anchor) : undefined
+    if (index === undefined || !anchor) continue
+    directory.push({ kind: 'clear', id: `clear-${record.id}`, message_id: anchor,
+      message_index: index, title: '清空上下文' })
+  }
+  directory.sort((a, b) => a.message_index - b.message_index)
+  return directory
+}
+
 const mockChatApi = {
   async getConversations(
     offset = 0,
@@ -349,51 +443,42 @@ const mockChatApi = {
     return withMockContext(conversation)
   },
 
-  async getConversationWindow(conversationId: string): Promise<Conversation> {
+  async getConversationWindow(conversationId: string, anchorMessageId?: string): Promise<Conversation> {
     const conversation = await mockChatApi.getConversation(conversationId)
     const total = conversation.messages.length
-    const start = historyWindowStart(conversation.messages, total)
-    const directory: NonNullable<Conversation['history_directory']> = conversation.messages.flatMap((message, index) => message.role === 'user'
-      ? [{ kind: 'turn' as const, id: `turn-${message.id}`, message_id: message.id, message_index: index, title: message.content.slice(0, 120) }]
-      : [])
-    const indexById = new Map(conversation.messages.map((message, index) => [message.id, index]))
-    const context = conversation.context_state ?? conversation.contextState
-    for (const { record, afterIndex: index } of resolveCompactionBoundaries(conversation.messages, context)) {
-      const anchor = conversation.messages[index].id
-      directory.push({ kind: 'compaction', id: `compaction-${record.id}`, message_id: anchor,
-        message_index: index, title: '已压缩此前上下文',
-        answer_preview: (record.summary_content ?? record.summaryContent ?? '').slice(0, 120) })
-    }
-    for (const record of context?.clear_boundaries ?? context?.clearBoundaries ?? []) {
-      const anchor = record.source_until_message_id ?? record.sourceUntilMessageId
-      const index = anchor ? indexById.get(anchor) : undefined
-      if (index === undefined || !anchor) continue
-      directory.push({ kind: 'clear', id: `clear-${record.id}`, message_id: anchor,
-        message_index: index, title: '清空上下文' })
-    }
-    directory.sort((a, b) => a.message_index - b.message_index)
+    const tailStart = historyWindowStart(conversation.messages, total)
+    const index = anchorMessageId ? conversation.messages.findIndex(message => message.id === anchorMessageId) : -1
+    const early = index >= 0 && index < tailStart
+    const start = early ? historyWindowStart(conversation.messages, index + 1) : tailStart
+    const end = early ? historyWindowEnd(conversation.messages, index + 1, tailStart) : total
+    const gap = end < tailStart ? { start: end, end: tailStart } : undefined
+    const directory = mockHistoryDirectory(conversation)
     return {
       ...conversation,
-      messages: conversation.messages.slice(start),
+      messages: gap ? [...conversation.messages.slice(start, gap.start), ...conversation.messages.slice(gap.end)]
+        : conversation.messages.slice(start),
+      history_gap: gap,
       history_start: start,
+      history_source: String(conversation.revision),
       history_total: total,
-      history_directory: directory,
-      history_artifacts: historyReferenceArtifacts(conversation.messages, start, total),
+      history_usage: sessionTokenUsage(conversation.messages),
+      history_turn_count: directory.filter(entry => entry.kind === 'turn').length,
+      history_directory: directory.filter(entry => entry.message_index >= start
+        && (!gap || entry.message_index < gap.start || entry.message_index >= gap.end)),
+      history_artifacts: gap ? [...historyReferenceArtifacts(conversation.messages, start, gap.start),
+        ...historyReferenceArtifacts(conversation.messages, gap.end, total)] : historyReferenceArtifacts(conversation.messages, start, total),
     }
   },
 
-  async getConversationPage(conversationId: string, before: number) {
+  async getConversationPage(conversationId: string, before: number, after?: number) {
     const conversation = await mockChatApi.getConversation(conversationId)
-    const end = Math.min(before, conversation.messages.length)
-    const start = historyWindowStart(conversation.messages, end)
-    return { revision: conversation.revision, start, end, total: conversation.messages.length,
+    const limit = Math.min(before, conversation.messages.length)
+    const start = after == null ? historyWindowStart(conversation.messages, limit, 20) : Math.min(limit, after)
+    const end = after == null ? limit : historyWindowEnd(conversation.messages, start, limit, 20)
+    return { revision: conversation.revision, history_source: String(conversation.revision), start, end, total: conversation.messages.length,
       messages: conversation.messages.slice(start, end),
+      history_directory: mockHistoryDirectory(conversation).filter(entry => entry.message_index >= start && entry.message_index < end),
       history_artifacts: historyReferenceArtifacts(conversation.messages, start, end) }
-  },
-
-  async getConversationRevision(conversationId: string): Promise<number | null> {
-    try { return (await mockChatApi.getConversation(conversationId)).revision }
-    catch { return null }
   },
 
   async createConversation(
@@ -419,6 +504,7 @@ const mockChatApi = {
       activeSkillId: null,
       assistant_id: snapshot?.id ?? null,
       assistantId: snapshot?.id ?? null,
+      knowledge_base_ids: snapshot?.knowledge_base_ids ?? [],
       assistant_snapshot: snapshot,
       assistantSnapshot: snapshot,
       created_at: now,
@@ -465,6 +551,10 @@ const mockChatApi = {
     }
     saveMockProjects([project, ...projects])
     return project
+  },
+
+  async cloneProject(_url: string, parentDir: string, name: string): Promise<ChatProject> {
+    return mockChatApi.createProject(name, null, null, `${parentDir.replace(/[\\/]+$/, '')}/${name}`)
   },
 
   async updateProject(
@@ -550,13 +640,15 @@ const mockChatApi = {
     if (index < 0) throw new Error('助手不存在')
     const next = normalizeAssistant({
       ...assistant,
+      tool_policy: assistants[index].tool_policy,
       built_in: assistants[index].built_in,
       created_at: assistants[index].created_at,
     })
     if (!next.name) throw new Error('助手名称不能为空')
-    if (assistants.some((item) => item.id !== next.id && !item.archived && item.name === next.name)) {
+    if (next.name !== assistants[index].name && assistants.some((item) => item.id !== next.id && !item.archived && item.name === next.name)) {
       throw new Error('助手名称已存在')
     }
+    if (next.built_in) next.updated_at = assistant.updated_at ?? next.updated_at
     assistants[index] = next
     saveMockAssistants(assistants)
     return next
@@ -754,6 +846,8 @@ const mockChatApi = {
       model?: string
       activeSkillId?: string | null
       assistantId?: string | null
+      knowledgeBaseIds?: string[]
+      attachKnowledgeBaseIds?: string[]
       additionalDirectories?: AdditionalDirectory[]
     }
   ): Promise<Conversation> {
@@ -789,6 +883,10 @@ const mockChatApi = {
       updated_at: nowSeconds(),
     }
     if ('assistantId' in updates) {
+      const previous = conversation.assistant_snapshot ?? conversation.assistantSnapshot
+      const previousIds = previous?.mounted_default_ids ?? []
+      const manualIds = (conversation.knowledge_base_ids ?? conversation.knowledgeBaseIds ?? [])
+        .filter((id) => !previousIds.includes(id))
       const assistantId = updates.assistantId?.trim() ?? ''
       if (!assistantId) {
         conversation.assistant_id = null
@@ -801,18 +899,32 @@ const mockChatApi = {
         )
         if (!assistant) throw new Error('助手不存在或不可用')
         const snapshot = assistantSnapshot(assistant)
+        snapshot.mounted_default_ids = snapshot.knowledge_base_ids?.filter(id => !manualIds.includes(id))
         conversation.assistant_id = snapshot.id
         conversation.assistantId = snapshot.id
         conversation.assistant_snapshot = snapshot
         conversation.assistantSnapshot = snapshot
         conversation.active_skill_id = null
       }
+      conversation.knowledge_base_ids = [...new Set([...manualIds, ...(conversation.assistant_snapshot?.knowledge_base_ids ?? [])])]
     }
+    const expert = conversation.assistant_snapshot ?? conversation.assistantSnapshot
+    if (updates.knowledgeBaseIds !== undefined) conversation.knowledge_base_ids = updates.knowledgeBaseIds
+    if (updates.attachKnowledgeBaseIds) {
+      conversation.knowledge_base_ids = [...new Set([...(conversation.knowledge_base_ids ?? []), ...updates.attachKnowledgeBaseIds])]
+    }
+    if (expert && (updates.knowledgeBaseIds || updates.attachKnowledgeBaseIds)) {
+      const owned = expert.mounted_default_ids ?? []
+      expert.mounted_default_ids = owned.filter(id =>
+        conversation.knowledge_base_ids?.includes(id) && !updates.attachKnowledgeBaseIds?.includes(id))
+    }
+    conversation.knowledgeBaseIds = conversation.knowledge_base_ids
     conversation.activeSkillId = conversation.active_skill_id
     if (updates.additionalDirectories !== undefined) {
       conversation.additional_directories = updates.additionalDirectories
       conversation.additionalDirectories = updates.additionalDirectories
     }
+    if (updates.providerId !== undefined || updates.model !== undefined) recordMockHandoff(conversations[index], conversation)
     const contextState = estimateMockContext(conversation)
     conversation.context_state = contextState
     conversation.contextState = contextState
@@ -1106,7 +1218,25 @@ const mockChatApi = {
   },
 }
 
+export interface SidebarConversations {
+  conversations: ConversationListItem[]
+  delegatedParents: Record<string, ConversationListItem>
+}
+
 export const chatApi = {
+  async getSidebarConversations(): Promise<SidebarConversations> {
+    const limit = 80
+    if (!isTauriRuntime()) {
+      return { conversations: await chatApi.getConversations(0, limit), delegatedParents: {} }
+    }
+    const result = await invoke<SidebarConversations & { success: boolean }>(
+      'chat_get_conversations',
+      { offset: 0, limit, sidebar: true },
+    )
+    if (!result.success) throw new Error('Failed to get sidebar conversations')
+    return { conversations: result.conversations, delegatedParents: result.delegatedParents ?? {} }
+  },
+
   // 获取对话列表
   async getConversations(
     offset = 0,
@@ -1124,6 +1254,13 @@ export const chatApi = {
       throw new Error('Failed to get conversations')
     }
     return result.conversations
+  },
+
+  async getConversationSummaries(ids: string[]): Promise<ConversationListItem[]> {
+    if (!ids.length) return []
+    if (isTauriRuntime()) return invoke<ConversationListItem[]>('chat_get_conversation_summaries', { ids })
+    const wanted = new Set(ids)
+    return loadMockConversations().filter(item => wanted.has(item.id)).map(toListItem)
   },
 
   // 全量索引搜索对话（覆盖所有对话，不止侧栏默认加载的前 N 个）
@@ -1217,44 +1354,71 @@ export const chatApi = {
     return result.conversation
   },
 
-  async getConversationWindow(conversationId: string): Promise<Conversation> {
-    if (!isTauriRuntime()) return mockChatApi.getConversationWindow(conversationId)
+  async getConversationWindow(conversationId: string, anchorMessageId?: string): Promise<Conversation> {
+    if (!isTauriRuntime()) return mockChatApi.getConversationWindow(conversationId, anchorMessageId)
     const started = performance.now()
     const result = await invoke<{
       success: boolean
       conversation: Conversation
       history_start: number
+      history_source: string
       history_total: number
+      history_gap?: Conversation['history_gap']
+      history_turn_count: number
+      history_usage: Conversation['history_usage']
       history_directory: NonNullable<Conversation['history_directory']>
       history_artifacts?: Conversation['history_artifacts']
       read_ms: number
       prepare_ms: number
-    }>('chat_get_conversation_window', { conversationId })
+    } & HistoryToolResults>('chat_get_conversation_window', { conversationId, anchorMessageId, deferToolResults: true })
     if (!result.success) throw new Error('Failed to get conversation window')
     recordChatPerfSample({
       name: 'conversation-window-load', durationMs: performance.now() - started,
       mountedRows: 0, domNodes: 0,
-      detail: `${conversationId}:diskParse=${result.read_ms.toFixed(1)}ms:prepare=${result.prepare_ms.toFixed(1)}ms:transport=${Math.max(0, performance.now() - started - result.read_ms - result.prepare_ms).toFixed(1)}ms`,
+      detail: `${conversationId}:snapshotOpen=${result.read_ms.toFixed(1)}ms:prepare=${result.prepare_ms.toFixed(1)}ms:transport=${Math.max(0, performance.now() - started - result.read_ms - result.prepare_ms).toFixed(1)}ms`,
     })
     return {
       ...result.conversation,
+      messages: historyMessages(conversationId, result.conversation.messages, result.deferred_tool_results),
+      history_gap: result.history_gap,
       history_start: result.history_start,
+      history_source: result.history_source,
       history_total: result.history_total,
+      history_turn_count: result.history_turn_count,
+      history_usage: result.history_usage,
       history_directory: result.history_directory,
       history_artifacts: result.history_artifacts,
     }
   },
 
-  async getConversationPage(conversationId: string, before: number): Promise<ConversationHistoryPage> {
-    if (!isTauriRuntime()) return mockChatApi.getConversationPage(conversationId, before)
-    const result = await invoke<ConversationHistoryPage & { success: boolean }>('chat_get_conversation_page', { conversationId, before })
-    if (!result.success) throw new Error('Failed to get conversation page')
-    return result
+  async getConversationDirectory(conversationId: string) {
+    if (!isTauriRuntime()) {
+      const conversation = await mockChatApi.getConversation(conversationId)
+      return { revision: conversation.revision, history_directory: mockHistoryDirectory(conversation) }
+    }
+    return invoke<{ revision: number; history_directory: NonNullable<Conversation['history_directory']> }>(
+      'chat_get_conversation_directory', { conversationId },
+    )
   },
 
-  async getConversationRevision(conversationId: string): Promise<number | null> {
-    if (!isTauriRuntime()) return mockChatApi.getConversationRevision(conversationId)
-    return invoke<number | null>('chat_get_conversation_revision', { conversationId })
+  async getConversationPage(conversationId: string, before: number, after?: number): Promise<ConversationHistoryPage> {
+    if (!isTauriRuntime()) return mockChatApi.getConversationPage(conversationId, before, after)
+    const result = await invoke<ConversationHistoryPage & HistoryToolResults & { success: boolean }>(
+      'chat_get_conversation_page', { conversationId, before, after, deferToolResults: true },
+    )
+    if (!result.success) throw new Error('Failed to get conversation page')
+    return { ...result, messages: historyMessages(conversationId, result.messages, result.deferred_tool_results) }
+  },
+
+  getToolResult(reference: DeferredToolResult): Promise<string> {
+    return invoke<string>('chat_get_tool_result', { ...reference })
+  },
+
+  async syncConversation(conversationId: string, after?: ChatHistoryCursor): Promise<ChatSyncCheckpoint | undefined> {
+    if (isTauriRuntime()) return syncChatProtocol(conversationId, after)
+    const revision = loadMockConversations().find(item => item.id === conversationId)?.revision ?? null
+    const historyReplay = after && after.revision === revision ? { after, through: after, patches: [] } : undefined
+    return { conversationRevision: revision, historyReplay }
   },
 
   async exportSetBackup(setId: string, path: string): Promise<void> {
@@ -1475,6 +1639,16 @@ export const chatApi = {
     return result.project
   },
 
+  /** 克隆 Git 仓库到 `parentDir/name` 并登记为项目；`url` 也接受 GitHub 的 owner/repo。 */
+  async cloneProject(url: string, parentDir: string, name: string): Promise<ChatProject> {
+    if (!isTauriRuntime()) return mockChatApi.cloneProject(url, parentDir, name)
+    const result = await invoke<{ success: boolean; project: ChatProject }>(
+      'chat_clone_project',
+      { url, parentDir, name },
+    )
+    return result.project
+  },
+
   async updateProject(
     projectId: string,
     updates: { name?: string; description?: string | null; color?: string | null; rootPath?: string | null },
@@ -1622,7 +1796,7 @@ export const chatApi = {
   /**
    * 运行中「立刻引导」：把这条消息投进后端 steering 信箱，等当前 run 的下一个轮次边界注入。
    *
-   * 返回 false = 没进信箱（该会话此刻没有活跃 run / 文本为空），调用方应改走普通发送。
+   * 返回 false = 未受理（没有活跃 run / 当前运行时不支持这类输入），调用方应改走普通发送。
    * 返回 true 只表示**已投递**，不表示已生效——真正生效的信号是那张 `user_steer` 工具卡事件
    * （模型可能已经在写终答、后面再没有轮次边界，那条就得由运行结束后的队列自动发送兜住）。
    */
@@ -1633,6 +1807,8 @@ export const chatApi = {
     attachments: PendingAttachment[] = [],
   ): Promise<boolean> {
     if (!isTauriRuntime()) return false
+    const diskPaths = attachments.filter((attachment) => attachment.content === undefined)
+      .map((attachment) => attachment.path)
     const textAttachments = attachments
       .filter((attachment): attachment is PendingAttachment & { content: string } => (
         attachment.content !== undefined
@@ -1642,6 +1818,7 @@ export const chatApi = {
       conversationId,
       steerId,
       content,
+      attachments: diskPaths,
       textAttachments,
     })
   },
@@ -1718,6 +1895,7 @@ export const chatApi = {
       activeSkillId?: string | null
       assistantId?: string | null
       knowledgeBaseIds?: string[]
+      attachKnowledgeBaseIds?: string[]
       forceKnowledgeSearch?: boolean
       additionalDirectories?: AdditionalDirectory[]
       thinkingLevel?: ThinkingLevel | null
@@ -1746,6 +1924,7 @@ export const chatApi = {
         activeSkillId: updates.activeSkillId,
         assistantId: updates.assistantId,
         knowledgeBaseIds: updates.knowledgeBaseIds,
+        attachKnowledgeBaseIds: updates.attachKnowledgeBaseIds,
         forceKnowledgeSearch: updates.forceKnowledgeSearch,
         additionalDirectories: updates.additionalDirectories,
         // null/未知 → 空串，后端解析为 None（回到「跟随全局」）。
@@ -2040,7 +2219,8 @@ export const chatApi = {
 
   async cancelStream(conversationId: string, scope?: 'backgroundWait'): Promise<void> {
     if (!isTauriRuntime()) return
-    await invoke<void>('chat_cancel_stream', { conversationId, scope })
+    const outcome = await invoke<{ warning: string | null } | undefined>('chat_cancel_stream', { conversationId, scope })
+    if (outcome?.warning) notifyError(outcome.warning)
   },
 
   ...externalCliSettingsApi,
@@ -2075,12 +2255,14 @@ export const chatApi = {
       const conversations = loadMockConversations()
       const index = conversations.findIndex((item) => item.id === conversationId)
       if (index < 0) throw new Error('Conversation not found')
-      conversations[index] = {
+      const next = {
         ...conversations[index],
         agent_runtime: agentRuntime,
         agentRuntime: agentRuntime,
         updated_at: nowSeconds(),
       }
+      recordMockHandoff(conversations[index], next)
+      conversations[index] = next
       saveMockConversations(conversations)
       return conversations[index]
     }

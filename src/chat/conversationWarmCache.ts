@@ -1,120 +1,177 @@
-import type { Conversation } from './types'
+import type { ChatSyncCheckpoint } from '../api/chatProtocol'
+import type { ChatHistoryCursor, ChatHistoryReplay } from '../generated/chatProtocol'
+import type { Conversation, ConversationContextState } from './types'
 
-const TTL_MS = 5 * 60_000
+function applyReplay(window: Conversation, replay: ChatHistoryReplay): Conversation | null {
+  if (replay.after.revision !== window.revision || replay.after.source !== window.history_source) return null
+  if (!replay.patches.length && replay.through.source !== replay.after.source) return null
+  let current = window
+  for (const patch of replay.patches) {
+    if (patch.revision !== current.revision + 1) return null
+    current = { ...current, revision: patch.revision, updated_at: patch.updatedAt }
+    for (const event of patch.events) {
+      switch (event.type) {
+        case 'title_updated':
+          current.title = event.title
+          break
+        case 'todo_updated':
+          current.agent_todo_state = current.agentTodoState = {
+            ...event.todoState, items: event.todoState.items.map(item => ({ ...item, blocked_by: item.blockedBy })),
+          }
+          break
+        case 'plan_updated':
+          current.agent_plan_state = current.agentPlanState = event.planState
+          break
+        case 'context_updated':
+          current.context_state = current.contextState = event.contextState as ConversationContextState
+          break
+        case 'goal_updated':
+          current.goal_state = current.goalState = event.goalState
+          break
+        case 'turn_model_updated':
+        case 'subagent_activity_added':
+          return null
+      }
+    }
+  }
+  if (current.revision !== replay.through.revision) return null
+  return current.history_source === replay.through.source ? current : { ...current, history_source: replay.through.source }
+}
+
+const IDLE_TTL_MS = 5 * 60_000
+
 const MAX_ENTRIES = 4
 const MAX_BYTES = 24 * 1024 * 1024
 
-/** Extra validity beyond the stored revision, e.g. a snapshot taken during a run. */
-type StillCurrent = () => boolean
-type Entry = {
-  conversation: Conversation; bytes: number; expiresAt: number
-  timer: ReturnType<typeof setTimeout>; stillCurrent?: StillCurrent
+// Charge strings at UTF-16 width and account for collection slots and field names.
+// Walk the already-loaded JSON values without building a serialized copy of tool results.
+function retainedBytes(value: unknown, budget: number, depth = 0): number {
+  if (typeof value === 'string') return 16 + value.length * 2
+  if (value == null || typeof value !== 'object') return 8
+  if (depth > 128) return MAX_BYTES + 1
+  let bytes = 32
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      bytes += 8 + retainedBytes(item, budget - bytes, depth + 1)
+      if (bytes > budget) break
+    }
+  } else {
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue
+      bytes += 16 + 2 * key.length + retainedBytes(Reflect.get(value, key), budget - bytes, depth + 1)
+      if (bytes > budget) break
+    }
+  }
+  return bytes
 }
 
-/** Owns loaded display windows between short navigation round trips.
- * Every hit must be checked against the repository index revision first. */
-export function createConversationWarmCache(now = Date.now) {
-  const entries = new Map<string, Entry>()
-  const pending = new Map<string, { conversation: Conversation; cancel: () => void; stillCurrent?: StillCurrent }>()
+type RetainedWindow = {
+  conversation: Conversation | null
+  bounding?: Promise<void>
+  bytes: number
+  timer: ReturnType<typeof setTimeout>
+  stillCurrent?: () => boolean
+}
+
+export function createConversationWarmCache(readWindow: (id: string, anchor?: string) => Promise<Conversation>) {
+  const entries = new Map<string, RetainedWindow>()
+  let restoring: { entry: RetainedWindow } | undefined
   let usedBytes = 0
 
-  const remove = (id: string) => {
+  const budgetFor = (id: string) => {
+    const selected = restoring?.entry
+    return selected?.conversation && selected.conversation.id !== id ? MAX_BYTES - selected.bytes : MAX_BYTES
+  }
+
+  const forget = (id: string) => {
     const entry = entries.get(id)
     if (!entry) return
     clearTimeout(entry.timer)
     usedBytes -= entry.bytes
     entries.delete(id)
-  }
-  const prune = () => {
-    for (const [id, entry] of entries) if (entry.expiresAt <= now()) remove(id)
-    while (entries.size > MAX_ENTRIES || usedBytes > MAX_BYTES) remove(entries.keys().next().value!)
+    // Pending reads may still hold this entry until their promise settles.
+    entry.conversation = null
   }
 
-  const cancelPending = (id: string) => {
-    pending.get(id)?.cancel()
-    pending.delete(id)
-  }
-
-  const scheduleAfterPaint = (work: () => void): (() => void) => {
-    if (typeof window === 'undefined') {
-      const timer = setTimeout(work, 0)
-      return () => clearTimeout(timer)
+  const trim = () => {
+    for (const [id, entry] of entries) {
+      if (usedBytes <= MAX_BYTES && entries.size <= MAX_ENTRIES) break
+      if (entry !== restoring?.entry) forget(id)
     }
-    if (typeof window.requestIdleCallback === 'function') {
-      const id = window.requestIdleCallback(work, { timeout: 1_000 })
-      return () => window.cancelIdleCallback(id)
-    }
-    let timer: number | null = null
-    const frame = window.requestAnimationFrame(() => { timer = window.setTimeout(work, 0) })
-    return () => {
-      window.cancelAnimationFrame(frame)
-      if (timer !== null) window.clearTimeout(timer)
-    }
-  }
-
-  const remember = (conversation: Conversation, stillCurrent?: StillCurrent) => {
-    cancelPending(conversation.id)
-    remove(conversation.id)
-    // A complete JSON snapshot is the transport representation. Measuring it
-    // here counts nested tool cards and metadata that text-only estimates miss.
-    const bytes = JSON.stringify(conversation).length * 2
-    if (bytes > MAX_BYTES) return
-    const id = conversation.id
-    entries.set(id, {
-      conversation, bytes, expiresAt: now() + TTL_MS, timer: setTimeout(() => remove(id), TTL_MS), stillCurrent,
-    })
-    usedBytes += bytes
-    prune()
   }
 
   return {
-    remember,
-    rememberSoon(conversation: Conversation, stillCurrent?: StillCurrent) {
-      cancelPending(conversation.id)
-      const cancel = scheduleAfterPaint(() => {
-        if (pending.get(conversation.id)?.conversation !== conversation) return
-        pending.delete(conversation.id)
-        remember(conversation, stillCurrent)
+    remember(conversation: Conversation, anchor?: string, stillCurrent?: () => boolean) {
+      const id = conversation.id
+      forget(id)
+      const budget = budgetFor(id)
+      const bytes = retainedBytes(conversation, budget)
+      const fits = bytes <= budget
+      const bounded = conversation.history_start != null && Boolean(conversation.history_source)
+      if (bounded && !fits) return
+      const entry: RetainedWindow = {
+        conversation: fits ? conversation : null,
+        bytes: fits ? bytes : 0,
+        stillCurrent,
+        timer: setTimeout(() => forget(id), IDLE_TTL_MS),
+      }
+      entries.set(id, entry)
+      usedBytes += entry.bytes
+      trim()
+      if (bounded) return
+      entry.bounding = readWindow(id, anchor).then(window => {
+        if (entries.get(id) !== entry) return
+        const budget = budgetFor(id)
+        const bytes = retainedBytes(window, budget)
+        if (bytes > budget) {
+          forget(id)
+          return
+        }
+        usedBytes += bytes - entry.bytes
+        entry.bytes = bytes
+        entry.conversation = window
+        trim()
+      }, () => {
+        if (entries.get(id) === entry) forget(id)
       })
-      pending.set(conversation.id, { conversation, cancel, stillCurrent })
-      while (pending.size > MAX_ENTRIES) cancelPending(pending.keys().next().value!)
     },
-    async get(id: string, revision: (id: string) => Promise<number | null>): Promise<Conversation | null> {
-      prune()
-      // A rapid A → B → A return may precede the idle cache bookkeeping.
-      // Reuse that already-loaded window instead of loading the full history.
-      const held = pending.get(id) ?? entries.get(id)
-      const conversation = held?.conversation
-      if (!conversation) return null
-      if (held.stillCurrent && !held.stillCurrent()) {
-        cancelPending(id)
-        remove(id)
-        return null
-      }
-      const currentRevision = await revision(id)
-      const current = pending.get(id) ?? entries.get(id)
-      if (current?.conversation !== conversation) return null
-      if (
-        currentRevision === null || currentRevision !== conversation.revision
-        || (current.stillCurrent && !current.stillCurrent())
-      ) {
-        cancelPending(id)
-        remove(id)
-        return null
-      }
+    async get(
+      id: string,
+      resume: (id: string, after?: ChatHistoryCursor) => Promise<ChatSyncCheckpoint | undefined>,
+      display: (conversation: Conversation) => void,
+    ): Promise<Conversation | null> {
       const entry = entries.get(id)
-      if (entry) {
-        entries.delete(id)
-        entries.set(id, entry)
+      if (!entry) return null
+      // Displaying the selected conversation parks the outgoing one synchronously.
+      const selection = { entry }
+      restoring = selection
+      try {
+        const previewAfterProjection = !entry.conversation
+        if (entry.conversation) display(entry.conversation)
+        if (entry.bounding) await entry.bounding
+        if (previewAfterProjection && entry.conversation) display(entry.conversation)
+        if (entries.get(id) !== entry || !entry.conversation) return null
+        const after = entry.conversation.history_source
+          ? { revision: entry.conversation.revision, source: entry.conversation.history_source } : undefined
+        const checkpoint = await resume(id, after)
+        if (entries.get(id) !== entry || !entry.conversation) return null
+        const base = entry.conversation
+        if (checkpoint?.conversationRevision === null) {
+          forget(id)
+          throw new Error('Conversation no longer exists')
+        }
+        const replay = checkpoint?.historyReplay
+        const current = replay && replay.through.revision === checkpoint.conversationRevision ? applyReplay(base, replay) : null
+        if (!current || (entry.stillCurrent && !entry.stillCurrent())) {
+          forget(id)
+          return null
+        }
+        return current
+      } finally {
+        if (restoring === selection) restoring = undefined
       }
-      return conversation
     },
-    forget(id: string) { cancelPending(id); remove(id) },
-    clear() {
-      for (const id of pending.keys()) cancelPending(id)
-      for (const id of entries.keys()) remove(id)
-      usedBytes = 0
-    },
-    stats() { prune(); return { entries: entries.size, bytes: usedBytes } },
+    forget,
+    clear() { for (const id of entries.keys()) forget(id) },
   }
 }

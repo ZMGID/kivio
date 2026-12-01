@@ -67,7 +67,9 @@ function MemoryEditor({
             data-tauri-drag-region="false"
           >
             <RefreshCw size={10} className={loading ? 'animate-spin' : ''} />
-            {lang === 'zh' ? '重载' : 'Reload'}
+            {dirty
+              ? (lang === 'zh' ? '放弃草稿并重载' : 'Discard draft and reload')
+              : (lang === 'zh' ? '重载' : 'Reload')}
           </Button>
           <Button
             variant="primary"
@@ -114,7 +116,7 @@ interface MemoryTabProps {
   memoryDrafts: Record<MemoryLayerKey, string>
   memorySnapshots: Record<MemoryLayerKey, string>
   onUpdateChatMemory: (updates: Partial<ChatMemoryConfig>) => void
-  onRefresh: () => void
+  onRefresh: (reloadLayer?: MemoryLayerKey) => void
   onOpenFolder: () => void
   onDraftChange: (layer: MemoryLayerKey, value: string) => void
   onSaveLayer: (layer: MemoryLayerKey) => void
@@ -154,7 +156,7 @@ export function MemoryTab({
         <SettingRow label={lang === 'zh' ? '记忆文件夹' : 'Memory folder'} description={memoryDir || undefined}>
           <Button
             size="sm"
-            onClick={onRefresh}
+            onClick={() => onRefresh()}
             disabled={memoryLoading}
             data-tauri-drag-region="false"
           >
@@ -193,7 +195,7 @@ export function MemoryTab({
         lang={lang}
         onChange={(value) => onDraftChange('l1', value)}
         onSave={() => onSaveLayer('l1')}
-        onReload={onRefresh}
+        onReload={() => onRefresh('l1')}
       />
 
       <MemoryEditor
@@ -210,7 +212,7 @@ export function MemoryTab({
         lang={lang}
         onChange={(value) => onDraftChange('l2', value)}
         onSave={() => onSaveLayer('l2')}
-        onReload={onRefresh}
+        onReload={() => onRefresh('l2')}
       />
     </>
   )

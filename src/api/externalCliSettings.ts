@@ -1,6 +1,23 @@
+import { concreteCliModelId, isConcreteCliModel } from './cliModelId'
 import { invoke } from '@tauri-apps/api/core'
 import type { ProviderCapabilities } from '../generated/chatProtocol'
 import { isTauriRuntime } from './tauri'
+
+export interface AgentRuntimeConfig {
+  kind: 'builtin' | 'chat' | 'external'
+  externalAgentId?: string | null
+  external_agent_id?: string | null
+  externalModel?: string | null
+  external_model?: string | null
+  externalReasoning?: string | null
+  external_reasoning?: string | null
+  externalServiceTier?: string | null
+  external_service_tier?: string | null
+  externalSandbox?: string | null
+  external_sandbox?: string | null
+  externalAgentPreset?: string | null
+  external_agent_preset?: string | null
+}
 
 export interface NativeProviderSummary {
   id: string
@@ -35,23 +52,41 @@ export interface ExternalAgentModels {
   reasoningByModel: Record<string, NonNullable<DetectedExternalAgent['reasoningOptions']>>
   source: 'probed' | 'fallback'
   probeError?: string
+  initialModel?: string
   currentModel?: string | null
   currentReasoning?: string | null
   refreshing?: boolean
 }
 
 function modelResult(result: Partial<ExternalAgentModels>): ExternalAgentModels {
+  const catalog = result.models ?? []
+  const models = catalog.filter(isConcreteCliModel)
+  const currentModel = concreteCliModelId(result.currentModel)
+  const currentEntry = catalog.find(model => model.id === currentModel)
   return {
-    models: result.models ?? [],
+    models,
     reasoningOptions: result.reasoningOptions ?? [],
     reasoningByModel: result.reasoningByModel ?? {},
     source: result.source ?? 'probed',
     probeError: result.probeError,
-    currentModel: result.currentModel ?? null,
+    ...(result.initialModel && models.some(model => model.id === result.initialModel) ? { initialModel: result.initialModel } : {}),
+    currentModel: currentEntry && !isConcreteCliModel(currentEntry) ? null : currentModel,
     currentReasoning: result.currentReasoning ?? null,
     ...(result.refreshing !== undefined ? { refreshing: result.refreshing } : {}),
   }
 }
+
+interface PendingModelProbe {
+  result: Promise<ExternalAgentModels>
+  readSnapshot: () => Promise<ExternalAgentModels>
+}
+
+// Retained pages and the composer can request the same catalog together.
+// Keep only in-flight work here; the native discovery owner controls cache freshness.
+const pendingModelProbes = new Map<string, PendingModelProbe>()
+// Availability is machine-wide. Share overlapping picker reads, then let the
+// next read pick up CLI overrides and provider settings from the backend.
+const pendingAvailability = new Map<boolean, Promise<DetectedExternalAgent[]>>()
 
 /** `chat_external_cli_scan_cc_switch` response; secret keys are never returned. */
 export interface CcSwitchProvider {
@@ -219,20 +254,50 @@ export interface ExternalCliInstallInfo {
   source: string | null
 }
 
+type CodexResetCreditTarget = { accountKey: string; creditId: string | null }
+
+export type CodexResetCreditOutcome = 'reset' | 'nothingToReset' | 'noCredit' | 'alreadyRedeemed'
+
 export interface ExternalCliAccount {
   agentId: string
-  account: { type: string | null; email: string | null; plan: string | null } | null
+  account: { type: string | null; email: string | null; name?: string | null; plan: string | null } | null
   windows: Array<{ name: string; usedPercent: number; resetsAt: string | number | null; windowDurationMins: number | null }>
   credits: { label: string; unlimited?: boolean; balance?: string | null; used?: number | null; limit?: number | null; currency?: string | null } | null
+  resetCredits?: {
+    availableCount: number
+    nextExpiresAt: number | null
+    accountKey?: string | null
+    cards?: Array<{
+      id: string
+      title: string | null
+      description: string | null
+      resetType: string | null
+      grantedAt: number | null
+      expiresAt: number | null
+      status: 'available' | 'redeeming' | 'redeemed' | 'unknown'
+    }>
+  } | null
   unavailable: string | null
+  refreshError?: string
   checkedAt: number
+  nextRefreshAt?: number
 }
+
+export type CliAccountScope = string | { projectId: string } | null
+
+export type AccountSnapshotMode = 'cached' | 'automatic' | 'refresh'
 
 /** Settings and Chat share one transport owner for external CLI configuration. */
 export const externalCliSettingsApi = {
-  async getExternalCliAccount(agentId: string, conversationId?: string | null): Promise<ExternalCliAccount> {
+  async getExternalCliAccount(agentId: string, scope?: CliAccountScope, mode: AccountSnapshotMode = 'automatic'): Promise<ExternalCliAccount | null> {
     if (!isTauriRuntime()) throw new Error('Account discovery requires the desktop app')
-    return invoke<ExternalCliAccount>('chat_external_cli_account', { agentId, conversationId })
+    const target = scope && typeof scope === 'object' ? scope : { conversationId: scope }
+    return invoke<ExternalCliAccount | null>('chat_external_cli_account', { agentId, ...target, mode })
+  },
+  async redeemCodexResetCredit(target: CodexResetCreditTarget, availableCount: number) {
+    return invoke<{ outcome: CodexResetCreditOutcome; refreshed: boolean }>(
+      'chat_external_cli_redeem_codex_reset_credit', { target, availableCount },
+    )
   },
   async detectExternalAgents(forceRefresh = false, conversationId?: string | null): Promise<DetectedExternalAgent[]> {
     if (!isTauriRuntime()) {
@@ -252,27 +317,51 @@ export const externalCliSettingsApi = {
         },
       }]
     }
-    const result = await invoke<{ success: boolean; agents: DetectedExternalAgent[] }>(
+    const pending = pendingAvailability.get(forceRefresh)
+    if (pending) return pending
+    const request = invoke<{ success: boolean; agents: DetectedExternalAgent[] }>(
       'chat_detect_external_agents',
       { forceRefresh, conversationId },
-    )
-    return result.agents ?? []
+    ).then(result => result.agents ?? []).finally(() => pendingAvailability.delete(forceRefresh))
+    pendingAvailability.set(forceRefresh, request)
+    return request
   },
 
-  async detectExternalAgentModels(agentId: string, conversationId?: string | null, force = false, onSnapshot?: (result: ExternalAgentModels) => void): Promise<ExternalAgentModels> {
+  async detectExternalAgentModels(agentId: string, target?: string | { projectId: string } | null, force = false, onSnapshot?: (result: ExternalAgentModels) => void): Promise<ExternalAgentModels> {
     if (!isTauriRuntime()) {
       return { models: [], reasoningOptions: [], reasoningByModel: {}, source: 'probed' }
     }
-    if (onSnapshot) {
-      const snapshot = modelResult(await invoke<Partial<ExternalAgentModels>>(
-        'chat_detect_external_agent_models', { agentId, conversationId, force, snapshotOnly: true },
-      ))
-      if (!snapshot.refreshing) return snapshot
-      onSnapshot(snapshot)
+    const scope = target && typeof target === 'object' ? { projectId: target.projectId } : { conversationId: target ?? null }
+    const key = JSON.stringify([agentId, scope, force])
+    let pending = pendingModelProbes.get(key)
+    if (!pending) {
+      let snapshotRead: Promise<ExternalAgentModels> | undefined
+      const request: PendingModelProbe = {
+        readSnapshot: () => snapshotRead ??= invoke<Partial<ExternalAgentModels>>(
+          'chat_detect_external_agent_models', { agentId, ...scope, force, snapshotOnly: true },
+        ).then(modelResult),
+        result: Promise.resolve().then(async () => {
+          if (snapshotRead) {
+            const saved = await snapshotRead.catch(() => undefined)
+            if (saved && !saved.refreshing) return saved
+          }
+          return modelResult(await invoke<Partial<ExternalAgentModels>>(
+            'chat_detect_external_agent_models', { agentId, ...scope, force },
+          ))
+        }).finally(() => {
+          if (pendingModelProbes.get(key) === request) pendingModelProbes.delete(key)
+        }),
+      }
+      pending = request
+      pendingModelProbes.set(key, request)
     }
-    return modelResult(await invoke<Partial<ExternalAgentModels>>(
-      'chat_detect_external_agent_models', { agentId, conversationId, force },
-    ))
+    if (onSnapshot) {
+      // A settings page may join a live probe started by a caller that only wants the final catalog.
+      void pending.readSnapshot().then(snapshot => {
+        if (snapshot.refreshing && pendingModelProbes.get(key) === pending) onSnapshot(snapshot)
+      }).catch(() => { /* The final catalog can still succeed. */ })
+    }
+    return pending.result
   },
 
   async externalCliInstallInfo(agentId: string): Promise<ExternalCliInstallInfo | null> {
@@ -280,9 +369,14 @@ export const externalCliSettingsApi = {
     return invoke<ExternalCliInstallInfo>('chat_external_cli_install_info', { agentId })
   },
 
-  async externalCliInstall(agentId: string, planId: string): Promise<void> {
+  async externalCliInstall(agentId: string, planId: string): Promise<void | 'cancelled'> {
     if (!isTauriRuntime()) return
-    await invoke('chat_external_cli_install', { agentId, planId })
+    const outcome = await invoke<'installed' | 'cancelled'>('chat_external_cli_install', { agentId, planId })
+    if (outcome === 'cancelled') return outcome
+  },
+
+  async cancelExternalCliInstallWait(planId: string): Promise<void> {
+    if (isTauriRuntime()) await invoke('chat_external_cli_cancel_install_wait', { planId })
   },
 
   /** 在系统文件管理器里打开该 CLI 的配置目录。 */
@@ -422,13 +516,10 @@ export const externalCliSettingsApi = {
   },
 }
 
-export interface ExternalCliInstallLog {
+export type ExternalCliInstallLog = {
   agentId: string
   planId: string
-  line: string | null
-  done: boolean
-  success: boolean
-}
+} & ({ kind: 'output'; line: string } | { kind: 'waitingForCli' | 'waitingForWriter' | 'running' })
 
 export async function onExternalCliInstallLog(
   handler: (event: ExternalCliInstallLog) => void,
@@ -450,4 +541,10 @@ export async function onExternalAgentsUpdated(
     'external-agents-updated',
     (event) => handler(event.payload.agents ?? []),
   )
+}
+
+export async function onExternalCliAccountUpdated(handler: (agentId: string) => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {}
+  const { listen } = await import('@tauri-apps/api/event')
+  return listen<string>('external-cli-account-updated', (event) => handler(event.payload))
 }

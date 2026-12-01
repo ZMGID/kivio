@@ -83,6 +83,7 @@ pub const PI_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     auth_probe_args: None,
     fallback_models: FALLBACK_MODELS,
     reasoning_options: REASONING,
+    delegation: crate::external_agents::delegation::NATIVE,
     sandbox_options: &[],
     list_models_args: Some(&["--list-models"]),
     list_models_timeout_secs: Some(20),
@@ -113,7 +114,11 @@ pub const PI_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
         requires_pnpm: false,
         post_install: super::super::types::PostInstallStrategy::VerifyVersion,
     },
-    import: super::super::types::AgentImportPolicy::NONE,
+    import: super::super::types::AgentImportPolicy {
+        discovery: super::super::types::ImportDiscoveryStrategy::FileHistory,
+        history_source: super::super::types::HistorySourceStrategy::PiJsonl,
+        history_title: super::super::types::HistoryTitleStrategy::None,
+    },
     run: super::super::types::AgentRunPolicy {
         regenerate: super::super::types::RegenerateStrategy::PiRpc,
         ..super::super::types::AgentRunPolicy::STANDARD

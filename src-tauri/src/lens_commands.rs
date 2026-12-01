@@ -940,7 +940,10 @@ pub(crate) async fn lens_ask(
             .find(|message| message.role == "user")
             .map(|message| message.content.trim())
             .unwrap_or_default();
-        let explicit_search = explicitly_requests_web_search(user_question);
+        let image_search = has_image
+            && settings.lens.web_search.provider == crate::settings::WebSearchProvider::Deepseek
+            && explicitly_requests_image_search(user_question);
+        let explicit_search = image_search || explicitly_requests_web_search(user_question);
         let mut plan = if explicit_search {
             WebSearchToolPlan {
                 should_search: true,
@@ -1015,10 +1018,16 @@ pub(crate) async fn lens_ask(
                 &[],
                 None,
             );
+            let search_image = if image_search {
+                Some(resolve_explain_image_path(&app, &state, &image_id)?)
+            } else {
+                None
+            };
             match search_web(
                 &state,
                 &settings.lens.web_search,
                 &plan.query,
+                search_image.as_deref(),
                 retry_attempts,
                 Some(&app),
             )
@@ -1298,6 +1307,23 @@ fn emit_lens_web_search(
     );
 }
 
+fn explicitly_requests_image_search(text: &str) -> bool {
+    let query = text.to_lowercase();
+    [
+        "以图搜",
+        "识图搜索",
+        "搜图",
+        "搜这张图",
+        "这张图的来源",
+        "这张图的出处",
+        "reverse image search",
+        "search by image",
+        "find the source of this image",
+    ]
+    .iter()
+    .any(|phrase| query.contains(phrase))
+}
+
 fn explicitly_requests_web_search(text: &str) -> bool {
     let lowered = text.to_lowercase();
     lowered.contains("搜索")
@@ -1536,10 +1562,10 @@ pub(crate) async fn lens_translate(
             return Ok(serde_json::json!({ "success": false, "error": "OCR provider not found" }))
         }
     };
-    if !ocr_provider.authentication_ready() {
-        return Ok(
-            serde_json::json!({ "success": false, "error": "Please log in to the provider first" }),
-        );
+    if let Err(error) =
+        ocr_provider.require_authentication(|| "Please log in to the provider first".into())
+    {
+        return Ok(serde_json::json!({ "success": false, "error": error }));
     }
     if settings.screenshot_translation.model.trim().is_empty() {
         return Ok(serde_json::json!({
@@ -1793,8 +1819,9 @@ pub(crate) async fn lens_translate_text(
             return Ok(serde_json::json!({ "success": false, "error": msg }));
         }
     };
-    if !provider.authentication_ready() {
-        let msg = "Please log in to the provider first".to_string();
+    if let Err(msg) =
+        provider.require_authentication(|| "Please log in to the provider first".into())
+    {
         emit_done(false, Some(&msg));
         return Ok(serde_json::json!({ "success": false, "error": msg }));
     }
@@ -2129,8 +2156,10 @@ pub(crate) async fn lens_replace_translate(
         Some(p) => p.clone(),
         None => return fail("Translation provider not found"),
     };
-    if !provider.authentication_ready() {
-        return fail("Please log in to the provider first");
+    if let Err(msg) =
+        provider.require_authentication(|| "Please log in to the provider first".into())
+    {
+        return fail(&msg);
     }
     if settings.screenshot_translation.model.trim().is_empty() {
         return fail("Please select a model first");

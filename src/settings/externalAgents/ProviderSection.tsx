@@ -9,6 +9,7 @@ import {
 } from '../../api/externalCliSettings'
 import type { ExternalCliAgentConfig, ExternalCliProvider } from '../../api/tauri'
 import { notifyError } from '../../components/appNoticeStore'
+import { ErrorNotice } from '../../components/AppNotice'
 import { Button, IconButton } from '../../components/Button'
 import { confirmDialog } from '../../components/dialogQueue'
 import { i18n, type Lang } from '../../components/i18n'
@@ -270,7 +271,7 @@ function DshOfficialKeyCard({ lang }: { lang: Lang }) {
       <p className="kv-row-desc">
         {writable ? t.externalAgentsDshOfficialKeyHint : t.externalAgentsDshOfficialKeyLocked}
       </p>
-      {error && <p className="kv-row-desc kv-dsh-field-error">{error}</p>}
+      <ErrorNotice message={error} />
     </div>
   )
 }
@@ -285,6 +286,7 @@ export function ProviderSection({
   lang,
   agentId,
   agentName,
+  authStatus,
   providers,
   nativeProviders,
   current,
@@ -294,6 +296,7 @@ export function ProviderSection({
   lang: Lang
   agentId: string
   agentName: string
+  authStatus?: string | null
   providers: ExternalCliProvider[]
   nativeProviders: NonNullable<DetectedExternalAgent['nativeProviders']>
   current: string
@@ -313,6 +316,8 @@ export function ProviderSection({
     (provider) => provider.id === DSH_OFFICIAL_PROVIDER_ID || !adoptedNativeIds.has(provider.id),
   )
   const usingCliConfig = !current
+  const addAndUse = agentId === 'claude' && authStatus !== 'ok' && usingCliConfig &&
+    providers.length === 0 && editing === null
 
   const save = (provider: ExternalCliProvider) => {
     const existing = providers.find((item) => item.id === provider.id)
@@ -331,7 +336,7 @@ export function ProviderSection({
       providers: existing
         ? providers.map((item) => (item.id === saved.id ? saved : item))
         : [...providers, saved],
-      ...(adoptInUse ? { currentProvider: saved.id } : {}),
+      ...(addAndUse || adoptInUse ? { currentProvider: saved.id } : {}),
     })
     setEditing(undefined)
   }
@@ -577,6 +582,7 @@ export function ProviderSection({
           agentId={agentId}
           agentName={agentName}
           initial={editing}
+          saveLabel={addAndUse ? t.externalAgentsProviderAddAndUse : undefined}
           onSave={save}
           onClose={() => setEditing(undefined)}
         />

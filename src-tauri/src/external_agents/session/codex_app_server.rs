@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::external_agents::diagnostics::{AgentStdin, AgentStdout};
 use crate::external_agents::spawn::AgentChild as Child;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -45,7 +45,11 @@ async fn write_rpc(
         .map_err(|e| e.to_string())
 }
 
-async fn write_rpc_result(stdin: &mut AgentStdin, id: &Value, result: Value) -> Result<(), String> {
+async fn write_rpc_result(
+    stdin: &mut (impl AsyncWrite + Unpin),
+    id: &Value,
+    result: Value,
+) -> Result<(), String> {
     let payload = json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -60,7 +64,7 @@ async fn write_rpc_result(stdin: &mut AgentStdin, id: &Value, result: Value) -> 
 }
 
 async fn write_rpc_error(
-    stdin: &mut AgentStdin,
+    stdin: &mut (impl AsyncWrite + Unpin),
     id: &Value,
     code: i64,
     message: &str,
@@ -201,10 +205,10 @@ fn rpc_id_key(id: &Value) -> String {
     }
 }
 
-/// Same three ids the picker sends (`detection.rs`). Blank / unknown → 工作区写.
+/// An unset choice uses full access. Unrecognized persisted values keep workspace restrictions.
 pub(crate) fn normalize_codex_sandbox(sandbox: Option<&str>) -> &'static str {
     match sandbox.map(str::trim) {
-        Some("danger-full-access") => "danger-full-access",
+        None | Some("" | "danger-full-access") => "danger-full-access",
         Some("read-only") => "read-only",
         Some(CODEX_PLAN_MODE) => CODEX_PLAN_MODE,
         _ => "workspace-write",
@@ -399,10 +403,7 @@ fn approval_ask_from_params(method: &str, id: &Value, params: &Value) -> Approva
 /// `run_persistent_turn` can RetryFresh; emitting `Error` and returning `Ok` would skip retry
 /// and still poison `stream_error` if a later reconnect succeeds.
 ///
-/// Mid-turn `error` / `thread/realtime/error` is **not** a turn end: Codex retries the
-/// upstream stream in-process (`stream_max_retries`, default 5) and keeps emitting
-/// `Reconnecting... N/M` until `turn/completed`. Treating those as `TurnFailed` kills the
-/// still-running CLI and shows "通信出错" while Codex is still thinking.
+/// App-server retry notifications report progress. The terminal notification closes the turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CodexMapResult {
     Continue,
@@ -458,13 +459,21 @@ impl CodexUsageTotals {
     }
 }
 
+#[derive(Default)]
+struct CodexTurnState {
+    message_phases: HashMap<String, crate::chat::ChatMessageSegmentPhase>,
+    billing_base: Option<CodexUsageTotals>,
+    compaction_item: Option<String>,
+    recount: Option<u64>,
+    terminal_error: Option<String>,
+}
+
 /// Map a single codex app-server notification to zero or more `UnifiedAgentEvent`s.
-/// `turn_usage_base` 是本轮开始前的 thread 累计用量；每轮开始时由调用方清成 `None`。
 fn map_codex_notification(
     method: &str,
     params: &Value,
     emitted_tools: &mut HashSet<String>,
-    turn_usage_base: &mut Option<CodexUsageTotals>,
+    turn_state: &mut CodexTurnState,
     sink: &mut dyn FnMut(UnifiedAgentEvent),
 ) -> CodexMapResult {
     match method {
@@ -476,6 +485,7 @@ fn map_codex_notification(
                             sink(UnifiedAgentEvent::TextItemDelta {
                                 id: id.to_string(),
                                 delta: delta.to_string(),
+                                phase: turn_state.message_phases.get(id).cloned(),
                             });
                         }
                     } else {
@@ -501,12 +511,51 @@ fn map_codex_notification(
         }
         "item/started" => {
             if let Some(item) = params.get("item").and_then(|v| v.as_object()) {
-                emit_thread_item(item, emitted_tools, sink, false);
+                if map_str(item, "type") == Some("contextCompaction") {
+                    turn_state.compaction_item = item_id(item);
+                    turn_state.recount = None;
+                } else {
+                    emit_thread_item(
+                        item,
+                        emitted_tools,
+                        &mut turn_state.message_phases,
+                        sink,
+                        false,
+                    );
+                }
             }
         }
         "item/completed" => {
             if let Some(item) = params.get("item").and_then(|v| v.as_object()) {
-                emit_thread_item(item, emitted_tools, sink, true);
+                if map_str(item, "type") == Some("contextCompaction") {
+                    let id = item_id(item);
+                    if id
+                        .as_ref()
+                        .is_some_and(|id| !emitted_tools.insert(format!("codex-compact-{id}")))
+                    {
+                        return CodexMapResult::Continue;
+                    }
+                    let post_tokens = turn_state
+                        .recount
+                        .take()
+                        .filter(|_| turn_state.compaction_item == id);
+                    turn_state.compaction_item = id;
+                    sink(UnifiedAgentEvent::CliCompacted {
+                        trigger: "auto".into(),
+                        pre_tokens: None,
+                        post_tokens,
+                        dropped_tokens: None,
+                        duration_ms: None,
+                    });
+                } else {
+                    emit_thread_item(
+                        item,
+                        emitted_tools,
+                        &mut turn_state.message_phases,
+                        sink,
+                        true,
+                    );
+                }
             }
         }
         "turn/plan/updated" => emit_plan_update(params, sink),
@@ -545,34 +594,55 @@ fn map_codex_notification(
                 .filter(|tokens| *tokens > 0);
             let last = token_usage
                 .and_then(|v| v.get("last"))
-                .and_then(|v| v.as_object())
-                .map(CodexUsageTotals::parse);
+                .and_then(Value::as_object);
             let total = token_usage
                 .and_then(|v| v.get("total"))
-                .and_then(|v| v.as_object())
+                .and_then(Value::as_object)
                 .map(CodexUsageTotals::parse);
-            let usage = match (last, total) {
+            let last_parts = last.map(CodexUsageTotals::parse);
+            let billing = match (last_parts, total) {
                 (Some(last), Some(total)) => {
-                    let base = *turn_usage_base.get_or_insert_with(|| total.minus(last));
-                    let mut usage = usage_from_parts(total.minus(base).parts(model_context_window));
-                    usage.context_tokens = usage_from_parts(last.parts(None)).total_tokens;
-                    Some(usage)
+                    let base = *turn_state
+                        .billing_base
+                        .get_or_insert_with(|| total.minus(last));
+                    total.minus(base)
                 }
-                // 旧版 codex 只给其中一份：退回单快照（既当计费也当占用）。
-                (Some(only), None) | (None, Some(only)) => {
-                    Some(usage_from_parts(only.parts(model_context_window)))
-                }
-                (None, None) => None,
+                (Some(only), None) | (None, Some(only)) => only,
+                (None, None) => CodexUsageTotals::default(),
             };
-            if let Some(usage) = usage {
-                // 窗口本身也是有效信息：一轮还没产生 token 时先把分母立起来，
-                // 好过让用量条继续吃静态表的近似值。
-                if !crate::external_agents::run::usage_tokens_all_zero(&usage)
-                    || usage.context_tokens.unwrap_or(0) > 0
-                    || usage.context_window_tokens.is_some()
-                {
-                    sink(UnifiedAgentEvent::Usage { usage });
+            let mut usage = usage_from_parts(billing.parts(model_context_window));
+            usage.context_tokens = last.and_then(|fields| {
+                fields
+                    .get("totalTokens")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        // Older servers omit the aggregate. Only reconstruct a complete request.
+                        fields.get("inputTokens")?.as_u64()?;
+                        fields.get("outputTokens")?.as_u64()?;
+                        usage_from_parts(last_parts?.parts(None)).total_tokens
+                    })
+            });
+            // app-server recounts the retained conversation before completing the item.
+            // That snapshot has a total but no billed input or output. The summary
+            // request itself also reports usage, so it cannot stand in for this recount.
+            if turn_state.compaction_item.is_some() {
+                if let Some(parts) = last_parts {
+                    turn_state.recount = last
+                        .and_then(|fields| fields.get("totalTokens"))
+                        .and_then(Value::as_u64)
+                        .filter(|_| {
+                            parts.input == 0
+                                && parts.output == 0
+                                && parts.cached == 0
+                                && parts.cache_write == 0
+                        });
                 }
+            }
+            if usage.context_tokens.is_some()
+                || usage.context_window_tokens.is_some()
+                || !crate::external_agents::run::usage_tokens_all_zero(&usage)
+            {
+                sink(UnifiedAgentEvent::Usage { usage });
             }
         }
         // 0.155+：Codex 对弃用行为（如 paginated 线程整段加载历史）和 config.toml 问题的提示。
@@ -597,29 +667,40 @@ fn map_codex_notification(
             return match params.pointer("/turn/status").and_then(Value::as_str) {
                 Some("completed") => CodexMapResult::TurnEnded,
                 Some("interrupted") => CodexMapResult::TurnFailed("cancelled".into()),
-                Some("failed") => CodexMapResult::TurnFailed(codex_error_message(
-                    params.pointer("/turn/error").unwrap_or(&Value::Null),
-                )),
+                Some("failed") => CodexMapResult::TurnFailed(
+                    params
+                        .pointer("/turn/error")
+                        .filter(|error| error.is_object())
+                        .map(codex_error_message)
+                        .or_else(|| turn_state.terminal_error.take())
+                        .unwrap_or_else(|| "Codex error".to_string()),
+                ),
                 _ => CodexMapResult::TurnFailed("invalid Codex terminal status".into()),
             };
         }
-        // Mid-turn `error` / `thread/realtime/error` **precedes** `turn/completed` (app-server
-        // README). Codex uses this for stream reconnect (`Reconnecting... 7/50`); the TUI
-        // keeps thinking. Do **not** end the Kivio turn here — returning `TurnFailed` kills
-        // the live process (RetryFresh) while Codex is still retrying. Quota / window /
-        // exhausted-retry stay fail-closed; everything else is an English status-line note
-        // (`reconnect 7/50`) until `turn/completed`.
         "error" | "thread/realtime/error" => {
             let message = codex_error_message(params);
-            if crate::external_agents::errors::is_non_retryable_error(&message, "codex") {
-                return CodexMapResult::TurnFailed(message);
+            match params.get("willRetry").and_then(Value::as_bool) {
+                Some(false) => {
+                    turn_state.terminal_error = Some(message);
+                    return CodexMapResult::Continue;
+                }
+                Some(true) => turn_state.terminal_error = None,
+                // Older frames leave retry classification to the client.
+                None if crate::external_agents::errors::is_non_retryable_error(
+                    &message, "codex",
+                ) =>
+                {
+                    return CodexMapResult::TurnFailed(message);
+                }
+                None => {}
             }
             sink(UnifiedAgentEvent::StatusNote {
                 text: mid_turn_error_status_note(&message),
             });
             return CodexMapResult::Continue;
         }
-        "thread/compacted" => {
+        "thread/compacted" if turn_state.compaction_item.is_none() => {
             // Deprecated in current app-server; still emitted by older CLIs.
             sink(UnifiedAgentEvent::CliCompacted {
                 trigger: "auto".to_string(),
@@ -665,61 +746,44 @@ fn value_as_text(value: Option<&Value>) -> String {
     }
 }
 
-/// Codex `webSearch` items are `{id, query, action?}` — there is no `results` field.
-/// Serializing JSON `null` produced the literal `"null"` in the tool card.
-fn web_search_result(item: &serde_json::Map<String, Value>) -> String {
-    if let Some(results) = item.get("results") {
-        match results {
-            Value::Null => {}
-            Value::String(s) if s.is_empty() || s == "null" => {}
-            Value::Array(entries) if entries.is_empty() => {}
-            other => {
-                let text = value_as_text(Some(other));
-                if !text.is_empty() {
-                    return text;
-                }
-            }
-        }
-    }
+fn web_search_patterns(item: &serde_json::Map<String, Value>) -> Vec<&str> {
+    let mut patterns = Vec::new();
     if let Some(action) = item.get("action") {
-        let kind = json_str(action, "type").unwrap_or("");
-        let from_action = match kind {
-            "openPage" | "open_page" => json_str(action, "url").unwrap_or("").to_string(),
-            "findInPage" | "find_in_page" => {
-                let url = json_str(action, "url").unwrap_or("");
-                let pattern = json_str(action, "pattern").unwrap_or("");
-                [url, pattern]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            }
-            _ => json_str(action, "query")
-                .or_else(|| {
+        match json_str(action, "type") {
+            Some("search") => {
+                patterns.extend(
                     action
                         .get("queries")
                         .and_then(Value::as_array)
-                        .and_then(|queries| {
-                            queries
-                                .iter()
-                                .find_map(|q| q.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                        })
-                })
-                .unwrap_or("")
-                .to_string(),
-        };
-        if !from_action.is_empty() {
-            return from_action;
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str),
+                );
+                patterns.extend(json_str(action, "query"));
+            }
+            Some("openPage" | "open_page") => patterns.extend(json_str(action, "url")),
+            Some("findInPage" | "find_in_page") => {
+                patterns.extend(json_str(action, "pattern"));
+                patterns.extend(json_str(action, "url"));
+            }
+            _ => {}
         }
     }
-    let query = map_str(item, "query").unwrap_or("");
-    if !query.is_empty() {
-        return query.to_string();
+    patterns.extend(map_str(item, "query"));
+    let mut seen = HashSet::new();
+    patterns
+        .into_iter()
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty() && seen.insert(*pattern))
+        .collect()
+}
+
+fn web_search_result(item: &serde_json::Map<String, Value>) -> String {
+    match item.get("results") {
+        Some(Value::String(s)) if s == "null" => String::new(),
+        Some(Value::Array(entries)) if entries.is_empty() => String::new(),
+        results => value_as_text(results),
     }
-    item.get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("completed")
-        .to_string()
 }
 
 fn item_failed(item: &serde_json::Map<String, Value>) -> bool {
@@ -835,12 +899,15 @@ fn codex_rate_limit_reached_note(params: &Value) -> Option<String> {
 /// classification can see `UsageLimitExceeded` even when `message` is generic.
 fn codex_error_message(error: &Value) -> String {
     let err = error.get("error").unwrap_or(error);
-    let message = err
-        .get("message")
-        .and_then(Value::as_str)
+    let message = json_str(err, "message").map(str::trim).unwrap_or("");
+    let details = json_str(err, "additionalDetails")
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("");
+        .filter(|details| !details.is_empty() && *details != message);
+    let message = match (message, details) {
+        ("", Some(details)) => details.to_owned(),
+        (message, Some(details)) => format!("{message} ({details})"),
+        (message, None) => message.to_owned(),
+    };
     let info = match err.get("codexErrorInfo") {
         Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
         Some(Value::Object(map)) => map
@@ -850,7 +917,7 @@ fn codex_error_message(error: &Value) -> String {
             .or_else(|| map.keys().next().cloned()),
         _ => None,
     };
-    match (info.as_deref(), message) {
+    match (info.as_deref(), message.as_str()) {
         (Some(info), "") => info.to_string(),
         (Some(info), msg) => format!("{info}: {msg}"),
         (None, "") => "Codex error".to_string(),
@@ -858,25 +925,44 @@ fn codex_error_message(error: &Value) -> String {
     }
 }
 
+pub(crate) fn codex_message_phase(
+    phase: Option<&str>,
+) -> Option<crate::chat::ChatMessageSegmentPhase> {
+    use crate::chat::ChatMessageSegmentPhase::*;
+    match phase? {
+        "final_answer" => Some(Answer),
+        "partial_answer" => Some(PartialAnswer),
+        "commentary" => Some(ToolLoop),
+        _ => None,
+    }
+}
+
 fn emit_thread_item(
     item: &serde_json::Map<String, Value>,
     emitted_tools: &mut HashSet<String>,
+    message_phases: &mut HashMap<String, crate::chat::ChatMessageSegmentPhase>,
     sink: &mut dyn FnMut(UnifiedAgentEvent),
     include_result: bool,
 ) {
     match item.get("type").and_then(|v| v.as_str()) {
+        Some("agentMessage") if !include_result => {
+            if let (Some(id), Some(phase)) =
+                (item_id(item), codex_message_phase(map_str(item, "phase")))
+            {
+                message_phases.insert(id, phase);
+            }
+        }
         Some("agentMessage") if include_result => {
             if let (Some(id), Some(text)) =
                 (item_id(item), item.get("text").and_then(Value::as_str))
             {
                 if emitted_tools.insert(format!("codex-text-{id}")) {
+                    let started_phase = message_phases.remove(&id);
+                    let phase = codex_message_phase(map_str(item, "phase")).or(started_phase);
                     sink(UnifiedAgentEvent::TextItemCompleted {
                         id,
                         text: text.to_string(),
-                        is_answer: matches!(
-                            item.get("phase").and_then(Value::as_str),
-                            Some("final_answer" | "partial_answer")
-                        ),
+                        phase,
                     });
                 }
             }
@@ -889,6 +975,9 @@ fn emit_thread_item(
                 .flatten()
                 .enumerate()
                 .filter_map(|(index, question)| {
+                    if question.get("isSecret").and_then(Value::as_bool) == Some(true) {
+                        return None;
+                    }
                     let title = json_str(question, "title")?;
                     let options: Vec<Value> = question
                         .get("options")
@@ -926,6 +1015,7 @@ fn emit_thread_item(
             sink(UnifiedAgentEvent::ToolResult {
                 tool_use_id: id,
                 content: String::new(),
+                structured_content: None,
                 is_error: false,
             });
         }
@@ -938,9 +1028,11 @@ fn emit_thread_item(
             sink,
             include_result,
             "Edit",
-            json!({
-                "changes": item.get("changes").cloned().unwrap_or(Value::Null),
-            }),
+            if include_result {
+                file_change_input(item)
+            } else {
+                json!({ "changes": item.get("changes") })
+            },
             file_change_result(item),
         ),
         Some("mcpToolCall") => {
@@ -964,16 +1056,15 @@ fn emit_thread_item(
             );
         }
         Some("webSearch") => {
-            let query = map_str(item, "query")
-                .or_else(|| item.get("action").and_then(|a| json_str(a, "query")))
-                .unwrap_or("");
+            let patterns = web_search_patterns(item);
+            let query = patterns.first().copied().unwrap_or("");
             emit_named_tool(
                 item,
                 emitted_tools,
                 sink,
                 include_result,
                 "web_search",
-                json!({ "query": query }),
+                json!({ "query": query, "queries": patterns }),
                 web_search_result(item),
             );
         }
@@ -985,6 +1076,13 @@ fn emit_thread_item(
                 None => tool.to_string(),
             };
             let input = item.get("arguments").cloned().unwrap_or(Value::Null);
+            // The host's answered card already contains the public answers. An echoed tool
+            // output can include private answers even when the completed item omits its schema.
+            let result = if crate::external_agents::ask_user::is_codex_question_tool(&name) {
+                String::new()
+            } else {
+                dynamic_tool_result(item)
+            };
             emit_named_tool(
                 item,
                 emitted_tools,
@@ -992,7 +1090,7 @@ fn emit_thread_item(
                 include_result,
                 &name,
                 input,
-                dynamic_tool_result(item),
+                result,
             );
         }
         Some("imageGeneration") => {
@@ -1057,17 +1155,6 @@ fn emit_thread_item(
             emit_collab_tool_call(item, emitted_tools, sink, include_result);
         }
         Some("subAgentActivity") => emit_subagent_activity(item, emitted_tools, sink),
-        Some("contextCompaction") => {
-            if include_result {
-                sink(UnifiedAgentEvent::CliCompacted {
-                    trigger: "auto".to_string(),
-                    pre_tokens: None,
-                    post_tokens: None,
-                    dropped_tokens: None,
-                    duration_ms: None,
-                });
-            }
-        }
         // `/review` 进出审查模式（0.160 `enteredReviewMode` / `exitedReviewMode {review}`）。
         // 退出那一项带的是审查结论本身，丢掉的话 `/review` 跑完界面上什么都没有。
         Some("exitedReviewMode") if include_result => {
@@ -1159,6 +1246,108 @@ fn image_generation_result(item: &serde_json::Map<String, Value>) -> String {
         .to_string()
 }
 
+fn file_change_input(item: &serde_json::Map<String, Value>) -> Value {
+    let mut files = Vec::new();
+    let (mut additions, mut removals) = (0, 0);
+    for change in item
+        .get("changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(path) = json_str(change, "path") else {
+            continue;
+        };
+        let dest = change
+            .pointer("/kind/move_path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .unwrap_or(path);
+        let operation = match change
+            .pointer("/kind/type")
+            .and_then(Value::as_str)
+            .or_else(|| json_str(change, "kind"))
+        {
+            Some("add") => "create",
+            Some("delete") => "delete",
+            _ => "edit",
+        };
+        let diff = file_change_diff(
+            path,
+            dest,
+            operation,
+            change.get("diff").and_then(Value::as_str).unwrap_or(""),
+        );
+        let diff = diff.trim_end_matches('\n');
+        let (added, removed) = diff
+            .lines()
+            .skip_while(|line| !line.starts_with("@@ "))
+            .fold((0, 0), |(added, removed), line| {
+                (
+                    added + usize::from(line.starts_with('+')),
+                    removed + usize::from(line.starts_with('-')),
+                )
+            });
+        additions += added;
+        removals += removed;
+        files.push(json!({
+            "path": dest, "operation": operation, "diff": diff,
+            "additions": added, "removals": removed,
+        }));
+    }
+    json!({
+        "ok": !item_failed(item), "path": files.first().and_then(|file| json_str(file, "path")),
+        "files": files, "additions": additions, "removals": removals,
+    })
+}
+
+fn file_change_diff(old_path: &str, new_path: &str, operation: &str, diff: &str) -> String {
+    let diff = match diff.rsplit_once("\n\nMoved to: ") {
+        Some((patch, destination)) if old_path != new_path && destination == new_path => patch,
+        _ => diff,
+    };
+    if operation == "edit" && diff.starts_with("diff --git ") {
+        return diff.to_string();
+    }
+    let old = json!(format!("a/{old_path}"));
+    let new = json!(format!("b/{new_path}"));
+    let header = format!("diff --git {old} {new}\n");
+    if operation == "edit" && diff.starts_with("--- ") {
+        return format!("{header}{diff}");
+    }
+    let missing = "/dev/null";
+    let (old, new) = (old.to_string(), new.to_string());
+    let (before, after) = match operation {
+        "create" => (missing, new.as_str()),
+        "delete" => (old.as_str(), missing),
+        _ => (old.as_str(), new.as_str()),
+    };
+    let mut patch = format!("{header}--- {before}\n+++ {after}\n");
+    if operation == "edit" || diff.is_empty() {
+        patch.push_str(diff);
+        return patch;
+    }
+    // Codex sends the raw contents of added and deleted files as the diff.
+    let lines = diff.split_terminator('\n');
+    let count = lines.clone().count();
+    let sign = if operation == "create" {
+        patch.push_str(&format!("@@ -0,0 +1,{count} @@\n"));
+        '+'
+    } else {
+        patch.push_str(&format!("@@ -1,{count} +0,0 @@\n"));
+        '-'
+    };
+    for line in lines {
+        patch.push(sign);
+        patch.push_str(line);
+        patch.push('\n');
+    }
+    if !diff.ends_with('\n') {
+        patch.push_str("\\ No newline at end of file\n");
+    }
+    patch
+}
+
 fn file_change_result(item: &serde_json::Map<String, Value>) -> String {
     let paths: Vec<String> = item
         .get("changes")
@@ -1198,6 +1387,11 @@ fn emit_named_tool(
             name: name.to_string(),
             input,
         });
+    } else if include_result && matches!(map_str(item, "type"), Some("fileChange" | "webSearch")) {
+        sink(UnifiedAgentEvent::ToolInputUpdated {
+            tool_use_id: id.clone(),
+            input,
+        });
     }
     if !include_result {
         return;
@@ -1205,6 +1399,7 @@ fn emit_named_tool(
     sink(UnifiedAgentEvent::ToolResult {
         tool_use_id: id,
         content: result,
+        structured_content: None,
         is_error: item_failed(item),
     });
 }
@@ -1333,6 +1528,7 @@ fn register_codex_subagent(
     sink(UnifiedAgentEvent::ToolResult {
         tool_use_id: card_id.to_string(),
         content: format!("started subagent {thread_id}"),
+        structured_content: None,
         is_error: false,
     });
     sink(UnifiedAgentEvent::BackgroundTask {
@@ -1423,6 +1619,7 @@ fn emit_collab_tool_call(
                 sink(UnifiedAgentEvent::ToolResult {
                     tool_use_id: id,
                     content: "Codex did not start a subagent thread.".to_string(),
+                    structured_content: None,
                     is_error: true,
                 });
             }
@@ -1597,6 +1794,7 @@ fn emit_command_execution(
     sink(UnifiedAgentEvent::ToolResult {
         tool_use_id: id,
         content,
+        structured_content: None,
         is_error,
     });
 }
@@ -2041,7 +2239,7 @@ impl CodexAppServerSession {
         let chosen_model = model.filter(|m| !m.is_empty() && *m != "default");
         let chosen_effort = normalize_codex_effort(reasoning);
         // 本轮计费基线：由本轮第一条 tokenUsage 定下，轮次之间不复用。
-        let mut turn_usage_base: Option<CodexUsageTotals> = None;
+        let mut turn_state = CodexTurnState::default();
         let mut input = if codex_skill_command(prompt).is_some() {
             // Resolve against this live session's working directory. The picker cache
             // is presentation data; only the runtime can authorize the skill path.
@@ -2245,7 +2443,12 @@ impl CodexAppServerSession {
 
             let line = match timeout(Duration::from_millis(200), self.reader.next_line()).await {
                 Ok(Ok(Some(l))) => l,
-                Ok(Ok(None)) => return Err("codex app-server exited mid-turn".to_string()),
+                Ok(Ok(None)) => {
+                    return Err(turn_state
+                        .terminal_error
+                        .take()
+                        .unwrap_or_else(|| "codex app-server exited mid-turn".to_string()))
+                }
                 Ok(Err(e)) => return Err(e.to_string()),
                 Err(_) => continue,
             };
@@ -2354,7 +2557,7 @@ impl CodexAppServerSession {
                     method,
                     &params,
                     &mut self.emitted_tools,
-                    &mut turn_usage_base,
+                    &mut turn_state,
                     &mut |e| buf.push(e),
                 );
                 for mut e in buf {
@@ -2442,7 +2645,7 @@ struct CodexPendingRequest {
 }
 
 async fn queue_codex_server_request(
-    stdin: &mut AgentStdin,
+    stdin: &mut (impl AsyncWrite + Unpin),
     method: &str,
     id: &Value,
     params: &Value,
@@ -2452,6 +2655,13 @@ async fn queue_codex_server_request(
 ) -> Result<(), String> {
     let interaction = method == "item/tool/requestUserInput" || is_codex_elicitation(method);
     let approval = is_codex_tool_approval(method);
+    let approval_form = matches!(
+        method,
+        "mcpServer/elicitation/request" | "openai/elicitation" | "openai/elicitation/create"
+    ) && super::is_mcp_tool_approval_form(id, params);
+    if approval_form && !asks_for_approval {
+        return write_rpc_result(stdin, id, json!({ "action": "accept", "content": {} })).await;
+    }
     if approval && !asks_for_approval {
         return write_rpc_result(stdin, id, approval_response(method, params, true).unwrap()).await;
     }
@@ -2475,14 +2685,16 @@ async fn queue_codex_server_request(
             tool_call_id: json_str(params, "itemId")
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("codex-ask-{request_id}")),
-            tool_name: if is_codex_elicitation(method) {
+            tool_name: if approval_form {
+                super::MCP_TOOL_APPROVAL.to_string()
+            } else if is_codex_elicitation(method) {
                 method.to_string()
             } else {
                 "requestUserInput".to_string()
             },
             input: params.clone(),
-            requires_user_interaction: true,
-            requires_manual_approval: false,
+            requires_user_interaction: !approval_form,
+            requires_manual_approval: approval_form,
             permission_suggestions: None,
         }
     };
@@ -2520,7 +2732,7 @@ fn codex_tool_approval_result(
 }
 
 async fn answer_pending_codex_request(
-    stdin: &mut AgentStdin,
+    stdin: &mut (impl AsyncWrite + Unpin),
     request: &CodexPendingRequest,
     decision: Option<crate::external_agents::session::live::ApprovalDecision>,
 ) -> Result<(), String> {
@@ -2858,6 +3070,7 @@ fn codex_rewind_point(
                 return text.clone();
             };
             let command = ExternalCliSlashCommand {
+                is_skill: true,
                 name: name.into(),
                 slash: format!("/{name}"),
                 description: None,
@@ -2895,29 +3108,13 @@ pub struct CodexModelsProbe {
     pub reasoning_options: Vec<crate::external_agents::types::RuntimeModelOption>,
 }
 
-/// Offline fallback catalog — used only when neither `model/list` nor `codex debug models`
-/// answers, plus effort ladders for listed ids that come back without
-/// `supportedReasoningEfforts`. Live `model/list` is authoritative since 0.157: it filters
-/// legacy models server-side (`hidden`) and is the only place new families such as GPT-6
-/// (`gpt-6-astra` default in 0.158) appear.
-const CODEX_CURATED_CATALOG: &[(&str, &str, &[&str])] = &[
-    (
-        "gpt-5.6-sol",
-        "gpt-5.6-sol",
-        &["low", "medium", "high", "xhigh", "max", "ultra"],
-    ),
-    (
-        "gpt-5.6-terra",
-        "gpt-5.6-terra",
-        &["low", "medium", "high", "xhigh", "max", "ultra"],
-    ),
-    (
-        "gpt-5.6-luna",
-        "gpt-5.6-luna",
-        &["low", "medium", "high", "xhigh", "max"],
-    ),
-    ("gpt-5.5", "gpt-5.5", &["low", "medium", "high", "xhigh"]),
-];
+fn curated_efforts(id: &str) -> Vec<crate::external_agents::types::RuntimeModelOption> {
+    effort_options(match id {
+        "gpt-5.5" => &["low", "medium", "high", "xhigh"],
+        "gpt-6-luna" | "gpt-5.6-luna" => &["low", "medium", "high", "xhigh", "max"],
+        _ => &["low", "medium", "high", "xhigh", "max", "ultra"],
+    })
+}
 
 fn effort_options(ids: &[&str]) -> Vec<crate::external_agents::types::RuntimeModelOption> {
     use crate::external_agents::types::RuntimeModelOption;
@@ -2943,12 +3140,7 @@ pub fn merge_codex_model_catalog(
 ) -> CodexModelsProbe {
     use crate::external_agents::types::{default_model_option, RuntimeModelOption};
 
-    let curated_efforts = |id: &str| {
-        CODEX_CURATED_CATALOG
-            .iter()
-            .find(|(cid, _, _)| *cid == id)
-            .map(|(_, _, efforts)| effort_options(efforts))
-    };
+    use crate::external_agents::providers::codex::FALLBACK_MODELS;
     let mut models = vec![runtime
         .models
         .iter()
@@ -2965,7 +3157,7 @@ pub fn merge_codex_model_catalog(
         .filter(|m| m.id != "default")
         .collect();
     if live.is_empty() {
-        for (id, label, efforts) in CODEX_CURATED_CATALOG {
+        for (id, label) in FALLBACK_MODELS {
             seen.insert((*id).to_string());
             models.push(RuntimeModelOption {
                 capabilities: None,
@@ -2973,7 +3165,7 @@ pub fn merge_codex_model_catalog(
                 label: (*label).to_string(),
                 context_window_tokens: None,
             });
-            reasoning_by_model.insert((*id).to_string(), effort_options(efforts));
+            reasoning_by_model.insert((*id).to_string(), curated_efforts(id));
         }
     } else {
         for m in live {
@@ -2985,7 +3177,12 @@ pub fn merge_codex_model_catalog(
                 .get(&m.id)
                 .filter(|o| !o.is_empty())
                 .cloned()
-                .or_else(|| curated_efforts(&m.id));
+                .or_else(|| {
+                    FALLBACK_MODELS
+                        .iter()
+                        .find(|(id, _)| *id == m.id)
+                        .map(|(id, _)| curated_efforts(id))
+                });
             if let Some(efforts) = efforts {
                 reasoning_by_model.insert(m.id.clone(), efforts);
             }
@@ -3355,6 +3552,7 @@ pub async fn detect_codex_commands(
     let mut out: Vec<ExternalCliSlashCommand> = CODEX_BUILTIN_COMMANDS
         .iter()
         .map(|(name, desc)| ExternalCliSlashCommand {
+            is_skill: false,
             slash: format!("/{name}"),
             name: (*name).to_string(),
             description: Some((*desc).to_string()),
@@ -3404,6 +3602,7 @@ pub async fn detect_codex_commands(
                     for (name, _, skill) in available_codex_skills(&result) {
                         if seen.insert(name.to_string()) {
                             out.push(ExternalCliSlashCommand {
+                                is_skill: true,
                                 slash: format!("/{name}"),
                                 name: name.to_string(),
                                 description: skill
@@ -3500,6 +3699,77 @@ pub fn spawn_codex_session_actor(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn mcp_tool_approval_forms_follow_codex_policy_and_preserve_real_questions() {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let mut lines = BufReader::new(reader).lines();
+        let (requests, mut asks) = mpsc::channel(1);
+        let (_decisions, replies) = mpsc::channel(1);
+        let mut bridge = ApprovalBridge {
+            requests,
+            decisions: replies,
+        };
+        let mut pending = HashMap::new();
+        let method = "mcpServer/elicitation/request";
+        let id = json!("mcp_tool_call_approval_01");
+        let mut params = json!({"mode":"form","requestedSchema":{"type":"object","properties":{}}});
+
+        queue_codex_server_request(
+            &mut writer,
+            method,
+            &id,
+            &params,
+            Some(&mut bridge),
+            &mut pending,
+            false,
+        )
+        .await
+        .unwrap();
+        let reply: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["result"], json!({"action":"accept","content":{}}));
+        assert!(asks.try_recv().is_err());
+        assert!(pending.is_empty());
+
+        queue_codex_server_request(
+            &mut writer,
+            method,
+            &id,
+            &params,
+            Some(&mut bridge),
+            &mut pending,
+            true,
+        )
+        .await
+        .unwrap();
+        let ask = asks.try_recv().unwrap();
+        assert!(!ask.requires_user_interaction && ask.requires_manual_approval);
+        assert_eq!(ask.tool_name, super::super::MCP_TOOL_APPROVAL);
+        let request = pending.remove(&ask.interaction_id).unwrap();
+        answer_pending_codex_request(&mut writer, &request, None)
+            .await
+            .unwrap();
+        let reply: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["result"]["action"], "decline");
+
+        params["requestedSchema"]["properties"] = json!({"choice":{"type":"string"}});
+        queue_codex_server_request(
+            &mut writer,
+            method,
+            &id,
+            &params,
+            Some(&mut bridge),
+            &mut pending,
+            false,
+        )
+        .await
+        .unwrap();
+        let ask = asks.try_recv().unwrap();
+        assert!(ask.requires_user_interaction);
+        assert!(pending.contains_key(&ask.interaction_id));
+    }
+
     #[test]
     fn model_catalog_preserves_input_and_service_capabilities() {
         let probe = super::parse_codex_model_list_result(&serde_json::json!({"data":[
@@ -4083,21 +4353,30 @@ mod tests {
     #[test]
     fn completed_message_preserves_explicit_answer_classification() {
         for (phase, expected) in [
-            ("final_answer", true),
-            ("partial_answer", true),
-            ("commentary", false),
-            ("unknown", false),
+            (
+                "final_answer",
+                Some(crate::chat::types::ChatMessageSegmentPhase::Answer),
+            ),
+            (
+                "partial_answer",
+                Some(crate::chat::types::ChatMessageSegmentPhase::PartialAnswer),
+            ),
+            (
+                "commentary",
+                Some(crate::chat::types::ChatMessageSegmentPhase::ToolLoop),
+            ),
+            ("unknown", None),
         ] {
             let mut events = Vec::new();
             map_codex_notification(
                 "item/completed",
                 &json!({"item": {"type": "agentMessage", "id": "answer", "text": "Body", "phase": phase}}),
                 &mut HashSet::new(),
-                &mut None,
+                &mut Default::default(),
                 &mut |event| events.push(event),
             );
             assert!(
-                matches!(&events[0], UnifiedAgentEvent::TextItemCompleted { is_answer, .. } if *is_answer == expected)
+                matches!(&events[0], UnifiedAgentEvent::TextItemCompleted { phase, .. } if *phase == expected)
             );
         }
     }
@@ -4113,9 +4392,13 @@ mod tests {
         let mut events = Vec::new();
         for method in ["item/started", "item/completed", "item/completed"] {
             assert_eq!(
-                map_codex_notification(method, &params, &mut emitted, &mut None, &mut |event| {
-                    events.push(event)
-                }),
+                map_codex_notification(
+                    method,
+                    &params,
+                    &mut emitted,
+                    &mut Default::default(),
+                    &mut |event| { events.push(event) }
+                ),
                 CodexMapResult::Continue
             );
             if method == "item/started" {
@@ -4139,6 +4422,23 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn echoed_private_input_does_not_become_a_chat_tool_result_or_an_async_message() {
+        let (events, _) = collect(
+            "item/completed",
+            &json!({"item":{
+                "type":"dynamicToolCall", "id":"ask", "tool":"request_user_input",
+                "arguments":{}, "contentItems":[{"type":"inputText","text":"sample-private-answer"}]
+            }})
+            .to_string(),
+        );
+        assert!(events.iter().any(|event| matches!(event, UnifiedAgentEvent::ToolResult {content, ..} if content.is_empty())));
+        let (events, _) = collect("item/completed", &json!({"item":{
+            "type":"agentMessage", "id":"async", "questions":[{"title":"Private code?", "isSecret":true}]
+        }}).to_string());
+        assert!(events.is_empty());
     }
 
     #[test]
@@ -4379,9 +4679,13 @@ mod tests {
         let params: Value = serde_json::from_str(raw).unwrap();
         let mut events = Vec::new();
         let mut tools = HashSet::new();
-        let mapped = map_codex_notification(method, &params, &mut tools, &mut None, &mut |e| {
-            events.push(e)
-        });
+        let mapped = map_codex_notification(
+            method,
+            &params,
+            &mut tools,
+            &mut Default::default(),
+            &mut |e| events.push(e),
+        );
         (events, mapped)
     }
 
@@ -4520,7 +4824,7 @@ mod tests {
 
     #[test]
     fn merge_uses_live_model_list_and_falls_back_to_curated() {
-        let (known_id, _, known_efforts) = CODEX_CURATED_CATALOG.first().copied().unwrap();
+        let known_id = "gpt-6.2-astra";
         let runtime = parse_codex_model_list_result(&json!({
             "data": [
                 {"id": "live-model", "displayName": "Live"},
@@ -4555,14 +4859,14 @@ mod tests {
             .iter()
             .map(|effort| effort.id.as_str())
             .collect();
-        assert_eq!(actual_efforts.as_slice(), known_efforts);
+        assert!(actual_efforts.contains(&"ultra"));
         assert!(!merged.reasoning_by_model.contains_key("live-model"));
 
         let fallback = codex_static_fallback_probe();
         assert_eq!(fallback.models[0].id, "default");
         let ids: Vec<_> = fallback.models[1..].iter().map(|m| m.id.as_str()).collect();
-        let expected: Vec<_> = CODEX_CURATED_CATALOG.iter().map(|(id, _, _)| *id).collect();
-        assert_eq!(ids, expected);
+        assert_eq!(ids.first(), Some(&"gpt-6.2-astra"));
+        assert!(ids.contains(&"gpt-6-luna"));
     }
 
     #[test]
@@ -4893,7 +5197,7 @@ mod tests {
         assert_eq!(ended, CodexMapResult::Continue);
         assert!(matches!(
             events.first(),
-            Some(UnifiedAgentEvent::TextItemDelta { id, delta }) if id == "i" && delta == "hi"
+            Some(UnifiedAgentEvent::TextItemDelta { id, delta, .. }) if id == "i" && delta == "hi"
         ));
     }
 
@@ -4929,14 +5233,14 @@ mod tests {
             "item/started",
             &started_val,
             &mut tools,
-            &mut None,
+            &mut Default::default(),
             &mut |e| events.push(e),
         );
         map_codex_notification(
             "item/completed",
             &completed_val,
             &mut tools,
-            &mut None,
+            &mut Default::default(),
             &mut |e| events.push(e),
         );
         assert!(matches!(
@@ -4945,20 +5249,25 @@ mod tests {
         ));
         assert!(events.iter().any(|event| matches!(
             event,
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error }
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. }
                 if tool_use_id == "cmd-1" && content.contains("ok") && !*is_error
         )));
     }
 
     #[test]
-    fn web_search_null_results_use_query_not_literal_null() {
+    fn web_search_preserves_distinct_patterns_when_results_are_missing() {
+        let action = json!({
+            "type": "search",
+            "query": "openai status",
+            "queries": ["openai status", " incidents this week ", "openai status", " "]
+        });
         let started = json!({
             "item": {
                 "type": "webSearch",
                 "id": "ws-1",
                 "query": "openai status",
-                "results": null,
-                "status": "inProgress"
+                "action": null,
+                "results": null
             }
         });
         let completed = json!({
@@ -4966,37 +5275,42 @@ mod tests {
                 "type": "webSearch",
                 "id": "ws-1",
                 "query": "openai status",
-                "action": { "type": "search", "query": "openai status" },
-                "results": null,
-                "status": "completed"
+                "action": action,
+                "results": null
             }
         });
         let mut events = Vec::new();
         let mut tools = HashSet::new();
-        map_codex_notification("item/started", &started, &mut tools, &mut None, &mut |e| {
-            events.push(e)
-        });
+        map_codex_notification(
+            "item/started",
+            &started,
+            &mut tools,
+            &mut Default::default(),
+            &mut |e| events.push(e),
+        );
         map_codex_notification(
             "item/completed",
             &completed,
             &mut tools,
-            &mut None,
+            &mut Default::default(),
             &mut |e| events.push(e),
         );
-        assert!(matches!(
-            events.first(),
-            Some(UnifiedAgentEvent::ToolUse { id, name, .. })
-                if id == "ws-1" && name == "web_search"
-        ));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error }
-                if tool_use_id == "ws-1" && content == "openai status" && !*is_error
-        )));
-        assert!(!events.iter().any(|event| matches!(
-            event,
-            UnifiedAgentEvent::ToolResult { content, .. } if content == "null"
-        )));
+        let records: Vec<_> = events
+            .iter()
+            .map(|event| serde_json::to_value(event).unwrap())
+            .collect();
+        assert_eq!(records.len(), 3, "{records:?}");
+        assert_eq!(records[0]["type"], "tool_use");
+        assert_eq!(records[0]["name"], "web_search");
+        assert_eq!(records[0]["input"]["queries"], json!(["openai status"]));
+        assert_eq!(records[1]["type"], "tool_input_updated");
+        assert_eq!(records[1]["tool_use_id"], "ws-1");
+        assert_eq!(
+            records[1]["input"]["queries"],
+            json!(["openai status", "incidents this week"])
+        );
+        assert_eq!(records[2]["content"], "");
+        assert_eq!(records[2]["is_error"], false);
     }
 
     #[test]
@@ -5018,6 +5332,39 @@ mod tests {
                 _ => None,
             })
             .expect("应产出 Usage 事件")
+    }
+
+    #[test]
+    fn compact_item_keeps_the_context_recount_delivered_before_completion() {
+        let item = json!({"item":{"type":"contextCompaction","id":"c"}});
+        let summary_request = json!({"tokenUsage":{"last":{
+            "totalTokens":32005,"inputTokens":32000,"outputTokens":5}}});
+        for recount in [Some(3176u64), Some(0), None] {
+            let mut frames = vec![
+                ("item/started", item.clone()),
+                ("thread/tokenUsage/updated", summary_request.clone()),
+            ];
+            if let Some(n) = recount {
+                frames.push((
+                    "thread/tokenUsage/updated",
+                    json!({"tokenUsage":{"last":{
+                    "totalTokens":n,"inputTokens":0,"outputTokens":0}}}),
+                ));
+            }
+            frames.extend([
+                ("item/completed", item.clone()),
+                ("thread/compacted", json!({})),
+            ]);
+            let events = map_codex_frames(&frames);
+            let boundaries: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    UnifiedAgentEvent::CliCompacted { post_tokens, .. } => Some(*post_tokens),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(boundaries, vec![recount]);
+        }
     }
 
     #[test]
@@ -5092,7 +5439,7 @@ mod tests {
     #[test]
     fn token_usage_bills_whole_turn_but_reports_last_request_as_context() {
         // 一轮两次请求（中间有工具往返），且 thread 在本轮前已累计 100K（resume 的历史）。
-        let mut base = None;
+        let mut base = CodexTurnState::default();
         let mut tools = HashSet::new();
         let mut events = Vec::new();
         for raw in [
@@ -5144,7 +5491,9 @@ mod tests {
             r#"{"threadId":"t","turnId":"u","tokenUsage":{
                  "last":{"cachedInputTokens":52000,"inputTokens":0,"outputTokens":0,"totalTokens":52000}}}"#,
         );
-        assert!(only_usage(&events).cached_input_tokens == Some(52_000));
+        let usage = only_usage(&events);
+        assert_eq!(usage.cached_input_tokens, Some(52_000));
+        assert_eq!(usage.context_tokens, Some(52_000));
     }
 
     #[test]
@@ -5247,6 +5596,55 @@ mod tests {
     }
 
     #[test]
+    fn native_retry_flag_controls_progress_and_terminal_error() {
+        let frames = [
+            (
+                "error",
+                json!({
+                    "error":{"message":"Reconnecting... 1/5","codexErrorInfo":"usageLimitExceeded"},
+                    "willRetry":true
+                }),
+            ),
+            (
+                "error",
+                json!({
+                    "error":{"message":"API rejected the request","additionalDetails":"Invalid encrypted history","codexErrorInfo":"badRequest"},
+                    "willRetry":false
+                }),
+            ),
+            (
+                "turn/completed",
+                json!({"turn":{"id":"turn-1","status":"failed","error":null}}),
+            ),
+        ];
+        let mut events = Vec::new();
+        let mut tools = HashSet::new();
+        let mut state = CodexTurnState::default();
+        let actual: Vec<_> = frames
+            .iter()
+            .map(|(method, params)| {
+                map_codex_notification(method, params, &mut tools, &mut state, &mut |event| {
+                    events.push(event)
+                })
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                CodexMapResult::Continue,
+                CodexMapResult::Continue,
+                CodexMapResult::TurnFailed(
+                    "badRequest: API rejected the request (Invalid encrypted history)".into()
+                )
+            ],
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [UnifiedAgentEvent::StatusNote { text }] if text == "reconnect 1/5"
+        ));
+    }
+
+    #[test]
     fn parse_reconnect_progress_reads_attempt_and_max() {
         assert_eq!(
             parse_reconnect_progress("Reconnecting... 7/50"),
@@ -5271,8 +5669,10 @@ mod tests {
             UnifiedAgentEvent::TextItemDelta { .. } => "TextItemDelta",
             UnifiedAgentEvent::TextItemCompleted { .. } => "TextItemCompleted",
             UnifiedAgentEvent::InteractionResolved { .. } => "InteractionResolved",
+            UnifiedAgentEvent::QuestionResolved { .. } => "QuestionResolved",
             UnifiedAgentEvent::ThinkingDelta { .. } => "ThinkingDelta",
             UnifiedAgentEvent::ToolUse { .. } => "ToolUse",
+            UnifiedAgentEvent::ToolInputUpdated { .. } => "ToolInputUpdated",
             UnifiedAgentEvent::ToolPartialOutput { .. } => "ToolPartialOutput",
             UnifiedAgentEvent::ToolResult { .. } => "ToolResult",
             UnifiedAgentEvent::Usage { .. } => "Usage",
@@ -5925,7 +6325,7 @@ mod tests {
                 "secondary": {"usedPercent": 100, "resetsAt": later}
             }}),
             &mut HashSet::new(),
-            &mut None,
+            &mut Default::default(),
             &mut |e| events.push(e),
         );
         match events.as_slice() {
@@ -5967,14 +6367,14 @@ mod tests {
             "item/completed",
             &json!({"item": {"type": "exitedReviewMode", "id": "r1", "review": "No issues found."}}),
             &mut seen,
-            &mut None,
+            &mut Default::default(),
             &mut |e| events.push(e),
         );
         map_codex_notification(
             "configWarning",
             &json!({"summary": "Unknown key `foo`", "path": "/h/.codex/config.toml"}),
             &mut seen,
-            &mut None,
+            &mut Default::default(),
             &mut |e| events.push(e),
         );
         match events.as_slice() {
@@ -5995,7 +6395,7 @@ mod tests {
                 "item/completed",
                 &json!({"item": {"type": "plan", "id": "p1", "text": "# Plan\n1. Do it"}}),
                 &mut seen,
-                &mut None,
+                &mut Default::default(),
                 &mut |e| events.push(e),
             );
         }
@@ -6019,16 +6419,16 @@ mod tests {
 
     #[test]
     fn workspace_write_asks_and_full_access_does_not() {
-        assert_eq!(codex_approval_policy(None), "on-request");
+        assert_eq!(codex_approval_policy(None), "never");
         assert_eq!(codex_approval_policy(Some("workspace-write")), "on-request");
         assert_eq!(codex_approval_policy(Some("read-only")), "on-request");
         assert_eq!(codex_approval_policy(Some("danger-full-access")), "never");
     }
 
     #[test]
-    fn normalize_codex_sandbox_collapses_blank_and_unknown_to_workspace_write() {
-        assert_eq!(normalize_codex_sandbox(None), "workspace-write");
-        assert_eq!(normalize_codex_sandbox(Some("")), "workspace-write");
+    fn default_is_full_and_unknown_values_keep_workspace_scope() {
+        assert_eq!(normalize_codex_sandbox(None), "danger-full-access");
+        assert_eq!(normalize_codex_sandbox(Some("")), "danger-full-access");
         assert_eq!(normalize_codex_sandbox(Some("default")), "workspace-write");
         assert_eq!(
             normalize_codex_sandbox(Some("workspace-write")),
@@ -6120,13 +6520,18 @@ mod tests {
     }
 
     #[test]
-    fn file_change_emits_edit_tool() {
+    fn file_change_projects_every_file_into_the_edit_card() {
+        let changes = json!([
+            { "path": "src/original.rs", "kind": {"type":"update","move_path":"src/moved.rs"}, "diff": "@@ -1 +1 @@\n-old\n+new\n\n\nMoved to: src/moved.rs" },
+            { "path": "src/added.rs", "kind": {"type":"add"}, "diff": "first\nsecond\n" },
+            { "path": "src/deleted.rs", "kind": {"type":"delete"}, "diff": "gone" }
+        ]);
         let started = json!({
             "item": {
                 "type": "fileChange",
                 "id": "fc-1",
                 "status": "inProgress",
-                "changes": [{ "path": "src/main.rs", "kind": "update", "diff": "@@" }]
+                "changes": []
             }
         });
         let completed = json!({
@@ -6134,25 +6539,58 @@ mod tests {
                 "type": "fileChange",
                 "id": "fc-1",
                 "status": "completed",
-                "changes": [{ "path": "src/main.rs", "kind": "update", "diff": "@@" }]
+                "changes": changes
             }
         });
         let mut events = Vec::new();
         let mut tools = HashSet::new();
-        map_codex_notification("item/started", &started, &mut tools, &mut None, &mut |e| {
-            events.push(e)
-        });
+        map_codex_notification(
+            "item/started",
+            &started,
+            &mut tools,
+            &mut Default::default(),
+            &mut |e| events.push(e),
+        );
         map_codex_notification(
             "item/completed",
             &completed,
             &mut tools,
-            &mut None,
+            &mut Default::default(),
             &mut |e| events.push(e),
         );
-        assert!(matches!(
-            events.first(),
-            Some(UnifiedAgentEvent::ToolUse { id, name, .. }) if id == "fc-1" && name == "Edit"
-        ));
+        let Some(UnifiedAgentEvent::ToolUse { id, name, input }) = events.first() else {
+            panic!("missing Edit tool");
+        };
+        assert_eq!((id.as_str(), name.as_str()), ("fc-1", "Edit"));
+        assert_eq!(input["changes"], json!([]));
+        let update = serde_json::to_value(&events[1]).unwrap();
+        assert_eq!(update["type"], "tool_input_updated");
+        assert_eq!(update["tool_use_id"], "fc-1");
+        let files = update["input"]["files"]
+            .as_array()
+            .expect("Edit card files");
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0]["path"], "src/moved.rs");
+        assert!(files[0]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("a/src/original.rs"));
+        assert!(files[0]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("b/src/moved.rs"));
+        assert!(files[0]["diff"].as_str().unwrap().ends_with("\n+new"));
+        assert!(files[1]["diff"]
+            .as_str()
+            .unwrap()
+            .ends_with("@@ -0,0 +1,2 @@\n+first\n+second"));
+        assert!(files[2]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("@@ -1,1 +0,0 @@\n-gone\n\\ No newline at end of file"));
+        assert!(files
+            .iter()
+            .all(|file| file["diff"].as_str().unwrap().starts_with("diff --git ")));
         assert!(events.iter().any(|event| matches!(
             event,
             UnifiedAgentEvent::ToolResult { tool_use_id, is_error, .. }
@@ -6185,14 +6623,18 @@ mod tests {
         });
         let mut events = Vec::new();
         let mut tools = HashSet::new();
-        map_codex_notification("item/started", &started, &mut tools, &mut None, &mut |e| {
-            events.push(e)
-        });
+        map_codex_notification(
+            "item/started",
+            &started,
+            &mut tools,
+            &mut Default::default(),
+            &mut |e| events.push(e),
+        );
         map_codex_notification(
             "item/completed",
             &completed,
             &mut tools,
-            &mut None,
+            &mut Default::default(),
             &mut |e| events.push(e),
         );
         assert!(matches!(
@@ -6229,18 +6671,34 @@ mod tests {
         });
         let mut events = Vec::new();
         let mut tools = HashSet::new();
-        map_codex_notification("item/started", &image, &mut tools, &mut None, &mut |e| {
-            events.push(e)
-        });
-        map_codex_notification("item/completed", &image, &mut tools, &mut None, &mut |e| {
-            events.push(e)
-        });
-        map_codex_notification("item/started", &sleep, &mut tools, &mut None, &mut |e| {
-            events.push(e)
-        });
-        map_codex_notification("item/completed", &sleep, &mut tools, &mut None, &mut |e| {
-            events.push(e)
-        });
+        map_codex_notification(
+            "item/started",
+            &image,
+            &mut tools,
+            &mut Default::default(),
+            &mut |e| events.push(e),
+        );
+        map_codex_notification(
+            "item/completed",
+            &image,
+            &mut tools,
+            &mut Default::default(),
+            &mut |e| events.push(e),
+        );
+        map_codex_notification(
+            "item/started",
+            &sleep,
+            &mut tools,
+            &mut Default::default(),
+            &mut |e| events.push(e),
+        );
+        map_codex_notification(
+            "item/completed",
+            &sleep,
+            &mut tools,
+            &mut Default::default(),
+            &mut |e| events.push(e),
+        );
         assert!(events.iter().any(|event| matches!(
             event,
             UnifiedAgentEvent::ToolUse { name, .. } if name == "image_generation"
@@ -6273,12 +6731,20 @@ mod tests {
         });
         let mut events = Vec::new();
         let mut tools = HashSet::new();
-        map_codex_notification("item/started", &clock, &mut tools, &mut None, &mut |e| {
-            events.push(e)
-        });
-        map_codex_notification("item/completed", &clock, &mut tools, &mut None, &mut |e| {
-            events.push(e)
-        });
+        map_codex_notification(
+            "item/started",
+            &clock,
+            &mut tools,
+            &mut Default::default(),
+            &mut |e| events.push(e),
+        );
+        map_codex_notification(
+            "item/completed",
+            &clock,
+            &mut tools,
+            &mut Default::default(),
+            &mut |e| events.push(e),
+        );
         assert!(events.iter().any(|event| matches!(
             event,
             UnifiedAgentEvent::ToolUse { name, .. } if name == "clock"
@@ -6313,14 +6779,18 @@ mod tests {
         });
         let mut events = Vec::new();
         let mut tools = HashSet::new();
-        map_codex_notification("item/started", &started, &mut tools, &mut None, &mut |e| {
-            events.push(e)
-        });
+        map_codex_notification(
+            "item/started",
+            &started,
+            &mut tools,
+            &mut Default::default(),
+            &mut |e| events.push(e),
+        );
         map_codex_notification(
             "item/completed",
             &completed,
             &mut tools,
-            &mut None,
+            &mut Default::default(),
             &mut |e| events.push(e),
         );
         assert!(matches!(
@@ -6352,8 +6822,9 @@ mod tests {
     fn map_codex_frames(frames: &[(&str, Value)]) -> Vec<UnifiedAgentEvent> {
         let mut events = Vec::new();
         let mut tools = HashSet::new();
+        let mut usage = CodexTurnState::default();
         for (method, params) in frames {
-            map_codex_notification(method, params, &mut tools, &mut None, &mut |e| {
+            map_codex_notification(method, params, &mut tools, &mut usage, &mut |e| {
                 events.push(e)
             });
         }
@@ -6474,7 +6945,7 @@ mod tests {
         assert_eq!(cards[0]["prompt"], "Compute 17 x 23");
         assert!(events.iter().any(|event| matches!(
             event,
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false }
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false, .. }
                 if tool_use_id == "call_spawn" && content == "started subagent thr_a"
         )));
         assert_eq!(

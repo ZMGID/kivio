@@ -3,7 +3,10 @@ import { afterEach, expect, it } from 'vitest'
 import { MessageList } from './MessageList'
 import { reset, setCoarse } from './streamingStore'
 
-afterEach(() => act(() => reset()))
+afterEach(() => act(() => {
+  reset()
+  setCoarse({ streamError: '' })
+}))
 
 it.each([
   ['Goal mode does not support Orchestrate in this version', 'unknown', '调用失败'],
@@ -27,8 +30,57 @@ it.each([
   expect(screen.getByText(error)).toBeVisible()
 })
 
-it('shows submitted input immediately in the transcript and reconciles a delivered record once', () => {
-  const pending = [{ id: 'q1', content: '就是 codex 占用什么的', attachments: [], steering: true }]
+const failedReply = {
+  id: 'failed', role: 'assistant' as const, content: '', timestamp: 2,
+  degraded: { kind: 'rate_limited', reason: '模型服务限流', detail: '429 Too Many Requests', text: 'raw 429', totalToolCalls: null },
+}
+
+it('shows a single current error even when the conversation also records a failure', () => {
+  act(() => setCoarse({ streamError: 'HTTP 429: Too Many Requests' }))
+  render(<MessageList conversationId="failed-once" messages={[failedReply]} />)
+  expect(screen.getAllByRole('status')).toHaveLength(1)
+  expect(screen.getByText('HTTP 429: Too Many Requests')).toBeVisible()
+})
+
+it('shows the saved provider failure when the send also reports it', () => {
+  const detail = 'Our servers are currently overloaded.'
+  act(() => setCoarse({ streamError: detail }))
+  const failed = { ...failedReply, stream_outcome: 'error', degraded: {
+    kind: 'provider_unavailable', reason: '模型服务暂时不可用，请稍后重试。', detail, text: '',
+  } }
+  render(<MessageList conversationId="exhausted-retries" messages={[failed]} />)
+  const card = screen.getByRole('status')
+  expect(card).toHaveAttribute('data-degraded-kind', 'provider_unavailable')
+  expect(card).toHaveTextContent(detail)
+  expect(screen.getAllByText(detail)).toHaveLength(1)
+})
+
+it('does not offer a whole-turn retry when another model answered successfully', () => {
+  render(<MessageList conversationId="group-failure" onRegenerateMessage={async () => {}} messages={[
+    { id: 'question', role: 'user', content: '问题', timestamp: 1, group_id: 'group' },
+    { id: 'answer', role: 'assistant', content: '另一个模型的回答', timestamp: 2, group_id: 'group' },
+    { ...failedReply, timestamp: 3, group_id: 'group' },
+  ]} />)
+  expect(screen.getByRole('status')).toHaveTextContent(failedReply.degraded.detail)
+  expect(screen.queryByRole('button', { name: '重试' })).toBeNull()
+})
+
+it('keeps the partial answer and removes its failure card on the next send', () => {
+  const partial = { ...failedReply, content: '已经生成的回答', segments: [
+    { id: 'partial', kind: 'text' as const, phase: 'partial_answer' as const, order: 0, text: '已经生成的回答' },
+    { id: 'error-copy', kind: 'text' as const, phase: 'plain' as const, order: 1, text: failedReply.degraded.text },
+  ] }
+  const next = { id: 'u2', role: 'user' as const, content: '继续', timestamp: 3 }
+  const { rerender } = render(<MessageList conversationId="partial-continue" messages={[partial]} />)
+  expect(screen.getByRole('status')).toHaveTextContent(partial.degraded.reason)
+  rerender(<MessageList conversationId="partial-continue" messages={[partial, next]} />)
+  expect(screen.getByText(partial.content)).toBeVisible()
+  expect(screen.queryByRole('status')).toBeNull()
+  expect(screen.queryByText(failedReply.degraded.text)).toBeNull()
+})
+
+it('shows queued input immediately in the transcript and reconciles a delivered record once', () => {
+  const pending = [{ id: 'q1', content: '就是 codex 占用什么的', attachments: [], steering: false }]
   const { container, rerender } = render(<MessageList conversationId="steering" messages={[]} pendingInjections={pending} />)
   const text = screen.getByText(pending[0].content)
   expect(text).toBeVisible()

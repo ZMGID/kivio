@@ -48,21 +48,23 @@ GitHub release packaging (this is the official path — do not build installers 
    gh workflow run release.yml --repo ZMGID/kivio --ref main -f tag=vX.Y.Z -f ref=vX.Y.Z
    ```
 5. `.github/workflows/release.yml` builds **both** installers on GitHub Actions and uploads them to the tag's release:
+   - Resolve the tag to a commit and run desktop CI and Agent SDK CI on that SHA before creating the release or packaging either installer. A manual build ref must resolve to the tagged commit.
    - Resolve the online model database once for both platforms. If it is unavailable, invalid, or older than the checked-in catalog, warn and validate the build ref's bundled snapshot before using it on both platforms. Never bypass model-data validation.
    - `macos-latest` (Apple Silicon / aarch64) with `--bundles dmg` → `Kivio.Desktop_X.Y.Z_aarch64.dmg`
    - `windows-latest` (x64) with `--bundles nsis` → `Kivio.Desktop_X.Y.Z_x64-setup.exe`
-   - After the NSIS build, Windows also packs `scripts/package-windows-portable.ps1` → `Kivio.Desktop_X.Y.Z_x64-portable.zip` (unzip and run `Kivio Desktop.exe`; no Start Menu). In-app update still downloads the NSIS installer.
+   - Windows extracts the NSIS installer to verify its resources, then checks and packages the portable ZIP with `scripts/package-windows-portable.ps1`. Both artifacts upload after these checks pass. Unzip `Kivio.Desktop_X.Y.Z_x64-portable.zip` and run `Kivio Desktop.exe` for portable use. In-app update still downloads the NSIS installer.
    - GitHub normalizes spaces in `productName` to dots in the asset file names.
-   - The macOS DMG is **unsigned** (no signing secrets configured); first launch needs right-click → Open, or `xattr -cr "/Applications/Kivio Desktop.app"`.
+   - The app in the DMG is **ad-hoc signed and unnotarized**. CI verifies its signature and bundled resources. On first launch, use right-click → Open, or `xattr -cr "/Applications/Kivio Desktop.app"`.
 6. Watch the workflow and inspect the release assets:
    ```bash
    gh run watch <RUN_ID> --repo ZMGID/kivio --exit-status
    gh release view vX.Y.Z --repo ZMGID/kivio --json url,assets
+   gh attestation verify Kivio.Desktop_X.Y.Z_x64-setup.exe --repo ZMGID/kivio --signer-workflow ZMGID/kivio/.github/workflows/release.yml
    ```
 7. **Replace the CI-generated release body with hand-written bilingual notes.** The
    workflow publishes the release with a boilerplate body ("Automated macOS…");
    overwrite it to match the prior `v2.7.x` release format — title, a `## 下载 / Downloads`
-   block (Windows NSIS + Windows portable zip + macOS DMG, plus the macOS "unsigned / first launch" note), a
+   block (Windows NSIS + Windows portable zip + macOS DMG, plus the macOS ad-hoc signing and first-launch note), a
    `## 新版本亮点 / What's New` bilingual bullet list (中文 + English inline per bullet,
    matching `docs/releases/vX.Y.Z.md`, not an inline README changelog), and a `完整变更 / Full changelog: …compare/vPREV...vX.Y.Z`
    link:
@@ -75,12 +77,12 @@ GitHub release packaging (this is the official path — do not build installers 
 `src-tauri/tauri.conf.json` controls app resources.
 
 After Tauri copies resources, `src-tauri/build.rs` prunes files no longer present
-in the source from the profile's `skills/` and `licenses/` directories. Keep
+in the source from the profile's `skills/`, `word/` and `licenses/` directories. Keep
 these directory mappings aligned with `bundle.resources`; this prevents retired
 skills from surviving incremental builds. Resource roots are watched for additions
 and removals. The cleanup does not touch user-installed skills or app data.
 
-Validate this behavior with `cargo test --test bundled-resources` (on Windows,
+From the repository root, validate this behavior with `cargo test --manifest-path src-tauri/Cargo.toml --test bundled-resources` (on Windows,
 use `scripts/win-cargo-test.ps1 --test bundled-resources`).
 
 Bundled skills are ordinary skill directories shipped as application resources;
@@ -89,6 +91,8 @@ they need no separate installation or per-skill registration. Keep these mapping
 ```json
 "resources": {
   "resources/skills": "skills",
+  "resources/plugins": "plugins",
+  "resources/word": "word",
   "../docs/licenses": "licenses"
 }
 ```
@@ -136,7 +140,7 @@ The icon work and packaging/autostart fixes are not installed on the user's PC y
 | DPI | Tao initializes Per-Monitor V2 awareness, with older-OS fallbacks. This does not prove every custom overlay scales correctly. | 100/150/200% scaling, mixed-DPI monitors, unplug/reconnect a monitor, no inaccessible windows. |
 | Windows 11 Snap hover | **Remaining gap:** custom maximize button has no native `WM_NCHITTEST` / `HTMAXBUTTON` integration. | Implement and verify the native hover menu; do not infer support from Win+Arrow alone. |
 | Update mode | **Remaining gap:** portable uses the NSIS updater and becomes an installed edition. Portable README now states this and explains manual ZIP replacement. | Separate portable update UX; interrupted download, installer failure and rollback. |
-| Update trust | **Remaining gap:** current updater downloads via HTTPS but does not independently verify an artifact signature before execution. Installed Windows EXE is unsigned. | Set up code-signing credentials and authenticated update verification; signing is not solved by setting a publisher string. |
+| Update trust | Windows publishes a SHA-256 companion file alongside the NSIS installer. The updater checks that digest from the matching GitHub release and locks the verified file through launch. Windows publisher signing is still pending. | Verify rejection of a modified package. Test Windows publisher trust separately once code-signing credentials are available. |
 | Accessibility / appearance | Button labels and keyboard-focus styling exist; reduced-motion rules exist. Not a full accessibility pass. | Narrator, keyboard-only use, Windows contrast themes, light/dark mode and text scaling. |
 
 Microsoft's [Snap layout guidance](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/ui/apply-snap-layout-menu)

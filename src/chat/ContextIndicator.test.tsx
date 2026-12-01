@@ -89,7 +89,7 @@ describe('ContextIndicator character share', () => {
       />,
     )
     fireEvent.click(screen.getByLabelText('Context'))
-    expect(screen.getByText('53.0k/1000.0k (5.3%)')).toBeTruthy()
+    expect(screen.getByText('53.0k/1.0m (5.3%)')).toBeTruthy()
     expect(screen.getByText('Character share')).toBeTruthy()
     expect(screen.getByText('System prompt')).toBeTruthy()
     expect(screen.getByText('Tools')).toBeTruthy()
@@ -106,6 +106,33 @@ describe('ContextIndicator character share', () => {
 })
 
 describe('ContextIndicator usage panel', () => {
+  it('shows external CLI cache hits from the full session beside context capacity', () => {
+    openPanel({
+      usesExternalRuntime: true,
+      externalAgentId: 'codex',
+      contextState: { token_count_source: 'provider_context_reported', reported_context_tokens: 25_000, context_window_tokens: 100_000 },
+      sessionUsage: [{ provider_id: null, input_less_cached: 300, input_plus_cache_write: 1000, cached: 700, output: 20 }],
+    })
+    expect(screen.getByText('25.0k/100.0k (25%)')).toBeVisible()
+    expect(screen.getByText('Average cache hit rate')).toBeVisible()
+    expect(screen.getByText('70%')).toBeVisible()
+  })
+
+  it('shows a reported cache hit rate of zero', () => {
+    openPanel({ contextState: { ...breakdownState, cache_hit_rate: 0 } })
+    expect(screen.getByText('Average cache hit rate')).toBeVisible()
+    expect(screen.getByText('0%')).toBeVisible()
+  })
+
+  it('uses stored Claude messages when there is no history usage summary', () => {
+    openPanel({
+      usesExternalRuntime: true,
+      externalAgentId: 'claude',
+      usageMessages: [{ id: 'answer', role: 'assistant', content: '', timestamp: 1,
+        usage: { input_tokens: 300, cached_input_tokens: 700, cache_creation_input_tokens: 100 } }],
+    })
+    expect(screen.getByText('63.6%')).toBeVisible()
+  })
 
   it('lets keyboard users scroll details and returns focus on Escape', () => {
     render(<ContextIndicator lang="en" />)
@@ -193,7 +220,7 @@ it('keeps usage details inside a narrow viewport when the trigger is inset', () 
   try {
     render(<ContextIndicator lang="en" />)
     const trigger = screen.getByRole('button', { name: 'Context' })
-    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+    vi.spyOn(trigger.parentElement!, 'getBoundingClientRect').mockReturnValue({
       x: 250, y: 350, left: 250, right: 275, top: 350, bottom: 375,
       width: 25, height: 25, toJSON: () => ({}),
     })
@@ -206,4 +233,86 @@ it('keeps usage details inside a narrow viewport when the trigger is inset', () 
   } finally {
     vi.unstubAllGlobals()
   }
+})
+
+it('opens above the ring instead of covering the composer and explains empty usage', () => {
+  vi.stubGlobal('innerWidth', 1200)
+  vi.stubGlobal('innerHeight', 800)
+  try {
+    render(<ContextIndicator lang="en" />)
+    const trigger = screen.getByRole('button', { name: 'Context' })
+    // place() 量的是包住圆环按钮的锚点容器。
+    vi.spyOn(trigger.parentElement!, 'getBoundingClientRect').mockReturnValue({
+      x: 1000, y: 700, left: 1000, right: 1028, top: 700, bottom: 728,
+      width: 28, height: 28, toJSON: () => ({}),
+    })
+    fireEvent.click(trigger)
+    const panel = document.getElementById(trigger.getAttribute('aria-controls')!)!
+    expect(parseFloat(panel.style.bottom)).toBeGreaterThan(800 - 700)
+    expect(parseFloat(panel.style.right)).toBe(1200 - 1028)
+    expect(screen.getByText('Usage appears after you send a message')).toBeVisible()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('flips below the ring when there is not enough space above', () => {
+  vi.stubGlobal('innerWidth', 1200)
+  vi.stubGlobal('innerHeight', 800)
+  try {
+    render(<ContextIndicator lang="en" />)
+    const trigger = screen.getByRole('button', { name: 'Context' })
+    vi.spyOn(trigger.parentElement!, 'getBoundingClientRect').mockReturnValue({
+      x: 1000, y: 60, left: 1000, right: 1028, top: 60, bottom: 88,
+      width: 28, height: 28, toJSON: () => ({}),
+    })
+    fireEvent.click(trigger)
+    const panel = document.getElementById(trigger.getAttribute('aria-controls')!)!
+    expect(parseFloat(panel.style.top)).toBeGreaterThanOrEqual(96)
+    expect(panel.style.bottom).toBe('')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('uses matching semantic tone for ring and progress bar and marks the auto-compact threshold', () => {
+  render(
+    <ContextIndicator
+      lang="en"
+      usesExternalRuntime
+      externalAgentId="antigravity"
+      messageCount={12}
+      contextState={{
+        token_count_source: 'cli_reported',
+        estimated_input_tokens: 960_000,
+        context_window_tokens: 1_000_000,
+        status: 'critical',
+      }}
+    />,
+  )
+  const trigger = screen.getByRole('button', { name: 'Context' })
+  const ringArcs = trigger.querySelectorAll('circle')
+  expect(ringArcs[1]?.getAttribute('stroke')).toBe('var(--danger)')
+  fireEvent.click(trigger)
+  const bar = screen.getByRole('progressbar', { name: 'Context capacity' })
+  const fill = bar.querySelector('.kv-context-meter-fill') as HTMLElement | null
+  expect(fill?.style.backgroundColor).toBe('var(--danger)')
+  expect(screen.getByText('12 msgs')).toBeVisible()
+})
+
+it('renders an auto-compact threshold indicator for builtin runtimes', () => {
+  render(
+    <ContextIndicator
+      lang="en"
+      contextState={{
+        ...breakdownState,
+        auto_compact_threshold_tokens: 850_000,
+      }}
+    />,
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Context' }))
+  const bar = screen.getByRole('progressbar', { name: 'Context capacity' })
+  const marker = bar.querySelector('.kv-context-meter-threshold') as HTMLElement | null
+  expect(marker?.style.left).toBe('85%')
+  expect(screen.getByText('Auto-compress 85%')).toBeVisible()
 })

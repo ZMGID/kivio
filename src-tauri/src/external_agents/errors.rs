@@ -10,15 +10,22 @@ use crate::external_agents::{
     registry::get_agent_def,
     types::{AgentAuthRecovery, AgentErrorDetailStrategy, AgentErrorPolicy},
 };
+use crate::utils::strip_control_chars;
 
 /// Coarse category of an external-agent failure, chosen for the recovery action it implies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalAgentErrorKind {
+    /// Host launch settings changed before a prompt could be dispatched.
+    Configuration,
+    /// Another writer holds the native Codex thread.
+    SessionInUse,
     /// Not logged in / token expired (401 / "Authentication required"). Needs user re-login;
     /// never auto-retried (a doomed retry could trigger a login storm).
     Auth,
     /// Daily/account quota or AI credits exhausted; retrying cannot recover it.
     Quota,
+    /// The model provider refused the submitted content.
+    ContentRefused,
     /// Handshake or turn timed out — usually slow network or an unresponsive CLI.
     Timeout,
     /// The provider's streaming response was interrupted before the turn completed.
@@ -62,6 +69,7 @@ impl ClassifiedError {
 }
 
 const STDERR_DETAIL_CAP: usize = 2000;
+pub(super) const DSH_CONTENT_REFUSED_PREFIX: &str = "dsh CONTENT_REFUSED: ";
 
 fn agent_error_policy(agent_id: &str) -> (&'static str, AgentErrorPolicy) {
     get_agent_def(agent_id)
@@ -91,8 +99,38 @@ fn contains_token(hay: &str, needle: &str) -> bool {
     false
 }
 
-fn detect_kind(raw: &str, exit_code: Option<i32>, stderr_tail: &str) -> ExternalAgentErrorKind {
+pub(crate) fn is_launch_configuration_error(raw: &str) -> bool {
+    [
+        "external CLI launch configuration changed",
+        "external CLI configuration changed",
+        "external CLI configuration is updating",
+        "CLI configuration changed before spawn",
+        "CLI executable changed before spawn",
+    ]
+    .iter()
+    .any(|prefix| raw.contains(prefix))
+}
+
+fn detect_kind(
+    raw: &str,
+    exit_code: Option<i32>,
+    stderr_tail: &str,
+    policy: AgentErrorPolicy,
+) -> ExternalAgentErrorKind {
+    if raw.starts_with(DSH_CONTENT_REFUSED_PREFIX) {
+        return ExternalAgentErrorKind::ContentRefused;
+    }
+    if is_launch_configuration_error(raw) {
+        return ExternalAgentErrorKind::Configuration;
+    }
     let hay = format!("{raw}\n{stderr_tail}").to_lowercase();
+    if policy.detail == AgentErrorDetailStrategy::CodexAppServer
+        && hay
+            .lines()
+            .any(|line| line.contains("thread ") && line.contains(" already has an active writer"))
+    {
+        return ExternalAgentErrorKind::SessionInUse;
+    }
     if hay.contains("authentication required")
         || hay.contains("authentication expired")
         || hay.contains("authentication failed")
@@ -130,6 +168,9 @@ fn detect_kind(raw: &str, exit_code: Option<i32>, stderr_tail: &str) -> External
         || hay.contains("forcibly closed by the remote host")
         || hay.contains("connection reset by peer")
         || hay.contains("unexpected eof")
+        || hay
+            .lines()
+            .any(|line| line.contains("request failed:") && line.trim_end().ends_with(": eof"))
     {
         ExternalAgentErrorKind::Transport
     } else if hay.contains("exited")
@@ -160,10 +201,18 @@ pub fn classify(
     stderr_tail: &str,
     agent_id: &str,
 ) -> ClassifiedError {
-    let kind = detect_kind(raw, exit_code, stderr_tail);
     let (name, policy) = agent_error_policy(agent_id);
+    let raw = strip_control_chars(raw);
+    let stderr_tail = strip_control_chars(stderr_tail);
+    let kind = detect_kind(&raw, exit_code, &stderr_tail, policy);
 
     let user_message = match kind {
+        ExternalAgentErrorKind::SessionInUse => {
+            "这条 Codex 对话正被占用。请关闭其他窗口或终端中打开的同一条对话，再回到这里重试。".to_string()
+        }
+        ExternalAgentErrorKind::Configuration => format!(
+            "{name} 的启动配置在连接期间发生变化，本轮消息尚未发送。请等待配置更新完成后重试。"
+        ),
         ExternalAgentErrorKind::Auth => {
             match policy.auth_recovery {
                 AgentAuthRecovery::SettingsApiKey => format!(
@@ -192,6 +241,9 @@ pub fn classify(
         ExternalAgentErrorKind::Quota => format!(
             "{name} 的可用额度已耗尽。请等待额度恢复或检查账号配额与 AI credits 后再试。"
         ),
+        ExternalAgentErrorKind::ContentRefused => {
+            "模型提供方在内容审核中拒绝了本次请求。请调整消息或附件后再试。".to_string()
+        }
         ExternalAgentErrorKind::Protocol => {
             let lower = raw.to_lowercase();
             if policy.detail == AgentErrorDetailStrategy::CodexAppServer
@@ -222,13 +274,13 @@ pub fn classify(
         }
     };
 
-    let mut detail = format!("原始错误：{}", raw.trim());
+    let mut detail = format!("原始错误：{raw}");
     if let Some(code) = exit_code {
         detail.push_str(&format!("\n退出码：{code}"));
     }
-    if !stderr_tail.trim().is_empty() {
+    if !stderr_tail.is_empty() {
         detail.push_str("\nstderr：\n");
-        detail.push_str(&tail_chars(stderr_tail.trim(), STDERR_DETAIL_CAP));
+        detail.push_str(&tail_chars(&stderr_tail, STDERR_DETAIL_CAP));
     }
 
     ClassifiedError {
@@ -240,8 +292,8 @@ pub fn classify(
 
 /// Convenience for the retry gate: whether a raw error is an auth failure (never auto-retried).
 pub fn is_auth_error(raw: &str, agent_id: &str) -> bool {
-    let _ = agent_id;
-    detect_kind(raw, None, "") == ExternalAgentErrorKind::Auth
+    let (_, policy) = agent_error_policy(agent_id);
+    detect_kind(raw, None, "", policy) == ExternalAgentErrorKind::Auth
 }
 
 /// 由代理定义声明的终止类错误不应重试；重复发送同一 prompt 只会继续消耗配额。
@@ -272,6 +324,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_changes_explain_unsent_messages_without_a_login_hint() {
+        for raw in [
+            "external CLI launch configuration changed; retry",
+            "external CLI launch configuration changed (native profile); retry",
+            "external CLI configuration is updating; retry",
+            "spawn: CLI executable changed before spawn",
+        ] {
+            let error = classify(raw, None, "", "codex");
+            assert!(error.user_message.contains("启动配置"), "{raw}");
+            assert!(error.user_message.contains("尚未发送"), "{raw}");
+            assert!(!error.user_message.contains("登录"), "{raw}");
+            assert!(error.detail.contains(raw));
+        }
+    }
+
+    #[test]
+    fn codex_active_writer_explains_how_to_release_the_conversation() {
+        let conflict = "thread t-42 already has an active writer";
+        let stderr = format!("\x1b[31mERROR\x1b[0m thread-store conflict: {conflict}");
+        for (raw, diagnostic, code) in [
+            (
+                format!("thread-start: {conflict}\nstderr: {stderr}"),
+                "",
+                None,
+            ),
+            ("app-server exited".to_string(), stderr.as_str(), Some(1)),
+        ] {
+            let error = classify(&raw, code, diagnostic, "codex");
+            assert!(
+                error.user_message.contains("占用"),
+                "{}",
+                error.user_message
+            );
+            assert!(error.user_message.contains("重试"));
+            assert!(!error.user_message.contains("登录"));
+            assert!(error.detail.contains(conflict));
+            assert!(error.detail.contains("ERROR"));
+            assert!(!error.detail.contains('\x1b'));
+        }
+        assert!(
+            !classify("thread-store conflict: write failed", None, "", "codex")
+                .user_message
+                .contains("占用")
+        );
+        assert!(!classify(conflict, None, "", "pi")
+            .user_message
+            .contains("占用"));
+    }
+
+    #[test]
     fn archived_codex_thread_is_recognized() {
         assert!(is_archived_codex_thread_error(
             "session 019a-thr is archived. Run `codex unarchive 019a-thr`"
@@ -284,6 +386,14 @@ mod tests {
         let transport = classify("API error (attempt 1): read tcp: wsarecv: An existing connection was forcibly closed by the remote host.", None, "", "antigravity");
         assert_eq!(transport.kind, ExternalAgentErrorKind::Transport);
         assert!(!transport.user_message.contains("登录"));
+        let eof = classify(
+            r#"API error (attempt 1): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF"#,
+            None,
+            "",
+            "antigravity",
+        );
+        assert_eq!(eof.kind, ExternalAgentErrorKind::Transport);
+        assert!(eof.user_message.contains("流式响应中途断开"));
         assert_eq!(
             classify(
                 "Authentication expired. Please log back in.",

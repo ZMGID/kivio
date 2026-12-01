@@ -1,37 +1,39 @@
-import { FolderIcon as Folder } from '../components/FileIcon'
 import { ErrorNotice } from '../components/AppNotice'
 import { cloneElement, isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { ArrowUp, Check, ChevronDown, FolderPlus, Layers, Plus, Search, Square, TextQuote, WandSparkles, X } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, Layers, Square, TextQuote, WandSparkles, X } from 'lucide-react'
 import { ChatAttachments } from './ChatAttachments'
+import { textWithImageReferences } from './attachmentPresentation'
 import { PastedTextEditorModal } from './PastedTextEditorModal'
 import { ComposerAddMenu } from './ComposerAddMenu'
 import { useComposerContextMenu, type ComposerPasteTarget } from './useComposerContextMenu'
 import { SourcesButton } from './SourcesButton'
 import { onComposerInsert, onComposerTextInsert } from './composerInsert'
-import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft } from './composerDraft'
-import { ComposerEditor, type ComposerEditorHandle } from './ComposerEditor'
+import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type ComposerAttachment } from './composerDraft'
+import { ComposerEditor, type AttachmentInsertion, type ComposerEditorHandle } from './ComposerEditor'
 import { canOptimizeComposerText } from './promptOptimize'
 import { AssistantPicker } from './AssistantPicker'
 import { MultiModelSelector } from './MultiModelSelector'
 import { AgentTodoIndicator } from './AgentTodoIndicator'
 import { Button, IconButton } from '../components/Button'
-import { useT, type I18n } from '../components/i18n'
+import { useT } from '../components/i18n'
 import { api, type ChatToolDefinition, type ChatMcpServer } from '../api/tauri'
 import { chatApi } from './api'
-import type { AdditionalDirectory, AgentPlanMode, AgentPlanState, AgentTodoState, ChatAssistant, ChatProject, ChatSet, ModelRef, PendingAttachment, WebSearchMode } from './types'
+import type { AdditionalDirectory, AgentPlanMode, AgentPlanState, AgentTodoState, ChatAssistant, ChatSet, ModelRef, PendingAttachment, WebSearchMode } from './types'
 import {
   buildSlashCommands,
   commandMatches,
-  findActiveSlashToken,
+  findActiveComposerToken,
+  formatComposerFileMention,
   findComposerCommands,
-  type ActiveSlashToken,
+  type ComposerToken,
   type SlashCommandDefinition,
   type SlashSkill,
 } from './slashCommands'
-import { mapExternalCliSlashCommands, externalCliAgentLabel } from './externalCliSlashCommands'
+import { useComposerFiles } from './useComposerFiles'
+import { mapExternalCliSlashCommands } from './externalCliSlashCommands'
 import type { ModeOption, ModeTone } from './permissionModes'
 import { isTauriRuntime } from './utils'
 import { isVideoFile } from './attachmentType'
@@ -59,7 +61,6 @@ function undoAccidentalFilenamePaste(
   clipText: string,
   selectionStart: number,
   selectionEnd: number,
-  setValue: (value: string) => void,
 ) {
   if (!clipText.trim()) return
 
@@ -67,12 +68,8 @@ function undoAccidentalFilenamePaste(
   const expectedAfterPaste = `${valueBeforePaste.slice(0, selectionStart)}${clipText}${valueBeforePaste.slice(selectionEnd)}`
   if (currentValue !== expectedAfterPaste) return
 
-  const cleaned = `${valueBeforePaste.slice(0, selectionStart)}${valueBeforePaste.slice(selectionEnd)}`
-  setValue(cleaned)
-  requestAnimationFrame(() => {
-    textarea.selectionStart = selectionStart
-    textarea.selectionEnd = selectionStart
-  })
+  const replacedText = valueBeforePaste.slice(selectionStart, selectionEnd)
+  if (replacedText !== clipText) textarea.replaceText(selectionStart, selectionStart + clipText.length, replacedText)
 }
 
 function shouldComposerAutoFocus(activeElement: Element | null): boolean {
@@ -98,40 +95,6 @@ function shouldComposerAutoFocus(activeElement: Element | null): boolean {
 
 function isExternalMcpTool(tool: ChatToolDefinition): boolean {
   return tool.source !== 'skill' && tool.source !== 'native'
-}
-
-// MCP 官方标志（Model Context Protocol，路径取自官方 logo，viewBox 180）。
-// 描边用 currentColor 跟随主题，粗细换算到与 lucide 18px 图标视重一致。
-function projectPathLabel(project: ChatProject): string {
-  const rootPath = project.root_path ?? project.rootPath ?? ''
-  if (!rootPath) return ''
-  const normalized = rootPath.replace(/\\/g, '/')
-  return normalized.split('/').filter(Boolean).pop() ?? rootPath
-}
-
-function pathTail(path: string): string {
-  const normalized = path.replace(/\\/g, '/')
-  return normalized.split('/').filter(Boolean).pop() ?? path
-}
-
-function joinPath(parent: string, name: string): string {
-  const sep = parent.includes('\\') && !parent.includes('/') ? '\\' : '/'
-  return `${parent.replace(/[\\/]+$/, '')}${sep}${name}`
-}
-
-function projectUpdatedAt(project: ChatProject): number {
-  return project.updated_at ?? project.updatedAt ?? project.created_at ?? project.createdAt ?? 0
-}
-
-function nextBlankProjectName(projects: ChatProject[], t: I18n): string {
-  const names = new Set(projects.map((project) => project.name))
-  const base = t.chatDefaultProjectName
-  if (!names.has(base)) return base
-  for (let index = 2; index < 100; index += 1) {
-    const name = `${base} ${index}`
-    if (!names.has(name)) return name
-  }
-  return `${base} ${Date.now()}`
 }
 
 type SlashCommandId =
@@ -299,11 +262,13 @@ export interface InputBarProps {
     options?: { onAccepted?: () => void },
   ) => boolean | void | Promise<boolean | void>
   disabled?: boolean
+  /** Keep local drafting available while the selected conversation catches up. */
+  draftOnly?: boolean
   /**
    * 生成中（`disabled`）时的发送入口。默认直接注入当前运行，
    * 不支持注入时由发送负责人保留消息并说明回退行为。
    * 传了它还会放开附件相关的门（选择 / 粘贴 / 拖入）——那些是纯本地状态，运行中做没有风险；
-   * 斜杠命令 / 项目 / 模式 / 知识库仍按 `disabled` 锁住（它们要打后端）。
+   * 斜杠命令 / 模式 / 知识库仍按 `disabled` 锁住（它们要打后端）。
    */
   onSendWhileRunning?: (content: string, attachments: PendingAttachment[]) => void
   onCancel?: () => void
@@ -323,15 +288,11 @@ export interface InputBarProps {
   agentPlanState?: AgentPlanState | null
   agentTodoState?: AgentTodoState | null
   goalSlot?: ReactNode
+  backgroundTaskSlot?: ReactNode
   onAgentPlanModeChange?: (mode: AgentPlanMode) => void | Promise<void>
   enabledSkills?: SlashSkill[]
   onOpenSkillSettings?: () => void
-  selectedProject?: ChatProject | null
-  // 当前会话自身所属的项目（id + 名）。用于在没有 selectedProject（导航态）时，
-  // 让项目按钮仍反映"这条会话属于哪个项目"——例如从「最近」打开一条项目内的对话。
-  conversationProject?: { id: string; name: string } | null
-  onSelectProject?: (project: ChatProject | null) => void | Promise<void>
-  showProjectEntry?: boolean
+  projectId?: string
   /** 导航态选中的集；与项目互斥。空对话时显示 Start in / 状态条。 */
   selectedSet?: ChatSet | null
   onSelectSet?: (set: ChatSet | null) => void | Promise<void>
@@ -389,13 +350,12 @@ export interface InputBarProps {
   /** 已有对话内容后锁定（dsh 只允许空白 agent 换 preset）。 */
   presetLocked?: boolean
   presetLockedReason?: string
-  /** 常驻费用、缓存及 token 用量，位于底栏模式按钮左侧。 */
-  usageSlot?: ReactNode
 }
 
 export const InputBar = memo(function InputBar({
   onSend,
   disabled,
+  draftOnly = false,
   onSendWhileRunning,
   onCancel,
   onStopBackgroundWait,
@@ -414,13 +374,11 @@ export const InputBar = memo(function InputBar({
   agentPlanState = null,
   agentTodoState = null,
   goalSlot,
+  backgroundTaskSlot,
   onAgentPlanModeChange,
   enabledSkills = [],
   onOpenSkillSettings,
-  selectedProject = null,
-  conversationProject = null,
-  onSelectProject,
-  showProjectEntry = false,
+  projectId,
   selectedSet = null,
   onSelectSet,
   currentAssistant = null,
@@ -458,14 +416,13 @@ export const InputBar = memo(function InputBar({
   onPresetChange,
   presetLocked = false,
   presetLockedReason,
-  usageSlot,
 }: InputBarProps) {
   const t = useT()
   // 生成中的输入模式：Enter 直接发送补充消息，且只锁「要打后端」的入口。附件的选择 / 粘贴 / 拖入
   // 是纯本地状态，运行中做没有风险，所以走 composerLocked（比 disabled 宽）这道门。
   const runningInputMode = Boolean(disabled && onSendWhileRunning)
   const [sendPending, setSendPending] = useState(false)
-  const composerLocked = (Boolean(disabled) || sendPending) && !runningInputMode
+  const composerLocked = (Boolean(disabled) || sendPending) && !runningInputMode && !draftOnly
   const draftKeyValue = draftKey(conversationId)
   const [input, setInput] = useState(() => getComposerDraft(draftKeyValue)?.input ?? '')
   const historyRef = useRef<{ entries: string[]; index: number; draft: string } | null>(null)
@@ -477,24 +434,26 @@ export const InputBar = memo(function InputBar({
     historyCaretRef.current = null
   }, [input])
   const [quotes, setQuotes] = useState<string[]>(() => getComposerDraft(draftKeyValue)?.quotes ?? [])
-  const [attachments, setAttachments] = useState<PendingAttachment[]>(() => getComposerDraft(draftKeyValue)?.attachments ?? [])
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>(() => getComposerDraft(draftKeyValue)?.attachments ?? [])
+  const [imageThumbnails, setImageThumbnails] = useState<ReadonlyMap<string, string>>(() => new Map())
+  const onImageThumbnail = useCallback((id: string, src: string | null) => {
+    setImageThumbnails(previous => {
+      if (previous.get(id) === (src ?? undefined)) return previous
+      const next = new Map(previous)
+      if (src) next.set(id, src)
+      else next.delete(id)
+      return next
+    })
+  }, [])
   const [attachmentError, setAttachmentError] = useState(() => getComposerDraft(draftKeyValue)?.attachmentError ?? '')
   const [editingAttachment, setEditingAttachment] = useState<PendingAttachment | null>(null)
   const [dragActive, setDragActive] = useState(false)
   const [toolPanelOpen, setToolPanelOpen] = useState(false)
   const [presetMenuOpen, setPresetMenuOpen] = useState(false)
-  const [projectMenuOpen, setProjectMenuOpen] = useState(false)
   const toolPanelRef = useRef<HTMLDivElement>(null)
-  // 两处项目菜单（有项目的状态栏 / 无项目的工具栏）互斥渲染，共用一个 ref。
-  const projectMenuRef = useRef<HTMLDivElement>(null)
-  const [projectOptions, setProjectOptions] = useState<ChatProject[]>([])
-  const [projectOptionsLoading, setProjectOptionsLoading] = useState(false)
-  const [projectOptionsError, setProjectOptionsError] = useState('')
-  const [projectSearchQuery, setProjectSearchQuery] = useState('')
-  const [projectCreating, setProjectCreating] = useState(false)
-  const [slashPanelOpen, setSlashPanelOpen] = useState(false)
-  const [slashSelectedIndex, setSlashSelectedIndex] = useState(0)
-  const [activeSlashToken, setActiveSlashToken] = useState<ActiveSlashToken | null>(null)
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false)
+  const [suggestionIndex, setSuggestionIndex] = useState(0)
+  const [activeToken, setActiveToken] = useState<ComposerToken | null>(null)
   const [commandError, setCommandError] = useState('')
   const [commandStatus, setCommandStatus] = useState('')
   const [externalCliSlashCommands, setExternalCliSlashCommands] = useState<SlashCommandDefinition[]>([])
@@ -534,8 +493,8 @@ export const InputBar = memo(function InputBar({
     historyRef.current = null
     historyReadRef.current = null
     historyCaretRef.current = null
-    setActiveSlashToken(null)
-    setSlashPanelOpen(false)
+    setActiveToken(null)
+    setSuggestionsOpen(false)
     setCommandError('')
     setCommandStatus('')
     draftScopeRef.current.key = draftKeyValue
@@ -581,14 +540,9 @@ export const InputBar = memo(function InputBar({
   }, [optimizeMotion])
   const agentPlanMode = agentPlanState?.mode ?? 'act'
   const agentPlanActive = agentPlanMode === 'plan'
-  const projectEntryEnabled = Boolean(showProjectEntry && onSelectProject)
-  // 项目按钮的显示态：优先导航选中的项目；否则回退到当前会话自身的项目（有名才算），
-  // 这样从「最近」打开一条属于项目的对话时，按钮仍能显示该项目。
-  const effectiveProject: { id: string; name: string } | null =
-    selectedProject ?? (conversationProject?.name ? conversationProject : null)
   // 集：导航态选中的集（项目优先；两者在侧栏互斥）。
   const effectiveSet: { id: string; name: string } | null =
-    effectiveProject ? null : (selectedSet ? { id: selectedSet.id, name: selectedSet.name } : null)
+    projectId ? null : (selectedSet ? { id: selectedSet.id, name: selectedSet.name } : null)
   // 专家入口:欢迎页与对话中都显示,未选时为「选择专家」图标,已选时高亮。
   const showAssistantEntry = Boolean(onOpenAssistantCenter)
   const modeEntryEnabled = Boolean(onModeChange) && modeOptions.length > 0
@@ -597,10 +551,6 @@ export const InputBar = memo(function InputBar({
   const statusBarVisible = Boolean(effectiveSet)
   const activePresetOption = presetOptions.find((option) => option.value === presetValue) ?? presetOptions[0]
   const activePresetPillClass = MODE_PILL_CLASS[activePresetOption?.tone ?? 'neutral']
-
-  const closeProjectMenu = useCallback(() => {
-    setProjectMenuOpen(false)
-  }, [])
 
   const closePresetMenu = useCallback(() => {
     setPresetMenuOpen(false)
@@ -636,6 +586,7 @@ export const InputBar = memo(function InputBar({
           type: item.type,
           name: item.name || t.chatAttachmentFallbackName,
           path: item.path,
+          ...(item.sizeBytes === undefined ? {} : { sizeBytes: item.sizeBytes }),
         }))
       if (next.length > 0) return next
     } catch (err) {
@@ -643,103 +594,6 @@ export const InputBar = memo(function InputBar({
     }
     return attachmentsFromPaths(paths)
   }, [attachmentsFromPaths, t])
-
-  const loadProjectOptions = useCallback(async () => {
-    if (!projectEntryEnabled) return
-    setProjectOptionsLoading(true)
-    setProjectOptionsError('')
-    try {
-      setProjectOptions(await chatApi.getProjects())
-    } catch (err) {
-      console.error('Failed to load chat projects:', err)
-      setProjectOptionsError(typeof err === 'string' ? err : err instanceof Error ? err.message : t.chatProjectLoadFailed)
-    } finally {
-      setProjectOptionsLoading(false)
-    }
-  }, [projectEntryEnabled, t])
-
-  const toggleProjectMenu = useCallback(() => {
-    if (!projectEntryEnabled || disabled) return
-    setSlashPanelOpen(false)
-    setToolPanelOpen(false)
-    setProjectMenuOpen((open) => {
-      const nextOpen = !open
-      if (nextOpen) {
-        setProjectSearchQuery('')
-        void loadProjectOptions()
-      }
-      return nextOpen
-    })
-  }, [disabled, loadProjectOptions, projectEntryEnabled])
-
-  const selectProject = useCallback(async (project: ChatProject | null) => {
-    if (!onSelectProject) return
-    closeProjectMenu()
-    await onSelectProject(project)
-    requestAnimationFrame(() => editorRef.current?.focus({ preventScroll: true }))
-  }, [closeProjectMenu, onSelectProject])
-
-  const createBlankProject = useCallback(async () => {
-    if (!onSelectProject || disabled || projectCreating) return
-    setProjectOptionsError('')
-    setProjectCreating(true)
-    try {
-      // 空白项目必须落到真实文件夹：先选父目录，再在其中 mkdir 并登记项目。
-      const picked = await open({
-        directory: true,
-        multiple: false,
-        title: t.chatPickBlankProjectLocation,
-      })
-      const parentPath = Array.isArray(picked) ? picked[0] : picked
-      if (!parentPath) return
-
-      const name = nextBlankProjectName(projectOptions, t)
-      const rootPath = joinPath(parentPath, name)
-      const project = await chatApi.createProject(name, null, null, rootPath, { ensureRootDir: true })
-      setProjectOptions((prev) => [
-        project,
-        ...prev.filter((item) => item.id !== project.id),
-      ])
-      closeProjectMenu()
-      await onSelectProject(project)
-    } catch (err) {
-      console.error('Failed to create blank chat project from input bar:', err)
-      setProjectOptionsError(typeof err === 'string' ? err : err instanceof Error ? err.message : t.chatProjectCreateFailed)
-    } finally {
-      setProjectCreating(false)
-      requestAnimationFrame(() => editorRef.current?.focus({ preventScroll: true }))
-    }
-  }, [closeProjectMenu, disabled, onSelectProject, projectCreating, projectOptions, t])
-
-  const createProjectFromFolder = useCallback(async () => {
-    if (!onSelectProject || disabled || projectCreating) return
-    setProjectOptionsError('')
-    setProjectCreating(true)
-    try {
-      const picked = await open({
-        directory: true,
-        multiple: false,
-        title: t.chatPickProjectFolder,
-      })
-      const rootPath = Array.isArray(picked) ? picked[0] : picked
-      if (!rootPath) return
-      const project = await chatApi.createProject(pathTail(rootPath), null, null, rootPath)
-      setProjectOptions((prev) => [
-        project,
-        ...prev.filter((item) => item.id !== project.id),
-      ])
-      closeProjectMenu()
-      await onSelectProject(project)
-    } catch (err) {
-      console.error('Failed to create chat project from input bar:', err)
-      setProjectOptionsError(typeof err === 'string' ? err : err instanceof Error ? err.message : t.chatProjectCreateFailed)
-    } finally {
-      setProjectCreating(false)
-      requestAnimationFrame(() => editorRef.current?.focus({ preventScroll: true }))
-    }
-  }, [closeProjectMenu, disabled, onSelectProject, projectCreating, t])
-
-
 
   // 消息区「添加到聊天」：把选中文字作为引用卡片挂到输入框上方（发送时才拼进正文）。
   const insertQuoteFromSelection = useCallback((text: string) => {
@@ -772,17 +626,16 @@ export const InputBar = memo(function InputBar({
     [draftKeyValue, insertTextAtEnd],
   )
 
-  const syncSlashToken = useCallback((value: string, cursor: number) => {
-    const token = findActiveSlashToken(value, cursor)
-    setActiveSlashToken(token)
-    if (token && !editorRef.current?.atCommand) {
-      setSlashPanelOpen(true)
+  const syncActiveToken = useCallback((value: string, cursor: number) => {
+    const token = findActiveComposerToken(value, cursor)
+    setActiveToken(token)
+    if (token && !(token.trigger === '$' && usesChatRuntime) && !editorRef.current?.atCommand) {
+      setSuggestionsOpen(true)
       setToolPanelOpen(false)
-      closeProjectMenu()
     } else {
-      setSlashPanelOpen(false)
+      setSuggestionsOpen(false)
     }
-  }, [closeProjectMenu])
+  }, [usesChatRuntime])
 
   const allSlashCommands = useMemo(
     () => {
@@ -835,8 +688,9 @@ export const InputBar = memo(function InputBar({
     }
   }, [conversationId, externalAgentName, usesExternalRuntime, t])
 
+  const trigger = activeToken?.trigger
   useEffect(() => {
-    if (!slashPanelOpen || !usesExternalRuntime || !externalAgentName) return
+    if (!suggestionsOpen || trigger === '@' || !usesExternalRuntime || !externalAgentName) return
     let cancelled = false
     void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId)
       .then((result) => {
@@ -848,37 +702,43 @@ export const InputBar = memo(function InputBar({
     return () => {
       cancelled = true
     }
-  }, [slashPanelOpen, conversationId, externalAgentName, usesExternalRuntime])
-  const filteredSlashCommands = useMemo(
-    () => allSlashCommands.filter((command) => (
-      commandMatches(command, activeSlashToken?.query ?? '')
-    )),
-    [allSlashCommands, activeSlashToken?.query],
-  )
-  const visibleProjectOptions = useMemo(() => {
-    const query = projectSearchQuery.trim().toLowerCase()
-    return [...projectOptions]
-      .sort((a, b) => projectUpdatedAt(b) - projectUpdatedAt(a))
-      .filter((project) => {
-        if (!query) return true
-        const rootPath = project.root_path ?? project.rootPath ?? ''
-        return project.name.toLowerCase().includes(query) || rootPath.toLowerCase().includes(query)
-      })
-      .slice(0, 8)
-  }, [projectOptions, projectSearchQuery])
-
-  const completeActiveSlashToken = useCallback((command: SlashCommandDefinition) => {
-    const token = activeSlashToken
+  }, [suggestionsOpen, trigger, conversationId, externalAgentName, usesExternalRuntime])
+  const fileQuery = suggestionsOpen && activeToken?.trigger === '@' ? activeToken.query : null
+  const fileResult = useComposerFiles(fileQuery, conversationId, projectId)
+  const suggestions = useMemo(() => {
+    if (!suggestionsOpen) return []
+    if (trigger === '@') {
+      return (fileResult?.paths ?? []).map(path => ({
+        id: path, label: path, insert: formatComposerFileMention(path), description: '', argumentHint: '',
+      }))
+    }
+    const query = activeToken?.query ?? ''
+    const reservedActions = trigger === '$'
+      ? new Set(allSlashCommands.filter(command => command.kind === 'action').map(command => command.slash))
+      : null
+    return allSlashCommands.filter(command => {
+      if (reservedActions && (command.kind !== 'skill' || reservedActions.has(command.slash))) return false
+      return commandMatches(command, query)
+    }).map(command => ({
+      id: command.id,
+      label: trigger === '$' ? `$${command.slash.slice(1)}` : command.slash,
+      insert: command.slash,
+      description: command.description,
+      argumentHint: command.argumentHint,
+    }))
+  }, [suggestionsOpen, trigger, fileResult, activeToken?.query, allSlashCommands])
+  const completeSuggestion = useCallback((insert: string) => {
+    const token = activeToken
     const editor = editorRef.current
     if (!token || !editor) return
-    editor.replaceText(token.start, token.end, `${command.slash} `)
+    editor.replaceText(token.start, token.end, `${insert} `)
     editor.focus({ preventScroll: true })
-    setActiveSlashToken(null)
-    setSlashPanelOpen(false)
-  }, [activeSlashToken])
+    setActiveToken(null)
+    setSuggestionsOpen(false)
+  }, [activeToken])
 
-  const selectedSlashCommand = filteredSlashCommands[slashSelectedIndex]
-    ?? filteredSlashCommands[0]
+  const selectedSuggestion = suggestions[suggestionIndex]
+    ?? suggestions[0]
 
   const setScopedAttachmentError = useCallback((message: string, scope?: AttachmentOperationScope) => {
     if (!scope || (mountedRef.current && scope.key === draftScopeRef.current.key)) {
@@ -889,38 +749,45 @@ export const InputBar = memo(function InputBar({
   }, [])
 
   const addAttachments = useCallback(
-    (next: PendingAttachment[], options?: { imagesOnly?: boolean }, scope?: AttachmentOperationScope) => {
-      const addable = scope ? next.filter((attachment) => !scope.removedPaths.has(attachment.path)) : next
+    (next: PendingAttachment[], scope: AttachmentOperationScope, insertion?: AttachmentInsertion) => {
+      const addable = next.filter((attachment) => !scope.removedPaths.has(attachment.path))
       if (addable.length === 0 && next.length > 0) return
-      const filtered = options?.imagesOnly
-        ? addable.filter((attachment) => attachment.type === 'image')
-        : addable.filter((attachment) => attachment.name.trim() !== '')
+      const filtered = addable.filter((attachment) => attachment.name.trim() !== '')
       if (filtered.length === 0) {
-        setScopedAttachmentError(options?.imagesOnly ? t.chatDropImagesOnly : t.chatNoAddableFiles, scope)
+        setScopedAttachmentError(t.chatNoAddableFiles, scope)
         return
       }
 
-      const append = (prev: PendingAttachment[]) => {
+      const unique = (prev: readonly PendingAttachment[]) => {
         const existing = new Set(prev.map((attachment) => attachment.path))
-        const dedupedNext = filtered.filter((attachment) => {
+        return filtered.filter((attachment) => {
           if (existing.has(attachment.path)) return false
           existing.add(attachment.path)
           return true
         })
-        if (dedupedNext.length === 0) {
-          return { attachments: prev, error: t.chatAttachmentAdded }
-        }
-        return { attachments: [...prev, ...dedupedNext], error: '' }
       }
-      if (scope && (!mountedRef.current || scope.key !== draftScopeRef.current.key)) {
+      const append = (prev: ComposerAttachment[]) => {
+        const added = unique(prev)
+        return added.length ? { attachments: [...prev, ...added], attachmentError: '' }
+          : { attachments: prev, attachmentError: t.chatAttachmentAdded }
+      }
+      if (!mountedRef.current || scope.key !== draftScopeRef.current.key) {
         updateComposerDraft(scope.key, (draft) => {
-          const result = append(draft.attachments)
-          return { ...draft, attachments: result.attachments, attachmentError: result.error }
+          return { ...draft, ...append(draft.attachments) }
         })
       } else {
+        const editor = editorRef.current
+        const visible = editor?.attachments
+        if (insertion && visible) {
+          const added = unique(visible)
+          if (!added.length || insertion.insert(added)) {
+            setAttachmentError(added.length ? '' : t.chatAttachmentAdded)
+            return
+          }
+        }
         setAttachments((prev) => {
           const result = append(prev)
-          setAttachmentError(result.error)
+          setAttachmentError(result.attachmentError)
           return result.attachments
         })
         editorRef.current?.focus()
@@ -938,23 +805,21 @@ export const InputBar = memo(function InputBar({
 
   const setAgentPlanMode = useCallback(async (mode: AgentPlanMode) => {
     if (disabled || !onAgentPlanModeChange) return
-    setSlashPanelOpen(false)
+    setSuggestionsOpen(false)
     setToolPanelOpen(false)
-    closeProjectMenu()
     if (agentPlanMode !== mode) {
       await onAgentPlanModeChange(mode)
     }
     requestAnimationFrame(() => {
       editorRef.current?.focus({ preventScroll: true })
     })
-  }, [agentPlanMode, closeProjectMenu, disabled, onAgentPlanModeChange])
+  }, [agentPlanMode, disabled, onAgentPlanModeChange])
 
   // 模式胶囊选档：档位表由 Chat 决定（内置三档 / 本地 CLI 档位），这里只回传选中的 value。
   const pickMode = useCallback(async (value: string) => {
     if (disabled || !onModeChange) return
-    setSlashPanelOpen(false)
+    setSuggestionsOpen(false)
     setToolPanelOpen(false)
-    closeProjectMenu()
     closePresetMenu()
     if (value !== modeValue) {
       await onModeChange(value)
@@ -962,13 +827,12 @@ export const InputBar = memo(function InputBar({
     requestAnimationFrame(() => {
       editorRef.current?.focus({ preventScroll: true })
     })
-  }, [closePresetMenu, closeProjectMenu, disabled, modeValue, onModeChange])
+  }, [closePresetMenu, disabled, modeValue, onModeChange])
 
   const pickPreset = useCallback(async (value: string) => {
     if (disabled || presetLocked || !onPresetChange) return
-    setSlashPanelOpen(false)
+    setSuggestionsOpen(false)
     setToolPanelOpen(false)
-    closeProjectMenu()
     closePresetMenu()
     if (value !== presetValue) {
       await onPresetChange(value)
@@ -976,15 +840,14 @@ export const InputBar = memo(function InputBar({
     requestAnimationFrame(() => {
       editorRef.current?.focus({ preventScroll: true })
     })
-  }, [closePresetMenu, closeProjectMenu, disabled, onPresetChange, presetLocked, presetValue])
+  }, [closePresetMenu, disabled, onPresetChange, presetLocked, presetValue])
 
   const togglePresetMenu = useCallback(() => {
     if (disabled || !presetEntryEnabled) return
-    setSlashPanelOpen(false)
+    setSuggestionsOpen(false)
     setToolPanelOpen(false)
-    closeProjectMenu()
     setPresetMenuOpen((open) => !open)
-  }, [closeProjectMenu, disabled, presetEntryEnabled])
+  }, [disabled, presetEntryEnabled])
 
   // Shift+Tab 在胶囊当前那套档位里循环，跟看得见的控件保持一致。
   const cycleMode = useCallback(async () => {
@@ -997,9 +860,9 @@ export const InputBar = memo(function InputBar({
   const openAttachmentPicker = useCallback(async () => {
     if (composerLocked) return
     const scope = beginComposerAttachmentOperation(draftScopeRef.current.key)
+    const insertion = editorRef.current?.captureAttachmentInsertion()
     setToolPanelOpen(false)
-    closeProjectMenu()
-    setSlashPanelOpen(false)
+    setSuggestionsOpen(false)
     setScopedAttachmentError('', scope)
     try {
       const selected = await open({
@@ -1009,7 +872,8 @@ export const InputBar = memo(function InputBar({
       const paths = Array.isArray(selected) ? selected : selected ? [selected] : []
       if (paths.length === 0) return
 
-      addAttachments(await pendingFromPaths(paths), undefined, scope)
+      addAttachments(await pendingFromPaths(paths), scope, insertion)
+      if (mountedRef.current && scope.key === draftScopeRef.current.key) editorRef.current?.focus()
     } catch (err) {
       console.error('Failed to add chat attachment:', err)
       setScopedAttachmentError(
@@ -1017,22 +881,28 @@ export const InputBar = memo(function InputBar({
         scope,
       )
     } finally {
+      insertion?.release()
       scope.release()
     }
-  }, [addAttachments, closeProjectMenu, composerLocked, pendingFromPaths, setScopedAttachmentError, t])
+  }, [addAttachments, composerLocked, pendingFromPaths, setScopedAttachmentError, t])
 
   const executeSlashAction = async (command: SlashCommandDefinition, start: number, end: number) => {
     if (disabled) return
-    editorRef.current?.replaceText(start, end, '')
+    const editor = editorRef.current
+    editor?.replaceText(start, end, '')
     // A mode action may create a conversation and migrate/remount its composer
     // before React commits. Persist the consumed command before starting it.
-    updateComposerDraft(draftScopeRef.current.key, draft => ({ ...draft, input: `${input.slice(0, start)}${input.slice(end)}` }))
-    setSlashPanelOpen(false)
+    updateComposerDraft(draftScopeRef.current.key, draft => ({
+      ...draft,
+      input: `${input.slice(0, start)}${input.slice(end)}`,
+      attachments: editor?.attachments ?? draft.attachments,
+    }))
+    setSuggestionsOpen(false)
 
     switch (command.id) {
       case 'help':
         editorRef.current?.replaceText(start, start, '/')
-        syncSlashToken(editorRef.current?.value ?? '/', start + 1)
+        syncActiveToken(editorRef.current?.value ?? '/', start + 1)
         return
       case 'plan':
         await setAgentPlanMode(agentPlanActive ? 'act' : 'plan')
@@ -1064,7 +934,6 @@ export const InputBar = memo(function InputBar({
           onOpenTools()
         } else {
           setToolPanelOpen(true)
-          closeProjectMenu()
         }
         return
       case 'attach':
@@ -1090,8 +959,7 @@ export const InputBar = memo(function InputBar({
     setOptimizeMotion('idle')
     pendingOptimizeTextRef.current = null
     setToolPanelOpen(false)
-    closeProjectMenu()
-    setSlashPanelOpen(false)
+    setSuggestionsOpen(false)
   }
 
   const canUndoOptimize = Boolean(optimizeSnapshot && input === optimizeSnapshot.result)
@@ -1180,11 +1048,20 @@ export const InputBar = memo(function InputBar({
     const quotedBlock = quotes
       .map((q) => q.split('\n').map((line) => `> ${line}`).join('\n'))
       .join('\n\n')
+    // Keep native slash commands and their arguments verbatim.
+    const body = !quotedBlock && trimmed.startsWith('/')
+      ? trimmed
+      : textWithImageReferences(input, attachments, t.chatComposerImageReference).trim()
     const content = quotedBlock
-      ? (trimmed ? `${quotedBlock}\n\n${trimmed}` : quotedBlock)
-      : trimmed
+      ? (body ? `${quotedBlock}\n\n${body}` : quotedBlock)
+      : body
+    const files = attachments.map(attachment => {
+      const file = { ...attachment }
+      delete file.offset
+      return file
+    })
     if (disabled && onSendWhileRunning) {
-      onSendWhileRunning(content, attachments)
+      onSendWhileRunning(content, files)
       clearSentDraft(draftScopeRef.current.key)
     } else {
       const sendingScope = beginComposerDraftOperation(draftScopeRef.current.key)
@@ -1207,7 +1084,8 @@ export const InputBar = memo(function InputBar({
       }
       const restoreRejectedDraft = () => {
         if (!acceptedNotified || !clearedDraftKey) return
-        const typedAfterAccept = (editorRef.current?.value ?? '').trim().length > 0
+        const editor = editorRef.current
+        const typedAfterAccept = Boolean(editor?.value.trim() || editor?.attachments?.length)
         if (draftScopeRef.current.key !== clearedDraftKey || typedAfterAccept) return
         setComposerDraft(clearedDraftKey, sentSnapshot)
         setInput(sentSnapshot.input)
@@ -1215,7 +1093,7 @@ export const InputBar = memo(function InputBar({
         setAttachments(sentSnapshot.attachments)
       }
       try {
-        const accepted = await onSend(content, attachments, { onAccepted: notifyAccepted })
+        const accepted = await onSend(content, files, { onAccepted: notifyAccepted })
         if (accepted === false) {
           restoreRejectedDraft()
           return
@@ -1242,40 +1120,40 @@ export const InputBar = memo(function InputBar({
       return
     }
 
-    if (slashPanelOpen) {
+    if (suggestionsOpen) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
-        if (filteredSlashCommands.length > 0) {
-          setSlashSelectedIndex((index) => (index + 1) % filteredSlashCommands.length)
+        if (suggestions.length > 0) {
+          setSuggestionIndex((index) => (index + 1) % suggestions.length)
         }
         return
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault()
-        if (filteredSlashCommands.length > 0) {
-          setSlashSelectedIndex((index) => (
-            index - 1 + filteredSlashCommands.length
-          ) % filteredSlashCommands.length)
+        if (suggestions.length > 0) {
+          setSuggestionIndex((index) => (
+            index - 1 + suggestions.length
+          ) % suggestions.length)
         }
         return
       }
-      if (e.key === 'Tab') {
+      if (e.key === 'Tab' && (selectedSuggestion || trigger === '/')) {
         e.preventDefault()
-        if (selectedSlashCommand) {
-          completeActiveSlashToken(selectedSlashCommand)
+        if (selectedSuggestion) {
+          completeSuggestion(selectedSuggestion.insert)
         }
         return
       }
-      if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || trigger === '/' || (trigger === '@' && !fileResult))) {
         e.preventDefault()
-        if (selectedSlashCommand) {
-          completeActiveSlashToken(selectedSlashCommand)
+        if (selectedSuggestion) {
+          completeSuggestion(selectedSuggestion.insert)
         }
         return
       }
       if (e.key === 'Escape') {
         e.preventDefault()
-        setSlashPanelOpen(false)
+        setSuggestionsOpen(false)
         return
       }
     }
@@ -1288,10 +1166,7 @@ export const InputBar = memo(function InputBar({
       const el = editorRef.current
       if (!el) return
       const up = e.key === 'ArrowUp'
-      // 多行文本只在首尾切换历史，保留正文中的光标移动与选区操作。
-      const atBoundary = !input.includes('\n') ||
-        (up ? el.selectionStart === 0 : el.selectionEnd === input.length)
-      if (el.selectionStart === el.selectionEnd && atBoundary) {
+      if (el.atVerticalBoundary(up ? 'up' : 'down')) {
         if (!historyRef.current && up) {
           if (onLoadInputHistory) {
             e.preventDefault()
@@ -1311,7 +1186,7 @@ export const InputBar = memo(function InputBar({
               const next = entries[entries.length - 1]
               historyCaretRef.current = next.length
               setInput(next)
-              setSlashPanelOpen(false)
+              setSuggestionsOpen(false)
             }).finally(() => { if (historyReadRef.current === request) historyReadRef.current = null })
             return
           }
@@ -1330,7 +1205,7 @@ export const InputBar = memo(function InputBar({
             el.setSelectionRange(caret, caret)
             historyCaretRef.current = null
           }
-          setSlashPanelOpen(false)
+          setSuggestionsOpen(false)
           if (history.index === history.entries.length) historyRef.current = null
           return
         }
@@ -1338,10 +1213,9 @@ export const InputBar = memo(function InputBar({
     }
 
     // 输入栏的弹层开着时，Esc 只关弹层，不继续落到下面的「停止生成」。
-    if (e.key === 'Escape' && (toolPanelOpen || projectMenuOpen || presetMenuOpen)) {
+    if (e.key === 'Escape' && (toolPanelOpen || presetMenuOpen)) {
       e.preventDefault()
       setToolPanelOpen(false)
-      closeProjectMenu()
       closePresetMenu()
       return
     }
@@ -1364,18 +1238,23 @@ export const InputBar = memo(function InputBar({
     void handleSend()
   }
 
-  const handleInput = (nextValue: string, cursor: number) => {
+  const handleInput = (nextValue: string, cursor: number, nextAttachments: ComposerAttachment[]) => {
     historyRef.current = null
     historyReadRef.current = null
     setInput(nextValue)
+    const retained = new Set(nextAttachments.map(attachment => attachment.id))
+    for (const attachment of attachments) {
+      if (!retained.has(attachment.id)) invalidateComposerAttachmentPath(draftScopeRef.current.key, attachment.path)
+    }
+    if (attachments.length || nextAttachments.length) setAttachments(nextAttachments)
     setCommandError('')
     setCommandStatus('')
-    syncSlashToken(nextValue, cursor)
+    syncActiveToken(nextValue, cursor)
   }
 
   const handleSelect = () => {
     const el = editorRef.current
-    if (el) syncSlashToken(el.value, el.selectionStart)
+    if (el) syncActiveToken(el.value, el.selectionStart)
   }
 
   const handlePaste = async (
@@ -1383,8 +1262,12 @@ export const InputBar = memo(function InputBar({
     menuTarget?: ComposerPasteTarget,
     knownNativePaths?: string[],
     operationScope?: AttachmentOperationScope,
+    insertion = editorRef.current?.captureAttachmentInsertion({ replaceSelection: true }),
   ) => {
-    if (composerLocked || optimizeBusy || (!isTauriRuntime() && !menuTarget)) return
+    if (composerLocked || optimizeBusy || (!isTauriRuntime() && !menuTarget)) {
+      insertion?.release()
+      return
+    }
 
     const scope = operationScope ?? beginComposerAttachmentOperation(draftScopeRef.current.key)
     try {
@@ -1400,9 +1283,8 @@ export const InputBar = memo(function InputBar({
       // （转虚拟附件，阻止正文插入）。必须在任何 await 之前调用 preventDefault——
       // 事件处理是 async 的，等读取完系统文件路径再调，浏览器默认粘贴早已把文本
       // 插入输入框（事后清空又会误删用户已写内容）。
-      if (attachableClipboardFiles.length > 0 || clipText.length > PASTE_TEXT_ATTACHMENT_THRESHOLD) {
-        e.preventDefault()
-      }
+      const preventTextPaste = attachableClipboardFiles.length > 0 || clipText.length > PASTE_TEXT_ATTACHMENT_THRESHOLD
+      if (preventTextPaste) e.preventDefault()
 
       const nativePaths: string[] = knownNativePaths ?? []
       try {
@@ -1432,24 +1314,22 @@ export const InputBar = memo(function InputBar({
               path: `memory://${crypto.randomUUID()}`,
               content: clipText,
             },
-          ], undefined, scope)
+          ], scope, insertion)
         } else if (clipText) menuTarget?.insertText(clipText)
         return
       }
 
-      if (hasNativeFiles && textarea && !menuTarget) {
-        // 等浏览器默认粘贴与 React onChange 完成后，只在内容完全等于“插入了文件名”时撤销。
-        window.setTimeout(() => {
-          if (draftScopeRef.current.key !== scope.key) return
+      if (hasNativeFiles && textarea && !menuTarget && !preventTextPaste) {
+        // The native clipboard result arrives after the editor handles the browser paste.
+        if (draftScopeRef.current.key === scope.key) {
           undoAccidentalFilenamePaste(
             textarea,
             valueBeforePaste,
             clipText,
             selectionStart,
             selectionEnd,
-            setInput,
           )
-        }, 0)
+        }
       }
 
       setScopedAttachmentError('', scope)
@@ -1481,6 +1361,7 @@ export const InputBar = memo(function InputBar({
               type: 'image',
               name: result.name,
               path: result.path,
+              sizeBytes: file.size,
             })
             continue
           }
@@ -1506,7 +1387,7 @@ export const InputBar = memo(function InputBar({
           return
         }
 
-        addAttachments(pastedAttachments, undefined, scope)
+        addAttachments(pastedAttachments, scope, insertion)
       } catch (err) {
         console.error('Failed to paste chat attachment:', err)
         setScopedAttachmentError(
@@ -1515,6 +1396,7 @@ export const InputBar = memo(function InputBar({
         )
       }
     } finally {
+      insertion?.release()
       scope.release()
     }
   }
@@ -1524,6 +1406,7 @@ export const InputBar = memo(function InputBar({
     onError: setAttachmentError,
     onPaste: async (target) => {
       const scope = beginComposerAttachmentOperation(draftScopeRef.current.key)
+      const insertion = editorRef.current?.captureAttachmentInsertion({ replaceSelection: true })
       try {
         // 桌面端全部走系统剪贴板；WebView 的 read/readText 会弹出网站权限请求。
         let nativePaths: string[] = []
@@ -1542,7 +1425,7 @@ export const InputBar = memo(function InputBar({
               clipboard.items.add(new File([bytes], 'pasted-image.png', { type: 'image/png' }))
             }
           }
-          await handlePaste({ clipboardData: clipboard, preventDefault: () => {} }, target, nativePaths, scope)
+          await handlePaste({ clipboardData: clipboard, preventDefault: () => {} }, target, nativePaths, scope, insertion)
           return
         }
         if (!nativePaths.length) {
@@ -1563,11 +1446,12 @@ export const InputBar = memo(function InputBar({
             throw new Error('Clipboard is unavailable')
           }
         }
-        await handlePaste({ clipboardData: clipboard, preventDefault: () => {} }, target, nativePaths, scope)
+        await handlePaste({ clipboardData: clipboard, preventDefault: () => {} }, target, nativePaths, scope, insertion)
       } catch (err) {
         console.error('Failed to read clipboard:', err)
         setScopedAttachmentError('无法读取剪贴板，请重试或使用 Ctrl+V。', scope)
       } finally {
+        insertion?.release()
         scope.release()
       }
     },
@@ -1583,7 +1467,7 @@ export const InputBar = memo(function InputBar({
   }
 
   useEffect(() => {
-    if (!autoFocus || disabled) return
+    if (!autoFocus || (disabled && !draftOnly)) return
     requestAnimationFrame(() => {
       if (shouldComposerAutoFocus(document.activeElement)) {
         const el = editorRef.current
@@ -1592,7 +1476,7 @@ export const InputBar = memo(function InputBar({
         if (el) el.selectionStart = el.selectionEnd = el.value.length
       }
     })
-  }, [autoFocus, disabled])
+  }, [autoFocus, disabled, draftOnly])
 
   useEffect(() => {
     if (!autoFocus || !isTauriRuntime()) return
@@ -1602,7 +1486,7 @@ export const InputBar = memo(function InputBar({
     getCurrentWindow().onFocusChanged(({ payload: focused }) => {
       if (!focused || cancelled) return
       requestAnimationFrame(() => {
-        if (!cancelled && !disabled && shouldComposerAutoFocus(document.activeElement)) {
+        if (!cancelled && (!disabled || draftOnly) && shouldComposerAutoFocus(document.activeElement)) {
           editorRef.current?.focus({ preventScroll: true })
         }
       })
@@ -1620,28 +1504,27 @@ export const InputBar = memo(function InputBar({
       cancelled = true
       unlisten?.()
     }
-  }, [autoFocus, disabled])
+  }, [autoFocus, disabled, draftOnly])
 
   usePopoverMenu(toolPanelOpen, () => setToolPanelOpen(false), toolPanelRef)
-  usePopoverMenu(projectMenuOpen, closeProjectMenu, projectMenuRef)
   // 预设菜单由编辑器持有焦点时打开（按钮不抢焦点），只接 Esc 关闭，不把焦点移进菜单。
   usePopoverMenu(presetMenuOpen, closePresetMenu)
 
   useEffect(() => {
-    if (!slashPanelOpen) return
+    if (!suggestionsOpen) return
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target
       if (!(target instanceof Element)) return
       if (target.closest('[data-chat-slash-panel="true"]')) return
       if (target.closest('[data-chat-composer="true"]')) return
-      setSlashPanelOpen(false)
+      setSuggestionsOpen(false)
     }
     window.addEventListener('pointerdown', handlePointerDown)
     return () => window.removeEventListener('pointerdown', handlePointerDown)
-  }, [slashPanelOpen])
+  }, [suggestionsOpen])
 
   useLayoutEffect(() => {
-    if (!slashPanelOpen) return
+    if (!suggestionsOpen) return
 
     const updateSlashPanelLeft = () => {
       const inner = innerRef.current
@@ -1668,23 +1551,22 @@ export const InputBar = memo(function InputBar({
       window.removeEventListener('resize', updateSlashPanelLeft)
       resizeObserver?.disconnect()
     }
-  }, [slashPanelOpen])
+  }, [suggestionsOpen])
 
   useEffect(() => {
     if (!disabled) return
     setToolPanelOpen(false)
-    closeProjectMenu()
-    setSlashPanelOpen(false)
-  }, [closeProjectMenu, disabled])
+    setSuggestionsOpen(false)
+  }, [disabled])
 
   useEffect(() => {
-    setSlashSelectedIndex(0)
-  }, [activeSlashToken?.query])
+    setSuggestionIndex(0)
+  }, [trigger, activeToken?.query])
 
   useEffect(() => {
-    if (slashSelectedIndex < filteredSlashCommands.length) return
-    setSlashSelectedIndex(Math.max(filteredSlashCommands.length - 1, 0))
-  }, [filteredSlashCommands.length, slashSelectedIndex])
+    if (suggestionIndex < suggestions.length) return
+    setSuggestionIndex(Math.max(suggestions.length - 1, 0))
+  }, [suggestions.length, suggestionIndex])
 
   useEffect(() => {
     if (!isTauriRuntime()) return
@@ -1709,7 +1591,7 @@ export const InputBar = memo(function InputBar({
         setDragActive(false)
         const scope = beginComposerAttachmentOperation(draftScopeRef.current.key)
         void pendingFromPaths(event.payload.paths)
-          .then((attachments) => addAttachments(attachments, undefined, scope))
+          .then((attachments) => addAttachments(attachments, scope))
           .finally(() => { scope.release() })
       }
     }).then((handler) => {
@@ -1730,7 +1612,7 @@ export const InputBar = memo(function InputBar({
   }, [addAttachments, composerLocked, pendingFromPaths])
 
   const canSend = (Boolean(input.trim()) || attachments.length > 0)
-    && !slashPanelOpen
+    && !suggestionsOpen
     && (!disabled || runningInputMode)
     && !sendDisabledReason
     && !sendPending
@@ -1738,7 +1620,6 @@ export const InputBar = memo(function InputBar({
   // 发送键 —— 就是原本那个键、原本的样子，按下去直接发送补充消息。这一刻停止走 Esc（见
   // handleKeyDown）或清空输入框让停止键回来；否则用户在生成中打完字会发现没有键可按。
   const stopOwnsSendSlot = Boolean(cancelVisible && onCancel) && !(runningInputMode && canSend)
-  const cliAgentLabel = externalCliAgentLabel(externalAgentName)
 
   const wrapperClass =
     layout === 'inline'
@@ -1750,110 +1631,15 @@ export const InputBar = memo(function InputBar({
     ? 'top-full mt-1'
     : 'bottom-full mb-1'
   const slashPanelOrigin = layout === 'inline' ? 'top left' : 'bottom left'
-  const projectPanelPlacementClass = layout === 'inline'
+  const menuPlacementClass = layout === 'inline'
     ? 'top-full mt-1.5'
     : 'bottom-full mb-1.5'
-  const projectPanelOrigin = layout === 'inline' ? 'top left' : 'bottom left'
   // 模式菜单移到发送键旁、右对齐：原点跟随展开方向用右侧
   const modePanelOrigin = layout === 'inline' ? 'top right' : 'bottom right'
   const externalMcpTools = enabledTools.filter(isExternalMcpTool)
   const showMcpSection = externalMcpTools.length > 0 || Boolean(toolsDisabledReason)
   const mcpStatusLine = toolsDisabledReason
     || (externalMcpTools.length > 0 ? `MCP ${externalMcpTools.length}` : '')
-
-  // 项目菜单内容：贴按钮紧凑宽度，状态条 / 工具栏入口共用同一 body。
-  const projectMenuBody = (
-    <>
-      <div className="flex h-7 items-center gap-1.5 rounded-md px-2 text-neutral-500">
-        <Search size={14} strokeWidth={1.8} className="shrink-0" />
-        <input
-          value={projectSearchQuery}
-          onChange={(event) => setProjectSearchQuery(event.target.value)}
-          placeholder={t.chatSearchProjects}
-          className="min-w-0 flex-1 border-0 bg-transparent text-[12px] font-semibold text-neutral-800 outline-none placeholder:text-neutral-400 dark:placeholder:text-neutral-500"
-        />
-      </div>
-
-      <div className="chat-popover-scroll mt-0.5 max-h-48 overflow-y-auto">
-        {projectOptionsLoading ? (
-          <div className="px-2 py-2.5 text-[12px] text-neutral-400 dark:text-neutral-500">
-            {t.chatLoadingProjects}
-          </div>
-        ) : projectOptionsError ? (
-          <div className="px-2 py-2 text-[12px] text-danger">
-            {projectOptionsError}
-          </div>
-        ) : visibleProjectOptions.length > 0 ? (
-          <div className="py-1">
-            {visibleProjectOptions.map((project) => {
-              const active = selectedProject?.id === project.id
-              const pathLabel = projectPathLabel(project)
-              return (
-                <button
-                  key={project.id}
-                  type="button"
-                  onClick={() => void selectProject(project)}
-                  className={`flex min-h-[34px] w-full min-w-0 items-center gap-1.5 rounded-md px-2 text-left transition-colors ${
-                    active
-                      ? 'bg-neutral-100 text-neutral-950'
-                      : 'text-neutral-800 hover:bg-neutral-100'
-                  }`}
-                >
-                  <Folder size={14} className="shrink-0 text-neutral-500" />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[12px] font-semibold">{project.name}</span>
-                    {pathLabel && (
-                      <span className="block truncate text-[10px] font-medium text-neutral-400 dark:text-neutral-500">
-                        {pathLabel}
-                      </span>
-                    )}
-                  </span>
-                  {active && <Check size={13} strokeWidth={2} className="shrink-0 text-neutral-500" />}
-                </button>
-              )
-            })}
-          </div>
-        ) : (
-          <div className="px-2 py-2.5 text-[12px] leading-5 text-neutral-400 dark:text-neutral-500">
-            {projectSearchQuery.trim() ? t.chatNoMatchingProjects : t.chatNoRecentProjects}
-          </div>
-        )}
-      </div>
-
-      <div className="mt-0.5 border-t border-neutral-200/80 pt-0.5">
-        {selectedProject && (
-          <button
-            type="button"
-            onClick={() => void selectProject(null)}
-            className="flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-800"
-          >
-            <Folder size={14} className="shrink-0" />
-            <span className="min-w-0 flex-1 truncate">{t.chatLeaveProject}</span>
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={() => void createBlankProject()}
-          disabled={projectCreating}
-          className="flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold text-neutral-800 transition-colors hover:bg-neutral-100 disabled:cursor-default disabled:opacity-50"
-        >
-          <Plus size={14} strokeWidth={1.8} className="shrink-0 text-neutral-600" />
-          <span className="min-w-0 flex-1 truncate">
-            {projectCreating ? t.chatAddingProject : t.chatNewBlankProject}
-          </span>
-        </button>
-        <button
-          type="button"
-          onClick={() => void createProjectFromFolder()}
-          disabled={projectCreating}
-          className="flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold text-neutral-800 transition-colors hover:bg-neutral-100 disabled:cursor-default disabled:opacity-50"
-        >
-          <Folder size={14} className="shrink-0 text-neutral-600" />
-          <span className="min-w-0 flex-1 truncate">{t.chatUseExistingFolder}</span>
-        </button>
-      </div>
-    </>
-  )
 
   return (
     <div className={wrapperClass}>
@@ -1863,8 +1649,8 @@ export const InputBar = memo(function InputBar({
             <div className="fixed inset-0 z-30" onClick={() => setToolPanelOpen(false)} aria-hidden />
             <div
               ref={toolPanelRef}
-              className={`chat-motion-popover absolute inset-x-0 z-40 overflow-hidden kv-menu ${projectPanelPlacementClass}`}
-              style={{ ['--chat-popover-origin' as string]: projectPanelOrigin }}
+              className={`chat-motion-popover absolute inset-x-0 z-40 overflow-hidden kv-menu ${menuPlacementClass}`}
+              style={{ ['--chat-popover-origin' as string]: slashPanelOrigin }}
               data-tauri-drag-region="false"
             >
               <div className="space-y-1.5 px-3 py-2">
@@ -1912,7 +1698,7 @@ export const InputBar = memo(function InputBar({
             </div>
           </>
         )}
-        {slashPanelOpen && (
+        {suggestionsOpen && (
           <div
             className={`chat-motion-popover absolute z-40 overflow-hidden kv-menu font-sans ${slashPanelPlacementClass}`}
             style={{
@@ -1925,18 +1711,18 @@ export const InputBar = memo(function InputBar({
             data-tauri-drag-region="false"
           >
             <div role="listbox" className="chat-popover-scroll max-h-[min(184px,34vh)] overflow-y-auto">
-              {filteredSlashCommands.length > 0 ? (
-                filteredSlashCommands.map((command, index) => {
-                  const selected = index === slashSelectedIndex
+              {suggestions.length > 0 ? (
+                suggestions.map((item, index) => {
+                  const selected = index === suggestionIndex
                   return (
                     <button
-                      key={command.id}
+                      key={item.id}
                       type="button"
                       role="option"
                       aria-selected={selected}
-                      onMouseEnter={() => setSlashSelectedIndex(index)}
+                      onMouseEnter={() => setSuggestionIndex(index)}
                       onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => completeActiveSlashToken(command)}
+                      onClick={() => completeSuggestion(item.insert)}
                       className={`flex h-[26px] w-full min-w-0 items-center gap-1.5 rounded-md px-2 text-left transition-colors ${
                         selected
                           ? 'bg-neutral-100 text-neutral-900'
@@ -1944,14 +1730,14 @@ export const InputBar = memo(function InputBar({
                       }`}
                     >
                       <span className="min-w-0 flex-1 truncate text-[12px] leading-[18px]">
-                        <span className="font-medium">{command.slash}</span>
-                        {command.argumentHint && (
+                        <span className="font-medium">{item.label}</span>
+                        {item.argumentHint && (
                           <span className="ml-1 text-[11px] font-normal text-neutral-400 dark:text-neutral-500">
-                            {command.argumentHint}
+                            {item.argumentHint}
                           </span>
                         )}
                         <span className="ml-1.5 text-[11px] font-normal text-neutral-400 dark:text-neutral-500">
-                          {command.description}
+                          {item.description}
                         </span>
                       </span>
                     </button>
@@ -1959,7 +1745,9 @@ export const InputBar = memo(function InputBar({
                 })
               ) : (
                 <div className="flex h-[26px] items-center px-2 text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
-                  {usesExternalRuntime
+                  {trigger === '@' ? (fileResult ? fileResult.error || t.dockSearchEmpty : t.dockLoading)
+                    : trigger === '$' && !externalCliSlashLoading ? t.chatNoMatchingSkill
+                    : usesExternalRuntime
                     ? (externalCliSlashLoading
                       ? t.chatLoadingCliCommands
                       : externalCliSlashHint ?? t.chatNoMatchingCliCommand)
@@ -1969,8 +1757,8 @@ export const InputBar = memo(function InputBar({
             </div>
           </div>
         )}
-        {/* 状态条：项目/集及按需显示的任务和改动。 */}
-        {(statusBarVisible || todoBarVisible || goalSlot) && (
+        {/* 状态条：集、目标及任务。 */}
+        {(statusBarVisible || todoBarVisible || goalSlot || backgroundTaskSlot) && (
           <div className="chat-composer-status" data-tauri-drag-region="false">
             {statusBarVisible && (
               <div className="chat-composer-environment">
@@ -1995,6 +1783,7 @@ export const InputBar = memo(function InputBar({
             {!goalSlot && todoBarVisible && (
               <AgentTodoIndicator todoState={agentTodoState} placement="status" />
             )}
+            {backgroundTaskSlot}
           </div>
         )}
 
@@ -2006,7 +1795,7 @@ export const InputBar = memo(function InputBar({
               : agentPlanActive
                 ? 'border-emerald-500 shadow-[0_1px_2px_rgba(0,0,0,0.04),0_4px_10px_-4px_rgba(0,0,0,0.06),0_12px_32px_-14px_rgba(0,0,0,0.14)] focus-within:border-emerald-500 focus-within:shadow-[0_1px_3px_rgba(0,0,0,0.05),0_6px_14px_-6px_rgba(0,0,0,0.07),0_18px_44px_-16px_rgba(16,185,129,0.22)] dark:border-emerald-400 dark:shadow-none dark:focus-within:border-emerald-400'
                 : appearance === 'embedded'
-                  ? 'border-[var(--theme-surface-border)] shadow-none focus-within:border-[var(--accent)]'
+                  ? 'border-[var(--theme-surface-border)] shadow-none focus-within:border-[var(--kv-focus-border)]'
                   : 'border-black/[0.08] shadow-[0_1px_2px_rgba(0,0,0,0.05)] dark:border-white/[0.06] dark:shadow-none'
           }`}
         >
@@ -2022,6 +1811,7 @@ export const InputBar = memo(function InputBar({
                 variant="composer"
                 onRemove={composerLocked ? undefined : removeAttachment}
                 onEditAttachment={setEditingAttachment}
+                onImageThumbnail={onImageThumbnail}
               />
             </div>
           )}
@@ -2068,6 +1858,8 @@ export const InputBar = memo(function InputBar({
                 value={input}
                 scopeKey={draftKeyValue}
                 commands={allSlashCommands}
+                attachments={attachments}
+                imageThumbnails={imageThumbnails}
                 readOnly={sendPending || optimizeBusy}
                 busy={sendPending || optimizeBusy}
                 onChange={handleInput}
@@ -2078,9 +1870,7 @@ export const InputBar = memo(function InputBar({
                 onAnimationEnd={(event) => {
                   if (event.animationName === 'chat-composer-optimize-in') setOptimizeMotion('idle')
                 }}
-                placeholder={usesExternalRuntime
-                  ? t.chatCliCommandPlaceholder.replace('{agent}', cliAgentLabel)
-                  : t.chatComposerPlaceholder}
+                placeholder={usesChatRuntime ? t.chatComposerChatPlaceholder : t.chatComposerPlaceholder}
                 className={`${optimizing ? 'is-optimizing' : ''} ${optimizeMotion === 'out' ? 'is-optimize-out' : ''} ${optimizeMotion === 'in' ? 'is-optimize-reveal' : ''}`}
               />
               {composerContextMenu.menu}
@@ -2099,9 +1889,8 @@ export const InputBar = memo(function InputBar({
               disabled={disabled}
               layout={layout}
               onBeforeOpen={() => {
-                setSlashPanelOpen(false)
+                setSuggestionsOpen(false)
                 setToolPanelOpen(false)
-                closeProjectMenu()
                 closePresetMenu()
               }}
               sourcesPanel={
@@ -2130,46 +1919,6 @@ export const InputBar = memo(function InputBar({
                 disabled={disabled}
                 layout={layout}
               />
-            )}
-            {/* 项目入口：未选项目时进入项目；已选时切换或退出（项目名与 Git 在标题栏工作区面板）。 */}
-            {projectEntryEnabled && (
-              <div className="relative shrink-0">
-                <IconButton
-                  size="sm"
-                  shape="circle"
-                  label={effectiveProject ? t.chatProjectChip.replace('{name}', effectiveProject.name) : t.chatEnterProject}
-                  onClick={toggleProjectMenu}
-                  disabled={disabled}
-                  aria-expanded={projectMenuOpen}
-                  aria-haspopup="menu"
-                  className={`shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-300/60 disabled:opacity-50 dark:focus-visible:ring-neutral-600 ${
-                    projectMenuOpen
-                      ? 'bg-neutral-200 text-neutral-700'
-                      : ''
-                  }`}
-                >
-                  {effectiveProject
-                    ? <Folder size={18} />
-                    : <FolderPlus size={18} strokeWidth={1.75} />}
-                </IconButton>
-                {projectMenuOpen && (
-                  <>
-                    <div
-                      className="fixed inset-0 z-30"
-                      onClick={closeProjectMenu}
-                      aria-hidden
-                    />
-                    <div
-                      ref={projectMenuRef}
-                      className={`chat-motion-popover absolute left-0 z-50 w-[min(260px,calc(100vw-24px))] overflow-visible kv-menu ${projectPanelPlacementClass}`}
-                      style={{ ['--chat-popover-origin' as string]: projectPanelOrigin }}
-                      data-tauri-drag-region="false"
-                    >
-                      {projectMenuBody}
-                    </div>
-                  </>
-                )}
-              </div>
             )}
             {!usesExternalRuntime && onChangeReplyModels && (
               <div className="min-w-0 shrink" data-tauri-drag-region="false">
@@ -2209,7 +1958,6 @@ export const InputBar = memo(function InputBar({
             </IconButton>
             </div>
             <div className="chat-composer-tool-actions ml-auto flex items-center justify-end gap-2">
-            {usageSlot}
             {presetEntryEnabled && activePresetOption && (
               <div className="relative min-w-0 max-w-full shrink-0 self-center">
                 <button
@@ -2239,7 +1987,7 @@ export const InputBar = memo(function InputBar({
                   <>
                     <div className="fixed inset-0 z-30" onClick={closePresetMenu} aria-hidden />
                     <div
-                      className={`chat-motion-popover absolute right-0 z-40 w-[min(236px,calc(100vw-32px))] overflow-visible kv-menu ${projectPanelPlacementClass}`}
+                      className={`chat-motion-popover absolute right-0 z-40 w-[min(236px,calc(100vw-32px))] overflow-visible kv-menu ${menuPlacementClass}`}
                       style={{ ['--chat-popover-origin' as string]: modePanelOrigin }}
                       data-tauri-drag-region="false"
                       role="menu"

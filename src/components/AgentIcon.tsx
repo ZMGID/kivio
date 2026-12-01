@@ -1,6 +1,8 @@
 import type { CSSProperties } from 'react'
 import Antigravity from '@lobehub/icons/es/Antigravity/components/Color'
+import './agentIcon.css'
 
+// codex.svg 是 Codex 自己的品牌图标（渐变云朵 + >_），不是 OpenAI 标志；自带颜色，不走单色蒙版。
 const ICON_EXT: Record<string, 'svg'> = {
   claude: 'svg',
   codex: 'svg',
@@ -13,7 +15,7 @@ const ICON_EXT: Record<string, 'svg'> = {
   dsh: 'svg',
 }
 
-const MONO_ICONS = new Set(['codex', 'opencode', 'hermes', 'grok'])
+const MONO_ICONS = new Set(['opencode', 'hermes', 'grok'])
 
 interface AgentIconProps {
   id: string
@@ -22,10 +24,13 @@ interface AgentIconProps {
 }
 
 export function AgentIcon({ id, size = 20, className }: AgentIconProps) {
+  const cls = ['agent-icon', className].filter(Boolean).join(' ')
+  if (id === 'kivio') {
+    return <img src="/logo-mark.png" alt="" className={`${cls} dark:invert`} width={size} height={size} draggable={false} />
+  }
   if (id === 'antigravity') {
     return <Antigravity size={size} className={className} aria-hidden="true" />
   }
-  const cls = ['agent-icon', className].filter(Boolean).join(' ')
   const ext = ICON_EXT[id]
   if (ext === 'svg' && MONO_ICONS.has(id)) {
     const src = `/agent-icons/${id}.svg`
@@ -37,7 +42,7 @@ export function AgentIcon({ id, size = 20, className }: AgentIconProps) {
     }
     return (
       <span
-        className={`${cls} agent-icon-mono bg-neutral-800 dark:bg-neutral-200`}
+        className={`${cls} agent-icon-mono bg-foreground`}
         style={style}
         aria-hidden="true"
       />

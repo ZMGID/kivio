@@ -59,43 +59,23 @@ pub struct ProviderConnectionInput {
     /// **正在编辑**的这份，否则「测试通过、聊天 403」，用户完全查不出原因。
     #[serde(default)]
     pub request: Option<crate::settings::ProviderRequestConfig>,
-    /// 用户点选的当前 Key 下标。测试连接只用这一条，不遍历整池。
     #[serde(default)]
-    pub active_key_index: Option<usize>,
+    pub disabled_key_indices: Vec<usize>,
 }
 
 impl ProviderConnectionInput {
-    /// 整理出非空 key 列表：优先 api_keys，回退到 api_key。
-    pub fn merged_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self
-            .api_keys
-            .iter()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            .collect();
+    fn request_keys(&self) -> Result<Vec<String>, String> {
+        let keys = settings::enabled_request_keys(&self.api_keys, &self.disabled_key_indices)?;
         if keys.is_empty() {
-            if let Some(legacy) = self.api_key.as_deref() {
-                let trimmed = legacy.trim().to_string();
-                if !trimmed.is_empty() {
-                    keys.push(trimmed);
-                }
-            }
+            return Ok(self
+                .api_key
+                .iter()
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty())
+                .collect());
         }
-        keys
+        Ok(keys)
     }
-}
-
-/// 按用户点选的下标取一条非空 Key；该槽为空则退回池里第一条非空。
-pub fn pick_key_at(keys: &[String], idx: usize) -> Option<String> {
-    if keys.is_empty() {
-        return None;
-    }
-    let clamped = idx.min(keys.len() - 1);
-    let at = keys[clamped].trim();
-    if !at.is_empty() {
-        return Some(keys[clamped].clone());
-    }
-    keys.iter().find(|k| !k.trim().is_empty()).cloned()
 }
 
 /// 解析供应商的凭据信息（base_url + 多 key 列表）
@@ -113,14 +93,14 @@ pub fn resolve_provider_credentials(
             .unwrap_or(true);
 
         if id_matches {
-            return Ok((input.base_url.clone(), input.merged_keys()));
+            return Ok((input.base_url.clone(), input.request_keys()?));
         }
     }
 
     let provider = settings
         .get_provider(provider_id)
         .ok_or_else(|| "Provider not found".to_string())?;
-    Ok((provider.base_url.clone(), provider.api_keys.clone()))
+    Ok((provider.base_url.clone(), provider.request_keys()?))
 }
 
 /// 普通非流式 API 请求的总超时。
@@ -190,32 +170,41 @@ pub fn attach_json_body(
 /// 连接池加保活 + 缩短空闲淘汰：长时间运行后不再复用被对端静默关闭的陈旧连接
 /// （见任务 07-24-http-connection-pool-diagnosis）。
 pub fn build_http_client() -> Client {
-    build_client(false)
+    build_client(crate::network_proxy::client_builder()).unwrap_or_else(|err| {
+        eprintln!("Failed to build HTTP client: {err}");
+        Client::new()
+    })
 }
 
-/// 直连客户端：同样的连接池调优，但忽略系统/环境代理。供关掉「跟随系统代理」的供应商使用。
-pub fn build_direct_http_client() -> Client {
-    build_client(true)
+/// 跟随全局代理设置自动重建的共享客户端（代理变更后下一次取用时重建）。
+pub fn shared_http_client() -> crate::network_proxy::SharedHttp {
+    crate::network_proxy::SharedHttp::live(build_http_client)
 }
 
-fn build_client(no_proxy: bool) -> Client {
-    let builder = Client::builder()
+/// 回环专用客户端：同样的连接池调优，但不走任何代理。仅用于只访问本机的请求。
+pub fn build_loopback_http_client() -> Client {
+    build_client(Client::builder().no_proxy()).expect("Direct TLS client initialization")
+}
+
+pub(crate) fn direct_http_client() -> Client {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            build_client(Client::builder().no_proxy()).expect("Direct TLS client initialization")
+        })
+        .clone()
+}
+
+fn build_client(builder: reqwest::ClientBuilder) -> Result<Client, reqwest::Error> {
+    builder
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .read_timeout(HTTP_READ_IDLE_TIMEOUT)
         .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
         .tcp_keepalive(HTTP_TCP_KEEPALIVE)
         .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
         .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
-        .http2_keep_alive_while_idle(true);
-    let builder = if no_proxy {
-        builder.no_proxy()
-    } else {
-        builder
-    };
-    builder.build().unwrap_or_else(|err| {
-        eprintln!("Failed to build HTTP client: {err}");
-        Client::new()
-    })
+        .http2_keep_alive_while_idle(true)
+        .build()
 }
 
 /// 流式 UTF-8 增量解码器：SSE 分片可能在多字节字符（如中文 3 字节）中间切开，
@@ -269,7 +258,7 @@ impl RetryBudget {
 
     pub(crate) fn schedule(
         &self,
-        retry_after: Option<u64>,
+        retry_after: Option<Duration>,
         reason: &str,
         immediate: bool,
     ) -> Option<(crate::chat::protocol::ChatRetryStatusPayload, u64)> {
@@ -382,12 +371,13 @@ impl ThinkingChoice {
     }
 }
 
-/// 从响应头中解析 Retry-After 值（秒），转换为毫秒延迟
-fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
+/// 从响应头解析以秒为单位的 Retry-After。
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     headers
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
 }
 
 fn is_retryable_error(error: &reqwest::Error) -> bool {
@@ -439,12 +429,13 @@ pub fn format_reqwest_error(error: &reqwest::Error) -> String {
 /// 指数退避与 Retry-After 取较大值，避免服务端的小值导致快速耗尽重试。
 /// Retry-After 同样受 `RETRY_MAX_DELAY_MS` 封顶：上游（或中转）偶尔返回
 /// `Retry-After: 86400` 之类的巨值，照睡会把整次请求挂死一天（只能靠取消轮询打断）。
-fn retry_delay_ms(attempt: usize, retry_after: Option<u64>) -> u64 {
+fn retry_delay_ms(attempt: usize, retry_after: Option<Duration>) -> u64 {
     let backoff =
         RETRY_BASE_DELAY_MS.saturating_mul(2u64.saturating_pow(attempt.saturating_sub(1) as u32));
-    backoff
-        .max(retry_after.unwrap_or(0).saturating_mul(1000))
-        .min(RETRY_MAX_DELAY_MS)
+    Duration::from_millis(backoff)
+        .max(retry_after.unwrap_or_default())
+        .min(Duration::from_millis(RETRY_MAX_DELAY_MS))
+        .as_millis() as u64
 }
 
 pub use crate::chat::model::extract_status_code;
@@ -596,7 +587,7 @@ where
                 ModelErrorKind::Cancelled,
             ));
         }
-        let idx = match runtime.pick_active_key(provider_id, total, &tried) {
+        let idx = match runtime.pick_active_key(provider_id, api_keys, &tried) {
             Some(i) => i,
             None => break,
         };
@@ -605,7 +596,7 @@ where
 
         // 是否还有未试过的备用 key —— 决定 429 是否在阈值处提前交回外层换 key。
         let has_backup_key = runtime
-            .pick_active_key(provider_id, total, &tried)
+            .pick_active_key(provider_id, api_keys, &tried)
             .is_some();
         let rate_limit_cap = if has_backup_key {
             Some(RATE_LIMIT_KEY_SWITCH_THRESHOLD)
@@ -624,12 +615,12 @@ where
         .await
         {
             Ok(resp) => {
-                runtime.mark_key_ok(provider_id, idx);
+                runtime.mark_key_ok(provider_id, key);
                 return Ok(resp);
             }
             Err(err_msg) => {
                 if matches!(err_msg.status, Some(401 | 402 | 403 | 429)) && tried.len() < total {
-                    runtime.mark_key_failed(provider_id, idx);
+                    runtime.mark_key_failed(provider_id, key);
                     eprintln!(
                         "[failover] {} key #{}/{} failed, switching to next: {}",
                         label,
@@ -647,7 +638,7 @@ where
                 }
                 // 非 failover 错误（或已穷举所有 key）→ 直接返回
                 if matches!(err_msg.status, Some(401 | 402 | 403 | 429)) {
-                    runtime.mark_key_failed(provider_id, idx);
+                    runtime.mark_key_failed(provider_id, key);
                 }
                 return Err(err_msg);
             }
@@ -748,12 +739,18 @@ where
                     return Ok(response);
                 }
                 let retry_after = parse_retry_after(response.headers());
+                let request_id = response
+                    .headers()
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
                 let text = response.text().await.unwrap_or_default();
                 let error = ModelError::from_provider_http(
                     status.as_u16(),
                     &text,
                     format!("{label} Error: {status} - {text}"),
-                );
+                )
+                .with_request_id(request_id.as_deref());
                 let is_rate_limit = status == StatusCode::TOO_MANY_REQUESTS;
                 if is_rate_limit {
                     rate_limit_attempts += 1;
@@ -1542,12 +1539,21 @@ mod tests {
     fn retry_after_is_capped_at_max_delay() {
         // 上游/中转返回的巨值 Retry-After 不得被照单全收：否则单次重试会挂死数小时，
         // 只能靠取消轮询打断（B2）。
-        assert_eq!(retry_delay_ms(1, Some(86_400)), RETRY_MAX_DELAY_MS);
-        assert_eq!(retry_delay_ms(1, Some(u64::MAX)), RETRY_MAX_DELAY_MS);
+        assert_eq!(
+            retry_delay_ms(1, Some(Duration::from_secs(86_400))),
+            RETRY_MAX_DELAY_MS
+        );
+        assert_eq!(
+            retry_delay_ms(1, Some(Duration::from_secs(u64::MAX))),
+            RETRY_MAX_DELAY_MS
+        );
         // 合理值仍原样生效（未被 clamp 抹平）。
         let small = 2u64;
         assert!(small * 1000 < RETRY_MAX_DELAY_MS, "测试前提：2s 应小于上限");
-        assert_eq!(retry_delay_ms(1, Some(small)), small * 1000);
+        assert_eq!(
+            retry_delay_ms(1, Some(Duration::from_secs(small))),
+            small * 1000
+        );
         // 无 Retry-After → 指数退避，同样受上限约束。
         assert!(retry_delay_ms(99, None) <= RETRY_MAX_DELAY_MS);
     }
@@ -1743,15 +1749,15 @@ mod tests {
     #[test]
     fn retry_delay_uses_retry_after_as_a_minimum() {
         // Small Retry-After values cannot burn the budget faster than backoff.
-        assert_eq!(retry_delay_ms(1, Some(7)), 7_000);
-        assert_eq!(retry_delay_ms(5, Some(2)), 16_000);
+        assert_eq!(retry_delay_ms(1, Some(Duration::from_secs(7))), 7_000);
+        assert_eq!(retry_delay_ms(5, Some(Duration::from_secs(2))), 16_000);
     }
 
     #[test]
     fn parse_retry_after_reads_seconds_header() {
         let mut headers = HeaderMap::new();
         headers.insert("retry-after", "12".parse().unwrap());
-        assert_eq!(parse_retry_after(&headers), Some(12));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(12)));
 
         let empty = HeaderMap::new();
         assert_eq!(parse_retry_after(&empty), None);

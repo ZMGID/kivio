@@ -20,13 +20,24 @@ use super::{
     ChatMessageSegmentPhase, Conversation, ToolCallRecord, ToolCallStatus,
 };
 
-/// Commit a compaction only if the history it read is still current. Title and
-/// statistics updates may race it; edits and clears must win over a late summary.
+/// Commit reply context only while its history and runtime are current. Renames
+/// may race it; edits, clears, and newer measurements must win over a late reply.
 pub(super) fn adopt_compacted_context(
     latest: &mut Conversation,
     source: &Conversation,
     reply_id: &str,
 ) {
+    if source.agent_runtime.is_external()
+        && latest.agent_runtime.is_external()
+        && source.context_state.context_source.as_deref() == Some("external_cli")
+        && source.agent_runtime.external_agent_id == latest.agent_runtime.external_agent_id
+        && source.agent_runtime.external_model == latest.agent_runtime.external_model
+        && source.context_state.measurement_seq >= latest.context_state.measurement_seq
+        && history_unchanged(latest, source, Some(reply_id))
+    {
+        latest.context_state = source.context_state.clone();
+        return;
+    }
     let Some(summary) = source.context_state.summary.as_ref() else {
         return;
     };
@@ -54,19 +65,15 @@ pub(super) fn history_unchanged(
     {
         return false;
     }
+    let mut by_id = HashMap::with_capacity(latest.messages.len());
+    for message in &latest.messages {
+        by_id.entry(message.id.as_str()).or_insert(message);
+    }
     source
         .messages
         .iter()
-        .filter(|m| Some(m.id.as_str()) != skip_id)
-        .all(|expected| {
-            let Some(actual) = latest.messages.iter().find(|m| m.id == expected.id) else {
-                return false;
-            };
-            match (serde_json::to_value(expected), serde_json::to_value(actual)) {
-                (Ok(expected), Ok(actual)) => expected == actual,
-                _ => false,
-            }
-        })
+        .filter(|message| Some(message.id.as_str()) != skip_id)
+        .all(|expected| by_id.get(expected.id.as_str()).copied() == Some(expected))
 }
 
 /// 多答组的列标识：(group_id, provider_id, model)。单模型为 None（字段写 None）。
@@ -209,6 +216,7 @@ pub(super) fn build_assistant_message(
     };
 
     ChatMessage {
+        turn_model: None,
         irc_message: None,
         id: message_id,
         role: "assistant".to_string(),
@@ -228,6 +236,7 @@ pub(super) fn build_assistant_message(
         anchor_usage,
         cache_pair_input: None,
         cache_pair_read: None,
+        run_duration_ms: None,
         group_id,
         provider_id,
         model,
@@ -281,6 +290,7 @@ pub(crate) async fn push_assistant_message(
     title_from_first_user: Option<&str>,
     run_entry: Option<&str>,
     stream_outcome: Option<&str>,
+    run_duration_ms: u64,
     usage: Option<crate::chat::model::ModelUsage>,
     anchor_usage: Option<crate::chat::model::ModelUsage>,
     agent_plan: Option<AgentPlanState>,
@@ -289,7 +299,7 @@ pub(crate) async fn push_assistant_message(
     history_attempt: Option<&crate::external_agents::session::HistoryAttempt>,
     history_commit: Option<ReplyHistoryCommit>,
 ) -> Result<(), String> {
-    let message = build_assistant_message(
+    let mut message = build_assistant_message(
         message_id,
         content.clone(),
         reasoning,
@@ -306,7 +316,7 @@ pub(crate) async fn push_assistant_message(
         // 单模型落盘路径不带 group 信息（行为不变）。
         None,
     );
-    let mut message = message;
+    message.run_duration_ms = Some(run_duration_ms);
     message.provider_id = Some(conversation.provider_id.clone());
     message.model = Some(conversation.model.clone());
     message.degraded = degraded;
@@ -424,6 +434,7 @@ pub(crate) async fn push_assistant_message(
             if let Some(plan) = message_plan {
                 latest.agent_plan_state = plan;
             }
+            latest.context_state = compute_context_state(app, state.inner(), latest);
             Ok(())
         })
         .await;
@@ -440,58 +451,15 @@ pub(crate) async fn push_assistant_message(
     // 终态已落主文件,run 期间的草稿日志随即失效(见 chat::draft_journal)。
     crate::chat::draft_journal::clear_draft(app, &conversation_id);
 
-    // Context is derived from the full conversation. Commit it with CAS and
-    // recompute once if an unrelated operation advanced the revision while the
-    // potentially expensive estimate/compression was running.
-    for attempt in 0..2 {
-        match compute_context_state(app, state, &persisted, None, &[]).await {
-            Ok(context_state) => {
-                persisted.context_state = context_state;
-                let next_context = persisted.context_state.clone();
-                match crate::chat::repository::repository(app)
-                    .update_context(app, &conversation_id, persisted.revision, next_context)
-                    .await
-                {
-                    Ok(latest) => {
-                        persisted = latest;
-                        emit_chat_context_state(
-                            app,
-                            &conversation_id,
-                            persisted.revision,
-                            &persisted.context_state,
-                        );
-                        break;
-                    }
-                    Err(crate::chat::repository::ConversationRepositoryError::Conflict {
-                        ..
-                    }) if attempt == 0 => {
-                        persisted = crate::chat::repository::repository(app)
-                            .get(app, &conversation_id)
-                            .await
-                            .map_err(crate::chat::repository::repository_error)?;
-                    }
-                    Err(err) => {
-                        eprintln!("Context state commit failed after assistant reply: {err}");
-                        break;
-                    }
-                }
-            }
-            Err(err) => {
-                eprintln!("Context usage estimate failed after assistant reply: {err}");
-                break;
-            }
-        }
-    }
-
     if let Some(warning) = warning {
         persisted.context_state.warning = Some(warning);
-        emit_chat_context_state(
-            app,
-            &conversation_id,
-            persisted.revision,
-            &persisted.context_state,
-        );
     }
+    emit_chat_context_state(
+        app,
+        &conversation_id,
+        persisted.revision,
+        &persisted.context_state,
+    );
     *conversation = persisted;
     if let Some(first_user) = background_title_user {
         super::title::schedule_auto_title_summary(
@@ -594,6 +562,7 @@ pub(super) fn build_partial_assistant_snapshot(
         &tool_records,
     );
     let draft = ChatMessage {
+        turn_model: None,
         irc_message: None,
         id: message_id.to_string(),
         role: "assistant".to_string(),
@@ -613,6 +582,7 @@ pub(super) fn build_partial_assistant_snapshot(
         anchor_usage: None,
         cache_pair_input: None,
         cache_pair_read: None,
+        run_duration_ms: None,
         group_id: None,
         provider_id: None,
         model: None,
@@ -841,6 +811,7 @@ pub(super) fn content_from_segments(segments: &[ChatMessageSegment]) -> Option<S
                 ChatMessageSegmentPhase::Plain
                     | ChatMessageSegmentPhase::Synthesis
                     | ChatMessageSegmentPhase::Answer
+                    | ChatMessageSegmentPhase::PartialAnswer
             )
     });
     if content.trim().is_empty() {
@@ -912,6 +883,7 @@ pub(super) fn replace_final_text_segments_for_edit(message: &mut ChatMessage, co
                 ChatMessageSegmentPhase::Plain
                     | ChatMessageSegmentPhase::Synthesis
                     | ChatMessageSegmentPhase::Answer
+                    | ChatMessageSegmentPhase::PartialAnswer
             ))
     });
     let order = next_segment_order(&segments);
@@ -1036,4 +1008,20 @@ fn mark_tool_result_errors(messages: &mut [ModelMessage], tool_calls: &[ToolCall
             }
         }
     }
+}
+
+pub(super) fn is_subagent_report(message: &ChatMessage) -> bool {
+    message.role == "assistant"
+        && (message.id.starts_with("subagent-result-") || message.irc_message.is_some())
+}
+
+pub(super) fn last_turn_user(messages: &[ChatMessage]) -> Option<&ChatMessage> {
+    last_turn_user_index(messages).map(|index| &messages[index])
+}
+
+pub(super) fn last_turn_user_index(messages: &[ChatMessage]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|message| !is_subagent_report(message))
+        .filter(|&index| messages[index].role == "user")
 }

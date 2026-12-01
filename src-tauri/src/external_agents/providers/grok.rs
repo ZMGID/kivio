@@ -89,6 +89,7 @@ pub const GROK_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     auth_probe_args: Some(&["models"]),
     fallback_models: FALLBACK_MODELS,
     reasoning_options: REASONING,
+    delegation: crate::external_agents::delegation::GROK,
     sandbox_options: &[
         ("ask", "工具请求时确认"),
         ("strict", "严格沙箱"),
@@ -308,13 +309,14 @@ mod tests {
             None,
         );
         let session = AcpSession::connect(
+            "grok",
             &bin,
             &args,
             &std::env::temp_dir(),
             None,
             None,
             None,
-            &[],
+            None,
             None,
             &[],
         )
@@ -363,10 +365,20 @@ mod tests {
             None,
         );
         // 走生产用的常驻 actor（此前这里驱动的是只被真机测试吊着命的一次性 `run_acp_session`）。
-        let session =
-            AcpSession::connect(&bin, &args, &cwd, None, Some("low"), None, &[], None, &[])
-                .await
-                .expect("connect grok acp session");
+        let session = AcpSession::connect(
+            "grok",
+            &bin,
+            &args,
+            &cwd,
+            None,
+            Some("low"),
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("connect grok acp session");
         let control = spawn_acp_session_actor(session);
         let (events_tx, mut events_rx) = mpsc::channel::<UnifiedAgentEvent>(256);
         let (done_tx, done_rx) = oneshot::channel();

@@ -165,6 +165,48 @@ pub struct ProviderCustomHeader {
     pub value: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderProxyMode {
+    #[default]
+    Inherit,
+    Direct,
+}
+
+mod provider_proxy_setting {
+    use super::ProviderProxyMode;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use serde_json::Value;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Wire {
+        proxy_mode: Option<Value>,
+        use_system_proxy: Option<Value>,
+    }
+
+    pub(super) fn serialize<S>(mode: &ProviderProxyMode, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_map([("proxyMode", *mode)])
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<ProviderProxyMode, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = Wire::deserialize(deserializer)?;
+        let mode = wire
+            .proxy_mode
+            .and_then(|value| serde_json::from_value(value).ok());
+        Ok(mode.unwrap_or_else(|| match wire.use_system_proxy {
+            Some(Value::Bool(false)) => ProviderProxyMode::Direct,
+            _ => ProviderProxyMode::Inherit,
+        }))
+    }
+}
+
 /// 供应商级「请求配置」：自定义请求头 / 代理 / prompt 缓存 / CLI 身份伪装。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -172,10 +214,10 @@ pub struct ProviderRequestConfig {
     /// OAuth metadata only; secrets live in the local JSON credential store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<crate::provider_oauth::OAuthConfig>,
+    #[serde(flatten, with = "provider_proxy_setting")]
+    pub proxy_mode: ProviderProxyMode,
     /// 附加到该供应商所有请求上的自定义头。同名时覆盖 CLI 身份预设。
     pub custom_headers: Vec<ProviderCustomHeader>,
-    /// 是否跟随系统代理。默认 true —— 与加这个开关之前的行为一致；关掉才走直连。
-    pub use_system_proxy: bool,
     /// 遗留 on/off。sanitize 时迁移进 `prompt_cache_retention` 后清空，新配置不再写入。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_caching: Option<bool>,
@@ -194,8 +236,8 @@ impl Default for ProviderRequestConfig {
     fn default() -> Self {
         Self {
             oauth: None,
+            proxy_mode: ProviderProxyMode::default(),
             custom_headers: Vec::new(),
-            use_system_proxy: true,
             prompt_caching: None,
             prompt_cache_retention: "short".to_string(),
             cli_identity: String::new(),
@@ -207,9 +249,7 @@ impl Default for ProviderRequestConfig {
 /**
  * AI 模型提供商配置
  *
- * api_keys 是密钥池；`active_key_index` 是用户点选的当前 Key。
- * 鉴权/配额失败时仍会自动切到池里其它 Key（进程内 `active_key_idx`），
- * 重启或用户再次点选后回到这里保存的索引。
+ * api_keys 按优先级排列，disabled_key_indices 指向停用的槽位。
  *
  * api_key_legacy 字段仅用于反序列化兼容旧版（v2.3.1 及之前）单 key 配置，
  * sanitize_settings 会把它合并到 api_keys[0]。
@@ -248,9 +288,11 @@ pub struct ModelProvider {
     /// 「请求配置」：自定义头 / 代理 / prompt 缓存 / CLI 身份。
     #[serde(default)]
     pub request: ProviderRequestConfig,
-    /// 用户点选的当前 Key 下标。缺省 / 越界时按 0 处理。
+    /// Legacy selection, migrated to list order during normalization.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub active_key_index: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_key_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,7 +335,34 @@ impl ProviderApiFormat {
     }
 }
 
+pub(crate) const NO_ENABLED_API_KEYS: &str = "没有已启用的 API Key / No enabled API keys";
+
+/// An empty configuration permits anonymous requests. An explicitly disabled pool does not.
+pub(crate) fn enabled_request_keys(
+    keys: &[String],
+    disabled: &[usize],
+) -> Result<Vec<String>, String> {
+    let enabled: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .filter(|(i, key)| !disabled.contains(i) && !key.trim().is_empty())
+        .map(|(_, key)| key.trim().to_owned())
+        .collect();
+    if enabled.is_empty() && keys.iter().any(|key| !key.trim().is_empty()) {
+        return Err(NO_ENABLED_API_KEYS.into());
+    }
+    Ok(enabled)
+}
+
 impl ModelProvider {
+    pub(crate) fn model_extra_body(&self, model: &str) -> &serde_json::Value {
+        self.model_overrides
+            .get(model)
+            .and_then(|info| info.extra_body.as_ref())
+            .filter(|value| value.is_object())
+            .unwrap_or(&serde_json::Value::Null)
+    }
+
     pub fn is_opencode_free(&self) -> bool {
         self.request.oauth.is_none()
             && self.api_format_kind() == ProviderApiFormat::OpenAiChat
@@ -303,37 +372,42 @@ impl ModelProvider {
 
     /// API-key requests may be anonymous; OAuth still requires a saved login.
     pub fn authentication_ready(&self) -> bool {
-        self.request
-            .oauth
-            .as_ref()
-            .is_none_or(|auth| auth.credential_id.is_some())
+        match &self.request.oauth {
+            Some(auth) => auth.credential_id.is_some() && !auth.requires_reauthorization,
+            None => {
+                self.preferred_api_key().is_some()
+                    || self.api_keys.iter().all(|k| k.trim().is_empty())
+            }
+        }
+    }
+
+    pub fn require_authentication(
+        &self,
+        login_error: impl FnOnce() -> String,
+    ) -> Result<(), String> {
+        if self.authentication_ready() {
+            Ok(())
+        } else if self.request.oauth.is_some() {
+            Err(login_error())
+        } else {
+            Err(NO_ENABLED_API_KEYS.to_owned())
+        }
     }
 
     pub fn api_format_kind(&self) -> ProviderApiFormat {
         ProviderApiFormat::from_raw(&self.api_format)
     }
 
-    /// 夹到现有密钥池范围内；空池为 0。
-    pub fn clamped_active_key_index(&self) -> usize {
-        match self.api_keys.len() {
-            0 => 0,
-            n => self.active_key_index.min(n - 1),
-        }
+    pub fn preferred_api_key(&self) -> Option<&str> {
+        self.api_keys
+            .iter()
+            .enumerate()
+            .find(|(i, key)| !self.disabled_key_indices.contains(i) && !key.trim().is_empty())
+            .map(|(_, key)| key.trim())
     }
 
-    /// 当前点选的 Key；该槽为空时退回池里第一条非空。
-    pub fn preferred_api_key(&self) -> Option<&str> {
-        let idx = self.clamped_active_key_index();
-        self.api_keys
-            .get(idx)
-            .map(String::as_str)
-            .filter(|k| !k.trim().is_empty())
-            .or_else(|| {
-                self.api_keys
-                    .iter()
-                    .map(String::as_str)
-                    .find(|k| !k.trim().is_empty())
-            })
+    pub fn request_keys(&self) -> Result<Vec<String>, String> {
+        enabled_request_keys(&self.api_keys, &self.disabled_key_indices)
     }
 
     /// Prompt 缓存策略。非法/空串视为 `short`（与 sanitize 一致）。
@@ -381,6 +455,8 @@ impl CacheRetention {
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelInfo {
     pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advertised_display_name: Option<String>,
     /// Latest upstream capability; never takes precedence over an explicit override.
     pub advertised_video_input: Option<bool>,
     pub context_window: Option<u64>,
@@ -399,7 +475,7 @@ pub struct ModelInfo {
     /// `Some([..])` = 只这几档可选可下发。仅用于 model_overrides。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_efforts: Option<Vec<String>>,
-    /// 每模型额外请求体字段（原样 merge 进 chat/completions body 根部）。
+    /// 所选协议的模型级请求体默认字段。模型标识和传输模式由适配器决定。
     /// 用于给严格 OpenAI-compat 端点塞标准 schema 之外的私有旋钮，例如 NVIDIA NIM /
     /// vLLM / SGLang 的 `chat_template_kwargs`、GLM 的 thinking 开关等。仅用于 model_overrides。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -948,6 +1024,8 @@ pub struct ChatConfig {
     /// 本地 CLI Agent 的用户覆盖，key = agent id（claude/codex/…）。缺省 = 全默认。
     #[serde(default)]
     pub external_cli_agents: std::collections::HashMap<String, ExternalCliAgentConfig>,
+    #[serde(default)]
+    pub antigravity_quota_enabled: bool,
     /// Kivio Chat 运行时专属设置（与 Kivio Agent 的工具/提示词分离）。
     #[serde(default)]
     pub chat_mode: ChatModeConfig,
@@ -998,6 +1076,7 @@ impl Default for ChatConfig {
             user_avatar: String::new(),
             default_agent_runtime: crate::chat::AgentRuntimeConfig::default(),
             external_cli_agents: std::collections::HashMap::new(),
+            antigravity_quota_enabled: false,
             chat_mode: ChatModeConfig::default(),
         }
     }
@@ -1010,8 +1089,7 @@ impl Default for ChatConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ExternalCliAgentConfig {
-    /// 停用后不出现在 Chat 的运行时选择器里。已绑定该 CLI 的旧会话不受影响——
-    /// 一 agent 一对话，停用是「别再新建」而不是「把历史会话弄坏」。
+    /// 停用后从 Chat 的代理选择列表隐藏，已选用该 CLI 的会话仍可继续。
     pub disabled: bool,
     /// 自定义可执行文件路径；空 = 走 PATH 探测。
     pub path: String,
@@ -1444,8 +1522,7 @@ fn default_max_tool_output_chars() -> Option<usize> {
 }
 
 fn default_chat_approval_policy() -> String {
-    // Commands, file writes and remote tools require explicit user approval by default.
-    "always_confirm".to_string()
+    "auto".to_string()
 }
 
 /// The pre-green-light default. `sanitize_settings`' one-shot migration only
@@ -1873,7 +1950,7 @@ impl Default for ScreenshotAnnotateConfig {
     }
 }
 
-const BUILTIN_THEME_IDS: &[&str] = &[
+pub(crate) const BUILTIN_THEME_IDS: &[&str] = &[
     "neutral",
     "warm",
     "cool",
@@ -2047,6 +2124,21 @@ fn sanitize_custom_themes(themes: &mut Vec<ThemeDefinition>) {
     *themes = accepted;
 }
 
+pub(crate) fn publish_custom_theme(
+    settings: &mut Settings,
+    theme: ThemeDefinition,
+) -> Result<(), String> {
+    let mut candidate = vec![theme];
+    sanitize_custom_themes(&mut candidate);
+    let theme = candidate.pop().ok_or(
+        "Invalid custom theme: supply a UUID, a name and all 17 hex colors for both palettes",
+    )?;
+    settings.custom_themes.retain(|saved| saved.id != theme.id);
+    settings.theme_color = theme.id.clone();
+    settings.custom_themes.push(theme);
+    Ok(())
+}
+
 fn canonicalize_theme_color(raw: &str, themes: &[ThemeDefinition]) -> String {
     let trimmed = raw.trim();
     if let Some(builtin) = BUILTIN_THEME_IDS
@@ -2125,6 +2217,9 @@ pub struct Settings {
     /// 高频开关 / 低配机可避免每次冷创建的启动延迟和风扇起来。
     #[serde(default = "default_false")]
     pub keep_chat_window_alive: bool,
+    /// Default outbound proxy for the app, child processes and windows.
+    #[serde(default)]
+    pub network_proxy: crate::network_proxy::NetworkProxySettings,
     /// 回复完成时发送系统通知；默认关闭，开启后正在查看该对话时不提醒。
     #[serde(default = "default_false")]
     pub chat_completion_notifications: bool,
@@ -2170,9 +2265,10 @@ pub struct Settings {
     pub chat_behavior_migrated_from_lens: bool,
     #[serde(default = "default_settings_language")]
     pub settings_language: Option<String>,
+    /// Retained in the settings schema for compatibility and normalized to the built-in policy.
     #[serde(default = "default_retry_enabled")]
     pub retry_enabled: bool,
-    /// Total attempts, including the first request. UI shows this minus one.
+    /// Total attempts, including the first request. Normalized to the built-in policy.
     #[serde(default = "default_retry_attempts")]
     pub retry_attempts: u8,
     /// 一次性迁移标记：把 pre-green-light 安装（原生工具默认全关 + 旧 approval_policy）
@@ -2327,6 +2423,7 @@ impl Default for Settings {
             launch_at_startup: false,
             launch_minimized_to_tray: false,
             keep_chat_window_alive: false,
+            network_proxy: Default::default(),
             chat_completion_notifications: false,
             translator_provider_id: String::new(),
             translator_model: String::new(),
@@ -2470,6 +2567,7 @@ fn mirror_explicit_chat_default_for_persistence(settings: &mut Settings) {
 }
 
 pub fn sanitize_settings(mut settings: Settings) -> Settings {
+    crate::network_proxy::sanitize(&mut settings.network_proxy);
     // 旧的自动中英互译只属于输入翻译；阅读翻译始终有一个明确目标。
     let reading = settings.reading_target_lang.trim();
     let reading = if reading.is_empty() {
@@ -2535,6 +2633,7 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
                 compress_request_body: false,
                 request: Default::default(),
                 active_key_index: 0,
+                disabled_key_indices: Vec::new(),
             });
             settings.translator_provider_id = "default-translator".to_string();
             settings.translator_model = old_openai.model;
@@ -2565,6 +2664,7 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
                 compress_request_body: false,
                 request: Default::default(),
                 active_key_index: 0,
+                disabled_key_indices: Vec::new(),
             });
             settings.screenshot_translation.provider_id = "default-ocr".to_string();
             settings.screenshot_translation.model = old_ocr.model;
@@ -2582,30 +2682,36 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
             if !trimmed.is_empty() && !provider.api_keys.contains(&trimmed) {
                 provider.api_keys.insert(0, trimmed);
                 provider.active_key_index = provider.active_key_index.saturating_add(1);
+                for index in &mut provider.disabled_key_indices {
+                    *index = index.saturating_add(1);
+                }
             }
         }
-        // 去重 + 去空，并跟着挪 active_key_index（删掉当前槽前面的空/重复项时不能还指着旧下标）。
-        let old_active = provider.active_key_index;
+        // Migrate the previously selected key to the front, preserving the old failover order.
+        if !provider.api_keys.is_empty() && provider.active_key_index != 0 {
+            let count = provider.api_keys.len();
+            let first = provider.active_key_index.min(count - 1);
+            provider.api_keys.rotate_left(first);
+            provider.disabled_key_indices.retain(|&i| i < count);
+            for index in &mut provider.disabled_key_indices {
+                *index = (*index + count - first) % count;
+            }
+        }
+        provider.active_key_index = 0;
         let mut seen = std::collections::HashSet::new();
-        let mut kept: Vec<String> = Vec::with_capacity(provider.api_keys.len());
-        let mut mapped_active: Option<usize> = None;
-        for (i, k) in provider.api_keys.iter().enumerate() {
-            let trimmed = k.trim();
-            if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+        let disabled = std::mem::take(&mut provider.disabled_key_indices);
+        let mut keys = Vec::new();
+        for (i, key) in provider.api_keys.drain(..).enumerate() {
+            let key = key.trim();
+            if key.is_empty() || !seen.insert(key.to_owned()) {
                 continue;
             }
-            if i == old_active {
-                mapped_active = Some(kept.len());
+            if disabled.contains(&i) {
+                provider.disabled_key_indices.push(keys.len());
             }
-            kept.push(k.clone());
+            keys.push(key.to_owned());
         }
-        provider.api_keys = kept;
-        provider.active_key_index = match provider.api_keys.len() {
-            0 => 0,
-            n => mapped_active
-                .unwrap_or_else(|| old_active.min(n - 1))
-                .min(n - 1),
-        };
+        provider.api_keys = keys;
 
         // 请求配置归一：settings.json 是用户可以手改的文件，非法头名会让 reqwest
         // 构造请求时直接失败，头值里的 CR/LF 是 header 注入，这里一并丢掉。
@@ -3283,7 +3389,8 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
     // 清理归档目录路径（去除首尾空白）
     settings.image_archive_path = settings.image_archive_path.trim().to_string();
 
-    settings.retry_attempts = clamp_retry_attempts(settings.retry_attempts);
+    settings.retry_enabled = default_retry_enabled();
+    settings.retry_attempts = default_retry_attempts();
 
     // 系统 OCR 依赖平台本地 OCR 能力（macOS Apple Vision / Windows.Media.Ocr）。其它平台
     // 同步来的旧配置必须关闭，否则截图翻译会误入不可用分支。
@@ -3406,7 +3513,7 @@ fn normalize_onboarding_status(settings: &Settings) -> String {
  * 持久化设置到存储文件
  * 从 v2.4 起 API Key 直接保存在 settings.json 的 api_keys 数组中
  *
- * 降级兼容：写盘前把 api_keys[0] 镜像到 api_key_legacy（serde rename = "apiKey"）字段，
+ * 降级兼容：写盘前把第一条已启用的 Key 镜像到 api_key_legacy（serde rename = "apiKey"）字段，
  * 这样老版本（v2.3.x）反序列化时仍能从 apiKey 字段读到主 key 不丢。
  * 新版加载时 sanitize_settings 会把 api_key_legacy.take() 合并回 api_keys 并去重，无副作用。
  */
@@ -3455,7 +3562,10 @@ fn commit_settings_with(
 ) -> Result<SettingsSnapshot, SettingsError> {
     state.publish_settings_transaction(
         Some(expected_version),
-        |_| Ok(sanitize_settings(next)),
+        |_| {
+            crate::network_proxy::validate(&next.network_proxy)?;
+            Ok(sanitize_settings(next))
+        },
         persist,
     )
 }
@@ -3470,6 +3580,7 @@ fn update_settings_with(
         |current| {
             let mut next = current.clone();
             update(&mut next)?;
+            crate::network_proxy::validate(&next.network_proxy)?;
             Ok(sanitize_settings(next))
         },
         persist,
@@ -3991,15 +4102,11 @@ fn default_settings_language() -> Option<String> {
 }
 
 fn default_retry_attempts() -> u8 {
-    11 // First request + ten retries; persisted totals retain their original meaning.
+    11 // First request + ten retries.
 }
 
 fn default_retry_enabled() -> bool {
     true
-}
-
-fn clamp_retry_attempts(value: u8) -> u8 {
-    value.clamp(1, 11)
 }
 
 /**
@@ -4126,12 +4233,11 @@ mod tests {
     use crate::state::test_app_state;
 
     #[test]
-    fn screen_tool_effort_migration_preserves_choices_and_retry_settings() {
+    fn screen_tool_effort_migration_preserves_thinking_choices() {
         for enabled in [true, false] {
             let old: Settings = serde_json::from_value(serde_json::json!({
                 "lens": {"thinkingEnabled": enabled, "streamEnabled": false},
-                "screenshotTranslation": {"thinkingEnabled": enabled, "streamEnabled": false},
-                "retryEnabled": false, "retryAttempts": 2
+                "screenshotTranslation": {"thinkingEnabled": enabled, "streamEnabled": false}
             }))
             .unwrap();
             let mut migrated = sanitize_settings(old);
@@ -4143,8 +4249,6 @@ mod tests {
             );
             assert!(migrated.lens.stream_enabled);
             assert!(migrated.screenshot_translation.stream_enabled);
-            assert!(!migrated.retry_enabled);
-            assert_eq!(migrated.retry_attempts, 2);
             migrated.lens.thinking_level = Some("high".into());
             migrated.screenshot_translation.thinking_level = Some(String::new());
             let saved = serde_json::to_value(sanitize_settings(migrated)).unwrap();
@@ -4327,7 +4431,7 @@ mod tests {
         }
         provider.request.oauth = Some(
             serde_json::from_value(serde_json::json!({
-                "provider": "codex"
+                "provider": "chatgpt"
             }))
             .unwrap(),
         );
@@ -4642,10 +4746,88 @@ mod tests {
     }
 
     #[test]
+    fn provider_proxy_settings_migrate_and_save_the_canonical_mode() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "networkProxy": {"mode": "custom", "url": "http://127.0.0.1:7890"},
+            "providers": [
+                {"id": "missing", "name": "Missing", "baseUrl": "http://example.test"},
+                {"id": "legacyOff", "name": "Legacy off", "baseUrl": "http://example.test", "request": {"useSystemProxy": false}},
+                {"id": "legacyOn", "name": "Legacy on", "baseUrl": "http://example.test", "request": {"useSystemProxy": true}},
+                {"id": "canonical", "name": "Canonical", "baseUrl": "http://example.test", "request": {"proxyMode": "inherit", "useSystemProxy": false}},
+                {"id": "unknown", "name": "Unknown", "baseUrl": "http://example.test", "request": {"proxyMode": "future", "useSystemProxy": false}},
+                {"id": "invalid", "name": "Invalid", "baseUrl": "http://example.test", "request": {"proxyMode": {}, "useSystemProxy": 0, "cliIdentity": "codex"}}
+            ]
+        }))
+        .unwrap();
+        let settings = sanitize_settings(settings);
+        let modes = |settings: &Settings| {
+            settings
+                .providers
+                .iter()
+                .map(|p| p.request.proxy_mode)
+                .collect::<Vec<_>>()
+        };
+        use ProviderProxyMode::{Direct, Inherit};
+        let expected = [Inherit, Direct, Inherit, Inherit, Direct, Inherit];
+        assert_eq!(modes(&settings), expected);
+        assert_eq!(settings.providers[5].request.cli_identity, "codex");
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert!(!saved.to_string().contains("useSystemProxy"));
+        assert_eq!(saved["networkProxy"]["mode"], "custom");
+        assert_eq!(saved["providers"][1]["request"]["proxyMode"], "direct");
+        assert_eq!(saved["providers"][2]["request"]["proxyMode"], "inherit");
+        assert_eq!(modes(&serde_json::from_value(saved).unwrap()), expected);
+    }
+
+    #[test]
+    fn saving_an_invalid_custom_proxy_is_rejected_and_keeps_the_old_route() {
+        let state = crate::state::test_app_state();
+        let error = update_settings_in_memory(&state, |settings| {
+            settings.network_proxy.mode = crate::network_proxy::MODE_CUSTOM.into();
+            settings.network_proxy.url = "127.0.0.1:7890".into();
+            Ok(())
+        })
+        .expect_err("invalid proxy must not save");
+        assert!(error.to_string().contains("proxy"), "{error}");
+        assert_eq!(
+            state.settings_read().network_proxy.mode,
+            crate::network_proxy::MODE_SYSTEM
+        );
+
+        let saved = update_settings_in_memory(&state, |settings| {
+            settings.network_proxy.mode = crate::network_proxy::MODE_CUSTOM.into();
+            settings.network_proxy.url = " socks5://127.0.0.1:1080 ".into();
+            Ok(())
+        })
+        .expect("valid proxy saves");
+        assert_eq!(saved.settings.network_proxy.url, "socks5://127.0.0.1:1080");
+        // Leave the process on the default route for other tests.
+        update_settings_in_memory(&state, |settings| {
+            settings.network_proxy = Default::default();
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn chat_completion_notifications_are_disabled_for_new_and_legacy_settings() {
         assert!(!Settings::default().chat_completion_notifications);
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert!(!settings.chat_completion_notifications);
+    }
+
+    #[test]
+    fn antigravity_quota_is_opt_in_and_persists() {
+        assert!(!ChatConfig::default().antigravity_quota_enabled);
+        let legacy: ChatConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.antigravity_quota_enabled);
+
+        let enabled: ChatConfig =
+            serde_json::from_str(r#"{"antigravityQuotaEnabled":true}"#).unwrap();
+        let saved = serde_json::to_value(enabled).unwrap();
+        assert_eq!(saved["antigravityQuotaEnabled"], true);
+        let reloaded: ChatConfig = serde_json::from_value(saved).unwrap();
+        assert!(reloaded.antigravity_quota_enabled);
     }
 
     #[test]
@@ -4743,12 +4925,23 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_settings_clamps_retry_attempts() {
-        assert_eq!(Settings::default().retry_attempts, 11);
-        for (stored, expected) in [(0, 1), (5, 5), (11, 11), (99, 11)] {
-            let mut settings = Settings::default();
-            settings.retry_attempts = stored;
-            assert_eq!(sanitize_settings(settings).retry_attempts, expected);
+    fn hidden_retry_settings_use_the_fixed_budget_after_upgrade() {
+        use crate::api::effective_retry_attempts;
+
+        assert_eq!(effective_retry_attempts(&Settings::default()), 11);
+        for stored in [
+            serde_json::json!({"retryEnabled": true, "retryAttempts": 3}),
+            serde_json::json!({"retryEnabled": false, "retryAttempts": 6}),
+        ] {
+            let legacy = super::decode_stored_settings(stored).unwrap();
+            let loaded = sanitize_settings(legacy.clone());
+            assert_eq!(effective_retry_attempts(&loaded), 11);
+
+            let (canonical, persisted) = settings_for_persistence(&legacy);
+            assert_eq!(effective_retry_attempts(&canonical), 11);
+            let reopened =
+                super::decode_stored_settings(serde_json::to_value(persisted).unwrap()).unwrap();
+            assert_eq!(effective_retry_attempts(&reopened), 11);
         }
     }
 
@@ -4945,6 +5138,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "cloud".to_string(),
@@ -4960,6 +5154,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "apple".to_string();
         s.translator_model = "apple-foundation".to_string();
@@ -5013,6 +5208,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         let p = s.get_provider("p").unwrap();
@@ -5037,6 +5233,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         let p = s.get_provider("p").unwrap();
@@ -5064,6 +5261,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         let p = s.get_provider("p").unwrap();
@@ -5091,14 +5289,43 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 2,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         let p = s.get_provider("p").unwrap();
         assert_eq!(
             p.api_keys,
-            vec!["sk-keep".to_string(), "sk-current".to_string()]
+            vec!["sk-current".to_string(), "sk-keep".to_string()]
         );
-        assert_eq!(p.active_key_index, 1);
+        assert_eq!(p.active_key_index, 0);
+    }
+
+    #[test]
+    fn disabled_key_slots_survive_cleanup_and_reopen() {
+        let mut settings = Settings::default();
+        let provider: ModelProvider = serde_json::from_value(serde_json::json!({
+            "id": "keys", "name": "Keys", "baseUrl": "http://localhost",
+            "apiKeys": ["", "a", "b", "b", " c "], "disabledKeyIndices": [1, 4]
+        }))
+        .unwrap();
+        settings.providers.push(provider);
+        let (_, stored) = settings_for_persistence(&settings);
+        let mut reopened = sanitize_settings(stored);
+        let provider = reopened
+            .providers
+            .iter_mut()
+            .find(|p| p.id == "keys")
+            .unwrap();
+        assert_eq!(provider.api_keys, ["a", "b", "c"]);
+        assert_eq!(provider.disabled_key_indices, [0, 2]);
+        assert_eq!(provider.request_keys().unwrap(), ["b"]);
+        provider.disabled_key_indices.push(1);
+        let (_, stored) = settings_for_persistence(&reopened);
+        let reopened = sanitize_settings(stored);
+        let provider = reopened.get_provider("keys").unwrap();
+        assert!(provider.request_keys().is_err());
+        assert!(!provider.authentication_ready());
+        assert_eq!(provider.api_keys.len(), 3);
     }
 
     #[test]
@@ -5118,10 +5345,11 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 9,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         let p = s.get_provider("p").unwrap();
-        assert_eq!(p.active_key_index, 1);
+        assert_eq!(p.preferred_api_key(), Some("sk-b"));
     }
 
     #[test]
@@ -5173,7 +5401,7 @@ mod tests {
             settings.chat_tools.approval_policy,
             LEGACY_DEFAULT_APPROVAL_POLICY
         );
-        assert_eq!(ChatToolsConfig::default().approval_policy, "always_confirm");
+        assert_eq!(ChatToolsConfig::default().approval_policy, "auto");
     }
 
     #[test]
@@ -5211,6 +5439,7 @@ mod tests {
                 ..Default::default()
             },
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         }];
         // 非法 retention + bool false → none
         let s = sanitize_settings(settings.clone());
@@ -5353,7 +5582,7 @@ mod tests {
 
     #[test]
     fn greenlight_migration_does_not_stomp_explicit_policy_on_first_run() {
-        for policy in ["always_confirm", "auto"] {
+        for policy in ["readonly_auto_sensitive_confirm", "always_confirm", "auto"] {
             let mut settings = Settings::default();
             settings.chat_tools_greenlit_v1 = false;
             settings.chat_tools.approval_policy = policy.into();
@@ -5361,6 +5590,21 @@ mod tests {
             assert!(settings.chat_tools_greenlit_v1);
             assert!(settings.chat_tools.native_tools.read_file);
             assert_eq!(settings.chat_tools.approval_policy, policy);
+        }
+    }
+
+    #[test]
+    fn missing_approval_policy_loads_as_full_access_and_preserves_saved_choices() {
+        for stored in [serde_json::json!({}), serde_json::json!({"chatTools":{}})] {
+            let loaded: Settings = serde_json::from_value(stored).unwrap();
+            assert_eq!(sanitize_settings(loaded).chat_tools.approval_policy, "auto");
+        }
+        for policy in ["always_confirm", "readonly_auto_sensitive_confirm", "auto"] {
+            let loaded: Settings = serde_json::from_value(serde_json::json!({
+                "chatTools":{"approvalPolicy":policy}
+            }))
+            .unwrap();
+            assert_eq!(sanitize_settings(loaded).chat_tools.approval_policy, policy);
         }
     }
 
@@ -5440,6 +5684,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "p".to_string();
         s.screenshot_translation.provider_id = "p".to_string();
@@ -5469,6 +5714,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "lens".to_string(),
@@ -5484,6 +5730,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "translator".to_string();
         s.translator_model = "gpt-4o".to_string();
@@ -5534,6 +5781,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         settings.providers.push(ModelProvider {
             id: "session".to_string(),
@@ -5549,6 +5797,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         settings.default_models.chat.provider_id = "global".to_string();
         settings.default_models.chat.model = "gemini-3.1-flash-lite".to_string();
@@ -5593,6 +5842,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.chat_provider_id = "chat".to_string();
         s.chat_model = "m2".to_string();
@@ -5621,6 +5871,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "vision".to_string(),
@@ -5636,6 +5887,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "title".to_string(),
@@ -5651,6 +5903,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "compression".to_string(),
@@ -5666,6 +5919,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "image".to_string(),
@@ -5681,6 +5935,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "chat".to_string();
         s.translator_model = "chat-model".to_string();
@@ -5741,6 +5996,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "chat".to_string();
         s.translator_model = "m1".to_string();
@@ -5788,6 +6044,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "lens".to_string(),
@@ -5803,6 +6060,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "translator".to_string();
         s.translator_model = "gpt-4o".to_string();
@@ -5826,7 +6084,6 @@ mod tests {
         let mut raw = Settings::default();
         raw.theme = "sepia".to_string();
         raw.theme_color = "mint".to_string();
-        raw.retry_attempts = 0;
         raw.screenshot_translation.ocr_mode = Some(OcrMode::RapidOcr);
         raw.screenshot_translation.use_system_ocr = true;
 
@@ -5834,7 +6091,6 @@ mod tests {
 
         assert_eq!(canonical.theme, "system");
         assert_eq!(canonical.theme_color, "neutral");
-        assert_eq!(canonical.retry_attempts, 1);
         assert_eq!(
             canonical.screenshot_translation.ocr_mode,
             Some(OcrMode::RapidOcr)
@@ -6044,6 +6300,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.lens.provider_id = "nonexistent".to_string();
         s.lens.model = "ghost-model".to_string();
@@ -6070,6 +6327,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         assert_eq!(s.onboarding_status, "completed");
@@ -6099,6 +6357,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         let s = sanitize_settings(s);
         assert_eq!(s.onboarding_status, "pending");
@@ -6121,6 +6380,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.providers.push(ModelProvider {
             id: "active".to_string(),
@@ -6136,6 +6396,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
         s.translator_provider_id = "disabled".to_string();
         s.translator_model = "off-model".to_string();
@@ -6416,7 +6677,6 @@ mod custom_theme_tests {
             "themeColor": "cool",
             "translucentSidebar": true,
             "favoriteModels": ["prov:model"],
-            "retryAttempts": 6,
             "providers": [{
                 "id": "keep-me",
                 "name": "Keep",
@@ -6432,7 +6692,6 @@ mod custom_theme_tests {
         assert_eq!(settings.theme_color, "cool");
         assert!(settings.translucent_sidebar);
         assert_eq!(settings.favorite_models, vec!["prov:model".to_string()]);
-        assert_eq!(settings.retry_attempts, 6);
         assert_eq!(settings.providers.len(), 1);
         assert_eq!(settings.providers[0].id, "keep-me");
         assert_eq!(settings.providers[0].api_keys, vec!["sk-test".to_string()]);

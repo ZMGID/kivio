@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react'
-import { X } from 'lucide-react'
-import { IconButton } from '../../components/Button'
-import { useT } from '../../components/i18n'
+import { ChevronRight, SearchX, X } from 'lucide-react'
+import { Button, IconButton } from '../../components/Button'
+import { useLang, useT } from '../../components/i18n'
 import { SearchInput } from '../../settings/public/controls'
-import { catalogGroups, type NodeCatalogEntry } from './nodeCatalog'
+import { catalogGroups, nodeVisualTone, type NodeCatalogEntry } from './nodeCatalog'
 
 export function AddNodePicker({
   kind,
@@ -17,6 +17,7 @@ export function AddNodePicker({
   onCancel?: () => void
 }) {
   const t = useT()
+  const english = useLang() === 'en'
   const [query, setQuery] = useState('')
   const title = kind === 'trigger' ? t.chatAutomationAddTrigger : t.chatAutomationWhatNext
   const kicker = kind === 'trigger' ? t.chatAutomationKindTrigger : t.chatAutomationKindAction
@@ -34,56 +35,73 @@ export function AddNodePicker({
   }, [kind, presentTypes, q, t])
 
   return (
-    <aside className="kv-automation-inspector kv-automation-picker custom-scrollbar" aria-label={title}>
-      <header className="kv-automation-inspector-head">
-        <div className="kv-automation-picker-heading">
-          <div className="kv-automation-inspector-kicker">{kicker}</div>
-          <h2 className="kv-automation-inspector-title">{title}</h2>
+    <aside className="kv-automation-picker" aria-label={title}>
+      <header className="kv-automation-sheet-top">
+        <div className="kv-automation-side-head">
+          <div className="min-w-0 flex-1">
+            <div className="kv-automation-inspector-kicker">{kicker}</div>
+            <h2 className="kv-automation-inspector-title">{title}</h2>
+          </div>
+          {onCancel ? (
+            <IconButton size="xs" variant="ghost" label={t.cancel} onClick={onCancel}>
+              <X size={14} />
+            </IconButton>
+          ) : null}
         </div>
-        {onCancel ? (
-          <IconButton size="sm" variant="ghost" label={t.cancel} onClick={onCancel}>
-            <X size={14} />
-          </IconButton>
-        ) : null}
+        <SearchInput
+          value={query}
+          onChange={setQuery}
+          placeholder={t.chatAutomationSearchNodes}
+          aria-label={t.chatAutomationSearchNodes}
+          clearLabel={t.dialogClear}
+        />
       </header>
-      <SearchInput
-        className="kv-automation-picker-search"
-        value={query}
-        onChange={setQuery}
-        placeholder={t.chatAutomationSearchNodes}
-        aria-label={t.chatAutomationSearchNodes}
-        clearLabel={t.dialogClear}
-      />
-      <div className="kv-automation-picker-list">
-        {groups.map((group) => (
-          <section key={group.id} className="kv-automation-picker-group">
-            {kind === 'action' ? (
-              <header className="kv-automation-picker-group-head">
-                <h3>{group.title(t)}</h3>
-                <p>{group.hint(t)}</p>
-              </header>
+      <div className="kv-automation-picker-scroll custom-scrollbar">
+        {groups.length === 0 ? (
+          <div className="kv-automation-picker-empty">
+            <SearchX size={20} strokeWidth={1.6} aria-hidden />
+            <span>{english ? 'No matching nodes' : '没有匹配的节点'}</span>
+            {query ? (
+              <Button size="sm" variant="ghost" onClick={() => setQuery('')}>
+                {t.dialogClear}
+              </Button>
             ) : null}
-            {group.entries.map((entry) => {
-              const Icon = entry.icon
-              return (
-                <button
-                  key={entry.type}
-                  type="button"
-                  className="kv-automation-picker-item"
-                  onClick={() => onPick(entry)}
-                >
-                  <span className="kv-automation-picker-icon" aria-hidden>
-                    <Icon size={16} strokeWidth={1.75} />
-                  </span>
-                  <span className="kv-automation-picker-copy">
-                    <span className="kv-automation-picker-title">{entry.label(t)}</span>
-                    <span className="kv-automation-picker-hint">{entry.hint(t)}</span>
-                  </span>
-                </button>
-              )
-            })}
-          </section>
-        ))}
+          </div>
+        ) : (
+          groups.map((group) => (
+            <section key={group.id} className="kv-automation-picker-group">
+              {kind === 'action' ? (
+                <header className="kv-automation-picker-group-head">
+                  <h3>{group.title(t)}</h3>
+                  <p>{group.hint(t)}</p>
+                </header>
+              ) : null}
+              <div className="kv-automation-picker-list">
+                {group.entries.map((entry) => {
+                  const Icon = entry.icon
+                  const tone = nodeVisualTone(entry.type)
+                  return (
+                    <button
+                      key={entry.type}
+                      type="button"
+                      className="kv-automation-picker-item"
+                      onClick={() => onPick(entry)}
+                    >
+                      <span className={`kv-automation-tone-badge kv-automation-picker-icon is-tone-${tone}`} aria-hidden>
+                        <Icon size={16} strokeWidth={1.75} />
+                      </span>
+                      <span className="kv-automation-picker-copy">
+                        <span className="kv-automation-picker-title">{entry.label(t)}</span>
+                        <span className="kv-automation-picker-hint">{entry.hint(t)}</span>
+                      </span>
+                      <ChevronRight size={14} strokeWidth={2} className="kv-automation-picker-arrow" aria-hidden />
+                    </button>
+                  )
+                })}
+              </div>
+            </section>
+          ))
+        )}
       </div>
     </aside>
   )

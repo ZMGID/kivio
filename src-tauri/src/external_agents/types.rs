@@ -7,7 +7,8 @@ use crate::chat::model::ModelUsage;
 #[serde(rename_all = "snake_case")]
 pub enum StreamFormat {
     ClaudeStreamJson,
-    AntigravityStreamJson,
+    #[serde(alias = "antigravity_stream_json")]
+    AntigravityAcp,
     PiRpc,
     AcpJsonRpc,
     CodexAppServer,
@@ -73,6 +74,11 @@ pub enum UpdateStrategy {
         package: &'static str,
         brew_formula: &'static str,
     },
+    NpmPackageMigration {
+        previous_package: &'static str,
+        brew_formula: &'static str,
+        previous_brew_formula: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +118,7 @@ pub enum HistorySourceStrategy {
     ClaudeJsonl,
     CodexRollout,
     GrokDirectory,
+    PiJsonl,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +133,8 @@ pub enum ImportDiscoveryStrategy {
     None,
     FileHistory,
     Acp { replays_history: bool },
+    Antigravity,
+    Dsh,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +165,8 @@ impl AgentImportPolicy {
                 replays_history: false,
             } => CapabilitySupport::Fallback,
             ImportDiscoveryStrategy::FileHistory
+            | ImportDiscoveryStrategy::Antigravity
+            | ImportDiscoveryStrategy::Dsh
             | ImportDiscoveryStrategy::Acp {
                 replays_history: true,
             } => CapabilitySupport::Native,
@@ -176,6 +187,8 @@ pub enum AccountProtocol {
     ClaudeControl,
     CodexAppServer,
     GrokBilling,
+    KimiWeb,
+    AntigravityUsage,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -216,6 +229,7 @@ pub enum RetryStrategy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentRunPolicy {
+    pub chat_mcp_questions: bool,
     pub additional_dirs: AdditionalDirsStrategy,
     pub model_selection: ModelSelectionStrategy,
     pub regenerate: RegenerateStrategy,
@@ -315,6 +329,7 @@ impl AgentLaunchPolicy {
 
 impl AgentRunPolicy {
     pub const STANDARD: Self = Self {
+        chat_mcp_questions: false,
         additional_dirs: AdditionalDirsStrategy::ConversationOnly,
         model_selection: ModelSelectionStrategy::Direct,
         regenerate: RegenerateStrategy::None,
@@ -518,6 +533,7 @@ pub struct RuntimeAgentDef {
     /// unchanged by its argument or protocol builder. Empty means there is no meaningful
     /// user-selectable sandbox capability.
     pub sandbox_options: &'static [(&'static str, &'static str)],
+    pub(crate) delegation: super::delegation::DelegationPolicy,
     pub list_models_args: Option<&'static [&'static str]>,
     pub list_models_timeout_secs: Option<u64>,
     pub models_from_stderr: bool,
@@ -579,6 +595,8 @@ impl RuntimeAgentDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalCliSlashCommand {
+    #[serde(default)]
+    pub is_skill: bool,
     pub name: String,
     pub slash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -602,15 +620,22 @@ pub enum UnifiedAgentEvent {
     TextItemDelta {
         id: String,
         delta: String,
+        phase: Option<crate::chat::types::ChatMessageSegmentPhase>,
     },
     TextItemCompleted {
         id: String,
         text: String,
-        is_answer: bool,
+        phase: Option<crate::chat::types::ChatMessageSegmentPhase>,
     },
     /// The CLI has cleared this request; withdraw its existing host card and waiter.
     InteractionResolved {
         interaction_id: String,
+    },
+    /// A host-rendered question has a public answer card, even when the CLI emits no tool events.
+    QuestionResolved {
+        id: String,
+        name: String,
+        card: Value,
     },
     ThinkingDelta {
         delta: String,
@@ -618,6 +643,11 @@ pub enum UnifiedAgentEvent {
     ToolUse {
         id: String,
         name: String,
+        input: Value,
+    },
+    /// Authoritative inputs reported by the CLI before the tool's result.
+    ToolInputUpdated {
+        tool_use_id: String,
         input: Value,
     },
     /// Latest cumulative partial output of a still-running tool (snapshot, replaces previous).
@@ -628,6 +658,8 @@ pub enum UnifiedAgentEvent {
     ToolResult {
         tool_use_id: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structured_content: Option<Value>,
         is_error: bool,
     },
     Usage {

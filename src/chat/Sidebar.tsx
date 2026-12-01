@@ -9,10 +9,13 @@ import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, Convers
 import { HighlightText } from './searchHighlight'
 import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, PluginIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
 import { ConversationList } from './ConversationList'
+import type { ConversationRunMark } from './hooks/useConversationRunMarks'
+import type { ConversationWaitKind } from './runInteractionInbox'
 import { useScheduledTasks } from './scheduledTasks/useScheduledTasks'
 import { ChatSectionMenu } from './ChatSectionMenu'
 import { ProjectContextMenu } from './ProjectContextMenu'
 import { ProjectDialog } from './ProjectDialog'
+import { ProjectCreateDialog, type ProjectCreateRequest } from './ProjectCreateDialog'
 import { CliImportDialog } from './CliImportDialog'
 import { SetContextMenu } from './SetContextMenu'
 import { SetDialog } from './SetDialog'
@@ -22,7 +25,7 @@ import { getSettingsCached } from '../api/settingsCache'
 import { IconButton } from '../components/Button'
 import { api } from '../api/tauri'
 import { Select } from '../settings/public/controls'
-import { chatApi } from './api'
+import { chatApi, type SidebarConversations } from './api'
 import { applyIdOrder, moveIdToIndex } from '../utils/pointerReorder'
 import { useInsertionReorder } from '../utils/insertionReorder'
 import { applyConversationPins, withPinAt, type ConversationPin } from './conversationPins'
@@ -185,6 +188,8 @@ export interface SidebarProps {
   lang: Lang
   currentConversationId?: string
   generatingConversationIds?: ReadonlySet<string>
+  waitingConversations?: ReadonlyMap<string, ConversationWaitKind>
+  conversationRunMarks?: ReadonlyMap<string, ConversationRunMark>
   optimisticConversations?: ConversationListItem[]
   /**
    * 当前打开的对话。后端 list 排除归档，所以归档后仍开着的对话不会出现在
@@ -644,6 +649,8 @@ export const Sidebar = memo(function Sidebar({
   lang,
   currentConversationId,
   generatingConversationIds = new Set(),
+  waitingConversations,
+  conversationRunMarks,
   optimisticConversations = [],
   openConversation = null,
   selectedProject = null,
@@ -724,6 +731,7 @@ export const Sidebar = memo(function Sidebar({
     [onWidthChange, width],
   )
   const [conversations, setConversations] = useState<ConversationListItem[]>([])
+  const [delegatedParents, setDelegatedParents] = useState<SidebarConversations['delegatedParents']>({})
   const { tasks: scheduledTasks } = useScheduledTasks()
   const scheduledTaskNamesByConversation = useMemo(() => {
     const names = new Map<string, string[]>()
@@ -859,9 +867,10 @@ export const Sidebar = memo(function Sidebar({
         if (!silent) setLoading(true)
         try {
           const results = await Promise.allSettled([
-            chatApi.getConversations(0, 80).then(conversationData => {
+            chatApi.getSidebarConversations().then(catalog => {
               if (!isCurrent() || request.queued) return
-              setConversations(conversationData)
+              setConversations(catalog.conversations)
+              setDelegatedParents(catalog.delegatedParents)
               // Keep optimistic-row handoff in the same React batch.
               sidebarInputsRef.current.onConversationsLoaded?.()
               setLoading(false)
@@ -1178,13 +1187,21 @@ export const Sidebar = memo(function Sidebar({
     })
   }
 
-  const handleSaveProject = async (name: string, rootPath?: string | null) => {
+  const handleCreateProject = (request: ProjectCreateRequest) => saveProject(() => request.kind === 'clone'
+    ? chatApi.cloneProject(request.url, request.parentDir, request.name)
+    : request.ensureRootDir
+      ? chatApi.createProject(request.name, null, null, request.rootPath, { ensureRootDir: true })
+      : chatApi.createProject(request.name, null, null, request.rootPath))
+
+  const handleUpdateProject = (project: ChatProject, name: string, rootPath?: string | null) =>
+    saveProject(() => chatApi.updateProject(project.id, { name, rootPath }))
+
+  /** 新建与编辑共用的收尾：选中项目、刷新侧栏、关闭弹窗；失败留在弹窗里显示。 */
+  const saveProject = async (run: () => Promise<ChatProject>) => {
     setProjectSaving(true)
     setProjectError('')
     try {
-      const project = dialogProject
-        ? await chatApi.updateProject(dialogProject.id, { name, rootPath })
-        : await chatApi.createProject(name, null, null, rootPath)
+      const project = await run()
       onSelectProject(project)
       await loadSidebarData({ silent: true })
       if (flatView) setFlatScope(`project:${project.id}`)
@@ -1242,6 +1259,11 @@ export const Sidebar = memo(function Sidebar({
     }
   }
 
+  const delegatedParent = currentConversationId ? delegatedParents[currentConversationId] : undefined
+  const sidebarConversationId = delegatedParent?.id ?? currentConversationId
+  const sidebarOpenConversation = delegatedParent
+    ?? (openConversation && !delegatedParents[openConversation.id] ? openConversation : null)
+
   const visibleConversations = useMemo(() => {
     // 侧栏永不展示已归档（后端 list 也会滤；这里再兜一层防脏数据/旧索引）
     const active = conversations.filter(
@@ -1250,14 +1272,14 @@ export const Sidebar = memo(function Sidebar({
     // 当前打开的对话即使已被归档 / 不在最近 80 里，也要留在侧栏，否则用户对着正文找不到入口。
     // 刚从侧栏归档的除外：那条在 suppressed 里，不能又并回来。
     const withOpen = (() => {
-      if (!openConversation || suppressedConversationIds.has(openConversation.id)) return active
-      if (active.some((item) => item.id === openConversation.id)) return active
-      return [{ ...openConversation, archived: false }, ...active]
+      if (!sidebarOpenConversation || suppressedConversationIds.has(sidebarOpenConversation.id)) return active
+      if (active.some((item) => item.id === sidebarOpenConversation.id)) return active
+      return [{ ...sidebarOpenConversation, archived: false }, ...active]
     })()
     if (optimisticConversations.length === 0) return applyPinOverrides(withOpen, pinOverrides)
     const realById = new Map(withOpen.map((item) => [item.id, item]))
     const visibleOptimisticConversations = optimisticConversations.filter((item) => {
-      if (item.archived || suppressedConversationIds.has(item.id)) return false
+      if (item.archived || suppressedConversationIds.has(item.id) || delegatedParents[item.id]) return false
       const real = realById.get(item.id)
       // 真实列表里没有 → 保留。新会话从创建到首次 refetch 之间只存在于乐观列表；run 刚结束
       // 的那次 commit 里 generating 已清、refetch 还没落地，此刻若按 generating 判丢弃，
@@ -1278,7 +1300,7 @@ export const Sidebar = memo(function Sidebar({
       ...visibleOptimisticConversations,
       ...withOpen.filter((item) => !optimisticIds.has(item.id)),
     ], pinOverrides)
-  }, [conversations, generatingConversationIds, openConversation, optimisticConversations, pinOverrides, suppressedConversationIds])
+  }, [conversations, delegatedParents, generatingConversationIds, sidebarOpenConversation, optimisticConversations, pinOverrides, suppressedConversationIds])
 
   const normalizedSearchQuery = searchQuery.trim().toLowerCase()
 
@@ -1869,9 +1891,11 @@ export const Sidebar = memo(function Sidebar({
                         <ConversationList
                           conversations={previewConversations}
                           reorder={conversationReorderFor(project.id)}
-                          currentConversationId={currentConversationId}
+                          currentConversationId={sidebarConversationId}
                           generatingConversationIds={generatingConversationIds}
+                          waitingConversations={waitingConversations}
                           titleGeneratingConversationIds={titleGeneratingIds}
+                          conversationRunMarks={conversationRunMarks}
                           scheduledTaskNamesByConversation={scheduledTaskNamesByConversation}
                           projects={projects}
                           sets={sets}
@@ -2021,9 +2045,11 @@ export const Sidebar = memo(function Sidebar({
                             <ConversationList
                               conversations={previewConversations}
                               reorder={conversationReorderFor(set.id)}
-                              currentConversationId={currentConversationId}
+                              currentConversationId={sidebarConversationId}
                               generatingConversationIds={generatingConversationIds}
+                              waitingConversations={waitingConversations}
                               titleGeneratingConversationIds={titleGeneratingIds}
+                              conversationRunMarks={conversationRunMarks}
                               scheduledTaskNamesByConversation={scheduledTaskNamesByConversation}
                               projects={projects}
                               sets={sets}
@@ -2092,9 +2118,11 @@ export const Sidebar = memo(function Sidebar({
                     <ConversationList
                       conversations={listedConversations}
                       cardLayout={flatView}
-                      currentConversationId={currentConversationId}
+                      currentConversationId={sidebarConversationId}
                       generatingConversationIds={generatingConversationIds}
+                      waitingConversations={waitingConversations}
                       titleGeneratingConversationIds={titleGeneratingIds}
+                      conversationRunMarks={conversationRunMarks}
                       scheduledTaskNamesByConversation={scheduledTaskNamesByConversation}
                       projects={projects}
                       sets={sets}
@@ -2168,12 +2196,20 @@ export const Sidebar = memo(function Sidebar({
         />
       )}
 
-      {dialogProject !== undefined && (
+      {dialogProject === null && (
+        <ProjectCreateDialog
+          saving={projectSaving}
+          error={projectError}
+          onCreate={(request) => void handleCreateProject(request)}
+          onClose={() => setDialogProject(undefined)}
+        />
+      )}
+      {dialogProject && (
         <ProjectDialog
           project={dialogProject}
           saving={projectSaving}
           error={projectError}
-          onSave={(name, rootPath) => void handleSaveProject(name, rootPath)}
+          onSave={(name, rootPath) => void handleUpdateProject(dialogProject, name, rootPath)}
           onClose={() => setDialogProject(undefined)}
         />
       )}

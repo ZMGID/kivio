@@ -23,7 +23,10 @@ pub use sandbox_exports::{
     SandboxExportContext,
 };
 pub use shell::run_command;
-pub(crate) use shell::{apply_plugin_bin_path, build_shell_command};
+pub(crate) use shell::{
+    apply_plugin_bin_path, bash_output_with_outcome, build_shell_command, run_command_with_outcome,
+    ShellToolOutcome,
+};
 pub use shell::{
     bash_foreground_timeout_ms, bash_output, kill_background, kill_process_group, list_background,
     run_captured_command, run_command_shell_hint, BackgroundCommand, BackgroundCommandStatus,
@@ -111,6 +114,50 @@ impl NativeToolWorkspace {
             self.default_directory.as_deref()
         } else {
             None
+        }
+    }
+
+    pub(crate) fn contains_read_targets(&self, name: &str, arguments: &serde_json::Value) -> bool {
+        let root = self
+            .project
+            .as_ref()
+            .and_then(|p| p.root_path.as_ref())
+            .or(self.default_directory.as_ref());
+        let Some(root) = root.and_then(|root| fs::canonicalize(root).ok()) else {
+            return false;
+        };
+        let inside = |raw: &str| {
+            resolve_tool_read_path(self, raw)
+                .ok()
+                .filter(|path| path.exists() && path.starts_with(&root))
+        };
+        let path = arguments["path"]
+            .as_str()
+            .filter(|path| !path.trim().is_empty());
+        match name {
+            "read" => {
+                if arguments["artifact_ids"]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty())
+                {
+                    return false;
+                }
+                let mut paths = path
+                    .into_iter()
+                    .chain(
+                        arguments["paths"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|p| p.as_str()),
+                    )
+                    .peekable();
+                paths.peek().is_some() && paths.all(|path| inside(path).is_some())
+            }
+            "ls" => inside(path.unwrap_or(".")).is_some_and(|p| p.is_dir()),
+            // Recursive searches can follow file links while inspecting matches.
+            "grep" => inside(path.unwrap_or(".")).is_some_and(|p| p.is_file()),
+            _ => false,
         }
     }
 

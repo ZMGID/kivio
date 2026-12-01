@@ -1,3 +1,4 @@
+pub(crate) mod agent_handoff;
 pub(crate) mod agent_presentation;
 pub(crate) mod context_notes;
 pub(crate) mod runtime_injections;
@@ -14,6 +15,7 @@ pub mod export;
 pub(crate) mod external_send;
 pub mod gc;
 pub mod goal;
+pub(crate) mod history_projection;
 pub mod hooks;
 mod image_collage;
 pub mod image_generation;
@@ -27,11 +29,14 @@ pub mod model;
 pub(crate) mod model_database;
 pub mod model_metadata;
 pub(crate) mod notification_viewing;
+pub(crate) mod orchestration;
+pub(crate) mod orchestration_queue;
 pub mod plan;
 pub mod plan_document;
 pub mod popout;
 #[cfg(debug_assertions)]
 pub mod probe;
+pub(crate) mod project_clone;
 pub mod protocol;
 pub(crate) mod provider_runtime;
 pub mod repository;

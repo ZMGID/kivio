@@ -21,13 +21,17 @@ use super::super::types::{
     PromptInputFormat, RuntimeAgentDef, RuntimeBuildOptions, RuntimeContext, StreamFormat,
 };
 
-/// 探测彻底失败时的静态兜底 — 与 desktop-cc-gui `generatedModelCatalog.json` 四档一致。
-const FALLBACK_MODELS: &[(&str, &str)] = &[
-    ("default", "Default"),
-    ("gpt-5.6-sol", "gpt-5.6-sol"),
-    ("gpt-5.6-terra", "gpt-5.6-terra"),
-    ("gpt-5.6-luna", "gpt-5.6-luna"),
-    ("gpt-5.5", "gpt-5.5"),
+/// Offline choices only. A live catalog always controls account availability.
+pub(crate) const FALLBACK_MODELS: &[(&str, &str)] = &[
+    ("gpt-6.2-astra", "GPT-6.2 Astra"),
+    ("gpt-6.2-sol", "GPT-6.2 Sol"),
+    ("gpt-6-astra", "GPT-6 Astra"),
+    ("gpt-6.1-sol", "GPT-6.1 Sol"),
+    ("gpt-6-luna", "GPT-6 Luna"),
+    ("gpt-5.6-sol", "GPT-5.6 Sol"),
+    ("gpt-5.6-terra", "GPT-5.6 Terra"),
+    ("gpt-5.6-luna", "GPT-5.6 Luna"),
+    ("gpt-5.5", "GPT-5.5"),
 ];
 
 const REASONING: &[(&str, &str)] = &[
@@ -84,6 +88,7 @@ pub(crate) fn launch_config(
 pub(crate) fn is_missing_codex_thread_error(raw: &str) -> bool {
     let hay = raw.to_ascii_lowercase();
     hay.contains("thread not found")
+        || hay.contains("no rollout found for thread id")
         || hay.contains("unknown thread")
         || hay.contains("no such thread")
         || hay.contains("thread does not exist")
@@ -98,13 +103,14 @@ pub const CODEX_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     auth_probe_args: Some(&["login", "status"]),
     fallback_models: FALLBACK_MODELS,
     reasoning_options: REASONING,
+    delegation: crate::external_agents::delegation::CODEX,
     sandbox_options: &[
         // Codex 原生计划模式（collaborationMode plan，线程只读），见
         // `codex_app_server::CODEX_PLAN_MODE`。
         ("plan", "计划 (只读)"),
         ("read-only", "只读"),
-        ("workspace-write", "工作区写 (默认)"),
-        ("danger-full-access", "完全"),
+        ("workspace-write", "工作区写"),
+        ("danger-full-access", "完全 (默认)"),
     ],
     list_models_args: Some(&["debug", "models"]),
     // `codex debug models` cold-start can exceed 5s（首次要拉配置/鉴权）；给 15s 免误判失败（F4）。
@@ -170,6 +176,9 @@ mod tests {
     #[test]
     fn missing_codex_thread_is_recognized() {
         assert!(is_missing_codex_thread_error("thread not found: thr_abc"));
+        assert!(is_missing_codex_thread_error(
+            "thread-start: no rollout found for thread id thr_abc"
+        ));
         assert!(is_missing_codex_thread_error("Unknown thread"));
         assert!(!is_missing_codex_thread_error(
             "codex app-server handshake timeout"

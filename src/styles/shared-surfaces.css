@@ -258,27 +258,28 @@ dialog.kv-modal.is-closing::backdrop {
   animation: chat-motion-fade-out var(--kv-dur-fast) var(--kv-ease-in) both;
 }
 
-/* 焦点环只在键盘操作时出现。data-focus-source 由 index.html 按最近输入来源维护：
+/* 焦点环只在键盘导航时出现。data-focus-source 由 input-bootstrap.js 按最近输入来源维护：
    鼠标/触控操作期间，脚本聚焦（确认框默认按钮、菜单关闭还焦点等）也不画环，
-   覆盖原生 outline 与各处 focus-visible:ring / outline 写法。文本输入框照常显示聚焦态。 */
-html[data-focus-source="pointer"] :focus-visible:not(input, textarea, select, [contenteditable]) {
+   覆盖原生 outline 与各处 focus-visible:ring / outline 写法。文本输入类控件照常显示聚焦态。 */
+html[data-focus-source="pointer"] :focus-visible:not(
+  input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="range"]),
+  textarea,
+  select,
+  [contenteditable]
+) {
   outline: none !important;
   --tw-ring-shadow: 0 0 #0000 !important;
 }
 
-/* 按钮统一的键盘焦点环（模态 <dialog> 在顶层、不在 .chat-window-shell 内，需单独列出）。 */
-:is(.chat-window-shell, dialog.kv-modal) button:focus {
+/* 按钮统一的键盘焦点兜底（模态 <dialog> 在顶层、不在 .chat-window-shell 内，需单独列出）。
+   使用零特异性 :where 避免与共享基础控件或局部 :focus-visible 叠加出双层焦点环。 */
+:where(.chat-window-shell, dialog.kv-modal) :where(button:focus) {
   outline: none;
 }
 
-html[data-focus-source="keyboard"] :is(.chat-window-shell, dialog.kv-modal) button:focus-visible {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
-  /* 键盘聚焦时焦点环缓入；失焦时瞬退（不拖尾），是更利落的行为。 */
-  transition: box-shadow var(--kv-dur-fast) var(--kv-ease-out);
-}
-
-html.dark[data-focus-source="keyboard"] :is(.chat-window-shell, dialog.kv-modal) button:focus-visible {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+:where(html[data-focus-source="keyboard"] :is(.chat-window-shell, dialog.kv-modal) button:focus-visible) {
+  outline: 2px solid var(--kv-focus-ring);
+  outline-offset: -2px;
 }
 
 /* 应用内确认 / 提示框（src/components/AppDialog.tsx）。外框、配色、阴影沿用 .kv-modal，
@@ -318,15 +319,20 @@ html.dark[data-focus-source="keyboard"] :is(.chat-window-shell, dialog.kv-modal)
 }
 
 /* Shared operation feedback, clear of native titlebar controls. */
+/* 滚动容器会裁剪卡片阴影：内边距给阴影留位，卡片位置仍是 top 52px / right 16px。 */
 .kv-notices {
   position: fixed;
-  top: 52px;
-  right: 16px;
-  width: min(340px, calc(100vw - 32px));
+  top: 36px;
+  right: 0;
+  box-sizing: border-box;
+  /* 卡片宽 = min(340px, 100vw - 32px)，与左右各 16px 内边距相加。 */
+  width: min(372px, 100vw);
+  padding: 16px 16px 20px;
   z-index: 10000;
   display: grid;
+  align-content: start;
   pointer-events: none;
-  max-height: calc(100vh - 68px);
+  max-height: calc(100vh - 36px);
   overflow-y: auto;
 }
 /* 每条提示占一个槽：间距放在槽内，退场时槽高收到 0，下方提示平滑补位而不是跳上来。 */
@@ -407,3 +413,82 @@ html.dark[data-focus-source="keyboard"] :is(.chat-window-shell, dialog.kv-modal)
   color: var(--text-muted);
 }
 .kv-sidebar-nav-label { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* CLI 订阅套餐等级徽章：设置「使用限制」页与聊天标题栏额度弹层共用。 */
+.cli-limits-plan {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--theme-surface-muted);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.cli-limits-plan--sm {
+  padding: 1.5px 7px;
+  font-size: 10.5px;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.cli-limits-plan[data-tone="free"] {
+  color: var(--text-muted);
+}
+
+.cli-limits-plan[data-tone="entry"] {
+  background: var(--theme-surface-active);
+}
+
+.cli-limits-plan[data-tone="standard"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.cli-limits-plan[data-tone="team"] {
+  background: color-mix(in srgb, var(--theme-surface-muted) 85%, #17987e);
+  box-shadow: inset 0 0 0 1px rgb(23 152 126 / 32%);
+}
+
+.cli-limits-plan:is([data-tone="advanced"], [data-tone="premium"], [data-tone="flagship"], [data-tone="enterprise"]) {
+  background:
+    linear-gradient(118deg, transparent 23%, var(--plan-highlight) 47%, transparent 67%),
+    linear-gradient(105deg, var(--plan-start), var(--plan-end));
+  color: #fff;
+  box-shadow: inset 0 0 0 1px var(--plan-rim), 0 1px 4px var(--plan-shadow);
+}
+
+.cli-limits-plan[data-tone="advanced"] {
+  --plan-start: #173051;
+  --plan-end: #23517b;
+  --plan-highlight: rgb(182 219 255 / 15%);
+  --plan-rim: rgb(182 219 255 / 30%);
+  --plan-shadow: rgb(21 54 95 / 24%);
+}
+
+.cli-limits-plan[data-tone="premium"] {
+  --plan-start: color-mix(in srgb, #202b75 83%, var(--accent));
+  --plan-end: #6630a3;
+  --plan-highlight: rgb(189 211 255 / 27%);
+  --plan-rim: rgb(207 194 255 / 50%);
+  --plan-shadow: rgb(75 52 164 / 32%);
+}
+
+.cli-limits-plan[data-tone="flagship"] {
+  --plan-start: #301b42;
+  --plan-end: #71343a;
+  --plan-highlight: rgb(255 208 140 / 29%);
+  --plan-rim: rgb(255 212 149 / 56%);
+  --plan-shadow: rgb(105 52 52 / 35%);
+}
+
+.cli-limits-plan[data-tone="enterprise"] {
+  --plan-start: #183447;
+  --plan-end: #1e5b58;
+  --plan-highlight: rgb(156 230 215 / 19%);
+  --plan-rim: rgb(143 220 201 / 36%);
+  --plan-shadow: rgb(23 81 79 / 29%);
+}

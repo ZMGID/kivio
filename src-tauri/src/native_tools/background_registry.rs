@@ -156,6 +156,17 @@ impl BackgroundCommandRegistry {
             .map(BackgroundCommandSnapshot::from)
             .collect()
     }
+
+    pub(crate) fn pending_owners(&self) -> HashSet<String> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|job| process_pending(job))
+            .filter_map(|job| job.conversation_id.clone())
+            .collect()
+    }
+
     pub(crate) fn complete(&self, id: &str, status: Status) {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let completed = jobs

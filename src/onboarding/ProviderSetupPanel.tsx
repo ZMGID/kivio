@@ -1,8 +1,9 @@
+import { providerModelLabel } from '../data/modelCatalog'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { api, isOpenCodeFree, providerAuthenticationReady, type ModelProvider, type ProviderApiFormat, type Settings } from '../api/tauri'
-import { applyModelCatalog } from '../data/modelCatalog'
-import { ModelPairSelect, ProviderModelsPicker } from '../settings/public/modelSelection'
+import { ErrorNotice } from '../components/AppNotice'
+import { ModelPairSelect, ProviderModelsPicker, useProviderCatalogController } from '../settings/public/modelSelection'
 import { Button, IconButton } from '../components/Button'
 import { Input, Label, Select } from '../settings/public/controls'
 import type { I18n, Lang } from '../components/i18n'
@@ -211,15 +212,21 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
   const initializedRef = useRef(false)
   const [activeProviderId, setActiveProviderId] = useState(() => resolveActiveProviderId(settings))
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
-  const [fetching, setFetching] = useState(false)
+  const catalog = useProviderCatalogController({
+    fetch: api.fetchModelCatalog,
+    getProvider: id => settings.providers.find(item => item.id === id),
+    apply: (id, patch) => onChange(updateProviderInSettings(settings, id, patch)),
+  })
   const [testing, setTesting] = useState(false)
-  const [testFeedback, setTestFeedback] = useState<{ ok: boolean; message: string } | null>(null)
+  const [testFeedback, setTestFeedback] = useState<{ provider: ModelProvider; ok: boolean; message: string } | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
 
   const provider = useMemo(
     () => settings.providers.find((item) => item.id === activeProviderId),
     [activeProviderId, settings.providers],
   )
+  const primaryKey = provider?.apiKeys[0]?.trim()
+  const primaryKeyDisabled = Boolean(primaryKey && !provider?.request.oauth && provider?.disabledKeyIndices?.includes(0))
 
   useEffect(() => {
     if (initializedRef.current) return
@@ -267,51 +274,32 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
     setActiveProviderId(resolveActiveProviderId(next))
   }, [onChange, provider, settings])
 
-  const fetchModels = async () => {
-    if (!provider || fetching) return
-    setFetching(true)
-    try {
-      const catalog = await api.fetchModelCatalog(provider.id, {
-        id: provider.id,
-        baseUrl: provider.baseUrl,
-        apiKeys: provider.apiKeys,
-        activeKeyIndex: provider.activeKeyIndex,
-        apiFormat: provider.apiFormat,
-        request: provider.request,
-      })
-      updateProvider(applyModelCatalog(provider, catalog))
-    } catch (err) {
-      console.error('Failed to fetch models:', err)
-    } finally {
-      setFetching(false)
-    }
-  }
-
   const handleTestConnection = async () => {
-    if (!provider) return
+    if (!provider || primaryKeyDisabled) return
     setTesting(true)
     setTestFeedback(null)
     try {
       const result = await api.testProviderConnection(provider.id, {
         id: provider.id,
         baseUrl: provider.baseUrl,
-        apiKeys: provider.apiKeys,
-        activeKeyIndex: provider.activeKeyIndex,
+        apiKeys: primaryKey ? [primaryKey] : [],
+        disabledKeyIndices: [],
         apiFormat: provider.apiFormat,
         request: provider.request,
         model: provider.enabledModels[0] ?? provider.availableModels[0],
       })
       if (result.success) {
-        setTestFeedback({ ok: true, message: t.connectionOk })
+        setTestFeedback({ provider, ok: true, message: t.connectionOk })
       } else {
         setTestFeedback({
+          provider,
           ok: false,
           message: `${t.connectionFailed}${result.error || 'Unknown error'}`,
         })
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      setTestFeedback({ ok: false, message: `${t.connectionFailed}${message}` })
+      setTestFeedback({ provider, ok: false, message: `${t.connectionFailed}${message}` })
     } finally {
       setTesting(false)
     }
@@ -330,6 +318,7 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
 
   return (
     <>
+      {catalog.error && <ErrorNotice message={catalog.error} />}
       <OnboardingBlock order={0} label={t.onboardingProviderList}>
         <div className="onboarding-pick-grid">
           {settings.providers.map((item) => (
@@ -353,7 +342,7 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
               data-tauri-drag-region="false"
             >
               <ProviderIcon name={preset.name} baseUrl={preset.baseUrl} size={14} />
-              {preset.name}
+              {preset.label?.[lang] ?? preset.name}
             </button>
           ))}
           <button
@@ -388,6 +377,8 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
             key={provider.id}
             provider={provider}
             lang={lang}
+            onFetchModels={catalog.fetchModels}
+            settings={settings}
             authorizedNotice={t.onboardingProviderAuthorized}
             onUpdateProvider={(id, patch) => onChange(updateProviderInSettings(settings, id, patch))}
           />
@@ -439,10 +430,21 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
             <Input
               type="password"
               value={provider.apiKeys[0] || ''}
-              onChange={(value) => updateProvider({ apiKeys: [value.trim(), ...provider.apiKeys.slice(1)] })}
+              onChange={(value) => {
+                const key = value.trim()
+                updateProvider({
+                  apiKeys: [key, ...provider.apiKeys.slice(1)],
+                  disabledKeyIndices: key && key !== primaryKey
+                    ? provider.disabledKeyIndices?.filter(index => index !== 0)
+                    : provider.disabledKeyIndices,
+                })
+              }}
               placeholder="sk-..."
               mono
             />
+            {primaryKeyDisabled && <Button variant="ghost" size="sm" onClick={() => updateProvider({
+              disabledKeyIndices: provider.disabledKeyIndices?.filter(index => index !== 0),
+            })}>{lang === 'zh' ? '启用此密钥' : 'Enable this key'}</Button>}
             <p className="onboarding-field-hint">{t.onboardingProviderKeyHint}</p>
             {(() => {
               // 命中快速预设 baseUrl 时，给出「获取 API Key」外链引导申请（与设置页一致）。
@@ -466,7 +468,7 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
           <div className="onboarding-action-row">
             <Button
               onClick={() => void handleTestConnection()}
-              disabled={testing || !providerAuthenticationReady(provider)}
+              disabled={testing || primaryKeyDisabled || !providerAuthenticationReady(provider)}
               data-tauri-drag-region="false"
             >
               {testing ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
@@ -481,7 +483,7 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
               {t.onboardingProviderManageModels}
               {provider.enabledModels.length > 0 ? ` · ${provider.enabledModels.length}` : ''}
             </Button>
-            {testFeedback ? (
+            {testFeedback?.provider === provider ? (
               <span className={`kv-tag ${testFeedback.ok ? 'ok' : 'danger'}`}>{testFeedback.message}</span>
             ) : null}
             <IconButton
@@ -502,7 +504,7 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
               {provider.enabledModels.map((model) => (
                 <span key={model} className="onboarding-model-chip">
                   <Check size={12} />
-                  {model}
+                  {providerModelLabel(model, provider)}
                 </span>
               ))}
             </div>
@@ -623,9 +625,9 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
             addAllModels: lang === 'zh' ? '添加当前列表中的全部模型' : 'Add all models in the current list',
             close: lang === 'zh' ? '关闭' : 'Close',
           }}
-          fetching={fetching}
+          fetching={catalog.fetchingProviderIds.has(provider.id)}
           onClose={() => setModelPickerOpen(false)}
-          onFetch={() => void fetchModels()}
+          onFetch={() => void catalog.fetchModels(provider.id)}
           onAdd={(model) => {
             if (provider.enabledModels.includes(model)) return
             onChange(updateProviderInSettings(settings, provider.id, {

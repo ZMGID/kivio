@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createBlankAutomation, createFlowNode, connectNodes } from './graph'
-import { dataFields, insertReference, upstreamNodes, workflowIssues } from './workflowData'
+import { dataFields, insertReference, mergeValidationIssues, upstreamNodes, workflowIssues } from './workflowData'
 
 describe('workflow data mapping', () => {
   it('limits a context slot to its owning Agent’s upstream path', () => {
@@ -48,5 +48,24 @@ describe('workflow data mapping', () => {
     }))
     agent.data.agent = { prompt: 'configured' }
     expect(workflowIssues(graph).some((issue) => issue.nodeId === agent.id)).toBe(false)
+  })
+
+  it('deduplicates redundant empty-graph server errors and orders errors before warnings', () => {
+    const merged = mergeValidationIssues(
+      [
+        { nodeId: 'n1', severity: 'warning', message: '尚未连接输入' },
+        { severity: 'error', message: '添加并启用一个触发器' },
+      ],
+      [
+        { severity: 'error', message: '自动化中没有节点' },
+        { severity: 'error', message: '至少需要一个触发器' },
+        { nodeId: 'n2', severity: 'error', message: '填写请求地址' },
+      ],
+    )
+    expect(merged).toEqual([
+      { severity: 'error', message: '添加并启用一个触发器' },
+      { nodeId: 'n2', severity: 'error', message: '填写请求地址' },
+      { nodeId: 'n1', severity: 'warning', message: '尚未连接输入' },
+    ])
   })
 })

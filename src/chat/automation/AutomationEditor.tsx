@@ -1,12 +1,13 @@
 import { ErrorNotice } from '../../components/AppNotice'
 import { notifyError } from '../../components/appNoticeStore'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   Background,
   BackgroundVariant,
   ConnectionLineType,
-  Controls,
   MarkerType,
+  Panel,
   ReactFlow,
   ReactFlowProvider,
   addEdge,
@@ -14,6 +15,7 @@ import {
   useEdgesState,
   useNodesState,
   useReactFlow,
+  useViewport,
   type Connection,
   type Edge,
   type OnConnect,
@@ -24,14 +26,27 @@ import {
 import '@xyflow/react/dist/style.css'
 import './automation.css'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
-import { ArrowLeft, Download, Play, Plus, Square } from 'lucide-react'
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowLeft,
+  Download,
+  LayoutGrid,
+  Loader2,
+  Maximize2,
+  Minus,
+  Play,
+  Plus,
+  Square,
+  Workflow,
+} from 'lucide-react'
 import { isTauriRuntime } from '../../api/tauri'
-import { Button } from '../../components/Button'
+import { Button, IconButton } from '../../components/Button'
 import { Toggle } from '../../settings/public/controls'
 import { useT, useLang } from '../../components/i18n'
 import { useDocumentDark } from '../../theme/useDocumentDark'
 import { WorkflowWorkbench } from './WorkflowWorkbench'
-import { localizeValidationIssue, workflowIssues } from './workflowData'
+import { localizeValidationIssue, mergeValidationIssues, workflowIssues } from './workflowData'
 import { ValidationContext } from './nodes/chrome'
 import type { ValidationIssue, NodeOutput } from '../../api/automationContracts'
 import { AddNodePicker } from './AddNodePicker'
@@ -40,7 +55,9 @@ import { NodeInspector } from './NodeInspector'
 import { RunDetails } from './RunDetails'
 import { RunStatusCapsule } from './RunStatusCapsule'
 import { useAutomationRunState } from './useAutomationRunState'
+import type { AutomationSaveStatus } from './automationDraftStore'
 import {
+  autoLayoutNodes,
   canConnect,
   connectNodes,
   createFlowNode,
@@ -51,7 +68,7 @@ import {
   pickAppendSource,
   pruneDanglingBranchEdges,
 } from './graph'
-import { SLOT_CATALOG, type NodeCatalogEntry } from './nodeCatalog'
+import { SLOT_CATALOG, TRIGGER_CATALOG, type NodeCatalogEntry } from './nodeCatalog'
 import {
   AGENT_SLOTS,
   connectSlotEdge,
@@ -79,6 +96,12 @@ import type {
   FlowNode as FlowNodeModel,
 } from '../../api/automationContracts'
 
+export interface AutomationEditorSaveStatus {
+  status: AutomationSaveStatus
+  error: string
+  remoteHint: string
+  onRetry: () => void
+}
 
 const nodeTypes = {
   'trigger.manual': FlowNode,
@@ -102,7 +125,7 @@ const nodeTypes = {
 
 const edgeTypes = { action: ActionEdge }
 
-const EDGE_MARKER = { type: MarkerType.ArrowClosed, width: 16, height: 16 }
+const EDGE_MARKER = { type: MarkerType.ArrowClosed, width: 15, height: 15 }
 
 /** 所有边都经这里补齐渲染属性（自定义边类型 + 箭头）；persist 时会被剥掉，不落盘。 */
 function withEdgeChrome(edge: {
@@ -172,19 +195,88 @@ function persist(
   }
 }
 
+function CanvasDock({
+  hasNodes,
+  english,
+  onTidyLayout,
+}: {
+  hasNodes: boolean
+  english: boolean
+  onTidyLayout: () => void
+}) {
+  const { zoomIn, zoomOut, zoomTo, fitView } = useReactFlow()
+  const { zoom } = useViewport()
+  const say = (zh: string, en: string) => (english ? en : zh)
+  return (
+    <Panel position="bottom-left">
+      <div className="kv-automation-canvas-dock" role="toolbar" aria-label={say('画布视图控制', 'Canvas view controls')}>
+        <IconButton
+          size="xs"
+          variant="ghost"
+          label={say('缩小', 'Zoom out')}
+          onClick={() => void zoomOut({ duration: 180 })}
+        >
+          <Minus size={13} strokeWidth={2} />
+        </IconButton>
+        <button
+          type="button"
+          className="kv-automation-zoom-readout"
+          title={say('重置为 100%', 'Reset zoom to 100%')}
+          onClick={() => void zoomTo(1, { duration: 180 })}
+        >
+          {Math.round(zoom * 100)}%
+        </button>
+        <IconButton
+          size="xs"
+          variant="ghost"
+          label={say('放大', 'Zoom in')}
+          onClick={() => void zoomIn({ duration: 180 })}
+        >
+          <Plus size={13} strokeWidth={2} />
+        </IconButton>
+        <span className="kv-automation-canvas-dock-rule" aria-hidden />
+        <IconButton
+          size="xs"
+          variant="ghost"
+          label={say('适应画布', 'Fit view')}
+          disabled={!hasNodes}
+          onClick={() => void fitView({ padding: 0.22, duration: 220, maxZoom: 1.1 })}
+        >
+          <Maximize2 size={12} strokeWidth={2} />
+        </IconButton>
+        <IconButton
+          size="xs"
+          variant="ghost"
+          label={say('整理布局', 'Tidy layout')}
+          disabled={!hasNodes}
+          onClick={onTidyLayout}
+        >
+          <LayoutGrid size={13} strokeWidth={2} />
+        </IconButton>
+      </div>
+    </Panel>
+  )
+}
+
 function EditorInner({
   automation,
   onChange,
   onBack,
   onFlushSave,
+  saveStatus,
+  titlebarHost = null,
 }: {
   automation: Automation
   onChange: (next: Automation) => void
   onBack: () => void
   onFlushSave: () => Promise<void>
+  saveStatus?: AutomationEditorSaveStatus
+  titlebarHost?: HTMLDivElement | null
 }) {
   const t = useT()
   const dark = useDocumentDark()
+  const english = useLang() === 'en'
+  const say = (zh: string, en: string) => (english ? en : zh)
   const [nodes, setNodes] = useNodesState<AutomationRfNode>(toRfNodes(automation.nodes))
   const [edges, setEdges, onEdgesChange] = useEdgesState(toRfEdges(automation))
   const [selectedId, setSelectedId] = useState<string | null>(
@@ -192,22 +284,26 @@ function EditorInner({
   )
   const [historyRunId, setHistoryRunId] = useState<string | null>(null)
   const [picker, setPicker] = useState<'trigger' | 'action' | null>(null)
+  const [checksOpen, setChecksOpen] = useState(false)
+  const [checksPos, setChecksPos] = useState<{ top: number; right: number }>({ top: 52, right: 16 })
+  const checksRef = useRef<HTMLDivElement>(null)
+  const checksPopoverRef = useRef<HTMLDivElement>(null)
   const { running, setRunning, runError, setRunError, nodeStatus, nodeOutput, runs, liveStartedAt, runData } = useAutomationRunState(automation.id)
-  const english = useLang() === 'en'
   const localIssues = useMemo(() => workflowIssues(automation, english), [automation, english])
   const [serverValidation, setServerValidation] = useState<{
     automationId: string
     issues: ValidationIssue[]
   }>({ automationId: automation.id, issues: [] })
+
   useEffect(() => {
     let disposed = false
     if (!isTauriRuntime()) return
     const timer = window.setTimeout(() => {
-      void automationApi.validate(automation).then((issues) => {
+      void automationApi.validate(automation).then((found) => {
         if (!disposed) {
           setServerValidation({
             automationId: automation.id,
-            issues: issues
+            issues: found
               .filter((issue) => !automation.nodes.find((node) => node.id === issue.nodeId)?.data.disabled)
               .map((issue) => localizeValidationIssue(issue, english)),
           })
@@ -216,31 +312,60 @@ function EditorInner({
     }, 300)
     return () => { disposed = true; window.clearTimeout(timer) }
   }, [automation, english])
+
   const issues = useMemo(() => {
     const serverIssues = serverValidation.automationId === automation.id
       ? serverValidation.issues
       : []
-    return [...localIssues, ...serverIssues.filter((issue) =>
-      !localIssues.some((local) => local.nodeId === issue.nodeId
-        && local.severity === issue.severity
-        && local.message === issue.message))]
+    return mergeValidationIssues(localIssues, serverIssues)
   }, [automation.id, localIssues, serverValidation])
+
+  useEffect(() => {
+    if (!checksOpen) return
+    const updatePos = () => {
+      const rect = checksRef.current?.getBoundingClientRect()
+      if (!rect) return
+      setChecksPos({
+        top: rect.bottom + 8,
+        right: Math.max(12, window.innerWidth - rect.right),
+      })
+    }
+    updatePos()
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node
+      if (checksRef.current?.contains(target) || checksPopoverRef.current?.contains(target)) return
+      setChecksOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setChecksOpen(false)
+    }
+    window.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('resize', updatePos)
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', updatePos)
+    }
+  }, [checksOpen])
+
   const viewportRef = useRef<Viewport>(automation.viewport)
   const pendingAddRef = useRef<AddIntent | null>(null)
   const nodesRef = useRef(nodes)
   const edgesRef = useRef(edges)
   nodesRef.current = nodes
   edgesRef.current = edges
-  const { screenToFlowPosition, fitView } = useReactFlow()
+  const rf = useReactFlow()
+  const { screenToFlowPosition } = rf
 
   const selected = useMemo((): FlowNodeModel | null => {
-    const rf = nodes.find((node) => node.id === selectedId)
-    if (!rf?.type) return null
+    const rfNode = nodes.find((node) => node.id === selectedId)
+    if (!rfNode?.type) return null
     return {
-      id: rf.id,
-      type: rf.type as AutomationNodeType,
-      position: rf.position,
-      data: rf.data,
+      id: rfNode.id,
+      type: rfNode.type as AutomationNodeType,
+      position: rfNode.position,
+      data: rfNode.data,
     }
   }, [nodes, selectedId])
   const hasTrigger = nodes.some((node) => isTriggerType(node.type ?? ''))
@@ -314,6 +439,22 @@ function EditorInner({
     )
   }, [automation, edges, nodes])
 
+  const focusNode = useCallback((nodeId: string) => {
+    setHistoryRunId(null)
+    setPicker(null)
+    setSelectedId(nodeId)
+    setNodes((current) => current.map((node) => ({ ...node, selected: node.id === nodeId })))
+    void rf.fitView?.({ nodes: [{ id: nodeId }], duration: 240, maxZoom: 1.05 })
+  }, [rf, setNodes])
+
+  const tidyLayout = useCallback(() => {
+    const nextNodes = autoLayoutNodes(nodesRef.current, edgesRef.current)
+    commit(nextNodes, edgesRef.current)
+    window.requestAnimationFrame(() => {
+      void rf.fitView?.({ padding: 0.22, duration: 240, maxZoom: 1.1 })
+    })
+  }, [commit, rf])
+
   const addFromCatalog = useCallback((entry: NodeCatalogEntry) => {
     const currentNodes = nodesRef.current
     const currentEdges = edgesRef.current
@@ -342,7 +483,6 @@ function EditorInner({
     let intent = pendingAddRef.current
     pendingAddRef.current = null
 
-    // 从连线中点插入：拆旧边，新节点接到中间。
     if (intent?.kind === 'edge') {
       const edgeId = intent.edgeId
       const splitEdge = model.edges.find((item) => item.id === edgeId)
@@ -375,7 +515,6 @@ function EditorInner({
       intent = null
     }
 
-    // 底部胶囊「添加节点」没有显式来源时，自动接到还能出边的尾节点（对齐 n8n 的线性搭积木）。
     if (!intent) {
       const tail = pickAppendSource(model.nodes, model.edges, selectedId)
       if (tail) intent = { kind: 'after', nodeId: tail.nodeId, handle: tail.handle }
@@ -454,10 +593,12 @@ function EditorInner({
     startingRef.current = true
     setRunError('')
     try {
-      const problems = [...workflowIssues(automation, english), ...(await automationApi.validate(automation)).map((issue) => localizeValidationIssue(issue, english))]
-        .filter((issue) => issue.severity === 'error' && !automation.nodes.find((node) => node.id === issue.nodeId)?.data.disabled)
+      const problems = mergeValidationIssues(
+        workflowIssues(automation, english),
+        (await automationApi.validate(automation)).map((issue) => localizeValidationIssue(issue, english)),
+      ).filter((issue) => issue.severity === 'error' && !automation.nodes.find((node) => node.id === issue.nodeId)?.data.disabled)
       if (problems.length) {
-        if (problems[0].nodeId) setSelectedId(problems[0].nodeId)
+        if (problems[0].nodeId) focusNode(problems[0].nodeId)
         throw new Error(problems[0].message)
       }
       await onFlushSave()
@@ -467,10 +608,10 @@ function EditorInner({
       setRunning(false)
       setRunError(err instanceof Error ? err.message : String(err))
     } finally { startingRef.current = false }
-  }, [automation, english, onFlushSave, running, setRunError, setRunning])
+  }, [automation, english, focusNode, onFlushSave, running, setRunError, setRunning])
 
   const testSelected = async (input: NodeOutput) => {
-    if (!isTauriRuntime()) throw new Error(english ? 'Node tests require the desktop app' : '单节点测试需要在桌面应用中执行')
+    if (!isTauriRuntime()) throw new Error(say('单节点测试需要在桌面应用中执行', 'Node tests require the desktop app'))
     if (!selected) return
     const problems = issues.filter((issue) => issue.nodeId === selected.id && issue.severity === 'error')
     if (problems.length) throw new Error(problems[0].message)
@@ -485,7 +626,7 @@ function EditorInner({
     setRunError('')
     const problem = enabled ? issues.find((issue) => issue.severity === 'error') : undefined
     if (problem) {
-      if (problem.nodeId) setSelectedId(problem.nodeId)
+      if (problem.nodeId) focusNode(problem.nodeId)
       setHistoryRunId(null)
       setPicker(null)
       setRunError(problem.message)
@@ -566,7 +707,6 @@ function EditorInner({
     }
   }, [addAgentSlot, deleteEdge, deleteNode, edges, runGraph, running, toggleNodeDisabled])
 
-  // n8n 签名交互：从输出口拖线放到空白处，弹出节点选择器并在落点接上新节点。
   const onConnectEnd: OnConnectEnd = useCallback((event, connectionState) => {
     if (connectionState.isValid) return
     if (connectionState.toNode) return
@@ -614,17 +754,69 @@ function EditorInner({
     setPicker((current) => (current === kind ? null : kind))
   }
 
-  return (
-    <div className="kv-automation-editor">
-      <header className="kv-automation-editor-bar">
-        <Button variant="ghost" size="sm" onClick={onBack}>
-          <ArrowLeft size={14} />
-          {t.chatAutomationBack}
-        </Button>
+  const closeSheet = useCallback(() => {
+    pendingAddRef.current = null
+    setPicker(null)
+    setHistoryRunId(null)
+    setSelectedId(null)
+  }, [])
+
+  const sheetOpen = Boolean(historyRunId || picker || selected)
+
+  useEffect(() => {
+    if (!sheetOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      const target = event.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return
+      closeSheet()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [closeSheet, sheetOpen])
+
+  const renderedEdges = useMemo(() => {
+    if (!running) return edges
+    return edges.map((edge) => {
+      const flowing = nodeStatus[edge.source] === 'running' || nodeStatus[edge.target] === 'running'
+      if (!flowing) return edge
+      return {
+        ...edge,
+        className: [edge.className, 'is-flowing'].filter(Boolean).join(' '),
+      }
+    })
+  }, [edges, nodeStatus, running])
+
+  const showChecksButton = nodes.length > 0 && issues.length > 0
+  const hasErrorIssue = issues.some((issue) => issue.severity === 'error')
+  const saveLabel = saveStatus
+    ? saveStatus.status === 'saved' ? say('已保存', 'Saved')
+      : saveStatus.status === 'saving' ? say('正在保存…', 'Saving…')
+      : saveStatus.status === 'pending' ? say('有未保存的修改', 'Unsaved changes')
+      : say('保存失败 · 草稿已保留', 'Save failed · draft retained')
+    : ''
+
+  const dockedInTitlebar = Boolean(titlebarHost)
+
+  const leftControls = (
+    <>
+      <Button variant="ghost" size="sm" onClick={onBack} data-tauri-drag-region="false">
+        <ArrowLeft size={14} />
+        {t.chatAutomationBack}
+      </Button>
+      <span className="kv-automation-pill-rule" aria-hidden />
+      <div className="kv-automation-title-sizer-wrap" data-tauri-drag-region="false">
+        <span className="kv-automation-title-sizer" aria-hidden>
+          {automation.name || t.chatAutomationUntitled}
+        </span>
         <input
-          className="kv-input kv-automation-name"
+          type="text"
+          size={1}
+          className="kv-automation-title-input"
           value={automation.name}
           placeholder={t.chatAutomationUntitled}
+          aria-label={t.chatAutomationUntitled}
+          data-tauri-drag-region="false"
           onChange={(event) =>
             onChange(persist(
               { ...automation, name: event.target.value },
@@ -634,21 +826,201 @@ function EditorInner({
             ))
           }
         />
-        {isTauriRuntime() ? (
-          <Button variant="ghost" size="sm" onClick={() => void exportJson()}>
-            <Download size={14} />
-            {t.chatAutomationExport}
-          </Button>
-        ) : null}
-      </header>
-      <div className="kv-automation-editor-body">
+      </div>
+      {isTauriRuntime() && saveStatus ? (
+        <div
+          className={`kv-automation-save-status is-${saveStatus.status}`}
+          role="status"
+          aria-live="polite"
+        >
+          {saveStatus.status === 'saving' ? (
+            <Loader2 size={11} strokeWidth={2.25} className="kv-automation-spin" aria-hidden />
+          ) : (
+            <span className="kv-automation-save-dot" aria-hidden />
+          )}
+          <span>{saveLabel}</span>
+        </div>
+      ) : null}
+      {isTauriRuntime() && saveStatus?.status === 'error' ? (
+        <Button size="sm" onClick={saveStatus.onRetry} data-tauri-drag-region="false">
+          {say('重试保存', 'Retry save')}
+        </Button>
+      ) : null}
+    </>
+  )
+
+  const rightControls = (
+    <>
+      {showChecksButton ? (
+        <div ref={checksRef} className="kv-automation-checks-wrap" data-tauri-drag-region="false">
+          <button
+            type="button"
+            className={`kv-automation-checks-trigger${hasErrorIssue ? ' has-error' : ''}`}
+            aria-expanded={checksOpen}
+            data-tauri-drag-region="false"
+            onClick={() => setChecksOpen((open) => !open)}
+          >
+            {hasErrorIssue ? (
+              <AlertCircle size={12} strokeWidth={2.2} aria-hidden />
+            ) : (
+              <AlertTriangle size={12} strokeWidth={2.2} aria-hidden />
+            )}
+            <span>{say('配置检查', 'Checks')} · {issues.length}</span>
+          </button>
+        </div>
+      ) : null}
+
+      <div className={`kv-automation-enable${automation.enabled ? ' is-on' : ''}`} data-tauri-drag-region="false">
+        <Toggle
+          checked={automation.enabled}
+          onChange={(enabled) => void changeEnabled(enabled)}
+          ariaLabel={t.chatAutomationEnabled}
+        />
+        <span>{automation.enabled ? t.chatAutomationEnabled : t.chatAutomationDisabled}</span>
+      </div>
+
+      <span className="kv-automation-pill-rule" aria-hidden />
+
+      {running ? (
+        <Button size="sm" variant="danger" onClick={() => void cancelRun()} data-tauri-drag-region="false">
+          <Square size={13} />
+          {t.chatAutomationStop}
+        </Button>
+      ) : (
+        <Button
+          size="sm"
+          variant="primary"
+          onClick={() => void runGraph()}
+          disabled={!hasTrigger}
+          data-tauri-drag-region="false"
+        >
+          <Play size={13} />
+          {t.chatAutomationExecute}
+        </Button>
+      )}
+
+      <Button
+        size="sm"
+        variant="ghost"
+        onClick={() => openPicker(hasTrigger ? 'action' : 'trigger')}
+        data-tauri-drag-region="false"
+      >
+        <Plus size={13} />
+        {hasTrigger ? t.chatAutomationAddStep : t.chatAutomationAddTrigger}
+      </Button>
+
+      {isTauriRuntime() ? (
+        <IconButton
+          size="sm"
+          variant="ghost"
+          label={t.chatAutomationExport}
+          onClick={() => void exportJson()}
+          data-tauri-drag-region="false"
+        >
+          <Download size={14} />
+        </IconButton>
+      ) : null}
+    </>
+  )
+
+  return (
+    <div className={`kv-automation-editor${dockedInTitlebar ? ' is-titlebar-docked' : ''}`}>
+      {titlebarHost ? createPortal(
+        <div className="kv-automation-titlebar" data-tauri-drag-region>
+          <div className="kv-automation-titlebar-group kv-automation-titlebar-left">
+            {leftControls}
+          </div>
+          <div className="kv-automation-titlebar-drag" data-tauri-drag-region />
+          <div className="kv-automation-titlebar-group kv-automation-titlebar-right">
+            {rightControls}
+          </div>
+        </div>,
+        titlebarHost,
+      ) : null}
+
+      {checksOpen && showChecksButton ? createPortal(
+        <div
+          ref={checksPopoverRef}
+          className="kv-automation-checks-popover chat-motion-popover"
+          style={{ top: checksPos.top, right: checksPos.right }}
+          role="dialog"
+          aria-label={say('配置检查', 'Configuration checks')}
+        >
+          <div className="kv-automation-checks-popover-head">
+            <span>{say('配置检查', 'Configuration checks')}</span>
+            <span className="kv-automation-node-pill">{issues.length}</span>
+          </div>
+          <div className="kv-automation-checks-popover-list custom-scrollbar">
+            {issues.map((issue, index) => {
+              const targetNode = automation.nodes.find((node) => node.id === issue.nodeId)
+              return (
+                <button
+                  key={index}
+                  type="button"
+                  className="kv-automation-check-row"
+                  data-severity={issue.severity}
+                  onClick={() => {
+                    if (issue.nodeId) focusNode(issue.nodeId)
+                    setChecksOpen(false)
+                  }}
+                >
+                  <span className="kv-automation-check-row-icon" aria-hidden>
+                    {issue.severity === 'error' ? <AlertCircle size={13} /> : <AlertTriangle size={13} />}
+                  </span>
+                  <span className="kv-automation-check-row-body">
+                    {targetNode ? (
+                      <span className="kv-automation-check-row-node">{targetNode.data.label}</span>
+                    ) : null}
+                    <span className="kv-automation-check-row-msg">{issue.message}</span>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </div>,
+        document.body,
+      ) : null}
+
+      <div className={`kv-automation-editor-body${sheetOpen ? ' has-side-open' : ''}`}>
         <div className="kv-automation-canvas">
+          {!dockedInTitlebar ? (
+            <header className="kv-automation-topbar-float">
+              <div className="kv-automation-float-pill kv-automation-float-left">
+                {leftControls}
+              </div>
+              <div className="kv-automation-float-pill kv-automation-float-right">
+                {rightControls}
+              </div>
+            </header>
+          ) : null}
+
+          {saveStatus?.error || saveStatus?.remoteHint ? (
+            <div className="kv-automation-banner-stack">
+              {saveStatus?.error ? (
+                <div role="alert" className="kv-automation-banner is-error">
+                  <div className="kv-automation-banner-copy">
+                    <AlertCircle size={14} aria-hidden />
+                    <span>{saveStatus.error}</span>
+                  </div>
+                </div>
+              ) : null}
+              {saveStatus?.remoteHint ? (
+                <div className="kv-automation-banner is-warning">
+                  <div className="kv-automation-banner-copy">
+                    <AlertTriangle size={14} aria-hidden />
+                    <span>{saveStatus.remoteHint}</span>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           <CanvasChromeContext.Provider value={canvasChrome}>
           <ValidationContext.Provider value={issues}>
           <NodeRunStatusContext.Provider value={nodeStatus}>
             <ReactFlow
               nodes={nodes}
-              edges={edges}
+              edges={renderedEdges}
               nodeTypes={nodeTypes}
               edgeTypes={edgeTypes}
               onNodesChange={onNodesChange}
@@ -662,11 +1034,7 @@ function EditorInner({
                 setPicker(null)
                 pendingAddRef.current = null
               }}
-              onPaneClick={() => {
-                setSelectedId(null)
-                setPicker(null)
-                pendingAddRef.current = null
-              }}
+              onPaneClick={closeSheet}
               onNodeDragStop={() => commit(nodesRef.current, edgesRef.current)}
               onNodesDelete={(deleted) => {
                 const ids = new Set(deleted.map((node) => node.id))
@@ -696,7 +1064,7 @@ function EditorInner({
                 onChange(persist(automation, nodesRef.current, edgesRef.current, viewport))
               }}
               fitView={false}
-              minZoom={0.5}
+              minZoom={0.45}
               maxZoom={1.6}
               snapToGrid
               snapGrid={[24, 24]}
@@ -705,107 +1073,119 @@ function EditorInner({
               defaultEdgeOptions={{
                 type: 'action',
                 style: { strokeWidth: 1.75 },
-                markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
+                markerEnd: EDGE_MARKER,
               }}
               edgesReconnectable={false}
               reconnectRadius={0}
               proOptions={{ hideAttribution: true }}
               colorMode={dark ? 'dark' : 'light'}
             >
-              <Background variant={BackgroundVariant.Dots} gap={20} size={1.2} />
-              <Controls showInteractive={false} />
+              <Background variant={BackgroundVariant.Dots} gap={22} size={1.25} />
+              <CanvasDock hasNodes={nodes.length > 0} english={english} onTidyLayout={tidyLayout} />
             </ReactFlow>
           </NodeRunStatusContext.Provider>
           </ValidationContext.Provider>
           </CanvasChromeContext.Provider>
-          <div className="kv-automation-capsule-wrap">
-            <div className="kv-automation-capsule">
-              <div className="kv-automation-enable">
-                <Toggle
-                  checked={automation.enabled}
-                  onChange={(enabled) => void changeEnabled(enabled)}
-                  ariaLabel={t.chatAutomationEnabled}
-                />
-                <span>{automation.enabled ? t.chatAutomationEnabled : t.chatAutomationDisabled}</span>
-              </div>
-              <span className="kv-automation-capsule-rule" aria-hidden />
-              {running ? (
-                <Button size="sm" variant="danger" onClick={() => void cancelRun()}>
-                  <Square size={14} />
-                  {t.chatAutomationStop}
-                </Button>
-              ) : (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => void runGraph()}
-                  disabled={!hasTrigger}
-                >
-                  <Play size={14} />
-                  {t.chatAutomationExecute}
-                </Button>
-              )}
-              <Button
-                size="sm"
-                onClick={() => openPicker(hasTrigger ? 'action' : 'trigger')}
-              >
-                <Plus size={14} />
-                {hasTrigger ? t.chatAutomationAddStep : t.chatAutomationAddTrigger}
-              </Button>
-            </div>
-          </div>
+
           {nodes.length === 0 ? (
             <div className="kv-automation-empty">
-              <p>{t.chatAutomationEmptyCanvas}</p>
+              <div className="kv-automation-empty-stage chat-motion-fade-up">
+                <span className="kv-automation-empty-emblem" aria-hidden>
+                  <Workflow size={20} strokeWidth={1.75} />
+                </span>
+                <h2 className="kv-automation-empty-title">{t.chatAutomationEmptyCanvas}</h2>
+                <p className="kv-automation-empty-sub">
+                  {say(
+                    '选择一个触发方式放到画布上，再串联 AI Agent、命令、HTTP 或分支节点。',
+                    'Choose a trigger to place on the canvas, then chain Agent, Command, HTTP, or flow control steps.',
+                  )}
+                </p>
+                <div className="kv-automation-empty-triggers">
+                  {TRIGGER_CATALOG.map((entry) => {
+                    const Icon = entry.icon
+                    return (
+                      <button
+                        key={entry.type}
+                        type="button"
+                        className="kv-automation-empty-trigger"
+                        onClick={() => addFromCatalog(entry)}
+                      >
+                        <span className="kv-automation-tone-badge kv-automation-picker-icon is-tone-trigger" aria-hidden>
+                          <Icon size={16} strokeWidth={1.75} />
+                        </span>
+                        <span className="kv-automation-empty-trigger-title">{entry.label(t)}</span>
+                        <span className="kv-automation-empty-trigger-hint">{entry.hint(t)}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
             </div>
           ) : null}
+
           {runError && <ErrorNotice message={runError} />}
+
           <RunStatusCapsule
             running={running}
             runs={runs}
             error={runError}
             liveStartedAt={liveStartedAt}
             resetKey={automation.id}
-            onOpenRun={setHistoryRunId}
+            onOpenRun={(runId) => {
+              setHistoryRunId(runId)
+              setPicker(null)
+            }}
           />
-        </div>
-        <div className="kv-automation-side">
-          {issues.length > 0 && <details className="kv-workbench-checks">
-            <summary>{english ? 'Configuration checks' : '配置检查'} · {issues.length}</summary>
-            {issues.map((issue, index) => <button type="button" className="kv-menu-item" key={index} onClick={() => { if (issue.nodeId) { setSelectedId(issue.nodeId); setPicker(null) } }}>
-              {automation.nodes.find((node) => node.id === issue.nodeId)?.data.label}: {issue.message}
-            </button>)}
-          </details>}
-          {historyRunId ? <RunDetails key={historyRunId} automation={automation} runId={historyRunId}
-            onClose={() => setHistoryRunId(null)} onLocate={(nodeId) => {
-              setSelectedId(nodeId)
-              setNodes((current) => current.map((node) => ({ ...node, selected: node.id === nodeId })))
-              void fitView({ nodes: [{ id: nodeId }], duration: 250, maxZoom: 1 })
-            }} /> : picker || !selected ? (
-            <AddNodePicker
-              kind={picker ?? (hasTrigger ? 'action' : 'trigger')}
-              presentTypes={nodes.map((node) => node.type ?? '')}
-              onPick={addFromCatalog}
-              onCancel={picker && selected ? () => {
-                pendingAddRef.current = null
-                setPicker(null)
-              } : undefined}
-            />
-          ) : (
-            <WorkflowWorkbench key={selected.id} graph={automation} node={selected} run={runData} running={running}
-              issues={issues.filter((issue) => issue.nodeId === selected.id)} onChange={patchSelected} onTest={testSelected}>
-            <NodeInspector
-              node={selected}
-              onChange={(next) => {
-                setSelectedId(next.id)
-                patchSelected(next)
-              }}
-              onExecuteStep={() => void runGraph(selected.id)}
-              running={running}
-              lastOutput={nodeOutput[selected.id]}
-            />
-            </WorkflowWorkbench>
-          )}
+
+          {sheetOpen ? (
+            <div className="kv-automation-side chat-motion-popover">
+              {historyRunId ? (
+                <RunDetails
+                  key={historyRunId}
+                  automation={automation}
+                  runId={historyRunId}
+                  onClose={() => setHistoryRunId(null)}
+                  onLocate={focusNode}
+                />
+              ) : picker ? (
+                <AddNodePicker
+                  kind={picker}
+                  presentTypes={nodes.map((node) => node.type ?? '')}
+                  onPick={addFromCatalog}
+                  onCancel={() => {
+                    pendingAddRef.current = null
+                    setPicker(null)
+                  }}
+                />
+              ) : selected ? (
+                <WorkflowWorkbench
+                  key={selected.id}
+                  graph={automation}
+                  node={selected}
+                  run={runData}
+                  running={running}
+                  issues={issues.filter((issue) => issue.nodeId === selected.id)}
+                  onChange={patchSelected}
+                  onTest={testSelected}
+                  onClose={closeSheet}
+                >
+                  <NodeInspector
+                    node={selected}
+                    graph={automation}
+                    onChange={(next) => {
+                      setSelectedId(next.id)
+                      patchSelected(next)
+                    }}
+                    onSelectNode={focusNode}
+                    onAddAgentSlot={addAgentSlot}
+                    onExecuteStep={() => void runGraph(selected.id)}
+                    running={running}
+                    lastOutput={nodeOutput[selected.id]}
+                  />
+                </WorkflowWorkbench>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </div>
     </div>
@@ -817,6 +1197,8 @@ export function AutomationEditor(props: {
   onChange: (next: Automation) => void
   onBack: () => void
   onFlushSave: () => Promise<void>
+  saveStatus?: AutomationEditorSaveStatus
+  titlebarHost?: HTMLDivElement | null
 }) {
   return (
     <ReactFlowProvider>

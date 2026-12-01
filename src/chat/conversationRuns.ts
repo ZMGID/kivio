@@ -21,6 +21,7 @@ export interface ConversationStreamSnapshot {
   /** 流状态行上的瞬态一行字（上游重试等，status_note_updated 事件）。正文一恢复流动就清。 */
   statusNote: string | null
   retryStatus: ChatRetryStatusPayload | null
+  cliConnectingAgent?: string
 }
 
 /** Bind a display snapshot to its first identified run. Events from an older
@@ -73,6 +74,7 @@ export function mergeToolRecord(
   const merged = { ...previous, ...next }
   if ('result_preview' in next || 'resultPreview' in next) {
     merged.result_preview = merged.resultPreview = next.result_preview ?? next.resultPreview
+    if (!next.deferredToolResult) delete merged.deferredToolResult
   }
   const previousStructured = previous.structured_content ?? previous.structuredContent
   const nextStructured = next.structured_content ?? next.structuredContent

@@ -444,7 +444,7 @@ async fn generate_with_images_api(
         operation,
         retry_attempts,
         &provider.id,
-        &provider.api_keys,
+        &provider.request_keys()?,
         |key| {
             crate::provider_request::apply(
                 crate::provider_request::apply_api_key_auth(
@@ -492,7 +492,7 @@ async fn generate_with_images_edits(
             operation,
             retry_attempts,
             &provider.id,
-            &provider.api_keys,
+            &provider.request_keys()?,
             |key| {
                 crate::provider_request::apply(
                     crate::provider_request::apply_api_key_auth(
@@ -553,7 +553,7 @@ async fn post_images_json(
         operation,
         retry_attempts,
         &provider.id,
-        &provider.api_keys,
+        &provider.request_keys()?,
         |key| {
             crate::provider_request::apply(
                 crate::provider_request::apply_api_key_auth(
@@ -699,7 +699,7 @@ async fn generate_with_openrouter_chat(
         operation,
         retry_attempts,
         &provider.id,
-        &provider.api_keys,
+        &provider.request_keys()?,
         |key| {
             crate::provider_request::apply(
                 crate::provider_request::apply_api_key_auth(
@@ -794,7 +794,7 @@ async fn generate_with_gemini_native(
             operation,
             retry_attempts,
             &provider.id,
-            &provider.api_keys,
+            &provider.request_keys()?,
             |key| {
                 crate::provider_request::apply(
                     crate::provider_request::apply_api_key_auth(
@@ -981,8 +981,6 @@ fn parse_gemini_native_response(value: &Value) -> Result<Vec<GeneratedImage>, St
     Ok(images)
 }
 
-/// 下载出图返回的图片 URL。走**该供应商的**客户端：关掉「跟随系统代理」的供应商，
-/// 这一跳也该直连——否则 UI 上写着「该供应商所有请求」的开关在这条路径上不成立。
 async fn fetch_image_url(
     state: &AppState,
     provider: &ModelProvider,
@@ -1625,7 +1623,7 @@ fn reject_excess_reference_images(
     }
 }
 
-fn load_input_image_from_path(path: &Path) -> Result<InputImage, String> {
+pub(crate) fn load_input_image_from_path(path: &Path) -> Result<InputImage, String> {
     let bytes = fs::read(path).map_err(|err| format!("Read input image failed: {err}"))?;
     if bytes.is_empty() {
         return Err("Input image is empty".to_string());
@@ -1924,6 +1922,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
 
         assert_eq!(
@@ -2006,6 +2005,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         assert_eq!(
             resolve_image_route(&openrouter, "google/gemini-3.1-flash-image-preview"),
@@ -2149,6 +2149,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
 
         assert!(uses_xai_images_api(&provider, "grok-imagine-image-quality"));
@@ -2174,6 +2175,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         let openrouter = ModelProvider {
             base_url: "https://openrouter.ai/api/v1".to_string(),
@@ -2223,6 +2225,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         }
     }
 
@@ -2460,6 +2463,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         }
     }
 
@@ -2807,6 +2811,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
         assert_eq!(max_reference_images(&xai, "grok-imagine-image"), 3);
         assert_eq!(

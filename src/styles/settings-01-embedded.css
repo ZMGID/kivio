@@ -60,6 +60,10 @@
   overflow-y: auto;
 }
 
+.settings-embedded-nav-list:not(.settings-embedded-nav-list--header)::-webkit-scrollbar {
+  display: none;
+}
+
 /* 顶部「返回对话」：固定不滚，与分类列表隔开一点。 */
 .settings-embedded-nav-list--header {
   flex-shrink: 0;
@@ -103,14 +107,12 @@
   padding: 8px 28px 40px;
 }
 
-.kv-scroll > .websearch-panel-root,
 .kv-scroll > .kv-providers-root {
   flex: 1 1 auto;
   min-height: 100%;
   align-self: stretch;
 }
 
-.kv-scroll:has(> .websearch-panel-root),
 .kv-scroll:has(> .kv-providers-root) {
   display: flex;
   flex-direction: column;

@@ -37,11 +37,6 @@ function importErrorMessage(code: string, t: I18n): string {
   return t.headerImportErrorEmpty
 }
 
-/**
- * 「请求配置」二级页的内容：自定义请求头 / 系统代理 / prompt 缓存 / CLI 身份。
- * 由 `ProviderDetail` 在子页面里渲染（返回按钮与标题在那边）。
- * 纯展示 + 本地编辑态，落库全走 `onUpdateProvider`。
- */
 export function ProviderRequestPanel({
   provider,
   t,
@@ -163,11 +158,11 @@ export function ProviderRequestPanel({
         />
       </SettingRow>
 
-      <SettingRow label={t.useSystemProxy} description={t.useSystemProxyHint}>
+      <SettingRow label={t.providerFollowGlobalProxy} description={t.providerFollowGlobalProxyHint}>
         <Toggle
-          ariaLabel={t.useSystemProxy}
-          checked={config.useSystemProxy}
-          onChange={(useSystemProxy) => patch({ useSystemProxy })}
+          ariaLabel={t.providerFollowGlobalProxy}
+          checked={config.proxyMode === 'inherit'}
+          onChange={(follow) => patch({ proxyMode: follow ? 'inherit' : 'direct' })}
         />
       </SettingRow>
 

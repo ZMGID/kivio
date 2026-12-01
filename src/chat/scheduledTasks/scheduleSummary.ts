@@ -1,5 +1,15 @@
 import type { ScheduleRule } from '../../api/scheduledTaskContracts'
+import { concreteCliModelId } from '../../api/cliModelId'
 import type { I18n, Lang } from '../../components/i18n'
+import { normalizeAgentRuntime } from '../api'
+import type { Conversation } from '../types'
+
+export function scheduledConversationCli(conversation: Pick<Conversation, 'agent_runtime' | 'agentRuntime'>): string {
+  const runtime = normalizeAgentRuntime(conversation)
+  if (runtime.kind !== 'external' || !runtime.externalAgentId) return ''
+  const model = concreteCliModelId(runtime.externalModel)
+  return model ? `${runtime.externalAgentId} · ${model}` : runtime.externalAgentId
+}
 
 export function weekdayLabels(t: I18n): string[] {
   return [t.chatSchedulesSunday, t.chatSchedulesMonday, t.chatSchedulesTuesday, t.chatSchedulesWednesday,
@@ -13,11 +23,19 @@ export function formatScheduleTime(at: number | null, lang: Lang): string {
   })
 }
 
+export function scheduleTimezone(at: number | null = null): string {
+  const date = at === null ? new Date() : new Date(at * 1000)
+  const offset = -date.getTimezoneOffset()
+  const minutes = Math.abs(offset) % 60
+  return `GMT${offset < 0 ? '-' : '+'}${Math.floor(Math.abs(offset) / 60)}${minutes ? `:${String(minutes).padStart(2, '0')}` : ''}`
+}
+
 export function scheduleSummary(schedule: ScheduleRule, t: I18n, lang: Lang): string {
   switch (schedule.kind) {
     case 'once': return t.chatSchedulesSummaryOnce.replace('{time}', formatScheduleTime(schedule.at, lang))
     case 'interval': return t.chatSchedulesSummaryInterval.replace('{minutes}', String(schedule.minutes))
     case 'cron': return t.chatSchedulesSummaryCron.replace('{expr}', schedule.expr)
+    case 'webhook': return 'Webhook'
     case 'daily': return t.chatSchedulesSummaryDaily.replace('{time}', clockTime(schedule.hour, schedule.minute))
     case 'monthly': return t.chatSchedulesSummaryMonthly
       .replace('{days}', [...schedule.days].sort((a, b) => a - b).join(t.chatSchedulesWeekdaySeparator))

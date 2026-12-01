@@ -2,11 +2,10 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::chat::types::AgentRuntimeConfig;
 use crate::external_agents::detection::{
-    detect_agent_models, detect_availability_all, native_provider_summaries,
-    AVAILABILITY_CACHE_KEY, AVAILABILITY_CACHE_TTL, EXTERNAL_AGENT_MODELS_CACHE_TTL,
-    EXTERNAL_AGENT_MODELS_FALLBACK_TTL,
+    detect_agent_models, native_provider_summaries, scan_availability, AVAILABILITY_CACHE_KEY,
+    AVAILABILITY_CACHE_TTL, EXTERNAL_AGENT_MODELS_CACHE_TTL, EXTERNAL_AGENT_MODELS_FALLBACK_TTL,
 };
-use crate::external_agents::registry::get_agent_def;
+use crate::external_agents::registry::{get_agent_def, AGENT_DEFS};
 use crate::external_agents::slash::{cache_key, list_external_cli_slash_commands};
 use crate::external_agents::types::{CachedAgentModels, DetectedAgent, ModelSource};
 use crate::external_agents::workspace::resolve_detection_cwd;
@@ -44,10 +43,6 @@ pub async fn chat_detect_external_agents(
 ) -> Result<serde_json::Value, String> {
     let _ = &conversation_id; // 可用性与 cwd 无关；参数保留为兼容前端签名。
     let force = force_refresh.unwrap_or(false);
-    if force {
-        crate::external_agents::wsl::invalidate_locator_cache();
-        crate::external_agents::spawn::clear_probe_cache();
-    }
     if !force {
         if let Some(agents) = state
             .external_discovery()
@@ -77,28 +72,45 @@ pub async fn chat_detect_external_agents(
         .external_discovery()
         .acquire_availability_probe()
         .await;
-    if !force {
-        if let Some(agents) = state
-            .external_discovery()
-            .get_cached_detected_agents(AVAILABILITY_CACHE_KEY, AVAILABILITY_CACHE_TTL)
-        {
-            return Ok(serde_json::json!({
-                "success": true,
-                "agents": stamp_availability(agents),
-                "cached": true,
-            }));
-        }
-    }
-    let agents = detect_availability_all().await;
-    state
+    if force {
+        crate::external_agents::wsl::invalidate_locator_cache();
+        crate::external_agents::spawn::clear_probe_cache();
+    } else if let Some(agents) = state
         .external_discovery()
-        .set_cached_detected_agents(AVAILABILITY_CACHE_KEY.to_string(), agents.clone());
-    save_availability_snapshot(&state, &agents);
+        .get_cached_detected_agents(AVAILABILITY_CACHE_KEY, AVAILABILITY_CACHE_TTL)
+    {
+        return Ok(serde_json::json!({
+            "success": true,
+            "agents": stamp_availability(agents),
+            "cached": true,
+        }));
+    }
+    let agents = refresh_availability(&app, &state).await;
     Ok(serde_json::json!({
         "success": true,
-        "agents": stamp_availability(agents),
+        "agents": agents,
         "cached": false,
     }))
+}
+
+async fn refresh_availability(app: &AppHandle, state: &AppState) -> Vec<DetectedAgent> {
+    let discovery = state.external_discovery();
+    let previous = discovery
+        .get_cached_detected_agents(AVAILABILITY_CACHE_KEY, AVAILABILITY_CACHE_TTL)
+        .or_else(|| load_availability_snapshot(state))
+        .unwrap_or_default();
+    let scan = scan_availability(AGENT_DEFS, &previous).await;
+    if scan.complete {
+        discovery
+            .set_cached_detected_agents(AVAILABILITY_CACHE_KEY.to_string(), scan.agents.clone());
+        save_availability_snapshot(state, &scan.agents);
+    }
+    let agents = stamp_availability(scan.agents);
+    let _ = app.emit(
+        "external-agents-updated",
+        serde_json::json!({ "agents": &agents }),
+    );
+    agents
 }
 
 /// 后台重探可用性并广播结果。single-flight 锁用 `try_lock`：已经有人在探就直接算了，
@@ -109,15 +121,7 @@ fn spawn_availability_refresh(app: AppHandle) {
         let Some(_guard) = state.external_discovery().try_acquire_availability_probe() else {
             return;
         };
-        let agents = detect_availability_all().await;
-        state
-            .external_discovery()
-            .set_cached_detected_agents(AVAILABILITY_CACHE_KEY.to_string(), agents.clone());
-        save_availability_snapshot(&state, &agents);
-        let _ = app.emit(
-            "external-agents-updated",
-            serde_json::json!({ "agents": stamp_availability(agents) }),
-        );
+        refresh_availability(&app, &state).await;
     });
 }
 
@@ -136,7 +140,7 @@ pub async fn chat_external_cli_fetch_relay_models(
     base_url: String,
     api_key: String,
 ) -> Result<Vec<String>, String> {
-    crate::external_agents::relay_models::fetch(&state.http, &base_url, &api_key).await
+    crate::external_agents::relay_models::fetch(&state.http(), &base_url, &api_key).await
 }
 
 /// 扫描本机 cc-switch 的库，列出可导入的供应商。只读，不写任何东西。
@@ -203,20 +207,53 @@ pub async fn chat_detect_external_agent_models(
     state: tauri::State<'_, AppState>,
     agent_id: String,
     conversation_id: Option<String>,
+    project_id: Option<String>,
     force: Option<bool>,
     snapshot_only: Option<bool>,
 ) -> Result<serde_json::Value, String> {
-    let started = std::time::Instant::now();
-    let force = force.unwrap_or(false);
     let def = get_agent_def(&agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
-    let cwd = resolve_detection_cwd(&app, conversation_id.as_deref())?;
+    if conversation_id.is_some() && project_id.is_some() {
+        return Err("模型探测只能指定对话或项目中的一个".into());
+    }
+    let (models, cached, refreshing) = discover_agent_models(
+        &app,
+        &state,
+        def,
+        conversation_id.as_deref(),
+        project_id.as_deref(),
+        force.unwrap_or(false),
+        snapshot_only.unwrap_or(false),
+    )
+    .await?;
+    let mut payload = cached_models_payload(def, &models, cached);
+    if let Some(refreshing) = refreshing {
+        payload["refreshing"] = refreshing.into();
+    }
+    Ok(payload)
+}
+
+pub(super) async fn discover_agent_models(
+    app: &AppHandle,
+    state: &AppState,
+    def: &crate::external_agents::types::RuntimeAgentDef,
+    conversation_id: Option<&str>,
+    project_id: Option<&str>,
+    force: bool,
+    snapshot_only: bool,
+) -> Result<(CachedAgentModels, bool, Option<bool>), String> {
+    let started = std::time::Instant::now();
+    let agent_id = def.id;
+    let cwd = match project_id {
+        Some(id) => super::workspace::project_cli_root_by_id(app, id)?,
+        None => resolve_detection_cwd(app, conversation_id)?,
+    };
     let cwd_key = cwd.to_string_lossy().into_owned();
-    let key = cache_key(&agent_id, &cwd_key);
+    let key = cache_key(agent_id, &cwd_key);
     let discovery = state.external_discovery();
     let generation = discovery.model_generation();
-    let launch_revision = super::overrides::launch_revision(&agent_id)
+    let launch_revision = super::overrides::launch_revision(agent_id)
         .ok_or_else(|| "CLI 配置正在更新，请重试".to_string())?;
-    let snapshot_key = model_snapshot_key(&agent_id, &cwd_key);
+    let snapshot_key = model_snapshot_key(agent_id, &cwd_key);
     let snapshot_path = state.usage_dir.join("external-agent-models.json");
 
     if !force {
@@ -225,14 +262,12 @@ pub async fn chat_detect_external_agent_models(
             EXTERNAL_AGENT_MODELS_CACHE_TTL,
             EXTERNAL_AGENT_MODELS_FALLBACK_TTL,
         ) {
-            let mut payload = cached_models_payload(def, &cached, true);
-            payload["refreshing"] = false.into();
-            return Ok(payload);
+            return Ok((cached, true, Some(false)));
         }
     }
 
     let previous = discovery.load_model_snapshot(&snapshot_path, &snapshot_key);
-    if snapshot_only.unwrap_or(false) {
+    if snapshot_only {
         let cached = previous.unwrap_or_else(|| CachedAgentModels {
             models: crate::external_agents::types::fallback_models_from_pairs(def.fallback_models),
             source: ModelSource::Fallback,
@@ -244,19 +279,17 @@ pub async fn chat_detect_external_agent_models(
             current_reasoning: None,
             probe_error: None,
         });
-        let mut payload = cached_models_payload(def, &cached, true);
-        payload["refreshing"] = true.into();
-        return Ok(payload);
+        return Ok((cached, true, Some(true)));
     }
 
     let _guard = state.external_discovery().acquire_model_probe(&key).await;
     if discovery.model_generation() != generation
-        || super::overrides::launch_revision(&agent_id) != Some(launch_revision)
+        || super::overrides::launch_revision(agent_id) != Some(launch_revision)
     {
         return Err("CLI 配置已变更，请重新获取模型".into());
     }
     if let Some(cached) = discovery.models_completed_since(&key, started) {
-        return Ok(cached_models_payload(def, &cached, true));
+        return Ok((cached, true, None));
     }
     if !force {
         if let Some(cached) = state.external_discovery().get_cached_external_agent_models(
@@ -264,11 +297,11 @@ pub async fn chat_detect_external_agent_models(
             EXTERNAL_AGENT_MODELS_CACHE_TTL,
             EXTERNAL_AGENT_MODELS_FALLBACK_TTL,
         ) {
-            return Ok(cached_models_payload(def, &cached, true));
+            return Ok((cached, true, None));
         }
     }
     let probe = detect_agent_models(def, &cwd).await;
-    if super::overrides::launch_revision(&agent_id) != Some(launch_revision) {
+    if super::overrides::launch_revision(agent_id) != Some(launch_revision) {
         return Err("CLI 配置已变更，请重新获取模型".into());
     }
     let mut cached = CachedAgentModels {
@@ -295,7 +328,7 @@ pub async fn chat_detect_external_agent_models(
     if cached.source == ModelSource::Probed {
         discovery.save_model_snapshot(&snapshot_path, snapshot_key, cached.clone());
     }
-    Ok(cached_models_payload(def, &cached, false))
+    Ok((cached, false, None))
 }
 
 fn models_payload(
@@ -345,7 +378,7 @@ fn cached_models_payload(
     } else {
         cached.reasoning_options.clone()
     };
-    models_payload(
+    let mut payload = models_payload(
         &merge_custom_models(def.id, &cached.models),
         &reasoning_options,
         &cached.reasoning_by_model,
@@ -354,7 +387,28 @@ fn cached_models_payload(
         cached.current_reasoning.as_deref(),
         cached_flag,
         cached.probe_error.as_deref(),
-    )
+    );
+    // Select only from the native catalog, before inserting user-added picker entries.
+    // A saved runtime and an explicit CLI configuration take precedence over first-use defaults.
+    if cached.source == ModelSource::Probed && cached.current_model.is_none() {
+        let mut available = cached.models.iter().filter(|model| model.id != "default");
+        let preferred = match def.id {
+            "codex" => ["gpt-6.2-astra", "gpt-6.2-sol"]
+                .iter()
+                .find_map(|id| {
+                    available
+                        .clone()
+                        .find(|m| m.id.strip_prefix("openai.").unwrap_or(&m.id) == *id)
+                })
+                .or_else(|| available.next()), // model/list puts the server default first.
+            "claude" => available.next(),
+            _ => None,
+        };
+        if let Some(model) = preferred {
+            payload["initialModel"] = model.id.clone().into();
+        }
+    }
+    payload
 }
 
 #[tauri::command]
@@ -381,7 +435,8 @@ pub async fn chat_set_agent_runtime(
     conversation_id: String,
     agent_runtime: AgentRuntimeConfig,
 ) -> Result<serde_json::Value, String> {
-    let conversation = set_agent_runtime(&app, &conversation_id, agent_runtime).await?;
+    let mut conversation = set_agent_runtime(&app, &conversation_id, agent_runtime).await?;
+    crate::chat::commands::catalog::strip_transcripts_for_frontend(&mut conversation);
     Ok(serde_json::json!({
         "success": true,
         "conversation": conversation,
@@ -396,13 +451,45 @@ pub(crate) async fn set_agent_runtime(
     let persist_agent = agent_runtime.external_agent_id.clone();
     let persist_model = agent_runtime.external_model.clone();
     let persist_reasoning = agent_runtime.external_reasoning.clone();
+    let state = app.state::<AppState>();
+    let mut reservation = None;
+    let mut goal_paused = false;
     let conversation = crate::chat::repository::repository(app)
         .mutate(app, conversation_id, |conversation| {
+            use crate::chat::types::AgentProvider;
+            if AgentProvider::selected(&conversation.agent_runtime, &conversation.provider_id)
+                != AgentProvider::selected(&agent_runtime, &conversation.provider_id)
+            {
+                goal_paused = conversation
+                    .goal_state
+                    .as_ref()
+                    .is_some_and(|goal| crate::chat::goal::is_running(goal.status));
+                reservation = Some(
+                    crate::chat::commands::ChatSendReservation::try_acquire(
+                        state.inner(),
+                        conversation_id,
+                    )
+                    .ok_or(crate::chat::commands::CHAT_REPLY_BUSY_ERROR)?,
+                );
+            }
+            if agent_runtime.is_external() {
+                crate::external_agents::context::reset_changed_external_meter(
+                    &mut conversation.context_state,
+                    agent_runtime
+                        .external_agent_id
+                        .as_deref()
+                        .unwrap_or_default(),
+                    agent_runtime.external_model.as_deref().unwrap_or_default(),
+                );
+            }
             conversation.agent_runtime = agent_runtime;
             Ok(())
         })
         .await
         .map_err(crate::chat::repository::repository_error)?;
+    if goal_paused {
+        crate::chat::goal::emit_goal_state(app, &conversation);
+    }
     if let Some(agent_id) = persist_agent.as_deref() {
         if let Err(err) = crate::external_agents::provider_profile::persist_selected_model(
             agent_id,
@@ -415,108 +502,9 @@ pub(crate) async fn set_agent_runtime(
     Ok(conversation)
 }
 
-/// Pure binding rule for `chat_set_agent_runtime` (extracted so it is unit-testable without a Tauri
-/// `AppHandle`). Returns `Err` with a user-facing message when the switch is forbidden.
-///
-/// Rule: **one agent per conversation**. Only empty, unbound conversations may switch freely.
-/// Messages, native bindings and pending history freeze `kind` and `external_agent_id`.
-/// Same-agent model / reasoning / sandbox updates remain allowed.
-pub(crate) fn check_runtime_switch_allowed(
-    current: &AgentRuntimeConfig,
-    runtime_is_unbound: bool,
-    next: &AgentRuntimeConfig,
-) -> Result<(), String> {
-    if runtime_is_unbound {
-        return Ok(());
-    }
-    let normalize_id = |id: &Option<String>| {
-        id.as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    let kind_changed = current.kind != next.kind;
-    let id_changed =
-        normalize_id(&current.external_agent_id) != normalize_id(&next.external_agent_id);
-    if kind_changed || id_changed {
-        let bound_name = if current.is_external() {
-            current
-                .external_agent_id
-                .as_deref()
-                .and_then(get_agent_def)
-                .map(|d| d.name.to_string())
-                .or_else(|| normalize_id(&current.external_agent_id))
-                .unwrap_or_else(|| "当前 CLI".to_string())
-        } else if current.is_chat() {
-            "Kivio Chat".to_string()
-        } else {
-            "Kivio Agent".to_string()
-        };
-        return Err(format!("会话已绑定 {bound_name}，新建会话可切换 Agent"));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::types::AgentRuntimeKind;
-
-    fn external(id: &str, model: &str) -> AgentRuntimeConfig {
-        AgentRuntimeConfig {
-            kind: AgentRuntimeKind::External,
-            external_agent_id: Some(id.to_string()),
-            external_model: Some(model.to_string()),
-            external_reasoning: None,
-            external_service_tier: None,
-            external_sandbox: None,
-            external_agent_preset: None,
-        }
-    }
-
-    #[test]
-    fn empty_conversation_allows_any_switch() {
-        let current = external("claude", "default");
-        let next = AgentRuntimeConfig::default(); // builtin
-        assert!(check_runtime_switch_allowed(&current, true, &next).is_ok());
-        let next2 = external("codex", "default");
-        assert!(check_runtime_switch_allowed(&current, true, &next2).is_ok());
-    }
-
-    #[test]
-    fn non_empty_external_rejects_agent_and_kind_change() {
-        let current = external("claude", "default");
-        // Switch to a different CLI.
-        let to_other = external("codex", "default");
-        assert!(check_runtime_switch_allowed(&current, false, &to_other).is_err());
-        // Switch back to builtin.
-        let to_builtin = AgentRuntimeConfig::default();
-        assert!(check_runtime_switch_allowed(&current, false, &to_builtin).is_err());
-    }
-
-    #[test]
-    fn non_empty_external_allows_model_and_reasoning_change() {
-        let current = external("claude", "default");
-        let same_agent_new_model = external("claude", "sonnet");
-        assert!(check_runtime_switch_allowed(&current, false, &same_agent_new_model).is_ok());
-        let mut with_reasoning = external("claude", "default");
-        with_reasoning.external_reasoning = Some("high".to_string());
-        assert!(check_runtime_switch_allowed(&current, false, &with_reasoning).is_ok());
-    }
-
-    #[test]
-    fn non_empty_builtin_rejects_switch_to_external() {
-        let current = AgentRuntimeConfig::default(); // builtin
-        let to_external = external("claude", "default");
-        assert!(check_runtime_switch_allowed(&current, false, &to_external).is_err());
-    }
-
-    #[test]
-    fn non_empty_builtin_allows_same_kind_noop() {
-        let current = AgentRuntimeConfig::default();
-        let same = AgentRuntimeConfig::default();
-        assert!(check_runtime_switch_allowed(&current, false, &same).is_ok());
-    }
 
     /// 回归：缓存命中必须带回探测到的 reasoning_options。
     /// kimi 等 ACP CLI 的 def.reasoning_options 是空的；若命中时只回落 def 表，
@@ -574,6 +562,44 @@ mod tests {
         assert_eq!(opts[0]["id"], "low");
         assert_eq!(opts[2]["id"], "max");
         assert_eq!(payload["currentReasoning"], "high");
+    }
+
+    #[test]
+    fn first_use_default_uses_the_native_catalog_and_defers_to_configured_models() {
+        use crate::external_agents::types::fallback_models_from_pairs;
+        let codex = get_agent_def("codex").unwrap();
+        let mut cached = CachedAgentModels {
+            models: fallback_models_from_pairs(&[
+                ("server-default", ""),
+                ("gpt-6-astra", ""),
+                ("openai.gpt-6.2-astra", ""),
+                ("gpt-6.2-sol", ""),
+            ]),
+            source: ModelSource::Probed,
+            reasoning_options: vec![],
+            reasoning_by_model: Default::default(),
+            current_model: None,
+            current_reasoning: None,
+            probe_error: None,
+        };
+        for expected in ["openai.gpt-6.2-astra", "gpt-6.2-sol", "server-default"] {
+            assert_eq!(
+                cached_models_payload(codex, &cached, false)["initialModel"],
+                expected
+            );
+            cached.models.retain(|m| m.id != expected);
+        }
+        let claude = get_agent_def("claude").unwrap();
+        cached.models = fallback_models_from_pairs(claude.fallback_models);
+        assert_eq!(
+            cached_models_payload(claude, &cached, false)["initialModel"],
+            "claude-opus-5-5"
+        );
+        cached.current_model = Some("custom-gateway".into());
+        assert!(cached_models_payload(claude, &cached, false)["initialModel"].is_null());
+        cached.current_model = None;
+        cached.source = ModelSource::Fallback;
+        assert!(cached_models_payload(claude, &cached, false)["initialModel"].is_null());
     }
 
     #[test]
@@ -674,15 +700,143 @@ pub fn chat_external_native_session_id(app: AppHandle, conversation_id: String) 
 #[tauri::command]
 pub async fn chat_external_cli_account(
     app: AppHandle,
+    state: tauri::State<'_, AppState>,
     agent_id: String,
     conversation_id: Option<String>,
-) -> Result<serde_json::Value, String> {
+    project_id: Option<String>,
+    mode: Option<super::account::AccountSnapshotMode>,
+) -> Result<Option<serde_json::Value>, String> {
+    use super::{
+        account::{self, AccountSnapshotMode, PersistedQuota},
+        overrides::{launch_revision, LaunchIdentity},
+        types::AccountProtocol,
+    };
+    let requested = std::time::Instant::now();
+    let mode = mode.unwrap_or_default();
     let def = get_agent_def(&agent_id).ok_or("未知 CLI")?;
     let probe = def.account.ok_or("此 CLI 未提供账号额度查询")?;
-    let _resource = super::session::live::ResourceLease::pending(def.id)?;
-    let cwd = resolve_detection_cwd(&app, conversation_id.as_deref())?;
-    let bin = crate::external_agents::spawn::resolve_binary(def)
+    let quota_enabled = || {
+        probe.protocol != AccountProtocol::AntigravityUsage
+            || state.settings_read().chat.antigravity_quota_enabled
+    };
+    // These two reports read the CLI profile's account, independent of the chat workspace.
+    let (conversation, project) = match probe.protocol {
+        AccountProtocol::KimiWeb | AccountProtocol::AntigravityUsage => (None, None),
+        _ => (conversation_id.as_deref(), project_id.as_deref()),
+    };
+    let unavailable = |reason: &str| {
+        (mode != AccountSnapshotMode::Cached).then(|| account::unavailable_snapshot(def.id, reason))
+    };
+    let disk_path = if conversation.is_none() && project.is_none() {
+        PersistedQuota::path(&state.usage_dir, def)
+    } else {
+        None
+    };
+    for _ in 0..2 {
+        if !quota_enabled() {
+            return Ok(None);
+        }
+        let cwd = match (conversation, project) {
+            (None, Some(id)) => super::workspace::project_cli_root_by_id(&app, id),
+            _ => resolve_detection_cwd(&app, conversation),
+        };
+        let cwd = match cwd {
+            Ok(cwd) => cwd,
+            Err(reason) => return Ok(unavailable(&reason)),
+        };
+        let scope = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+        if mode != AccountSnapshotMode::Refresh {
+            if let Some(cached) = state.external_accounts.peek(def, &scope, mode, requested) {
+                return Ok(Some(cached));
+            }
+            if mode == AccountSnapshotMode::Cached
+                && !disk_path.as_ref().is_some_and(|path| path.is_file())
+            {
+                return Ok(None);
+            }
+        }
+        let Some(revision) = launch_revision(def.id) else {
+            continue;
+        };
+        let resolved = super::spawn::resolve_binary(def)
+            .await
+            .map(|bin| (LaunchIdentity::capture(def, &bin), bin));
+        if launch_revision(def.id) != Some(revision) {
+            continue;
+        }
+        let Some((identity, bin)) = resolved else {
+            return Ok(unavailable("CLI 未安装或不在 PATH"));
+        };
+        let disk = PersistedQuota::for_cli(disk_path.clone(), def, &bin, &scope);
+        // A mismatched launch or credential invalidates the entire acquisition.
+        // Resolve again from scratch; a previous owner's report must never be published.
+        let Ok((snapshot, updated)) = state
+            .external_accounts
+            .read(
+                def.id,
+                (identity, scope),
+                mode,
+                requested,
+                |launch| {
+                    if !quota_enabled() {
+                        return Err("Antigravity quota fetching is disabled".into());
+                    }
+                    launch.ensure_current(def, &bin)
+                },
+                || async {
+                    let _resource = super::session::live::ResourceLease::pending(def.id)?;
+                    account::probe(def, probe, &bin, &cwd).await
+                },
+                disk.as_ref(),
+            )
+            .await
+        else {
+            continue;
+        };
+        if updated {
+            let _ = app.emit("external-cli-account-updated", def.id);
+        }
+        if snapshot.is_some() || mode == AccountSnapshotMode::Cached {
+            return Ok(snapshot);
+        }
+    }
+    Ok(unavailable("CLI 账号或启动配置持续变更，请重新刷新额度"))
+}
+
+#[derive(serde::Serialize)]
+pub struct CodexResetResult {
+    outcome: super::account::CodexResetOutcome,
+    refreshed: bool,
+}
+
+#[tauri::command]
+pub(crate) async fn chat_external_cli_redeem_codex_reset_credit(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    target: super::account::CodexResetTarget,
+    available_count: u64,
+) -> Result<CodexResetResult, String> {
+    let def = get_agent_def("codex").ok_or("Codex CLI 不可用")?;
+    let probe = def.account.ok_or("Codex CLI 未提供额度查询")?;
+    let cwd = resolve_detection_cwd(&app, None)?;
+    let bin = super::spawn::resolve_binary(def)
         .await
-        .ok_or("CLI 未安装或不在 PATH")?;
-    crate::external_agents::account::probe(def, probe, &bin, &cwd).await
+        .ok_or("Codex CLI 未安装或不在 PATH")?;
+    let outcome = state
+        .external_accounts
+        .redeem_codex_reset_credit(def, probe, &bin, &cwd, target, available_count)
+        .await?;
+    let refreshed = chat_external_cli_account(
+        app,
+        state,
+        def.id.into(),
+        None,
+        None,
+        Some(super::account::AccountSnapshotMode::Refresh),
+    )
+    .await
+    .ok()
+    .flatten()
+    .is_some_and(|value| value["refreshError"].is_null() && value["unavailable"].is_null());
+    Ok(CodexResetResult { outcome, refreshed })
 }

@@ -1,3 +1,4 @@
+import { createChatHistoryReader } from './chatHistoryReader'
 import { conversationHash, getRouteConversationId, hashPath, setHash } from './chatRoutes'
 import {
   awaitCurrentConversationNavigation,
@@ -14,17 +15,21 @@ import {
 import { forgetRememberedChatRoute } from './persistence'
 import { draftKey, migrateNewChatDraft } from './composerDraft'
 import type { Conversation } from './types'
-import { isPartialConversation, prependConversationHistoryPage, type ConversationHistoryPage } from './conversationHistoryWindow'
+import type { ConversationHistoryPage } from './conversationHistoryWindow'
 
 
 type ClearChatDecision = 'busy' | 'cancelled' | 'confirmed'
 interface NavigationPorts {
   currentConversation: () => Conversation | null
   currentConversationId: () => string | null
+  isResumingConversation?: (id: string) => boolean
   listPopouts: () => Promise<ReadonlySet<string>>
   readConversation: (conversationId: string) => Promise<Conversation>
-  readConversationWindow?: (conversationId: string) => Promise<Conversation>
-  readHistoryPage: (conversationId: string, before: number) => Promise<ConversationHistoryPage>
+  readConversationWindow?: (
+    conversationId: string, preview: (window?: Conversation) => void, anchorMessageId?: string,
+  ) => Promise<Conversation>
+  knownConversationRevision?: (conversationId: string) => number
+  readHistoryPage: (conversationId: string, before: number, after?: number) => Promise<ConversationHistoryPage>
   showHistoryPage: (conversation: Conversation) => void
   isConversationInFlight: (conversationId: string) => boolean
   prepareNewConversation: () => void
@@ -41,12 +46,16 @@ interface NavigationPorts {
   reportClearError: (conversationId: string, message: string) => void
   focusPopout: (conversationId: string) => void
   occupyPopout: (conversationId: string) => void
-  prepareSelection: (focusMessageId: string | null, fresh: boolean) => void
+  prepareSelection: (focusMessageId: string | null, fresh: boolean, focusReasoning?: boolean) => void
   showHistoryTarget: (conversation: Conversation, messageId: string) => void
   reportHistoryError: (conversationId: string, message: string | null) => void
+  reportConversationChanged?: (conversationId: string) => void
   showConversation: (conversation: Conversation, context: {
     renderRequestId: number
+    retained?: boolean
     selection: boolean
+    focusMessageId?: string
+    focusReasoning?: boolean
   }) => void
   resetConversation: () => void
   discardConversation: (conversationId: string, error: Error, selection: boolean) => void
@@ -70,56 +79,21 @@ function asError(value: unknown, fallback = '对话加载失败，已从列表�
 /** Owns navigation commit rights. Backend runs are deliberately not cancelled
  * when a view changes: only an obsolete UI result loses its lease. */
 export function createChatNavigationController(ports: NavigationPorts) {
-  const historyPages = new Map<string, ReturnType<typeof captureConversationNavigation>>()
-  const loadOlderHistory = async () => {
-    const current = ports.currentConversation()
-    if (!current || !isPartialConversation(current)) return
-    const pending = historyPages.get(current.id)
-    if (pending && isCurrentConversationNavigation(pending)) return
-    const lease = captureConversationNavigation()
-    const canCommit = () => isCurrentConversationNavigation(lease)
-      && ports.currentConversationId() === current.id
-    historyPages.set(current.id, lease)
-    ports.reportHistoryError(current.id, null)
-    try {
-      const page = await ports.readHistoryPage(current.id, current.history_start!)
-      if (!canCommit()) return
-      const latest = ports.currentConversation()
-      if (!latest || latest.id !== current.id || !isPartialConversation(latest)) return
-      const merged = prependConversationHistoryPage(latest, page)
-      const next = merged ?? await ports.readConversation(current.id)
-      if (canCommit()) {
-        ports.showHistoryPage(next)
-        ports.reportHistoryError(current.id, null)
-      }
-    } catch (error) {
-      if (canCommit()) {
-        console.error('Failed to load older conversation history:', error)
-        ports.reportHistoryError(current.id, '加载更早消息失败，请重试。')
-      }
-    } finally {
-      if (historyPages.get(current.id) === lease) historyPages.delete(current.id)
-    }
-  }
-  let historyFocusSequence = 0
-  const focusHistoryMessage = async (conversationId: string, messageId: string, signal: AbortSignal) => {
-    const sequence = ++historyFocusSequence
-    const navigation = captureConversationNavigation()
-    const isCurrent = () => !signal.aborted && sequence === historyFocusSequence
-      && isCurrentConversationNavigation(navigation)
-      && ports.currentConversationId() === conversationId
-    if (!isCurrent()) return
-    ports.reportHistoryError(conversationId, null)
-    try {
-      const complete = await ports.readConversation(conversationId)
-      if (!isCurrent()) return
-      ports.showHistoryTarget(complete, messageId)
-    } catch (error) {
-      if (!isCurrent()) return
-      console.error('Failed to load historical navigation target:', error)
-      ports.reportHistoryError(conversationId, '打开历史消息失败，请重试。')
-    }
-  }
+  const readInitialWindow = (conversationId: string, requestId?: number, anchorMessageId?: string) =>
+    ports.readConversationWindow?.(conversationId, (candidate) => {
+      if (!candidate || requestId === undefined || !isCurrentConversationTransition(requestId, conversationId)) return
+      ports.showConversation(candidate, { renderRequestId: requestId, selection: true, retained: true })
+      setHash(conversationHash(conversationId))
+    }, anchorMessageId) ?? ports.readConversation(conversationId)
+
+  const { readAndShowConversation, loadHistoryPage, focusHistoryMessage } = createChatHistoryReader({
+    ...ports,
+    readWindow: (id, anchor) => readInitialWindow(id, undefined, anchor),
+    captureView: () => {
+      const lease = captureConversationNavigation()
+      return () => isCurrentConversationNavigation(lease)
+    },
+  })
   const beginConversationCreation = () => {
     // A creation is a navigation intent even while its backend request is
     // pending. Revoking the previous generation also orders two creations
@@ -211,6 +185,17 @@ export function createChatNavigationController(ports: NavigationPorts) {
     }
   }
 
+  // A retained preview has already changed both the route and the composer scope.
+  // If its revision cannot be verified, leave that view with its draft still keyed by id.
+  const finishStaleRead = (id: string, requestId?: number, embedded = false) => {
+    if (requestId !== undefined) cancelConversationTransition(requestId)
+    const displayed = ports.currentConversationId()
+    const tentative = displayed && ports.isResumingConversation?.(displayed)
+    if (tentative) ports.resetConversation()
+    if (!embedded && (tentative || getRouteConversationId() === id)) syncConversationRoute(ports.currentConversationId())
+    ports.reportConversationChanged?.(id)
+  }
+
   const reloadConversation = async (conversationId: string, options?: ReloadOptions) => {
     const transitionRequestId = options?.transitionRequestId
     const navigationLease = captureConversationNavigation()
@@ -240,16 +225,23 @@ export function createChatNavigationController(ports: NavigationPorts) {
     try {
       // A run appends drafts to its own journal; the stored history a window
       // is cut from is the same whether or not the conversation is running.
-      const conversation = await (options?.initialWindow
-        ? (ports.readConversationWindow?.(conversationId) ?? ports.readConversation(conversationId))
-        : ports.readConversation(conversationId))
-      const transition = getConversationTransitionSnapshot()
-      if (!canCommitResult() || (transition.loading && transition.targetConversationId !== conversationId)) return
-      const renderRequestId = transitionRequestId
-        ?? (transition.loading && transition.targetConversationId === conversationId ? transition.requestId : 0)
-      ports.showConversation(conversation, { renderRequestId, selection: false })
-      if (renderRequestId > 0 && conversation.messages.length === 0) {
-        window.requestAnimationFrame(() => completeConversationTransition(conversationId, renderRequestId))
+      const read = options?.initialWindow
+        ? (id: string) => readInitialWindow(id, options.embedded ? undefined : transitionRequestId)
+        : ports.readConversation
+      const outcome = await readAndShowConversation(conversationId, read, () => {
+        const transition = getConversationTransitionSnapshot()
+        return canCommitResult() && (!transition.loading || transition.targetConversationId === conversationId)
+      }, (conversation) => {
+        const transition = getConversationTransitionSnapshot()
+        const renderRequestId = transitionRequestId
+          ?? (transition.loading && transition.targetConversationId === conversationId ? transition.requestId : 0)
+        ports.showConversation(conversation, { renderRequestId, selection: false })
+        if (renderRequestId > 0 && conversation.messages.length === 0) {
+          window.requestAnimationFrame(() => completeConversationTransition(conversationId, renderRequestId))
+        }
+      })
+      if (outcome === 'changed' && canCommitResult()) {
+        finishStaleRead(conversationId, transitionRequestId, options?.embedded)
       }
     } catch (value) {
       const transition = getConversationTransitionSnapshot()
@@ -288,18 +280,20 @@ export function createChatNavigationController(ports: NavigationPorts) {
     return reloadConversation(conversationId, { force: true, transitionRequestId: requestId })
   }
 
+  let selectionSequence = 0
   const selectConversation = async (conversationId: string, hint?: ConversationLoadHint) => {
+    const selection = ++selectionSequence
     const current = ports.currentConversation()
     const alreadyOpen = ports.currentConversationId() === conversationId
       && current?.id === conversationId
+      && !ports.isResumingConversation?.(conversationId)
       && (!hint?.focusMessageId || current.messages.some(message => message.id === hint.focusMessageId))
     if (alreadyOpen) {
-      const inFlight = getConversationTransitionSnapshot()
-      if (inFlight.loading && inFlight.targetConversationId !== conversationId) leaveConversation()
+      if (getConversationTransitionSnapshot().loading) leaveConversation()
       const navigationLease = captureConversationNavigation()
       const ownership = await awaitCurrentConversationNavigation(
         ports.listPopouts(),
-        () => isCurrentConversationNavigation(navigationLease),
+        () => selection === selectionSequence && isCurrentConversationNavigation(navigationLease),
       )
       if (ownership.status === 'stale') return
       if (ownership.value.has(conversationId)) {
@@ -307,14 +301,15 @@ export function createChatNavigationController(ports: NavigationPorts) {
         ports.occupyPopout(conversationId)
         return
       }
-      ports.prepareSelection(hint?.focusMessageId ?? null, false)
+      ports.prepareSelection(hint?.focusMessageId ?? null, false, hint?.focusReasoning)
       syncConversationRoute(conversationId)
       return
     }
     const requestId = beginConversationTransition(conversationId)
+    const isCurrent = () => selection === selectionSequence && isCurrentConversationTransition(requestId, conversationId)
     const ownership = await awaitCurrentConversationNavigation(
       ports.listPopouts(),
-      () => isCurrentConversationTransition(requestId, conversationId),
+      isCurrent,
     )
     if (ownership.status === 'stale') return
     if (ownership.value.has(conversationId)) {
@@ -322,19 +317,25 @@ export function createChatNavigationController(ports: NavigationPorts) {
       ports.occupyPopout(conversationId)
       return
     }
-    ports.prepareSelection(hint?.focusMessageId ?? null, true)
+    ports.prepareSelection(null, true)
     try {
-      const conversation = await (hint?.focusMessageId
-        ? ports.readConversation(conversationId)
-        : (ports.readConversationWindow?.(conversationId) ?? ports.readConversation(conversationId)))
-      if (!isCurrentConversationTransition(requestId, conversationId)) return
-      ports.showConversation(conversation, { renderRequestId: requestId, selection: true })
-      if (conversation.messages.length === 0) {
-        window.requestAnimationFrame(() => completeConversationTransition(conversationId, requestId))
+      const read = (id: string) => readInitialWindow(id, requestId, hint?.focusMessageId)
+      const outcome = await readAndShowConversation(conversationId, read, isCurrent,
+        (conversation) => {
+          ports.showConversation(conversation, {
+            renderRequestId: requestId, selection: true,
+            focusMessageId: hint?.focusMessageId, focusReasoning: hint?.focusReasoning,
+          })
+          if (conversation.messages.length === 0) {
+            window.requestAnimationFrame(() => completeConversationTransition(conversationId, requestId))
+          }
+          syncConversationRoute(conversationId)
+        })
+      if (outcome === 'changed' && isCurrent()) {
+        finishStaleRead(conversationId, requestId)
       }
-      syncConversationRoute(conversationId)
     } catch (value) {
-      if (!isCurrentConversationTransition(requestId, conversationId)) return
+      if (!isCurrent()) return
       ports.discardConversation(conversationId, asError(value), true)
       forgetRememberedChatRoute()
       syncConversationRoute(null)
@@ -343,6 +344,12 @@ export function createChatNavigationController(ports: NavigationPorts) {
   }
 
   const reconcilePopouts = async (previous: ReadonlySet<string>, next: ReadonlySet<string>) => {
+    const pending = getConversationTransitionSnapshot()
+    const target = pending.targetConversationId
+    if (pending.loading && target && next.has(target) && !previous.has(target)) {
+      ports.occupyPopout(target)
+      return
+    }
     const currentId = ports.currentConversationId()
     if (!currentId) return
     if (next.has(currentId) && !previous.has(currentId)) {
@@ -353,7 +360,7 @@ export function createChatNavigationController(ports: NavigationPorts) {
   }
 
   return {
-    loadOlderHistory,
+    loadHistoryPage,
     focusHistoryMessage,
     beginConversationCreation,
     isConversationCreationCurrent,

@@ -17,7 +17,7 @@ describe('builtinWebSearchSupported', () => {
     expect(resolveProviderWebSearchMode('third_party', 'antigravity')).toBe('third_party')
     expect(resolveProviderWebSearchMode('off', 'antigravity')).toBe('off')
     expect(resolveProviderWebSearchMode('builtin')).toBe('builtin')
-    expect(resolveProviderWebSearchMode('builtin', 'codex')).toBe('builtin')
+    expect(resolveProviderWebSearchMode('builtin', 'chatgpt')).toBe('builtin')
   })
 
   it('allows Responses / Gemini / Anthropic regardless of host', () => {
@@ -26,7 +26,9 @@ describe('builtinWebSearchSupported', () => {
     expect(builtinWebSearchSupported('anthropic_messages')).toBe(true)
   })
 
-  it('allows official DeepSeek Chat Completions, not relays', () => {
+  it('allows Chat endpoints that can route built-in search to Responses', () => {
+    expect(builtinWebSearchSupported('openai_chat', 'https://api.openai.com/v1')).toBe(true)
+    expect(builtinWebSearchSupported('openai_chat', 'https://api.openai.com.gateway.example/v1')).toBe(false)
     expect(builtinWebSearchSupported('openai_chat', 'https://api.deepseek.com/v1')).toBe(true)
     expect(builtinWebSearchSupported('openai_chat', 'https://relay.example/v1')).toBe(false)
     expect(builtinWebSearchSupported('openai_chat')).toBe(false)

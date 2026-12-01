@@ -73,8 +73,18 @@ describe('AutomationEditor spacing persistence', () => {
 
 it('keeps an incomplete workflow disabled and tells the user how to fix it', () => {
   render(<Host initial={createBlankAutomation()} />)
+  expect(screen.queryByRole('button', { name: /配置检查/ })).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('switch'))
   expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false')
   expect(screen.getByRole('alert')).toHaveTextContent('添加并启用一个触发器')
   expect(capture.saved).not.toHaveBeenCalled()
+})
+
+it('lets the user pick a trigger starter directly from the empty canvas', () => {
+  render(<Host initial={createBlankAutomation()} />)
+  fireEvent.click(screen.getAllByRole('button', { name: /手动/ })[0])
+  expect(capture.saved).toHaveBeenCalled()
+  const saved = capture.saved.mock.lastCall![0] as Automation
+  expect(saved.nodes).toHaveLength(1)
+  expect(saved.nodes[0].type).toBe('trigger.manual')
 })

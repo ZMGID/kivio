@@ -17,12 +17,12 @@ it('shows a resumed Claude subagent through its new result without converting or
     arguments: { to: 'child', message: 'Review the second change' },
   }
   const { rerender } = render(<ToolCallBlock toolCall={call} />)
-  expect(screen.queryByRole('button', { name: /开始工作/ })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /运行中/ })).not.toBeInTheDocument()
   const resumed: ToolCallRecord = { ...call,
     structured_content: { resumedSubagent: { taskId: 'child', name: 'Reviewer' } },
   }
   rerender(<ToolCallBlock toolCall={resumed} />)
-  fireEvent.click(screen.getByRole('button', { name: 'Reviewer 开始工作' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Reviewer 运行中' }))
   expect(receiptDialog().getByText('Review the second change')).toBeVisible()
   const completed = mergeSubagentProgress(resumed, {
     parentConversationId: 'conv', parentRunId: 'run', parentToolCallId: 'send',
@@ -39,8 +39,8 @@ it('explains missing historical results without claiming the child is running or
     arguments: { description: 'Old worker', prompt: 'Inspect source' },
     result_preview: 'Async agent launched successfully. agentId: old-child',
   }} />)
-  fireEvent.click(screen.getByRole('button', { name: 'Old worker 开始工作' }))
-  expect(receiptDialog().getByText('这条旧记录没有保存后台子代理的结果，无法确认完成状态。')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Old worker 状态未知' }))
+  expect(receiptDialog().getByText('此记录只有派发回执，子代理的最终状态未知。')).toBeVisible()
   expect(receiptDialog().queryByText(/运行中|已完成|Async agent launched/)).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Old worker 已完成' })).not.toBeInTheDocument()
 })

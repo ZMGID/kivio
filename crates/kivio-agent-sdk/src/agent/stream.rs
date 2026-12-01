@@ -785,6 +785,8 @@ pub(crate) fn normalize_stream_output(
                 crate::model::MessagePart::Text { .. } | crate::model::MessagePart::ToolCall { .. }
             ) && !matches!(part, crate::model::MessagePart::AnthropicNativeBlock { block, .. }
             if block["type"] == "text")
+                && !matches!(part, crate::model::MessagePart::GeminiNativePart { part, .. }
+                    if part.get("text").is_some() && part["thought"] != true)
         });
         if !cleaned.is_empty() {
             replay.content.push(crate::model::MessagePart::Text {
@@ -1294,6 +1296,7 @@ mod tests {
             billing_usage: None,
             reasoning_items: vec![crate::model::ProviderReasoningItem {
                 model: "gpt-5.6".to_string(),
+                source: None,
                 item: serde_json::json!({
                     "type": "reasoning", "id": "rs_1", "summary": [],
                     "encrypted_content": "gAAA"

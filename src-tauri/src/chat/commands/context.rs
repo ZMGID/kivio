@@ -30,24 +30,21 @@ pub(crate) async fn chat_get_context_stats(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<serde_json::Value, String> {
-    let conversation = load_conversation(&app, &conversation_id)?;
+    let conversation = crate::chat::repository::repository(&app)
+        .get(&app, &conversation_id)
+        .await
+        .map_err(crate::chat::repository::repository_error)?;
     let context_state = if conversation.agent_runtime.is_external() {
-        let cwd = crate::external_agents::workspace::resolve_effective_cwd(
-            &app,
-            &conversation.id,
-            conversation.project_id.as_deref(),
-        )?;
+        let cwd = crate::external_agents::workspace::resolve_loaded_cwd(&app, &conversation)?;
         crate::external_agents::context::compute_external_context_state_with_probe(
+            &app,
+            state.inner(),
             &conversation,
-            true,
-            None,
-            None,
-            Some(&cwd),
-            Some(&cwd),
+            &cwd,
         )
         .await
     } else {
-        compute_context_state(&app, &state, &conversation, None, &[]).await?
+        compute_context_state(&app, state.inner(), &conversation)
     };
     let (conversation, stored) =
         persist_context_state(&app, &conversation_id, conversation, context_state).await?;
@@ -123,13 +120,13 @@ pub(crate) async fn chat_compress_context(
             .ok_or(super::reply_runtime::CHAT_REPLY_BUSY_ERROR)?;
     let mut conversation = load_conversation(&app, &conversation_id)?;
     if conversation.agent_runtime.is_external() {
-        crate::external_agents::compact::request_external_compaction(
-            &app,
-            &state,
-            &mut conversation,
-        )
-        .await?;
-        let context_state_after_compact = conversation.context_state.clone();
+        let context_state_after_compact =
+            crate::external_agents::compact::request_external_compaction(
+                &app,
+                &state,
+                &mut conversation,
+            )
+            .await?;
         // 同 `chat_get_context_stats`：压缩**已经发生**了，落盘缓存抢不到版本不该报错。
         conversation = persist_context_state_best_effort(
             &app,
@@ -202,7 +199,7 @@ pub(crate) async fn chat_clear_context(
     finalize_local_context_change(&app, &state, &conversation_id, conversation, None).await
 }
 
-pub(super) fn invalidate_context_measurement(state: &AppState, conversation: &mut Conversation) {
+pub(crate) fn invalidate_context_measurement(state: &AppState, conversation: &mut Conversation) {
     let context = &mut conversation.context_state;
     state.chat_runtime().seed_context_measurement(
         &conversation.id,
@@ -236,7 +233,7 @@ async fn finalize_local_context_change(
     generation: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     invalidate_context_measurement(state, &mut conversation);
-    let context_state = compute_context_state(app, state, &conversation, None, &[]).await?;
+    let context_state = compute_context_state(app, state.inner(), &conversation);
     conversation.context_state = context_state.clone();
     if generation.is_some_and(|generation| {
         !state
@@ -590,13 +587,11 @@ pub(super) fn conversation_cache_usage(
     (input > 0).then_some((input, read))
 }
 
-pub(super) async fn compute_context_state(
+pub(super) fn compute_context_state(
     app: &AppHandle,
-    state: &State<'_, AppState>,
+    state: &AppState,
     conversation: &Conversation,
-    _last_user_api_content: Option<&str>,
-    _last_user_image_paths: &[PathBuf],
-) -> Result<ConversationContextState, String> {
+) -> ConversationContextState {
     if conversation.agent_runtime.is_external() {
         // 缓存 key 必须与写入方 chat_detect_external_agent_models 一致：探测 cwd
         // （resolve_detection_cwd，非项目会话 = __global__），否则该读取恒 miss。
@@ -624,22 +619,14 @@ pub(super) async fn compute_context_state(
         });
         // 执行 cwd（resolve_effective_cwd，每会话独立 workspace）与上面的探测 cwd 是两回事：
         // 它只用于按 workDir 关联 kimi 落盘的 wire.jsonl（见 kimi_usage 模块）。拿不到不影响其余。
-        let work_dir = crate::external_agents::workspace::resolve_effective_cwd(
+        let work_dir =
+            crate::external_agents::workspace::resolve_loaded_cwd(app, conversation).ok();
+        return crate::external_agents::context::compute_cached_external_context_state(
             app,
-            &conversation.id,
-            conversation.project_id.as_deref(),
-        )
-        .ok();
-        return Ok(
-            crate::external_agents::context::compute_external_context_state_with_probe(
-                conversation,
-                false,
-                None,
-                cached_models.as_ref().map(|c| c.models.as_slice()),
-                None,
-                work_dir.as_deref(),
-            )
-            .await,
+            conversation,
+            None,
+            cached_models.as_ref().map(|c| c.models.as_slice()),
+            work_dir.as_deref(),
         );
     }
 
@@ -685,7 +672,7 @@ pub(super) async fn compute_context_state(
         compression_count = 1;
     }
 
-    Ok(ConversationContextState {
+    ConversationContextState {
         estimated_input_tokens,
         context_window_tokens: Some(context_window_tokens),
         context_window_estimated,
@@ -721,7 +708,7 @@ pub(super) async fn compute_context_state(
         measurement_seq: measurement.seq,
         lifecycle_id: measurement.lifecycle_id,
         request_measurement: measurement.persist,
-    })
+    }
 }
 
 /// Manual compaction of the whole live history. Returns `false` when there is too little

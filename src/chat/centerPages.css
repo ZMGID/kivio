@@ -1,0 +1,421 @@
+/* ===== Shared Extension Center Pages (Assistants / Knowledge / Notes) =====
+   Unified compact header, generous centered empty states, crisp cards and grouped panels.
+   Global controls (Button, IconButton, Input, SearchInput, Select, TextArea, Toggle,
+   Checkbox, kv-modal, kv-plugin-segments, custom-scrollbar) keep their own styles. */
+
+.kv-ext-page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  color: var(--text);
+  container-type: inline-size;
+}
+
+.kv-ext-header {
+  flex-shrink: 0;
+  padding: 10px clamp(20px, 3vw, 32px) 14px;
+}
+
+html.macos .kv-ext-header {
+  padding-top: 22px;
+}
+
+.kv-ext-inner {
+  width: 100%;
+  max-width: 960px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.kv-ext-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 16px;
+}
+
+.kv-ext-heading-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.kv-ext-heading h1 {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.4px;
+  color: var(--text);
+}
+
+.kv-ext-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+@container (max-width: 680px) {
+  .kv-ext-heading {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 10px;
+  }
+  .kv-ext-actions {
+    flex-wrap: wrap;
+  }
+}
+
+.kv-ext-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px clamp(20px, 3vw, 32px) 32px;
+}
+
+.kv-ext-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.kv-ext-toolbar-search {
+  flex: 1;
+  min-width: 200px;
+  max-width: 340px;
+}
+
+@container (max-width: 560px) {
+  .kv-ext-toolbar-search {
+    max-width: none;
+    flex-basis: 100%;
+  }
+}
+
+/* ── Generous Centered Empty State (matches Tasks center) ────── */
+
+.kv-ext-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 52px 24px;
+  border: 1px solid var(--theme-surface-border);
+  border-radius: 16px;
+  background: var(--theme-surface-soft);
+  text-align: center;
+}
+
+.kv-ext-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  margin-bottom: 14px;
+  border: 1px solid var(--theme-surface-border);
+  border-radius: 14px;
+  background: var(--theme-surface);
+  color: var(--text-muted);
+  box-shadow: var(--shadow-sm);
+}
+
+.kv-ext-empty h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.kv-ext-empty p {
+  margin: 6px 0 0;
+  max-width: 440px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-muted);
+  text-wrap: balance;
+}
+
+.kv-ext-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+/* ── Card Grid (Assistants & Knowledge Libraries) ────────────── */
+
+.kv-ext-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@container (max-width: 780px) {
+  .kv-ext-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 520px) {
+  .kv-ext-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.kv-ext-card {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  padding: 14px 15px;
+  border: 1px solid var(--theme-surface-border);
+  border-radius: 14px;
+  background: var(--theme-surface);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--kv-dur-fast) var(--kv-ease-out),
+    background-color var(--kv-dur-fast) var(--kv-ease-out),
+    box-shadow var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-ext-card:hover {
+  border-color: var(--theme-surface-border-strong);
+  background: color-mix(in srgb, var(--theme-surface-soft) 55%, var(--theme-surface));
+  box-shadow: var(--shadow-sm);
+}
+
+.kv-ext-card:focus-visible {
+  outline: 2px solid var(--kv-focus-ring);
+  outline-offset: 2px;
+}
+
+.kv-ext-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--theme-surface-border);
+}
+
+.kv-ext-card-add {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 138px;
+  border: 1px dashed var(--theme-surface-border-strong);
+  border-radius: 14px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    border-color var(--kv-dur-fast) var(--kv-ease-out),
+    background-color var(--kv-dur-fast) var(--kv-ease-out),
+    color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-ext-card-add:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 4%, var(--theme-surface));
+  color: var(--text);
+}
+
+/* ── Grouped Surface Panel (Detail / Edit / Create forms) ────── */
+
+.kv-ext-panel {
+  border: 1px solid var(--theme-surface-border);
+  border-radius: 14px;
+  background: var(--theme-surface);
+  padding: 16px 18px;
+}
+
+.kv-ext-panel--soft {
+  background: var(--theme-surface-soft);
+}
+
+.kv-ext-panel-title {
+  margin: 0 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.kv-ext-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--theme-surface-muted);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.kv-ext-pill--accent {
+  background: color-mix(in srgb, var(--accent) 12%, var(--theme-surface));
+  color: var(--accent);
+}
+
+/* Sub-view top bar (Detail / Edit / Trash / Folder breadcrumb) */
+.kv-ext-subbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--theme-surface-border);
+}
+
+.kv-ext-subbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.kv-ext-subbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* ── Notes: Folder grid & Note row cards ─────────────────────── */
+
+.kv-notes-section-title {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.kv-notes-folders {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+  margin-bottom: 20px;
+}
+
+.kv-notes-folder-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--theme-surface-border);
+  border-radius: 12px;
+  background: var(--theme-surface);
+  cursor: pointer;
+  transition:
+    border-color var(--kv-dur-fast) var(--kv-ease-out),
+    background-color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-notes-folder-card:hover {
+  border-color: var(--theme-surface-border-strong);
+  background: color-mix(in srgb, var(--theme-surface-soft) 60%, var(--theme-surface));
+}
+
+.kv-notes-folder-card:focus-visible {
+  outline: 2px solid var(--kv-focus-ring);
+  outline-offset: 2px;
+}
+
+.kv-notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kv-notes-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 11px 14px;
+  border: 1px solid var(--theme-surface-border);
+  border-radius: 12px;
+  background: var(--theme-surface);
+  cursor: pointer;
+  transition:
+    border-color var(--kv-dur-fast) var(--kv-ease-out),
+    background-color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-notes-row:hover {
+  border-color: var(--theme-surface-border-strong);
+  background: color-mix(in srgb, var(--theme-surface-soft) 55%, var(--theme-surface));
+}
+
+.kv-notes-row:focus-visible {
+  outline: 2px solid var(--kv-focus-ring);
+  outline-offset: 2px;
+}
+
+.kv-notes-row-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  background: var(--theme-surface-muted);
+  color: var(--text-muted);
+}
+
+.kv-notes-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 14px;
+  padding: 4px 10px 4px 6px;
+  border: 1px solid var(--theme-surface-border);
+  border-radius: 999px;
+  background: var(--theme-surface-soft);
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color var(--kv-dur-fast) var(--kv-ease-out), color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-notes-breadcrumb:hover {
+  background: var(--theme-surface-hover);
+  color: var(--text);
+}
+
+.kv-notes-editor-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 10px clamp(20px, 3vw, 32px) 16px;
+}
+
+html.macos .kv-notes-editor-shell {
+  padding-top: 22px;
+}

@@ -28,9 +28,7 @@ pub async fn rerank(
     if model.trim().is_empty() {
         return Err("Rerank model is not set".to_string());
     }
-    if !provider.authentication_ready() {
-        return Err(format!("Please log in to provider '{}'", provider.name));
-    }
+    provider.require_authentication(|| format!("Please log in to provider '{}'", provider.name))?;
     let url = format!("{}/rerank", provider.base_url.trim_end_matches('/'));
     let body = serde_json::json!({
         "model": model,
@@ -44,7 +42,7 @@ pub async fn rerank(
         "Rerank API",
         attempts,
         &provider.id,
-        &provider.api_keys,
+        &provider.request_keys()?,
         |key| {
             with_standard_request_timeout(
                 crate::provider_request::apply(
@@ -87,12 +85,10 @@ pub async fn rerank(
             if idx >= documents.len() {
                 return None;
             }
-            // relevance_score is the calibrated 0..1 relevance (Cohere/Jina);
-            // default to 0 if a provider omits it so ordering still works.
-            let score = r
-                .get("relevance_score")
-                .and_then(|s| s.as_f64())
-                .unwrap_or(0.0) as f32;
+            let score = r.get("relevance_score")?.as_f64()? as f32;
+            if !score.is_finite() {
+                return None;
+            }
             Some((idx, score))
         })
         .collect();

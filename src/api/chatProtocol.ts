@@ -2,6 +2,7 @@ import { Channel, invoke } from '@tauri-apps/api/core'
 import { validateEvent, validateSync } from 'virtual:chat-protocol-validators'
 import {
   CHAT_PROTOCOL_VERSION,
+  type ChatHistoryCursor,
   type ChatProtocolEvent,
   type ChatRunEvent,
   type ChatRunEventEnvelope,
@@ -10,7 +11,9 @@ import {
 } from '../generated/chatProtocol'
 
 export type ChatProtocolIssue = 'version_mismatch' | 'invalid_event' | 'resync_required'
-export type ChatProtocolDelivery = { source: 'live' | 'snapshot' }
+export type ChatProtocolDelivery =
+  | { source: 'live' }
+  | { source: 'snapshot'; pendingInteractions: ChatRunSnapshot['pendingInteractions'] }
 type Subscriber = (event: ChatProtocolEvent, delivery: ChatProtocolDelivery) => void
 
 type RunState = {
@@ -25,12 +28,14 @@ const MAX_PENDING_EVENTS = 500
 const subscribers = new Set<Subscriber>()
 const issueSubscribers = new Set<(issue: ChatProtocolIssue, conversationId?: string) => void>()
 const runs = new Map<string, RunState>()
-const syncing = new Set<string>()
+export type ChatSyncCheckpoint = Pick<ChatSyncResult, 'conversationRevision' | 'historyReplay'>
+const syncing = new Map<string, { after?: ChatHistoryCursor; replay: Promise<ChatSyncCheckpoint | undefined> }>()
 const liveDuringSync = new Map<string, ChatRunEventEnvelope[]>()
 const conversationRevisions = new Map<string, number>()
 const syncRetryAttempts = new Map<string, number>()
 const syncRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const exclusiveConversationIds = new Set<string>()
+const projectionRecoveries = new Map<string, symbol>()
 let nativeListener: Promise<void> | null = null
 let subscribeConversationId: string | null = null
 let subscribeGeneration = 0
@@ -51,10 +56,27 @@ export function configureChatProtocolFilter(conversationId: string | null) {
 
 /** 主窗 All 订阅者：这些对话的高频帧被独占路由跳过，seq 缺口不要当丢包去 sync。 */
 export function setExclusiveConversationIds(ids: Iterable<string>) {
-  exclusiveConversationIds.clear()
-  for (const id of ids) {
-    if (id) exclusiveConversationIds.add(id)
+  const next = new Set(ids)
+  for (const id of exclusiveConversationIds) {
+    if (!next.has(id) && [...runs.values()].some((run) => run.conversationId === id && !run.terminal)) {
+      projectionRecoveries.set(id, Symbol())
+    }
   }
+  exclusiveConversationIds.clear()
+  for (const id of next) {
+    if (!id) continue
+    projectionRecoveries.delete(id)
+    exclusiveConversationIds.add(id)
+  }
+}
+
+export function knownChatConversationRevision(conversationId: string): number {
+  return conversationRevisions.get(conversationId) ?? 0
+}
+
+export function recordChatConversationRevision(conversationId: string, revision: number) {
+  if (!Number.isFinite(revision)) return
+  conversationRevisions.set(conversationId, Math.max(knownChatConversationRevision(conversationId), revision))
 }
 
 function reportIssue(issue: ChatProtocolIssue, conversationId?: string) {
@@ -107,12 +129,7 @@ function isExclusiveSparseLifecycle(type: ChatRunEventEnvelope['type']): boolean
 }
 
 function advanceTerminalRevision(event: ChatRunEventEnvelope) {
-  if (!isTerminal(event)) return
-  const revision = event.conversationRevision
-  conversationRevisions.set(
-    event.conversationId,
-    Math.max(conversationRevisions.get(event.conversationId) ?? 0, revision),
-  )
+  if (isTerminal(event)) recordChatConversationRevision(event.conversationId, event.conversationRevision)
 }
 
 function scheduleSync(conversationId: string, delayMs = 0) {
@@ -226,6 +243,8 @@ function isSemanticallyValidSnapshot(conversationId: string, snapshot: ChatRunSn
     recovery.groupId.length > 0
     && recovery.groupSize > 0
     && recovery.armIndex < recovery.groupSize
+    && (recovery.activeArmCount === undefined
+      || (recovery.activeArmCount > 0 && recovery.activeArmCount <= recovery.groupSize))
     && recovery.providerId.length > 0
     && recovery.model.length > 0
   )
@@ -246,16 +265,15 @@ function applyEvent(event: ChatProtocolEvent) {
   if (event.scope === 'conversation') {
     const current = conversationRevisions.get(event.conversationId) ?? 0
     if (event.revision < current && event.type !== 'subagent_activity_added') return
-    conversationRevisions.set(event.conversationId, Math.max(current, event.revision))
+    recordChatConversationRevision(event.conversationId, event.revision)
     dispatch(event)
     return
   }
   if (syncing.has(event.conversationId)) {
     const queue = liveDuringSync.get(event.conversationId) ?? []
-    // 同 MAX_PENDING_EVENTS 那道护栏：sync 在飞的时候 live 事件改道进这里，
-    // 一次快速回答几千个 delta 照样能把内存撑起来。攒满就整队丢掉 + 丢 run 状态，
-    // sync 结束后第一个 live 事件必然判成 gap，走快照重建。
+    // A dropped suffix needs a new snapshot even if no more live events arrive.
     if (queue.length >= MAX_PENDING_EVENTS) {
+      projectionRecoveries.set(event.conversationId, Symbol())
       liveDuringSync.delete(event.conversationId)
       for (const [runId, state] of runs) {
         if (state.conversationId === event.conversationId) runs.delete(runId)
@@ -290,7 +308,7 @@ function applySnapshot(snapshot: ChatRunSnapshot) {
     pending: new Map(),
   }
   runs.set(snapshot.runId, state)
-  const restored = { source: 'snapshot' as const }
+  const restored = { source: 'snapshot' as const, pendingInteractions: snapshot.pendingInteractions }
   dispatch(syntheticEnvelope(snapshot, { type: 'run_started', recovery: snapshot.recovery }), restored)
   const orderedSegments = [...snapshot.segments].sort((left, right) => left.order - right.order)
   let restoredContent = ''
@@ -345,6 +363,9 @@ function applySnapshot(snapshot: ChatRunSnapshot) {
   }
   if (snapshot.statusNote || snapshot.retryStatus) {
     dispatch(syntheticEnvelope(snapshot, { type: 'status_note_updated', note: snapshot.statusNote, retry: snapshot.retryStatus }), restored)
+  }
+  if (snapshot.cliConnectingAgent) {
+    dispatch(syntheticEnvelope(snapshot, { type: 'cli_connection_updated', agent: snapshot.cliConnectingAgent }), restored)
   }
   if (snapshot.terminal) dispatch(syntheticEnvelope(snapshot, snapshot.terminal), restored)
 }
@@ -449,20 +470,39 @@ export function subscribeChatProtocolIssues(
   return () => issueSubscribers.delete(subscriber)
 }
 
-export async function syncChatProtocol(conversationId: string) {
-  if (!conversationId || syncing.has(conversationId)) return
-  syncing.add(conversationId)
+/** Concurrent gap recovery and navigation share a replay and its durable watermark. */
+export function syncChatProtocol(conversationId: string, after?: ChatHistoryCursor): Promise<ChatSyncCheckpoint | undefined> {
+  const inFlight = syncing.get(conversationId)
+  if (inFlight) {
+    if (!after || (after.revision === inFlight.after?.revision && after.source === inFlight.after.source)) {
+      return inFlight.replay
+    }
+    // A live gap request may have started without the newly selected window's cursor.
+    return inFlight.replay.then(() => syncChatProtocol(conversationId, after))
+  }
+  const replay = replayChatProtocol(conversationId, after)
+  syncing.set(conversationId, { after, replay })
+  return replay
+}
+
+async function replayChatProtocol(conversationId: string, after?: ChatHistoryCursor) {
+  let checkpoint: ChatSyncCheckpoint | undefined
   let acceptedSync = false
+  let projectionRecovery: symbol | undefined
   try {
     await ensureListener()
     // 只给还在跑的 run 带 cursor：后端 5 分钟后会剪掉已完成的 run，
     // 再带着它们的 cursor 去 sync 只会被算进 missingRunIds，白触发一次全量 reload。
     // run 的状态本身要留着（快照恢复/去重还要用），所以是不带 cursor，不是删。
-    const cursors = [...runs.entries()]
+    // A sparse lifecycle cursor from a popout may be ahead of text the main
+    // window never received. Rebuild the running projection from a snapshot.
+    projectionRecovery = projectionRecoveries.get(conversationId)
+    const cursors = projectionRecovery ? [] : [...runs.entries()]
       .filter(([, state]) => state.conversationId === conversationId && !state.terminal)
       .map(([runId, state]) => ({ runId, lastSeq: state.lastSeq }))
+    const revisionBeforeRequest = conversationRevisions.get(conversationId)
     const result = await invoke<unknown>('chat_sync_state', {
-      request: { protocolVersion: CHAT_PROTOCOL_VERSION, conversationId, cursors },
+      request: { protocolVersion: CHAT_PROTOCOL_VERSION, conversationId, cursors, ...(after ? { after } : {}) },
     })
     const resultVersion = typeof result === 'object' && result !== null
       ? (result as { protocolVersion?: unknown }).protocolVersion
@@ -490,17 +530,24 @@ export async function syncChatProtocol(conversationId: string) {
       return
     }
     acceptedSync = true
+    if (projectionRecovery && projectionRecoveries.get(conversationId) === projectionRecovery) {
+      projectionRecoveries.delete(conversationId)
+    }
     // 本窗口没见过这个会话时，直接把后端 revision 收下当基线。
     // 任何有内容的会话 revision 都 > 0，把「没见过」当「落后」会导致
     // 第一次切进任何会话都必定触发一次多余的全量 reload。
     const knownRevision = conversationRevisions.get(conversationId)
-    if (knownRevision !== undefined && validated.conversationRevision > knownRevision) {
+    if (!after && knownRevision !== undefined && (validated.conversationRevision === null || validated.conversationRevision > knownRevision)) {
       reportIssue('resync_required', conversationId)
     }
-    conversationRevisions.set(
-      conversationId,
-      Math.max(knownRevision ?? 0, validated.conversationRevision),
-    )
+    if (validated.conversationRevision !== null) {
+      // Restoring a backup can replace a source with an older revision. Only reset
+      // the old watermark if no newer live revision arrived during the handshake.
+      if (after && !validated.historyReplay && validated.conversationRevision < after.revision
+        && knownRevision === revisionBeforeRequest) {
+        conversationRevisions.set(conversationId, validated.conversationRevision)
+      } else recordChatConversationRevision(conversationId, validated.conversationRevision)
+    }
     if (validated.missingRunIds.length > 0) {
       for (const runId of validated.missingRunIds) runs.delete(runId)
       reportIssue('resync_required', conversationId)
@@ -511,6 +558,10 @@ export async function syncChatProtocol(conversationId: string) {
       } else {
         for (const event of run.events) applyRunEvent(event)
       }
+    }
+    // A missing cursor cannot establish the retained display window as current.
+    if (!validated.missingRunIds.length) {
+      checkpoint = { conversationRevision: validated.conversationRevision, historyReplay: validated.historyReplay }
     }
   } catch (error) {
     if (String(error).toLowerCase().includes('protocol version mismatch')) {
@@ -528,9 +579,12 @@ export async function syncChatProtocol(conversationId: string) {
     const unresolvedGap = [...runs.values()].some(
       (state) => state.conversationId === conversationId && state.pending.size > 0 && !state.terminal,
     )
+    if (unresolvedGap || projectionRecoveries.has(conversationId)) checkpoint = undefined
     if (acceptedSync && unresolvedGap) retrySync(conversationId)
     else if (acceptedSync) syncRetryAttempts.delete(conversationId)
+    if (acceptedSync && projectionRecoveries.has(conversationId)) scheduleSync(conversationId)
   }
+  return checkpoint
 }
 
 export const chatProtocolTesting = {
@@ -540,6 +594,7 @@ export const chatProtocolTesting = {
     liveDuringSync.clear()
     conversationRevisions.clear()
     exclusiveConversationIds.clear()
+    projectionRecoveries.clear()
     syncRetryAttempts.clear()
     for (const timer of syncRetryTimers.values()) clearTimeout(timer)
     syncRetryTimers.clear()

@@ -15,6 +15,11 @@ request encoders, SSE decoders and usage parsers. See the
 
 Rules:
 
+- The model detail drawer supplies defaults in the selected protocol's JSON format.
+  The shared encoders preserve the selected model and streaming mode when applying
+  defaults and per-call options. Buffered calls omit streaming options. Official
+  OpenAI Chat requests that require Responses use the Responses encoder and
+  translate Chat-format tool declarations and options before sending.
 - Runtime and tool loop code should not inspect OpenAI `choices`, Anthropic `content`
   blocks, SSE event names, or provider-specific headers.
 - Provider adapters may use `serde_json::Value` freely at their wire boundary.
@@ -67,6 +72,13 @@ Rules:
   Ordered native history and the final finish reason survive the continuation.
   `GenerateOutput.usage` belongs to the final HTTP request;
   optional `billing_usage` sums hidden continuation requests for billing only.
+- `GeminiNativePart` preserves ordered server tool context and signed response parts,
+  including empty signed text. Source model/provider checks guard replay; other
+  protocols receive visible text only. Function calls remain typed local calls,
+  with matching IDs for Gemini 3+, and signatures stay on their original parts.
+  The legacy history bridge carries canonical parts in `gemini_content`, which
+  never reaches another provider's wire request. Mixed built-in/function tools
+  enable context circulation after request overrides; `ToolChoice::None` wins last.
 - Model adapters share SSE data framing: blank lines dispatch events, multiple `data`
   fields join with newlines, and CRLF/CR/LF and split UTF-8 bytes are accepted. EOF does
   not dispatch an unfinished event. Each adapter owns its terminal/usage semantics.

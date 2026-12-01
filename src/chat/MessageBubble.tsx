@@ -1,6 +1,5 @@
-import { invoke } from '@tauri-apps/api/core'
 import { requestDockPreview } from './dock/dockPreview'
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import {
   AlertCircle,
   Check,
@@ -12,7 +11,7 @@ import {
   RotateCcw,
 } from 'lucide-react'
 import { Button, IconButton } from '../components/Button'
-import { useT, type I18n } from '../components/i18n'
+import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
 import { api } from '../api/tauri'
 import { record } from '../api/subagents'
@@ -23,11 +22,10 @@ import { ChatAttachments } from './ChatAttachments'
 import { ChatDotGridBackground } from './ChatDotGridBackground'
 import { ChatMarkdown, type ChatMarkdownOutlineSource, type MarkdownOutlineSourceUpdate } from './ChatMarkdown'
 import { HtmlFrame } from './HtmlFrame'
-import { DegradedAnswerCard } from './DegradedAnswerCard'
 import { GeneratedFileArtifacts } from './GeneratedFileArtifacts'
 import { MarkdownStreamingContext } from './markdownStreaming'
 import { LiveRevealContext } from './streamReveal'
-import { artifactId, artifactPresentationFromToolCall, htmlRenderReferenceFromToolCall, isPresentationToolCall, isVisiblePresentation } from './artifactPresentation'
+import { artifactId, artifactPresentationFromToolCall, htmlRenderReferenceFromToolCall, isPresentationToolCall, isVisiblePresentation, kivioMessageReceiptId, messageFromKivioTool } from './artifactPresentation'
 import { referencedArtifactIds } from './artifactReferences'
 import { hasAgentPlanText } from './agentPlan'
 import { artifactDataUrl, isImageArtifact } from './artifacts'
@@ -35,20 +33,29 @@ import { loadArtifactDataUrl } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
 import { ChatInlineImage, CHAT_IMAGE_TILE_MAX_PX } from './ChatInlineImage'
 import { ReasoningBlock } from './ReasoningBlock'
+import { getSettledMarkdownOutline } from './settledMarkdownCache'
+import { outlineItemsForSource } from './markdownHeadingOutline'
+import { useWorkDisclosureChoice, WorkDisclosureScope } from './workDisclosure'
+import { WorkTimelineWindow } from './WorkTimelineWindow'
+import type { ChatReadingBlock } from './chatReadingPosition'
 import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { SubagentLifecycleEvent, ExternalSubagentEvents } from './SubagentTimelineEvents'
+import { asRemoteSubagentMember, asSubagentMember, delegationForMessage, DelegationProjectionContext, OpenDelegatedConversation } from './delegation'
+import { SharedSubagentGroup } from './SharedSubagentGroup'
+import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
 import { ModelIcon } from '../components/ModelIcon'
 import { ToolCallBlock, ToolCallCluster, ImageReadCluster } from './ToolCallBlock'
 import { ToolCallErrorBoundary } from './ToolCallErrorBoundary'
 import type { AgentPlanState, ChatMessage, ChatMessageSegment, ChatToolArtifact, ModelRef, ToolCallRecord } from './types'
+import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import { asyncReplyDisplayText } from './asyncQuestionReply'
-import { buildCitationMap, citationMapsEqual, type CitationView } from './citations'
+import { buildCitationMap, citationMapsEqual, type CitationKey, type CitationView } from './citations'
 import {
+  antigravitySchedule,
   canonicalToolName,
   clusterToolCallsForDisplay,
   formatWorkDuration,
   groupTimelineSegments,
-  groupWorkDurationMs,
   lifecycleSubagentProvider,
   isImageReadToolCall,
   isNativeTaskToolCall,
@@ -85,6 +92,7 @@ export type TurnWorkDisclosure = {
   open: boolean
   foldAnswer: boolean
   onOpenChange: (open: boolean) => void
+  reveal: () => void
 }
 
 interface MessageBubbleProps {
@@ -93,12 +101,17 @@ interface MessageBubbleProps {
   conversationId?: string | null
   conversationArtifactsById?: ReadonlyMap<string, ChatToolArtifact>
   tokensPerSec?: number
+  estimatedWorkDurationMs?: number
   reasoningDurationMs?: number | null
   reasoningDurationMsBySegmentId?: Record<string, number>
   /** 思维链正在流式写入 */
   reasoningStreaming?: boolean
   /** 这条消息整体是否在流式生成中（仅 streaming-assistant bubble 为 true） */
   messageStreaming?: boolean
+  cliConnectingAgent?: string
+  animateEntrance?: boolean
+  readingAnchor?: ChatReadingBlock
+  revealReasoning?: number
   /**
    * MarkdownStreamingContext 的值（默认跟 messageStreaming）。它不再决定 Streamdown 的
    * 模式 / key（整条消息终身 streaming 模式，见 ChatMarkdown），只管「出字中」的内容策略：
@@ -417,7 +430,6 @@ function AgentPlanAction({
   onExecute?: (messageId: string) => Promise<void> | void
 }) {
   const t = useT()
-  const [openError, setOpenError] = useState<string | null>(null)
   const document = planState?.document
   if (!document && !hasAgentPlanText(planState?.plan)) return null
   return (
@@ -430,15 +442,16 @@ function AgentPlanAction({
           </button>
         ) : <span className="min-w-0 flex-1 truncate">{t.chatMsgPlanDraft}</span>}
         {document && <Button variant="ghost" size="sm" onClick={() => {
-          setOpenError(null)
-          void invoke('chat_open_generated_artifact', { path: document.path }).catch((error) => setOpenError(String(error)))
+          void api.openGeneratedArtifact(document.path).catch((error: unknown) => {
+            console.error('[chat] could not open plan document', error)
+            notifyError(t.chatMsgFileOpenFailed)
+          })
         }}>{t.chatMsgPlanOpenEditor}</Button>}
         {onExecute && <Button variant="primary" size="sm" onClick={() => void onExecute(messageId)} disabled={disabled} aria-label={t.chatMsgPlanExecute}>
           <Play size={12} strokeWidth={2.2} fill="currentColor" />
           {document ? t.chatMsgPlanExecuteCurrent : t.chatMsgPlanExecute}
         </Button>}
       </div>
-      {openError && <div role="alert">{openError}</div>}
     </div>
   )
 }
@@ -475,11 +488,13 @@ function isUserInjectedToolCall(toolCall: ToolCallRecord): boolean {
 
 function ClusteredToolCalls({
   toolCalls,
+  actionReceipts,
   artifacts,
   conversationId,
   itemClassName,
 }: {
   toolCalls: ToolCallRecord[]
+  actionReceipts: ReadonlyMap<ToolCallRecord, McpActionReceiptData>
   artifacts: ChatToolArtifact[]
   conversationId?: string | null
   itemClassName?: string
@@ -512,7 +527,7 @@ function ClusteredToolCalls({
               />
             ) : (
               <ToolCallErrorBoundary>
-                <ToolCallBlock toolCall={toolCall} conversationId={conversationId} />
+                <ToolCallBlock toolCall={toolCall} conversationId={conversationId} actionReceipt={actionReceipts.get(toolCall)} />
               </ToolCallErrorBoundary>
             )}
           </div>
@@ -525,12 +540,14 @@ function ClusteredToolCalls({
 function TimelineToolSegment({
   segment,
   toolCall,
+  actionReceipt,
   artifacts,
   conversationId,
   excludedArtifactIds,
 }: {
   segment: ChatMessageSegment
   toolCall?: ToolCallRecord
+  actionReceipt?: McpActionReceiptData
   artifacts: ChatToolArtifact[]
   conversationId?: string | null
   excludedArtifactIds?: ReadonlySet<string>
@@ -554,7 +571,7 @@ function TimelineToolSegment({
   }
   return (
     <ToolCallErrorBoundary>
-      <ToolCallBlock toolCall={toolCall} conversationId={conversationId} />
+      <ToolCallBlock toolCall={toolCall} conversationId={conversationId} actionReceipt={actionReceipt} />
     </ToolCallErrorBoundary>
   )
 }
@@ -568,21 +585,23 @@ function TimelineTextSegment({
 }: {
   segment: ChatMessageSegment
   artifacts: ChatToolArtifact[]
-  citations?: Map<number, CitationView>
+  citations?: Map<CitationKey, CitationView>
   conversationId?: string | null
   outlineSource?: ChatMarkdownOutlineSource
 }) {
   const text = segmentText(segment).trim()
   if (!text) return null
   return (
-    <ChatMarkdown
-      content={text}
-      artifacts={artifacts}
-      conversationId={conversationId}
-      citations={citations}
-      onImageClick={handleChatImageClick}
-      outlineSource={outlineSource}
-    />
+    <div data-chat-reading-segment={segment.id}>
+      <ChatMarkdown
+        content={text}
+        artifacts={artifacts}
+        conversationId={conversationId}
+        citations={citations}
+        onImageClick={handleChatImageClick}
+        outlineSource={outlineSource}
+      />
+    </div>
   )
 }
 
@@ -597,17 +616,19 @@ const TimelineSegmentNode = memo(function TimelineSegmentNode({
   reasoningPreviewActive,
   onReasoningExpand,
   defaultReasoningOpen = false,
+  revealReasoning,
 }: {
   segment: ChatMessageSegment
   toolCall?: ToolCallRecord
   artifacts: ChatToolArtifact[]
-  citations?: Map<number, CitationView>
+  citations?: Map<CitationKey, CitationView>
   conversationId?: string | null
   reasoningStreaming: boolean
   reasoningDurationMs?: number | null
   reasoningPreviewActive: boolean
   onReasoningExpand: () => void
   defaultReasoningOpen?: boolean
+  revealReasoning?: number
 }) {
   if (segment.kind === 'tool') {
     return (
@@ -625,6 +646,7 @@ const TimelineSegmentNode = memo(function TimelineSegmentNode({
     return (
       <ReasoningBlock
         defaultOpen={defaultReasoningOpen}
+        revealRequest={revealReasoning}
         reasoning={reasoning}
         streaming={reasoningStreaming}
         previewActive={reasoningPreviewActive}
@@ -650,6 +672,7 @@ const TimelineSegmentNode = memo(function TimelineSegmentNode({
       && previous.reasoningPreviewActive === next.reasoningPreviewActive
       && previous.onReasoningExpand === next.onReasoningExpand
       && previous.defaultReasoningOpen === next.defaultReasoningOpen
+      && previous.revealReasoning === next.revealReasoning
   }
   if (next.segment.kind === 'tool') {
     const tool = next.toolCall
@@ -690,14 +713,18 @@ function TimelineSpinner({ size = 16, className }: { size?: number; className?: 
   )
 }
 
-function workingGroupTitle(generating: boolean, durationMs: number | null): string {
+function workingGroupTitle(generating: boolean, durationMs?: number | null, estimateMs?: number): string {
   if (generating) return 'Working'
-  if (durationMs != null && durationMs > 0) return `Worked for ${formatWorkDuration(durationMs)}`
+  if (durationMs != null && Number.isFinite(durationMs) && durationMs >= 0) {
+    return `Worked for ${formatWorkDuration(durationMs)}`
+  }
+  if (estimateMs != null) return `Worked for ≈${formatWorkDuration(estimateMs)}`
   return 'Worked'
 }
 
 function renderProcessSegments({
   segments,
+  externalAgentId,
   toolCallById,
   artifacts,
   citations,
@@ -709,11 +736,13 @@ function renderProcessSegments({
   reasoningSegmentCount,
   activeReasoningId,
   onReasoningExpand,
+  revealReasoning,
 }: {
   segments: ChatMessageSegment[]
+  externalAgentId?: string
   toolCallById: ReadonlyMap<string, ToolCallRecord>
   artifacts: ChatToolArtifact[]
-  citations?: Map<number, CitationView>
+  citations?: Map<CitationKey, CitationView>
   conversationId?: string | null
   messageStreaming: boolean
   reasoningStreaming: boolean
@@ -722,8 +751,9 @@ function renderProcessSegments({
   reasoningSegmentCount: number
   activeReasoningId?: string
   onReasoningExpand: () => void
+  revealReasoning?: number
 }) {
-  const nodes: ReactNode[] = []
+  const nodes: ReactElement[] = []
   const renderSegment = (segment: ChatMessageSegment, defaultReasoningOpen = false) => (
     <TimelineSegmentNode
       segment={segment}
@@ -737,6 +767,7 @@ function renderProcessSegments({
       reasoningPreviewActive={segment.id === activeReasoningId}
       onReasoningExpand={onReasoningExpand}
       defaultReasoningOpen={defaultReasoningOpen}
+      revealReasoning={revealReasoning}
     />
   )
   const canGroup = (segment: ChatMessageSegment) => {
@@ -747,10 +778,11 @@ function renderProcessSegments({
     return !isAskUserToolName(toolRecordRawName(tool))
       && !hasAskUserStructuredContent(tool.structured_content ?? tool.structuredContent)
       && !tool.requires_confirmation && !tool.requiresConfirmation
-      && !isPresentationToolCall(tool)
-      && !lifecycleSubagentProvider(tool)
+      && !isPresentationToolCall(tool) && !messageFromKivioTool(tool)
+      && !lifecycleSubagentProvider(tool, externalAgentId)
       && !(tool.source === 'external_cli' && canonicalToolName(tool) === 'agent')
       && !isNativeTaskToolCall(tool)
+      && !mcpActionReceipt(tool)
   }
   for (let index = 0; index < segments.length; ) {
     const segment = segments[index]
@@ -775,7 +807,7 @@ function renderProcessSegments({
     const lifecycleSubagent = (item: ChatMessageSegment) => {
       if (item.kind !== 'tool') return null
       const tool = toolCallById.get(segmentToolCallId(item))
-      return tool && lifecycleSubagentProvider(tool) ? tool : null
+      return tool && lifecycleSubagentProvider(tool, externalAgentId) ? tool : null
     }
     const firstLifecycleSubagent = lifecycleSubagent(segment)
     if (firstLifecycleSubagent) {
@@ -811,22 +843,23 @@ function renderProcessSegments({
           toolCallById={toolCallById}
           messageStreaming={messageStreaming}
           onExpand={onReasoningExpand}
+          revealReasoning={revealReasoning && activity.some(item => item.kind === 'reasoning') ? revealReasoning : undefined}
           latestReasoning={latest.kind === 'reasoning' ? {
             text: segmentText(latest), streaming: reasoningStreaming && latest.id === activeReasoningId,
           } : undefined}
         >
-          {() => activity.map(item => <div key={item.id}>
+          {() => <WorkTimelineWindow rowHeight={36} rows={activity.map(item => <div key={item.id}>
             {item.kind === 'tool' ? <ToolCallErrorBoundary>
               <ToolCallBlock toolCall={toolCallById.get(segmentToolCallId(item))!}
                 defaultOpen={activity.length === 1} conversationId={conversationId} />
             </ToolCallErrorBoundary> : renderSegment(item, activity.length === 1)}
-          </div>)}
+          </div>)} />}
         </ToolCallCluster>,
       )
     }
     index = end
   }
-  return nodes
+  return <WorkTimelineWindow rows={nodes} rowHeight={48} />
 }
 
 /**
@@ -840,15 +873,16 @@ function TimelineWorkHeader({ generating, open, title, onToggle, children }: {
   generating: boolean
   open: boolean
   title: string
-  onToggle: () => void
+  onToggle?: () => void
   children?: ReactNode
 }) {
   return (
     <button
       type="button"
       onClick={onToggle}
-      aria-expanded={open}
-      data-chat-disclosure
+      disabled={!onToggle}
+      aria-expanded={onToggle ? open : undefined}
+      data-chat-disclosure={onToggle ? true : undefined}
       data-tauri-drag-region="false"
       className="mb-1 flex w-full items-center gap-1.5 text-left text-[15px] leading-6 font-medium text-neutral-400 transition-colors hover:text-neutral-600 dark:text-neutral-500"
     >
@@ -869,10 +903,10 @@ function TimelineWorkHeader({ generating, open, title, onToggle, children }: {
   )
 }
 
-function TurnWorkHeader({ work }: { work: TurnWorkDisclosure | undefined }) {
+function TurnWorkHeader({ work, title }: { work: TurnWorkDisclosure | undefined; title?: string }) {
   if (!work?.showHeader) return null
   return <TimelineWorkHeader generating={work.active} open={work.open}
-    title={workingGroupTitle(work.active, null)} onToggle={() => work.onOpenChange(!work.open)} />
+    title={title ?? workingGroupTitle(work.active)} onToggle={() => work.onOpenChange(!work.open)} />
 }
 
 function TimelineGroupBlock({
@@ -881,14 +915,17 @@ function TimelineGroupBlock({
   showHeader,
   userOpen,
   defaultOpen,
+  animateDisclosure,
   onToggle,
   onReasoningExpand,
+  revealReasoning,
   toolCalls,
   toolCallById,
   artifacts,
   citations,
   conversationId,
   messageStreaming,
+  workTitle,
   reasoningStreaming,
   reasoningDurationMs,
   reasoningDurationMsBySegmentId,
@@ -899,37 +936,37 @@ function TimelineGroupBlock({
   showHeader: boolean
   userOpen: boolean | null
   defaultOpen: boolean
+  animateDisclosure: boolean
   onToggle: () => void
   onReasoningExpand: () => void
+  revealReasoning?: number
   toolCalls: ToolCallRecord[]
   toolCallById: ReadonlyMap<string, ToolCallRecord>
   artifacts: ChatToolArtifact[]
-  citations?: Map<number, CitationView>
+  citations?: Map<CitationKey, CitationView>
   conversationId?: string | null
   messageStreaming: boolean
+  workTitle: string
   reasoningStreaming: boolean
   reasoningDurationMs?: number | null
   reasoningDurationMsBySegmentId?: Record<string, number>
   reasoningSegmentCount: number
 }) {
   const t = useT()
+  const externalAgentId = useContext(ExternalSubagentRuntimeContext)
   const generating = messageStreaming
   const summary = useMemo(
-    () => summarizeToolGroup(allProcessSegments, toolCalls, toolCallById, messageStreaming),
-    [allProcessSegments, toolCalls, toolCallById, messageStreaming],
+    () => showHeader ? summarizeToolGroup(allProcessSegments, toolCalls, toolCallById, messageStreaming) : null,
+    [showHeader, allProcessSegments, toolCalls, toolCallById, messageStreaming],
   )
-  const durationMs = useMemo(
-    () => groupWorkDurationMs(allProcessSegments, toolCalls, toolCallById, reasoningDurationMs),
-    [allProcessSegments, toolCalls, toolCallById, reasoningDurationMs],
-  )
-  const title = workingGroupTitle(generating, durationMs)
   const renderDetails = userOpen ?? defaultOpen
 
   if (!showHeader && (!renderDetails || segments.length === 0)) return null
 
   return (
-    <section aria-label={t.chatMsgWorkGroups} className="not-prose">
-      {showHeader && <TimelineWorkHeader generating={generating} open={renderDetails} title={title} onToggle={onToggle}>
+    <section aria-label={segments.length ? t.chatMsgWorkGroups : undefined} className="not-prose"
+      data-chat-process-group={segments.length > 0 || undefined}>
+      {summary && <TimelineWorkHeader generating={generating} open={renderDetails} title={workTitle} onToggle={allProcessSegments.length ? onToggle : undefined}>
           {summary.diffStats && (
             <span className="shrink-0 font-mono text-[13px] tabular-nums">
               <span className="text-success">+{summary.diffStats.additions}</span>
@@ -940,13 +977,14 @@ function TimelineGroupBlock({
             <span className="shrink-0 text-[var(--text-muted)]">{t.chatMsgStoppedOrSkipped.replace('{n}', String(summary.stoppedCount))}</span>
           )}
       </TimelineWorkHeader>}
-      <ChatDisclosureBody open={renderDetails} animate={userOpen !== null}>
+      {segments.length > 0 && <ChatDisclosureBody open={renderDetails} animate={animateDisclosure}>
         {() => (
           <div className="space-y-1.5">
             {/* A new tool can move existing commentary into this group. Keep
                 those segments visible instead of replaying opacity from zero. */}
             {renderProcessSegments({
               segments,
+              externalAgentId,
               toolCallById,
               artifacts,
               citations,
@@ -958,10 +996,11 @@ function TimelineGroupBlock({
               reasoningSegmentCount,
               activeReasoningId: messageStreaming ? allProcessSegments.at(-1)?.id : undefined,
               onReasoningExpand,
+              revealReasoning,
             })}
           </div>
         )}
-      </ChatDisclosureBody>
+      </ChatDisclosureBody>}
     </section>
   )
 }
@@ -991,9 +1030,13 @@ function isPendingPermissionTool(tool: ToolCallRecord): boolean {
 function TimelineSegments({
   segments,
   toolCalls,
+  actionReceipts,
+  delegationAnchorId,
+  delegationRow,
   artifacts,
   conversationId,
   messageStreaming,
+  workTitle = workingGroupTitle(messageStreaming),
   completed,
   cancelled,
   reasoningStreaming,
@@ -1003,12 +1046,18 @@ function TimelineSegments({
   ownerMessageId,
   onOutlineSourceChange,
   turnWork,
+  readingAnchor,
+  revealReasoning,
 }: {
   segments: ChatMessageSegment[]
   toolCalls: ToolCallRecord[]
+  actionReceipts?: ReadonlyMap<ToolCallRecord, McpActionReceiptData>
+  delegationAnchorId?: string
+  delegationRow?: ReactElement
   artifacts: ChatToolArtifact[]
   conversationId?: string | null
   messageStreaming: boolean
+  workTitle?: string
   completed: boolean
   cancelled: boolean
   reasoningStreaming: boolean
@@ -1018,15 +1067,20 @@ function TimelineSegments({
   ownerMessageId: string
   onOutlineSourceChange?: (update: MarkdownOutlineSourceUpdate) => void
   turnWork?: TurnWorkDisclosure
+  readingAnchor?: ChatReadingBlock
+  revealReasoning?: number
 }) {
   const t = useT()
-  const [userOpen, setUserOpen] = useState<boolean | null>(null)
+  // Inspecting a running reply must not open its completed Work by default.
+  const [manualOpen, setManualOpen] = useWorkDisclosureChoice(
+    completed ? 'timeline-work' : 'live-timeline-work', ownerMessageId,
+  )
+  const [searchOpened, setSearchOpened] = useState(false)
+  const [dismissedReadingAnchor, setDismissedReadingAnchor] = useState<ChatReadingBlock>()
   const handleReasoningExpand = useCallback(() => {
     if (turnWork) turnWork.onOpenChange(true)
-    else setUserOpen(true)
-  }, [turnWork])
-  // 过程全部挂载：工具簇默认折叠且组内行懒挂载，不再分页出「显示更早的过程」按钮。
-  const defaultOpen = messageStreaming || cancelled
+    else setManualOpen(true)
+  }, [turnWork, setManualOpen])
   const toolCallById = useMemo(() => {
     const toolCallById = new Map<string, ToolCallRecord>()
     for (const toolCall of toolCalls) {
@@ -1065,23 +1119,33 @@ function TimelineSegments({
     const groupItems = groupTimelineSegments(
       [...orphanSegments, ...ordered],
       messageStreaming ? 'running' : completed ? 'completed' : 'stopped',
-      segment => {
+      (segment, afterReply) => {
+        if (segment.id === delegationAnchorId) return 'presentation'
         const tool = toolCallById.get(segmentToolCallId(segment))
-        return Boolean(tool && (isVisiblePresentation(tool) || isUserInjectedToolCall(tool)
-          || isAwaitingAskUser(tool) || isPendingPermissionTool(tool)))
+        if (!tool) return
+        if (mcpActionReceipt(tool) || messageFromKivioTool(tool) || isVisiblePresentation(tool) || isUserInjectedToolCall(tool)
+          || isAwaitingAskUser(tool) || isPendingPermissionTool(tool)) return 'presentation'
+        if (afterReply && tool.status) {
+          const status = normalizeToolCallStatus(tool.status)
+          if (status === 'running' || status === 'pending' || status === 'error') return 'presentation'
+        }
+        if (tool.source === 'external_cli') return 'external_cli'
       },
     )
     const processGroups = groupItems.filter(item => item.type === 'group')
     const allProcessSegments = processGroups.flatMap(item => item.segments)
-    const referencedIds = referencedArtifactIds(groupItems
-      .filter(item => item.type === 'text').map(item => segmentText(item.segment)))
+    const answerTexts = groupItems.filter(item => item.type === 'text').map(item => segmentText(item.segment))
+    const referencedIds = referencedArtifactIds(answerTexts)
+    let inlineImageIds: Set<string> | undefined
     const presentedIds = new Set<string>()
     const presentationExclusions = new Map<string, ReadonlySet<string>>()
     for (const item of groupItems) {
       if (item.type !== 'presentation') continue
-      presentationExclusions.set(item.segment.id, new Set([...referencedIds, ...presentedIds]))
       const tool = toolCallById.get(segmentToolCallId(item.segment))
       const presentation = tool ? artifactPresentationFromToolCall(tool) : null
+      const inAnswer = presentation?.mode === 'generated_image'
+        ? (inlineImageIds ??= referencedArtifactIds(answerTexts, 'image')) : referencedIds
+      presentationExclusions.set(item.segment.id, new Set([...inAnswer, ...presentedIds]))
       presentation?.artifactIds.forEach(id => presentedIds.add(id))
     }
     const fallbackIds = [...new Set(toolCalls.flatMap(tool => {
@@ -1089,78 +1153,146 @@ function TimelineSegments({
       return presentation?.mode === 'prepare' ? presentation.artifactIds : []
     }))].filter(id => !referencedIds.has(id) && !presentedIds.has(id))
     return { reasoningSegmentCount, groupItems, processGroups, allProcessSegments, presentationExclusions, fallbackIds }
-  }, [segments, toolCalls, toolCallById, completed, messageStreaming])
+  }, [segments, toolCalls, toolCallById, completed, messageStreaming, delegationAnchorId])
 
   const { reasoningSegmentCount, groupItems, processGroups, allProcessSegments, presentationExclusions, fallbackIds } = prepared
+  const readingWork = !messageStreaming && Boolean(readingAnchor && (readingAnchor.inWork
+    || allProcessSegments.some(segment => segment.id === readingAnchor.segmentId)))
+  const readingOpened = readingWork && readingAnchor !== dismissedReadingAnchor
+  const userOpen = searchOpened || readingOpened ? true : manualOpen
+  const defaultOpen = messageStreaming || cancelled
+  const lastReadingAnchor = useRef<ChatReadingBlock>()
+  const lastReasoningReveal = useRef<number>()
+  useLayoutEffect(() => {
+    const reopenReading = Boolean(turnWork && readingOpened) && lastReadingAnchor.current !== readingAnchor
+    const reopenReasoning = revealReasoning !== undefined && lastReasoningReveal.current !== revealReasoning
+    if (reopenReading) lastReadingAnchor.current = readingAnchor
+    if (reopenReasoning) lastReasoningReveal.current = revealReasoning
+    if (turnWork) {
+      if ((reopenReading || reopenReasoning) && !turnWork.open) turnWork.reveal()
+    } else if (reopenReasoning) {
+      setSearchOpened(true)
+    }
+  }, [readingAnchor, readingOpened, revealReasoning, turnWork])
   const showAnswer = !turnWork?.foldAnswer || turnWork.open
+  // Offscreen Markdown unmounts as the reader scrolls. Register a long
+  // timeline's headings once in document order, independently of those rows.
+  const indexHeadings = groupItems.length > 16 && outlineEligible && !messageStreaming && showAnswer
+  const timelineOutline = useMemo(() => {
+    if (!indexHeadings || !onOutlineSourceChange) return null
+    const items = groupItems.flatMap(item => item.type === 'text'
+      ? outlineItemsForSource(JSON.stringify([ownerMessageId, item.segment.id]),
+        getSettledMarkdownOutline(segmentText(item.segment).trim()).outline)
+      : [])
+    return { items, sources: new Set(items.map(item => item.sourceId)) }
+  }, [groupItems, indexHeadings, onOutlineSourceChange, ownerMessageId])
+  useLayoutEffect(() => {
+    if (!onOutlineSourceChange || !timelineOutline?.items.length) return
+    const sourceId = JSON.stringify([ownerMessageId])
+    onOutlineSourceChange({ ownerMessageId, sourceId, items: timelineOutline.items })
+    return () => onOutlineSourceChange({ ownerMessageId, sourceId, items: null })
+  }, [timelineOutline, onOutlineSourceChange, ownerMessageId])
   const showFallbackFiles = !messageStreaming && completed && fallbackIds.length > 0
-  if (turnWork && !turnWork.open && !showFallbackFiles
+  if (turnWork && !turnWork.open && !showFallbackFiles && !delegationRow
     && groupItems.every(item => item.type === 'group' || (item.type === 'text' && !showAnswer))) return null
   const artifactById = new Map(artifacts.map(artifact => [artifactId(artifact), artifact]))
-  return (
-    <section aria-label={t.chatMsgAnswerTimeline} className="space-y-1.5">
-      {groupItems.map((item: TimelineGroupItem) => {
-        if (item.type === 'presentation') {
-          return <TimelineToolSegment
-            key={item.segment.id}
+  const deferredKeys = new Set<string>()
+  const lastWork = processGroups.at(-1)
+  const lastWorkIndex = lastWork ? groupItems.lastIndexOf(lastWork) : -1
+  // The turn owns the heading. Only adjacent leading work shares its row.
+  const leadingGroup = groupItems[0]?.type === 'group' ? groupItems[0] : undefined
+  const showWorkHeader = !turnWork && (messageStreaming || processGroups.length > 0)
+  function renderWorkGroup(segments: ChatMessageSegment[], key: string, showHeader: boolean) {
+    return (
+      <TimelineGroupBlock
+        key={key}
+        segments={segments}
+        allProcessSegments={allProcessSegments}
+        showHeader={showHeader}
+        userOpen={turnWork?.open ?? userOpen}
+        defaultOpen={defaultOpen}
+        animateDisclosure={turnWork !== undefined || (!searchOpened && !readingOpened && manualOpen !== null)}
+        onReasoningExpand={handleReasoningExpand}
+        revealReasoning={revealReasoning}
+        onToggle={() => {
+          setSearchOpened(false)
+          setDismissedReadingAnchor(readingAnchor)
+          setManualOpen(!(userOpen ?? defaultOpen))
+        }}
+        toolCalls={toolCalls}
+        toolCallById={toolCallById}
+        artifacts={artifacts}
+        citations={citations}
+        conversationId={conversationId}
+        messageStreaming={messageStreaming}
+        workTitle={workTitle}
+        reasoningStreaming={reasoningStreaming && segments === lastWork?.segments}
+        reasoningDurationMs={reasoningDurationMs}
+        reasoningDurationMsBySegmentId={reasoningDurationMsBySegmentId}
+        reasoningSegmentCount={reasoningSegmentCount}
+      />
+    )
+  }
+  const rows = groupItems.map((item: TimelineGroupItem, index) => {
+    if (item.type === 'presentation') {
+      const tool = toolCallById.get(segmentToolCallId(item.segment))
+      const receipt = tool ? <TimelineToolSegment
+        key={item.segment.id}
+        segment={item.segment}
+        toolCall={tool}
+        actionReceipt={actionReceipts?.get(tool)}
+        artifacts={artifacts}
+        conversationId={conversationId}
+        excludedArtifactIds={presentationExclusions.get(item.segment.id)}
+      /> : null
+      if (item.segment.id !== delegationAnchorId) return receipt
+      return receipt ? <Fragment key={item.segment.id}>{delegationRow}{receipt}</Fragment> : delegationRow ?? null
+    }
+    if (item.type === 'text') {
+      if (!showAnswer) return null
+      if (!segmentText(item.segment).trim()) return null
+      // Keep live answers and the trailing reply mounted. Earlier sections of a
+      // completed reply can use the same offscreen blocks as work between tools.
+      if (item.segment.phase === 'tool_loop' || item.segment.phase === 'auxiliary'
+        || (index < lastWorkIndex && (completed || item.segment.phase !== 'answer'))) {
+        deferredKeys.add(item.segment.id)
+      }
+      const sourceId = JSON.stringify([ownerMessageId, item.segment.id])
+      // Segments can be regrouped as tools arrive; entrance fades would
+      // briefly hide text the user has already read.
+      return (
+        <div key={item.segment.id} data-chat-work-source={timelineOutline?.sources.has(sourceId) ? sourceId : undefined}>
+          <TimelineTextSegment
             segment={item.segment}
-            toolCall={toolCallById.get(segmentToolCallId(item.segment))}
-            artifacts={artifacts}
-            conversationId={conversationId}
-            excludedArtifactIds={presentationExclusions.get(item.segment.id)}
-          />
-        }
-        if (item.type === 'text') {
-          if (!showAnswer) return null
-          if (!segmentText(item.segment).trim()) return null
-          // Segments can be regrouped as tools arrive; entrance fades would
-          // briefly hide text the user has already read.
-          return (
-            <div key={item.segment.id}>
-              <TimelineTextSegment
-                segment={item.segment}
-                artifacts={artifacts}
-                citations={citations}
-                conversationId={conversationId}
-                outlineSource={
-                  outlineEligible && onOutlineSourceChange
-                    ? {
-                      ownerMessageId,
-                      // Segment ids are only unique within their owning message.
-                      sourceId: JSON.stringify([ownerMessageId, item.segment.id]),
-                      onChange: onOutlineSourceChange,
-                    }
-                    : undefined
-                }
-              />
-            </div>
-          )
-        }
-        const firstGroup = item === processGroups[0]
-        const groupKey = firstGroup ? `work-${ownerMessageId}` : `work-after-${item.segments[0].id}`
-        return (
-          <TimelineGroupBlock
-            key={groupKey}
-            segments={item.segments}
-            allProcessSegments={allProcessSegments}
-            showHeader={firstGroup && !turnWork}
-            userOpen={turnWork?.open ?? userOpen}
-            defaultOpen={defaultOpen}
-            onReasoningExpand={handleReasoningExpand}
-            onToggle={() => setUserOpen(current => !(current ?? defaultOpen))}
-            toolCalls={toolCalls}
-            toolCallById={toolCallById}
             artifacts={artifacts}
             citations={citations}
             conversationId={conversationId}
-            messageStreaming={messageStreaming}
-            reasoningStreaming={reasoningStreaming && item === processGroups[processGroups.length - 1]}
-            reasoningDurationMs={reasoningDurationMs}
-            reasoningDurationMsBySegmentId={reasoningDurationMsBySegmentId}
-            reasoningSegmentCount={reasoningSegmentCount}
+            outlineSource={
+              outlineEligible && onOutlineSourceChange
+                ? {
+                  ownerMessageId,
+                  // Segment ids are only unique within their owning message.
+                  sourceId,
+                  onChange: indexHeadings ? undefined : onOutlineSourceChange,
+                }
+                : undefined
+            }
           />
-        )
-      })}
+        </div>
+      )
+    }
+    if (item === leadingGroup && showWorkHeader) return null
+    const firstGroup = item === processGroups[0]
+    if (!(turnWork?.open ?? userOpen ?? defaultOpen)) return null
+    const key = `work-after-${item.segments[0].id}`
+    if (!firstGroup) deferredKeys.add(key)
+    return renderWorkGroup(item.segments, key, false)
+  }).filter(row => row !== null)
+  if (delegationRow && !delegationAnchorId) rows.unshift(delegationRow)
+  return (
+    <section aria-label={t.chatMsgAnswerTimeline} className="space-y-1.5">
+      {showWorkHeader && renderWorkGroup(leadingGroup?.segments ?? [], `work-${ownerMessageId}`, true)}
+      <WorkTimelineWindow rows={rows} canDefer={row => deferredKeys.has(String(row.key))} rowHeight={96} />
       {showFallbackFiles && <section aria-label={t.chatMsgDeliveredFiles} className="not-prose text-xs text-neutral-500">
         <span>{t.chatMsgFiles}</span>
         <GeneratedFileArtifacts artifacts={fallbackIds.flatMap(id => {
@@ -1205,10 +1337,15 @@ function MessageBubbleComponent({
   conversationId,
   conversationArtifactsById,
   tokensPerSec,
+  estimatedWorkDurationMs,
   reasoningDurationMs,
   reasoningDurationMsBySegmentId,
   reasoningStreaming = false,
   messageStreaming = false,
+  cliConnectingAgent,
+  animateEntrance = true,
+  readingAnchor,
+  revealReasoning,
   markdownStreaming = messageStreaming,
   turnWork,
   sentModels,
@@ -1226,7 +1363,13 @@ function MessageBubbleComponent({
   onOutlineSourceChange,
 }: MessageBubbleProps) {
   const t = useT()
+  const connectingTitle = messageStreaming && cliConnectingAgent
+    ? `Connecting ${cliConnectingAgent.replace(/ CLI$/, '')}`
+    : undefined
   const isUser = message.role === 'user'
+  const zh = useLang() === 'zh'
+  const { children: delegations } = useContext(DelegationProjectionContext)
+  const openDelegatedConversation = useContext(OpenDelegatedConversation)
   const showAnswer = !turnWork?.foldAnswer || turnWork.open
   const streamOutcome = message.stream_outcome ?? message.streamOutcome
   const cancelled = streamOutcome === 'cancelled'
@@ -1236,7 +1379,7 @@ function MessageBubbleComponent({
   const bodyText = useMemo(() => messageBodyText(message), [message])
   // 历史消息会被虚拟列表反复卸载/挂载；只让真正的流式预览播放进入动画，
   // 否则滚动时每个重新进入 DOM 的旧气泡都会淡入并上移，看起来像刷新且阻滞滚动。
-  const playEntranceAnimation = messageStreaming
+  const playEntranceAnimation = messageStreaming && animateEntrance
   // 用户消息只有「刚发出」的那条播入场：在挂载这一刻判定一次（创建不到 3 秒）。
   // 打开会话载入的历史早已过时；虚拟列表日后重挂同一行也不会重播。
   const [playSentAnimation] = useState(() => isUser
@@ -1249,7 +1392,11 @@ function MessageBubbleComponent({
   const prepared = useMemo(() => {
     const attachments = message.attachments ?? []
     const recordedCalls = message.tool_calls ?? message.toolCalls ?? EMPTY_TOOL_CALLS
-    const hiddenCalls = new Set(recordedCalls.filter(tool => isNativeWaitToolCall(tool) || isNativeIrcToolCall(tool) || isExternalChildToolCall(tool)))
+    const delegated = delegationForMessage(delegations, message.id, recordedCalls, messageStreaming)
+    const deliveredMessageIds = new Set(recordedCalls.filter(messageFromKivioTool).map(toolRecordId))
+    const hiddenCalls = new Set(recordedCalls.filter(tool => delegated.represented.has(tool)
+      || (deliveredMessageIds.size > 0 && deliveredMessageIds.has(kivioMessageReceiptId(tool) ?? ''))
+      || isNativeWaitToolCall(tool) || isNativeIrcToolCall(tool) || isExternalChildToolCall(tool)))
     const hiddenCallIds = new Set([...hiddenCalls].map(toolRecordId).filter(Boolean))
     const visibleCalls = hiddenCalls.size ? recordedCalls.filter(tool => !hiddenCalls.has(tool)) : recordedCalls
     const lifecycleAgentsByCall = new Map<string, string[]>()
@@ -1260,7 +1407,12 @@ function MessageBubbleComponent({
       if (agentIds) agentIds.push(agentId)
       else lifecycleAgentsByCall.set(parentToolCallId, [agentId])
     }
-    const toolCalls = lifecycleAgentsByCall.size ? visibleCalls.map(tool => {
+    const stopped = cancelled && !messageStreaming
+    const toolCalls = lifecycleAgentsByCall.size || stopped ? visibleCalls.map((tool): ToolCallRecord => {
+      // ACP can end the prompt on Stop before its native timer sends a terminal update.
+      if (stopped && (tool.status === 'running' || tool.status === 'pending') && antigravitySchedule(tool)) {
+        return { ...tool, status: 'cancelled' }
+      }
       if (!isNativeTaskToolCall(tool)) return tool
       const agentIds = lifecycleAgentsByCall.get(toolRecordId(tool))
       if (!agentIds) return tool
@@ -1268,17 +1420,17 @@ function MessageBubbleComponent({
       const savedIds = Array.isArray(structured.timelineAgentIds) ? structured.timelineAgentIds : []
       return { ...tool, structured_content: { ...structured, timelineAgentIds: [...savedIds, ...agentIds] } }
     }) : visibleCalls
-    // 后端 recovery.rs 产出的降级描述；旧会话无此字段 → null → 不渲染卡片。
-    const degraded = message.degraded ?? null
-    // 降级文案同时走三条路：content、时间线 text 分段、以及这张卡片。卡片已完整表达，
-    // 另外两条都要按文本相等剔掉，否则同一段话在气泡里出现两遍（正是用户看到的样子）。
-    const degradedText = degraded?.text.trim() ?? ''
+    // 错误卡片由消息列表统一展示，正文和分段都跳过旧消息里的同文副本。
+    const degradedText = message.degraded?.text.trim() ?? ''
     const bodySegments = messageBodySegments(message).filter(
       segment => !degradedText || segment.kind !== 'text' || segmentText(segment).trim() !== degradedText,
     )
+    const delegationCallIds = new Set([...delegated.represented, ...delegated.remainingReceipts.keys()].map(toolRecordId).filter(Boolean))
+    const delegationAnchorId = bodySegments.find(segment => segment.kind === 'tool'
+      && delegationCallIds.has(segmentToolCallId(segment)))?.id
     // 旧消息只有 reasoning/tool_calls/content 时也投影为同一个 Work。
     const visibleBody = bodySegments.some(segment => !isSubagentTimelineSegment(segment)
-      && (segment.kind !== 'tool' || !hiddenCallIds.has(segmentToolCallId(segment))))
+      && (segment.kind !== 'tool' || segment.id === delegationAnchorId || !hiddenCallIds.has(segmentToolCallId(segment))))
     if (!isUser && (!visibleBody || message.segments?.every(isSubagentTimelineSegment))
       && (message.reasoning?.trim() || toolCalls.length)) {
       const lifecycleSegments = bodySegments.filter(isSubagentTimelineSegment)
@@ -1296,7 +1448,7 @@ function MessageBubbleComponent({
       bodySegments.push(...lifecycleSegments)
     }
     const timelineSegments = positionSubagentTimeline(bodySegments).filter(
-      segment => segment.kind !== 'tool' || !hiddenCallIds.has(segmentToolCallId(segment)),
+      segment => segment.kind !== 'tool' || segment.id === delegationAnchorId || !hiddenCallIds.has(segmentToolCallId(segment)),
     )
     const hasTimelineSegments = timelineSegments.length > 0
     const messageArtifacts = message.artifacts ?? []
@@ -1346,10 +1498,10 @@ function MessageBubbleComponent({
     const hasGeneratedFiles = generatedFileArtifacts.length > 0
 
     return {
+      delegated,
+      delegationAnchorId,
       attachments,
       toolCalls,
-      degraded,
-      degradedText,
       timelineSegments,
       hasTimelineSegments,
       renderArtifacts,
@@ -1360,11 +1512,12 @@ function MessageBubbleComponent({
       hasGeneratedImages,
       hasGeneratedFiles,
     }
-  }, [bodyText, conversationArtifactsById, isUser, message])
+  }, [bodyText, cancelled, conversationArtifactsById, delegations, isUser, message, messageStreaming])
   const {
+    delegated,
+    delegationAnchorId,
     attachments,
     toolCalls,
-    degraded,
     timelineSegments,
     hasTimelineSegments,
     renderArtifacts,
@@ -1375,6 +1528,9 @@ function MessageBubbleComponent({
     hasGeneratedImages,
     hasGeneratedFiles,
   } = prepared
+  const runningTools = messageStreaming ? toolCalls.filter(tool => normalizeToolCallStatus(tool.status) === 'running') : []
+  const waitingForWake = runningTools.length > 0 && runningTools.every(antigravitySchedule)
+  const activeWorkTitle = connectingTitle ?? (waitingForWake ? t.chatWaitingForScheduledWake : undefined)
   const outlineSource = useMemo<ChatMarkdownOutlineSource | undefined>(() => {
     if (!outlineEligible || messageStreaming || !onOutlineSourceChange) return undefined
     return {
@@ -1383,9 +1539,6 @@ function MessageBubbleComponent({
       onChange: onOutlineSourceChange,
     }
   }, [message.id, messageStreaming, onOutlineSourceChange, outlineEligible])
-  // 后端 recovery.rs 产出的降级描述；旧会话无此字段 → undefined → 不渲染卡片。
-  // content 仍保留同一段文本（旧前端 / 外部 CLI 只读 content），但卡片已经完整表达了
-  // 同样的信息 —— 这里不再把它当正文渲染，避免一模一样的内容出现两遍。
   const [copied, setCopied] = useState(false)
   const [toolsExpanded, setToolsExpanded] = useState(false)
   // 消息级悬停：鼠标在这条消息上 → 底部操作/元信息条显示，移走 → 隐藏。
@@ -1520,16 +1673,30 @@ function MessageBubbleComponent({
     )
   }
 
+  const hasDelegations = delegated.owned.length + delegated.remote.length > 0
+  const delegationRow = hasDelegations ? <SharedSubagentGroup key="delegations" live={messageStreaming}
+    disclosureId="delegations" members={[
+      ...delegated.owned.map(child => asSubagentMember(child, openDelegatedConversation, zh)),
+      ...delegated.remote.map(receipt => asRemoteSubagentMember(receipt, zh)),
+    ]} /> : undefined
+  if (message.degraded && !hasAnswerContent && !hasTimelineSegments && !toolCalls.length && !hasDelegations
+    && !message.reasoning && !hasGeneratedImages && !hasGeneratedFiles && !isAgentPlanMessage) return null
+
   return (
     <MarkdownStreamingContext.Provider value={markdownStreaming}>
     <LiveRevealContext.Provider value={messageStreaming}>
+    <WorkDisclosureScope.Provider value={conversationId ? JSON.stringify([conversationId, message.id]) : null}>
     <div
       {...hoverProps}
       className={`flex justify-start py-3 ${turnWork && !turnWork.open ? 'has-[>div:empty]:py-0' : ''} ${playEntranceAnimation ? 'chat-motion-bubble-in' : ''}`}
       data-chat-outline-owner={outlineEligible ? message.id : undefined}
     >
       <div className="w-full min-w-0">
-        <TurnWorkHeader work={turnWork} />
+        <TurnWorkHeader work={turnWork} title={activeWorkTitle} />
+        {!turnWork && messageStreaming && !hasTimelineSegments && (
+          <TimelineWorkHeader generating open title={activeWorkTitle ?? workingGroupTitle(true)} />
+        )}
+        {!hasTimelineSegments && delegationRow}
         {toolCalls.length > 0 && !hasTimelineSegments && (
           <section
             aria-label={t.chatMsgToolCalls}
@@ -1557,6 +1724,7 @@ function MessageBubbleComponent({
               <ChatDisclosureBody open={toolsExpanded}>
                 <ClusteredToolCalls
                   toolCalls={toolCalls}
+                  actionReceipts={delegated.remainingReceipts}
                   artifacts={renderArtifacts}
                   conversationId={conversationId}
                 />
@@ -1565,6 +1733,7 @@ function MessageBubbleComponent({
             {!toolsCollapsible && (
               <ClusteredToolCalls
                 toolCalls={toolCalls}
+                actionReceipts={delegated.remainingReceipts}
                 artifacts={renderArtifacts}
                 conversationId={conversationId}
               />
@@ -1588,9 +1757,13 @@ function MessageBubbleComponent({
             <TimelineSegments
               segments={timelineSegments}
               toolCalls={toolCalls}
+              actionReceipts={delegated.remainingReceipts}
+              delegationAnchorId={delegationAnchorId}
+              delegationRow={delegationRow}
               artifacts={renderArtifacts}
               conversationId={conversationId}
               messageStreaming={messageStreaming}
+              workTitle={activeWorkTitle ?? workingGroupTitle(messageStreaming, message.run_duration_ms, estimatedWorkDurationMs)}
               completed={completed}
               cancelled={cancelled}
               reasoningStreaming={reasoningStreaming}
@@ -1600,6 +1773,8 @@ function MessageBubbleComponent({
               ownerMessageId={message.id}
               onOutlineSourceChange={onOutlineSourceChange}
               turnWork={turnWork}
+              readingAnchor={readingAnchor}
+              revealReasoning={revealReasoning}
             />
             {hasGeneratedImages && (
               <GeneratedImageArtifacts
@@ -1637,9 +1812,6 @@ function MessageBubbleComponent({
           )
         )}
 
-        {/* 降级兜底渲染成独立卡片：故障不混进正文，也不会被复制/回灌给模型。 */}
-        {degraded && <DegradedAnswerCard degraded={degraded} />}
-
         {isAgentPlanMessage && !isDirectImageGenerationPending && (
           <AgentPlanAction
             messageId={message.id}
@@ -1649,7 +1821,7 @@ function MessageBubbleComponent({
           />
         )}
 
-        {showAnswer && bodyText.trim().length > 0 && !isDirectImageGenerationPending && (
+        {showAnswer && hasAnswerContent && (
           <AssistantMessageMeta
             readOnly={readOnly}
             content={bodyText}
@@ -1698,6 +1870,7 @@ function MessageBubbleComponent({
         )}
       </div>
     </div>
+    </WorkDisclosureScope.Provider>
     </LiveRevealContext.Provider>
     </MarkdownStreamingContext.Provider>
   )

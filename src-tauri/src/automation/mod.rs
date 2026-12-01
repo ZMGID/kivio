@@ -27,6 +27,7 @@ mod storage;
 pub(crate) mod tools;
 mod types;
 mod validate;
+pub(crate) mod workflow;
 mod workspace;
 
 pub use types::{Automation, AutomationMeta, SCHEMA_VERSION};

@@ -119,6 +119,7 @@ pub(crate) async fn save_settings(
     settings: Settings,
     expected_version: SettingsVersion,
 ) -> Result<SettingsSnapshot, SettingsError> {
+    crate::network_proxy::validate(&settings.network_proxy)?;
     apply_settings(&app, &state, settings, expected_version, true).await
 }
 
@@ -279,10 +280,6 @@ async fn apply_settings(
     };
 
     drop(profile_lease);
-
-    state
-        .provider_runtime()
-        .sync_preferred_api_keys(&previous_settings, &committed.settings);
 
     if previous_settings.keep_chat_window_alive && !committed.settings.keep_chat_window_alive {
         crate::shortcuts::destroy_hidden_chat_window(app);
@@ -518,9 +515,7 @@ pub(crate) async fn translate_text(
         .get_provider(&settings.translator_provider_id)
         .ok_or_else(|| "Translator provider not found".to_string())?;
 
-    if !provider.authentication_ready() {
-        return Err("Please log in to the provider first".to_string());
-    }
+    provider.require_authentication(|| "Please log in to the provider first".to_string())?;
     if settings.translator_model.trim().is_empty() {
         return Err("Please select a model first".to_string());
     }
@@ -692,16 +687,19 @@ fn ensure_openable_extension(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `file://` URL / 绝对路径 / 相对路径 → 校验过的本地文件路径。
+/// `file://` URL / 绝对路径 / 相对路径 → 存在性校验过的本地文件路径（不检查可执行扩展名）。
 ///
 /// `base` 是相对路径的解析基准（会话工作目录）。给不出 base 时相对路径一律拒绝——猜一个
 /// base 只会开错文件。给了 base 也要挡住 `../../` 逃逸：href 来自模型输出。
-fn local_file_path_from_href(
+fn resolve_existing_local_file_path(
     href: &str,
     base: Option<&std::path::Path>,
 ) -> Result<PathBuf, String> {
     let href = href.trim();
-    let raw = if href.len() >= 7 && href[..7].eq_ignore_ascii_case("file://") {
+    let raw = if href
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
         // 走 url crate 而不是手撕前缀：`file:///a%20b.html` 这类百分号编码得正确还原。
         url::Url::parse(href)
             .map_err(|e| format!("无法解析 file URL：{e}"))?
@@ -727,20 +725,55 @@ fn local_file_path_from_href(
         }
         real
     };
-    ensure_openable_extension(&path)?;
     if !path.is_file() {
         return Err("文件不存在".to_string());
     }
     Ok(path)
 }
 
-/// 用系统默认程序打开**本地文件**（模型输出里的 `file://` / 绝对路径 / 相对路径链接）。
-///
-/// 与 `open_external`（只认 http(s)）分开而不是放宽它：把关方式完全不同——见
-/// `local_file_path_from_href` 与 `EXECUTABLE_LOCAL_EXTENSIONS`。
-///
+/// `file://` URL / 绝对路径 / 相对路径 → 允许交给默认程序打开的本地文件路径。
+fn local_file_path_from_href(
+    href: &str,
+    base: Option<&std::path::Path>,
+) -> Result<PathBuf, String> {
+    let path = resolve_existing_local_file_path(href, base)?;
+    ensure_openable_extension(&path)?;
+    Ok(path)
+}
+
+async fn resolve_local_file_base(
+    app: AppHandle,
+    href: &str,
+    conversation_id: Option<String>,
+) -> Option<PathBuf> {
+    let trimmed = href.trim();
+    let needs_base = !trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        && !std::path::Path::new(trimmed).is_absolute();
+    if !needs_base {
+        return None;
+    }
+    let id = conversation_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    crate::dock::dock_resolve_cwd(app, id, None)
+        .await
+        .ok()
+        .map(PathBuf::from)
+}
+
 /// 相对路径的基准取 `dock_resolve_cwd`——**与 agent 实际写文件的目录同一个解析器**（右侧
 /// Dock 也用它）。CLI 写完文件常给一条 `assets/index.html` 这样的相对链接。
+pub(crate) async fn resolve_local_file_link(
+    app: AppHandle,
+    href: &str,
+    conversation_id: Option<String>,
+) -> Result<PathBuf, String> {
+    let base = resolve_local_file_base(app, href, conversation_id).await;
+    local_file_path_from_href(href, base.as_deref())
+}
+
 #[tauri::command]
 #[allow(deprecated)]
 pub(crate) async fn open_local_file(
@@ -748,25 +781,21 @@ pub(crate) async fn open_local_file(
     href: String,
     conversation_id: Option<String>,
 ) -> Result<(), String> {
-    let needs_base = {
-        let trimmed = href.trim();
-        !(trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://"))
-            && !std::path::Path::new(trimmed).is_absolute()
-    };
-    let base = if needs_base {
-        let id = conversation_id
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        match crate::dock::dock_resolve_cwd(app.clone(), id, None).await {
-            Ok(dir) => Some(PathBuf::from(dir)),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-    let path = local_file_path_from_href(&href, base.as_deref())?;
-    let path_str = path.to_str().ok_or_else(|| "路径不是 UTF-8".to_string())?;
+    let path = resolve_local_file_link(app.clone(), &href, conversation_id).await?;
+    let path_str = crate::dock::fs::shell_path_string(&path)?;
     app.shell().open(path_str, None).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn reveal_local_file(
+    app: AppHandle,
+    path: String,
+    conversation_id: Option<String>,
+) -> Result<(), String> {
+    let base = resolve_local_file_base(app, &path, conversation_id).await;
+    // 在文件管理器中定位不会执行文件，因此不按可执行扩展名拦截脚本或无扩展名文件。
+    let path = resolve_existing_local_file_path(&path, base.as_deref())?;
+    crate::dock::fs::reveal_file_in_manager(&path)
 }
 
 /// data URL → 临时文件名（只保留 basename，挡住 `../` 与目录分隔符）。
@@ -890,7 +919,7 @@ pub(crate) async fn replace_translation_pack_install(
 }
 
 /// 拼一个只用来读「请求配置」的临时 provider：优先前端传来的编辑中配置，缺省回落已保存的；
-/// 供应商都还没保存过时给一份默认值（跟随系统代理、无自定义头）。
+/// 供应商尚未保存时使用默认请求配置。
 ///
 /// `provider_request::apply` / `AppState::client_for` 只读 `request` 字段，其余字段是什么
 /// 不影响结果，所以这里用 `Default` 填充而不是去构造一份真实配置。
@@ -916,6 +945,7 @@ fn effective_request_provider(
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         });
     if let Some(request) = request_override {
         provider.request = request;
@@ -947,7 +977,10 @@ fn resolve_api_format(
 /// 从 `/models` JSON 抽出模型 id。
 /// OpenAI / Anthropic / Responses：`data[].id`（或 `data[]` 字符串）。
 /// Gemini 原生 ListModels：`models[].name`，形如 `models/gemini-2.5-flash`。
-fn parse_model_list_ids(value: &serde_json::Value) -> Result<Vec<String>, String> {
+fn parse_model_list_ids(
+    value: &serde_json::Value,
+    required_endpoint: Option<&str>,
+) -> Result<Vec<String>, String> {
     if let Some(msg) = models_api_error_message(value) {
         return Err(format!("Models API error: {msg}"));
     }
@@ -966,6 +999,19 @@ fn parse_model_list_ids(value: &serde_json::Value) -> Result<Vec<String>, String
     for item in items {
         if !model_item_is_listable(item) {
             continue;
+        }
+        if let Some(endpoint) = required_endpoint {
+            let supports_endpoint =
+                item["supported_endpoints"]
+                    .as_array()
+                    .is_some_and(|endpoints| {
+                        endpoints
+                            .iter()
+                            .any(|value| value.as_str() == Some(endpoint))
+                    });
+            if !supports_endpoint {
+                continue;
+            }
         }
         let Some(id) = model_item_id(item) else {
             continue;
@@ -1067,29 +1113,22 @@ async fn fetch_models_with_state(
         }
     }
     if oauth_provider.request.oauth.is_some() {
-        let ids = crate::provider_oauth::models(state, &oauth_provider).await?;
+        let catalog = crate::provider_oauth::models(state, &oauth_provider).await?;
         return Ok(if include_capabilities == Some(true) {
-            serde_json::json!({"models":ids,"capabilities":{}})
+            serde_json::json!({"models":catalog.models,"displayNames":catalog.display_names,"capabilities":{}})
         } else {
-            serde_json::json!(ids)
+            serde_json::json!(catalog.models)
         });
     }
 
     let api_format = resolve_api_format(&settings, &provider_id, provider.as_ref());
     let request_override = provider.as_ref().and_then(|p| p.request.clone());
-    let preferred_idx = provider.as_ref().and_then(|p| p.active_key_index);
     let (base_url, api_keys) = resolve_provider_credentials(&settings, &provider_id, provider)?;
     let anonymous = api_format == ProviderApiFormat::OpenAiChat
         && crate::opencode_free::is_endpoint(&base_url)
         && api_keys.iter().all(|key| key.trim().is_empty());
     let retry_attempts = effective_retry_attempts(&settings);
     let effective = effective_request_provider(&settings, &provider_id, request_override);
-
-    if let Some(idx) = preferred_idx.filter(|_| !api_keys.is_empty()) {
-        state
-            .provider_runtime()
-            .prefer_key(&provider_id, idx.min(api_keys.len() - 1));
-    }
 
     let base = base_url.trim_end_matches('/');
     // Gemini 原生 ListModels 默认每页约 50；官方上限 1000。中转站一般忽略未知 query。
@@ -1125,7 +1164,17 @@ async fn fetch_models_with_state(
         .await
         .map_err(|e| format!("Failed to parse models response JSON: {e}"))?;
 
-    let mut ids = parse_model_list_ids(&value)?;
+    let required_endpoint = if base == "https://api.commandcode.ai/provider/v1" {
+        match api_format {
+            ProviderApiFormat::OpenAiChat => Some("/chat/completions"),
+            ProviderApiFormat::AnthropicMessages => Some("/messages"),
+            ProviderApiFormat::OpenAiResponses => Some("/responses"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut ids = parse_model_list_ids(&value, required_endpoint)?;
     if anonymous {
         ids.retain(|id| crate::opencode_free::is_free_model(id));
     }
@@ -1206,21 +1255,12 @@ async fn test_provider_connection_with_state(
     // 协议优先取前端传入（未保存的编辑中配置），缺省回退 settings 里已保存的。
     let api_format = resolve_api_format(&settings, &provider_id, provider.as_ref());
     let request_override = provider.as_ref().and_then(|p| p.request.clone());
-    let preferred_idx = provider
-        .as_ref()
-        .and_then(|p| p.active_key_index)
-        .or_else(|| {
-            settings
-                .get_provider(&provider_id)
-                .map(|p| p.clamped_active_key_index())
-        })
-        .unwrap_or(0);
     let (base_url, api_keys) = resolve_provider_credentials(&settings, &provider_id, provider)?;
     let anonymous = api_format == ProviderApiFormat::OpenAiChat
         && crate::opencode_free::is_endpoint(&base_url)
         && api_keys.iter().all(|key| key.trim().is_empty());
 
-    let api_key = crate::api::pick_key_at(&api_keys, preferred_idx).unwrap_or_default();
+    let api_key = api_keys.first().cloned().unwrap_or_default();
 
     let retry_attempts = effective_retry_attempts(&settings);
     let base = base_url.trim_end_matches('/');
@@ -1330,14 +1370,24 @@ pub(crate) async fn test_web_search(
     state: State<'_, AppState>,
     config: crate::settings::LensWebSearchConfig,
     query: String,
+    image_path: Option<std::path::PathBuf>,
 ) -> Result<serde_json::Value, String> {
     let query = query.trim();
-    if query.is_empty() {
+    if query.is_empty() && image_path.is_none() {
         return Ok(serde_json::json!({ "success": false, "error": "Empty query" }));
     }
     let settings = state.settings_read().clone();
     let retry_attempts = effective_retry_attempts(&settings);
-    match crate::web_search::search_web(&state, &config, query, retry_attempts, Some(&app)).await {
+    match crate::web_search::search_web(
+        &state,
+        &config,
+        query,
+        image_path.as_deref(),
+        retry_attempts,
+        Some(&app),
+    )
+    .await
+    {
         Ok(results) => Ok(serde_json::json!({
             "success": true,
             "provider": crate::web_search::provider_label(config.provider),
@@ -1495,6 +1545,7 @@ mod tests {
     use super::dedup_preserve_order;
     use super::local_file_path_from_href;
     use super::parse_model_list_ids;
+    use super::resolve_existing_local_file_path;
     use super::CONNECTION_TEST_MAX_OUTPUT_TOKENS;
     use super::CONNECTION_TEST_PROMPT;
     use crate::settings::ProviderApiFormat;
@@ -1504,20 +1555,20 @@ mod tests {
     async fn model_commands_require_oauth_login_even_with_api_keys() {
         let state = crate::state::test_app_state();
         let input: crate::api::ProviderConnectionInput = serde_json::from_value(json!({
-            "id": "codex",
-            "baseUrl": "https://chatgpt.com/backend-api/codex",
+            "id": "chatgpt",
+            "baseUrl": "https://api.openai.com/v1",
             "apiFormat": "openai_responses",
             "apiKeys": ["old-api-key"],
-            "request": {"oauth": {"provider": "codex"}}
+            "request": {"oauth": {"provider": "chatgpt"}}
         }))
         .unwrap();
         let error =
-            super::fetch_models_with_state(&state, "codex".into(), Some(input.clone()), None)
+            super::fetch_models_with_state(&state, "chatgpt".into(), Some(input.clone()), None)
                 .await
                 .unwrap_err();
         assert_eq!(error, "Sign in to the model provider first");
         let result =
-            super::test_provider_connection_with_state(&state, "codex".into(), Some(input))
+            super::test_provider_connection_with_state(&state, "chatgpt".into(), Some(input))
                 .await
                 .unwrap();
         assert_eq!(
@@ -1598,9 +1649,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anonymous_model_commands_reach_endpoint_without_auth_headers() {
+    async fn anonymous_model_commands_use_the_draft_proxy_mode_without_auth_headers() {
         use super::{fetch_models_with_state, test_provider_connection_with_state};
-        let state = crate::state::test_app_state();
+        let mut state = crate::state::test_app_state();
+        state.http = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:0").unwrap())
+            .build()
+            .unwrap()
+            .into();
+        let direct_request = crate::settings::ProviderRequestConfig {
+            proxy_mode: crate::settings::ProviderProxyMode::Direct,
+            ..Default::default()
+        };
         for format in [
             ProviderApiFormat::OpenAiChat,
             ProviderApiFormat::OpenAiResponses,
@@ -1615,6 +1676,7 @@ mod tests {
             .await;
             let mut input = anonymous_input(&base, format);
             input.api_keys.clear();
+            input.request = Some(direct_request.clone());
             let models = fetch_models_with_state(&state, "anonymous".into(), Some(input), None)
                 .await
                 .unwrap();
@@ -1631,6 +1693,7 @@ mod tests {
             for model in [None, Some("paid-model")] {
                 let (base, server) = provider_http_response("200 OK", "{}").await;
                 let mut input = anonymous_input(&base, format);
+                input.request = Some(direct_request.clone());
                 input.model = model.map(str::to_string);
                 let result =
                     test_provider_connection_with_state(&state, "anonymous".into(), Some(input))
@@ -1767,6 +1830,13 @@ mod tests {
         let bare = dir.join("runme");
         std::fs::write(&bare, "x").unwrap();
         assert!(local_file_path_from_href(bare.to_str().unwrap(), None).is_err());
+        // 仅在文件管理器中定位不会执行文件：脚本和无扩展名文件应允许定位，但仍挡住越界。
+        assert_eq!(
+            resolve_existing_local_file_path(bare.to_str().unwrap(), None).unwrap(),
+            bare
+        );
+        assert!(resolve_existing_local_file_path("s.py", Some(&dir)).is_ok());
+        assert!(resolve_existing_local_file_path("../../etc/hosts", Some(&dir)).is_err());
 
         // 相对路径：给了会话工作目录才解析，且不许越出它（href 是模型输出）。
         assert_eq!(
@@ -1818,8 +1888,29 @@ mod tests {
             ]
         });
         assert_eq!(
-            parse_model_list_ids(&value).unwrap(),
+            parse_model_list_ids(&value, None).unwrap(),
             vec!["gpt-4o", "gpt-4o-mini", "o4-mini"]
+        );
+    }
+
+    #[test]
+    fn command_code_catalog_lists_only_models_for_the_configured_endpoint() {
+        let value = json!({
+            "data": [
+                { "id": "claude-sonnet-5-5", "supported_endpoints": ["/messages"] },
+                { "id": "deepseek/deepseek-v4.1-flash", "supported_endpoints": ["/chat/completions", "/responses", "/messages"] },
+                { "id": "gpt-6.2-sol", "supported_endpoints": ["/chat/completions", "/responses"] },
+                { "id": "typesafe/jev", "supported_endpoints": ["/systemone"] },
+                { "id": "model-without-endpoints" }
+            ]
+        });
+        assert_eq!(
+            parse_model_list_ids(&value, Some("/chat/completions")).unwrap(),
+            vec!["deepseek/deepseek-v4.1-flash", "gpt-6.2-sol"]
+        );
+        assert_eq!(
+            parse_model_list_ids(&value, Some("/messages")).unwrap(),
+            vec!["claude-sonnet-5-5", "deepseek/deepseek-v4.1-flash"]
         );
     }
 
@@ -1844,7 +1935,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            parse_model_list_ids(&value).unwrap(),
+            parse_model_list_ids(&value, None).unwrap(),
             vec!["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
         );
     }
@@ -1858,7 +1949,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            parse_model_list_ids(&value).unwrap(),
+            parse_model_list_ids(&value, None).unwrap(),
             vec!["gemini-2.5-flash"]
         );
     }
@@ -1868,13 +1959,13 @@ mod tests {
         let value = json!({
             "error": { "code": 400, "message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT" }
         });
-        let err = parse_model_list_ids(&value).unwrap_err();
+        let err = parse_model_list_ids(&value, None).unwrap_err();
         assert!(err.contains("API key not valid"), "{err}");
     }
 
     #[test]
     fn parse_model_list_rejects_unknown_shape() {
-        let err = parse_model_list_ids(&json!({ "hello": "world" })).unwrap_err();
+        let err = parse_model_list_ids(&json!({ "hello": "world" }), None).unwrap_err();
         assert!(err.contains("data") && err.contains("models"), "{err}");
     }
 

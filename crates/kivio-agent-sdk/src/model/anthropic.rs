@@ -9,6 +9,9 @@ use super::{
 };
 use serde_json::Value;
 
+mod profile;
+pub use profile::{claude_thinking_profile, ClaudeThinkingKind, ClaudeThinkingProfile};
+
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const EXTENDED_CACHE_TTL_BETA: &str = "extended-cache-ttl-2025-04-11";
 pub const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
@@ -16,6 +19,7 @@ pub const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnthropicThinkingMode {
     #[default]
+    ModelDefault,
     Adaptive,
     Extended {
         output_effort: bool,
@@ -31,7 +35,8 @@ pub enum AnthropicCacheTtl {
 }
 
 /// Host-resolved wire defaults. Encoded call options override extra_body, then
-/// per-call provider_options apply; ToolChoice::None has final precedence.
+/// per-call provider_options apply. Model sampling constraints and ToolChoice::None
+/// apply to the resulting request.
 #[derive(Clone, Debug)]
 pub struct AnthropicMessagesOptions {
     pub temperature: Option<f64>,
@@ -43,6 +48,8 @@ pub struct AnthropicMessagesOptions {
     pub provider_id: Option<String>,
     pub system_prefix: Option<String>,
     pub cache: Option<AnthropicCacheTtl>,
+    /// Hosted search tool declared for `builtin_web_search`.
+    pub hosted_web_search: super::HostedWebSearchTool,
     pub extra_body: Value,
 }
 
@@ -57,6 +64,7 @@ impl Default for AnthropicMessagesOptions {
             provider_id: None,
             system_prefix: None,
             cache: None,
+            hosted_web_search: Default::default(),
             extra_body: Value::Null,
         }
     }
@@ -119,8 +127,9 @@ impl AnthropicMessagesProvider {
                 .or(self.config.options.temperature),
             ..self.config.options.clone()
         };
+        let body = request_body(request, stream, &options);
         let mut headers = self.config.headers.clone();
-        let betas = feature_betas(request, &options);
+        let betas = feature_betas_for_body(&body, options.cache);
         if !betas.is_empty() {
             let mut merged: Vec<String> = headers
                 .get("anthropic-beta")
@@ -152,7 +161,7 @@ impl AnthropicMessagesProvider {
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .headers(headers)
-            .json(&request_body(request, stream, &options));
+            .json(&body);
         if let Some(key) = &self.config.api_key {
             http = http.header("x-api-key", key);
         }
@@ -241,6 +250,38 @@ impl crate::agent::provider_runtime::ModelRuntime for AnthropicMessagesProvider 
     }
 }
 
+/// Search queries of a hosted search call. Anthropic `web_search` carries one
+/// `input.query`; DeepSeek `deepseek_web_search` lists `input.queries` (empty for
+/// image search, and its page opens and in-page finds carry none).
+fn server_search_queries(block: &Value) -> Vec<String> {
+    if block["type"] != "server_tool_use"
+        || !matches!(
+            block.get("name").and_then(Value::as_str),
+            Some("web_search" | "deepseek_web_search")
+        )
+    {
+        return Vec::new();
+    }
+    let Some(input) = block.get("input") else {
+        return Vec::new();
+    };
+    let single = input.get("query").and_then(Value::as_str);
+    let listed = input
+        .get("queries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let mut queries: Vec<String> = Vec::new();
+    for query in single.into_iter().chain(listed) {
+        let query = query.trim();
+        if !query.is_empty() && !queries.iter().any(|existing| existing == query) {
+            queries.push(query.to_string());
+        }
+    }
+    queries
+}
+
 pub fn request_body(
     request: &GenerateRequest,
     stream: bool,
@@ -251,11 +292,7 @@ pub fn request_body(
         "model": request.model,
         "messages": anthropic_messages_with_unsigned_thinking(request, options.allow_unsigned_thinking, options.provider_id.as_deref()),
     });
-    if let Some(extra) = options.extra_body.as_object() {
-        for (key, value) in extra {
-            body[key] = value.clone();
-        }
-    }
+    super::apply_body_options(&mut body, &options.extra_body, false);
     body["max_tokens"] = Value::from(max_tokens);
     if let Some(temperature) = options.temperature {
         body["temperature"] = serde_json::json!(temperature);
@@ -275,19 +312,47 @@ pub fn request_body(
     }
     let mut tools = anthropic_tools_from_model_tools(&request.tools);
     if request.options.builtin_web_search {
-        tools.push(serde_json::json!({ "type":"web_search_20250305", "name":"web_search" }));
+        tools.push(match options.hosted_web_search {
+            super::HostedWebSearchTool::Standard => {
+                serde_json::json!({ "type":"web_search_20250305", "name":"web_search" })
+            }
+            super::HostedWebSearchTool::DeepseekWebSearch => {
+                serde_json::json!({ "type":"deepseek_web_search", "name":"deepseek_web_search" })
+            }
+        });
     }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
-    apply_anthropic_thinking(&mut body, request, options);
-    if body.get("thinking").is_some() {
-        body.as_object_mut().unwrap().remove("temperature");
-    }
-    if let Some(overrides) = request.options.provider_options.as_object() {
-        for (key, value) in overrides {
-            body[key] = value.clone();
+    let thinking_max_tokens = request
+        .options
+        .provider_options
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .and_then(|tokens| u32::try_from(tokens).ok())
+        .unwrap_or(max_tokens);
+    let profile = claude_thinking_profile(&request.model);
+    apply_anthropic_thinking(&mut body, request, options, profile, thinking_max_tokens);
+    super::apply_body_options(&mut body, &request.options.provider_options, false);
+    if let Some(profile) = profile {
+        if profile.off_thinking_type.is_some()
+            && body["thinking"]["type"].as_str() == profile.off_thinking_type
+            && matches!(
+                body["output_config"]["effort"].as_str(),
+                Some("xhigh" | "max")
+            )
+        {
+            set_output_effort(&mut body, "high");
         }
+        apply_claude_sampling_limits(&mut body, profile);
+    } else if thinking_is_active(&body)
+        && request
+            .options
+            .provider_options
+            .get("temperature")
+            .is_none()
+    {
+        body.as_object_mut().unwrap().remove("temperature");
     }
     if request.options.tool_choice == super::ToolChoice::None {
         body.as_object_mut().unwrap().remove("tools");
@@ -307,13 +372,20 @@ pub fn feature_betas(
     request: &GenerateRequest,
     options: &AnthropicMessagesOptions,
 ) -> Vec<&'static str> {
-    let mut body = serde_json::json!({});
-    apply_anthropic_thinking(&mut body, request, options);
+    feature_betas_for_body(&request_body(request, false, options), options.cache)
+}
+
+/// The assembled body determines required headers, including when the caller
+/// supplies its own TTLs. Keep the previous cache parameter for SDK callers.
+pub fn feature_betas_for_body(
+    body: &Value,
+    _cache: Option<AnthropicCacheTtl>,
+) -> Vec<&'static str> {
     let mut betas = Vec::new();
     if body["thinking"]["type"] == "enabled" {
         betas.push(INTERLEAVED_THINKING_BETA);
     }
-    if options.cache == Some(AnthropicCacheTtl::OneHour) {
+    if cache_controls(body).any(|control| control["ttl"] == "1h") {
         betas.push(EXTENDED_CACHE_TTL_BETA);
     }
     betas
@@ -331,9 +403,20 @@ fn apply_anthropic_thinking(
     body: &mut Value,
     request: &GenerateRequest,
     options: &AnthropicMessagesOptions,
+    profile: Option<ClaudeThinkingProfile>,
+    max_tokens: u32,
 ) {
+    let defaults = profile.filter(|_| options.thinking_mode == AnthropicThinkingMode::ModelDefault);
+    let thinking_mode = match defaults {
+        Some(profile) => profile.thinking_mode(),
+        None => options.thinking_mode,
+    };
     if !request.options.thinking_enabled {
-        if let Some(kind) = &options.off_thinking_type {
+        let kind = options
+            .off_thinking_type
+            .as_deref()
+            .or_else(|| defaults.and_then(|profile| profile.off_thinking_type));
+        if let Some(kind) = kind {
             body["thinking"] = serde_json::json!({ "type":kind });
         }
         return;
@@ -341,23 +424,59 @@ fn apply_anthropic_thinking(
     let Some(level) = request.options.thinking_level.as_deref() else {
         return;
     };
-    match options.thinking_mode {
+    let level = profile.map_or(level, |profile| profile.clamp_effort(level));
+    match thinking_mode {
         AnthropicThinkingMode::Unsupported => {}
-        AnthropicThinkingMode::Adaptive => {
+        AnthropicThinkingMode::ModelDefault | AnthropicThinkingMode::Adaptive => {
             body["thinking"] = serde_json::json!({ "type":"adaptive", "display":"summarized" });
-            body["output_config"]["effort"] = serde_json::json!(level);
+            set_output_effort(body, level);
         }
         AnthropicThinkingMode::Extended { output_effort } => {
             let Some(budget) = clamp_extended_thinking_budget(
                 extended_thinking_budget_for_level(level),
-                required_max_tokens(request.options.max_tokens, options.default_max_tokens),
+                max_tokens,
             ) else {
                 return;
             };
             body["thinking"] = serde_json::json!({ "type":"enabled", "budget_tokens":budget, "display":"summarized" });
             if output_effort && matches!(level, "low" | "medium" | "high") {
-                body["output_config"]["effort"] = serde_json::json!(level);
+                set_output_effort(body, level);
             }
+        }
+    }
+}
+
+fn set_output_effort(body: &mut Value, level: &str) {
+    let config = &mut body["output_config"];
+    if !config.is_object() {
+        *config = serde_json::json!({});
+    }
+    config["effort"] = serde_json::json!(level);
+}
+
+fn thinking_is_active(body: &Value) -> bool {
+    matches!(
+        body["thinking"]["type"].as_str(),
+        Some("adaptive" | "enabled" | "between_tools")
+    )
+}
+
+fn apply_claude_sampling_limits(body: &mut Value, profile: ClaudeThinkingProfile) {
+    let thinking = thinking_is_active(body);
+    let body = body.as_object_mut().unwrap();
+    if profile.forbid_sampling_parameters || thinking {
+        body.remove("temperature");
+        body.remove("top_k");
+        if profile.forbid_sampling_parameters
+            || body
+                .get("top_p")
+                .is_some_and(|value| !value.as_f64().is_some_and(|p| (0.95..=1.0).contains(&p)))
+        {
+            body.remove("top_p");
+        }
+    } else if let Some(temperature) = body.get_mut("temperature") {
+        if let Some(value) = temperature.as_f64() {
+            *temperature = serde_json::json!(value.clamp(0.0, 1.0));
         }
     }
 }
@@ -441,7 +560,7 @@ pub async fn decode_anthropic_stream(
     let mut current_tool_initial_input = serde_json::json!({});
     let mut finish_reason = FinishReason::new(FinishKind::Stop, "");
     let mut usage: Option<ModelUsage> = None;
-    // 内置搜索引用（服务端块尽力收集，随 content_block_start 完整到达）。
+    // 内置搜索引用（查询输入可能分多帧到达）。
     let mut web_search: Option<BuiltinWebSearch> = None;
 
     loop {
@@ -453,8 +572,7 @@ pub async fn decode_anthropic_stream(
             break;
         };
         for data in sse.push(&chunk)? {
-            content_blocks.push(&data);
-            match parse_anthropic_sse_event(&format!("data: {data}")) {
+            match content_blocks.event(&data) {
                 Some(AnthropicSseEvent::Usage(next)) => {
                     merge_stream_usage(&mut usage, next, sink)?;
                 }
@@ -483,8 +601,8 @@ pub async fn decode_anthropic_stream(
                             id: current_tool_id.clone(),
                             delta: json.clone(),
                         })?;
+                        current_tool_input_parts.push(json);
                     }
-                    current_tool_input_parts.push(json);
                 }
                 Some(AnthropicSseEvent::ContentBlockStop) => {
                     if !current_tool_id.is_empty() {
@@ -707,6 +825,11 @@ pub async fn complete_anthropic_turn(
 /// 前两个是每轮不变的长前缀（省钱的大头），第三个把本轮的对话历史也一起缓存进去，
 /// 下一轮就能直接命中。Anthropic 上限 4 个断点，这里最多用 3 个。
 fn apply_prompt_cache_breakpoints(body: &mut Value, cache_control: &Value) {
+    // A caller's breakpoint layout can already use all four slots or mix TTLs.
+    // Adding defaults to that layout could invalidate a previously valid request.
+    if cache_controls(body).next().is_some() {
+        return;
+    }
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
         if let Some(last) = tools.last_mut().and_then(Value::as_object_mut) {
             last.insert("cache_control".to_string(), cache_control.clone());
@@ -733,6 +856,17 @@ fn apply_prompt_cache_breakpoints(body: &mut Value, cache_control: &Value) {
             mark_last_cacheable_block(content, cache_control);
         }
     }
+}
+
+fn cache_controls(body: &Value) -> impl Iterator<Item = &Value> {
+    fn blocks(value: &Value) -> impl Iterator<Item = &Value> {
+        value.as_array().into_iter().flatten()
+    }
+    std::iter::once(body)
+        .chain(blocks(&body["tools"]))
+        .chain(blocks(&body["system"]))
+        .chain(blocks(&body["messages"]).flat_map(|message| blocks(&message["content"])))
+        .filter_map(|block| block.get("cache_control").filter(|value| value.is_object()))
 }
 
 /// 给最后一个可缓存的块加断点。`thinking` 块与空 text 块不能带 cache_control。
@@ -1087,17 +1221,9 @@ fn parse_anthropic_response(response: &Value) -> AnthropicParsedResponse {
                 // （`web_search_tool_result`）带来源。二者都由 Anthropic 服务端产生，
                 // 不进 tool_calls（那是客户端函数工具），只收进 web_search 供卡片可视化。
                 "server_tool_use" => {
-                    if block.get("name").and_then(Value::as_str) == Some("web_search") {
-                        if let Some(query) = block
-                            .get("input")
-                            .and_then(|input| input.get("query"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                        {
-                            if !web_search.queries.iter().any(|q| q == query) {
-                                web_search.queries.push(query.to_string());
-                            }
+                    for query in server_search_queries(block) {
+                        if !web_search.queries.contains(&query) {
+                            web_search.queries.push(query);
                         }
                     }
                 }
@@ -1170,13 +1296,13 @@ struct AnthropicContentAccumulator {
 }
 
 impl AnthropicContentAccumulator {
-    fn push(&mut self, data: &str) {
-        let Ok(value) = serde_json::from_str::<Value>(data) else {
-            return;
-        };
-        let Some(index) = value["index"].as_u64() else {
-            return;
-        };
+    fn event(&mut self, data: &str) -> Option<AnthropicSseEvent> {
+        let value: Value = serde_json::from_str(data).ok()?;
+        self.accumulate(&value).or_else(|| anthropic_event(&value))
+    }
+
+    fn accumulate(&mut self, value: &Value) -> Option<AnthropicSseEvent> {
+        let index = value["index"].as_u64()?;
         match value["type"].as_str().unwrap_or_default() {
             "content_block_start" => {
                 if let Some(block) = value.get("content_block") {
@@ -1184,9 +1310,7 @@ impl AnthropicContentAccumulator {
                 }
             }
             "content_block_delta" => {
-                let Some(block) = self.blocks.get_mut(&index) else {
-                    return;
-                };
+                let block = self.blocks.get_mut(&index)?;
                 let delta = &value["delta"];
                 let key = match delta["type"].as_str().unwrap_or_default() {
                     "text_delta" => "text",
@@ -1202,15 +1326,15 @@ impl AnthropicContentAccumulator {
                                 .unwrap()
                                 .push(citation.clone());
                         }
-                        return;
+                        return None;
                     }
                     "input_json_delta" => {
                         if let Some(partial) = delta["partial_json"].as_str() {
                             self.tool_input.entry(index).or_default().push_str(partial);
                         }
-                        return;
+                        return None;
                     }
-                    _ => return,
+                    _ => return None,
                 };
                 if let Some(partial) = delta[key].as_str() {
                     let mut text = block[key].as_str().unwrap_or_default().to_string();
@@ -1219,15 +1343,25 @@ impl AnthropicContentAccumulator {
                 }
             }
             "content_block_stop" => {
+                self.completed.insert(index);
                 if let Some(raw) = self.tool_input.remove(&index) {
                     if let Some(block) = self.blocks.get_mut(&index) {
+                        let previous = server_search_queries(block);
                         block["input"] = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                        let mut queries = server_search_queries(block);
+                        queries.retain(|query| !previous.contains(query));
+                        if !queries.is_empty() {
+                            return Some(AnthropicSseEvent::WebSearch(BuiltinWebSearch {
+                                queries,
+                                citations: Vec::new(),
+                            }));
+                        }
                     }
                 }
-                self.completed.insert(index);
             }
             _ => {}
         }
+        None
     }
 
     fn message(&self) -> ModelMessage {
@@ -1266,16 +1400,12 @@ enum AnthropicSseEvent {
     Error(ModelError),
 }
 
+#[cfg(test)]
 fn parse_anthropic_sse_event(line: &str) -> Option<AnthropicSseEvent> {
-    let line = line.trim();
-    if !line.starts_with("data:") {
-        return None;
-    }
-    let data = line.trim_start_matches("data:").trim();
-    if data.is_empty() {
-        return None;
-    }
-    let value: Value = serde_json::from_str(data).ok()?;
+    AnthropicContentAccumulator::default().event(line.trim().strip_prefix("data:")?.trim())
+}
+
+fn anthropic_event(value: &Value) -> Option<AnthropicSseEvent> {
     match value
         .get("type")
         .and_then(|value| value.as_str())
@@ -1305,17 +1435,12 @@ fn parse_anthropic_sse_event(line: &str) -> Option<AnthropicSseEvent> {
                 }),
                 // 内置搜索服务端块：查询词（server_tool_use.input.query）或结果（web_search_tool_result）。
                 Some("server_tool_use") => {
-                    if block.get("name").and_then(Value::as_str) != Some("web_search") {
+                    let queries = server_search_queries(block);
+                    if queries.is_empty() {
                         return None;
                     }
-                    let query = block
-                        .get("input")
-                        .and_then(|input| input.get("query"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())?;
                     Some(AnthropicSseEvent::WebSearch(BuiltinWebSearch {
-                        queries: vec![query.to_string()],
+                        queries,
                         citations: Vec::new(),
                     }))
                 }
@@ -1368,7 +1493,7 @@ fn parse_anthropic_sse_event(line: &str) -> Option<AnthropicSseEvent> {
                 .to_string();
             Some(AnthropicSseEvent::MessageStopWithReason {
                 reason,
-                usage: model_usage_from_anthropic_value(&value),
+                usage: model_usage_from_anthropic_value(value),
             })
         }
         "message_stop" => Some(AnthropicSseEvent::MessageStop),
@@ -1539,10 +1664,13 @@ fn anthropic_content_blocks(
                 ..
             } => {
                 if matches!(role, ModelRole::Assistant) {
-                    let input = if arguments.is_null() {
-                        serde_json::from_str(arguments_raw).unwrap_or(Value::Null)
-                    } else {
+                    let input = if arguments.is_object() {
                         arguments.clone()
+                    } else {
+                        serde_json::from_str::<Value>(arguments_raw)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| serde_json::json!({}))
                     };
                     blocks.push(serde_json::json!({
                         "type": "tool_use",
@@ -1598,7 +1726,17 @@ fn anthropic_content_blocks(
                     blocks.push(serde_json::json!({"type":"thinking", "thinking":text}));
                 }
             }
-            MessagePart::ReasoningItem { .. } | MessagePart::ChatReasoning { .. } => {}
+            MessagePart::GeminiNativePart { part, .. } => {
+                if part["thought"] != true {
+                    if let Some(text) = part["text"].as_str().filter(|text| !text.trim().is_empty())
+                    {
+                        blocks.push(serde_json::json!({"type":"text", "text":text}));
+                    }
+                }
+            }
+            MessagePart::ReasoningItem { .. }
+            | MessagePart::XaiOutput { .. }
+            | MessagePart::ChatReasoning { .. } => {}
         }
     }
     if allow_unsigned
@@ -2008,6 +2146,37 @@ mod tests {
         assert!(body.get("tools").is_none());
         assert_eq!(body["tool_choice"], serde_json::json!({"type":"none"}));
     }
+    #[test]
+    fn explicit_cache_breakpoints_keep_their_positions_and_ttls() {
+        let mut request = cache_test_request();
+        let marked =
+            serde_json::json!({"type":"text","text":"prefix","cache_control":{"type":"ephemeral"}});
+        request.options.provider_options = serde_json::json!({
+            "system":[marked, marked, marked, marked, {"type":"text","text":"volatile"}],
+            "tools":[{"name":"echo","input_schema":{"type":"object"}}],
+        });
+        let options = AnthropicMessagesOptions {
+            cache: Some(AnthropicCacheTtl::OneHour),
+            ..Default::default()
+        };
+        let body = request_body(&request, false, &options);
+        assert_eq!(body["system"], request.options.provider_options["system"]);
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert!(body["messages"][0]["content"][0]
+            .get("cache_control")
+            .is_none());
+        request.options.provider_options =
+            serde_json::json!({"cache_control":{"type":"ephemeral"}});
+        let body = request_body(&request, false, &options);
+        assert!(body["system"][0].get("cache_control").is_none());
+        assert!(!feature_betas_for_body(&body, options.cache).contains(&EXTENDED_CACHE_TTL_BETA));
+        request.options.provider_options["cache_control"]["ttl"] = "1h".into();
+        assert!(
+            feature_betas(&request, &AnthropicMessagesOptions::default())
+                .contains(&EXTENDED_CACHE_TTL_BETA)
+        );
+    }
+
     fn cache_test_request() -> GenerateRequest {
         GenerateRequest {
             model: "test-model".into(),
@@ -2223,6 +2392,113 @@ mod tests {
         assert_eq!(web_search.citations[0].title, "A 站");
         assert_eq!(web_search.citations[1].title, "https://b.com");
         assert_eq!(parsed.content, "见来源。");
+    }
+
+    #[test]
+    fn deepseek_web_search_blocks_collect_queries_and_image_results() {
+        let response = serde_json::json!({
+            "content": [
+                { "type": "server_tool_use", "id": "s1", "name": "deepseek_web_search",
+                  "input": { "action": "search", "queries": ["Iceland population 2025", " "] }, "kind": "search" },
+                { "type": "web_search_tool_result", "tool_use_id": "s1", "kind": "search", "content": [
+                    { "type": "web_search_result", "url": "https://a.com", "title": "A", "encrypted_content": "x" }
+                ]},
+                // Image search: no queries; results carry an extra image_url.
+                { "type": "server_tool_use", "id": "s2", "name": "deepseek_web_search",
+                  "input": { "action": "search", "queries": [] }, "kind": "image_search" },
+                { "type": "web_search_tool_result", "tool_use_id": "s2", "kind": "image_search", "content": [
+                    { "type": "web_search_result", "url": "https://b.com/item", "title": "B",
+                      "image_url": "https://b.com/i.jpg", "encrypted_content": "y" }
+                ]},
+                // Deep thinking search opens a page: no query to show.
+                { "type": "server_tool_use", "id": "s3", "name": "deepseek_web_search",
+                  "input": { "action": "open_page", "url": "https://a.com" }, "kind": "deep_search" },
+                { "type": "text", "text": "About 394,000." }
+            ],
+            "stop_reason": "end_turn"
+        });
+        let parsed = parse_anthropic_response(&response);
+        let web_search = parsed.web_search.expect("web_search present");
+        assert_eq!(web_search.queries, ["Iceland population 2025"]);
+        let urls: Vec<&str> = web_search
+            .citations
+            .iter()
+            .map(|c| c.url.as_str())
+            .collect();
+        assert_eq!(urls, ["https://a.com", "https://b.com/item"]);
+
+        let line = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"server_tool_use\",\"name\":\"deepseek_web_search\",\"input\":{\"action\":\"search\",\"queries\":[\"a\",\"b\",\"a\"]},\"kind\":\"deep_search\"}}";
+        match parse_anthropic_sse_event(line) {
+            Some(AnthropicSseEvent::WebSearch(ws)) => assert_eq!(ws.queries, ["a", "b"]),
+            _ => panic!("expected WebSearch query increment"),
+        }
+        let open_page = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"server_tool_use\",\"name\":\"deepseek_web_search\",\"input\":{\"action\":\"open_page\",\"url\":\"https://a.com\"},\"kind\":\"deep_search\"}}";
+        assert!(parse_anthropic_sse_event(open_page).is_none());
+    }
+
+    #[test]
+    fn deepseek_web_search_tool_replaces_the_standard_tool() {
+        let mut request = GenerateRequest {
+            model: "deepseek-flash".into(),
+            system: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            options: Default::default(),
+            metadata: Default::default(),
+        };
+        request.options.builtin_web_search = true;
+        let options = AnthropicMessagesOptions {
+            hosted_web_search: crate::model::HostedWebSearchTool::DeepseekWebSearch,
+            ..Default::default()
+        };
+        assert_eq!(
+            request_body(&request, false, &options)["tools"],
+            serde_json::json!([{ "type": "deepseek_web_search", "name": "deepseek_web_search" }])
+        );
+    }
+
+    #[tokio::test]
+    async fn fragmented_hosted_search_emits_queries_once_and_preserves_client_tools() {
+        use serde_json::json;
+        for (name, input, expected) in [
+            ("web_search", json!({"query":"one"}), vec!["one"]),
+            (
+                "deepseek_web_search",
+                json!({"queries":["one","two"]}),
+                vec!["one", "two"],
+            ),
+        ] {
+            for kind in ["server_tool_use", "tool_use"] {
+                let mut events = vec![json!({"type":"content_block_start","index":0,
+                    "content_block":{"type":kind,"id":"call","name":name,"input":{}}})];
+                let raw = input.to_string();
+                let (first, second) = raw.split_at(raw.len() / 2);
+                for fragment in [first, second] {
+                    events.push(json!({"type":"content_block_delta","index":0,
+                        "delta":{"type":"input_json_delta","partial_json":fragment}}));
+                }
+                events.push(json!({"type":"content_block_stop","index":0}));
+                events.push(json!({"type":"message_stop"}));
+                let (parts, output) = streamed(events, None, None).await;
+                let output = output.unwrap();
+                let cards: Vec<_> = parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        StreamPart::WebSearch { queries, .. } => Some(queries.as_slice()),
+                        _ => None,
+                    })
+                    .collect();
+                if kind == "tool_use" {
+                    assert!(cards.is_empty());
+                    assert!(output.web_search.is_none());
+                    assert_eq!(output.tool_calls.len(), 1);
+                } else {
+                    assert_eq!(cards, [expected.as_slice()]);
+                    assert_eq!(output.web_search.unwrap().queries, expected);
+                    assert!(output.tool_calls.is_empty());
+                }
+            }
+        }
     }
 
     #[test]

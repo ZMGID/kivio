@@ -1,3 +1,7 @@
+import { useState } from 'react'
+import { act, fireEvent } from '@testing-library/react'
+import { api, providerAuthenticationReady } from '../../api/tauri'
+import { useProviderCatalogController } from '../useProviderCatalogController'
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
@@ -9,7 +13,10 @@ const t = i18n.zh
 
 vi.mock('../../api/tauri', async () => {
   const actual = await vi.importActual<Record<string, unknown>>('../../api/tauri')
-  return { ...actual, api: { openExternal: vi.fn() } }
+  return { ...actual, api: {
+    openExternal: vi.fn(), providerOAuthChatGPTAccounts: vi.fn(), providerOAuthStart: vi.fn(),
+    providerOAuthPoll: vi.fn(), providerOAuthDisconnect: vi.fn(), fetchModelCatalog: vi.fn(),
+  } }
 })
 
 vi.mock('../providerPresets', () => ({
@@ -35,7 +42,6 @@ function buildProps(overrides: Partial<Props> = {}): Props {
     t,
     lang: 'zh',
     selectedProvider: provider,
-    revealedKeys: new Set<string>(),
     gzipInfoOpen: new Set<string>(),
     onSelectProvider: vi.fn(),
     onReorderProviders: vi.fn(),
@@ -45,8 +51,8 @@ function buildProps(overrides: Partial<Props> = {}): Props {
     onSetProviderIcon: vi.fn(),
     onRequestDeleteProvider: vi.fn(),
     onToggleGzipInfo: vi.fn(),
-    onToggleKeyReveal: vi.fn(),
     onOpenModelPicker: vi.fn(),
+    onFetchModels: vi.fn(),
     onOpenModelTest: vi.fn(),
     onOpenModelDrawer: vi.fn(),
     onRemoveEnabledModel: vi.fn(),
@@ -103,10 +109,10 @@ describe('ProvidersTab 列表', () => {
     expect(screen.queryByText(t.baseUrl)).toBeNull()
   })
 
-  it('未填密钥的启用供应商在卡片上标出未授权', () => {
+  it('未授权的账号型供应商在卡片上标出未登录', () => {
     const provider = makeProvider({ apiKeys: [], request: { oauth: { provider: 'kimi' } } })
     renderTab({ selectedProvider: provider, settings: makeSettings({ providers: [provider] }) })
-    expect(within(screen.getByRole('button', { name: 'OpenAI' })).getByText(t.permissionMissing)).toBeTruthy()
+    expect(within(screen.getByRole('button', { name: 'OpenAI' })).getByText('未登录')).toBeInTheDocument()
   })
 
   it('供应商被删除后从详情退回列表', async () => {
@@ -213,8 +219,8 @@ describe('ProvidersTab 详情', () => {
   })
 
   it('revealedKeys 只解掩指定那一条', async () => {
-    renderTab({ revealedKeys: new Set(['p1-0']) })
-    await openDetail()
+    await renderDetail()
+    await userEvent.click(screen.getAllByRole('button', { name: '显示密钥' })[0])
     expect(document.querySelectorAll('input[type="password"]')).toHaveLength(1)
     expect(screen.getByDisplayValue('sk-aaa')).toBeTruthy()
   })
@@ -223,24 +229,30 @@ describe('ProvidersTab 详情', () => {
     const { props } = await renderDetail()
     const removes = document.querySelectorAll<HTMLButtonElement>('.kv-icon-btn[aria-label="移除"]')
     await userEvent.click(removes[1])
-    expect(props.onUpdateProvider).toHaveBeenCalledWith('p1', { apiKeys: ['sk-aaa'], activeKeyIndex: 0 })
+    expect(props.onUpdateProvider).toHaveBeenCalledWith('p1', { apiKeys: ['sk-aaa'], disabledKeyIndices: [] })
   })
 
-  it('点备用 Key 的开关切到该条，不改密钥顺序', async () => {
+  it('两个 Key 都可以启用，关闭一条保留另一条', async () => {
     const { props } = await renderDetail()
-    const current = screen.getByRole('switch', { name: t.apiKeyCurrent })
-    const backup = screen.getByRole('switch', { name: t.apiKeyUse })
-    expect(current.getAttribute('aria-checked')).toBe('true')
-    expect(backup.getAttribute('aria-checked')).toBe('false')
-    await userEvent.click(backup)
-    expect(props.onUpdateProvider).toHaveBeenCalledWith('p1', { activeKeyIndex: 1 })
+    expect(screen.getByRole('switch', { name: '启用 Key 1' })).toBeChecked()
+    const second = screen.getByRole('switch', { name: '启用 Key 2' })
+    expect(second).toBeChecked()
+    await userEvent.click(second)
+    expect(props.onUpdateProvider).toHaveBeenCalledWith('p1', { apiKeys: ['sk-aaa', 'sk-bbb'], disabledKeyIndices: [1] })
   })
 
-  it('单条密钥时不显示切换开关和删除按钮', async () => {
-    await renderDetail(makeProvider({ apiKeys: ['sk-only'] }))
-    expect(screen.queryByRole('switch', { name: t.apiKeyCurrent })).toBeNull()
-    expect(screen.queryByRole('switch', { name: t.apiKeyUse })).toBeNull()
-    expect(document.querySelectorAll('.kv-icon-btn[aria-label="移除"]')).toHaveLength(0)
+  it('停用的 Key 调整位置后仍是停用', async () => {
+    const { props } = await renderDetail(makeProvider({ apiKeys: ['a', 'b'], disabledKeyIndices: [1] }))
+    const handle = screen.getByRole('button', { name: /调整 Key 2/ })
+    fireEvent.keyDown(handle, { key: 'ArrowUp' })
+    expect(props.onUpdateProvider).toHaveBeenCalledWith('p1', { apiKeys: ['b', 'a'], disabledKeyIndices: [0] })
+  })
+
+  it('单条 Key 可以关闭，全部关闭会显示恢复提示', async () => {
+    await renderDetail(makeProvider({ apiKeys: ['sk-only'], disabledKeyIndices: [0] }))
+    expect(screen.getByRole('switch', { name: '启用 Key 1' })).not.toBeChecked()
+    expect(screen.getByText(t.apiKeysAllOff)).toBeVisible()
+    expect(screen.getByRole('button', { name: t.testConnection })).toBeDisabled()
   })
 
   it('新增密钥追加空串而非覆盖', async () => {
@@ -285,7 +297,7 @@ describe('ProvidersTab 详情', () => {
     expect(props.onOpenModelDrawer).not.toHaveBeenCalled()
   })
 
-  it('opens request settings, toggles gzip details, and returns to provider details', async () => {
+  it('opens request settings, updates the provider proxy, and returns to provider details', async () => {
     const { props, rerender } = await renderDetail()
     expect(screen.queryByText(t.customHeaders)).toBeNull()
     expect(screen.queryByRole('switch', { name: '压缩请求体 (gzip)' })).toBeNull()
@@ -298,6 +310,14 @@ describe('ProvidersTab 详情', () => {
     expect(props.onToggleGzipInfo).toHaveBeenCalledWith('p1')
     rerender({ ...props, gzipInfoOpen: new Set(['p1']) })
     expect(screen.getByText(/WAF 会扫描明文请求体/)).toBeTruthy()
+    const globalProxy = screen.getByRole('switch', { name: t.providerFollowGlobalProxy })
+    expect(globalProxy).toBeChecked()
+    await userEvent.click(globalProxy)
+    const provider = props.settings.providers[0]
+    const request: typeof provider.request = { ...provider.request, proxyMode: 'direct' }
+    expect(props.onUpdateProvider).toHaveBeenCalledWith(provider.id, { request })
+    const changed = { ...provider, request }
+    rerender({ ...props, selectedProvider: changed, settings: { ...props.settings, providers: [changed] } })
     // 二级页接管整页：一级页的字段和供应商顶栏都不该还留在 DOM 里。
     expect(screen.queryByText(t.baseUrl)).toBeNull()
     expect(screen.queryByRole('button', { name: t.testConnection })).toBeNull()
@@ -306,5 +326,74 @@ describe('ProvidersTab 详情', () => {
     await userEvent.click(screen.getByRole('button', { name: /返回/ }))
     expect(screen.getByText(t.baseUrl)).toBeTruthy()
     expect(screen.queryByText(t.customHeaders)).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: new RegExp(t.requestConfig) }))
+    const direct = screen.getByRole('switch', { name: t.providerFollowGlobalProxy })
+    expect(direct).not.toBeChecked()
+    await userEvent.click(direct)
+    expect(props.onUpdateProvider).toHaveBeenLastCalledWith(provider.id, { request: provider.request })
   })
+})
+
+it('reconnects a saved ChatGPT account, requests plan access and flags unavailable selections', async () => {
+  const saved = makeProvider({ name: 'Work account', request: { proxyMode: 'direct', oauth: { provider: 'chatgpt', credentialId: 'saved', requiresReauthorization: true } } })
+  const original = buildProps({ selectedProvider: saved, settings: makeSettings({ providers: [saved] }) })
+  let latest = original.settings
+  const account = { credentialId: 'saved', clientId: 'app', email: 'work@example.test', subject: 'sub', connected: true, planEnabled: false }
+  let savedAccount = { ...account, connected: false }
+  vi.mocked(api.providerOAuthChatGPTAccounts).mockImplementation(async () => [savedAccount])
+  vi.mocked(api.providerOAuthStart).mockResolvedValue({ loginId: 'login', interval: 0, verificationUrl: '', userCode: '', expiresAt: 1900000000 })
+  vi.mocked(api.providerOAuthPoll).mockImplementationOnce(async () => {
+    savedAccount = account
+    return { status: 'authorized', interval: 0, auth: { provider: 'chatgpt', credentialId: 'saved', requiresReauthorization: true } }
+  }).mockImplementation(async () => {
+    savedAccount = { ...account, planEnabled: true }
+    return { status: 'authorized', interval: 0, auth: { provider: 'chatgpt', credentialId: 'saved' } }
+  })
+  vi.mocked(api.fetchModelCatalog).mockResolvedValue({ models: ['new-id'], capabilities: {}, displayNames: { 'new-id': 'New Model' } })
+  vi.mocked(api.providerOAuthDisconnect).mockImplementation(async () => {
+    savedAccount = { ...account, connected: false }
+    return 'Remote revocation could not be confirmed.'
+  })
+  function SettingsTab() {
+    const [settings, setSettings] = useState(original.settings)
+    const provider = settings.providers[0]
+    latest = settings
+    const patch: Props['onUpdateProvider'] = (id, updates) => setSettings(prev => ({
+      ...prev, providers: prev.providers.map(item => item.id === id ? { ...item, ...updates } : item),
+    }))
+    const catalog = useProviderCatalogController({ fetch: api.fetchModelCatalog, getProvider: () => provider, apply: patch })
+    return <ProvidersTab {...original} settings={settings} selectedProvider={provider} onUpdateProvider={patch} onFetchModels={catalog.fetchModels} />
+  }
+  render(<SettingsTab />)
+  const card = () => within(screen.getByRole('button', { name: 'Work account' }))
+  expect(await card().findByText('未登录')).toBeInTheDocument()
+  await openDetail('Work account')
+  expect(await screen.findByText(/账号已断开/)).toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: '使用 ChatGPT 登录' }))
+  await screen.findByRole('button', { name: '授权 ChatGPT 套餐' })
+  expect(screen.getByRole('button', { name: '管理模型' })).toBeDisabled()
+  expect(providerAuthenticationReady(latest.providers[0])).toBe(false)
+  expect(api.fetchModelCatalog).not.toHaveBeenCalled()
+  await userEvent.click(screen.getByRole('button', { name: '全部供应商' }))
+  expect(await card().findByText('待授权套餐')).toBeInTheDocument()
+  expect(card().getByText('work@example.test')).toBeInTheDocument()
+  await openDetail('Work account')
+  await userEvent.click(await screen.findByRole('button', { name: '授权 ChatGPT 套餐' }))
+  expect(api.providerOAuthStart).toHaveBeenLastCalledWith({ provider: 'chatgpt', credentialId: 'saved', proxyMode: 'direct' })
+  expect(await screen.findByText(/当前账号无法使用 gpt-4o/)).toBeInTheDocument()
+  expect(latest.providers[0]).toMatchObject({ id: saved.id, name: saved.name, availableModels: ['new-id'], enabledModels: ['gpt-4o'] })
+  expect(latest.screenshotTranslation.model).toBe('gpt-4o')
+  expect(screen.getByRole('button', { name: '管理模型' })).toBeEnabled()
+  await userEvent.click(screen.getByRole('button', { name: '全部供应商' }))
+  expect(await card().findByText('已登录')).toBeInTheDocument()
+  expect(card().getByText('work@example.test')).toBeInTheDocument()
+  await openDetail('Work account')
+  await screen.findByRole('button', { name: '断开授权' })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '断开授权' })) })
+  expect(api.providerOAuthDisconnect).toHaveBeenCalledWith({ credentialId: 'saved', proxyMode: 'direct' })
+  expect(screen.getByText('Remote revocation could not be confirmed.')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '管理模型' })).toBeDisabled()
+  await userEvent.click(screen.getByRole('button', { name: '全部供应商' }))
+  expect(await card().findByText('未登录')).toBeInTheDocument()
+  expect(card().queryByText(/work@example.test/)).not.toBeInTheDocument()
 })

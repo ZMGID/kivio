@@ -262,6 +262,7 @@ fn replay_checked(
         );
     }
     let mut worker = WorkerSession::fresh();
+    let mut dispatch: Option<DispatchIntent> = None;
     let mut transcript_tail = std::collections::VecDeque::new();
     let mut pending_policy_tools = Vec::<crate::chat::types::ToolCallRecord>::new();
     for line in bytes
@@ -325,6 +326,7 @@ fn replay_checked(
                 worker.history.extend(messages.iter().cloned());
             }
             Some("compaction") => {
+                dispatch = None;
                 let history = entry["messages"]
                     .as_array()
                     .ok_or("Invalid subagent compaction record")?
@@ -345,6 +347,7 @@ fn replay_checked(
                 worker.history = history;
             }
             Some("turn_start") => {
+                finish_interrupted_dispatch(&mut worker.history, dispatch.take())?;
                 worker.interrupted = Some(
                     serde_json::from_value(entry)
                         .map_err(|error| format!("Invalid saved turn: {error}"))?,
@@ -367,6 +370,36 @@ fn replay_checked(
                     return Err("Identity generation did not advance".into());
                 }
                 contract.generation = generation;
+            }
+            Some("dispatch_intent") => {
+                finish_interrupted_dispatch(&mut worker.history, dispatch.take())?;
+                let mut message = entry;
+                message.as_object_mut().unwrap().remove("type");
+                if message["role"] != "assistant"
+                    || message["tool_calls"].as_array().is_none_or(Vec::is_empty)
+                {
+                    return Err("Invalid saved dispatch intent".into());
+                }
+                dispatch = Some(DispatchIntent {
+                    message_index: worker.history.len(),
+                    started: HashSet::new(),
+                });
+                worker.history.push(message);
+            }
+            Some("dispatch_started") => {
+                let call_id = entry["callId"].as_str().ok_or("Missing dispatch call ID")?;
+                let intent = dispatch
+                    .as_mut()
+                    .ok_or("Dispatch start has no saved intent")?;
+                if !worker.history[intent.message_index]["tool_calls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|call| call["id"] == call_id)
+                {
+                    return Err("Dispatch start does not match its intent".into());
+                }
+                intent.started.insert(call_id.to_owned());
             }
             Some("irc") => {}
             Some(_) => return Err("Unknown subagent journal record".into()),
@@ -394,6 +427,7 @@ fn replay_checked(
             }
         }
     }
+    finish_interrupted_dispatch(&mut worker.history, dispatch)?;
     let contract = worker
         .contract
         .as_ref()
@@ -483,6 +517,63 @@ fn validate_message(message: &Value) -> Result<(), String> {
     ) {
         return Err("Invalid subagent history role".into());
     }
+    Ok(())
+}
+
+struct DispatchIntent {
+    message_index: usize,
+    started: HashSet<String>,
+}
+
+fn finish_interrupted_dispatch(
+    history: &mut Vec<Value>,
+    intent: Option<DispatchIntent>,
+) -> Result<(), String> {
+    let Some(index) = history
+        .iter()
+        .rposition(|message| message["role"] != "tool")
+    else {
+        return Ok(());
+    };
+    let Some(calls) = history[index]["tool_calls"].as_array() else {
+        return Ok(());
+    };
+    let is_task = |call: &Value| {
+        matches!(
+            call["function"]["name"].as_str(),
+            Some("task" | "native__task")
+        )
+    };
+    let intent = intent.filter(|intent| intent.message_index == index);
+    // Older dispatch checkpoints stored the pending assistant message as an ordinary row.
+    if history[index]["role"] != "assistant" || (intent.is_none() && !calls.iter().any(is_task)) {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    for call in calls {
+        let id = call["id"]
+            .as_str()
+            .ok_or("Saved tool call has no identity")?;
+        if history[index + 1..]
+            .iter()
+            .any(|result| result["tool_call_id"] == id)
+        {
+            continue;
+        }
+        let message = if is_task(call)
+            && intent
+                .as_ref()
+                .is_some_and(|intent| !intent.started.contains(id))
+        {
+            "Task dispatch was interrupted before execution. No task was accepted by this call."
+        } else {
+            "Execution was interrupted before its outcome was saved. Do not repeat this call. Inspect the workspace and existing child jobs for its effects."
+        };
+        missing.push(
+            serde_json::json!({"role":"tool","tool_call_id":id,"content":message,"is_error":true}),
+        );
+    }
+    history.extend(missing);
     Ok(())
 }
 
@@ -626,6 +717,22 @@ mod tests {
             .contains("uncertain"));
         history.push(serde_json::json!({"role":"tool","tool_call_id":"write-1","content":"done"}));
         validate_tool_pairs(&history).unwrap();
+    }
+
+    #[test]
+    fn legacy_unanswered_task_is_recovered_as_uncertain_without_being_reissued() {
+        let cwd = tempfile::tempdir().unwrap();
+        let entries = [
+            contract(cwd.path()),
+            json!({"role":"system","content":"system"}),
+            json!({"role":"user","content":"delegate"}),
+            json!({"role":"assistant","tool_calls":[{"id":"old","function":{"name":"native__task","arguments":"{}"}}]}),
+        ];
+        let worker = replay(&bytes(&entries), "r", "A").unwrap();
+        let last = worker.history.last().unwrap();
+        assert_eq!(last["role"], "tool");
+        assert_eq!(last["tool_call_id"], "old");
+        assert!(last["content"].as_str().unwrap().contains("Do not repeat"));
     }
 
     #[tokio::test]

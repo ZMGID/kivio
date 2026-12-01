@@ -2,10 +2,19 @@
 // 一行标签 + 细进度条 + 数值，悬停看重置时间等细节。只在面板可见且该项打开时才读取额度。
 import { useEffect, useState } from 'react'
 import { i18n, type Lang } from '../../components/i18n'
-import { api, type ModelProvider } from '../../api/tauri'
+import { api, CHATGPT_USAGE_URL, type ModelProvider } from '../../api/tauri'
+import { Button } from '../../components/Button'
+import { notifyError } from '../../components/appNoticeStore'
 import { peekSettings } from '../../api/settingsCache'
-import { externalCliSettingsApi } from '../../api/externalCliSettings'
-import { reportedContextTokens, CONTEXT_CRITICAL_PERCENT, CONTEXT_WARNING_PERCENT } from '../contextPanel'
+import { cliRemaining, cliResetTime, cliWindowLabel } from '../../api/cliAccountFormat'
+import { useCliAccount } from '../../api/useCliAccount'
+import { useChatCliAccountScope, type CliAccountConversation } from '../useChatCliAccountScope'
+import {
+  contextUsageTone,
+  measuredContextWindowTokens,
+  reportedContextTokens,
+  type ContextUsageTone,
+} from '../contextPanel'
 import { formatTokens } from '../../utils/tokens'
 import type { ConversationContextState } from '../types'
 import { PanelSection } from './WorkspacePanelParts'
@@ -15,22 +24,24 @@ export type WorkspaceUsageSource = {
   externalAgentId: string | null
   /** 外部 CLI 支持读取账号额度。 */
   externalAccount: boolean
+  conversation: CliAccountConversation | null
+  draftProjectId?: string | null
 }
 
 type UsageWindow = { label: string; remaining: number | null; detail: string }
 
-const OAUTH_USAGE_PROVIDERS = new Set(['kimi', 'codex', 'antigravity'])
+const OAUTH_USAGE_PROVIDERS = new Set(['kimi', 'antigravity'])
 
 function MeterRow({ label, value, percent, tone, detail }: {
   label: string
   value: string
   percent: number | null
-  tone: 'normal' | 'warning' | 'critical'
+  tone: ContextUsageTone
   detail?: string
 }) {
-  const bar = tone === 'critical' ? 'bg-red-500' : tone === 'warning' ? 'bg-amber-500' : 'bg-[var(--accent)]'
+  const bar = tone === 'critical' ? 'bg-danger' : tone === 'warning' ? 'bg-warning' : 'bg-[var(--accent)]'
   return (
-    <div className="flex h-8 items-center gap-2.5 px-2.5 text-[12px]" title={detail}>
+    <div className="flex h-8 items-center gap-2.5 px-2.5 text-[12px]" title={detail ? `${label} · ${detail}` : label}>
       <span className="w-20 shrink-0 truncate text-neutral-500">{label}</span>
       <span
         role="progressbar"
@@ -38,13 +49,13 @@ function MeterRow({ label, value, percent, tone, detail }: {
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent ?? undefined}
-        className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-neutral-200/80 dark:bg-white/10"
+        className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--text)_8%,transparent)]"
       >
         {percent !== null && (
-          <span className={`block h-full rounded-full transition-[width] duration-500 ease-kv-out ${bar}`} style={{ width: `${Math.max(2, Math.min(100, percent))}%` }} />
+          <span className={`block h-full rounded-full transition-[width,background-color] duration-500 ease-kv-out ${bar}`} style={{ width: `${Math.max(2, Math.min(100, percent))}%` }} />
         )}
       </span>
-      <span className="shrink-0 tabular-nums text-neutral-600 dark:text-neutral-300">{value}</span>
+      <span className="shrink-0 tabular-nums text-foreground">{value}</span>
     </div>
   )
 }
@@ -54,59 +65,68 @@ function Heading({ children }: { children: string }) {
 }
 
 /** 读取当前模型账号的额度窗口；不支持额度的供应商返回空数组。 */
-function useUsageWindows(source: WorkspaceUsageSource, conversationId: string | null, active: boolean, lang: Lang) {
-  const [windows, setWindows] = useState<UsageWindow[] | null>(null)
+function useUsageWindows(source: WorkspaceUsageSource, active: boolean, lang: Lang) {
+  const [oauthWindows, setOauthWindows] = useState<UsageWindow[] | null>(null)
   const zh = lang === 'zh'
+  const t = i18n[lang]
   const { providerId, externalAgentId, externalAccount } = source
+  const target = useChatCliAccountScope(source.conversation, source.draftProjectId)
+  const { account, error, loading } = useCliAccount(active && externalAccount ? externalAgentId : null, target)
   useEffect(() => {
-    setWindows(null)
-    if (!active) return
+    setOauthWindows(null)
+    if (!active || externalAgentId) return
     let cancelled = false
     const resetText = (value: string | number | null | undefined) => {
-      if (value == null) return ''
-      const date = new Date(typeof value === 'number' ? value * 1000 : value)
-      return Number.isNaN(date.getTime()) ? '' : `${zh ? '重置于' : 'Resets'} ${date.toLocaleString()}`
+      const time = cliResetTime(value ?? null)
+      return time === null ? '' : t.cliLimitsResetAt.replace('{time}', new Date(time).toLocaleString())
     }
     const load = async (): Promise<UsageWindow[]> => {
-      if (externalAgentId) {
-        if (!externalAccount) return []
-        const account = await externalCliSettingsApi.getExternalCliAccount(externalAgentId, conversationId)
-        return account.windows.map((window) => ({
-          label: window.name,
-          remaining: Math.max(0, Math.min(100, 100 - window.usedPercent)),
-          detail: resetText(window.resetsAt),
-        }))
-      }
       const provider = peekSettings()?.providers?.find((item: ModelProvider) => item.id === providerId)
       const oauth = provider?.request.oauth
       if (!provider || !oauth?.credentialId || !OAUTH_USAGE_PROVIDERS.has(oauth.provider ?? '')) return []
       const usage = await api.providerOAuthUsage(provider)
       return usage.windows.map((window) => ({
         label: window.label,
-        remaining: window.usedPercent === null ? null : Math.max(0, Math.min(100, 100 - window.usedPercent)),
+        remaining: window.usedPercent === null ? null : cliRemaining(window.usedPercent),
         detail: resetText(window.resetsAt) || window.resetHint || '',
       }))
     }
-    load().then((next) => { if (!cancelled) setWindows(next) }).catch(() => { if (!cancelled) setWindows([]) })
+    load().then((next) => { if (!cancelled) setOauthWindows(next) }).catch(() => { if (!cancelled) setOauthWindows([]) })
     return () => { cancelled = true }
-  }, [active, conversationId, externalAccount, externalAgentId, providerId, zh])
-  return windows
+  }, [active, externalAgentId, providerId, t])
+  if (!active || !externalAgentId) return { windows: active ? oauthWindows : null, error: null }
+  const windows = account?.windows.map(window => {
+    const reset = cliResetTime(window.resetsAt)
+    return {
+      label: cliWindowLabel(window, zh),
+      remaining: cliRemaining(window.usedPercent),
+      detail: reset === null ? '' : t.cliLimitsResetAt.replace('{time}', new Date(reset).toLocaleString()),
+    }
+  }) ?? (loading ? null : [])
+  return { windows, error: error ?? account?.unavailable ?? null }
 }
 
-export function WorkspaceUsageSection({ source, conversationId, active, lang }: {
+export function WorkspaceUsageSection({ source, active, lang }: {
   source: WorkspaceUsageSource
-  conversationId: string | null
   active: boolean
   lang: Lang
 }) {
   const t = i18n[lang]
-  const windows = useUsageWindows(source, conversationId, active, lang)
+  const { windows, error } = useUsageWindows(source, active, lang)
+  if (active && !source.externalAgentId && peekSettings()?.providers.find(item => item.id === source.providerId)?.request.oauth?.provider === 'chatgpt') {
+    return <PanelSection>
+      <Heading>{t.workspaceItemUsage}</Heading>
+      <Button size="sm" variant="ghost" onClick={() => void api.openExternal(CHATGPT_USAGE_URL).catch(err => notifyError(String(err)))}>
+        {lang === 'zh' ? '管理 ChatGPT 用量 ↗' : 'Manage ChatGPT usage ↗'}
+      </Button>
+    </PanelSection>
+  }
   if (windows === null) return null
   return (
     <PanelSection>
       <Heading>{t.workspaceItemUsage}</Heading>
       {windows.length === 0 ? (
-        <div className="px-2.5 pb-1.5 text-[12px] text-neutral-400">{t.workspaceUsageUnavailable}</div>
+        <div className="px-2.5 pb-1.5 text-[12px] text-neutral-400">{error ?? t.workspaceUsageUnavailable}</div>
       ) : windows.map((window, index) => (
         <MeterRow
           key={`${window.label}-${index}`}
@@ -117,6 +137,9 @@ export function WorkspaceUsageSection({ source, conversationId, active, lang }: 
           detail={window.detail || undefined}
         />
       ))}
+      {windows.length > 0 && error && (
+        <div className="px-2.5 pb-1.5 text-[12px] text-neutral-500" title={error}>{t.cliLimitsStale}</div>
+      )}
     </PanelSection>
   )
 }
@@ -127,10 +150,11 @@ export function WorkspaceContextSection({ contextState, lang }: {
 }) {
   const t = i18n[lang]
   const used = reportedContextTokens(contextState)
-  const max = contextState?.context_window_tokens ?? contextState?.contextWindowTokens ?? null
+  const max = measuredContextWindowTokens(contextState)
   if (used === null) return null
-  const percent = max && max > 0 ? (used / max) * 100 : null
-  const tone = percent === null ? 'normal' : percent >= CONTEXT_CRITICAL_PERCENT ? 'critical' : percent >= CONTEXT_WARNING_PERCENT ? 'warning' : 'normal'
+  const ratio = max ? used / max : null
+  const percent = ratio !== null ? ratio * 100 : null
+  const tone = contextUsageTone(contextState?.status, ratio)
   return (
     <PanelSection>
       <Heading>{t.workspaceItemContext}</Heading>

@@ -8,16 +8,17 @@ export function messageBodySegments(message: Pick<ChatMessage, 'content' | 'segm
   const finalParts: string[] = []
   const segments = [...(message.segments ?? [])].sort(compareTimelineSegments).filter(segment => {
     if (segment.kind !== 'text') return true
-    rawParts.push(segment.text ?? '')
-    if (!segment.text?.trim()) return true
-    const text = segment.text.trim()
+    const text = segment.text?.trim() ?? ''
+    const bodyPhase = segment.phase === 'plain' || segment.phase === 'synthesis'
+      || segment.phase === 'answer' || segment.phase === 'partial_answer'
     // normalize_assistant_segments appended this known fallback when there was no
     // Plain/Synthesis text. Only suppress a proven copy of preceding body text.
-    if (/^seg_\d+_synthesis_text$/.test(segment.id)
-      && (segment.phase === 'plain' || segment.phase === 'synthesis' || segment.phase === 'answer')
-      && text === parts.join('\n\n')) return false
+    if (bodyPhase && /^seg_\d+_synthesis_text$/.test(segment.id)
+      && text && (text === parts.join('\n\n') || text === rawParts.join('').trim())) return false
+    rawParts.push(segment.text ?? '')
+    if (!text) return true
     parts.push(text)
-    if (segment.phase === 'plain' || segment.phase === 'synthesis' || segment.phase === 'answer') finalParts.push(text)
+    if (bodyPhase) finalParts.push(text)
     return !/^seg_\d+_cancelled_synthesis$/.test(segment.id)
   })
   // The stored content may be a mirror of a segment, a full body, or an answer
@@ -25,6 +26,7 @@ export function messageBodySegments(message: Pick<ChatMessage, 'content' | 'segm
   const content = message.content.trim()
   const isContentMirror = parts.includes(content)
     || content === parts.join('\n\n')
+    || content === parts.join('\n')
     // Live content concatenates raw deltas; persisted content joins only
     // Plain/Synthesis text. Neither mirror is an additional body segment.
     || content === rawParts.join('').trim()

@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use super::messages::{is_subagent_report, last_turn_user, last_turn_user_index};
+
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
@@ -23,9 +25,7 @@ use super::catalog::{reconcile_conversation_orphan_tool_segments, strip_transcri
 use super::context::{
     compute_context_state, emit_chat_context_state, mark_summary_stale_if_needed,
 };
-use super::messages::{
-    build_error_arm_message, replace_final_text_segments_for_edit, upsert_assistant_message,
-};
+use super::messages::{replace_final_text_segments_for_edit, upsert_assistant_message};
 use super::{
     agent_run_entry_label, complete_assistant_reply, complete_assistant_reply_inner,
     ChatSendReservation, ReplyArm, CHAT_REPLY_BUSY_ERROR, MAX_REPLY_MODELS,
@@ -72,7 +72,9 @@ pub(super) fn remove_assistant_answer(
             }
             history.id = Uuid::new_v4().to_string();
             history.committed_revision = conversation.revision.saturating_add(1);
-            history.method = crate::chat::types::ExternalHistoryMethod::Replay;
+            if history.method != crate::chat::types::ExternalHistoryMethod::ProviderHandoff {
+                history.method = crate::chat::types::ExternalHistoryMethod::Replay;
+            }
         }
     }
     if let Some(group_id) = removed.group_id.as_deref() {
@@ -315,7 +317,7 @@ pub(crate) async fn chat_update_message(
         }
         candidate.messages[idx].timestamp = chrono::Local::now().timestamp();
         super::context::invalidate_context_measurement(&state, &mut candidate);
-        let context_state = compute_context_state(&app, &state, &candidate, None, &[]).await?;
+        let context_state = compute_context_state(&app, state.inner(), &candidate);
         candidate.context_state = context_state.clone();
         match repository
             .mutate_expected(&app, &conversation_id, Some(snapshot.revision), |latest| {
@@ -356,19 +358,6 @@ pub(crate) async fn chat_update_message(
         "conversation": conversation,
         "warning": warning,
     }))
-}
-
-fn is_subagent_report(message: &ChatMessage) -> bool {
-    message.role == "assistant"
-        && (message.id.starts_with("subagent-result-") || message.irc_message.is_some())
-}
-
-fn last_turn_user(messages: &[ChatMessage]) -> Option<&ChatMessage> {
-    messages
-        .iter()
-        .rev()
-        .find(|message| !is_subagent_report(message))
-        .filter(|message| message.role == "user")
 }
 
 /// `chat_regenerate_message` 的截断/编辑核心（纯函数，便于单测）：
@@ -416,6 +405,7 @@ pub(crate) fn apply_regenerate_truncation(
         }
         _ => return Err("仅支持重新生成助手回复或重试用户消息".to_string()),
     };
+    crate::external_agents::context::invalidate_external_history_meter(conversation);
     let removed = conversation.messages.split_off(keep);
     if current_turn {
         conversation
@@ -490,9 +480,11 @@ pub(crate) async fn chat_regenerate_message(
             .mutate_expected(&app, &conversation_id, Some(snapshot.revision), |latest| {
                 let idx = find_message_index(latest, &message_id)?;
                 apply_regenerate_truncation(latest, idx, next_content)?;
-                if last_turn_user(&latest.messages).is_none() {
-                    return Err("缺少对应的用户消息，无法重新生成".to_string());
-                }
+                let index = last_turn_user_index(&latest.messages)
+                    .ok_or("缺少对应的用户消息，无法重新生成")?;
+                crate::chat::agent_handoff::restore_after_truncation(latest, &snapshot, index)?;
+                latest.messages[index].stream_outcome = None;
+                super::turn_model::record_turn_model(latest, index, &state.settings_read());
                 let existing_ids: std::collections::HashSet<String> = latest
                     .messages
                     .iter()
@@ -533,11 +525,15 @@ pub(crate) async fn chat_regenerate_message(
             Err(err) => return Err(crate::chat::repository::repository_error(err)),
         }
     };
+    if let Some(user) = last_turn_user(&conversation.messages) {
+        super::turn_model::emit_turn_model(&app, &conversation, user);
+    }
     state.invalidate_chat_context_notifications(&conversation_id);
     if !state
         .sub_agents
         .resume_user_turn(&conversation_id, interruption_epoch)
     {
+        super::interaction::mark_unanswered_stop(&app, &mut conversation).await?;
         strip_transcripts_for_frontend(&mut conversation);
         return Ok(
             serde_json::json!({ "success": true, "conversation": conversation, "warning": warning }),
@@ -570,21 +566,7 @@ pub(crate) async fn chat_regenerate_message(
         .transpose()?
         .unwrap_or_default();
     for attempt in 0..2 {
-        let context_state = match compute_context_state(
-            &app,
-            &state,
-            &conversation,
-            last_user_api_content.as_deref(),
-            &last_user_image_paths,
-        )
-        .await
-        {
-            Ok(state) => state,
-            Err(err) => {
-                eprintln!("Context usage estimate failed before regenerate: {err}");
-                break;
-            }
-        };
+        let context_state = compute_context_state(&app, state.inner(), &conversation);
         match repository
             .update_context(
                 &app,
@@ -619,6 +601,7 @@ pub(crate) async fn chat_regenerate_message(
         }
     }
     if state.sub_agents.user_interrupted(&conversation_id) {
+        super::interaction::mark_unanswered_stop(&app, &mut conversation).await?;
         strip_transcripts_for_frontend(&mut conversation);
         return Ok(
             serde_json::json!({ "success": true, "conversation": conversation, "warning": warning }),
@@ -636,9 +619,12 @@ pub(crate) async fn chat_regenerate_message(
         None,
     )
     .await;
+    if reply_outcome.as_ref().is_err_and(|e| e == "cancelled") {
+        super::interaction::mark_unanswered_stop(&app, &mut conversation).await?;
+    }
     strip_transcripts_for_frontend(&mut conversation);
     match reply_outcome {
-        Ok(()) => Ok(serde_json::json!({
+        Ok(_) => Ok(serde_json::json!({
             "success": true,
             "conversation": conversation,
             "warning": warning,
@@ -683,8 +669,10 @@ pub(crate) async fn chat_delete_message(
     let (mut conversation, context_state) = loop {
         let mut candidate = snapshot.clone();
         remove_assistant_answer(&mut candidate, &message_id)?;
+        candidate.agent_handoffs =
+            crate::chat::agent_handoff::retained_handoffs(&snapshot, &candidate.messages);
         super::context::invalidate_context_measurement(&state, &mut candidate);
-        let context_state = compute_context_state(&app, &state, &candidate, None, &[]).await?;
+        let context_state = compute_context_state(&app, state.inner(), &candidate);
         candidate.context_state = context_state.clone();
         match repository
             .mutate_expected(&app, &conversation_id, Some(snapshot.revision), |latest| {
@@ -794,6 +782,7 @@ pub(crate) async fn chat_rewind_to_message(
                 if latest.agent_runtime.is_external() {
                     mark_summary_stale_if_needed(latest, latest_idx);
                     latest.messages.truncate(latest_idx);
+                    crate::external_agents::context::invalidate_external_history_meter(latest);
                     latest.external_cwd = original_cwd.clone();
                     latest.external_history =
                         Some(crate::chat::types::ExternalHistoryTransition::new(
@@ -803,6 +792,11 @@ pub(crate) async fn chat_rewind_to_message(
                 } else {
                     crate::chat::session_history::truncate_before(latest, &message_id)?;
                 }
+                crate::chat::agent_handoff::restore_after_truncation(
+                    latest,
+                    &snapshot,
+                    latest.messages.len(),
+                )?;
                 let existing_ids: std::collections::HashSet<String> = latest
                     .messages
                     .iter()
@@ -967,6 +961,19 @@ async fn fork_conversation_owned(
     else {
         return Ok(serde_json::json!({ "success": false, "error": CHAT_REPLY_BUSY_ERROR }));
     };
+    fork_conversation_snapshot(app, state, source, message_id, exclude_anchor).await
+}
+
+/// Clone the already-authorized, persisted conversation prefix. This reads assets
+/// by content ID and creates a separate conversation without changing the source.
+pub(crate) async fn fork_conversation_snapshot(
+    app: &AppHandle,
+    state: State<'_, AppState>,
+    mut source: Conversation,
+    message_id: String,
+    exclude_anchor: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let conversation_id = source.id.clone();
     crate::chat::session_history::ensure_migrated(&mut source)?;
     let anchor_idx = find_message_index(&source, &message_id)?;
 
@@ -1026,9 +1033,11 @@ async fn fork_conversation_owned(
             &messages,
         )?)
     };
+    let display_after_message_id = messages.last().map(|message| message.id.clone());
     let mut conversation = Conversation {
         builtin_history,
         external_history: None,
+        agent_handoffs: crate::chat::agent_handoff::retained_handoffs(&source, &messages),
         external_cwd: None,
         // 分叉继承源对话的 worktree，继续在同一个工作树里改。
         worktree: source.worktree.clone(),
@@ -1066,6 +1075,7 @@ async fn fork_conversation_owned(
         reply_models: source.reply_models.clone(),
         group_selections,
         forked_from: Some(ForkOrigin {
+            display_after_message_id,
             conversation_id: source.id.clone(),
             message_id: source.messages[anchor_idx].id.clone(),
             title: source.title.clone(),
@@ -1078,7 +1088,6 @@ async fn fork_conversation_owned(
             &conversation,
             crate::chat::types::ExternalHistoryMethod::Replay,
         ));
-        conversation.runtime_locked = true;
     } else {
         let retained: std::collections::HashSet<_> = conversation
             .messages
@@ -1364,7 +1373,23 @@ async fn forget_subagents(
     state
         .forget_chat_conversation_runtime(conversation_id)
         .await?;
-    match std::fs::remove_dir_all(&dir) {
+    let result = std::fs::remove_dir_all(&dir);
+    #[cfg(windows)]
+    let result = {
+        use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut result = result;
+        while result
+            .as_ref()
+            .is_err_and(|error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            result = std::fs::remove_dir_all(&dir);
+        }
+        result
+    };
+    match result {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!(
@@ -1627,6 +1652,7 @@ pub(crate) async fn chat_update_conversation(
     active_skill_id: Option<String>,
     assistant_id: Option<String>,
     knowledge_base_ids: Option<Vec<String>>,
+    attach_knowledge_base_ids: Option<Vec<String>>,
     force_knowledge_search: Option<bool>,
     additional_directories: Option<Vec<AdditionalDirectory>>,
     thinking_level: Option<String>,
@@ -1639,12 +1665,23 @@ pub(crate) async fn chat_update_conversation(
         || model.is_some()
         || additional_directories.is_some()
         || reply_models.is_some();
-    if pauses_goal {
-        state.cancel_chat_generation(&conversation_id);
-    }
+    let mut switch_reservation = None;
     let mut conversation = crate::chat::repository::repository(&app)
         .mutate(&app, &conversation_id, |conversation| {
+            if !conversation.agent_runtime.is_external()
+                && provider_id
+                    .as_ref()
+                    .is_some_and(|id| *id != conversation.provider_id)
+            {
+                switch_reservation = Some(
+                    ChatSendReservation::try_acquire(state.inner(), &conversation_id)
+                        .ok_or(CHAT_REPLY_BUSY_ERROR)?,
+                );
+            }
             if pauses_goal {
+                if switch_reservation.is_none() {
+                    state.cancel_chat_generation(&conversation_id);
+                }
                 if let Some(goal) = conversation
                     .goal_state
                     .as_mut()
@@ -1739,27 +1776,31 @@ pub(crate) async fn chat_update_conversation(
                 };
             }
             if let Some(assistant_id) = assistant_id {
-                let trimmed = assistant_id.trim();
-                if trimmed.is_empty() {
-                    conversation.assistant_id = None;
-                    conversation.assistant_snapshot = None;
-                    conversation.active_skill_id = None;
+                let id = assistant_id.trim();
+                let snapshot = if id.is_empty() {
+                    None
                 } else {
-                    let snapshot = assistant_snapshot(&app, trimmed)?;
-                    // 切换助手不再强制激活默认技能;skill_ids 仅作白名单。
-                    conversation.active_skill_id = None;
-                    conversation.assistant_id = Some(snapshot.id.clone());
-                    conversation.assistant_snapshot = Some(snapshot);
-                }
+                    Some(assistant_snapshot(&app, id)?)
+                };
+                conversation.apply_assistant(snapshot);
             }
             if let Some(ids) = knowledge_base_ids {
                 // Drop blanks/dups; order preserved.
                 let mut seen = std::collections::HashSet::new();
-                conversation.knowledge_base_ids = ids
+                conversation.set_knowledge_bases(
+                    ids.into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+                        .collect(),
+                );
+            }
+            if let Some(ids) = attach_knowledge_base_ids {
+                let ids: Vec<_> = ids
                     .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty())
                     .collect();
+                conversation.attach_manual_knowledge_bases(&ids);
             }
             if let Some(force) = force_knowledge_search {
                 conversation.force_knowledge_search = force;
@@ -2090,7 +2131,7 @@ pub(crate) async fn chat_get_branches(
         .get(&app, &conversation_id)
         .await
         .map_err(crate::chat::repository::repository_error)?;
-    let Some(history) = &conversation.builtin_history else {
+    let Some(history) = crate::chat::session_history::branch_history(&conversation) else {
         return Ok(serde_json::json!({"success":true,"branches":[]}));
     };
     let label = |messages: &[ChatMessage]| {
@@ -2287,13 +2328,15 @@ pub(crate) async fn chat_reply_with_model(
     };
     arm_conversation.builtin_history = prefix;
 
-    let arm = ReplyArm {
-        group_id: prep.group_id.clone(),
-        group_size: prep.group_size,
-        arm_index: prep.arm_index,
-        provider_id: provider_id.trim().to_string(),
-        model: model.trim().to_string(),
-    };
+    let arm = ReplyArm::new(
+        prep.group_id.clone(),
+        prep.group_size,
+        1,
+        prep.arm_index,
+        provider_id.trim().to_string(),
+        model.trim().to_string(),
+    );
+    let _arm_guard = arm.register(&app, &conversation_id, conversation.revision);
     let run_entry = agent_run_entry_label(crate::chat::agent::AgentRunEntry::Send);
     let outcome = complete_assistant_reply_inner(
         &app,
@@ -2310,96 +2353,32 @@ pub(crate) async fn chat_reply_with_model(
     )
     .await;
 
-    let (produced, history, terminal) = match outcome {
-        Ok(result) if result.message.is_some() => {
-            let message = result.message.expect("checked");
-            let outcome_label = message
-                .stream_outcome
-                .clone()
-                .unwrap_or_else(|| "completed".to_string());
-            let content = message.content.clone();
-            (
-                Some(message),
-                result.history,
-                result.run_id.map(|id| (id, outcome_label, content)),
-            )
-        }
-        Ok(result) if result.error.as_deref() == Some("cancelled") => {
-            if let Some(run_id) = result.run_id {
-                crate::chat::protocol::finish_run(
-                    &app,
-                    &run_id,
-                    "cancelled",
-                    "",
-                    conversation.revision,
-                );
-            }
-            let mut latest = repository
-                .get(&app, &conversation_id)
-                .await
-                .map_err(crate::chat::repository::repository_error)?;
-            strip_transcripts_for_frontend(&mut latest);
-            return Ok(serde_json::json!({
-                "success": true,
-                "conversation": latest,
-                "warning": preparation_warning,
-            }));
-        }
-        Ok(result) => {
-            let err = result.error.unwrap_or_else(|| "换模型回答失败".to_string());
-            let message = build_error_arm_message(
-                &prep.group_id,
-                arm.provider_id.clone(),
-                arm.model.clone(),
-                err,
-                run_entry,
-                user_skill_id.as_deref(),
-            );
-            let content = message.content.clone();
-            (
-                Some(message),
-                result.history,
-                result.run_id.map(|id| (id, "error".to_string(), content)),
-            )
-        }
-        Err(err) if err == "cancelled" => {
-            let mut latest = repository
-                .get(&app, &conversation_id)
-                .await
-                .map_err(crate::chat::repository::repository_error)?;
-            strip_transcripts_for_frontend(&mut latest);
-            return Ok(serde_json::json!({
-                "success": true,
-                "conversation": latest,
-                "warning": preparation_warning,
-            }));
-        }
-        Err(err) => {
-            let message = build_error_arm_message(
-                &prep.group_id,
-                arm.provider_id.clone(),
-                arm.model.clone(),
-                err,
-                run_entry,
-                user_skill_id.as_deref(),
-            );
-            (Some(message), None, None)
-        }
-    };
-
-    let Some(produced) = produced else {
+    let outcome = arm.normalize_outcome(outcome, run_entry, user_skill_id.as_deref());
+    let history = outcome.history;
+    let Some(produced) = outcome.message else {
+        crate::chat::protocol::finish_run(
+            &app,
+            &arm.run_id,
+            "cancelled",
+            "",
+            conversation.revision,
+        );
         let mut latest = repository
             .get(&app, &conversation_id)
             .await
             .map_err(crate::chat::repository::repository_error)?;
         strip_transcripts_for_frontend(&mut latest);
         return Ok(serde_json::json!({
-            "success": false,
-            "error": "换模型回答失败",
+            "success": true,
             "conversation": latest,
             "warning": preparation_warning,
         }));
     };
+    let outcome_label = produced
+        .stream_outcome
+        .clone()
+        .unwrap_or_else(|| "completed".to_string());
+    let content = crate::chat::protocol::terminal_content(&produced.content).to_owned();
 
     let group_id_for_apply = prep.group_id.clone();
     let source_branch_id = conversation
@@ -2433,6 +2412,7 @@ pub(crate) async fn chat_reply_with_model(
             if !latest.agent_runtime.is_external() {
                 super::context::invalidate_context_measurement(state_ref, latest);
             }
+            latest.context_state = compute_context_state(app_ref, state_ref, latest);
             Ok(())
         })
         .await;
@@ -2451,47 +2431,9 @@ pub(crate) async fn chat_reply_with_model(
         Err(error) => return Err(crate::chat::repository::repository_error(error)),
     };
 
-    for attempt in 0..2 {
-        match compute_context_state(&app, &state, &latest, None, &[]).await {
-            Ok(context_state) => {
-                match repository
-                    .update_context(&app, &conversation_id, latest.revision, context_state)
-                    .await
-                {
-                    Ok(next) => {
-                        latest = next;
-                        emit_chat_context_state(
-                            &app,
-                            &latest.id,
-                            latest.revision,
-                            &latest.context_state,
-                        );
-                        break;
-                    }
-                    Err(crate::chat::repository::ConversationRepositoryError::Conflict {
-                        ..
-                    }) if attempt == 0 => {
-                        latest = repository
-                            .get(&app, &conversation_id)
-                            .await
-                            .map_err(crate::chat::repository::repository_error)?;
-                    }
-                    Err(err) => {
-                        eprintln!("Context state commit failed after reply-with-model: {err}");
-                        break;
-                    }
-                }
-            }
-            Err(err) => {
-                eprintln!("Context usage estimate failed after reply-with-model: {err}");
-                break;
-            }
-        }
-    }
+    emit_chat_context_state(&app, &latest.id, latest.revision, &latest.context_state);
 
-    if let Some((run_id, outcome, content)) = terminal {
-        crate::chat::protocol::finish_run(&app, &run_id, &outcome, &content, latest.revision);
-    }
+    crate::chat::protocol::finish_run(&app, &arm.run_id, &outcome_label, &content, latest.revision);
 
     strip_transcripts_for_frontend(&mut latest);
     Ok(serde_json::json!({

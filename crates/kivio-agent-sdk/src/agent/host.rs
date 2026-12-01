@@ -2,6 +2,7 @@ use super::content::{AgentToolCall, ContentBlock};
 use std::{future::Future, pin::Pin};
 
 use super::events::AgentEventSink;
+use super::{history::RuntimeMessage, session_history::SessionHistory};
 
 pub type AgentHostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -32,6 +33,15 @@ impl SessionInput {
             persistence: InputPersistence::Append,
         }
     }
+}
+
+pub struct ToolDispatchCheckpoint<'a> {
+    pub conversation_id: &'a str,
+    pub message_id: &'a str,
+    pub tool_records: &'a [AgentToolCall],
+    pub segments: &'a [ContentBlock],
+    pub completed_messages: &'a [RuntimeMessage],
+    pub history: &'a SessionHistory,
 }
 
 pub trait AgentHost: Send + Sync {
@@ -69,12 +79,18 @@ pub trait AgentHost: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Record pending intent before a tool that requires a dispatch checkpoint may run.
+    /// Recovery must not replay the pending call as a completed round.
+    fn checkpoint_tool_dispatch<'a>(
+        &'a self,
+        _checkpoint: ToolDispatchCheckpoint<'a>,
+    ) -> AgentHostFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("This host cannot save a tool dispatch checkpoint".into()) })
+    }
+
     /// Persist a best-effort draft after a completed tool round. `api_messages`
     /// contains completed assistant tool calls and results for presentation compatibility.
-    /// `history` contains all session facts; before dispatch its active path may end
-    /// with pending tool calls, while completed-round drafts contain their results.
-    /// This checkpoint does not make external tool effects transactional or safe
-    /// to execute again. The default does not persist drafts.
+    /// `history` contains all session facts. The default does not persist drafts.
     fn persist_partial_assistant<'a>(
         &'a self,
         _conversation_id: &'a str,

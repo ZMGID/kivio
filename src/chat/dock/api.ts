@@ -1,6 +1,7 @@
 // Right Dock API 调用封装。模式镜像 src/chat/api.ts：
 // Tauri 运行时走 invoke，纯浏览器（npm run dev:ui）返回空树 / not_repo mock，保证预览不炸。
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { api } from '../../api/tauri'
 import { isTauriRuntime } from '../utils'
 import {
@@ -12,6 +13,7 @@ import {
   normalizeGitLogResult,
   normalizeGitMutationResult,
   normalizeGitRepoState,
+  normalizeLinkedPullRequests,
   normalizePullRequestDetail,
   normalizePullRequestList,
   type DockFsEntryKind,
@@ -26,6 +28,7 @@ import {
   type GitMutationResult,
   type GitRepoState,
   type GitSnapshot,
+  type LinkedPullRequest,
   type PullRequestDetail,
   type PullRequestList,
   type PullRequestStateFilter,
@@ -61,6 +64,11 @@ const MOCK_MUTATION: GitMutationResult = {
   stderr: '',
   message: 'Dock requires the desktop app',
 }
+
+// A full object ID identifies immutable content. Symbolic refs and worktree diffs always go to Git.
+const commitDiffs = new Map<string, Promise<GitDiffResult>>()
+const MAX_COMMIT_DIFFS = 24
+const MAX_DIFF_CHARS = 384 * 1024
 
 export const dockApi = {
   async projectIcon(workdir: string): Promise<string | null> {
@@ -205,8 +213,29 @@ export const dockApi = {
 
   async gitCommitDiff(workdir: string, commit: string, path?: string): Promise<GitDiffResult> {
     if (!isTauriRuntime()) return MOCK_EMPTY_DIFF
-    const raw = await invoke('dock_git_commit_diff', { workdir, commit, path: path ?? null })
-    return normalizeGitDiffResult(raw)
+    const read = () => invoke('dock_git_commit_diff', { workdir, commit, path: path ?? null }).then(normalizeGitDiffResult)
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) return read()
+
+    const key = JSON.stringify([workdir, commit, path])
+    const hit = commitDiffs.get(key)
+    if (hit) {
+      commitDiffs.delete(key)
+      commitDiffs.set(key, hit)
+      return hit
+    }
+    const request = read().then(diff => {
+      // Include the file list and stats, which can be large even when the patch was truncated.
+      if (commitDiffs.get(key) === request && (diff.patch.length > MAX_DIFF_CHARS || JSON.stringify(diff).length > MAX_DIFF_CHARS)) {
+        commitDiffs.delete(key)
+      }
+      return diff
+    }, error => {
+      if (commitDiffs.get(key) === request) commitDiffs.delete(key)
+      throw error
+    })
+    if (commitDiffs.size >= MAX_COMMIT_DIFFS) commitDiffs.delete(commitDiffs.keys().next().value!)
+    commitDiffs.set(key, request)
+    return request
   },
 
   async gitBranches(workdir: string): Promise<GitBranchesResult> {
@@ -308,9 +337,21 @@ export const dockApi = {
     return normalizePullRequestList(await invoke('dock_pr_list', { workdir, state, after: after ?? null }))
   },
 
-  async pullRequestDetail(workdir: string, number: number): Promise<PullRequestDetail> {
+  async linkedPullRequests(conversationId: string): Promise<LinkedPullRequest[]> {
+    if (!isTauriRuntime()) return []
+    return normalizeLinkedPullRequests(await invoke('dock_pr_links', { conversationId }))
+  },
+
+  async onLinkedPullRequestsChanged(handler: (conversationId: string) => void): Promise<() => void> {
+    if (!isTauriRuntime()) return () => {}
+    return listen<unknown>('dock-pr-links-changed', ({ payload }) => {
+      if (typeof payload === 'string') handler(payload)
+    })
+  },
+
+  async pullRequestDetail(workdir: string, number: number, conversationId?: string): Promise<PullRequestDetail> {
     if (!isTauriRuntime()) throw new Error('Pull requests require the desktop app')
-    return normalizePullRequestDetail(await invoke('dock_pr_detail', { workdir, number }))
+    return normalizePullRequestDetail(await invoke('dock_pr_detail', { workdir, number, conversationId }))
   },
 
   async pullRequestCheckout(workdir: string, number: number): Promise<GitMutationResult> {

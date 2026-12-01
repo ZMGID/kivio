@@ -41,6 +41,7 @@ import { type ProviderPreset } from './providerPresets'
 import { ProviderModelsPicker } from './ProviderModelsPicker'
 import { ScreenshotTranslationSettings } from './ScreenshotTranslationSettings'
 import { UsageStatsPanel } from './UsageStatsPanel'
+import { UsageLimitsPanel } from './UsageLimitsPanel'
 import { RequestDebugPanel } from './RequestDebugPanel'
 import { ExternalAgentsSettings } from './ExternalAgentsSettings'
 import { HotkeysTab } from './tabs/HotkeysTab'
@@ -52,7 +53,8 @@ import { ChatTab } from './tabs/ChatTab'
 import { ProvidersTab } from './tabs/ProvidersTab'
 import { HooksTab } from './tabs/HooksTab'
 import { ComputerControlTab } from './tabs/ComputerControlTab'
-import { AppearanceGroup, BehaviorGroup, PermissionsGroup } from './tabs/GeneralTab'
+import { AppearanceGroup, BehaviorGroup, PermissionsGroup, NetworkProxyGroup } from './tabs/GeneralTab'
+import type { CustomProxyDraft } from './tabs/GeneralTab'
 import { AppInfoGroup, UpdateGroup } from './tabs/AboutTab'
 import { useSettingsMemoryEditor } from './useSettingsMemoryEditor'
 import { useProviderCatalogController } from './useProviderCatalogController'
@@ -171,8 +173,8 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'general')
 
   const [themeDraft, setThemeDraft] = useState<ThemeDefinition | null>(null)
-  // 使用统计页内的视图：应用用量 / 调用明细 / 请求调试
-  const [usageView, setUsageView] = useState<'app' | 'calls' | 'debug'>('app')
+  const [customProxyDraft, setCustomProxyDraft] = useState<CustomProxyDraft | null>(null)
+  const [usageView, setUsageView] = useState<'app' | 'limits' | 'calls' | 'debug'>('app')
   useEffect(() => {
     if (initialTab) setActiveTab(initialTab)
   }, [initialTab])
@@ -181,7 +183,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   const hotkeyRecorder = useSettingsHotkeyRecorder((update) => editorController.edit(update))
   const recordingTarget = hotkeyRecorder.target
   const [defaultPrompts, setDefaultPrompts] = useState<DefaultPromptTemplates | null>(null)
-  const [retryAttemptsInput, setRetryAttemptsInput] = useState('')
   const [uiFontPxInput, setUiFontPxInput] = useState('')
   const [systemFonts, setSystemFonts] = useState<string[]>([])
   const permissions = useSettingsPermissions()
@@ -225,8 +226,8 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       export: api.exportChatBackup,
       restore: api.restoreChatBackup,
       confirmRestore: () => confirm(lang === 'zh'
-        ? '将整体替换项目记录、助手、集和全部聊天数据，并重启应用。供应商配置和项目代码不受影响。恢复前的数据会保留在本机。继续？'
-        : 'Replace project records, assistants, sets and all chat data, then restart? Provider settings and project files are unchanged. Previous chat data is retained locally.',
+        ? '将替换项目记录、助手、集和全部聊天数据。备份涵盖的笔记、文件夹、回收站和 L1/L2 记忆也会被替换。恢复后应用会重启，原数据保留在本机。继续？'
+        : 'Replace project records, assistants, sets and all chat data? The restore also replaces notes, folders, Trash and L1/L2 memory when covered by the archive. The app restarts after restore and retains your previous data locally.',
       { title: lang === 'zh' ? '恢复聊天全量备份' : 'Restore full chat backup', kind: 'warning' }),
     },
     webdav: {
@@ -383,13 +384,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     }
   }, [loadError, loading, onReady, settings])
 
-  const retryAttempts = settings?.retryAttempts
-
-  useEffect(() => {
-    if (retryAttempts === undefined) return
-    setRetryAttemptsInput(String(Math.max(0, retryAttempts - 1)))
-  }, [retryAttempts])
-
   const uiFontScale = settings?.uiFontScale
   useEffect(() => {
     if (uiFontScale === undefined) return
@@ -525,35 +519,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     persistSettingsNow,
   ])
 
-  // 重试次数输入处理
-  const handleRetryAttemptsChange = (value: string) => {
-    if (!settings) return
-    setRetryAttemptsInput(value)
-    if (value.trim() === '') return
-    const parsed = Number.parseInt(value, 10)
-    if (Number.isNaN(parsed)) return
-    const clamped = Math.min(10, Math.max(0, parsed))
-    updateSettings({ retryAttempts: clamped + 1 })
-  }
-
-  const handleRetryAttemptsBlur = () => {
-    if (!settings) return
-    if (retryAttemptsInput.trim() === '') {
-      setRetryAttemptsInput(String(Math.max(0, settings.retryAttempts - 1)))
-      return
-    }
-    const parsed = Number.parseInt(retryAttemptsInput, 10)
-    if (Number.isNaN(parsed)) {
-      setRetryAttemptsInput(String(Math.max(0, settings.retryAttempts - 1)))
-      return
-    }
-    const clamped = Math.min(10, Math.max(0, parsed))
-    setRetryAttemptsInput(String(clamped))
-    if (clamped + 1 !== settings.retryAttempts) {
-      updateSettings({ retryAttempts: clamped + 1 })
-    }
-  }
-
   /**
    * 更新设置字段
    */
@@ -586,17 +551,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     }
   }, [editorController])
 
-  // 哪些 API Key 输入框处于明文显示（按 `${providerId}-${idx}` 记），默认全部隐藏。
-  const [revealedKeys, setRevealedKeys] = useState<Set<string>>(new Set())
   const [gzipInfoOpen, setGzipInfoOpen] = useState<Set<string>>(new Set())
-  const toggleKeyReveal = useCallback((keyId: string) => {
-    setRevealedKeys((prev) => {
-      const next = new Set(prev)
-      if (next.has(keyId)) next.delete(keyId)
-      else next.add(keyId)
-      return next
-    })
-  }, [])
 
   const updateDefaultModel = useCallback((
     key: keyof SettingsData['defaultModels'],
@@ -854,7 +809,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   const lensDefaults = defaultPrompts?.lensPrompts?.[settings.lens.defaultLanguage === 'en' ? 'en' : 'zh']
   const chatLangKey = settings.chat.defaultLanguage === 'en' ? 'en' : 'zh'
   const chatDefaults = defaultPrompts?.chatPrompts?.[chatLangKey]
-  const chatRuntimeDefaults = defaultPrompts?.chatRuntimePrompt
   const chatConfig = settings.chat
   const chatMemory = settings.chatMemory
   const effectiveChatMaxOutput = resolveEffectiveChatMaxOutput(settings, chatConfig.maxOutputTokens)
@@ -954,8 +908,8 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     chat: {
       title: t.tabChatClient,
       subtitle: lang === 'zh'
-        ? '内置运行时的工作目录、输出上限、工具与系统提示词。'
-        : 'Workspace, output limit, tools, and system prompts for the built-in runtime.',
+        ? '内置运行时的工作目录、输出上限和系统提示词。'
+        : 'Workspace, output limit, and system prompt for the built-in runtime.',
     },
     memory: {
       title: t.tabMemory,
@@ -1077,12 +1031,13 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             onMouseDown={handleSettingsDragMouseDown}
           >
             <div key={activeTab} className={`settings-section-title-enter${activeTab === 'usage' ? ' settings-usage-title' : ''}`}>
-              <div className="flex items-center gap-3">
+              <div className={`flex items-center gap-3${activeTab === 'usage' ? ' flex-wrap' : ''}`}>
                 <div className="kv-page-title">{pageMeta[activeTab].title}</div>
                 {activeTab === 'usage' && (
                   <div className="kv-seg" data-tauri-drag-region="false">
                     {([
                       { id: 'app' as const, label: lang === 'zh' ? '应用用量' : 'App usage' },
+                      { id: 'limits' as const, label: t.cliLimitsTitle },
                       { id: 'calls' as const, label: lang === 'zh' ? '调用明细' : 'Call details' },
                       { id: 'debug' as const, label: lang === 'zh' ? '请求调试' : 'Request debug' },
                     ]).map(option => (
@@ -1135,10 +1090,15 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   settings={settings}
                   t={t}
                   lang={lang}
-                  retryAttemptsInput={retryAttemptsInput}
                   onUpdateSettings={updateSettings}
-                  onRetryAttemptsChange={handleRetryAttemptsChange}
-                  onRetryAttemptsBlur={handleRetryAttemptsBlur}
+                />
+
+                <NetworkProxyGroup
+                  settings={settings}
+                  lang={lang}
+                  customDraft={customProxyDraft}
+                  onCustomDraftChange={setCustomProxyDraft}
+                  onUpdateSettings={updateSettings}
                 />
 
                 <SettingsGroup title={lang === 'zh' ? '其他' : 'Other'}>
@@ -1240,15 +1200,12 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 chatConfig={chatConfig}
                 chatTools={settings.chatTools}
                 chatDefaults={chatDefaults}
-                chatRuntimeDefaults={chatRuntimeDefaults}
                 effectiveChatMaxOutput={effectiveChatMaxOutput}
                 chatMaxOutputSourceLabel={chatMaxOutputSourceLabel}
                 chatMaxOutputModelLabel={chatMaxOutputModelLabel}
                 onUpdateChat={updateChat}
                 onUpdateVoice={updateVoice}
                 onUpdateNativeTools={updateNativeTools}
-                onUpdateChatTools={updateChatTools}
-                onNavigateTab={setActiveTab}
               />
             )}
 
@@ -1265,7 +1222,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 memoryDrafts={memoryEditor.view.drafts}
                 memorySnapshots={memoryEditor.view.snapshots}
                 onUpdateChatMemory={updateChatMemory}
-                onRefresh={() => void memoryEditor.refresh()}
+                onRefresh={(layer) => void memoryEditor.refresh(layer)}
                 onOpenFolder={() => void memoryEditor.openFolder()}
                 onDraftChange={memoryEditor.edit}
                 onSaveLayer={(layer) => void memoryEditor.save(layer)}
@@ -1314,13 +1271,12 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             {activeTab === 'webSearch' && (
               <WebSearchPanel
                 t={t}
-                lang={lang}
                 webSearch={settings.lens?.webSearch}
                 onChange={updateLensWebSearch}
               />
             )}
 
-            {/* ===== 使用统计：应用用量 / 调用明细 / 请求调试 ===== */}
+            {/* ===== 使用统计 ===== */}
             {activeTab === 'usage' && (
               usageView === 'debug' ? (
                 <RequestDebugPanel
@@ -1328,8 +1284,15 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   enabled={settings.chatTools.requestDebugEnabled ?? false}
                   onToggleEnabled={(v) => updateChatTools({ requestDebugEnabled: v })}
                 />
+              ) : usageView === 'limits' ? (
+                <UsageLimitsPanel lang={lang} providers={settings.providers} providerIcons={settings.providerIcons} />
               ) : (
-                <UsageStatsPanel lang={lang} view={usageView} />
+                <UsageStatsPanel
+                  lang={lang}
+                  view={usageView}
+                  providers={settings.providers}
+                  providerIcons={settings.providerIcons}
+                />
               )
             )}
 
@@ -1340,7 +1303,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 t={t}
                 lang={lang}
                 selectedProvider={selectedProvider}
-                revealedKeys={revealedKeys}
                 gzipInfoOpen={gzipInfoOpen}
                 onSelectProvider={providerModals.select}
                 onReorderProviders={reorderProviders}
@@ -1355,8 +1317,8 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   else next.add(id)
                   return next
                 })}
-                onToggleKeyReveal={toggleKeyReveal}
                 onOpenModelPicker={openModelPicker}
+                onFetchModels={providerCatalog.fetchModels}
                 onOpenModelTest={providerModals.openTest}
                 onOpenModelDrawer={providerModals.openDrawer}
                 onRemoveEnabledModel={removeEnabledModel}
@@ -1421,7 +1383,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             addAllModels: lang === 'zh' ? '添加当前列表中的全部模型' : 'Add all models in the current list',
             close: lang === 'zh' ? '关闭' : 'Close',
           }}
-          fetching={providerCatalog.fetchingProviderId === modelPickerProvider.id}
+          fetching={providerCatalog.fetchingProviderIds.has(modelPickerProvider.id)}
           onClose={providerModals.closePicker}
           onFetch={() => void providerCatalog.fetchModels(modelPickerProvider.id)}
           onAdd={(model) => addEnabledModel(modelPickerProvider.id, model)}
@@ -1452,7 +1414,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             providerId={p.id}
             baseUrl={p.baseUrl}
             apiKeys={p.apiKeys}
-            activeKeyIndex={p.activeKeyIndex}
+            disabledKeyIndices={p.disabledKeyIndices}
             apiFormat={p.apiFormat}
             request={p.request}
             models={p.enabledModels}

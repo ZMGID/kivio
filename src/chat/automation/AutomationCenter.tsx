@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { api, isTauriRuntime } from '../../api/tauri'
-import { useT, useLang } from '../../components/i18n'
+import { useT } from '../../components/i18n'
 import { automationHash, getRouteAutomationId, setHash } from '../chatRoutes'
 import { automationApi } from './api'
-import { AutomationEditor } from './AutomationEditor'
+import { AutomationEditor, type AutomationEditorSaveStatus } from './AutomationEditor'
 import { AutomationList } from './AutomationList'
 import { createBlankAutomation } from './graph'
 import type { Automation, AutomationMeta } from '../../api/automationContracts'
-import { Button } from '../../components/Button'
 import { confirmDialog } from '../../components/dialogQueue'
 import { useWindowStore } from '../../utils/windowStore'
 import {
@@ -52,16 +51,16 @@ function draftReadMoved(baseline: DraftReadBaseline) {
     || latest.savedEpoch !== baseline.savedEpoch
 }
 
-export function AutomationCenter({ items, loading, listError, onReload, onCreateByChat, renderList }: {
+export function AutomationCenter({ items, loading, listError, onReload, onCreateByChat, renderList, titlebarHost = null }: {
   items: AutomationMeta[]
   loading: boolean
   listError: string
   onReload: () => Promise<void>
   onCreateByChat: () => void
   renderList: (body: ReactNode, actions: { onCreate: () => void; onImport: () => void }) => ReactNode
+  titlebarHost?: HTMLDivElement | null
 }) {
   const t = useT()
-  const english = useLang() === 'en'
   const [draftState] = useWindowStore(automationDraftStore)
   const [localError, setLocalError] = useState('')
   const [canvasEpoch, setCanvasEpoch] = useState(0)
@@ -216,15 +215,13 @@ export function AutomationCenter({ items, loading, listError, onReload, onCreate
     stageAutomationDraft(next)
   }, [])
 
-  const create = useCallback(async () => {
+  const createWithAutomation = useCallback(async (draft: Automation) => {
     const request = claimAutomationNavigation()
     setLocalError('')
-    const blank = createBlankAutomation()
-    blank.name = t.chatAutomationUntitled
     try {
       if (automationDraftStore.getSnapshot().draft) await flushAutomationDraft()
       if (!automationNavigationCurrent(request)) return
-      const saved = isTauriRuntime() ? await automationApi.save(blank) : blank
+      const saved = isTauriRuntime() ? await automationApi.save(draft) : draft
       if (!automationNavigationCurrent(request)) return
       showAutomation(saved)
       setRemoteHint('')
@@ -235,7 +232,13 @@ export function AutomationCenter({ items, loading, listError, onReload, onCreate
       if (!automationNavigationCurrent(request)) return
       setLocalError(err instanceof Error ? err.message : String(err))
     }
-  }, [loadList, t])
+  }, [loadList])
+
+  const create = useCallback(async () => {
+    const blank = createBlankAutomation()
+    blank.name = t.chatAutomationUntitled
+    await createWithAutomation(blank)
+  }, [createWithAutomation, t])
 
   const importFromFile = useCallback(async () => {
     const request = claimAutomationNavigation()
@@ -264,26 +267,22 @@ export function AutomationCenter({ items, loading, listError, onReload, onCreate
   }, [loadList, t])
 
   if (editing) {
-    const visibleError = draftState.error || localError
+    const saveStatus: AutomationEditorSaveStatus = {
+      status: draftState.status,
+      error: draftState.error || localError,
+      remoteHint,
+      onRetry: () => { void flushAutomationDraft().catch(() => {}) },
+    }
     return (
       <div className="flex h-full min-h-0 flex-1 flex-col">
-        {isTauriRuntime() && <div className="flex shrink-0 items-center gap-3 px-6 py-2 text-[12px]" role="status" aria-live="polite">
-          <span>{draftState.status === 'saved' ? (english ? 'Saved' : '已保存')
-            : draftState.status === 'saving' ? (english ? 'Saving…' : '正在保存…')
-            : draftState.status === 'pending' ? (english ? 'Unsaved changes' : '有未保存的修改')
-            : (english ? 'Save failed · draft retained' : '保存失败 · 草稿已保留')}</span>
-          {draftState.status === 'error' && <Button size="sm" onClick={() => void flushAutomationDraft().catch(() => {})}>{english ? 'Retry save' : '重试保存'}</Button>}
-        </div>}
-        {visibleError ? <p role="alert" className="shrink-0 px-6 py-2 text-[13px] text-danger">{visibleError}</p> : null}
-        {remoteHint ? (
-          <p className="shrink-0 px-6 py-2 text-[13px] text-warning">{remoteHint}</p>
-        ) : null}
         <AutomationEditor
           key={`${editing.id}:${canvasEpoch}`}
           automation={editing}
           onChange={persist}
           onBack={backToList}
           onFlushSave={flushAutomationDraft}
+          saveStatus={saveStatus}
+          titlebarHost={titlebarHost}
         />
       </div>
     )
@@ -295,6 +294,7 @@ export function AutomationCenter({ items, loading, listError, onReload, onCreate
       loading={loading}
       error={localError || listError}
       onCreate={() => void create()}
+      onCreateTemplate={(draft) => void createWithAutomation(draft)}
       onCreateByChat={onCreateByChat}
       onOpen={(id) => void openId(id)}
       onToggle={(id, enabled) => {

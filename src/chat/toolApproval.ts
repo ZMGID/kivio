@@ -1,6 +1,8 @@
 import type { ChatToolConfirmPayload } from '../api/tauri'
 import type { ApprovalAction } from './ApprovalCard'
 
+const delegatedRuntimeApproval = 'authorize_delegated_runtime'
+
 /** 工具名 → 自然语言动词。`path` 表示操作对象是文件路径（标题里只显示文件名）。 */
 const TOOL_APPROVAL_VERBS: Record<string, { verb: string; path?: boolean }> = {
   write: { verb: '写入', path: true },
@@ -22,6 +24,7 @@ const TOOL_APPROVAL_VERBS: Record<string, { verb: string; path?: boolean }> = {
 export function toolApprovalTitle(payload: ChatToolConfirmPayload): string {
   const name = (payload.name || '').toLowerCase()
   const target = payload.target?.trim()
+  if (name === delegatedRuntimeApproval) return `允许 ${target || '目标 CLI'} 使用自己的运行权限？`
   if (name === 'exitplanmode') return '批准这份计划，开始执行？'
   if (name === 'cursor/create_plan' || name === 'create_plan') return '批准这份计划？'
   if (name === 'enterplanmode') return '让 claude 先出方案，暂不改动代码？'
@@ -69,6 +72,28 @@ export interface ToolApprovalActionPorts {
 
 const PRIMARY_HINT = 'Ctrl+↵'
 
+export function ordinaryToolApprovalActions(
+  payload: ChatToolConfirmPayload,
+  submitting: boolean,
+  resolve: ToolApprovalActionPorts['resolve'],
+): ApprovalAction[] {
+  const childGrant = payload.name === delegatedRuntimeApproval
+  const actions: ApprovalAction[] = [
+    { label: '拒绝', disabled: submitting, onSelect: () => { void resolve(false) } },
+  ]
+  if (!childGrant && payload.sensitivity !== 'once') {
+    actions.push({ label: '总是允许', disabled: submitting, onSelect: () => { void resolve(true, true) } })
+  }
+  actions.push({
+    label: childGrant ? '允许这条子对话' : '允许一次',
+    primary: true,
+    hint: PRIMARY_HINT,
+    disabled: submitting,
+    onSelect: () => { void resolve(true) },
+  })
+  return actions
+}
+
 /**
  * 审批卡按钮组。三种形态：
  * - 计划批准（exitplanmode / create_plan）：拒绝 + 每个放行档位一个按钮，批准后落沙盒档位；
@@ -114,9 +139,5 @@ export function buildToolApprovalActions(
       },
     ]
   }
-  return [
-    { label: '拒绝', disabled: submitting, onSelect: () => { void ports.resolve(false) } },
-    { label: '总是允许', disabled: submitting, onSelect: () => { void ports.resolve(true, true) } },
-    { label: '允许一次', primary: true, hint: PRIMARY_HINT, disabled: submitting, onSelect: () => { void ports.resolve(true) } },
-  ]
+  return ordinaryToolApprovalActions(payload, submitting, ports.resolve)
 }

@@ -7,11 +7,13 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use tauri::AppHandle;
 
 use super::git::{
     ensure_ready_state, git_push_sync, git_status_sync, operation_response, run_gh, trim_output,
     GitOperationResponse, GitOutput,
 };
+use crate::app_mcp::{load_linked_pull_requests, LinkedPullRequest};
 
 const PAGE_SIZE: u32 = 30;
 const GH_SPAWN_FAILED: &str = "gh 执行失败";
@@ -502,17 +504,29 @@ pub async fn dock_pr_list(
         .map_err(|e| format!("dock_pr_list join: {e}"))?
 }
 
+#[tauri::command]
+pub async fn dock_pr_links(
+    app: AppHandle,
+    conversation_id: String,
+) -> Result<Vec<LinkedPullRequest>, String> {
+    let (_, links) = load_linked_pull_requests(&app, &conversation_id).await?;
+    Ok(links)
+}
+
 // ---- 详情 ----
 
-fn pr_detail_sync(workdir: &str, number: u64) -> Result<PullRequestDetail, String> {
+fn pr_detail_sync(
+    workdir: &str,
+    number: u64,
+    reference: &str,
+) -> Result<PullRequestDetail, String> {
     let state = ensure_ready_state(workdir)?;
-    let number_arg = number.to_string();
     let value = gh_json(
         &state.repo_root,
         &[
             "pr",
             "view",
-            number_arg.as_str(),
+            reference,
             "--json",
             "body,statusCheckRollup,latestReviews,files",
         ],
@@ -522,8 +536,23 @@ fn pr_detail_sync(workdir: &str, number: u64) -> Result<PullRequestDetail, Strin
 }
 
 #[tauri::command]
-pub async fn dock_pr_detail(workdir: String, number: u64) -> Result<PullRequestDetail, String> {
-    tauri::async_runtime::spawn_blocking(move || pr_detail_sync(&workdir, number))
+pub async fn dock_pr_detail(
+    app: AppHandle,
+    workdir: String,
+    number: u64,
+    conversation_id: Option<String>,
+) -> Result<PullRequestDetail, String> {
+    let (workdir, reference) = if let Some(conversation_id) = conversation_id {
+        let (cwd, links) = load_linked_pull_requests(&app, &conversation_id).await?;
+        let link = links
+            .into_iter()
+            .find(|link| link.number == number)
+            .ok_or("The pull request is no longer linked to this conversation")?;
+        (cwd.to_string_lossy().into_owned(), link.url)
+    } else {
+        (workdir, number.to_string())
+    };
+    tauri::async_runtime::spawn_blocking(move || pr_detail_sync(&workdir, number, &reference))
         .await
         .map_err(|e| format!("dock_pr_detail join: {e}"))?
 }

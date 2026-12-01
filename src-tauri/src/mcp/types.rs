@@ -606,8 +606,9 @@ pub fn native_save_assistant_tool() -> ChatToolDefinition {
                 "icon": { "type": "string", "description": "Optional short icon label/emoji" },
                 "color": { "type": "string", "description": "Optional hex color like #6A8FBD" },
                 "system_prompt": { "type": "string", "description": "The assistant's own system instructions" },
-                "mcp_server_ids": { "type": "array", "items": { "type": "string" }, "description": "Allowed MCP server ids (exact ids from the available list; empty = none)" },
-                "skill_ids": { "type": "array", "items": { "type": "string" }, "description": "Allowed skill ids (exact ids from the available list; empty = none)" }
+                "mcp_server_ids": { "type": "array", "items": { "type": "string" }, "description": "Preferred MCP server ids (exact ids from the available list; empty = no preference)" },
+                "skill_ids": { "type": "array", "items": { "type": "string" }, "description": "Preferred skill ids (exact ids from the available list; empty = no preference)" },
+                "knowledge_base_ids": { "type": "array", "items": { "type": "string" }, "description": "Default knowledge libraries to attach when using this assistant (exact ids from the available list)" }
             },
             "required": ["name", "system_prompt"]
         }),
@@ -617,7 +618,7 @@ pub fn native_save_assistant_tool() -> ChatToolDefinition {
     }
 }
 
-fn native_orchestration_tool(
+pub(crate) fn native_orchestration_tool(
     name: &str,
     description: &str,
     input_schema: serde_json::Value,
@@ -634,101 +635,6 @@ fn native_orchestration_tool(
         annotations: None,
         output_schema: None,
     }
-}
-
-pub fn native_kivio_list_agents_tool() -> ChatToolDefinition {
-    native_orchestration_tool(
-        "kivio_list_agents",
-        "List available runtimes: the built-in Kivio agent and enabled, available external CLI agents. Returns {agents: [{id, name}]}; use an id as the agent when creating a conversation.",
-        serde_json::json!({ "type": "object", "properties": {} }),
-    )
-}
-
-pub fn native_kivio_list_projects_tool() -> ChatToolDefinition {
-    native_orchestration_tool(
-        "kivio_list_projects",
-        "List Kivio projects. Returns {projects: [{id, name, root_path}]}; use an id as project_id when listing or creating conversations.",
-        serde_json::json!({ "type": "object", "properties": {} }),
-    )
-}
-
-pub fn native_kivio_list_conversations_tool() -> ChatToolDefinition {
-    native_orchestration_tool(
-        "kivio_list_conversations",
-        "List recent Kivio conversations, optionally within a project. The voice brain conversation is excluded. Returns {conversations: [{id, title, project, runtime, running, updated_at}]}.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "project_id": { "type": "string", "description": "Only include conversations in this project." },
-                "limit": { "type": "integer", "default": 20, "description": "Maximum number of conversations (default 20)." }
-            }
-        }),
-    )
-}
-
-pub fn native_kivio_read_conversation_tool() -> ChatToolDefinition {
-    native_orchestration_tool(
-        "kivio_read_conversation",
-        "Read recent messages in a Kivio conversation. Returns {conversation_id, running, messages: [{role, text}]}.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "conversation_id": { "type": "string", "description": "Kivio conversation id." },
-                "limit": { "type": "integer", "default": 6, "description": "Maximum number of recent messages (default 6)." }
-            },
-            "required": ["conversation_id"]
-        }),
-    )
-}
-
-pub fn native_kivio_create_conversation_tool() -> ChatToolDefinition {
-    native_orchestration_tool(
-        "kivio_create_conversation",
-        "Create a Kivio conversation and send its first prompt. Choose the built-in Kivio runtime or an available external CLI agent using an id from kivio_list_agents. Returns {conversation_id, status, response?}: wait=false queues the reply and returns status queued; wait=true returns status completed with any response, or running after the 10-minute wait times out. This creates a separate conversation, not the voice brain.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "prompt": { "type": "string", "description": "First message to send." },
-                "title": { "type": "string", "description": "Optional conversation title." },
-                "project_id": { "type": "string", "description": "Optional project id." },
-                "agent": { "type": "string", "description": "Runtime id from kivio_list_agents; omit for the built-in Kivio agent." },
-                "provider_id": { "type": "string", "description": "Optional model provider id." },
-                "model": { "type": "string", "description": "Optional model id." },
-                "wait": { "type": "boolean", "default": false, "description": "Wait for a reply instead of returning after it is queued." }
-            },
-            "required": ["prompt"]
-        }),
-    )
-}
-
-pub fn native_kivio_send_message_tool() -> ChatToolDefinition {
-    native_orchestration_tool(
-        "kivio_send_message",
-        "Send a message to an existing Kivio conversation using its bound built-in or external CLI runtime; the voice brain cannot be targeted. Returns {conversation_id, status, response?}: wait=false queues the reply and returns status queued; wait=true returns status completed with any response, or running after the 10-minute wait times out.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "conversation_id": { "type": "string", "description": "Kivio conversation id." },
-                "text": { "type": "string", "description": "Message to send." },
-                "wait": { "type": "boolean", "default": false, "description": "Wait for a reply instead of returning after it is queued." }
-            },
-            "required": ["conversation_id", "text"]
-        }),
-    )
-}
-
-pub fn native_kivio_interrupt_tool() -> ChatToolDefinition {
-    native_orchestration_tool(
-        "kivio_interrupt",
-        "Interrupt the current reply in a built-in or external CLI conversation without deleting it. Returns {conversation_id, interrupted: true}.",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "conversation_id": { "type": "string", "description": "Kivio conversation id." }
-            },
-            "required": ["conversation_id"]
-        }),
-    )
 }
 
 fn native_html_tool(name: &str) -> ChatToolDefinition {
@@ -848,7 +754,7 @@ pub fn native_memory_modify_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__memory_modify".to_string(),
         name: "memory_modify".to_string(),
-        description: "Modify Kivio Chat memory. Use for adding, replacing, removing, or archiving durable user-approved memory. L1 is short online memory limited to 5000 bytes; L2 is long-term memory that is never auto-loaded.".to_string(),
+        description: "Modify durable user-approved Kivio Chat memory. If an L1 append or replace exceeds 5000 UTF-8 bytes, older blocks can move verbatim to L2. A new or edited block that cannot fit in L1 is saved in L2. L2 is loaded on demand.".to_string(),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
@@ -1063,7 +969,7 @@ pub fn native_knowledge_search_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__knowledge_search".to_string(),
         name: "knowledge_search".to_string(),
-        description: "Search the user's knowledge base(s) for passages relevant to a query and return them with citation markers. Use this whenever the question may be answered by the user's uploaded documents. Each returned passage is prefixed with a [n] marker and its source; when you use a passage, cite it inline as [n]. If no relevant passage is returned, say you don't have that information in the knowledge base instead of guessing. This searches only the libraries the user attached to the current conversation; if none are attached it returns nothing.".to_string(),
+        description: "Search the user's knowledge base(s) for passages relevant to a query and return them with citation markers. Use this whenever the question may be answered by the user's uploaded documents. Each passage starts with a unique [kb:…] marker. Copy that exact marker inline when citing the passage. If no relevant passage is returned, say you don't have that information in the knowledge base instead of guessing. This searches only the libraries the user attached to the current conversation; if none are attached it returns nothing.".to_string(),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
@@ -1196,95 +1102,6 @@ mod tests {
                     legacy.strip_prefix(&format!("{canonical}_")).unwrap()
                 );
                 assert_eq!(arguments["id"], "existing");
-            }
-        }
-    }
-
-    #[test]
-    fn voice_orchestration_tool_schemas_match_their_contract() {
-        use serde_json::json;
-
-        let cases = [
-            (
-                native_kivio_list_agents_tool(),
-                "kivio_list_agents",
-                json!({}),
-                json!([]),
-            ),
-            (
-                native_kivio_list_projects_tool(),
-                "kivio_list_projects",
-                json!({}),
-                json!([]),
-            ),
-            (
-                native_kivio_list_conversations_tool(),
-                "kivio_list_conversations",
-                json!({"project_id": "string", "limit": "integer"}),
-                json!([]),
-            ),
-            (
-                native_kivio_read_conversation_tool(),
-                "kivio_read_conversation",
-                json!({"conversation_id": "string", "limit": "integer"}),
-                json!(["conversation_id"]),
-            ),
-            (
-                native_kivio_create_conversation_tool(),
-                "kivio_create_conversation",
-                json!({
-                    "prompt": "string", "title": "string", "project_id": "string",
-                    "agent": "string", "provider_id": "string", "model": "string",
-                    "wait": "boolean"
-                }),
-                json!(["prompt"]),
-            ),
-            (
-                native_kivio_send_message_tool(),
-                "kivio_send_message",
-                json!({"conversation_id": "string", "text": "string", "wait": "boolean"}),
-                json!(["conversation_id", "text"]),
-            ),
-            (
-                native_kivio_interrupt_tool(),
-                "kivio_interrupt",
-                json!({"conversation_id": "string"}),
-                json!(["conversation_id"]),
-            ),
-        ];
-
-        for (tool, name, properties, required) in cases {
-            assert_eq!(tool.name, name);
-            assert_eq!(tool.id, format!("native__{name}"));
-            assert_eq!(tool.openai_tool_name(), name);
-            assert_eq!(tool.input_schema["type"], "object");
-            let actual = tool.input_schema["properties"].as_object().unwrap();
-            let expected = properties.as_object().unwrap();
-            assert_eq!(actual.len(), expected.len(), "{name}");
-            for (property, expected_type) in expected {
-                assert_eq!(
-                    &actual.get(property).unwrap()["type"],
-                    expected_type,
-                    "{name}.{property}"
-                );
-            }
-            assert_eq!(
-                tool.input_schema
-                    .get("required")
-                    .cloned()
-                    .unwrap_or(json!([])),
-                required,
-                "{name}"
-            );
-            match name {
-                "kivio_list_conversations" => {
-                    assert_eq!(actual.get("limit").unwrap()["default"], 20)
-                }
-                "kivio_read_conversation" => assert_eq!(actual.get("limit").unwrap()["default"], 6),
-                "kivio_create_conversation" | "kivio_send_message" => {
-                    assert_eq!(actual.get("wait").unwrap()["default"], false);
-                }
-                _ => {}
             }
         }
     }

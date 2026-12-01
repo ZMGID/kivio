@@ -3,7 +3,10 @@ import {
   applyLiveContextUsage,
   autoCompactPercent,
   contextBreakdown,
+  contextToneColor,
+  contextUsageTone,
   keepNewerContextMeasurement,
+  measuredContextWindowTokens,
   mergeContextMeasurement,
   mergeContextSnapshot,
   reportedContextTokens,
@@ -71,6 +74,30 @@ describe('provider-only context meter', () => {
       usedTokens: 32_000, tokenCountSource: 'provider_context_reported', contextWindowTokens: 128_000,
     })
     expect(switched.usage_ratio).toBe(0.25)
+  })
+
+  it('updates CLI occupancy during a turn and rejects a stale pre-compaction refresh', () => {
+    const previous: ConversationContextState = {
+      context_source: 'external_cli', external_agent_id: 'pi',
+      estimated_input_tokens: 190_000, token_count_source: 'cli_reported',
+      context_window_tokens: 200_000, context_window_estimated: true, measurement_seq: 4,
+    }
+    const compacted = applyLiveContextUsage(previous, {
+      usedTokens: 8_000, tokenCountSource: 'cli_reported', contextWindowTokens: 100_000, measurementSeq: 5,
+    })
+    expect(reportedContextTokens(compacted)).toBe(8_000)
+    expect(compacted.context_source).toBe('external_cli')
+    expect(compacted.usage_ratio).toBe(0.08)
+    expect(compacted.context_window_estimated).toBe(false)
+    expect(mergeContextSnapshot(compacted, previous)).toBe(compacted)
+    const unknown = applyLiveContextUsage(compacted, { usedTokens: 0, measurementSeq: 6 })
+    expect(reportedContextTokens(unknown)).toBeNull()
+    expect(unknown.context_source).toBe('external_cli')
+    expect(unknown.context_window_tokens).toBe(100_000)
+    const empty = applyLiveContextUsage(unknown, {
+      usedTokens: 0, tokenCountSource: 'cli_reported', measurementSeq: 7,
+    })
+    expect(reportedContextTokens(empty)).toBe(0)
   })
 
   it('keeps CLI reports but does not promote CLI estimates to measurements', () => {
@@ -301,4 +328,18 @@ it('sums independent estimates including attachments without inventing missing m
   expect(segments.find(s => s.id === 'conversation')?.estimatedTokens).toBe(1800)
   expect(segments.find(s => s.id === 'system_prompt')?.estimatedTokens).toBeNull()
   expect(segments.find(s => s.id === 'tools')?.percent).toBeCloseTo(300 / 1100)
+})
+
+it('maps status and usage ratios to unified semantic tones and measured windows', () => {
+  expect(contextUsageTone('normal', 0.2)).toBe('normal')
+  expect(contextUsageTone('warning', 0.2)).toBe('warning')
+  expect(contextUsageTone('stale', 0.1)).toBe('warning')
+  expect(contextUsageTone('normal', 0.72)).toBe('warning')
+  expect(contextUsageTone('normal', 0.96)).toBe('critical')
+  expect(contextToneColor('normal')).toBe('var(--accent)')
+  expect(contextToneColor('warning')).toBe('var(--warning)')
+  expect(contextToneColor('critical')).toBe('var(--danger)')
+  expect(measuredContextWindowTokens({ context_window_tokens: 128_000, context_window_estimated: true })).toBeNull()
+  expect(measuredContextWindowTokens({ context_window_tokens: 128_000, context_window_estimated: false })).toBe(128_000)
+  expect(measuredContextWindowTokens({ contextWindowTokens: 0 })).toBeNull()
 })

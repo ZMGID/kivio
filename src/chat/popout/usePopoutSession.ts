@@ -1,8 +1,12 @@
+import { createChatHistoryReader } from '../chatHistoryReader'
+import { DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
+import { mergeConversationMetadata } from '../conversationHistoryWindow'
+import { readingWindowAnchor } from '../chatReadingPosition'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { api } from '../../api/tauri'
 import { notifyError } from '../../components/appNoticeStore'
 import { withExternalModel } from '../externalModelEffort'
-import { syncChatProtocol } from '../../api/chatProtocol'
+import { knownChatConversationRevision, syncChatProtocol } from '../../api/chatProtocol'
 import { getSettingsCached, updateSettingsCached } from '../../api/settingsCache'
 import {
   agentRuntimesEqual,
@@ -13,10 +17,13 @@ import {
 import { useTauriEvent } from '../hooks/useTauriEvent'
 import { keepNewerTodoState, patchTodoState } from '../agentTodoState'
 import { keepNewerContextMeasurement } from '../contextPanel'
-import { findSubagentToolIndex, mergeSubagentProgress, messageToolCalls, userPromptEventToRecord } from '../streamApply'
+import { findSubagentToolIndex, mergeSubagentProgress, messageToolCalls, userPromptEventToRecord, isStreamTerminal } from '../streamApply'
+import { useAgentSelection } from '../hooks/useAgentSelection'
+import { useTurnModelUpdates } from '../hooks/useTurnModelUpdates'
 import { createChatExecutionOwner } from '../chatExecutionOwner'
 import { createChatStreamLifecycleOwner, type StreamLifecycleResult } from '../chatStreamLifecycleOwner'
 import { createStreamPreviewOwner } from '../streamPreviewOwner'
+import { createRunInteractionInbox } from '../runInteractionInbox'
 import {
   reset as resetStreamStore,
   setCoarse as setStreamCoarse,
@@ -28,12 +35,7 @@ import { insertTextIntoComposer } from '../composerInsert'
 import { usePopoutComposer } from './usePopoutComposer'
 import { usePopoutWorkdir } from './usePopoutWorkdir'
 import { useDetectedExternalAgents } from '../permissionModes'
-import type {
-  ChatSessionConsentPayload,
-  ChatToolConfirmPayload,
-  ChatUserPromptPayload,
-  ChatHookPayload,
-} from '../../api/tauri'
+import type { ChatHookPayload } from '../../api/tauri'
 import type { Lang } from '../../components/i18n'
 
 const EMPTY_MESSAGES: Conversation['messages'] = []
@@ -44,26 +46,29 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   const committedConversationRef = useRef(conversation)
   useLayoutEffect(() => { committedConversationRef.current = conversation }, [conversation])
   const [loadError, setLoadError] = useState('')
-  const [pendingToolConfirm, setPendingToolConfirm] = useState<ChatToolConfirmPayload | null>(null)
-  const [pendingSessionConsent, setPendingSessionConsent] = useState<ChatSessionConsentPayload | null>(null)
-  const [pendingUserPrompt, setPendingUserPrompt] = useState<ChatUserPromptPayload | null>(null)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  const [focusMessageId, setFocusMessageId] = useState<string | null>(null)
   const [hookWarning, setHookWarning] = useState<ChatHookPayload | null>(null)
-  const [toolConfirmError, setToolConfirmError] = useState('')
-  const [sessionConsentError, setSessionConsentError] = useState('')
-  const [submittingInteractionId, setSubmittingInteractionId] = useState<string | null>(null)
-  const [sessionConsentSubmitting, setSessionConsentSubmitting] = useState(false)
-  const [approvalPolicy, setApprovalPolicy] = useState('readonly_auto_sensitive_confirm')
+  const [approvalPolicy, setApprovalPolicy] = useState<string>(DEFAULT_APPROVAL_POLICY)
 
   const conversationIdRef = useRef(conversationId)
   conversationIdRef.current = conversationId
   const viewActiveRef = useRef(false)
   const incomingReadEpoch = useRef(0)
   const [executionOwner] = useState(createChatExecutionOwner)
+  useTurnModelUpdates(executionOwner, setConversation)
   const [previewOwner] = useState(createStreamPreviewOwner)
   const [streamLifecycleOwner] = useState(() => createChatStreamLifecycleOwner(executionOwner, previewOwner))
   useSyncExternalStore(executionOwner.subscribe, executionOwner.getRevision)
-  const pendingToolConfirmsRef = useRef<ChatToolConfirmPayload[]>([])
-  const pendingUserPromptsRef = useRef<ChatUserPromptPayload[]>([])
+  const [interactionInbox] = useState(() => createRunInteractionInbox({
+    confirmTool: api.chatConfirmToolCall,
+    respondConsent: api.chatRespondSessionConsent,
+  }))
+  const interactionSnapshot = useSyncExternalStore(interactionInbox.subscribe, interactionInbox.getSnapshot)
+  const cancellingInteractions = executionOwner.isCancellationRequested(conversationId)
+  const pendingToolConfirm = cancellingInteractions ? null : interactionSnapshot.toolConfirm
+  const pendingSessionConsent = cancellingInteractions ? null : interactionSnapshot.sessionConsent
+  const pendingUserPrompt = cancellingInteractions ? null : interactionSnapshot.userPrompt
   const streamCoarse = useStreamCoarse()
   const acceptPersistedConversation = useCallback((next: Conversation) => {
     setConversation((current) => current?.id === next.id && current.revision > next.revision
@@ -71,14 +76,38 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
       : keepNewerContextMeasurement(keepNewerTodoState(next, current), current))
   }, [])
 
+  const readDisplayWindow = useCallback((id: string) => chatApi.getConversationWindow(
+    id, readingWindowAnchor(id, previewOwner.summary(id)?.messageId),
+  ), [previewOwner])
+  const historyReader = useMemo(() => createChatHistoryReader({
+    currentConversation: () => committedConversationRef.current,
+    currentConversationId: () => conversationIdRef.current,
+    knownConversationRevision: knownChatConversationRevision,
+    captureView: () => {
+      const epoch = incomingReadEpoch.current
+      return () => viewActiveRef.current && incomingReadEpoch.current === epoch
+    },
+    readWindow: chatApi.getConversationWindow,
+    readHistoryPage: chatApi.getConversationPage,
+    showHistoryPage: acceptPersistedConversation,
+    showHistoryTarget: (next, messageId) => {
+      acceptPersistedConversation(next)
+      setFocusMessageId(messageId)
+    },
+    reportHistoryError: (_, error) => setHistoryError(error),
+    reportConversationChanged: () => setHistoryError('对话仍在更新，请重试。'),
+  }), [acceptPersistedConversation])
   useEffect(() => {
     incomingReadEpoch.current += 1
     viewActiveRef.current = true
     previewOwner.attach()
     previewOwner.activate(conversationId)
+    interactionInbox.activate(conversationId)
     let cancelled = false
     setLoadError('')
-    void chatApi.getConversation(conversationId).then((conv) => {
+    setHistoryError(null)
+    setFocusMessageId(null)
+    void readDisplayWindow(conversationId).then((conv) => {
       if (cancelled) return
       acceptPersistedConversation(conv)
       void syncChatProtocol(conversationId).catch(() => {})
@@ -96,10 +125,11 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
       incomingReadEpoch.current += 1
       viewActiveRef.current = false
       executionOwner.observe({ kind: 'drop', conversationId })
+      interactionInbox.observe({ kind: 'drop', conversationId })
       previewOwner.dispose()
       resetStreamStore()
     }
-  }, [acceptPersistedConversation, conversationId, executionOwner, previewOwner])
+  }, [acceptPersistedConversation, conversationId, executionOwner, interactionInbox, previewOwner, readDisplayWindow])
 
   // The preview is replaced only after React commits the authoritative twin.
   useEffect(() => {
@@ -110,7 +140,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     const id = ready.terminal.conversationId
     void streamLifecycleOwner.settleExternalTerminal(
       ready.permit,
-      () => chatApi.getConversation(id),
+      () => readDisplayWindow(id),
       (outcome) => {
         if (conversationIdRef.current !== id) return
         if (outcome.kind === 'failed') {
@@ -127,22 +157,26 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
         }
       },
     )
-  }, [acceptPersistedConversation, previewOwner, streamLifecycleOwner])
+  }, [acceptPersistedConversation, previewOwner, readDisplayWindow, streamLifecycleOwner])
 
   useTauriEvent(api.onChatStream, (payload) => {
     if (payload.conversationId !== conversationIdRef.current) return
     const result = streamLifecycleOwner.receive(payload)
+    if (isStreamTerminal(payload)) {
+      interactionInbox.observe({ kind: 'runTerminal', conversationId: payload.conversationId, runId: payload.runId })
+    }
     if (result.kind === 'started') {
       setHookWarning(null)
-      setPendingSessionConsent(null)
-      pendingToolConfirmsRef.current = []
-      pendingUserPromptsRef.current = []
-      setPendingToolConfirm(null)
+      interactionInbox.observe({ kind: 'runStarted', conversationId: payload.conversationId, runId: payload.runId })
+      if (payload.snapshotPendingInteractions) {
+        interactionInbox.reconcileRun(payload.conversationId, payload.runId, payload.snapshotPendingInteractions)
+      }
     } else if (result.kind === 'ready') {
       previewOwner.freeze(payload.conversationId)
       settleExternalRun(result)
     }
-  }, [previewOwner, settleExternalRun, streamLifecycleOwner])
+  }, [interactionInbox, previewOwner, settleExternalRun, streamLifecycleOwner])
+
 
   useTauriEvent(api.onChatTool, (payload) => {
     if (payload.conversationId !== conversationIdRef.current
@@ -183,43 +217,32 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     })
   }, [executionOwner, previewOwner])
   useTauriEvent(api.onChatToolConfirm, (payload) => {
-    if (payload.conversationId !== conversationIdRef.current) return
-    const queue = pendingToolConfirmsRef.current
-    if (!queue.some((item) => item.interactionId === payload.interactionId)) queue.push(payload)
-    setPendingToolConfirm(queue[0] ?? null)
-    setToolConfirmError('')
-  }, [])
+    if (payload.conversationId !== conversationIdRef.current
+      || !executionOwner.observe({ kind: 'runEvent', conversationId: payload.conversationId, runId: payload.runId })) return
+    interactionInbox.observe({ kind: 'toolRequested', payload })
+  }, [executionOwner, interactionInbox])
 
   useTauriEvent(api.onChatToolConfirmWithdraw, (payload) => {
     if (payload.conversationId !== conversationIdRef.current) return
-    const rest = pendingToolConfirmsRef.current.filter((item) => item.interactionId !== payload.interactionId)
-    pendingToolConfirmsRef.current = rest
-    setPendingToolConfirm((current) => (
-      current?.interactionId === payload.interactionId ? rest[0] ?? null : current
-    ))
-  }, [])
+    interactionInbox.observe({ kind: 'toolWithdrawn', ...payload })
+  }, [interactionInbox])
 
   useTauriEvent(api.onChatSessionConsent, (payload) => {
-    if (payload.conversationId !== conversationIdRef.current) return
-    setPendingSessionConsent(payload)
-    setSessionConsentError('')
-  }, [])
+    if (payload.conversationId !== conversationIdRef.current
+      || !executionOwner.observe({ kind: 'runEvent', conversationId: payload.conversationId, runId: payload.runId })) return
+    interactionInbox.observe({ kind: 'consentRequested', payload })
+  }, [executionOwner, interactionInbox])
 
   useTauriEvent(api.onChatUserPrompt, (payload) => {
-    if (payload.conversationId !== conversationIdRef.current) return
-    const queue = pendingUserPromptsRef.current
-    if (!queue.some((item) => item.interactionId === payload.interactionId)) queue.push(payload)
-    setPendingUserPrompt(queue[0] ?? null)
-  }, [])
+    if (payload.conversationId !== conversationIdRef.current
+      || !executionOwner.observe({ kind: 'runEvent', conversationId: payload.conversationId, runId: payload.runId })) return
+    interactionInbox.observe({ kind: 'userPromptRequested', payload })
+  }, [executionOwner, interactionInbox])
 
   useTauriEvent(api.onChatUserPromptResolved, (payload) => {
     if (payload.conversationId !== conversationIdRef.current) return
-    const rest = pendingUserPromptsRef.current.filter((item) => (
-      item.runId !== payload.runId || item.interactionId !== payload.interactionId
-    ))
-    pendingUserPromptsRef.current = rest
-    setPendingUserPrompt(rest[0] ?? null)
-  }, [])
+    interactionInbox.observe({ kind: 'userAnswered', ...payload })
+  }, [interactionInbox])
 
   useTauriEvent(api.onChatHook, (payload) => {
     if (payload.conversationId !== conversationIdRef.current) return
@@ -268,18 +291,18 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
 
   useTauriEvent(api.onChatTitle, ({ conversationId: id }) => {
     if (id !== conversationIdRef.current) return
-    void chatApi.getConversation(id).then((updated) => {
+    void readDisplayWindow(id).then((updated) => {
       if (id === conversationIdRef.current && viewActiveRef.current) acceptPersistedConversation(updated)
     }).catch((error) => console.error('Failed to refresh generated title:', error))
-  }, [acceptPersistedConversation])
+  }, [acceptPersistedConversation, readDisplayWindow])
 
   const refreshAgentMessages = useCallback((id: string) => {
     if (id !== conversationIdRef.current) return
     const epoch = incomingReadEpoch.current
-    void chatApi.getConversation(id).then(updated => {
+    void readDisplayWindow(id).then(updated => {
       if (epoch === incomingReadEpoch.current && id === conversationIdRef.current && viewActiveRef.current) acceptPersistedConversation(updated)
     }).catch(error => console.error('Failed to refresh agent messages:', error))
-  }, [acceptPersistedConversation])
+  }, [acceptPersistedConversation, readDisplayWindow])
   useTauriEvent(api.onChatSubagentIrc, message => {
     if (!message.observation) refreshAgentMessages(message.conversationId)
   }, [refreshAgentMessages])
@@ -288,13 +311,14 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   const settlementPorts = useMemo<Parameters<typeof executionOwner.finish>[2]>(() => ({
     completeWithConversation: (id, persisted) => {
       if (conversationIdRef.current !== id) return
+      interactionInbox.observe({ kind: 'drop', conversationId: id })
       acceptPersistedConversation(persisted)
       previewOwner.complete(id, { kind: 'persisted', committedMessages: committedConversationRef.current?.messages ?? EMPTY_MESSAGES })
     },
     completeTerminal: async (terminal) => {
       const id = terminal.conversationId
       try {
-        const persisted = await chatApi.getConversation(id)
+        const persisted = await readDisplayWindow(id)
         if (conversationIdRef.current !== id) return
         acceptPersistedConversation(persisted)
         if (terminal.reason === 'error') {
@@ -313,7 +337,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     },
     abandonPreview: (id) => previewOwner.complete(id, { kind: 'error' }),
     settleQueue: () => {},
-  }), [acceptPersistedConversation, previewOwner])
+  }), [acceptPersistedConversation, interactionInbox, previewOwner, readDisplayWindow])
 
   const handleSend = useCallback(async (
     content: string,
@@ -380,63 +404,36 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     if (result.kind !== 'ignored' && result.kind !== 'superseded') setStreamCoarse({ cancelling: false })
   }, [conversationId, executionOwner, streamLifecycleOwner])
 
-  const resolveToolConfirm = useCallback(async (
+  const resolveToolConfirm = useCallback((
     approved: boolean,
     always = false,
     permissionMode: string | null = null,
-  ) => {
-    const prompt = pendingToolConfirm
-    if (!prompt || pendingToolConfirmsRef.current[0]?.interactionId !== prompt.interactionId
-      || submittingInteractionId === prompt.interactionId) return
-    setSubmittingInteractionId(prompt.interactionId)
-    setToolConfirmError('')
-    try {
-      await api.chatConfirmToolCall(prompt.interactionId, approved, always, permissionMode)
-      const rest = pendingToolConfirmsRef.current.filter((item) => item.interactionId !== prompt.interactionId)
-      pendingToolConfirmsRef.current = rest
-      setPendingToolConfirm(rest[0] ?? null)
-    } catch (error) {
-      if (pendingToolConfirmsRef.current[0]?.interactionId === prompt.interactionId) {
-        setToolConfirmError(typeof error === 'string' ? error : error instanceof Error ? error.message : '提交审批失败')
-      }
-    } finally {
-      setSubmittingInteractionId((current) => current === prompt.interactionId ? null : current)
-    }
-  }, [pendingToolConfirm, submittingInteractionId])
+  ) => pendingToolConfirm
+    ? interactionInbox.respondTool({ interactionId: pendingToolConfirm.interactionId, approved, always, permissionMode })
+    : Promise.resolve(false), [interactionInbox, pendingToolConfirm])
 
-  const resolveSessionConsent = useCallback(async (granted: boolean) => {
-    const prompt = pendingSessionConsent
-    if (!prompt) return
-    setSessionConsentSubmitting(true)
-    try {
-      await api.chatRespondSessionConsent(prompt.conversationId, granted)
-      setPendingSessionConsent(null)
-    } catch (error) {
-      setSessionConsentError(typeof error === 'string' ? error : (error as Error).message || '提交会话授权失败')
-    } finally {
-      setSessionConsentSubmitting(false)
-    }
-  }, [pendingSessionConsent])
+  const resolveSessionConsent = useCallback((granted: boolean) => interactionInbox.respondConsent(granted), [interactionInbox])
 
-  const handleModelChange = useCallback(async (providerId: string, model: string) => {
+  const { pending: savingSelection, save: saveSelection } = useAgentSelection(conversationId)
+  const acceptSelection = useCallback((updated: Conversation) => {
+    setConversation(current => current?.id === updated.id && current.revision <= updated.revision
+      ? mergeConversationMetadata(current, updated) : current)
+  }, [])
+  const handleModelChange = useCallback((providerId: string, model: string) => saveSelection(conversationId, async () => {
     const next = await chatApi.updateConversation(conversationId, { providerId, model })
-    acceptPersistedConversation(next)
-  }, [acceptPersistedConversation, conversationId])
+    acceptSelection(next)
+  }).catch(err => notifyError(String(err))), [acceptSelection, conversationId, saveSelection])
 
   const handleThinkingLevelChange = useCallback(async (level: ThinkingLevel | null) => {
     const next = await chatApi.updateConversation(conversationId, { thinkingLevel: level })
     acceptPersistedConversation(next)
   }, [acceptPersistedConversation, conversationId])
 
-  const handleRuntimeChange = useCallback(async (runtime: AgentRuntimeConfig) => {
+  const handleRuntimeChange = useCallback((runtime: AgentRuntimeConfig) => saveSelection(conversationId, async () => {
     if (conversation && agentRuntimesEqual(normalizeAgentRuntime(conversation), runtime)) return
-    const goal = conversation?.goal_state ?? conversation?.goalState
-    if (goal && !['completed', 'cancelled', 'paused'].includes(goal.status)) {
-      acceptPersistedConversation(await chatApi.pauseGoal(conversationId))
-    }
     const next = await chatApi.setAgentRuntime(conversationId, runtime)
-    acceptPersistedConversation(next)
-  }, [acceptPersistedConversation, conversation, conversationId])
+    acceptSelection(next)
+  }).catch(err => notifyError(String(err))), [acceptSelection, conversation, conversationId, saveSelection])
 
   const handleExternalModelChange = useCallback(async (model: string, reasoning?: string | null, serviceTier?: string | null) => {
     const current = normalizeAgentRuntime(conversation)
@@ -506,7 +503,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     conversation?.worktree?.path,
   )
 
-  const inputBarProps = usePopoutComposer({
+  const { contextCompressing, projectName, ...inputBarProps } = usePopoutComposer({
     conversation,
     setConversation,
     conversationId,
@@ -521,13 +518,30 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     onCancel: handleCancel,
     cancelVisible: streamCoarse.streaming,
     cancelling: streamCoarse.cancelling,
-    disabled: streamCoarse.streaming || executionOwner.snapshot(conversationId).inFlight,
-    workdir,
+    disabled: savingSelection || streamCoarse.streaming || executionOwner.snapshot(conversationId).inFlight,
   })
 
   const messageListProps: MessageListProps = {
     conversationId,
+    externalAgentId: runtime.kind === 'external' ? runtime.externalAgentId ?? undefined : undefined,
+    compactionInProgress: contextCompressing,
+    contextState: conversation?.context_state ?? conversation?.contextState,
+    agentHandoffs: conversation?.agent_handoffs,
+    externalHistory: conversation?.external_history,
+    forkOrigin: conversation?.forked_from ?? conversation?.forkedFrom,
+    onOpenConversation: id => { void chatApi.openConversationPopout(id).catch(error => notifyError(String(error))) },
     messages: displayMessages,
+    historyStart: conversation?.history_start,
+    historyGap: conversation?.history_gap,
+    historyDirectory: conversation?.history_directory,
+    historyTurnCount: conversation?.history_turn_count,
+    historyRevision: conversation?.revision,
+    historyArtifacts: conversation?.history_artifacts,
+    onLoadHistory: historyReader.loadHistoryPage,
+    onFocusHistoryMessage: historyReader.focusHistoryMessage,
+    historyLoadError: historyError,
+    focusMessageId,
+    onFocusMessageHandled: () => setFocusMessageId(null),
     lang,
     sessionProviderId: conversation?.provider_id,
     sessionModel: conversation?.model,
@@ -543,25 +557,22 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     approvalPolicy,
     workdir,
     inputBarProps,
+    projectName,
     messageListProps,
     streamError: streamCoarse.streamError,
     pendingToolConfirm,
     pendingSessionConsent,
     pendingUserPrompt,
     pendingUserPromptRecord,
-    toolConfirmError,
-    sessionConsentError,
-    toolConfirmSubmitting: pendingToolConfirm !== null && submittingInteractionId === pendingToolConfirm.interactionId,
-    sessionConsentSubmitting,
+    userPromptDraft: interactionSnapshot.userPromptDraft,
+    toolConfirmError: interactionSnapshot.toolConfirmError,
+    sessionConsentError: interactionSnapshot.sessionConsentError,
+    toolConfirmSubmitting: interactionSnapshot.toolConfirmSubmitting,
+    sessionConsentSubmitting: interactionSnapshot.sessionConsentSubmitting,
     resolveToolConfirm,
     resolveSessionConsent,
     dismissUserPrompt: () => {
-      const current = pendingUserPrompt
-      const rest = pendingUserPromptsRef.current.filter((item) => (
-        current ? item.interactionId !== current.interactionId : true
-      ))
-      pendingUserPromptsRef.current = rest
-      setPendingUserPrompt(rest[0] ?? null)
+      if (pendingUserPrompt) interactionInbox.observe({ kind: 'userAnswered', ...pendingUserPrompt })
     },
     hookWarning,
     dismissHookWarning: () => setHookWarning(null),

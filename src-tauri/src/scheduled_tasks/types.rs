@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ScheduleRule {
+    Webhook,
     /// Fire once at a unix timestamp (seconds).
     Once {
         at: i64,
@@ -47,13 +48,14 @@ pub enum ScheduleRule {
 /// Where a task's prompts go, as requested by the editor. A saved task always
 /// stores one concrete conversation: `NewConversation` is resolved at save
 /// time by creating that conversation (named after the task) and binding it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TaskTarget {
-    /// Create the conversation now. An explicit provider+model pins the
-    /// built-in agent runtime; otherwise the user's default runtime/model applies.
+    /// With no explicit runtime, a provider/model pair selects the built-in agent.
     #[serde(rename_all = "camelCase")]
     NewConversation {
+        #[serde(default)]
+        agent_runtime: Option<crate::chat::types::AgentRuntimeConfig>,
         #[serde(default)]
         provider_id: Option<String>,
         #[serde(default)]
@@ -134,6 +136,7 @@ pub struct ScheduledTaskInput {
 pub enum RunTrigger {
     Schedule,
     Manual,
+    Webhook,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,7 +149,7 @@ pub enum RunStatus {
     Failed,
     /// Not sent (missed, duplicate queue, or cancelled before sending).
     Skipped,
-    /// The app exited before the run finished.
+    /// The app exited or the reply was interrupted after delivery.
     Interrupted,
 }
 

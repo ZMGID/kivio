@@ -17,6 +17,7 @@ use crate::chat::{
             EventDelivery,
         },
         history::RuntimeMessage,
+        host::ToolDispatchCheckpoint,
         AgentHost, AgentHostFuture, ToolExecutorFuture,
     },
     agent_presentation,
@@ -50,6 +51,20 @@ impl DesktopHost {
             closed: false,
         }
     }
+
+    fn write_draft(&self, draft: ToolDispatchCheckpoint<'_>) -> Result<(), String> {
+        let (tools, blocks) =
+            agent_presentation::project_snapshot(draft.tool_records, draft.segments, Some("run"));
+        if let Some(snapshot) = build_partial_assistant_snapshot(
+            draft.message_id,
+            &tools,
+            &blocks,
+            draft.completed_messages,
+        ) {
+            crate::chat::draft_journal::append_draft_at_path(&self.journal, &snapshot)?;
+        }
+        Ok(())
+    }
 }
 impl AgentEventSink for DesktopHost {
     fn on_event(&self, event: &AgentEvent<'_>) -> EventDelivery {
@@ -79,21 +94,30 @@ impl AgentEventSink for DesktopHost {
 impl AgentHost for DesktopHost {
     fn persist_partial_assistant<'a>(
         &'a self,
-        _: &'a str,
+        conversation_id: &'a str,
         message_id: &'a str,
         tools: &'a [AgentToolCall],
         blocks: &'a [ContentBlock],
         history: &'a [RuntimeMessage],
-        _history: &'a kivio_agent_sdk::agent::SessionHistory,
+        session_history: &'a kivio_agent_sdk::agent::SessionHistory,
     ) -> AgentHostFuture<'a, ()> {
         Box::pin(async move {
-            let (tools, blocks) = agent_presentation::project_snapshot(tools, blocks, Some("run"));
-            if let Some(draft) =
-                build_partial_assistant_snapshot(message_id, &tools, &blocks, history)
-            {
-                crate::chat::draft_journal::append_draft_at_path(&self.journal, &draft).unwrap();
-            }
+            let _ = self.write_draft(ToolDispatchCheckpoint {
+                conversation_id,
+                message_id,
+                tool_records: tools,
+                segments: blocks,
+                completed_messages: history,
+                history: session_history,
+            });
         })
+    }
+
+    fn checkpoint_tool_dispatch<'a>(
+        &'a self,
+        draft: ToolDispatchCheckpoint<'a>,
+    ) -> AgentHostFuture<'a, Result<(), String>> {
+        Box::pin(async move { self.write_draft(draft) })
     }
 }
 
@@ -163,6 +187,65 @@ fn identity(generation: u64) -> AgentRunIdentity<'static> {
         message_id: "message",
         generation,
     }
+}
+
+#[tokio::test]
+async fn sdk04_failed_task_checkpoint_does_not_dispatch_or_leave_a_pending_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockModelServer::start(vec![MockResponse::Sse(vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"task-1","function":{
+            "name":"task","arguments":json!({
+                "context":"review","tasks":[{"name":"Scout","task":"read sources","solutionSpace":"read only"}]
+            }).to_string()
+        }}]}}]}).to_string(),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+        "[DONE]".into(),
+    ])]);
+    let state = test_app_state();
+    let mut config = test_run_config(&state, &server.base_url);
+    config.tools = vec![crate::chat::sub_agent::task::tool_definition(
+        &[],
+        &crate::settings::Settings::default(),
+    )];
+    config.generation = state.chat_runtime().begin_generation("conversation");
+    let control = Arc::new(ChatRunControl::new(
+        state.chat_runtime(),
+        "conversation",
+        config.generation,
+    ));
+    let handle = AgentRunHandle::new(identity(config.generation), control);
+    let host = Arc::new(DesktopHost::new(
+        dir.path().join("missing").join("draft.jsonl"),
+    ));
+    let executor = Arc::new(CountingExecutor::default());
+    let result = run_session(
+        Box::new(config.into_application()),
+        host.clone(),
+        executor.clone(),
+        host.as_ref(),
+        handle,
+    )
+    .await;
+
+    let Err(crate::chat::session_policy::ApplicationRunError::Failed { cause, partial }) = result
+    else {
+        panic!("a failed checkpoint must report a host error");
+    };
+    assert!(matches!(
+        cause,
+        kivio_agent_sdk::agent::AgentFailure::Host {
+            operation: "checkpoint_tool_dispatch",
+            ..
+        }
+    ));
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(server.captured_bodies().len(), 1);
+    assert!(!host.journal.exists());
+    assert_eq!(
+        partial.tool_records[0].status,
+        agent::content::AgentToolStatus::Error,
+    );
+    partial.history.snapshot().unwrap();
 }
 
 #[tokio::test]

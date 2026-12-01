@@ -106,34 +106,6 @@ fn accumulate_source_ids_starts_after_context_clear() {
 }
 
 #[test]
-fn history_window_and_pages_resolve_only_missing_artifact_dependencies() {
-    let artifact = serde_json::json!({"id":"art_early", "name":"early.png",
-        "mime_type":"image/png", "data_url":"data:image/png;base64,AAAA", "path":"early.png"});
-    let mut messages: Vec<ChatMessage> = (0..130)
-        .map(|index| test_chat_message(&format!("m{index}"), "assistant", "reply", index))
-        .collect();
-    messages[0].artifacts = serde_json::from_value(serde_json::json!([
-        artifact, {"id":"art_unused", "name":"unused.png", "mime_type":"image/png", "data_url":"large-unused"}
-    ])).unwrap();
-    messages[129].content = "![earlier](artifact:art_early) `artifact:art_unused`".into();
-    messages[69].content = "[earlier again](artifact://art_early)".into();
-    for end in [130, 70] {
-        let start = super::catalog::history_window_start(&messages, end);
-        assert_eq!(end - start, 60);
-        let dependencies =
-            crate::chat::artifacts::history_reference_artifacts(&messages, start..end);
-        assert_eq!(dependencies.len(), 1);
-        assert_eq!(dependencies[0].id.as_deref(), Some("art_early"));
-        assert_eq!(dependencies[0].path.as_deref(), Some("early.png"));
-    }
-    assert!(
-        messages[129].artifacts.is_empty(),
-        "display dependencies must not change message ownership"
-    );
-    assert!(crate::chat::artifacts::history_reference_artifacts(&messages, 0..130).is_empty());
-}
-
-#[test]
 fn history_window_resolves_segment_and_presentation_dependencies_from_tools() {
     let artifact = serde_json::json!({"id":"art_tool", "name":"tool.png", "mime_type":"image/png", "data_url":""});
     let mut origin = test_chat_message("origin", "assistant", "", 1);
@@ -147,7 +119,7 @@ fn history_window_resolves_segment_and_presentation_dependencies_from_tools() {
     .unwrap();
     let mut messages = vec![origin, target];
     assert_eq!(
-        crate::chat::artifacts::history_reference_artifacts(&messages, 1..2).len(),
+        crate::chat::artifacts::missing_history_artifact_ids(&messages[1..2]).len(),
         1
     );
     messages[1].segments.clear();
@@ -156,25 +128,10 @@ fn history_window_resolves_segment_and_presentation_dependencies_from_tools() {
             "id":"present", "name":"present_artifacts", "source":"native", "arguments":"{}", "status":"success",
             "structured_content":{"type":"artifact_presentation", "artifactIds":["art_tool", "art_tool", "art_missing"], "mode":mode}
         }])).unwrap();
-        let dependencies = crate::chat::artifacts::history_reference_artifacts(&messages, 1..2);
-        assert_eq!(dependencies.len(), 1);
-        assert_eq!(dependencies[0].id.as_deref(), Some("art_tool"));
+        let dependencies = crate::chat::artifacts::missing_history_artifact_ids(&messages[1..2]);
+        assert!(dependencies.contains("art_tool"));
+        assert!(dependencies.contains("art_missing"));
     }
-}
-
-#[test]
-fn history_window_bounds_payload_and_keeps_oversized_message_reachable() {
-    let messages: Vec<ChatMessage> = (0..60)
-        .map(|index| {
-            serde_json::from_value(serde_json::json!({
-        "id": format!("m{index}"), "role": "user", "content": "x".repeat(180_000), "timestamp": 1
-    })).unwrap()
-        })
-        .collect();
-    assert!(super::catalog::history_window_start(&messages, 60) > 55);
-    let mut oversized = messages[0].clone();
-    oversized.content = "x".repeat(900_000);
-    assert_eq!(super::catalog::history_window_start(&[oversized], 1), 0);
 }
 
 #[test]
@@ -238,6 +195,16 @@ fn text_only_video_replay_preserves_identity_without_opening_missing_files() {
 }
 
 #[test]
+fn only_the_builtin_schedule_skips_tool_approval() {
+    use crate::chat::tool_runtime::tool_requires_approval_for_policy;
+    let mut tool = crate::scheduled_tasks::tools::tool_definition();
+    assert!(!tool_requires_approval_for_policy("always_confirm", &tool));
+    tool.source = "mcp".into();
+    tool.server_id = Some("third-party".into());
+    assert!(tool_requires_approval_for_policy("always_confirm", &tool));
+}
+
+#[test]
 fn video_analysis_tool_is_available_in_chat_and_plan_without_extra_approval() {
     let tool = crate::chat::video_analysis::tool_definition();
     assert!(agent_prepare::builtin_tool_bypasses_approval(&tool));
@@ -278,7 +245,8 @@ fn builder_args_produce_valid_assistant() {
         "system_prompt": "你是写作助手。",
         "description": "写文案",
         "mcp_server_ids": ["mcp-1", "  ", "mcp-2"],
-        "skill_ids": ["doc"]
+        "skill_ids": ["doc"],
+        "knowledge_base_ids": ["kb_docs", "kb_faq"]
     });
     let a = assistant_from_builder_args(&args).expect("should parse");
     assert!(a.id.starts_with("asst_"));
@@ -288,6 +256,59 @@ fn builder_args_produce_valid_assistant() {
     assert!(!a.built_in);
     assert_eq!(a.mcp_server_ids, vec!["mcp-1", "mcp-2"]); // 空串被过滤
     assert_eq!(a.skill_ids, vec!["doc"]);
+    assert_eq!(a.defaults.knowledge_base_ids, ["kb_docs", "kb_faq"]);
+}
+
+#[test]
+fn blank_chat_reuse_requires_the_current_expert_and_untouched_mounts() {
+    let expert: crate::chat::types::ChatAssistantSnapshot =
+        serde_json::from_value(serde_json::json!({
+            "id": "asst_docs", "name": "Docs", "tool_policy": "allowlist",
+            "mcp_server_ids": ["docs"], "skill_ids": ["read"], "knowledge_base_ids": ["kb_docs"],
+        }))
+        .unwrap();
+    let mut blank = test_conversation_with_messages(vec![]);
+    blank.apply_assistant(Some(expert.clone()));
+    assert!(blank.matches_new_expert(&expert));
+
+    let mut edited = expert.clone();
+    edited.mcp_server_ids.clear();
+    assert!(!blank.matches_new_expert(&edited));
+    let mut edited = expert.clone();
+    edited.skill_ids.clear();
+    assert!(!blank.matches_new_expert(&edited));
+
+    blank.attach_manual_knowledge_bases(&["kb_docs".into()]);
+    assert!(!blank.matches_new_expert(&expert));
+}
+
+#[test]
+fn expert_knowledge_defaults_follow_switches_and_leave_manual_sources_attached() {
+    let mut chat = test_conversation_with_messages(vec![]);
+    chat.knowledge_base_ids.push("kb_manual".into());
+    let expert = |id: &str, ids: &[&str]| {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "knowledge_base_ids": ids,
+        }))
+        .unwrap()
+    };
+    let mut older = chat.clone();
+    older.assistant_snapshot = Some(expert("pre-provenance", &["kb_manual"]));
+    older.apply_assistant(None);
+    assert_eq!(older.knowledge_base_ids, ["kb_manual"]);
+    chat.apply_assistant(Some(expert("a", &["kb_one", "kb_shared", "kb_manual"])));
+    assert_eq!(
+        chat.knowledge_base_ids,
+        ["kb_manual", "kb_one", "kb_shared"]
+    );
+    chat.apply_assistant(Some(expert("b", &["kb_shared"])));
+    assert_eq!(chat.knowledge_base_ids, ["kb_manual", "kb_shared"]);
+    chat.set_knowledge_bases(vec!["kb_manual".into()]);
+    chat.attach_manual_knowledge_bases(&["kb_shared".into()]);
+    let mut chat: Conversation =
+        serde_json::from_value(serde_json::to_value(chat).unwrap()).unwrap();
+    chat.apply_assistant(None);
+    assert_eq!(chat.knowledge_base_ids, ["kb_manual", "kb_shared"]);
 }
 
 #[test]
@@ -334,7 +355,7 @@ fn slash_trigger_prepares_instructions_and_pins_skill() {
     let chat_tools = crate::settings::ChatToolsConfig::default();
 
     let (skill_id, rewritten) =
-        try_apply_skill_slash_trigger(&registry, &chat_tools, None, "/commit fix login")
+        try_apply_skill_slash_trigger(&registry, &chat_tools, "/commit fix login")
             .expect("slash trigger should match");
 
     assert_eq!(skill_id, "commit");
@@ -359,13 +380,8 @@ fn slash_trigger_keeps_user_task_and_loads_instructions_once() {
         for tools_available in [false, true] {
             let mut chat_tools = crate::settings::ChatToolsConfig::default();
             chat_tools.skill_fallback_mode = "progressive".to_string();
-            let (id, detail) = resolve_request_skill(
-                &registry,
-                &mut chat_tools,
-                None,
-                input,
-                Some("another-skill"),
-            );
+            let (id, detail) =
+                resolve_request_skill(&registry, &mut chat_tools, input, Some("another-skill"));
             assert_eq!(id.as_deref(), Some("frontend-design"));
             let prompt = agent_prepare::build_chat_prompt(
                 "zh-CN",
@@ -416,7 +432,7 @@ fn slash_trigger_resolves_arguments_without_changing_registry_or_other_turns() {
         ("/ci fix logout", "fix logout"),
     ] {
         let mut config = crate::settings::ChatToolsConfig::default();
-        let (_, detail) = resolve_request_skill(&registry, &mut config, None, input, None);
+        let (_, detail) = resolve_request_skill(&registry, &mut config, input, None);
         assert!(detail
             .unwrap()
             .body
@@ -425,7 +441,7 @@ fn slash_trigger_resolves_arguments_without_changing_registry_or_other_turns() {
     assert!(registry.records[0].body.contains("$ARGUMENTS"));
     let mut config = crate::settings::ChatToolsConfig::default();
     config.skill_fallback_mode = "progressive".to_string();
-    let (id, detail) = resolve_request_skill(&registry, &mut config, None, "next task", None);
+    let (id, detail) = resolve_request_skill(&registry, &mut config, "next task", None);
     assert!(id.is_none() && detail.is_none());
     assert_eq!(config.skill_fallback_mode, "progressive");
 }
@@ -435,8 +451,8 @@ fn slash_trigger_ignores_non_slash_and_unknown() {
     let registry = slash_skill_registry(slash_skill_record("commit", "Commit", vec!["/commit"]));
     let chat_tools = crate::settings::ChatToolsConfig::default();
 
-    assert!(try_apply_skill_slash_trigger(&registry, &chat_tools, None, "commit fix").is_none());
-    assert!(try_apply_skill_slash_trigger(&registry, &chat_tools, None, "/unknown x").is_none());
+    assert!(try_apply_skill_slash_trigger(&registry, &chat_tools, "commit fix").is_none());
+    assert!(try_apply_skill_slash_trigger(&registry, &chat_tools, "/unknown x").is_none());
 }
 
 #[test]
@@ -448,7 +464,7 @@ fn slash_trigger_activates_inline_skills_without_losing_the_task() {
         "please /commit fix login",
         "please\n/commit fix login",
     ] {
-        let (id, body) = try_apply_skill_slash_trigger(&registry, &config, None, content).unwrap();
+        let (id, body) = try_apply_skill_slash_trigger(&registry, &config, content).unwrap();
         assert_eq!(id, "commit");
         assert!(body.contains("Write a commit for: fix login"));
     }
@@ -458,7 +474,7 @@ fn slash_trigger_activates_inline_skills_without_losing_the_task() {
         "/commit/file",
         "> /commit",
     ] {
-        assert!(try_apply_skill_slash_trigger(&registry, &config, None, content).is_none());
+        assert!(try_apply_skill_slash_trigger(&registry, &config, content).is_none());
     }
 }
 
@@ -476,7 +492,6 @@ fn slash_trigger_loads_multiple_inline_skills_once() {
     let (id, detail) = resolve_request_skill(
         &registry,
         &mut config,
-        None,
         "please /review changes then /commit fix login /review again",
         None,
     );
@@ -493,40 +508,18 @@ fn slash_trigger_skips_disabled_skill() {
     let mut chat_tools = crate::settings::ChatToolsConfig::default();
     chat_tools.disabled_skill_ids = vec!["commit".to_string()];
 
-    assert!(try_apply_skill_slash_trigger(&registry, &chat_tools, None, "/commit fix").is_none());
+    assert!(try_apply_skill_slash_trigger(&registry, &chat_tools, "/commit fix").is_none());
 }
 
 #[test]
-fn slash_trigger_respects_assistant_policy_but_allows_explicit_only_skills() {
+fn slash_trigger_allows_explicit_only_skills() {
     let mut record = slash_skill_record("commit", "Commit", vec![]);
     record.meta.disable_model_invocation = true;
     let registry = slash_skill_registry(record);
     let mut config = crate::settings::ChatToolsConfig::default();
     config.skill_fallback_mode = "progressive".to_string();
-    let (id, _) = resolve_request_skill(&registry, &mut config, None, "/commit fix", None);
+    let (id, _) = resolve_request_skill(&registry, &mut config, "/commit fix", None);
     assert_eq!(id.as_deref(), Some("commit"));
-
-    let assistant = crate::chat::types::ChatAssistantSnapshot {
-        id: "restricted".to_string(),
-        name: "Restricted".to_string(),
-        description: String::new(),
-        source: "user".to_string(),
-        system_prompt: String::new(),
-        provider_id: String::new(),
-        model: String::new(),
-        mcp_server_ids: vec![],
-        skill_ids: vec![],
-    };
-    config.skill_fallback_mode = "progressive".to_string();
-    let (id, detail) = resolve_request_skill(
-        &registry,
-        &mut config,
-        Some(&assistant),
-        "/commit fix",
-        None,
-    );
-    assert!(id.is_none() && detail.is_none());
-    assert_eq!(config.skill_fallback_mode, "progressive");
 }
 
 fn test_provider(id: &str, name: &str, enabled_models: Vec<&str>) -> ModelProvider {
@@ -544,6 +537,7 @@ fn test_provider(id: &str, name: &str, enabled_models: Vec<&str>) -> ModelProvid
         compress_request_body: false,
         request: Default::default(),
         active_key_index: 0,
+        disabled_key_indices: Vec::new(),
     }
 }
 
@@ -974,25 +968,64 @@ fn format_tool_approval_summary_highlights_run_command() {
     assert!(!summary.detail.contains("\"command\""));
 }
 
-#[test]
-fn tool_approval_does_not_fail_closed_after_sixty_seconds() {
-    let src = include_str!("interaction.rs");
-    let start = src
-        .find("pub(crate) async fn request_tool_approval_outcome")
-        .expect("request_tool_approval_outcome");
-    let rest = &src[start..];
-    let end = rest
-        .find("pub(crate) fn withdraw_tool_confirm")
-        .expect("withdraw_tool_confirm");
-    let body = &rest[..end];
+#[tokio::test(start_paused = true)]
+async fn third_party_schedule_approval_accepts_late_decisions_and_withdraws_on_cancel() {
+    use super::interaction::{chat_confirm_tool_call, request_tool_approval_outcome};
+    use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
+    use crate::state::{test_app_state, AppState};
+    use tauri::Manager;
+
+    let app = tauri::test::mock_app();
+    app.manage(test_app_state());
+    let app = app.handle();
+    let state = app.state::<AppState>();
+    let generation = state.chat_runtime().begin_generation("conv");
+    register_run(app, "conv", "run", "message", 0);
+    let record = serde_json::from_value(serde_json::json!({
+        "id": "call", "name": "schedule", "source": "mcp", "server_id":"third-party", "status": "pending"
+    }))
+    .unwrap();
+    let request =
+        |id| request_tool_approval_outcome(app, &state, "conv", "run", generation, &record, id);
+    let confirm =
+        |id: &str| chat_confirm_tool_call(app.clone(), state.clone(), id.into(), true, None, None);
+    let pending = || {
+        state
+            .chat_protocol()
+            .running_snapshot("conv", "run", "message")
+            .unwrap()
+            .pending_interactions
+    };
+    let shows_approval = |id: &str| {
+        matches!(pending().as_slice(),
+            [ChatPendingInteractionSnapshot::ToolApprovalRequested { interaction_id, .. }] if interaction_id == id
+        )
+    };
+
+    let approval = request("late");
+    tokio::pin!(approval);
+    assert!(futures::poll!(approval.as_mut()).is_pending());
+    tokio::time::sleep(std::time::Duration::from_secs(61)).await;
     assert!(
-        !body.contains("from_secs(60)"),
-        "a 60s wall-clock deny is what Codex reports as Rejected(\"rejected by user\")"
+        futures::poll!(approval.as_mut()).is_pending(),
+        "an unanswered approval must still be open"
     );
-    assert!(
-        body.contains("result = rx => result"),
-        "tool approval must wait on the user oneshot until cancel"
-    );
+    assert!(shows_approval("late"));
+    confirm("late").unwrap();
+    assert!(approval.await.approved);
+    assert!(pending().is_empty());
+
+    let approval = request("cancelled");
+    tokio::pin!(approval);
+    assert!(futures::poll!(approval.as_mut()).is_pending());
+    assert!(shows_approval("cancelled"));
+    state.cancel_chat_generation("conv");
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), approval)
+        .await
+        .expect("cancellation must release the approval request");
+    assert!(!outcome.approved);
+    assert!(pending().is_empty());
+    assert!(confirm("cancelled").is_err());
 }
 
 #[test]
@@ -1080,6 +1113,40 @@ fn format_tool_approval_summary_falls_back_to_raw_arguments() {
     let summary = format_tool_approval_summary(&record);
     assert!(summary.target.is_none());
     assert_eq!(summary.detail, r#"{"foo":"bar"}"#);
+}
+
+#[test]
+fn kivio_write_approvals_include_the_complete_proposed_change() {
+    let long_text = format!("{} visible final instruction", "内容".repeat(900));
+    for (name, args, expected) in [
+        (
+            "kivio_feedback",
+            serde_json::json!({"title":"Draft title","body":long_text}),
+            "Draft title",
+        ),
+        (
+            "kivio_environment",
+            serde_json::json!({"custom_instructions":long_text}),
+            "custom_instructions",
+        ),
+        (
+            "kivio_theme",
+            serde_json::json!({"publish":{"name":"Test theme","dark":{"text":long_text}}}),
+            "Test theme",
+        ),
+    ] {
+        let record: ToolCallRecord = serde_json::from_value(serde_json::json!({
+            "id":"kivio-before-write", "source":"mcp", "server_id":crate::app_mcp::SERVER_NAME,
+            "name":name,"arguments":args.to_string(),"status":"running",
+        }))
+        .unwrap();
+        let detail = format_tool_approval_summary(&record).detail;
+        assert!(detail.contains(expected), "{name}: {detail}");
+        assert!(
+            detail.contains(&long_text),
+            "{name} truncated the proposed change"
+        );
+    }
 }
 
 #[test]
@@ -1735,6 +1802,7 @@ fn normalize_segments_inserts_tool_segments_before_synthesis_text() {
 fn editing_assistant_reply_replaces_final_text_segments_only() {
     let tool_call = test_tool_record("call_blocked", "native", 1, ToolCallStatus::Skipped);
     let mut message = ChatMessage {
+        turn_model: None,
         irc_message: None,
         id: "msg_assistant".to_string(),
         role: "assistant".to_string(),
@@ -1795,6 +1863,7 @@ fn editing_assistant_reply_replaces_final_text_segments_only() {
         anchor_usage: None,
         cache_pair_input: None,
         cache_pair_read: None,
+        run_duration_ms: None,
         group_id: None,
         provider_id: None,
         model: None,
@@ -1833,6 +1902,7 @@ fn editing_assistant_reply_replaces_final_text_segments_only() {
 #[test]
 fn editing_assistant_reply_rewrites_replay_to_edited_final_answer() {
     let mut message = ChatMessage {
+        turn_model: None,
         irc_message: None,
         id: "msg_assistant".to_string(),
         role: "assistant".to_string(),
@@ -1901,6 +1971,7 @@ fn editing_assistant_reply_rewrites_replay_to_edited_final_answer() {
         anchor_usage: None,
         cache_pair_input: None,
         cache_pair_read: None,
+        run_duration_ms: None,
         group_id: None,
         provider_id: None,
         model: None,
@@ -1922,6 +1993,7 @@ fn editing_assistant_reply_rewrites_replay_to_edited_final_answer() {
 
 fn test_chat_message(id: &str, role: &str, content: &str, timestamp: i64) -> ChatMessage {
     ChatMessage {
+        turn_model: None,
         irc_message: None,
         id: id.to_string(),
         role: role.to_string(),
@@ -1941,6 +2013,7 @@ fn test_chat_message(id: &str, role: &str, content: &str, timestamp: i64) -> Cha
         anchor_usage: None,
         cache_pair_input: None,
         cache_pair_read: None,
+        run_duration_ms: None,
         group_id: None,
         provider_id: None,
         model: None,
@@ -1953,6 +2026,7 @@ fn test_conversation_with_summary(stale: bool) -> Conversation {
     Conversation {
         builtin_history: None,
         external_history: None,
+        agent_handoffs: Vec::new(),
         external_cwd: None,
         worktree: None,
         runtime_locked: false,
@@ -2034,7 +2108,15 @@ fn strip_transcripts_for_frontend_keeps_interrupted_draft_drops_completed() {
             "function": { "name": "read_file", "arguments": "{}" }
         }]
     })];
-    draft.model_messages = vec![ModelMessage::text(ModelRole::Assistant, "partial answer")];
+    let native_image = serde_json::json!({
+        "type":"gemini_native_part","source_model":"gemini",
+        "part":{"inlineData":{"mimeType":"image/png","data":"image-bytes-for-model"},"thoughtSignature":"signed"}
+    });
+    draft.api_messages[0]["gemini_content"] = serde_json::json!([native_image]);
+    draft.model_messages = vec![ModelMessage {
+        role: ModelRole::Assistant,
+        content: vec![serde_json::from_value(native_image).unwrap()],
+    }];
     draft.stream_outcome = Some("interrupted".to_string());
 
     // 旧对话：完成但没有 model_messages，回放需回落 api_messages，DTO 不应剥。
@@ -2059,6 +2141,9 @@ fn strip_transcripts_for_frontend_keeps_interrupted_draft_drops_completed() {
     // 中断草稿：两份都保住，「继续」要靠它恢复工具上下文。
     assert!(!conversation.messages[2].api_messages.is_empty());
     assert!(!conversation.messages[2].model_messages.is_empty());
+    let dto = serde_json::to_string(&conversation.messages[2]).unwrap();
+    assert!(!dto.contains("image-bytes-for-model"));
+    assert!(dto.contains("signed"));
     // legacy（无 model_messages）：api_messages 也剥——前端不读，后端回放读盘上完整副本。
     assert!(conversation.messages[3].api_messages.is_empty());
     // user 消息不动。
@@ -2439,6 +2524,7 @@ fn auxiliary_vision_result_becomes_text_for_main_chat_model() {
     let conversation = Conversation {
         builtin_history: None,
         external_history: None,
+        agent_handoffs: Vec::new(),
         external_cwd: None,
         worktree: None,
         runtime_locked: false,
@@ -2551,6 +2637,35 @@ fn regenerate_truncation_edits_user_content_and_truncates_after() {
         covered.context_state.summary.as_ref().map(|s| s.stale),
         Some(true)
     );
+}
+
+#[test]
+fn regenerating_external_history_discards_the_removed_turns_context() {
+    let mut conversation = test_conversation_with_summary(false);
+    conversation.agent_runtime.kind = crate::chat::types::AgentRuntimeKind::External;
+    conversation.agent_runtime.external_agent_id = Some("pi".into());
+    conversation.agent_runtime.external_model = None;
+    conversation.context_state = crate::chat::types::ConversationContextState {
+        context_source: Some("external_cli".into()),
+        external_agent_id: Some("pi".into()),
+        token_count_source: Some("cli_reported".into()),
+        estimated_input_tokens: 190000,
+        context_window_tokens: Some(200000),
+        measurement_seq: 7,
+        ..Default::default()
+    };
+    apply_regenerate_truncation(&mut conversation, 2, None).unwrap();
+    let state = crate::external_agents::context::compute_external_context_state(
+        &conversation,
+        "pi",
+        "default",
+        None,
+        None,
+        None,
+    );
+    assert_eq!(state.token_count_source, None);
+    assert!(state.measurement_seq > 7);
+    assert_eq!(state.context_window_tokens, Some(200000));
 }
 
 #[test]
@@ -3244,6 +3359,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
     let conversation = Conversation {
         builtin_history: None,
         external_history: None,
+        agent_handoffs: Vec::new(),
         external_cwd: None,
         worktree: None,
         runtime_locked: false,
@@ -3254,6 +3370,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
         model: "model".to_string(),
         messages: vec![
             ChatMessage {
+                turn_model: None,
                 irc_message: None,
                 id: "msg_user_1".to_string(),
                 role: "user".to_string(),
@@ -3273,6 +3390,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
                 anchor_usage: None,
                 cache_pair_input: None,
                 cache_pair_read: None,
+                run_duration_ms: None,
                 group_id: None,
                 provider_id: None,
                 model: None,
@@ -3280,6 +3398,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
                 degraded: None,
             },
             ChatMessage {
+                turn_model: None,
                 irc_message: None,
                 id: "msg_assistant_1".to_string(),
                 role: "assistant".to_string(),
@@ -3323,6 +3442,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
                 anchor_usage: None,
                 cache_pair_input: None,
                 cache_pair_read: None,
+                run_duration_ms: None,
                 group_id: None,
                 provider_id: None,
                 model: None,
@@ -3420,6 +3540,7 @@ fn build_chat_api_messages_sanitizes_image_payloads_in_replayed_history() {
     let conversation = Conversation {
         builtin_history: None,
             external_history: None,
+            agent_handoffs: Vec::new(),
             external_cwd: None,
         worktree: None,
             runtime_locked: false,
@@ -3431,6 +3552,7 @@ fn build_chat_api_messages_sanitizes_image_payloads_in_replayed_history() {
             messages: vec![
                 test_chat_message("msg_user_1", "user", "make an image", 1),
                 ChatMessage {
+            turn_model: None,
             irc_message: None,
                     id: "msg_assistant_1".to_string(),
                     role: "assistant".to_string(),
@@ -3462,6 +3584,7 @@ fn build_chat_api_messages_sanitizes_image_payloads_in_replayed_history() {
                     anchor_usage: None,
                     cache_pair_input: None,
                     cache_pair_read: None,
+                    run_duration_ms: None,
                     group_id: None,
                     provider_id: None,
                     model: None,
@@ -3561,6 +3684,7 @@ fn test_conversation_with_messages(messages: Vec<ChatMessage>) -> Conversation {
     Conversation {
         builtin_history: None,
         external_history: None,
+        agent_handoffs: Vec::new(),
         external_cwd: None,
         worktree: None,
         runtime_locked: false,
@@ -3597,8 +3721,50 @@ fn test_conversation_with_messages(messages: Vec<ChatMessage>) -> Conversation {
 }
 
 #[test]
+fn legacy_expert_allowlist_survives_resave_and_applies_to_discovery_slash_and_skill_tools() {
+    let profile: crate::chat::types::ChatAssistant = serde_json::from_value(serde_json::json!({
+        "id":"asst_legacy", "name":"legacy", "created_at":1, "updated_at":1,
+        "mcp_server_ids":["docs"], "skill_ids":["read"]
+    }))
+    .unwrap();
+    let snapshot = crate::chat::types::ChatAssistantSnapshot::from(&profile);
+    let mut chat = test_conversation_with_messages(vec![]);
+    chat.apply_assistant(Some(snapshot));
+    let chat: Conversation = serde_json::from_slice(&serde_json::to_vec(&chat).unwrap()).unwrap();
+    let settings = Settings::default();
+    assert_eq!(
+        super::tooling::allowed_mcp_server_ids(&chat, &settings),
+        Some(["docs".to_owned()].as_slice())
+    );
+    let mut catalog = slash_skill_registry(slash_skill_record("read", "Read", vec!["/read"]));
+    catalog
+        .records
+        .push(slash_skill_record("write", "Write", vec!["/write"]));
+    let all = std::sync::Arc::new(catalog);
+    let scoped = crate::skills::for_assistant(&all, chat.assistant_snapshot.as_ref());
+    assert!(try_apply_skill_slash_trigger(&scoped, &settings.chat_tools, "/read").is_some());
+    assert!(try_apply_skill_slash_trigger(&scoped, &settings.chat_tools, "/write").is_none());
+    assert!(crate::skills::for_run(scoped).load("write", None).is_err());
+    let new_profile = assistant_from_builder_args(
+        &serde_json::json!({"name":"new","system_prompt":"test","skill_ids":["read"]}),
+    )
+    .unwrap();
+    let snapshot = crate::chat::types::ChatAssistantSnapshot::from(&new_profile);
+    assert!(std::sync::Arc::ptr_eq(
+        &all,
+        &crate::skills::for_assistant(&all, Some(&snapshot))
+    ));
+}
+
+#[test]
 fn chat_without_read_only_mcp_skips_discovery_before_tool_filtering() {
     let mut conversation = test_conversation_with_messages(Vec::new());
+    conversation.assistant_snapshot = Some(
+        serde_json::from_value(serde_json::json!({
+            "id": "expert", "name": "Expert", "mcp_server_ids": ["docs"], "knowledge_base_ids": []
+        }))
+        .unwrap(),
+    );
     conversation.agent_runtime.kind = crate::chat::AgentRuntimeKind::Chat;
     let mut settings = Settings::default();
     settings.chat.chat_mode.mcp_read_only = false;
@@ -3743,7 +3909,13 @@ fn history_directory_keeps_compaction_after_display_anchor_deletion() {
         .context_state
         .compaction_boundaries
         .push(boundary);
-    let directory = super::catalog::conversation_history_directory(&conversation);
+    let indices = conversation
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id.clone(), i))
+        .collect();
+    let directory = super::catalog::history_boundary_directory(&conversation, &indices);
     let entry = directory
         .iter()
         .find(|entry| entry["kind"] == "compaction")
@@ -4358,6 +4530,36 @@ fn empty_delta_with_segment_still_emits_a_placeholder_event() {
         stream_delta_event_kinds("", Some(""), false),
         (false, false)
     );
+}
+
+#[test]
+fn external_context_settlement_keeps_live_measurement_and_rejects_late_history() {
+    let mut source =
+        test_conversation_with_messages(vec![test_chat_message("u1", "user", "continue", 1)]);
+    source.agent_runtime.kind = crate::chat::types::AgentRuntimeKind::External;
+    source.agent_runtime.external_agent_id = Some("pi".into());
+    source.context_state.context_source = Some("external_cli".into());
+    source.context_state.measurement_seq = 5;
+    source.context_state.estimated_input_tokens = 8_000;
+    source.context_state.token_count_source = Some("cli_reported".into());
+    let mut latest = source.clone();
+    latest.context_state = Default::default();
+    latest.title = "renamed during run".into();
+    super::messages::adopt_compacted_context(&mut latest, &source, "reply");
+    assert_eq!(latest.context_state.estimated_input_tokens, 8_000);
+    assert_eq!(latest.context_state.measurement_seq, 5);
+    assert_eq!(latest.title, "renamed during run");
+    for newer_measurement in [false, true] {
+        let mut latest = source.clone();
+        latest.context_state.estimated_input_tokens = 123;
+        if newer_measurement {
+            latest.context_state.measurement_seq = 6;
+        } else {
+            latest.messages[0].content = "edited meanwhile".into();
+        }
+        super::messages::adopt_compacted_context(&mut latest, &source, "reply");
+        assert_eq!(latest.context_state.estimated_input_tokens, 123);
+    }
 }
 
 #[test]

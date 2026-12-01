@@ -46,6 +46,7 @@ import {
 import {
   applyCodexPreset,
   CODEX_CUSTOM_PRESET_ID,
+  CODEX_CUSTOM_PRESET_MODEL,
   CODEX_PRESET_BUTTONS,
   detectCodexPresetId,
   extractCodexBaseUrl,
@@ -244,6 +245,7 @@ export function CliProviderModal({
   agentId,
   agentName,
   initial,
+  saveLabel,
   onSave,
   onClose,
 }: {
@@ -251,6 +253,7 @@ export function CliProviderModal({
   agentId: string
   agentName: string
   initial?: ExternalCliProvider | null
+  saveLabel?: string
   onSave: (provider: ExternalCliProvider) => void
   onClose: () => void
 }) {
@@ -504,7 +507,7 @@ export function CliProviderModal({
   }
 
   const codexBaseUrl = isCodex ? extractCodexBaseUrl(configToml) : ''
-  const codexModel = isCodex ? (extractCodexModel(configToml) || 'gpt-5.5') : ''
+  const codexModel = isCodex ? (extractCodexModel(configToml) || CODEX_CUSTOM_PRESET_MODEL) : ''
   const codexApiKey = isCodex ? extractOpenAiApiKey(authJson) : ''
   const grokFields = isGrok ? parseGrokConfigToml(configToml) : null
   const kimiFields = isKimi ? parseKimiConfigToml(configToml) : null
@@ -1123,7 +1126,7 @@ export function CliProviderModal({
           value={codexModel}
           onChange={(value) => patchCodexFields({ model: value })}
           options={modelSelectOptions}
-          placeholder="gpt-5.5"
+          placeholder={CODEX_CUSTOM_PRESET_MODEL}
           mono
           ariaLabel={t.externalAgentsCodexDefaultModel}
         />
@@ -2214,7 +2217,7 @@ export function CliProviderModal({
             disabled={!name.trim()}
             data-tauri-drag-region="false"
           >
-            {initial ? t.save : t.externalAgentsProviderConfirmAdd}
+            {saveLabel ?? (initial ? t.save : t.externalAgentsProviderConfirmAdd)}
           </Button>
         </div>
       </div>

@@ -10,6 +10,7 @@ export interface ConversationTransitionSnapshot {
 export interface ConversationLoadHint {
   /** 全局搜索跳转：打开会话后滚到这条消息并短暂高亮。 */
   focusMessageId?: string
+  focusReasoning?: boolean
 }
 
 export interface ConversationNavigationLease {
@@ -102,12 +103,14 @@ export function getConversationTransitionSnapshot(): ConversationTransitionSnaps
   return snapshot
 }
 
+function subscribe(listener: () => void) {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
 export function useConversationTransition(): ConversationTransitionSnapshot {
   return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener)
-      return () => listeners.delete(listener)
-    },
+    subscribe,
     getConversationTransitionSnapshot,
     getConversationTransitionSnapshot,
   )

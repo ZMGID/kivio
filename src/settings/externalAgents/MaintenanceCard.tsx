@@ -11,13 +11,16 @@ import {
   RefreshCw,
   UserRound,
 } from 'lucide-react'
-import type { DetectedExternalAgent } from '../../api/externalCliSettings'
+import { externalCliSettingsApi, type DetectedExternalAgent } from '../../api/externalCliSettings'
+import { notifyError } from '../../components/appNoticeStore'
 import { Button, IconButton } from '../../components/Button'
 import { i18n, type Lang } from '../../components/i18n'
+import { Toggle } from '../public/controls'
 import { copyToClipboard } from '../../utils/clipboard'
 import { clearCliInstallJob } from '../cliInstallJobs'
 import {
   checkCliInstallInfo,
+  cliInstallWaitLabel,
   deriveCliMaintenance,
   runCliInstall,
   useCliInstallInfo,
@@ -25,9 +28,10 @@ import {
   type CliMaintenanceState,
 } from './cliMaintenance'
 import { Row } from './shared'
-import { useCliAccount } from './useCliAccount'
+import { useCliAccount } from '../../api/useCliAccount'
 
 type Strings = (typeof i18n)[Lang]
+export type QuotaControl = { enabled: boolean; onChange: (enabled: boolean) => void }
 
 const STATE_TONE: Record<CliMaintenanceState, '' | 'ok' | 'warn'> = {
   checking: '',
@@ -85,16 +89,19 @@ export function MaintenanceCard({
   agent,
   lang,
   reloadAgents,
+  quotaControl,
 }: {
   agent: DetectedExternalAgent
   lang: Lang
   reloadAgents: (force?: boolean) => Promise<void>
+  quotaControl?: QuotaControl
 }) {
   const t = i18n[lang]
   const entry = useCliInstallInfo(agent.id)
   const job = useCliInstallJob(agent.id)
   const { info, checking, checkedAt } = entry
   const { running, log, result } = job
+  const waitLabel = cliInstallWaitLabel(job, agent.name, t)
   const maintenance = deriveCliMaintenance(agent, entry)
   const { state, latestVersion, localVersion, actionable } = maintenance
   const logRef = useRef<HTMLPreElement | null>(null)
@@ -155,7 +162,12 @@ export function MaintenanceCard({
         label={stateHeadline(state, latestVersion, t)}
         desc={detail}
       >
-        {(actionable || running) && (
+        {job.running && waitLabel ? (
+          <Button size="sm" onClick={() => void externalCliSettingsApi.cancelExternalCliInstallWait(job.planId)
+            .catch(error => notifyError(String(error)))}>
+            {t.externalAgentsCancelWait}
+          </Button>
+        ) : (actionable || running) && (
           <Button
             size="sm"
             variant="primary"
@@ -169,7 +181,7 @@ export function MaintenanceCard({
                 : t.externalAgentsInstall}
           </Button>
         )}
-        {needsAction && !actionable && !running && info && (
+        {needsAction && !actionable && !running && !checking && info && (
           <a
             className="kv-btn sm"
             href={info.docsUrl}
@@ -215,12 +227,12 @@ export function MaintenanceCard({
             role="status"
           >
             {running
-              ? t.externalAgentsInstalling
+              ? waitLabel ?? t.externalAgentsInstalling
               : result === 'ok'
                 ? installDoneLabel(agent.id, state === 'broken', t)
                 : t.externalAgentsInstallFailed}
           </div>
-          {(running || result === 'fail') && (
+          {((running && !waitLabel) || result === 'fail') && (
             <pre ref={logRef} className="kv-cli-log" aria-label={t.externalAgentsInstallLog}>
               {log.length > 0 ? log.join('\n') : t.externalAgentsInstalling}
             </pre>
@@ -228,9 +240,16 @@ export function MaintenanceCard({
         </div>
       )}
 
+      {quotaControl && (
+        <Row label={t.externalAgentsFetchQuota} desc={t.externalAgentsFetchQuotaHint}>
+          <Toggle checked={quotaControl.enabled} onChange={quotaControl.onChange}
+            ariaLabel={t.externalAgentsFetchQuota} />
+        </Row>
+      )}
+
       {agent.available &&
         (agent.capabilities.account === 'native' ? (
-          <AccountRow agentId={agent.id} t={t} />
+          (!quotaControl || quotaControl.enabled) && <AccountRow agentId={agent.id} t={t} />
         ) : (
           authStatus && (
             <Row
@@ -261,12 +280,9 @@ export function MaintenanceCard({
 function AccountRow({ agentId, t }: { agentId: string; t: Strings }) {
   const { account, loading, error, refresh } = useCliAccount(agentId)
   const identity = [account?.account?.email, account?.account?.plan].filter(Boolean).join(' · ')
-  const desc = error
-    ? error
-    : identity ||
-      (loading && !account
-        ? t.externalAgentsAccountLoading
-        : account?.account?.type ?? t.externalAgentsAccountUnknown)
+  const status = identity || account?.account?.type || account?.unavailable ||
+    (loading && !account ? t.externalAgentsAccountLoading : t.externalAgentsAccountUnknown)
+  const desc = error ? (account?.windows.length ? `${status} · ${t.cliLimitsStale}` : error) : status
   return (
     <Row
       lead={

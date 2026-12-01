@@ -4,7 +4,7 @@ import { FolderIcon as FolderOpen } from '../../components/FileIcon'
 // 段三 = 历史分支；段四 = 后台任务 / 子代理。
 // Git 数据来自 useGitBadge（只在面板可见时订阅），主操作规则见 workspaceGitAction。
 // 位置：面板贴对话区右缘；内联常驻时通过 --chat-details-inset 让出内容宽度。
-import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useInsertionEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import CursorIcon from '@lobehub/icons/es/Cursor/components/Mono'
 import WindsurfIcon from '@lobehub/icons/es/Windsurf/components/Mono'
@@ -14,11 +14,13 @@ import { notifyError } from '../../components/appNoticeStore'
 import { i18n, type Lang } from '../../components/i18n'
 import type { GitBranchesResult } from '../../api/dockContracts'
 import type { BackgroundTaskInfo } from '../../api/tauri'
-import { getRememberedEditor, getWorkspaceItemOverrides, getWorkspacePanelOpen, rememberEditor, rememberWorkspaceItemOverrides, rememberWorkspacePanelOpen } from '../persistence'
+import { getRememberedEditor, getWorkspaceItemOverrides, getWorkspacePanelOpen, rememberEditor, rememberWorkspaceItemOverrides, rememberWorkspacePanelOpen, subscribeWorkspacePanelOpen } from '../persistence'
 import { chatApi } from '../api'
 import { ChatRouteActiveContext } from '../chatRouteActiveContext'
 import { ConversationHistoryBranches, type HistoryBranchActions } from '../ConversationHistoryBranches'
-import type { ConversationContextState } from '../types'
+import { SharedSubagentGroup } from '../SharedSubagentGroup'
+import { useExternalSubagentMembers } from '../useExternalSubagentMembers'
+import type { ChatMessage, ConversationContextState } from '../types'
 import { dockApi } from './api'
 import { PANEL_ICON, PANEL_SCOPE_ATTR, PanelRow, PanelSection, PanelSkeletonRows, SplitRow } from './WorkspacePanelParts'
 import { motionClass, usePresence } from './workspacePanelMotion'
@@ -26,6 +28,8 @@ import { requestDockSubagent } from './dockPreview'
 import { AgentAvatar } from '../AgentAvatar'
 import { BackgroundTaskIcon } from './BackgroundTaskIcon'
 import { AgentStatus } from '../AgentProgress'
+import { DelegationTaskListRow } from '../AgentHub'
+import { isDelegationPending, useDelegationProjection, type DelegationChild } from '../delegation'
 import { useSubagentRoster } from '../useSubagentRoster'
 import { subagentsApi, type SubagentView } from '../../api/subagents'
 import { useGitBadge } from './useGitBadge'
@@ -52,12 +56,16 @@ type WorkspaceActionsMenuProps = {
   /** 关联项目名；为空表示无项目对话：按领域规则不显示 Git，内联面板默认收起。 */
   projectName: string | null
   conversationId: string | null
+  conversationMessages?: readonly ChatMessage[]
+  externalAgentId?: string
   dockOpen: boolean
   lang: Lang
   /** 弹出窗口没有右栏，始终以浮层打开。 */
   inlineAllowed?: boolean
+  readOnly?: boolean
   onOpenGitPanel?: () => void
   onOpenTasks?: () => void
+  onOpenConversation?: (id: string) => void
   historyBranches?: HistoryBranchActions | null
   environment?: WorkspaceEnvironment | null
   usage?: WorkspaceUsageSource | null
@@ -67,12 +75,11 @@ type WorkspaceActionsMenuProps = {
 const EDITOR_LABELS: Record<string, string> = { vscode: 'VS Code', cursor: 'Cursor', zed: 'Zed', windsurf: 'Windsurf' }
 
 function OpenTargetIcon({ id }: { id: string }) {
-  const className = 'size-4 shrink-0 text-neutral-700 dark:text-neutral-200'
   switch (id) {
-    case 'vscode': return <img src="/editor-icons/vscode.png" alt="" width={16} height={16} className={className} draggable={false} />
-    case 'cursor': return <CursorIcon size={16} className={className} aria-hidden="true" />
-    case 'windsurf': return <WindsurfIcon size={16} className={className} aria-hidden="true" />
-    case 'zed': return <span aria-hidden="true" className={`${className} bg-current`} style={{ maskImage: 'url("/editor-icons/zed.svg")', maskSize: 'contain', maskRepeat: 'no-repeat', maskPosition: 'center' }} />
+    case 'vscode': return <img src="/editor-icons/vscode.png" alt="" width={16} height={16} className={PANEL_ICON} draggable={false} />
+    case 'cursor': return <CursorIcon size={16} className={PANEL_ICON} aria-hidden="true" />
+    case 'windsurf': return <WindsurfIcon size={16} className={PANEL_ICON} aria-hidden="true" />
+    case 'zed': return <span aria-hidden="true" className={`${PANEL_ICON} bg-current`} style={{ maskImage: 'url("/editor-icons/zed.svg")', maskSize: 'contain', maskRepeat: 'no-repeat', maskPosition: 'center' }} />
     case 'file-manager': return <FolderOpen open className={PANEL_ICON} />
     default: return <Code2 className={PANEL_ICON} />
   }
@@ -175,38 +182,45 @@ function useInlineRoom(enabled: boolean, dockOpen: boolean) {
 
 export function WorkspaceActionsMenu(props: WorkspaceActionsMenuProps) {
   const active = useContext(ChatRouteActiveContext)
-  // 对话或工作目录切换时，卸载旧面板及其浮层、子菜单和订阅。
-  return active ? <WorkspaceActionsPanel key={`${props.conversationId ?? 'draft'}:${props.workdir}`} {...props} /> : null
+  const inline = useInlineRoom(active && (props.inlineAllowed ?? true), props.dockOpen)
+  // 同一工作目录的对话共用面板和 Git 订阅。
+  return active ? <WorkspaceActionsPanel key={props.workdir} {...props} inline={inline} /> : null
 }
 
 function WorkspaceActionsPanel({
   workdir,
   projectName,
   conversationId,
+  conversationMessages,
+  externalAgentId,
   dockOpen,
   lang,
-  inlineAllowed = true,
+  inline,
+  readOnly = false,
   onOpenGitPanel,
   onOpenTasks,
+  onOpenConversation,
   historyBranches,
   environment,
   usage,
   contextState,
-}: WorkspaceActionsMenuProps) {
+}: WorkspaceActionsMenuProps & { inline: boolean }) {
   const t = i18n[lang]
-  const inline = useInlineRoom(inlineAllowed, dockOpen)
-  const [inlineChoice, setInlineChoice] = useState(() => conversationId ? getWorkspacePanelOpen(conversationId) : null)
+  const autoOpen = useSyncExternalStore(subscribeWorkspacePanelOpen, getWorkspacePanelOpen)
+  const [previousConversationId, setPreviousConversationId] = useState(conversationId)
   const [popoverOpen, setPopoverOpen] = useState(false)
-  const setChoice = useCallback((next: boolean) => {
-    if (inline) {
-      setInlineChoice(next)
-      if (conversationId) rememberWorkspacePanelOpen(conversationId, next)
-    } else setPopoverOpen(next)
-  }, [conversationId, inline])
-  // 项目对话（含还没开始的新对话）默认展开；无项目对话默认收起，点开后按对话记住。
-  const open = inline ? (inlineChoice ?? Boolean(projectName)) : popoverOpen
-  const presence = usePresence(open)
-  const setOpen = (next: boolean) => { if (next || !inline) setChoice(next) }
+  const [itemsMenu, setItemsMenu] = useState<{ x: number; y: number } | null>(null)
+  const [publishing, setPublishing] = useState(false)
+  const conversationChanged = previousConversationId !== conversationId
+  if (conversationChanged) {
+    setPreviousConversationId(conversationId)
+    setPopoverOpen(false)
+    setItemsMenu(null)
+    setPublishing(false)
+  }
+  const open = inline ? (autoOpen ?? Boolean(projectName)) : !conversationChanged && popoverOpen
+  const presence = usePresence(open, conversationChanged)
+  const panelMotion = !inline || presence.closing ? motionClass(presence.closing) : ''
   const showGit = Boolean(projectName)
   const { state, diffStat, loading: gitLoading, applyMutationState, refresh } = useGitBadge(open && showGit ? workdir : '', true)
   const tasks = useBackgroundTasks(conversationId)
@@ -227,8 +241,6 @@ function WorkspaceActionsPanel({
   const [selectedOpenTarget, setSelectedOpenTarget] = useState(getRememberedEditor)
   const [branchData, setBranchData] = useState<GitBranchesResult | null>(null)
   const [itemOverrides, setItemOverrides] = useState<Record<string, boolean>>(() => getWorkspaceItemOverrides())
-  const [itemsMenu, setItemsMenu] = useState<{ x: number; y: number } | null>(null)
-  const [publishing, setPublishing] = useState(false)
   const show = resolveWorkspaceItems(itemOverrides)
   const allHidden = WORKSPACE_ITEMS.every((id) => !show[id])
   const toggleItem = (id: WorkspaceItemId) => {
@@ -239,8 +251,11 @@ function WorkspaceActionsPanel({
     })
   }
   const { roster, refresh: refreshRoster } = useSubagentRoster(open ? conversationId : null)
+  const { children: delegated } = useDelegationProjection(conversationId, show.subagents)
+  const externalSubagents = useExternalSubagentMembers(open && show.subagents ? conversationId : null,
+    conversationMessages, externalAgentId, lang === 'zh')
 
-  // 浮层只临时打开，恢复内联布局后即关闭，不能覆盖常驻面板的收起选择。
+  // 窗口恢复内联布局时，清掉临时浮层状态。
   useLayoutEffect(() => { if (inline) setPopoverOpen(false) }, [inline])
   // 标题栏包含窗口按钮，不能用触发按钮的右缘代替聊天区右缘。
   useLayoutEffect(() => {
@@ -265,8 +280,8 @@ function WorkspaceActionsPanel({
       window.removeEventListener('resize', measure)
     }
   }, [presence.present, inline, dockOpen])
-  // 内联展开时把主区右侧让出来，对话列往左挤；浮层模式不让位。
-  useLayoutEffect(() => {
+  // Install the reserved width before message rows read layout on a conversation switch.
+  useInsertionEffect(() => {
     if (!open || !inline) return
     const root = document.documentElement
     root.style.setProperty('--chat-details-inset', `${PANEL_WIDTH + PANEL_GAP}px`)
@@ -277,12 +292,12 @@ function WorkspaceActionsPanel({
     if (!open || inline) return
     const onDown = (event: PointerEvent) => {
       const target = event.target as Element | null
-      if (target?.closest?.(`[${PANEL_SCOPE_ATTR}]`) || wrapRef.current?.contains(target)) return
-      setChoice(false)
+      if (target?.closest?.(`[${PANEL_SCOPE_ATTR}], dialog[open]`) || wrapRef.current?.contains(target)) return
+      setPopoverOpen(false)
     }
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || document.querySelector('dialog[open]')) return
-      setChoice(false)
+      setPopoverOpen(false)
       wrapRef.current?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true })
     }
     document.addEventListener('pointerdown', onDown)
@@ -291,7 +306,7 @@ function WorkspaceActionsPanel({
       document.removeEventListener('pointerdown', onDown)
       document.removeEventListener('keydown', onKey)
     }
-  }, [open, inline, setChoice])
+  }, [open, inline])
 
   // 打开浮层时把焦点移进面板，键盘可直接 Tab 操作；内联常驻不抢焦点。
   useEffect(() => {
@@ -322,7 +337,6 @@ function WorkspaceActionsPanel({
     if (!open || !isRepo) return
     return loadBranches()
   }, [open, isRepo, head, loadBranches])
-  useEffect(() => { setBranchData(null) }, [workdir])
 
   const name = projectName || workdir.split(/[\\/]/).filter(Boolean).pop() || workdir
   const editorList = editors ?? []
@@ -479,12 +493,21 @@ function WorkspaceActionsPanel({
 
   const runningAgents = roster?.agents.filter(agent => agent.status === 'running') ?? []
   const finishedAgents = roster?.agents.filter(agent => agent.status !== 'running') ?? []
+  const runningDelegations = delegated.filter(child => isDelegationPending(child.status))
+  const finishedDelegations = delegated.filter(child => !isDelegationPending(child.status))
+  const runningAgentCount = (roster?.runningCount ?? 0) + runningDelegations.length + externalSubagents.running.length
+  const finishedAgentCount = finishedAgents.length + finishedDelegations.length + externalSubagents.finished.length
+  const delegatedRow = (child: DelegationChild) => conversationId && <DelegationTaskListRow key={child.taskId}
+    child={child} conversationId={conversationId} onOpenConversation={onOpenConversation && (id => {
+      setPopoverOpen(false)
+      onOpenConversation(id)
+    })} />
   const agentRow = (agent: SubagentView) => (
     <div key={agent.id} className="group/agent flex items-center">
       <PanelRow
         icon={<AgentAvatar agentId={agent.id} />}
         title={agent.activity ?? undefined}
-        onClick={() => { setOpen(false); if (conversationId) requestDockSubagent({ conversationId, agentId: agent.id }) }}
+        onClick={() => { setPopoverOpen(false); if (conversationId) requestDockSubagent({ conversationId, agentId: agent.id }) }}
       >
         <span className="min-w-0 flex-1 truncate">{agent.displayName || agent.id}</span>
         <AgentStatus state={agent.status} zh={lang === 'zh'} />
@@ -506,22 +529,27 @@ function WorkspaceActionsPanel({
     </div>
   )
 
-  const tasksLabel = runningTasks > 0 ? t.chatBgJobsRunning.replace('{n}', String(runningTasks)) : t.dockTabTasks
+  const activeWorkCount = runningTasks + runningDelegations.length
+  const tasksLabel = activeWorkCount > 0 ? t.chatBgJobsRunning.replace('{n}', String(activeWorkCount)) : t.dockTabTasks
 
   return (
     <div ref={wrapRef} className="relative shrink-0" data-tauri-drag-region="false">
       <IconButton
-        label={runningTasks > 0 ? `${t.workspaceMenu} · ${tasksLabel}` : t.workspaceMenu}
+        label={activeWorkCount > 0 ? `${t.workspaceMenu} · ${tasksLabel}` : t.workspaceMenu}
         size="sm"
         variant="ghost"
-        onClick={() => setChoice(!open)}
+        disabled={readOnly}
+        onClick={() => {
+          rememberWorkspacePanelOpen(!open)
+          if (!inline) setPopoverOpen(!open)
+        }}
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-pressed={open && !inline}
         className="relative"
       >
         <SquareMenu size={15} strokeWidth={1.75} />
-        {runningTasks > 0 && !open && (
+        {activeWorkCount > 0 && !open && (
           <span aria-hidden className="absolute right-1 top-1 flex size-1.5">
             <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-75 motion-reduce:hidden" />
             <span className="relative inline-flex size-1.5 rounded-full bg-emerald-500" />
@@ -533,7 +561,7 @@ function WorkspaceActionsPanel({
         <div
           ref={panelRef}
           {...{ [PANEL_SCOPE_ATTR]: '' }}
-          className={`kv-menu custom-scrollbar fixed z-40 overflow-y-auto overscroll-contain !rounded-2xl !p-0 ${motionClass(presence.closing)}`}
+          className={`kv-menu custom-scrollbar fixed z-40 overflow-y-auto overscroll-contain !rounded-2xl !p-0 ${panelMotion}`}
           style={{
             top: place.top,
             right: place.right,
@@ -544,6 +572,7 @@ function WorkspaceActionsPanel({
           role={inline ? 'complementary' : 'dialog'}
           aria-label={t.workspaceMenu}
           aria-hidden={presence.closing || undefined}
+          {...(readOnly ? { inert: '' } : {})}
           data-inline={inline || undefined}
           data-tauri-drag-region="false"
           onContextMenu={(event) => {
@@ -586,6 +615,7 @@ function WorkspaceActionsPanel({
               <span className="min-w-0 flex-1 truncate">{name}</span>
             </PanelRow>}
             {show.openIn && workdir && <SplitRow
+              key={`open-in:${conversationId}`}
               icon={<OpenTargetIcon id={preferred} />}
               label={t.workspaceOpenIn.replace('{editor}', targetName(preferred))}
               onPrimary={() => openInTarget(preferred)}
@@ -600,6 +630,7 @@ function WorkspaceActionsPanel({
             />}
             {show.environment && environment && showGit && (
               <SplitRow
+                key={`environment:${conversationId}`}
                 icon={environment.worktree ? <FolderGit2 className={PANEL_ICON} /> : <Laptop className={PANEL_ICON} />}
                 label={environment.worktree ? t.workspaceEnvWorktree : t.workspaceEnvLocal}
                 meta={environment.worktreeBranch ?? (environment.locked ? undefined : t.workspaceEnvChoose)}
@@ -642,6 +673,7 @@ function WorkspaceActionsPanel({
           {showGit && state && !gitPending && (isRepo ? ((show.branch || show.gitActions || show.changes) &&
             <PanelSection>
               {show.branch && <SplitRow
+                key={`branch:${conversationId}`}
                 icon={busy === 'branch' ? <Loader2 className={`${PANEL_ICON} animate-spin`} /> : <GitBranch className={PANEL_ICON} />}
                 label={state.head || 'HEAD'}
                 meta={syncMeta}
@@ -657,6 +689,7 @@ function WorkspaceActionsPanel({
                 )}
               />}
               {show.gitActions && <SplitRow
+                key={`git-actions:${conversationId}`}
                 icon={done ? <Check className={`${PANEL_ICON} !text-emerald-500`} /> : busy && busy !== 'branch' && busy !== 'init' ? <Loader2 className={`${PANEL_ICON} animate-spin`} /> : quick.action === 'publish' ? <Globe className={PANEL_ICON} /> : quick.action === 'pull' ? <CloudDownload className={PANEL_ICON} /> : quick.action === 'commit' ? <GitCommitHorizontal className={PANEL_ICON} /> : <CloudUpload className={PANEL_ICON} />}
                 label={done ? <span role="status" aria-live="polite">{done}</span> : busy && busy !== 'branch' && busy !== 'init' ? busyLabel[busy] : actionLabel[quick.action]}
                 meta={!done && quick.kind === 'hint' && quick.hint !== 'busy' && !busy ? hintShort[quick.hint] : undefined}
@@ -701,7 +734,7 @@ function WorkspaceActionsPanel({
                   onCancel={() => setPublishing(false)}
                 />
               )}
-              {show.changes && <PanelRow icon={<FileDiff className={PANEL_ICON} />} onClick={onOpenGitPanel ? () => { setOpen(false); onOpenGitPanel() } : undefined}>
+              {show.changes && <PanelRow icon={<FileDiff className={PANEL_ICON} />} onClick={onOpenGitPanel ? () => { setPopoverOpen(false); onOpenGitPanel() } : undefined}>
                 <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
                   <span className="shrink-0">{t.workspaceChanges}</span>
                   <span className="min-w-0 truncate font-normal text-neutral-400">
@@ -734,54 +767,58 @@ function WorkspaceActionsPanel({
             conversationId={conversationId} lang={lang} active={open} presentation="panel" {...historyBranches}
           />}
 
-          {show.tasks && conversationId && tasks.length > 0 && <PanelSection>
+          {show.tasks && conversationId && tasks.length > 0 && <PanelSection key={`tasks:${conversationId}`}>
             <div className="flex items-center gap-2 px-2.5 pb-1 pt-1.5 text-[12px] font-medium text-neutral-400">
               <span className="min-w-0 flex-1">{t.chatBgJobs}</span>
-              {runningTasks > 0 && <span aria-label={tasksLabel} className="shrink-0 text-success">{runningTasks}</span>}
-              {onOpenTasks && <IconButton label={t.dockTabTasks} variant="ghost" size="sm" onClick={() => { setOpen(false); onOpenTasks() }}>
+              {runningTasks > 0 && <span aria-label={t.chatBgJobsRunning.replace('{n}', String(runningTasks))} className="shrink-0 text-success">{runningTasks}</span>}
+              {onOpenTasks && <IconButton label={t.dockTabTasks} variant="ghost" size="sm" onClick={() => { setPopoverOpen(false); onOpenTasks() }}>
                 <Activity size={14} />
               </IconButton>}
             </div>
             <div className="custom-scrollbar max-h-[13.5rem] overflow-y-auto">
               {activeTasks.map(task => <WorkspaceTaskRow key={`${task.source}:${task.id}`} task={task} conversationId={conversationId} lang={lang}
-                onOpen={onOpenTasks ? () => { setOpen(false); onOpenTasks() } : undefined} />)}
+                onOpen={onOpenTasks ? () => { setPopoverOpen(false); onOpenTasks() } : undefined} />)}
               {finishedTasks.length > 0 && <details className="group/finished-tasks">
                 <summary className={`${ITEM} list-none`}>
                   <ChevronRight size={14} className="shrink-0 transition-transform group-open/finished-tasks:rotate-90" aria-hidden="true" />
                   {t.chatBgFinished} · {finishedTasks.length}
                 </summary>
                 {finishedTasks.map(task => <WorkspaceTaskRow key={`${task.source}:${task.id}`} task={task} conversationId={conversationId} lang={lang}
-                  onOpen={onOpenTasks ? () => { setOpen(false); onOpenTasks() } : undefined} />)}
+                  onOpen={onOpenTasks ? () => { setPopoverOpen(false); onOpenTasks() } : undefined} />)}
               </details>}
             </div>
           </PanelSection>}
 
-          {show.subagents && roster && roster.agents.length > 0 && (
-            <PanelSection>
+          {show.subagents && ((roster?.agents.length ?? 0) + delegated.length + externalSubagents.running.length + externalSubagents.finished.length > 0) && (
+            <PanelSection key={`subagents:${conversationId}`}>
               <div className="flex items-center justify-between px-2.5 pb-1 pt-1.5 text-[12px] font-medium text-neutral-400">
                 <span>{t.workspaceSubagents}</span>
-                {roster.runningCount > 0 && (
+                {runningAgentCount > 0 && (
                   <span className="inline-flex items-center gap-1.5 font-normal text-success">
                     <span aria-hidden className="size-1.5 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" />
-                    {t.workspaceSubagentsRunningShort.replace('{n}', String(roster.runningCount))}
+                    {t.workspaceSubagentsRunningShort.replace('{n}', String(runningAgentCount))}
                   </span>
                 )}
               </div>
               <div className="custom-scrollbar max-h-[13.5rem] overflow-y-auto">
                 {runningAgents.map(agentRow)}
-                {finishedAgents.length > 0 && <details className="group/finished">
+                {runningDelegations.map(delegatedRow)}
+                <SharedSubagentGroup members={externalSubagents.running} flat />
+                {finishedAgentCount > 0 && <details className="group/finished">
                   <summary className={`${ITEM} list-none`}>
                     <ChevronRight size={14} className="shrink-0 transition-transform group-open/finished:rotate-90" aria-hidden="true" />
-                    {t.chatBgFinished} · {finishedAgents.length}
+                    {t.chatBgFinished} · {finishedAgentCount}
                   </summary>
                   {finishedAgents.map(agentRow)}
+                  {finishedDelegations.map(delegatedRow)}
+                  <SharedSubagentGroup members={externalSubagents.finished} flat />
                 </details>}
               </div>
             </PanelSection>
           )}
 
           {show.usage && usage && (
-            <WorkspaceUsageSection source={usage} conversationId={conversationId} active={open} lang={lang} />
+            <WorkspaceUsageSection source={usage} active={open} lang={lang} />
           )}
           {show.context && <WorkspaceContextSection contextState={contextState ?? null} lang={lang} />}
         </div>,

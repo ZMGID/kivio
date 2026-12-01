@@ -9,6 +9,7 @@ mod agent_host;
 pub(crate) mod attachments;
 
 pub(crate) mod catalog;
+pub(crate) mod history_tool_results;
 
 pub(crate) use catalog::create_assistant_via_builder;
 
@@ -25,12 +26,14 @@ pub(crate) mod worktree;
 mod tooling;
 
 mod messages;
+mod turn_model;
 
 mod sanitization;
 
 mod reply_runtime;
+pub(crate) use reply_runtime::CHAT_REPLY_BUSY_ERROR;
+use reply_runtime::MAX_REPLY_MODELS;
 pub(crate) use reply_runtime::{ChatReplyGuard, ChatSendReservation};
-use reply_runtime::{CHAT_REPLY_BUSY_ERROR, MAX_REPLY_MODELS};
 
 mod fan_out;
 

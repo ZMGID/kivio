@@ -5,6 +5,8 @@ import { MessageList } from './MessageList'
 import { getCoarse, patchSnapshot, reset, setCoarse } from './streamingStore'
 import type { ChatMessage } from './types'
 import type { ChatStreamPayload } from '../api/tauri'
+import { LangContext } from '../components/i18n'
+import { CHAT_PROTOCOL_VERSION } from '../generated/chatProtocol'
 import { createChatExecutionOwner } from './chatExecutionOwner'
 import { createChatStreamLifecycleOwner } from './chatStreamLifecycleOwner'
 import { createStreamPreviewOwner } from './streamPreviewOwner'
@@ -15,8 +17,9 @@ vi.mock('@tanstack/react-virtual', async (importOriginal) => {
   return {
     ...actual,
     useVirtualizer: (...args: Parameters<typeof actual.useVirtualizer>) => {
-      list = actual.useVirtualizer(...args)
-      return list
+      const instance = actual.useVirtualizer(...args)
+      if (args[0].getScrollElement()?.classList.contains('chat-scroll-viewport')) list = instance
+      return instance
     },
   }
 })
@@ -46,6 +49,55 @@ async function mount() {
 }
 
 describe('MessageList disclosure scroll anchoring', () => {
+  it.each([
+    { lang: 'zh', agent: 'Codex CLI', label: 'Connecting Codex' },
+    { lang: 'en', agent: 'Claude Code', label: 'Connecting Claude Code' },
+  ] as const)('shows $label in the $lang UI until dispatch', async ({ lang, agent, label }) => {
+    const preview = createStreamPreviewOwner()
+    const owner = createChatStreamLifecycleOwner(createChatExecutionOwner(), preview)
+    const identity = { scope: 'run', protocolVersion: CHAT_PROTOCOL_VERSION, conversationId: 'cli', runId: 'run', messageId: 'reply', seq: 1, baseRevision: 0 } as const
+    preview.activate(identity.conversationId)
+    owner.receive({ ...identity, type: 'run_started', recovery: null })
+    render(<LangContext.Provider value={lang}>
+      <MessageList conversationId={identity.conversationId} messages={[]} lang={lang} />
+    </LangContext.Provider>)
+    try {
+      expect(screen.getByRole('button', { name: 'Working' })).toBeVisible()
+      act(() => owner.receive({ ...identity, type: 'cli_connection_updated', agent }))
+      await screen.findByRole('button', { name: label })
+      expect(screen.queryByRole('button', { name: 'Working' })).toBeNull()
+      act(() => {
+        expect(owner.receive({ ...identity, runId: 'old-run', type: 'cli_connection_updated', agent: null }))
+          .toMatchObject({ kind: 'ignored' })
+      })
+      expect(screen.getByRole('button', { name: label })).toBeVisible()
+      act(() => owner.receive({ ...identity, type: 'cli_connection_updated', agent: null }))
+      await screen.findByRole('button', { name: 'Working' })
+      expect(screen.queryByRole('button', { name: label })).toBeNull()
+    } finally {
+      preview.dispose()
+    }
+  })
+
+  it.each([
+    { entry: 'send', title: 'Worked for ≈1m 33s' },
+    { entry: 'send', recorded: 2450, title: 'Worked for 2.5s' },
+    { entry: 'regenerate', title: 'Worked' },
+    { entry: 'send', gap: { start: 1, end: 3 }, title: 'Worked' },
+  ])('shows $title for a saved $entry reply', async ({ entry, recorded, gap, title }) => {
+    const messages: ChatMessage[] = [
+      { id: 'prompt', role: 'user', content: 'Question', timestamp: 10 },
+      {
+        id: 'reply', role: 'assistant', content: 'Answer', timestamp: 103,
+        run_entry: entry, stream_outcome: 'completed', run_duration_ms: recorded,
+        reasoning: 'Process details',
+      },
+    ]
+    render(<MessageList conversationId="saved-duration" messages={messages} historyGap={gap} />)
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByText(title, { exact: true })).toBeVisible()
+  })
+
   it('keeps a cancelled answer expanded without a stop notice after persistence and reopening', async () => {
     const message: ChatMessage = {
       id: 'cancelled-answer', role: 'assistant', content: '', timestamp: 1,

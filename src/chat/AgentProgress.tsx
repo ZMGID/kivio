@@ -1,8 +1,8 @@
 import { subagentProgress } from '../api/subagents'
 
-export function AgentStatus({ state, zh }: { state: string; zh: boolean }) {
+export function AgentStatus({ state, zh, label: customLabel }: { state: string; zh: boolean; label?: string }) {
   if (state === 'idle' || state === 'parked') return null
-  const label = (() => {
+  const label = customLabel ?? (() => {
     switch (state) {
       case 'running': return zh ? '运行中' : 'Running'
       case 'completed': return zh ? '已完成' : 'Completed'
@@ -10,6 +10,7 @@ export function AgentStatus({ state, zh }: { state: string; zh: boolean }) {
       case 'error': return zh ? '失败' : 'Failed'
       case 'aborted':
       case 'cancelled': return zh ? '已中断' : 'Cancelled'
+      case 'unknown': return zh ? '状态未知' : 'Unknown status'
       default: return zh ? '等待运行' : 'Queued'
     }
   })()

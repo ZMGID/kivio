@@ -19,10 +19,21 @@ async fn import_prepared(
 ) -> Result<String, String> {
     let lock = import_lock(def.id, session_id);
     let _guard = lock.lock().await;
-    if let Some(id) = existing_import(app, def.id, session_id).await? {
+    if let Some(id) = existing_import(app, def.id, session_id, &root).await? {
         return Ok(id);
     }
-    publish_import(app, project_id, def, session_id, root, history).await
+    let selected = ImportableSession {
+        agent_id: def.id.into(),
+        import_history: def.import.history_support(),
+        session_id: session_id.into(),
+        title: None,
+        cwd: root.clone(),
+        updated_at: None,
+        message_count: Some(history.0.len()),
+        already_imported: false,
+        bound_conversation_id: None,
+    };
+    publish_import(app, project_id, def, &selected, root, history).await
 }
 
 fn message(id: &str, role: &str, text: &str) -> ChatMessage {
@@ -68,6 +79,7 @@ async fn save_answer(
         None,
         Some("send"),
         Some(outcome),
+        93_000,
         None,
         None,
         None,
@@ -136,7 +148,8 @@ async fn dispatch(
     crate::external_agents::run::drive_persistent_turn(
         &control,
         &TurnDelivery::default(),
-        &|| true,
+        &|| Ok(()),
+        || {},
         None,
         &app.state::<crate::state::AppState>(),
         &conversation.id,
@@ -570,10 +583,12 @@ fn external_history_publication_and_recovery_on_real_files() {
         .await
         .unwrap();
         conversation = repository(app).get(app, branch_id).await.unwrap();
-        assert!(conversation
+        let cancelled = conversation
             .messages
             .iter()
-            .any(|message| message.id == "answer_cancelled"));
+            .find(|message| message.id == "answer_cancelled")
+            .unwrap();
+        assert_eq!(cancelled.run_duration_ms, Some(93_000));
         assert!(conversation.external_history.is_some());
         repository(app)
             .append_message(app, branch_id, message("user_c", "user", "continue C"))
@@ -666,6 +681,12 @@ fn external_history_publication_and_recovery_on_real_files() {
         .await
         .unwrap();
         conversation = repository(app).get(app, branch_id).await.unwrap();
+        let answer = conversation
+            .messages
+            .iter()
+            .find(|message| message.id == "answer_success")
+            .unwrap();
+        assert_eq!(answer.run_duration_ms, Some(93_000));
         assert!(conversation.external_history.is_none());
         dispatch(
             app,
@@ -846,5 +867,43 @@ fn external_history_publication_and_recovery_on_real_files() {
         .unwrap();
         assert_eq!(handoff.full_prompt.matches("repair request").count(), 1);
         state.chat_runtime().end_generation(&empty_id, generation);
+
+        let foreign = directory.path().join("other-workspace");
+        std::fs::create_dir(&foreign).unwrap();
+        let pi_file = workspace.join("pi-import-test.jsonl");
+        for (agent, protocol) in [
+            ("dsh", "dsh_json_rpc"),
+            ("antigravity", "antigravity_acp"),
+            ("pi", "pi_rpc"),
+        ] {
+            let native_id = format!("{agent}-native");
+            let source = (agent == "pi").then(|| pi_file.clone());
+            let imported = import_prepared(
+                app,
+                "proj_history",
+                get_agent_def(agent).unwrap(),
+                &native_id,
+                root.clone(),
+                (history(), source.clone(), None),
+            )
+            .await
+            .unwrap();
+            let reopened = repository(app).get(app, &imported).await.unwrap();
+            assert_eq!(reopened.messages[0].content, "prefix A");
+            assert_eq!(
+                reopened.agent_runtime.external_agent_id.as_deref(),
+                Some(agent)
+            );
+            let handle = crate::external_agents::session::load_live_handle(app, &imported).unwrap();
+            assert!(handle.can_resume(agent, protocol));
+            assert_eq!(handle.native_id, native_id);
+            assert_eq!(handle.cwd, root);
+            assert_eq!(handle.native_path.map(PathBuf::from), source);
+            assert!(
+                existing_import(app, agent, &native_id, &foreign.to_string_lossy())
+                    .await
+                    .is_err()
+            );
+        }
     });
 }

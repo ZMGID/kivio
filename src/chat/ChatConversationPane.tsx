@@ -1,16 +1,17 @@
 import { lazy, memo, Profiler, Suspense, useRef, type ProfilerOnRenderCallback, type ReactNode } from 'react'
-import { GitBranch, TriangleAlert, X } from 'lucide-react'
+import { TriangleAlert, X } from 'lucide-react'
 import { ChatImageViewer } from './ChatImageViewer'
 import { ConversationLoadingState } from './ConversationLoadingState'
+import { DelegationComposerStatus, DelegationOrigin } from './DelegationConversationStatus'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { useConversationTransition } from './conversationTransitionStore'
 import { useStreamCoarse } from './streamingStore'
 import { useBackgroundTaskWait } from './useBackgroundTaskWait'
 import { InputBar, type InputBarProps } from './InputBar'
+import { AgentIcon } from '../components/AgentIcon'
 import { KivioBlob, type KivioBlobHandle } from './KivioBlob'
 import { useEmptyHeroJab, useEmptyHeroLine } from './emptyHero'
 import { TypewriterText } from './TypewriterText'
-import { QueuedMessages } from './QueuedMessages'
 import { IconButton } from '../components/Button'
 import type { QueuedMessage } from './hooks/useMessageQueue'
 import type { MessageListProps } from './MessageList'
@@ -33,6 +34,7 @@ function MessageListLoading() {
 }
 
 function EmptyHeroHeading({
+  externalAgentId,
   lang,
   assistantName,
   projectName,
@@ -40,6 +42,7 @@ function EmptyHeroHeading({
   seed,
   active,
 }: {
+  externalAgentId?: string | null
   lang: Lang
   assistantName: string | null
   projectName: string | null
@@ -60,13 +63,20 @@ function EmptyHeroHeading({
   const text = jab ?? greeting
   return (
     <div className="chat-motion-fade-up chat-empty-hero-heading">
-      <KivioBlob ref={blobRef} size={56} mood="idle" onPoke={onPoke} />
+      {externalAgentId ? (
+        <button type="button" className="flex size-14 shrink-0 cursor-pointer items-center justify-center" onClick={onPoke} aria-label={externalAgentId}>
+          <AgentIcon id={externalAgentId} size={36} />
+        </button>
+      ) : (
+        <KivioBlob ref={blobRef} size={56} mood="idle" onPoke={onPoke} />
+      )}
       <h2
         className="chat-empty-hero-title cursor-pointer select-none"
         onPointerDown={(event) => {
           if (event.button !== 0) return
           event.preventDefault()
-          blobRef.current?.pokeAt(event.clientX)
+          if (blobRef.current) blobRef.current.pokeAt(event.clientX)
+          else onPoke()
         }}
       >
         <TypewriterText text={text} active={active} />
@@ -85,6 +95,7 @@ export interface ChatConversationPaneProps {
   onNewConversation: () => void
   protocolVersionMismatch: boolean
   showEmptyHero: boolean
+  externalAgentId?: string | null
   currentAssistantName: string | null
   selectedProjectName: string | null
   selectedSetName: string | null
@@ -93,16 +104,18 @@ export interface ChatConversationPaneProps {
   hookWarning: ChatHookPayload | null
   currentConversationId: string | null
   onDismissHookWarning: () => void
-  forkOrigin: { sourceId: string; title: string } | null
-  onSelectConversation: (id: string) => void
   importedHistoryStale: boolean
   pendingSlot: ReactNode
   goalSlot?: ReactNode
   queuedMessages: QueuedMessage[]
+  canInsertQueuedMessage: boolean
+  onInsertQueuedMessage: (id: string) => void
   onRemoveQueuedMessage: (id: string) => void
   onRestoreQueuedMessage: (messageId: string) => void
   lang: Lang
   imageViewerItem: ChatImageViewerItem | null
+  imageViewerToolbarInTitlebar?: boolean
+  imageViewerToolbarHost?: HTMLDivElement | null
   onCloseImageViewer: () => void
   onRender: ProfilerOnRenderCallback
 }
@@ -123,6 +136,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   onNewConversation,
   protocolVersionMismatch,
   showEmptyHero,
+  externalAgentId,
   currentAssistantName,
   selectedProjectName,
   selectedSetName,
@@ -131,16 +145,18 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   hookWarning,
   currentConversationId,
   onDismissHookWarning,
-  forkOrigin,
-  onSelectConversation,
   importedHistoryStale,
   pendingSlot,
   goalSlot,
   queuedMessages,
+  canInsertQueuedMessage,
+  onInsertQueuedMessage,
   onRemoveQueuedMessage,
   onRestoreQueuedMessage,
   lang,
   imageViewerItem,
+  imageViewerToolbarInTitlebar = false,
+  imageViewerToolbarHost = null,
   onCloseImageViewer,
   onRender,
 }: ChatConversationPaneProps) {
@@ -183,10 +199,13 @@ export const ChatConversationPane = memo(function ChatConversationPane({
       )}
 
       <div className="relative flex min-h-0 flex-1 flex-col">
+        <DelegationOrigin conversationId={awaitingConversation ? null : currentConversationId} lang={lang}
+          onOpenConversation={messageListProps.onOpenConversation} />
         {showEmptyHero ? (
-          <div data-momo-region className="chat-content-inset chat-empty-hero flex flex-1 flex-col items-center justify-center px-6 pb-10">
+          <div data-momo-region className="chat-content-inset chat-empty-hero custom-scrollbar flex flex-1 flex-col items-center px-6 pb-10">
             <div className="chat-empty-hero-stack relative z-10 w-full max-w-4xl">
               <EmptyHeroHeading
+                externalAgentId={externalAgentId}
                 lang={lang}
                 assistantName={currentAssistantName}
                 projectName={selectedProjectName}
@@ -222,20 +241,6 @@ export const ChatConversationPane = memo(function ChatConversationPane({
               </div>
             )}
 
-            {forkOrigin && (
-              <div className="chat-content-inset flex justify-center px-4 pt-2">
-                <button
-                  type="button"
-                  onClick={() => onSelectConversation(forkOrigin.sourceId)}
-                  className="inline-flex max-w-full items-center gap-1 rounded-full bg-neutral-100 px-2.5 py-1 text-[11px] text-neutral-500 transition-colors hover:bg-neutral-200 hover:text-neutral-700"
-                  title={`分叉自「${forkOrigin.title}」，点击回到源对话`}
-                >
-                  <GitBranch size={12} strokeWidth={2} className="shrink-0" />
-                  <span className="truncate">分叉自 {forkOrigin.title}</span>
-                </button>
-              </div>
-            )}
-
             {importedHistoryStale && (
               <div className="chat-content-inset flex justify-center px-4 pt-2">
                 <span
@@ -250,27 +255,21 @@ export const ChatConversationPane = memo(function ChatConversationPane({
             <Suspense fallback={<MessageListLoading />}>
               <Profiler id="MessageList" onRender={onRender}>
                 {/* 不按会话 key 重建：切换时复用同一列表，避免整块卸载重挂造成的闪烁。 */}
-                <MessageList {...messageListProps} pendingInjections={queuedMessages} waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
+                <MessageList {...messageListProps} pendingInjections={queuedMessages}
+                  canInsertQueuedMessage={canInsertQueuedMessage}
+                  onInsertQueuedMessage={onInsertQueuedMessage}
+                  onRemoveQueuedMessage={onRemoveQueuedMessage}
+                  onRestoreQueuedMessage={onRestoreQueuedMessage}
+                  waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
               </Profiler>
             </Suspense>
 
             {pendingSlot}
 
-            {queuedMessages.length > 0 && (
-              <div className="chat-content-inset shrink-0 px-6">
-                <div className="mx-auto w-full max-w-4xl">
-                  <QueuedMessages
-                    messages={queuedMessages}
-                    onRemove={onRemoveQueuedMessage}
-                    onRestore={onRestoreQueuedMessage}
-                    lang={lang}
-                  />
-                </div>
-              </div>
-            )}
-
             <VoiceComposerOrb lang={lang} conversationId={currentConversationId} />
-            <InputBar {...inputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
+            <InputBar {...inputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait}
+              backgroundTaskSlot={!streaming && !streamFrozen && !awaitingConversation && currentConversationId
+                ? <DelegationComposerStatus conversationId={currentConversationId} lang={lang} /> : undefined} />
           </>
         )}
         {awaitingConversation && <ConversationLoadingState />}
@@ -278,7 +277,15 @@ export const ChatConversationPane = memo(function ChatConversationPane({
 
       {imageViewerItem && (
         <div className="absolute inset-0 z-40 flex flex-col">
-          <ChatImageViewer item={imageViewerItem} onClose={onCloseImageViewer} />
+          <ChatImageViewer
+            item={imageViewerItem}
+            onClose={onCloseImageViewer}
+            toolbarInTitlebar={imageViewerToolbarInTitlebar}
+            toolbarHost={imageViewerToolbarHost}
+            usesNativeTitlebar={usesNativeTitlebar}
+            sidebarCollapsed={sidebarCollapsed}
+            titlebarMacInsetClass={titlebarMacInsetClass}
+          />
         </div>
       )}
     </div>

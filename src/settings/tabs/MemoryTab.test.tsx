@@ -80,6 +80,12 @@ describe('MemoryTab', () => {
     expect(props.onSaveLayer).toHaveBeenCalledWith('l1')
   })
 
+  it('明确放弃草稿时只重载对应的层', async () => {
+    const props = renderTab({ memoryDrafts: { l1: 'L1 内容', l2: 'L2 草稿' } })
+    await userEvent.click(screen.getByRole('button', { name: '放弃草稿并重载' }))
+    expect(props.onRefresh).toHaveBeenCalledWith('l2')
+  })
+
   it('L1 超 5000 字节时禁用保存', () => {
     renderTab({
       memoryDrafts: { l1: 'x'.repeat(5001), l2: 'L2 内容' },

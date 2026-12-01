@@ -38,6 +38,8 @@ import Volcengine from '@lobehub/icons/es/Volcengine/components/Color'
 import Bailian from '@lobehub/icons/es/Bailian/components/Color'
 import Baichuan from '@lobehub/icons/es/Baichuan/components/Color'
 import Hunyuan from '@lobehub/icons/es/Hunyuan/components/Color'
+import TencentCloud from '@lobehub/icons/es/TencentCloud/components/Color'
+import LongCat from '@lobehub/icons/es/LongCat/components/Color'
 import Spark from '@lobehub/icons/es/Spark/components/Color'
 import ModelScope from '@lobehub/icons/es/ModelScope/components/Color'
 import GiteeAI from '@lobehub/icons/es/GiteeAI/components/Mono'
@@ -46,6 +48,8 @@ import PPIO from '@lobehub/icons/es/PPIO/components/Color'
 import Infinigence from '@lobehub/icons/es/Infinigence/components/Color'
 import DeepInfra from '@lobehub/icons/es/DeepInfra/components/Color'
 import Cerebras from '@lobehub/icons/es/Cerebras/components/Color'
+import SambaNova from '@lobehub/icons/es/SambaNova/components/Color'
+import Vercel from '@lobehub/icons/es/Vercel/components/Mono'
 import Hyperbolic from '@lobehub/icons/es/Hyperbolic/components/Color'
 import LmStudio from '@lobehub/icons/es/LmStudio/components/Mono'
 import Vllm from '@lobehub/icons/es/Vllm/components/Color'
@@ -68,32 +72,16 @@ function Kimi({ size = 16, style }: { size?: number; style?: CSSProperties }) {
   return <KimiMono size={size} style={{ ...style, color: '#007CFF' }} />
 }
 
-/** lobehub 的 XiaomiMiMo Mono 是整段字标，18px 格子里会糊成「XIAOMI MIMO」字。橙色 Mi 标在格子里才认得出。 */
-function XiaomiMiMoMark({ size = 16, style }: { size?: number; style?: CSSProperties }) {
-  return (
-    <span
-      style={{
-        width: size,
-        height: size,
-        borderRadius: Math.max(3, Math.round(size * 0.22)),
-        background: '#FF6900',
-        color: '#fff',
-        display: 'inline-flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        fontSize: Math.max(7, Math.round(size * 0.42)),
-        fontWeight: 700,
-        lineHeight: 1,
-        letterSpacing: '-0.05em',
-        flexShrink: 0,
-        ...style,
-      }}
-      aria-hidden
-    >
-      Mi
-    </span>
-  )
+function providerImage(src: string): Glyph {
+  return function ProviderImage({ size = 16, style }) {
+    return <img src={src} alt="" width={size} height={size} style={{ flexShrink: 0, ...style }} />
+  }
 }
+
+// https://mimo.mi.com/favicon.png
+const XiaomiMiMoMark = providerImage('/provider-icons/xiaomi-mimo.png')
+// https://crab-ai.net/brand/pwa-rounded-192x192.png
+const CrabAiMark = providerImage('/provider-icons/crab-ai.png')
 
 /** 合租巴士 / Hezubus 没有 lobehub 标，用品牌黄橙巴士缩成格子图标。 */
 function HezubusMark({ size = 16, style }: { size?: number; style?: CSSProperties }) {
@@ -123,7 +111,8 @@ function HezubusMark({ size = 16, style }: { size?: number; style?: CSSPropertie
 // First match wins; tested case-insensitively against the model id.
 const MODEL_ICON_MAP: Array<[RegExp, Glyph]> = [
   [/gpt|chatgpt|openai|codex|dall[-·]?e|(?:^|[-/])o[134](?:-|$)/, G(OpenAI)],
-  [/claude|anthropic/, G(Claude)],
+  // Claude Code 的模型是别名（opus / sonnet[1m] / haiku），不带 claude 前缀。
+  [/claude|anthropic|^(?:opus|sonnet|haiku)(?:[-[]|$)/, G(Claude)],
   [/gemma/, G(Gemma)],
   [/gemini|palm|bison/, G(Gemini)],
   [/deepseek/, G(DeepSeek)],
@@ -186,6 +175,12 @@ export function ModelIcon({ model, size = 18, className }: ModelIconProps) {
 // eslint-disable-next-line react-refresh/only-export-components -- test-only helper
 export { matchGlyph as _matchGlyphForTest }
 
+/** 认得出品牌才有图标；认不出时 ModelIcon 会画首字母方块，不适合放在胶囊这类要求干净的位置。 */
+// eslint-disable-next-line react-refresh/only-export-components -- 与 ModelIcon 同源的匹配规则
+export function hasModelIcon(model: string): boolean {
+  return matchGlyph(model) !== null
+}
+
 // 供应商图标注册表。key 即持久化到设置里的图标标识（settings.providerIcons）。
 // eslint-disable-next-line react-refresh/only-export-components -- 图标表与组件同源，拆文件只为 HMR 不值当
 export const PROVIDER_BRANDS: Record<string, Glyph> = {
@@ -223,6 +218,8 @@ export const PROVIDER_BRANDS: Record<string, Glyph> = {
   Bailian: G(Bailian),
   Baichuan: G(Baichuan),
   Hunyuan: G(Hunyuan),
+  TencentCloud: G(TencentCloud),
+  LongCat: G(LongCat),
   Spark: G(Spark),
   ModelScope: G(ModelScope),
   GiteeAI: G(GiteeAI),
@@ -231,6 +228,8 @@ export const PROVIDER_BRANDS: Record<string, Glyph> = {
   Infinigence: G(Infinigence),
   DeepInfra: G(DeepInfra),
   Cerebras: G(Cerebras),
+  SambaNova: G(SambaNova),
+  Vercel: G(Vercel),
   Hyperbolic: G(Hyperbolic),
   LmStudio: G(LmStudio),
   Vllm: G(Vllm),
@@ -243,6 +242,7 @@ export const PROVIDER_BRANDS: Record<string, Glyph> = {
   Voyage: G(Voyage),
   XiaomiMiMo: XiaomiMiMoMark,
   OpenCode: G(OpenCode),
+  CrabAi: CrabAiMark,
   Hezubus: HezubusMark,
 }
 
@@ -254,6 +254,7 @@ export const PROVIDER_PICKER_KEYS: string[] = [
   'XiaomiMiMo',
   'Minimax',
   'OpenCode',
+  'CrabAi',
   'Hezubus',
   'DeepSeek',
   'OpenAI',
@@ -273,6 +274,8 @@ export const PROVIDER_PICKER_KEYS: string[] = [
   'Bailian',
   'Wenxin',
   'Hunyuan',
+  'TencentCloud',
+  'LongCat',
   'Spark',
   'Baichuan',
   'Yi',
@@ -290,6 +293,8 @@ export const PROVIDER_PICKER_KEYS: string[] = [
   'Vllm',
   'Xinference',
   'Cerebras',
+  'SambaNova',
+  'Vercel',
   'Hyperbolic',
   'DeepInfra',
   'Novita',
@@ -308,6 +313,7 @@ export const PROVIDER_PICKER_KEYS: string[] = [
 // 自动匹配：先按 baseUrl 的域名，再按名字。用户改名成「小白」也能靠域名认出来。
 const PROVIDER_ICON_MAP: Array<[RegExp, string]> = [
   [/openrouter/, 'OpenRouter'],
+  [/crab-ai\.net|\bcrab[- ]ai\b/, 'CrabAi'],
   [/hezubus|合租巴士/, 'Hezubus'],
   [/opencode/, 'OpenCode'],
   [/xiaomi|xiaomimimo|mimo\.mi|token-plan/, 'XiaomiMiMo'],
@@ -330,7 +336,9 @@ const PROVIDER_ICON_MAP: Array<[RegExp, string]> = [
   [/volces|volcengine|ark\.cn|火山/, 'Volcengine'],
   [/dashscope|aliyun|bailian|百炼|通义/, 'Bailian'],
   [/baichuan|百川/, 'Baichuan'],
-  [/hunyuan|混元|tencent|tokenhub/, 'Hunyuan'],
+  [/\btokenhub\b/, 'TencentCloud'],
+  [/hunyuan|混元|tencent/, 'Hunyuan'],
+  [/longcat/, 'LongCat'],
   [/xf-yun|iflytek|spark|讯飞|星火/, 'Spark'],
   [/modelscope|魔搭/, 'ModelScope'],
   [/gitee/, 'GiteeAI'],
@@ -339,6 +347,8 @@ const PROVIDER_ICON_MAP: Array<[RegExp, string]> = [
   [/infini|infinigence|无问/, 'Infinigence'],
   [/deepinfra/, 'DeepInfra'],
   [/cerebras/, 'Cerebras'],
+  [/sambanova/, 'SambaNova'],
+  [/vercel/, 'Vercel'],
   [/hyperbolic/, 'Hyperbolic'],
   [/lmstudio|lm-studio|127\.0\.0\.1:1234|localhost:1234/, 'LmStudio'],
   [/vllm/, 'Vllm'],

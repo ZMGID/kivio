@@ -36,8 +36,25 @@ use tokio::{
 
 use crate::html_render;
 
+mod catalog;
+mod client;
+mod developer;
+mod services;
+pub(crate) use developer::device;
+pub(crate) use developer::remove_thread_watches;
+pub(crate) use developer::{load_linked_pull_requests, LinkedPullRequest};
+pub(crate) mod gemini_questions;
+pub(crate) mod peers;
+pub(crate) mod stdio;
 #[cfg(test)]
 mod voice_tests;
+mod webhook;
+mod workflow_hooks;
+mod workspace;
+
+use crate::chat::orchestration::{Caller, Tool};
+use catalog::{CatalogCall, ToolCatalog};
+pub(crate) use catalog::{TOOL_CALL, TOOL_SEARCH};
 
 pub(crate) const SERVER_NAME: &str = "Kivio-server";
 pub(crate) const MAX_BODY: usize = 256 * 1024;
@@ -69,46 +86,22 @@ fn server_info(version: &str) -> Value {
 #[derive(Clone, Copy)]
 pub(crate) enum ToolScope {
     Chat,
+    AntigravityChat,
+    GeminiChat,
     Voice,
 }
 
 impl ToolScope {
-    fn tools(self) -> Vec<Value> {
-        use crate::mcp::types;
-
-        match self {
-            Self::Chat => html_render::tool_definitions(),
-            Self::Voice => [
-                types::native_kivio_list_agents_tool(),
-                types::native_kivio_list_projects_tool(),
-                types::native_kivio_list_conversations_tool(),
-                types::native_kivio_read_conversation_tool(),
-                types::native_kivio_create_conversation_tool(),
-                types::native_kivio_send_message_tool(),
-                types::native_kivio_interrupt_tool(),
-            ]
-            .into_iter()
-            .map(|tool| {
-                json!({
-                    "name": tool.name,
-                    "description": tool.description,
-                    "inputSchema": tool.input_schema,
-                })
-            })
-            .collect(),
-        }
-    }
-
     fn body_limit(self) -> usize {
         match self {
-            Self::Chat => MAX_CHAT_BODY,
+            Self::Chat | Self::AntigravityChat | Self::GeminiChat => MAX_CHAT_BODY,
             Self::Voice => MAX_BODY,
         }
     }
 
     fn timeout_message(self) -> &'static str {
         match self {
-            Self::Chat => CHAT_TIMEOUT_MESSAGE,
+            Self::Chat | Self::AntigravityChat | Self::GeminiChat => CHAT_TIMEOUT_MESSAGE,
             Self::Voice => "Voice tool timed out; its outcome may be unknown",
         }
     }
@@ -118,6 +111,7 @@ pub(crate) struct ToolOutput {
     pub text: String,
     pub structured: Option<Value>,
     pub image_png_base64: Option<String>,
+    pub(crate) pending_image: Option<services::PendingImage>,
 }
 
 impl From<String> for ToolOutput {
@@ -126,15 +120,28 @@ impl From<String> for ToolOutput {
             text,
             structured: None,
             image_png_base64: None,
+            pending_image: None,
         }
     }
 }
+impl From<Value> for ToolOutput {
+    fn from(value: Value) -> Self {
+        Self {
+            text: value.to_string(),
+            structured: Some(value),
+            image_png_base64: None,
+            pending_image: None,
+        }
+    }
+}
+
 impl From<html_render::HtmlToolResult> for ToolOutput {
     fn from(result: html_render::HtmlToolResult) -> Self {
         Self {
             text: result.text,
             structured: result.structured,
             image_png_base64: result.image_png_base64,
+            pending_image: None,
         }
     }
 }
@@ -142,36 +149,52 @@ impl From<html_render::HtmlToolResult> for ToolOutput {
 pub(crate) trait Backend: Clone + Send + Sync + 'static {
     fn scope(&self) -> ToolScope;
 
+    fn deferred_tools(&self) -> Vec<Value> {
+        Vec::new()
+    }
+
     fn call(
         &self,
         name: &str,
         arguments: &Value,
     ) -> impl Future<Output = Result<ToolOutput, String>> + Send;
 
-    fn complete(&self, _name: &str, output: ToolOutput) -> Result<ToolOutput, String> {
+    fn complete(
+        &self,
+        _name: &str,
+        _arguments: &Value,
+        output: ToolOutput,
+        _deadline: Instant,
+    ) -> Result<ToolOutput, String> {
         Ok(output)
     }
 
     fn revoke(&self) {}
 
     fn working(&self, _count: usize) {}
+    #[cfg(test)]
+    fn record_wire_call(&self, _name: &str) {}
 }
 
 struct Control {
     negotiated: Option<&'static str>,
     initialized: bool,
+    discovered: Option<std::collections::BTreeSet<String>>,
     calls: HashMap<String, Option<oneshot::Sender<()>>>,
 }
 
 struct Session<B> {
     backend: B,
     scope: ToolScope,
-    tools: Vec<Value>,
+    catalog: ToolCatalog,
     control: Mutex<Control>,
     shutdown: watch::Sender<bool>,
 }
 
 struct ServerState<B> {
+    peers: peers::Book,
+    webhooks: webhook::Webhooks,
+    workflow_hooks: workflow_hooks::WorkflowHooks,
     host: String,
     origin: String,
     sessions: Mutex<HashMap<String, Arc<Session<B>>>>,
@@ -250,13 +273,15 @@ impl<B: Backend> Server<B> {
             }
             let (shutdown, _) = watch::channel(false);
             let scope = backend.scope();
+            let catalog = ToolCatalog::new(scope, backend.deferred_tools());
             let session = Arc::new(Session {
                 backend,
                 scope,
-                tools: scope.tools(),
+                catalog,
                 control: Mutex::new(Control {
                     negotiated: None,
                     initialized: false,
+                    discovered: None,
                     calls: HashMap::new(),
                 }),
                 shutdown,
@@ -274,6 +299,7 @@ impl<B: Backend> Server<B> {
     }
 
     fn shutdown(&self) {
+        self.owner.state.peers.close();
         let mut sessions = self
             .owner
             .state
@@ -281,6 +307,8 @@ impl<B: Backend> Server<B> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.owner.state.shutdown.send_replace(true);
+        self.owner.state.webhooks.clear();
+        self.owner.state.workflow_hooks.clear();
         self.owner.task.abort();
         for (_, session) in sessions.drain() {
             let _control = session.control.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,6 +329,9 @@ async fn start_server<B: Backend>() -> Result<Server<B>, String> {
     let origin = format!("http://{host}");
     let (shutdown, _) = watch::channel(false);
     let state = Arc::new(ServerState {
+        peers: peers::Book::default(),
+        webhooks: Default::default(),
+        workflow_hooks: Default::default(),
         host,
         origin,
         sessions: Mutex::new(HashMap::new()),
@@ -324,10 +355,22 @@ async fn start_server<B: Backend>() -> Result<Server<B>, String> {
 }
 
 #[derive(Clone)]
+pub(crate) enum ChatMcpClient {
+    Standard,
+    Antigravity,
+    Gemini(gemini_questions::GeminiQuestions),
+}
+
+#[derive(Clone)]
 pub(crate) enum AppBackend {
     Chat {
         app: AppHandle,
         conversation_id: String,
+        client: ChatMcpClient,
+        files: client::SessionFiles,
+        links: peers::Outgoing,
+        previews: html_render::live::PreviewBook,
+        orchestration_grant: Option<String>,
     },
     Voice {
         app: AppHandle,
@@ -360,10 +403,38 @@ impl AppBackend {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestWireCalls(pub parking_lot::Mutex<Vec<(String, String)>>);
+
 impl Backend for AppBackend {
+    #[cfg(test)]
+    fn record_wire_call(&self, name: &str) {
+        if let Self::Chat {
+            app,
+            conversation_id,
+            ..
+        } = self
+        {
+            if let Some(calls) = app.try_state::<TestWireCalls>() {
+                calls
+                    .0
+                    .lock()
+                    .push((conversation_id.clone(), name.to_owned()));
+            }
+        }
+    }
     fn scope(&self) -> ToolScope {
         match self {
             Self::Voice { .. } => ToolScope::Voice,
+            Self::Chat {
+                client: ChatMcpClient::Gemini(_),
+                ..
+            } => ToolScope::GeminiChat,
+            Self::Chat {
+                client: ChatMcpClient::Antigravity,
+                ..
+            } => ToolScope::AntigravityChat,
             Self::Chat { .. } => ToolScope::Chat,
             #[cfg(test)]
             Self::Test { scope } => *scope,
@@ -372,19 +443,159 @@ impl Backend for AppBackend {
         }
     }
 
+    fn deferred_tools(&self) -> Vec<Value> {
+        match self {
+            Self::Voice { app, .. } => voice_deferred_tools(app),
+            Self::Chat {
+                app,
+                conversation_id,
+                orchestration_grant,
+                client: chat_client,
+                ..
+            } if app
+                .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+                .is_some() =>
+            {
+                let source = crate::chat::orchestration::workspace_source(
+                    app,
+                    conversation_id,
+                    orchestration_grant.as_deref(),
+                    true,
+                );
+                let writable = source.is_ok();
+                let source = source
+                    .or_else(|_| {
+                        crate::chat::orchestration::workspace_source(
+                            app,
+                            conversation_id,
+                            orchestration_grant.as_deref(),
+                            false,
+                        )
+                    })
+                    .ok();
+                let readable = source.is_some();
+                let can_link = writable
+                    && app
+                        .state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+                        .owner(conversation_id)
+                        .is_none();
+                crate::chat::orchestration::Tool::definitions_for_scope(
+                    crate::scheduled_tasks::tools::mcp_enabled(app),
+                    writable,
+                )
+                .filter(|_| readable)
+                .chain(workspace::definitions(writable).filter(|_| readable))
+                .map(|definition| peers::include_peer_targets(definition, can_link, chat_client))
+                .chain(developer::definitions(writable, can_link).filter(|_| readable))
+                .chain(
+                    client::ClientTool::definitions(
+                        matches!(chat_client, ChatMcpClient::Gemini(_)),
+                        writable,
+                    )
+                    .filter(|_| readable),
+                )
+                .chain(services::definitions(app, source.as_ref(), writable))
+                .chain(peers::definitions().filter(|_| can_link))
+                .chain(readable.then(html_render::live::definition))
+                .chain(
+                    (writable && crate::scheduled_tasks::tools::mcp_enabled(app))
+                        .then(webhook::definition),
+                )
+                .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     async fn call(&self, name: &str, arguments: &Value) -> Result<ToolOutput, String> {
         match self {
-            Self::Voice { app, .. } => {
-                crate::chat::voice_orchestrator::call_tool(app, name, arguments)
-                    .await
-                    .map(ToolOutput::from)
+            Self::Voice { app, .. } => execute_voice_tool(app, name, arguments).await,
+            Self::Chat {
+                client: ChatMcpClient::Gemini(questions),
+                ..
+            } if name == gemini_questions::TOOL => {
+                questions.ask(arguments.clone()).await.map(Into::into)
             }
             Self::Chat {
                 app,
                 conversation_id,
-            } => html_render::call_tool(app, conversation_id, name, arguments)
-                .await
-                .map(Into::into),
+                orchestration_grant,
+                files,
+                links,
+                previews,
+                ..
+            } => {
+                let grant = orchestration_grant.as_deref();
+                if peers::handles(name, arguments) {
+                    return peers::call(app, conversation_id, grant, links, name, arguments)
+                        .await
+                        .map(Into::into);
+                }
+                if name == webhook::NAME {
+                    let owner = app.state::<KivioServer>();
+                    let server = owner.server.get().ok_or("MCP listener unavailable")?;
+                    let state = &server.owner.state;
+                    return Ok(state
+                        .webhooks
+                        .configure(&state.origin, app, conversation_id, grant, arguments)
+                        .await?
+                        .into());
+                }
+                if workflow_hooks::handles(name, arguments) {
+                    let owner = app.state::<KivioServer>();
+                    let server = owner.server.get().ok_or("MCP listener unavailable")?;
+                    let state = &server.owner.state;
+                    return state
+                        .workflow_hooks
+                        .configure(&state.origin, app, conversation_id, grant, arguments)
+                        .await
+                        .map(Into::into);
+                }
+                if name == html_render::live::NAME {
+                    crate::chat::orchestration::workspace_source(
+                        app,
+                        conversation_id,
+                        grant,
+                        false,
+                    )?;
+                    return previews.call(app, conversation_id, grant, arguments).await;
+                }
+                if let Some(service) = services::Service::find(name) {
+                    return service.call(app, conversation_id, grant, arguments).await;
+                }
+                if let Some(tool) = client::ClientTool::find(name) {
+                    return Ok(tool
+                        .call(app, conversation_id, grant, files, arguments)
+                        .await?
+                        .into());
+                }
+                if let Some(tool) = developer::find(name) {
+                    return tool.call(app, conversation_id, grant, arguments).await;
+                }
+                if let Some(result) =
+                    workspace::call(app, conversation_id, grant, name, arguments.clone()).await
+                {
+                    return result.map(Into::into);
+                }
+                match crate::chat::orchestration::Tool::find(name) {
+                    Some(tool) => {
+                        let value = tool
+                            .call(
+                                app,
+                                Caller::Chat {
+                                    source: conversation_id,
+                                    grant: orchestration_grant.as_deref(),
+                                },
+                                arguments.clone(),
+                            )
+                            .await?;
+                        Ok(value.into())
+                    }
+                    None => html_render::call_tool(app, conversation_id, name, arguments)
+                        .await
+                        .map(Into::into),
+                }
+            }
             #[cfg(test)]
             Self::Test { .. } => Err("Test credential has no tool backend".to_string()),
             #[cfg(test)]
@@ -401,14 +612,48 @@ impl Backend for AppBackend {
         }
     }
 
-    fn complete(&self, name: &str, output: ToolOutput) -> Result<ToolOutput, String> {
+    fn complete(
+        &self,
+        name: &str,
+        arguments: &Value,
+        mut output: ToolOutput,
+        deadline: Instant,
+    ) -> Result<ToolOutput, String> {
+        if let Self::Chat {
+            app,
+            conversation_id,
+            orchestration_grant,
+            ..
+        } = self
+        {
+            if let Some(image) = output.pending_image.take() {
+                return image.publish(
+                    app,
+                    conversation_id,
+                    orchestration_grant.as_deref(),
+                    output,
+                    deadline,
+                );
+            }
+        }
         match self.conversation_id() {
-            Some(conversation_id) => chat_tool_output(conversation_id, name, output),
+            Some(conversation_id) => chat_tool_output(conversation_id, name, arguments, output),
             None => Ok(output),
         }
     }
 
     fn revoke(&self) {
+        if let Self::Chat {
+            files,
+            previews,
+            links,
+            ..
+        } = self
+        {
+            links.close();
+            files.clear();
+            previews.revoke();
+        }
         if let Some(conversation_id) = self.conversation_id() {
             html_render::clear_pending_renders(conversation_id);
         }
@@ -431,6 +676,7 @@ impl Backend for AppBackend {
 fn chat_tool_output(
     conversation_id: &str,
     name: &str,
+    arguments: &Value,
     result: ToolOutput,
 ) -> Result<ToolOutput, String> {
     if name == html_render::HTML_RENDER_TOOL {
@@ -440,34 +686,88 @@ fn chat_tool_output(
             .ok_or_else(|| "HTML render returned no reference".to_string())?;
         let reference = html_render::HtmlRenderReference::deserialize(structured)
             .map_err(|error| format!("Invalid HTML render reference: {error}"))?;
-        html_render::record_pending_render(conversation_id, reference);
+        html_render::record_pending_render(conversation_id, reference, arguments);
     }
     Ok(result)
 }
 
 fn complete_tool_call<B: Backend>(
     session: &Session<B>,
-    name: &str,
+    key: &str,
+    call: CatalogCall<'_>,
     output: ToolOutput,
-) -> Option<Result<ToolOutput, String>> {
-    let _control = session
+    deadline: Instant,
+) -> Result<Result<ToolOutput, String>, StatusCode> {
+    let control = session
         .control
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if *session.shutdown.borrow() {
-        return None;
+        return Err(StatusCode::UNAUTHORIZED);
     }
-    Some(session.backend.complete(name, output))
+    if !control.calls.get(key).is_some_and(Option::is_some) {
+        return Err(StatusCode::ACCEPTED);
+    }
+    if Instant::now() >= deadline {
+        return Ok(Err(session.scope.timeout_message().into()));
+    }
+    Ok(match call {
+        CatalogCall::Invoke { name, arguments } => {
+            session.backend.complete(name, arguments, output, deadline)
+        }
+        CatalogCall::Search(_) | CatalogCall::Names(_) => Ok(output),
+    })
 }
 
 #[derive(Default)]
 pub(crate) struct KivioServer {
     server: tokio::sync::OnceCell<Server<AppBackend>>,
     stopped: AtomicBool,
+    developer_worker: Mutex<Option<developer::WatchWorker>>,
 }
 
 impl KivioServer {
-    async fn issue(&self, backend: AppBackend) -> Result<McpCredential, String> {
+    pub(crate) fn preview_books(
+        &self,
+        conversation_id: &str,
+    ) -> Vec<html_render::live::PreviewBook> {
+        let Some(server) = self.server.get() else {
+            return Vec::new();
+        };
+        let sessions = server
+            .owner
+            .state
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sessions
+            .values()
+            .filter_map(|session| match &session.backend {
+                AppBackend::Chat {
+                    conversation_id: id,
+                    previews,
+                    ..
+                } if id == conversation_id => Some(previews.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn resume_developer(&self, app: &AppHandle) {
+        let mut worker = self
+            .developer_worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if worker.is_some() || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        match developer::resume(app) {
+            Ok(current) => *worker = current,
+            Err(error) => eprintln!("Could not resume developer watches: {error}"),
+        }
+    }
+
+    async fn running(&self) -> Result<&Server<AppBackend>, String> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(format!("{SERVER_NAME} is shutting down"));
         }
@@ -476,11 +776,19 @@ impl KivioServer {
             server.shutdown();
             return Err(format!("{SERVER_NAME} is shutting down"));
         }
-        server.issue(backend)
+        Ok(server)
+    }
+
+    async fn issue(&self, backend: AppBackend) -> Result<McpCredential, String> {
+        self.running().await?.issue(backend)
     }
 
     pub(crate) fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.developer_worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         if let Some(server) = self.server.get() {
             server.shutdown();
         }
@@ -490,13 +798,75 @@ impl KivioServer {
 pub(crate) async fn issue_chat_credential(
     app: &AppHandle,
     conversation_id: &str,
+    client: ChatMcpClient,
 ) -> Result<McpCredential, String> {
     app.state::<KivioServer>()
         .issue(AppBackend::Chat {
             app: app.clone(),
             conversation_id: conversation_id.to_string(),
+            client,
+            files: client::SessionFiles::default(),
+            links: peers::Outgoing::default(),
+            previews: html_render::live::PreviewBook::default(),
+            orchestration_grant: crate::chat::orchestration::credential_grant(app, conversation_id),
         })
         .await
+}
+
+fn voice_deferred_tools(app: &AppHandle) -> Vec<Value> {
+    if app
+        .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+        .is_none()
+    {
+        return Vec::new();
+    }
+    Tool::definitions(false).collect()
+}
+
+async fn execute_voice_tool(
+    app: &AppHandle,
+    name: &str,
+    arguments: &Value,
+) -> Result<ToolOutput, String> {
+    let tool = Tool::find(name).ok_or("Unknown orchestration tool")?;
+    let value = tool.call(app, Caller::Voice, arguments.clone()).await?;
+    Ok(value.into())
+}
+
+pub(crate) fn native_voice_gateway(name: &str) -> crate::mcp::types::ChatToolDefinition {
+    let mut definition = catalog::discovery_definitions(ToolScope::Voice, false)
+        .into_iter()
+        .find(|tool| tool["name"] == name)
+        .expect("registered discovery tool");
+    let schema = definition["inputSchema"].take();
+    crate::mcp::types::native_orchestration_tool(
+        name,
+        definition["description"].as_str().unwrap(),
+        schema,
+    )
+}
+
+pub(crate) async fn call_native_voice_gateway(
+    app: &AppHandle,
+    source: &str,
+    name: &str,
+    arguments: &Value,
+) -> Result<String, String> {
+    let conversation = crate::chat::repository::repository(app)
+        .get(app, source)
+        .await
+        .map_err(crate::chat::repository::repository_error)?;
+    if !crate::chat::voice_orchestrator::is_brain_conversation(&conversation) {
+        return Err("Voice orchestration requires the voice orchestration conversation".into());
+    }
+    let catalog = ToolCatalog::new(ToolScope::Voice, voice_deferred_tools(app));
+    match catalog.resolve(name, arguments)? {
+        CatalogCall::Search(query) => Ok(catalog.search(query).text),
+        CatalogCall::Names(query) => Ok(catalog.names(query).text),
+        CatalogCall::Invoke { name, arguments } => {
+            Ok(execute_voice_tool(app, name, arguments).await?.text)
+        }
+    }
 }
 
 pub(crate) async fn issue_voice_credential(
@@ -687,10 +1057,10 @@ pub(crate) fn same_secret(actual: &str, expected: &str) -> bool {
             == 0
 }
 
-fn authorize<B>(
+fn validate_request_origin<B>(
     state: &ServerState<B>,
     request: &Request<Body>,
-) -> Result<Arc<Session<B>>, StatusCode> {
+) -> Result<(), StatusCode> {
     let headers = request.headers();
     if one_header(headers, "host").ok().flatten() != Some(state.host.as_str())
         || request
@@ -701,10 +1071,18 @@ fn authorize<B>(
         return Err(StatusCode::FORBIDDEN);
     }
     match one_header(headers, "origin") {
-        Ok(None) => {}
-        Ok(Some(origin)) if origin == state.origin => {}
-        _ => return Err(StatusCode::FORBIDDEN),
+        Ok(None) => Ok(()),
+        Ok(Some(origin)) if origin == state.origin => Ok(()),
+        _ => Err(StatusCode::FORBIDDEN),
     }
+}
+
+fn authorize<B>(
+    state: &ServerState<B>,
+    request: &Request<Body>,
+) -> Result<Arc<Session<B>>, StatusCode> {
+    let headers = request.headers();
+    validate_request_origin(state, request)?;
     let authorization = one_header(headers, "authorization")
         .ok()
         .flatten()
@@ -725,6 +1103,10 @@ fn authorize<B>(
 }
 
 pub(crate) fn accepts_json(headers: &HeaderMap) -> bool {
+    accepts_media(headers, "application/json", "application/*")
+}
+
+fn accepts_media(headers: &HeaderMap, expected: &str, wildcard: &str) -> bool {
     let all = headers.get_all(header::ACCEPT);
     if all.iter().next().is_none() {
         return true;
@@ -737,9 +1119,9 @@ pub(crate) fn accepts_json(headers: &HeaderMap) -> bool {
     {
         let mut parts = item.split(';');
         let media = parts.next().unwrap_or("").trim();
-        let specificity = if media.eq_ignore_ascii_case("application/json") {
+        let specificity = if media.eq_ignore_ascii_case(expected) {
             2
-        } else if media.eq_ignore_ascii_case("application/*") {
+        } else if media.eq_ignore_ascii_case(wildcard) {
             1
         } else if media == "*/*" {
             0
@@ -802,6 +1184,23 @@ async fn handle_request<B: Backend>(
     state: Arc<ServerState<B>>,
     request: Request<Body>,
 ) -> Response {
+    if request.uri().path() == peers::PATH {
+        return peers::endpoint(&state, request).await;
+    }
+    let workflow_hook = request.uri().path().starts_with(workflow_hooks::PREFIX);
+    if workflow_hook || request.uri().path().starts_with(webhook::PREFIX) {
+        if let Err(status) = validate_request_origin(&state, &request) {
+            return status.into_response();
+        }
+        if *state.shutdown.borrow() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        return if workflow_hook {
+            state.workflow_hooks.receive(request).await
+        } else {
+            state.webhooks.receive(request).await
+        };
+    }
     let session = match authorize(&state, &request) {
         Ok(session) => session,
         Err(status) => {
@@ -837,6 +1236,7 @@ async fn handle_request<B: Backend>(
     if !accepts_json(request.headers()) {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     }
+    let accepts_events = accepts_media(request.headers(), "text/event-stream", "text/*");
     let bytes = tokio::select! {
         biased;
         _ = stopped(state.shutdown.subscribe()) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -942,6 +1342,11 @@ async fn handle_request<B: Backend>(
                 .copied()
                 .find(|supported| Some(*supported) == version)
                 .unwrap_or("2025-11-25");
+            let dynamic = accepts_events
+                && matches!(session.scope, ToolScope::Chat)
+                && capabilities
+                    .and_then(|caps| caps.pointer("/experimental/kivio.dynamicToolList"))
+                    .is_some_and(Value::is_object);
             {
                 let mut control = session
                     .control
@@ -949,15 +1354,17 @@ async fn handle_request<B: Backend>(
                     .unwrap_or_else(|error| error.into_inner());
                 control.negotiated = Some(version);
                 control.initialized = false;
+                control.discovered = dynamic.then(Default::default);
             }
-            rpc_result(
-                id,
-                json!({
-                    "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": server_info(version),
-                }),
-            )
+            let mut result = json!({
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": dynamic}},
+                "serverInfo": server_info(version),
+            });
+            if session.catalog.has_schedule() {
+                result["instructions"] = json!(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
+            }
+            rpc_result(id, result)
         }
         "ping" => rpc_result(id, json!({})),
         "tools/list" | "tools/call" => {
@@ -973,7 +1380,15 @@ async fn handle_request<B: Backend>(
                 if params.and_then(|params| params.get("cursor")).is_some() {
                     return rpc_error(StatusCode::OK, id, -32602, "Invalid cursor");
                 }
-                return rpc_result(id, json!({"tools": session.tools}));
+                let control = session
+                    .control
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut listed = session.catalog.listed(session.scope);
+                if let Some(names) = &control.discovered {
+                    listed.extend(session.catalog.discovered_tools(names));
+                }
+                return rpc_result(id, json!({"tools": listed}));
             }
             let Some(name) = params
                 .and_then(|params| params.get("name"))
@@ -981,20 +1396,14 @@ async fn handle_request<B: Backend>(
             else {
                 return rpc_error(StatusCode::OK, id, -32602, "Invalid tool name");
             };
-            if !session
-                .tools
-                .iter()
-                .any(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
-            {
-                return rpc_error(StatusCode::OK, id, -32602, "Unknown tool");
-            }
             let empty = json!({});
             let arguments = params
                 .and_then(|params| params.get("arguments"))
                 .unwrap_or(&empty);
-            if !arguments.is_object() {
-                return rpc_error(StatusCode::OK, id, -32602, "Invalid tool arguments");
-            }
+            let call = match session.catalog.resolve(name, arguments) {
+                Ok(call) => call,
+                Err(message) => return rpc_error(StatusCode::OK, id, -32602, message),
+            };
             let permit = match state.call_slots.clone().try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => {
@@ -1014,26 +1423,52 @@ async fn handle_request<B: Backend>(
                 control.calls.insert(key.clone(), Some(cancel));
                 session.backend.working(control.calls.len());
             }
-            let _call = PendingCall {
+            let pending_call = PendingCall {
                 session: session.clone(),
                 key,
                 _permit: permit,
             };
+            #[cfg(test)]
+            session.backend.record_wire_call(name);
+            let run = async {
+                match call {
+                    CatalogCall::Search(query) => {
+                        let dynamic = session
+                            .control
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .discovered
+                            .is_some();
+                        Ok(if dynamic {
+                            session.catalog.dynamic_search(query)
+                        } else {
+                            session.catalog.search(query)
+                        })
+                    }
+                    CatalogCall::Names(query) => Ok(session.catalog.names(query)),
+                    CatalogCall::Invoke { name, arguments } => {
+                        session.backend.call(name, arguments).await
+                    }
+                }
+            };
+            let deadline = Instant::now() + TOOL_TIMEOUT;
             let result = tokio::select! {
                 biased;
                 _ = stopped(state.shutdown.subscribe()) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 _ = stopped(session.shutdown.subscribe()) => return StatusCode::UNAUTHORIZED.into_response(),
                 _ = cancelled => return StatusCode::ACCEPTED.into_response(),
-                result = tokio::time::timeout(TOOL_TIMEOUT, session.backend.call(name, arguments)) => match result {
+                result = tokio::time::timeout_at(deadline, run) => match result {
                     Ok(result) => result,
                     Err(_) => Err(session.scope.timeout_message().to_string()),
                 },
             };
             let result = match result {
-                Ok(output) => match complete_tool_call(&session, name, output) {
-                    Some(result) => result,
-                    None => return StatusCode::UNAUTHORIZED.into_response(),
-                },
+                Ok(output) => {
+                    match complete_tool_call(&session, &pending_call.key, call, output, deadline) {
+                        Ok(result) => result,
+                        Err(status) => return status.into_response(),
+                    }
+                }
                 Err(error) => Err(error),
             };
             let (output, is_error) = match result {
@@ -1047,6 +1482,34 @@ async fn handle_request<B: Backend>(
             let mut result = json!({"content": content, "isError": is_error});
             if let Some(structured) = output.structured {
                 result["structuredContent"] = structured;
+            }
+            if matches!(call, CatalogCall::Search(_)) && !is_error {
+                let mut control = session
+                    .control
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(loaded) = &mut control.discovered {
+                    let before = loaded.len();
+                    for tool in result
+                        .pointer("/structuredContent/tools")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(name) = tool["name"].as_str() {
+                            if !catalog::CHAT_ORCHESTRATION_TOOLS.contains(&name) {
+                                loaded.insert(name.to_owned());
+                            }
+                        }
+                    }
+                    if loaded.len() != before && accepts_events {
+                        let notice =
+                            json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"});
+                        let reply = json!({"jsonrpc":"2.0","id":id,"result":result});
+                        return ([(header::CONTENT_TYPE, "text/event-stream")],
+                            format!("event: message\ndata: {notice}\n\nevent: message\ndata: {reply}\n\n")).into_response();
+                    }
+                }
             }
             rpc_result(id, result)
         }
@@ -1078,6 +1541,17 @@ mod tests {
     use super::*;
     use tokio::sync::Notify;
 
+    const CHAT_TOOL_NAMES: [&str; 3] = ["html_render", "tool_search", "tool_call"];
+
+    fn listed_names(response: &Value) -> Vec<&str> {
+        response["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect()
+    }
+
     #[test]
     fn server_icon_is_transparent_png_and_only_advertised_on_supported_versions() {
         assert!(server_info("2025-06-18").get("icons").is_none());
@@ -1100,11 +1574,20 @@ mod tests {
         conversation: &'static str,
         scope: ToolScope,
         started: Arc<Notify>,
+        workspace_tools: bool,
     }
 
     impl Backend for ScopedBackend {
         fn scope(&self) -> ToolScope {
             self.scope
+        }
+
+        fn deferred_tools(&self) -> Vec<Value> {
+            if self.workspace_tools || matches!(self.scope, ToolScope::Voice) {
+                Tool::definitions(false).collect()
+            } else {
+                Vec::new()
+            }
         }
 
         async fn call(&self, name: &str, arguments: &Value) -> Result<ToolOutput, String> {
@@ -1130,7 +1613,21 @@ mod tests {
                 }),
                 image_png_base64: (name == html_render::HTML_PREVIEW_TOOL)
                     .then(|| "aGVsbG8=".to_string()),
+                pending_image: None,
             })
+        }
+
+        fn complete(
+            &self,
+            name: &str,
+            _arguments: &Value,
+            output: ToolOutput,
+            _deadline: Instant,
+        ) -> Result<ToolOutput, String> {
+            if output.image_png_base64.is_some() && name != html_render::HTML_PREVIEW_TOOL {
+                return Err("Preview completed under the wrong tool name".into());
+            }
+            Ok(output)
         }
     }
 
@@ -1139,7 +1636,194 @@ mod tests {
             conversation,
             scope: ToolScope::Chat,
             started: Arc::new(Notify::new()),
+            workspace_tools: false,
         }
+    }
+
+    #[tokio::test]
+    async fn antigravity_discovers_and_calls_both_html_tools_from_a_fixed_catalog() {
+        let server = start_server().await.unwrap();
+        let client = client();
+        let credential = server
+            .issue(ScopedBackend {
+                scope: ToolScope::AntigravityChat,
+                workspace_tools: true,
+                ..backend("antigravity chat")
+            })
+            .unwrap();
+        initialize(&client, &credential).await;
+        let list_request = json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"});
+        let listed: Value = post(&client, &credential, list_request)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            listed_names(&listed),
+            [
+                "tool_search",
+                "tool_call",
+                "orchestrator_capabilities",
+                "delegate_task",
+                "task_status",
+            ]
+        );
+        for name in [
+            html_render::HTML_PREVIEW_TOOL,
+            html_render::HTML_RENDER_TOOL,
+        ] {
+            let found =
+                call_tool(&client, &credential, "tool_search", json!({"query": name})).await;
+            assert_eq!(
+                found["result"]["structuredContent"]["tools"][0]["name"],
+                name
+            );
+            let result = call_tool(&client, &credential, "tool_call", json!({
+                "name": name, "arguments": {"html": "<p>Chart</p>", "title": "Chart", "height": 480}
+            })).await;
+            assert_eq!(result["result"]["isError"], false);
+            if name == html_render::HTML_PREVIEW_TOOL {
+                assert_eq!(result["result"]["content"][1]["mimeType"], "image/png");
+            } else {
+                assert_eq!(result["result"]["structuredContent"]["type"], name);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_stdio_bridge_preserves_tool_results_and_revocation() {
+        use tokio::io::{
+            AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines,
+        };
+
+        async fn send(stdin: &mut (impl AsyncWrite + Unpin), frame: Value) {
+            stdin
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        async fn recv(stdout: &mut Lines<impl AsyncBufRead + Unpin>) -> Value {
+            serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap()
+        }
+
+        let server = start_server().await.unwrap();
+        let backend = backend("stdio conversation");
+        let started = backend.started.clone();
+        let credential = server.issue(backend).unwrap();
+        let session = credential._lease.session.clone();
+        let bridge = stdio::StdioBridge::new(&credential.url, &credential.authorization).unwrap();
+        let (client, transport) = tokio::io::duplex(8192);
+        let (input, output) = tokio::io::split(transport);
+        let (output_reader, mut input_writer) = tokio::io::split(client);
+        let task = tokio::spawn(async move { bridge.run(input, output).await.unwrap() });
+        let mut replies = BufReader::new(output_reader).lines();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            send(
+                &mut input_writer,
+                json!({
+                    "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
+                        "protocolVersion":"2025-11-25", "capabilities":{"experimental":{"kivio.dynamicToolList":{}}},
+                        "clientInfo":{"name":"acp-stdio-test", "version":"1"}
+                    }
+                }),
+            )
+            .await;
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+            )
+            .await;
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"}),
+            )
+            .await;
+            let initialized = recv(&mut replies).await;
+            assert_eq!(initialized["result"]["serverInfo"]["name"], SERVER_NAME);
+            assert_eq!(initialized["result"]["capabilities"]["tools"]["listChanged"], true);
+            let catalog = recv(&mut replies).await;
+            assert_eq!(listed_names(&catalog), CHAT_TOOL_NAMES);
+
+            send(&mut input_writer, json!({
+                "jsonrpc":"2.0","id":"names","method":"tools/call","params":{
+                    "name":"tool_search","arguments":{"query":"preview","names_only":true}}
+            })).await;
+            let directory = recv(&mut replies).await;
+            assert_eq!(directory["result"]["structuredContent"],json!({"names":["html_preview"]}));
+
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "id":"search", "method":"tools/call",
+                "params":{"name":"tool_search", "arguments":{"query":"HTML_PREVIEW"}}}),
+            )
+            .await;
+            assert_eq!(recv(&mut replies).await["method"], "notifications/tools/list_changed");
+            let search = recv(&mut replies).await;
+            assert_eq!(search["id"], "search");
+            let discovery = &search["result"]["structuredContent"];
+            let tool = &discovery["tools"][0];
+            assert_eq!(tool["name"], "html_preview");
+            assert!(tool.get("inputSchema").is_none());
+            send(&mut input_writer,json!({"jsonrpc":"2.0","id":"refreshed","method":"tools/list"})).await;
+            let refreshed=recv(&mut replies).await;
+            assert_eq!(refreshed["result"]["tools"].as_array().unwrap().last().unwrap()["inputSchema"]["required"],json!(["html"]));
+            assert_eq!(
+                serde_json::from_str::<Value>(search["result"]["content"][0]["text"].as_str().unwrap()).unwrap(),
+                *discovery
+            );
+
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "id":"preview", "method":"tools/call",
+                "params":{"name":"tool_call", "arguments":{"name":tool["name"],"arguments":{"html":"<p>preview</p>"}}}}),
+            )
+            .await;
+            let preview = recv(&mut replies).await;
+            assert_eq!(preview["id"], "preview");
+            assert_eq!(
+                preview["result"]["content"][0]["text"],
+                "stdio conversation"
+            );
+            assert_eq!(preview["result"]["content"][1]["data"], "aGVsbG8=");
+            assert_eq!(preview["result"]["structuredContent"]["width"], 728);
+
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "id":3, "method":"tools/call",
+                "params":{"name":"tool_call", "arguments":{"name":"html_preview","arguments":{"wait":true}}}}),
+            )
+            .await;
+            started.notified().await;
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "method":"notifications/cancelled",
+                "params":{"requestId":3}}),
+            )
+            .await;
+            while !session.control.lock().unwrap().calls.is_empty() {
+                tokio::task::yield_now().await;
+            }
+
+            drop(credential);
+            send(
+                &mut input_writer,
+                json!({"jsonrpc":"2.0", "id":4, "method":"tools/list"}),
+            )
+            .await;
+            let revoked = recv(&mut replies).await;
+            assert_eq!(revoked["id"], 4);
+            assert_eq!(
+                revoked["error"]["message"],
+                "Kivio-server returned HTTP 401"
+            );
+            input_writer.shutdown().await.unwrap();
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     fn client() -> reqwest::Client {
@@ -1157,6 +1841,25 @@ mod tests {
             .json(&message)
     }
 
+    async fn call_tool<B: Backend>(
+        client: &reqwest::Client,
+        credential: &ServerCredential<B>,
+        name: &str,
+        arguments: Value,
+    ) -> Value {
+        post(
+            client,
+            credential,
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": name, "arguments": arguments}}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+    }
+
     async fn initialize<B: Backend>(client: &reqwest::Client, credential: &ServerCredential<B>) {
         let response = post(
             client,
@@ -1172,6 +1875,10 @@ mod tests {
         .unwrap();
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["result"]["serverInfo"]["name"], SERVER_NAME);
+        assert_eq!(
+            body["result"]["capabilities"]["tools"]["listChanged"],
+            false
+        );
         let response = post(
             client,
             credential,
@@ -1205,7 +1912,12 @@ mod tests {
         }
         let server = server().await;
         for conversation in ["pi-conversation-a", "pi-conversation-b"] {
-            let credential = server.issue(backend(conversation)).unwrap();
+            let credential = server
+                .issue(ScopedBackend {
+                    workspace_tools: true,
+                    ..backend(conversation)
+                })
+                .unwrap();
             let extension = crate::external_agents::providers::pi::chat_mcp_extension().unwrap();
             let output = tokio::time::timeout(
                 Duration::from_secs(30),
@@ -1214,15 +1926,52 @@ mod tests {
                         import assert from 'node:assert/strict';
                         import { pathToFileURL } from 'node:url';
                         const { default: extension } = await import(pathToFileURL(process.env.KIVIO_TEST_EXTENSION));
+                        const fetch = globalThis.fetch;
+                        let listRequests = 0;
+                        globalThis.fetch = (url, options) => {
+                          if (JSON.parse(options.body).method === 'tools/list') listRequests++;
+                          return fetch(url, options);
+                        };
                         const tools = new Map();
-                        await extension({ on() {}, registerTool: tool => tools.set(tool.name, tool) });
-                        assert.equal(tools.size, 2);
-                        const preview = await tools.get('mcp__Kivio-server__html_preview').execute('preview', {});
+                        const dynamic = process.env.KIVIO_TEST_CONVERSATION.endsWith('-a');
+                        let activeTools = [];
+                        await extension({
+                          on() {},
+                          registerTool: tool => tools.set(tool.name, tool),
+                          ...(dynamic ? {
+                            getActiveTools: () => activeTools,
+                            setActiveTools: names => { activeTools = names; },
+                          } : {}),
+                        });
+                        assert.deepEqual([...tools.keys()], [
+                          'mcp__Kivio-server__html_render', 'mcp__Kivio-server__tool_search', 'mcp__Kivio-server__tool_call',
+                          'mcp__Kivio-server__orchestrator_capabilities', 'mcp__Kivio-server__delegate_task', 'mcp__Kivio-server__task_status',
+                        ]);
+                        const capabilities = await tools.get('mcp__Kivio-server__orchestrator_capabilities').execute('capabilities', {});
+                        assert.equal(capabilities.content[0].text, process.env.KIVIO_TEST_CONVERSATION);
+                        const search = await tools.get('mcp__Kivio-server__tool_search').execute('search', { query: 'preview screenshot' });
+                        const [tool] = JSON.parse(search.content[0].text).tools;
+                        assert.equal(tool.name, 'html_preview');
+                        let preview;
+                        if (dynamic) {
+                          assert.equal(tool.inputSchema, undefined);
+                          assert.deepEqual(tools.get('mcp__Kivio-server__html_preview').parameters.required, ['html']);
+                          assert.deepEqual(activeTools, ['mcp__Kivio-server__html_preview']);
+                          preview = await tools.get('mcp__Kivio-server__html_preview').execute('preview', { html: '<p>preview</p>' });
+                        } else {
+                          assert.deepEqual(tool.inputSchema.required, ['html']);
+                          assert.equal(tools.has('mcp__Kivio-server__html_preview'), false);
+                          preview = await tools.get('mcp__Kivio-server__tool_call').execute('preview', {
+                            name: 'html_preview', arguments: { html: '<p>preview</p>' },
+                          });
+                        }
+                        await tools.get('mcp__Kivio-server__tool_search').execute('again', { query: 'html_preview' });
                         assert.equal(preview.content[0].text, process.env.KIVIO_TEST_CONVERSATION);
                         assert.equal(preview.content[1].type, 'image');
                         assert.equal(preview.content[1].data, 'aGVsbG8=');
                         const render = await tools.get('mcp__Kivio-server__html_render').execute('render', {});
-                        assert.equal(render.structuredContent.structuredContent.type, 'html_render');
+                        assert.equal(render.structuredContent.type, 'html_render');
+                        assert.equal(listRequests, dynamic ? 2 : 1);
                     "#])
                     .env("KIVIO_TEST_EXTENSION", extension.path())
                     .env("KIVIO_TEST_CONVERSATION", conversation)
@@ -1239,6 +1988,126 @@ mod tests {
             );
         }
         assert!(server.owner.state.sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_each_scope_and_rejects_invalid_gateway_calls() {
+        let client = client();
+        let server = server().await;
+        let chat = server.issue(backend("chat")).unwrap();
+        let gemini = server
+            .issue(ScopedBackend {
+                scope: ToolScope::GeminiChat,
+                ..backend("gemini")
+            })
+            .unwrap();
+        let voice = server
+            .issue(ScopedBackend {
+                scope: ToolScope::Voice,
+                ..backend("voice")
+            })
+            .unwrap();
+        for credential in [&chat, &gemini, &voice] {
+            initialize(&client, credential).await;
+        }
+
+        let catalog: Value = post(
+            &client,
+            &gemini,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(
+            listed_names(&catalog),
+            ["html_render", "tool_search", "tool_call", "kivio_ask_user"]
+        );
+        assert_eq!(
+            call_tool(&client, &gemini, "kivio_ask_user", json!({})).await["result"]["isError"],
+            false
+        );
+        assert_eq!(
+            call_tool(&client, &chat, "kivio_ask_user", json!({})).await["error"]["code"],
+            -32602
+        );
+
+        let all = call_tool(&client, &gemini, "tool_search", json!({"query":""})).await;
+        assert_eq!(
+            all["result"]["structuredContent"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            all["result"]["structuredContent"]["tools"][0]["name"],
+            "html_preview"
+        );
+        assert_eq!(all["result"]["structuredContent"]["truncated"], false);
+        let no_matches = call_tool(
+            &client,
+            &gemini,
+            "tool_search",
+            json!({"query":"界".repeat(256)}),
+        )
+        .await;
+        assert_eq!(
+            no_matches["result"]["structuredContent"],
+            json!({"tools":[],"truncated":false})
+        );
+        for arguments in [
+            json!({}),
+            json!({"query":42}),
+            json!({"query":"界".repeat(257)}),
+        ] {
+            assert_eq!(
+                call_tool(&client, &chat, "tool_search", arguments).await["error"]["code"],
+                -32602
+            );
+        }
+
+        for name in [
+            "tool_search",
+            "tool_call",
+            "html_render",
+            "kivio_ask_user",
+            "kivio_send_message",
+            "HTML_PREVIEW",
+            "unknown",
+        ] {
+            let response = call_tool(
+                &client,
+                &gemini,
+                "tool_call",
+                json!({"name":name,"arguments":{}}),
+            )
+            .await;
+            assert_eq!(response["error"]["code"], -32602, "{name}");
+        }
+        for arguments in [
+            json!({"name":"html_preview"}),
+            json!({"name":"html_preview","arguments":[]}),
+            json!({"name":"html_preview","arguments":null}),
+        ] {
+            assert_eq!(
+                call_tool(&client, &chat, "tool_call", arguments).await["error"]["code"],
+                -32602
+            );
+        }
+        for (name, arguments) in [
+            ("tool_call", json!({"name":"html_preview","arguments":{}})),
+            ("html_preview", json!({})),
+        ] {
+            assert_eq!(
+                call_tool(&client, &voice, name, arguments).await["error"]["code"],
+                -32602,
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1262,10 +2131,9 @@ mod tests {
         let client = client();
         initialize(&client, &chat).await;
         initialize(&client, &voice).await;
-        for (credential, scope, forbidden) in [
-            (&chat, ToolScope::Chat, "kivio_send_message"),
-            (&voice, ToolScope::Voice, "html_render"),
-        ] {
+        for (credential, tool_count, forbidden) in
+            [(&chat, 3, "kivio_send_message"), (&voice, 2, "html_render")]
+        {
             let listed: Value = post(
                 &client,
                 credential,
@@ -1277,7 +2145,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-            assert_eq!(listed["result"]["tools"], json!(scope.tools()));
+            assert_eq!(listed_names(&listed).len(), tool_count);
             let denied: Value = post(
                 &client,
                 credential,
@@ -1373,7 +2241,7 @@ mod tests {
         initialize(&client, &chat).await;
         let mut tasks = Vec::new();
         for (credential, backend, tool) in [
-            (&voice, &voice_backend, "kivio_list_agents"),
+            (&voice, &voice_backend, "kivio_thread_list"),
             (&chat, &chat_backend, "html_preview"),
         ] {
             let request = post(
@@ -1411,7 +2279,7 @@ mod tests {
             &reconnected,
             json!({
                 "jsonrpc":"2.0", "id":42, "method":"tools/call",
-                "params":{"name":"kivio_list_agents", "arguments":{}}
+                "params":{"name":"kivio_thread_list", "arguments":{}}
             }),
         )
         .send()
@@ -1530,10 +2398,7 @@ mod tests {
         .json()
         .await
         .unwrap();
-        assert_eq!(
-            listed["result"]["tools"],
-            json!(html_render::tool_definitions())
-        );
+        assert_eq!(listed_names(&listed), CHAT_TOOL_NAMES);
 
         let title = "HTTP render";
         let first_html = "<html><body><p>first conversation</p></body></html>";
@@ -1745,10 +2610,7 @@ mod tests {
         .json()
         .await
         .unwrap();
-        assert_eq!(
-            listed["result"]["tools"],
-            json!(html_render::tool_definitions())
-        );
+        assert_eq!(listed_names(&listed), CHAT_TOOL_NAMES);
 
         for (credential, conversation) in [(&first, "first"), (&second, "second")] {
             let render: Value = post(
@@ -1776,20 +2638,30 @@ mod tests {
             assert_eq!(render["result"]["structuredContent"]["type"], "html_render");
             assert_eq!(render["result"]["isError"], false);
         }
-        let preview: Value = post(
+        let search = call_tool(
             &client,
             &first,
-            json!({
-                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
-                "params": {"name": html_render::HTML_PREVIEW_TOOL, "arguments": {}}
-            }),
+            "tool_search",
+            json!({"query": "  PREVIEW ScReEnShOt  "}),
         )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .await;
+        let tool = &search["result"]["structuredContent"]["tools"][0];
+        assert_eq!(tool["name"], "html_preview");
+        let definition = html_render::tool_definitions()
+            .into_iter()
+            .find(|tool| tool["name"] == "html_preview")
+            .unwrap();
+        assert_eq!(*tool, definition);
+        let arguments = json!({"html": "<p>preview</p>", "width": 728});
+        let direct = call_tool(&client, &first, "html_preview", arguments.clone()).await;
+        let preview = call_tool(
+            &client,
+            &first,
+            "tool_call",
+            json!({"name": tool["name"], "arguments": arguments}),
+        )
+        .await;
+        assert_eq!(preview["result"], direct["result"]);
         assert_eq!(
             preview["result"]["content"][1],
             json!({
@@ -1850,7 +2722,7 @@ mod tests {
         initialize(&client, &second).await;
 
         let call = json!({"jsonrpc": "2.0", "id": 42, "method": "tools/call",
-            "params": {"name": html_render::HTML_PREVIEW_TOOL, "arguments": {"wait": true}}});
+            "params": {"name": "tool_call", "arguments": {"name": "html_preview", "arguments": {"wait": true}}}});
         let first_request = post(&client, &first, call.clone());
         let first_task = tokio::spawn(async move { first_request.send().await });
         tokio::time::timeout(Duration::from_secs(3), first_backend.started.notified())
@@ -1946,8 +2818,15 @@ mod tests {
             text: format!("Rendered page {id}."),
             structured: Some(reference.clone()),
             image_png_base64: None,
+            pending_image: None,
         };
-        let output = chat_tool_output(conversation, html_render::HTML_RENDER_TOOL, render).unwrap();
+        let output = chat_tool_output(
+            conversation,
+            html_render::HTML_RENDER_TOOL,
+            &Value::Null,
+            render,
+        )
+        .unwrap();
         assert_eq!(output.structured, Some(reference.clone()));
         assert!(output.text.starts_with(&format!("Rendered page {id}.")));
         assert!(html_render::take_pending_render("another-conversation", id).is_none());
@@ -1959,15 +2838,29 @@ mod tests {
             text: "preview".to_string(),
             structured: Some(reference),
             image_png_base64: Some("aGVsbG8=".to_string()),
+            pending_image: None,
         };
-        assert!(chat_tool_output(conversation, html_render::HTML_PREVIEW_TOOL, preview).is_ok());
+        assert!(chat_tool_output(
+            conversation,
+            html_render::HTML_PREVIEW_TOOL,
+            &Value::Null,
+            preview
+        )
+        .is_ok());
         assert!(html_render::take_pending_render(conversation, id).is_none());
         let missing = ToolOutput {
             text: "bad render".to_string(),
             structured: None,
             image_png_base64: None,
+            pending_image: None,
         };
-        assert!(chat_tool_output(conversation, html_render::HTML_RENDER_TOOL, missing).is_err());
+        assert!(chat_tool_output(
+            conversation,
+            html_render::HTML_RENDER_TOOL,
+            &Value::Null,
+            missing
+        )
+        .is_err());
         assert!(html_render::take_pending_render(conversation, id).is_none());
     }
 
@@ -1999,7 +2892,16 @@ mod tests {
                 .to_string();
             ready.send(id).unwrap();
             release.await.unwrap();
-            complete_tool_call(&old_session, html_render::HTML_RENDER_TOOL, output)
+            complete_tool_call(
+                &old_session,
+                "1",
+                CatalogCall::Invoke {
+                    name: html_render::HTML_RENDER_TOOL,
+                    arguments: &arguments,
+                },
+                output,
+                Instant::now() + TOOL_TIMEOUT,
+            )
         });
         let old_id = tokio::time::timeout(Duration::from_secs(3), published)
             .await
@@ -2027,16 +2929,30 @@ mod tests {
         assert!(output
             .text
             .starts_with(&format!("Rendered page {current_id}.")));
+        let (cancel, _cancelled) = oneshot::channel();
+        current
+            ._lease
+            .session
+            .control
+            .lock()
+            .unwrap()
+            .calls
+            .insert("1".into(), Some(cancel));
         complete_tool_call(
             &current._lease.session,
-            html_render::HTML_RENDER_TOOL,
+            "1",
+            CatalogCall::Invoke {
+                name: html_render::HTML_RENDER_TOOL,
+                arguments: &arguments,
+            },
             output,
+            Instant::now() + TOOL_TIMEOUT,
         )
         .unwrap()
         .unwrap();
 
         resume.send(()).unwrap();
-        assert!(late.await.unwrap().is_none());
+        assert!(matches!(late.await.unwrap(), Err(StatusCode::UNAUTHORIZED)));
         assert!(html_render::take_pending_render(&conversation, &old_id).is_none());
         assert_eq!(
             serde_json::to_value(

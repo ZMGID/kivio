@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { Plus, X } from 'lucide-react'
 import {
   externalCliSettingsApi,
-  type DetectedExternalAgent,
+  type ExternalAgentModels,
 } from '../../api/externalCliSettings'
+import { isConcreteCliModel } from '../../api/cliModelId'
 import type { ExternalCliAgentConfig } from '../../api/tauri'
 import { Button, IconButton } from '../../components/Button'
 import { i18n, type Lang } from '../../components/i18n'
@@ -14,7 +15,7 @@ import { Section } from './shared'
 const FILTER_THRESHOLD = 8
 
 type CustomModel = NonNullable<ExternalCliAgentConfig['customModels']>[number]
-type ProbedModel = DetectedExternalAgent['models'][number]
+type ProbedModel = ExternalAgentModels['models'][number]
 
 function contextLabel(model: ProbedModel): string | null {
   const tokens = model.contextWindowTokens ?? model.context_window_tokens
@@ -39,7 +40,7 @@ export function ModelsSection({
   onChange: (models: CustomModel[]) => void
 }) {
   const t = i18n[lang]
-  const [probed, setProbed] = useState<ProbedModel[]>([])
+  const [catalog, setCatalog] = useState<{ agentId: string; models: ProbedModel[] } | null>(null)
   const [query, setQuery] = useState('')
   const [newId, setNewId] = useState('')
   const [newLabel, setNewLabel] = useState('')
@@ -47,13 +48,14 @@ export function ModelsSection({
 
   useEffect(() => {
     let cancelled = false
+    const applyCatalog = ({ models }: ExternalAgentModels) => {
+      if (!cancelled) setCatalog({ agentId, models })
+    }
     void externalCliSettingsApi
-      .detectExternalAgentModels(agentId, null, false)
-      .then(({ models }) => {
-        if (!cancelled) setProbed(models)
-      })
+      .detectExternalAgentModels(agentId, null, false, applyCatalog)
+      .then(applyCatalog)
       .catch(() => {
-        // 探测失败时这里就只剩自定义模型；失败原因在聊天里选模型时会报。
+        // 保留已有快照和自定义模型；失败原因在聊天里选模型时会报。
       })
     return () => {
       cancelled = true
@@ -62,6 +64,7 @@ export function ModelsSection({
 
   const custom = customModels.filter((model) => model.id.trim())
   const customIds = new Set(custom.map((model) => model.id))
+  const probed = catalog?.agentId === agentId ? catalog.models : []
   const builtIn = probed.filter((model) => !customIds.has(model.id))
   const total = builtIn.length + custom.length
   const needle = query.trim().toLowerCase()
@@ -72,8 +75,9 @@ export function ModelsSection({
 
   const candidate = newId.trim()
   const duplicate = Boolean(candidate) && (customIds.has(candidate) || builtIn.some((m) => m.id === candidate))
+  const canAdd = isConcreteCliModel({ id: candidate, label: newLabel.trim() }) && !duplicate
   const add = () => {
-    if (!candidate || duplicate) return
+    if (!canAdd) return
     onChange([...custom, { id: candidate, label: newLabel.trim() }])
     setNewId('')
     setNewLabel('')
@@ -156,7 +160,7 @@ export function ModelsSection({
             placeholder={t.externalAgentsModelLabel}
             aria-label={t.externalAgentsModelLabel}
           />
-          <Button size="sm" onClick={add} disabled={!candidate || duplicate}>
+          <Button size="sm" onClick={add} disabled={!canAdd}>
             <Plus size={12} />
             {t.externalAgentsModelAdd}
           </Button>

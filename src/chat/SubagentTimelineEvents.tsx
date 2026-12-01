@@ -1,16 +1,15 @@
-import { Fragment, useState, type ReactNode } from 'react'
-import { Bot, Ellipsis, Users } from 'lucide-react'
+import { Fragment, useContext, useState } from 'react'
+import { Ellipsis, Users } from 'lucide-react'
 import { IconButton } from '../components/Button'
 import { useLang } from '../components/i18n'
-import { ProviderIcon } from '../components/ModelIcon'
-import { formatTokensK } from '../utils/tokens'
 import { parsedRecord, record, text } from '../api/subagents'
 import { AgentProgress, AgentOutput, AgentStatus } from './AgentProgress'
 import { SubagentDialog } from './AgentHub'
 import { requestDockSubagent } from './dock/dockPreview'
 import { AgentAvatar } from './AgentAvatar'
-import { toolRecordId, externalSubagentInput, lifecycleSubagentProvider, resumedSubagentName, type LifecycleSubagentProvider } from './segments'
-import { normalizeToolCallStatus } from './toolStatus'
+import { lifecycleSubagentProvider } from './segments'
+import { ExternalSubagentRuntimeContext, externalSubagentMember } from './externalSubagentMember'
+import { SharedSubagentGroup } from './SharedSubagentGroup'
 import type { SubagentTimelineEntry, SubagentTimelineStatus } from '../generated/chatProtocol'
 import type { ToolCallRecord } from './types'
 import './AgentHub.css'
@@ -25,29 +24,24 @@ const lifecycleLabels: Record<SubagentTimelineStatus, [string, string]> = {
   interrupted: ['已中断', 'was interrupted'],
 }
 
-export function SubagentLifecycleEvent({ event, parallel, conversationId, live = false, avatar, onOpen }: {
+export function SubagentLifecycleEvent({ event, parallel, conversationId, live = false }: {
   event: SubagentTimelineEntry
   parallel?: SubagentTimelineEntry[]
   conversationId?: string | null
   live?: boolean
-  /** 外部 CLI 子代理换成供应商图标；默认是内置子代理的形状头像。 */
-  avatar?: (agentId: string) => ReactNode
-  /** 外部 CLI 子代理不在内置注册表里，点击由调用方打开自己的详情。 */
-  onOpen?: (agentId: string) => void
 }) {
   const zh = useLang() === 'zh'
   const action = lifecycleLabels[event.status][zh ? 0 : 1]
   const label = `${event.name || event.agentId} ${action}`
   const className = `not-prose kv-agent-event${live ? ' chat-motion-bubble-in' : ''}`
-  const renderAvatar = avatar ?? ((agentId: string) => <AgentAvatar agentId={agentId} />)
-  const open = onOpen ?? (conversationId
+  const open = conversationId
     ? (agentId: string) => requestDockSubagent({ conversationId, agentId })
-    : null)
+    : null
   if (parallel?.length) {
     const agents = [event, ...parallel]
     return <div className={className}>
       <span className="flex max-w-[40%] shrink-0 flex-wrap items-center gap-1">
-        {agents.map(agent => <Fragment key={agent.agentId}>{renderAvatar(agent.agentId)}</Fragment>)}
+        {agents.map(agent => <AgentAvatar key={agent.agentId} agentId={agent.agentId} />)}
       </span>
       <span className="min-w-0 text-[13px] leading-5 text-[var(--text-muted)] [overflow-wrap:anywhere]">
         {agents.map((agent, index) => {
@@ -64,7 +58,7 @@ export function SubagentLifecycleEvent({ event, parallel, conversationId, live =
     </div>
   }
   const content = <>
-    {renderAvatar(event.agentId)}
+    <AgentAvatar agentId={event.agentId} />
     <span>{label}</span>
   </>
   return <div className={className}>
@@ -74,130 +68,14 @@ export function SubagentLifecycleEvent({ event, parallel, conversationId, live =
   </div>
 }
 
-type ExternalSubagentView = {
-  id: string
-  provider: LifecycleSubagentProvider
-  name: string
-  prompt: string
-  model: string
-  usage: string
-  state: 'running' | 'completed' | 'failed' | 'cancelled'
-  finishedAt: number
-  progress: Record<string, unknown>
-  result: string
-  error: string
-  /** 旧版把后台派出回执当成了结果并标为完成：子代理早已结束，但结果和成败都没有保存。 */
-  unrecorded: boolean
-}
-
-const externalFinish: Record<Exclude<ExternalSubagentView['state'], 'running'>, SubagentTimelineStatus> = {
-  completed: 'completed',
-  failed: 'failed',
-  cancelled: 'interrupted',
-}
-
-const providerLabels: Record<LifecycleSubagentProvider, { icon: string; zh: string; en: string }> = {
-  codex: { icon: 'openai', zh: 'Codex 子代理', en: 'Codex subagent' },
-  claude: { icon: 'claude', zh: 'Claude 子代理', en: 'Claude subagent' },
-  opencode: { icon: 'opencode', zh: 'OpenCode 子代理', en: 'OpenCode subagent' },
-  external: { icon: '', zh: '子代理', en: 'Subagent' },
-}
-
-/** 派出回执只表示子代理开始跑：Codex 的 `started subagent …`；Claude 后台子代理的
- *  `Async agent launched successfully.`（旧记录里可能还包在 JSON 文本块里）。 */
-function isLaunchReceipt(resultPreview: string): boolean {
-  const trimmed = resultPreview.trim()
-  return trimmed.startsWith('started subagent ') || trimmed.includes('Async agent launched successfully.')
-    || Boolean(text(parsedRecord(trimmed).resumedAgentId))
-    || trimmed.startsWith('started background subagent job ')
-    || trimmed.startsWith('started background subagent task ')
-}
-
-function externalSubagentView(toolCall: ToolCallRecord, provider: LifecycleSubagentProvider, zh: boolean): ExternalSubagentView {
-  const input = externalSubagentInput(toolCall)
-  const args = provider === 'opencode' ? record(input.rawInput) : input
-  const structured = record(toolCall.structured_content ?? toolCall.structuredContent)
-  const progress = record(structured.subagentProgress)
-  const resultPreview = text(structured.result) || text(toolCall.result_preview ?? toolCall.resultPreview ?? toolCall.result ?? toolCall.output)
-  // shortcut: OpenCode ACP 尚未订阅跨回合子会话终态，接入该通道前，后台派出回执保持运行中。
-  const receipt = provider === 'opencode'
-    ? record(record(structured.rawOutput ?? input.rawOutput).metadata).status === 'running'
-    : isLaunchReceipt(resultPreview)
-  const status = normalizeToolCallStatus(toolCall.status)
-  const state = status === 'error' ? 'failed' : status === 'cancelled' ? 'cancelled'
-    : receipt || status === 'running' || status === 'pending' ? 'running' : 'completed'
-  const usage = record(structured.usage)
-  const label = providerLabels[provider]
-  return {
-    id: toolRecordId(toolCall),
-    provider,
-    name: text(args.description) || (structured.type === 'subagent' ? text(structured.name) : '')
-      || text(args.name) || resumedSubagentName(toolCall) || text(progress.name)
-      || text(args.subagent_type) || text(args.agent) || (zh ? label.zh : label.en),
-    // `SendMessage` 的任务是发给子代理的那句话。
-    prompt: text(args.prompt) || text(args.message),
-    model: text(structured.model) || text(progress.model) || text(args.model),
-    usage: [['↑', usage.inputTokens], ['↓', usage.outputTokens]].flatMap(([label, value]) =>
-      typeof value === 'number' && Number.isFinite(value) && value >= 0 ? [`${label}${formatTokensK(value)}`] : []).join(' '),
-    state,
-    finishedAt: toolCall.completed_at ?? toolCall.completedAt ?? 0,
-    progress: { ...progress, preview: receipt || !resultPreview ? progress.preview : undefined,
-      tokens: progress.tokens ?? usage.totalTokens,
-      durationMs: progress.durationMs ?? toolCall.duration_ms ?? toolCall.durationMs },
-    result: receipt ? '' : provider === 'opencode'
-      ? (/^<subagent\b[^>]*>\s*([\s\S]*?)\s*<\/subagent>$/.exec(resultPreview.trim())?.[1]
-        ?? resultPreview) : resultPreview,
-    error: toolCall.error || text(structured.error),
-    unrecorded: (provider === 'codex' || provider === 'claude') && receipt && status === 'completed',
-  }
-}
-
-/** 外部 CLI 子代理复用内置子代理时间线行，头像换成各 CLI 的图标。
- *  连续派出的合并成一行「A 和 B 开始工作」，结束的按完成顺序各一行；点名字看任务与回答。 */
 export function ExternalSubagentEvents({ toolCalls, live = false }: { toolCalls: ToolCallRecord[]; live?: boolean }) {
   const zh = useLang() === 'zh'
-  const [openId, setOpenId] = useState<string | null>(null)
-  const agents = toolCalls.flatMap((toolCall) => {
-    const provider = lifecycleSubagentProvider(toolCall)
-    return provider ? [externalSubagentView(toolCall, provider, zh)] : []
+  const externalAgentId = useContext(ExternalSubagentRuntimeContext)
+  const members = toolCalls.flatMap(toolCall => {
+    const provider = lifecycleSubagentProvider(toolCall, externalAgentId)
+    return provider ? [externalSubagentMember({ toolCall, provider, zh })] : []
   }).filter(agent => agent.id)
-  if (agents.length === 0) return null
-  const providers = new Map(agents.map(agent => [agent.id, agent.provider]))
-  const avatar = (agentId: string) => {
-    const icon = providerLabels[providers.get(agentId) ?? 'external'].icon
-    return icon ? <ProviderIcon name={icon} size={18} className="shrink-0" />
-      : <Bot size={18} className="shrink-0" aria-hidden="true" />
-  }
-  const entry = (agent: ExternalSubagentView, status: SubagentTimelineStatus): SubagentTimelineEntry => ({
-    agentId: agent.id, name: agent.name, status, parentToolCallId: '',
-    afterSegmentId: null, afterOrder: null, textChars: null,
-  })
-  const [first, ...rest] = agents.map(agent => entry(agent, 'started'))
-  const finished = agents.filter(agent => agent.state !== 'running')
-    .sort((left, right) => left.finishedAt - right.finishedAt)
-  const opened = agents.find(agent => agent.id === openId)
-  const output = opened?.result
-  return <>
-    <SubagentLifecycleEvent event={first} parallel={rest} live={live} avatar={avatar} onOpen={setOpenId} />
-    {finished.map(agent => agent.state !== 'running' && <SubagentLifecycleEvent key={agent.id}
-      event={entry(agent, externalFinish[agent.state])} live={live} avatar={avatar} onOpen={setOpenId} />)}
-    {opened && <SubagentDialog title={opened.name} onClose={() => setOpenId(null)}>
-      <div className="kv-agent-panel-scroll space-y-4 text-[13px] leading-6 custom-scrollbar">
-        <article className="kv-agent-answer">
-          <h4>{opened.name}{!opened.unrecorded && <AgentStatus state={opened.state} zh={zh} />}</h4>
-          {opened.model && <p className="break-words text-xs text-[var(--text-muted)]">{opened.model}</p>}
-          {opened.prompt && <div><span className="text-xs text-[var(--text-muted)]">{zh ? '任务' : 'Task'}</span><AgentOutput content={opened.prompt} /></div>}
-          <AgentProgress value={opened.progress} zh={zh} />
-          {opened.usage && <p className="text-xs text-[var(--text-muted)]">{opened.usage} tokens</p>}
-          {output && <div><span className="text-xs text-[var(--text-muted)]">{zh ? '回答' : 'Reply'}</span><AgentOutput content={output} /></div>}
-          {opened.unrecorded && <p className="text-xs text-[var(--text-muted)]">
-            {zh ? '这条旧记录没有保存后台子代理的结果，无法确认完成状态。' : 'This older record did not save the background subagent\'s result, so its final status is unknown.'}
-          </p>}
-          {opened.error && <p role="alert" className="whitespace-pre-wrap break-words text-[var(--danger)]">{opened.error}</p>}
-        </article>
-      </div>
-    </SubagentDialog>}
-  </>
+  return <SharedSubagentGroup members={members} live={live} disclosureId={members[0] ? `external:${members[0].id}` : undefined} />
 }
 
 function taskRows(structured: Record<string, unknown>): AgentRow[] {

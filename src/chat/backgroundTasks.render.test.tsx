@@ -1,15 +1,23 @@
 import { StrictMode } from 'react'
 import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { invoke } from '@tauri-apps/api/core'
 import { api, type BackgroundTaskInfo } from '../api/tauri'
+import { LangContext } from '../components/i18n'
+import { DelegationComposerStatus, DelegationOrigin } from './DelegationConversationStatus'
+import type { DelegationChild } from './delegation'
 import { stopBackgroundTask, useBackgroundTasks } from './useBackgroundTasks'
 import { BackgroundTasksPanel } from './dock/BackgroundTasksPanel'
 
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('../api/tauri', () => ({ api: {
   chatListBackgroundTasks: vi.fn(),
   chatKillBackgroundCommand: vi.fn(),
   chatStopExternalBackgroundTask: vi.fn(),
   chatClearFinishedBackgroundTasks: vi.fn(),
+  chatWorkflowRuns: vi.fn(),
+  onThreadWorkflowsChanged: vi.fn(),
+  onAutomationRun: vi.fn(),
 } }))
 
 function TaskSubscriber({ conversationId }: { conversationId: string }) {
@@ -21,6 +29,13 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
   vi.mocked(api.chatListBackgroundTasks).mockResolvedValue([])
+  vi.mocked(api.chatWorkflowRuns).mockResolvedValue({ runs: [] })
+  vi.mocked(api.onThreadWorkflowsChanged).mockResolvedValue(() => {})
+  vi.mocked(api.onAutomationRun).mockResolvedValue(() => {})
+  vi.mocked(invoke).mockReset().mockImplementation(async command => {
+    if (command === 'chat_subagent_snapshot') return { agents: [], runningCount: 0 }
+    if (command === 'chat_get_delegation_projection') return { children: [], parent: null }
+  })
 })
 
 afterEach(async () => {
@@ -37,6 +52,80 @@ const running: BackgroundTaskInfo = {
 }
 
 describe('background task consumers', () => {
+  it('shows the current conversation workflow, then refreshes its completion and clears it on switch', async () => {
+    const workflow = { id: 'workflow-1', workflow: 'Release checklist', status: 'waiting',
+      wait: { name: 'approval', question: { prompt: 'Ready to publish?' } }, error: null } satisfies import('../api/tauri').ThreadWorkflowRun
+    vi.mocked(api.chatWorkflowRuns).mockResolvedValueOnce({ runs: [workflow] })
+    const view = render(<BackgroundTasksPanel active lang="en" conversationId="release" />)
+    await act(async () => {})
+    expect(screen.getByRole('region', { name: 'Conversation workflows' })).toBeVisible()
+    expect(screen.getByText('Ready to publish?')).toBeVisible()
+    const changed = vi.mocked(api.onThreadWorkflowsChanged).mock.calls.at(-1)?.[0]
+    if (!changed) throw new Error('Workflow change listener is missing')
+    await act(async () => { changed('unrelated') })
+    expect(api.chatWorkflowRuns).toHaveBeenCalledTimes(1)
+    vi.mocked(api.chatWorkflowRuns).mockResolvedValueOnce({ runs: [{ ...workflow, status: 'succeeded', wait: null }] })
+    await act(async () => { changed('release') })
+    expect(screen.getByText('Completed')).toBeVisible()
+    expect(screen.queryByText('Ready to publish?')).not.toBeInTheDocument()
+    view.rerender(<BackgroundTasksPanel active lang="en" conversationId="other" />)
+    await act(async () => {})
+    expect(screen.queryByText('Release checklist')).not.toBeInTheDocument()
+  })
+
+  it('opens a delegated child, cancels its branch, and follows the parent link', async () => {
+    let child: DelegationChild = {
+      taskId: 'job-1', threadId: 'child', parentMessageId: 'message', title: 'Review tests',
+      runtime: 'pi', model: null, status: 'running', waitingForInput: true, activity: 'Needs approval',
+      result: null, error: null, createdAt: 1, startedAt: 2, finishedAt: null,
+    }
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'chat_subagent_snapshot') return { agents: [], runningCount: 0 }
+      if (command === 'chat_get_delegation_projection') {
+        return args && 'conversationId' in args && args.conversationId === 'child'
+          ? { children: [], parent: { threadId: 'parent', title: 'Parent task', agentId: 'codex', agentName: 'Codex' } }
+          : { children: [child], parent: null }
+      }
+      if (command === 'chat_cancel_delegated_task') {
+        child = { ...child, status: 'cancelled', waitingForInput: false, activity: null, finishedAt: 3 }
+      }
+    })
+    const openConversation = vi.fn()
+    render(<LangContext.Provider value="en">
+      <BackgroundTasksPanel active lang="en" conversationId="parent" onOpenConversation={openConversation} />
+      <DelegationComposerStatus conversationId="parent" lang="en" />
+      <DelegationOrigin conversationId="child" lang="en" onOpenConversation={openConversation} />
+    </LangContext.Provider>)
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByText('Needs approval')).toBeVisible()
+    expect(screen.getByRole('status')).toHaveTextContent('1 delegated task in progress · 1 awaiting input')
+    fireEvent.click(screen.getByRole('button', { name: /Review tests.*Awaiting input/ }))
+    expect(openConversation).toHaveBeenLastCalledWith('child')
+    const parentLink = screen.getByRole('button', { name: 'Open parent conversation Parent task' })
+    expect(parentLink).toHaveTextContent('Delegated by Codex · Parent task')
+    expect(parentLink.querySelector('img')).toHaveAttribute('src', '/agent-icons/codex.svg')
+    fireEvent.click(parentLink)
+    expect(openConversation).toHaveBeenLastCalledWith('parent')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Stop Review tests' })) })
+    expect(invoke).toHaveBeenCalledWith('chat_cancel_delegated_task', { conversationId: 'parent', taskId: 'job-1' })
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(screen.getByText('Review tests')).not.toBeVisible()
+    fireEvent.click(screen.getByText('Finished · 1'))
+    expect(screen.getByText('Cancelled')).toBeVisible()
+  })
+
+  it('opens a legacy parent link without an icon when its agent is unavailable', async () => {
+    vi.mocked(invoke).mockResolvedValue({ children: [], parent: { threadId: 'parent', title: 'Saved work' } })
+    const open = vi.fn()
+    render(<DelegationOrigin conversationId="legacy-child" lang="en" onOpenConversation={open} />)
+    await act(async () => { await Promise.resolve() })
+    const parentLink = screen.getByRole('button', { name: 'Open parent conversation Saved work' })
+    expect(parentLink).toHaveTextContent('Delegated from · Saved work')
+    expect(parentLink.querySelector('img, svg')).toBeNull()
+    fireEvent.click(parentLink)
+    expect(open).toHaveBeenCalledWith('parent')
+  })
+
   it('deduplicates stops across consumers and updates only the matching task source', async () => {
     const external: BackgroundTaskInfo = { ...running, source: 'external', title: 'External build' }
     vi.mocked(api.chatListBackgroundTasks).mockResolvedValue([running, external])

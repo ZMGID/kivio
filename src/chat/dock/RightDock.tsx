@@ -2,19 +2,23 @@
 // 宽度通过 CSS 变量 --chat-dock-width 直写（拖拽过程不触发 React 重渲），松手才持久化。
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, FolderTree, GitBranch, GitPullRequest, Plus, Terminal, X } from 'lucide-react'
+import { Activity, FolderTree, GitBranch, GitPullRequest, Monitor, Plus, Smartphone, Terminal, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
+import { notifyError } from '../../components/appNoticeStore'
+import { scheduleIdleTask } from '../idleTask'
 import { FileTreePanel } from './FileTreePanel'
 import { GitPanel } from './GitPanel'
 import { PullRequestsPanel } from './PullRequestsPanel'
-import { TerminalPanel } from './TerminalPanel'
 import { BackgroundTasksPanel } from './BackgroundTasksPanel'
+import { DevicePanel } from './DevicePanel'
+import { PreviewPanel } from './PreviewPanel'
 import { SidebarToggleIcon } from '../SidebarToggleIcon'
 import { SubagentSidebar } from '../AgentHub'
+import type { ChatMessage } from '../types'
 import type { DockSubagent } from './dockPreview'
 
-export type DockTab = 'files' | 'git' | 'pulls' | 'terminal' | 'tasks'
+export type DockTab = 'files' | 'git' | 'pulls' | 'terminal' | 'tasks' | 'devices' | 'preview'
 export type DockOpenTabRequest = { tab: DockTab }
 
 // 启动页入口：单键直达（仅启动页可见时生效，输入框内不拦截）。
@@ -24,6 +28,8 @@ const DOCK_ENTRIES = [
   { tab: 'pulls', key: 'p', icon: GitPullRequest, label: 'dockTabPullRequests' },
   { tab: 'terminal', key: 't', icon: Terminal, label: 'dockTabTerminal' },
   { tab: 'tasks', key: 'k', icon: Activity, label: 'dockTabTasks' },
+  { tab: 'devices', key: 'd', icon: Smartphone, label: 'dockTabDevices' },
+  { tab: 'preview', key: 'v', icon: Monitor, label: 'dockTabPreview' },
 ] as const
 
 export const DOCK_MIN_WIDTH = 320
@@ -38,7 +44,7 @@ export type DockRevealRequest = {
 /** 工具卡片 → 右侧栏预览：点文件名预览文件（workdir 可以不同于文件树，如写到桌面的
  *  文件用其所在目录）；点 +N -N 徽标预览整份带色 diff；claude 提交计划时预览整份计划。 */
 export type DockPreviewRequest =
-  | { kind: 'file'; workdir: string; path: string; nonce: number }
+  | { kind: 'file'; workdir: string; path: string; line?: number; readOnly?: boolean; nonce: number }
   | { kind: 'diff'; title: string; patch: string; nonce: number }
   | { kind: 'markdown'; title: string; text: string; nonce: number }
   | null
@@ -58,11 +64,15 @@ type RightDockProps = {
   lang: Lang
   /** 当前对话 id（任务页按对话隔离）。null = 还没有对话。 */
   conversationId: string | null
+  conversationMessages?: readonly ChatMessage[]
+  externalAgentId?: string
   treeExpanded: string[]
   revealRequest: DockRevealRequest
   previewRequest: DockPreviewRequest
+  conversationTitle?: string
   subagent?: DockSubagent | null
   onBackFromSubagent?: () => void
+  onOpenConversation?: (id: string) => void
   onToggleTab: (tab: DockTab) => void
   onOpenTabRequestHandled: (request: DockOpenTabRequest) => void
   onWidthChange: (width: number) => void
@@ -70,6 +80,49 @@ type RightDockProps = {
   onTreeExpandedChange: (paths: string[]) => void
   onInsertMention?: (path: string) => void
   onRevealInTree: (path: string) => void
+}
+
+type TerminalPanelComponent = typeof import('./TerminalPanel').TerminalPanel
+
+let terminalPanel: TerminalPanelComponent | null = null
+let terminalPanelLoad: Promise<TerminalPanelComponent> | null = null
+
+/** xterm + WebGL 约 440 KB，独立分包。加载失败后清空记录，下次打开终端时重试。 */
+function loadTerminalPanel(): Promise<TerminalPanelComponent> {
+  terminalPanelLoad ??= import('./TerminalPanel').then((module) => {
+    terminalPanel = module.TerminalPanel
+    return module.TerminalPanel
+  }, (error: unknown) => {
+    terminalPanelLoad = null
+    throw error
+  })
+  return terminalPanelLoad
+}
+
+/**
+ * Dock 挂载后空闲时预取终端代码，预取完成后首次点开终端同步渲染；
+ * 预取前就点开则加载完成后显示。返回 null 表示代码尚未就绪。
+ */
+function useTerminalPanel(active: boolean, lang: Lang): TerminalPanelComponent | null {
+  const [loaded, setLoaded] = useState(() => terminalPanel)
+  // 预取只会把模块缓存从空变为已加载；渲染时直接读取，点开终端的那次渲染就能用上。
+  const component = loaded ?? terminalPanel
+  useEffect(() => {
+    if (terminalPanel) return
+    return scheduleIdleTask(() => { loadTerminalPanel().catch(() => {}) })
+  }, [])
+  useEffect(() => {
+    if (component || !active) return
+    let current = true
+    loadTerminalPanel().then((next) => {
+      if (current) setLoaded(() => next)
+    }, (error: unknown) => {
+      console.error('[dock] terminal failed to load', error)
+      if (current) notifyError(i18n[lang].dockTerminalLoadFailed)
+    })
+    return () => { current = false }
+  }, [active, component, lang])
+  return component
 }
 
 export const RightDock = memo(function RightDock({
@@ -82,11 +135,15 @@ export const RightDock = memo(function RightDock({
   workdir,
   lang,
   conversationId,
+  conversationMessages,
+  externalAgentId,
+  conversationTitle,
   treeExpanded,
   revealRequest,
   previewRequest,
   subagent,
   onBackFromSubagent,
+  onOpenConversation,
   onToggleTab,
   onOpenTabRequestHandled,
   onWidthChange,
@@ -150,12 +207,13 @@ export const RightDock = memo(function RightDock({
   const pullsActive = open && shown === 'pulls'
   const terminalActive = open && shown === 'terminal'
   const selectedSubagent = open && shown === 'tasks' && subagent?.conversationId === conversationId ? subagent : null
-  // 代码提前加载，PTY 和画布只在首次真正打开终端时创建，之后切标签保留会话。
+  // PTY 和画布只在首次真正打开终端时创建，之后切标签保留会话。
   // Dock 折叠时即使记住了终端标签，也不能提前启动 shell。
   const [terminalMounted, setTerminalMounted] = useState(() => terminalActive)
   useEffect(() => {
     if (terminalActive) setTerminalMounted(true)
   }, [terminalActive])
+  const TerminalPanel = useTerminalPanel(terminalActive, lang)
   // 折叠后仍挂载（用于滑出动画），卡片被负 margin 推到窗口外；不设 inert 的话 Tab 会聚焦到
   // 屏外按钮，浏览器为了露出焦点把 .chat-window-shell 横向滚走一个面板宽度。同 Sidebar 的做法。
   useLayoutEffect(() => {
@@ -215,8 +273,8 @@ export const RightDock = memo(function RightDock({
               key={tab}
               className={`flex shrink-0 items-center gap-1 rounded-lg pl-2.5 pr-1 text-[12px] transition-colors ${
                 shown === tab
-                  ? 'bg-[var(--accent-soft)] font-medium text-neutral-900 dark:text-neutral-100'
-                  : 'text-neutral-500 hover:bg-neutral-500/8 hover:text-neutral-700'
+                  ? 'bg-accent-soft font-medium text-foreground'
+                  : 'text-neutral-600 hover:bg-neutral-500/8 hover:text-foreground'
               }`}
             >
               <button type="button" className="flex items-center gap-1.5 py-1.5" onClick={() => chooseEntry(tab)}>
@@ -294,21 +352,26 @@ export const RightDock = memo(function RightDock({
         <GitPanel workdir={workdir} active={gitActive} lang={lang} onRevealInTree={onRevealInTree} />
       </div>
       <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'pulls'}>
-        <PullRequestsPanel workdir={workdir} active={pullsActive} lang={lang} />
+        <PullRequestsPanel workdir={workdir} conversationId={conversationId} active={pullsActive} lang={lang} />
       </div>
       <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'terminal'}>
-        {terminalMounted && (
+        {terminalMounted && TerminalPanel && (
           <TerminalPanel workdir={workdir} active={terminalActive} lang={lang} />
         )}
       </div>
       <div data-task-scroll className="flex min-h-0 flex-1 flex-col overflow-y-auto custom-scrollbar" hidden={shown !== 'tasks'}>
         {selectedSubagent ? <SubagentSidebar key={JSON.stringify([selectedSubagent.conversationId, selectedSubagent.agentId])}
-          target={selectedSubagent} onBack={onBackFromSubagent} /> : <BackgroundTasksPanel
+          target={selectedSubagent} conversationTitle={conversationTitle} onBack={onBackFromSubagent} /> : <BackgroundTasksPanel
           active={open && shown === 'tasks'}
           lang={lang}
           conversationId={conversationId}
+          conversationMessages={conversationMessages}
+          externalAgentId={externalAgentId}
+          onOpenConversation={onOpenConversation}
         />}
       </div>
+      {open && shown === 'devices' && <DevicePanel conversationId={conversationId} lang={lang} />}
+      {open && shown === 'preview' && <PreviewPanel conversationId={conversationId} lang={lang} />}
     </aside>
   )
 })

@@ -15,53 +15,60 @@
   100% { transform: translate3d(-4%, 7%, 0) rotate(100deg) scale(1); }
 }
 
-/* ── Page top: the shared center-page header and tabs, on the same column as the knowledge and plugin pages ── */
-.kv-media-top { flex: none; padding: 28px var(--settings-content-inset) 0; }
-.kv-media-top .kv-center-tabs { margin-bottom: 0; }
+/* ── Page top: compact unified header matching Tasks / Plugins / Extensions ── */
+.kv-media-top { flex: none; padding: 10px var(--settings-content-inset) 12px; }
+html.macos .kv-media-top { padding-top: 22px; }
+.kv-media-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px; }
+.kv-media-head-title { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; min-width: 0; }
+.kv-media-head-title h1 { margin: 0; font-size: 24px; font-weight: 700; letter-spacing: -0.4px; color: var(--text); }
+.kv-media-head-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 .kv-media-live { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: kv-media-live 1.6s var(--kv-ease-out) infinite; }
 /* Shown only while something generates; jumps to the history where it can be stopped. */
 .kv-media-running { display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0 12px; border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent); border-radius: 999px; background: var(--accent-soft); color: var(--text); font: inherit; font-size: 12px; font-variant-numeric: tabular-nums; cursor: pointer; animation: kv-media-rise var(--kv-dur-normal) var(--kv-ease-standard) both; transition: border-color var(--kv-dur-fast) var(--kv-ease-out); }
 .kv-media-running:hover { border-color: var(--accent); }
-.kv-media-running:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 2px; }
+.kv-media-running:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 2px; }
 
-/* ── Workspace & stage: the recipe on the left, the canvas on the right ── */
-.kv-media-workspace { display: flex; flex-direction: column; min-height: 0; padding-top: 20px; animation: kv-media-enter var(--kv-dur-slow) var(--kv-ease-standard) both; }
-.kv-media-stage { flex: 1 0 auto; display: grid; grid-template-columns: minmax(280px, 340px) minmax(0, 1fr); gap: clamp(20px, 3.5cqi, 40px); min-height: 380px; padding-bottom: 12px; }
-.kv-media-brief { display: flex; flex-direction: column; min-width: 0; }
+/* ── Workspace & stage: the recipe card on the left, the canvas on the right ── */
+.kv-media-workspace { display: flex; flex-direction: column; min-height: 0; padding-top: 6px; padding-bottom: 6px; animation: kv-media-enter var(--kv-dur-slow) var(--kv-ease-standard) both; }
+.kv-media-stage { flex: 1 1 0; display: grid; grid-template-columns: minmax(320px, 396px) minmax(0, 1fr); align-items: center; gap: clamp(18px, 3cqi, 34px); min-height: 0; }
+.kv-media-brief { display: flex; flex-direction: column; min-width: 0; max-height: 100%; }
 .kv-media-stage.is-job .kv-media-brief { justify-content: center; }
 .kv-media-brief-inner { display: flex; flex-direction: column; animation: kv-media-rise var(--kv-dur-normal) var(--kv-ease-standard) both; }
 
-/* Recipe: pick a scene to start from, then layer modifiers. Every selection reads as solid ink. */
-.kv-media-recipe-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.kv-media-recipe-head h2 { margin: 0; color: var(--text); font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
-.kv-media-recipe-lede { margin: 4px 0 12px; color: var(--text-muted); font-size: 12px; line-height: 1.55; }
-.kv-media-scenes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 8px; margin-bottom: 6px; }
-.kv-media-idea { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--text-muted); font: inherit; text-align: left; cursor: pointer; animation: kv-media-rise var(--kv-dur-normal) var(--kv-ease-standard) both; animation-delay: var(--kv-idea-delay, 0ms); }
-.kv-media-idea-art { position: relative; display: grid; place-items: center; aspect-ratio: 16 / 10; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-input); color: var(--text-faint); transition: color var(--kv-dur-fast) var(--kv-ease-out), border-color var(--kv-dur-fast) var(--kv-ease-out), box-shadow var(--kv-dur-normal) var(--kv-ease-out), transform var(--kv-dur-normal) var(--kv-ease-standard); }
-.kv-media-idea-art svg { width: 84%; height: auto; }
-.kv-media-idea-ratio { position: absolute; right: 6px; bottom: 4px; display: inline-flex; align-items: center; gap: 3px; color: var(--text-faint); font-family: var(--font-mono); font-size: 10px; font-variant-numeric: tabular-nums; opacity: 0; transition: opacity var(--kv-dur-fast) var(--kv-ease-out); }
-.kv-media-idea strong { overflow: hidden; padding-left: 2px; color: var(--text-muted); font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; transition: color var(--kv-dur-fast) var(--kv-ease-out); }
-.kv-media-idea:hover .kv-media-idea-art, .kv-media-idea:focus-visible .kv-media-idea-art { border-color: var(--border-strong); color: var(--text); box-shadow: 0 10px 20px -14px color-mix(in srgb, var(--text) 45%, transparent); transform: translateY(-2px); }
-.kv-media-idea:hover strong, .kv-media-idea:focus-visible strong, .kv-media-idea[aria-pressed="true"] strong { color: var(--text); }
+/* Recipe panel: clean inset studio card holding compact starter scenes + modifier matrix. */
+.kv-media-recipe { padding: 14px 15px 15px; border: 1px solid var(--theme-surface-border); border-radius: 16px; background: var(--theme-surface-soft); }
+.kv-media-recipe-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.kv-media-recipe-head h2 { margin: 0; color: var(--text); font-size: 13.5px; font-weight: 600; }
+.kv-media-scenes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.kv-media-idea { display: flex; flex-direction: column; min-width: 0; padding: 0; overflow: hidden; border: 1px solid var(--theme-surface-border); border-radius: 11px; background: var(--theme-surface); color: var(--text-muted); font: inherit; text-align: center; cursor: pointer; animation: kv-media-rise var(--kv-dur-normal) var(--kv-ease-standard) both; animation-delay: var(--kv-idea-delay, 0ms); transition: border-color var(--kv-dur-fast) var(--kv-ease-out), background-color var(--kv-dur-fast) var(--kv-ease-out), box-shadow var(--kv-dur-fast) var(--kv-ease-out), color var(--kv-dur-fast) var(--kv-ease-out); }
+.kv-media-idea-art { position: relative; display: block; width: 100%; height: 56px; overflow: hidden; background: var(--theme-surface-muted); }
+.kv-media-idea-img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform var(--kv-dur-slow) var(--kv-ease-standard); }
+.kv-media-idea-ratio { position: absolute; top: 4px; right: 4px; display: inline-flex; align-items: center; gap: 2px; padding: 1px 5px; border-radius: 5px; background: rgb(15 17 21 / 0.62); color: #fff; font-family: var(--font-mono); font-size: 9.5px; line-height: 1.3; font-variant-numeric: tabular-nums; backdrop-filter: blur(6px); opacity: 0; transition: opacity var(--kv-dur-fast) var(--kv-ease-out); }
+.kv-media-idea strong { display: block; overflow: hidden; padding: 6px 6px 7px; color: var(--text-muted); font-size: 11.5px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; transition: color var(--kv-dur-fast) var(--kv-ease-out), background-color var(--kv-dur-fast) var(--kv-ease-out); }
+.kv-media-idea:hover, .kv-media-idea:focus-visible { border-color: var(--theme-surface-border-strong); box-shadow: var(--shadow-sm); }
+.kv-media-idea:hover .kv-media-idea-img, .kv-media-idea:focus-visible .kv-media-idea-img { transform: scale(1.06); }
+.kv-media-idea:hover strong, .kv-media-idea:focus-visible strong { color: var(--text); }
 .kv-media-idea:hover .kv-media-idea-ratio, .kv-media-idea:focus-visible .kv-media-idea-ratio, .kv-media-idea[aria-pressed="true"] .kv-media-idea-ratio { opacity: 1; }
-.kv-media-idea[aria-pressed="true"] .kv-media-idea-art { border-color: var(--text); color: var(--text); box-shadow: 0 0 0 1px var(--text); }
-.kv-media-idea:focus-visible { outline: none; }
-.kv-media-idea:focus-visible .kv-media-idea-art { outline: 2px solid var(--accent-ring); outline-offset: 2px; }
-.kv-media-facet { display: grid; grid-template-columns: 36px minmax(0, 1fr); align-items: start; gap: 8px; margin-top: 12px; }
-.kv-media-facet-label { line-height: 26px; color: var(--text-faint); font-size: 11px; font-weight: 500; letter-spacing: 0.04em; }
-/* Chips: modifiers and history filters. Idle is a hairline outline; selected flips to ink with a check. */
-.kv-media-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.kv-media-chip { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-input); color: var(--text-muted); font: inherit; font-size: 12px; white-space: nowrap; cursor: pointer; transition: background-color var(--kv-dur-fast) var(--kv-ease-out), border-color var(--kv-dur-fast) var(--kv-ease-out), color var(--kv-dur-fast) var(--kv-ease-out), transform var(--kv-dur-instant) var(--kv-ease-out); }
-.kv-media-chip:hover { border-color: var(--border-strong); color: var(--text); }
-.kv-media-chip:active { transform: scale(0.95); }
-.kv-media-chip:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 1px; }
-.kv-media-chip[aria-pressed="true"] { border-color: var(--text); background: var(--text); color: var(--theme-surface); animation: kv-media-chip-on var(--kv-dur-normal) var(--kv-ease-spring); }
-@keyframes kv-media-chip-on { from { transform: scale(0.9); } to { transform: none; } }
-.kv-media-chip.is-filter { height: 28px; padding: 0 12px; }
-.kv-media-chip-count { margin-left: 3px; font-size: 11px; opacity: 0.6; font-variant-numeric: tabular-nums; }
+.kv-media-idea[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 6px 14px -8px color-mix(in srgb, var(--accent) 45%, transparent); }
+.kv-media-idea[aria-pressed="true"] strong { background: color-mix(in srgb, var(--accent) 8%, var(--theme-surface)); color: var(--accent); font-weight: 600; }
+.kv-media-idea:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 2px; }
+
+.kv-media-facets { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--theme-surface-border); }
+.kv-media-facet { display: grid; grid-template-columns: 32px minmax(0, 1fr); align-items: start; gap: 6px; }
+.kv-media-facet-label { line-height: 24px; color: var(--text-faint); font-size: 11px; font-weight: 500; }
+/* Chips: modifiers and history filters. */
+.kv-media-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.kv-media-chip { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border: 1px solid var(--theme-surface-border); border-radius: 999px; background: var(--theme-surface); color: var(--text-muted); font: inherit; font-size: 11.5px; white-space: nowrap; cursor: pointer; transition: background-color var(--kv-dur-fast) var(--kv-ease-out), border-color var(--kv-dur-fast) var(--kv-ease-out), color var(--kv-dur-fast) var(--kv-ease-out), transform var(--kv-dur-instant) var(--kv-ease-out); }
+.kv-media-chip:hover { border-color: var(--theme-surface-border-strong); color: var(--text); }
+.kv-media-chip:active { transform: scale(0.96); }
+.kv-media-chip:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 1px; }
+.kv-media-chip[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: var(--text-onaccent); animation: kv-media-chip-on var(--kv-dur-normal) var(--kv-ease-spring); }
+@keyframes kv-media-chip-on { from { transform: scale(0.92); } to { transform: none; } }
+.kv-media-chip.is-filter { height: 28px; padding: 0 12px; font-size: 12px; }
+.kv-media-chip-count { margin-left: 3px; font-size: 11px; opacity: 0.65; font-variant-numeric: tabular-nums; }
 
 /* ── Canvas ── The wrap is a size container so the frame can fit any ratio; width and height ease between ratios. */
-.kv-media-canvas-wrap { container-type: size; position: relative; display: grid; place-items: center; min-width: 0; min-height: 300px; }
+.kv-media-canvas-wrap { container-type: size; position: relative; display: grid; place-items: center; align-self: stretch; min-width: 0; min-height: 240px; }
 .kv-media-canvas {
   position: relative;
   width: min(100cqw - 24px, (100cqh - 24px) * var(--kv-media-ratio, 1));
@@ -96,15 +103,12 @@
     linear-gradient(to right, transparent calc(33.333% - 0.5px), var(--line) 0 calc(33.333% + 0.5px), transparent 0 calc(66.666% - 0.5px), var(--line) 0 calc(66.666% + 0.5px), transparent 0),
     linear-gradient(to bottom, transparent calc(33.333% - 0.5px), var(--line) 0 calc(33.333% + 0.5px), transparent 0 calc(66.666% - 0.5px), var(--line) 0 calc(66.666% + 0.5px), transparent 0);
 }
-.kv-media-canvas-art { position: relative; display: grid; place-items: center; width: 100%; height: 100%; color: var(--text-muted); animation: kv-media-fade var(--kv-dur-normal) var(--kv-ease-out) both; }
-.kv-media-canvas-art svg { width: min(62%, 420px); max-height: 72%; }
-/* The drawings are authored at thumbnail size; thin the strokes and solid fills so they stay delicate when enlarged. */
-.kv-media-canvas-art [stroke-width="1.4"], .kv-media-canvas-art [stroke-width="1.5"], .kv-media-canvas-art [stroke-width="1.6"] { stroke-width: 0.6; }
-.kv-media-canvas-art [stroke-width="0.9"] { stroke-width: 0.4; }
-.kv-media-canvas-art [fill="currentColor"]:not([fill-opacity]) { fill-opacity: 0.45; }
-/* The hovered idea draws itself: dashes slide in, faint fills fade up, then the drawing's own dashes return. */
-.kv-media-canvas-art :is(path, circle, ellipse, rect) { animation: kv-media-draw 1.1s var(--kv-ease-standard) backwards; }
-@keyframes kv-media-draw { from { stroke-dasharray: 320; stroke-dashoffset: 320; fill-opacity: 0; } to { stroke-dasharray: 320; stroke-dashoffset: 0; } }
+.kv-media-canvas-art { position: absolute; inset: 0; overflow: hidden; animation: kv-media-fade var(--kv-dur-normal) var(--kv-ease-out) both; }
+.kv-media-canvas-art::after { content: ''; position: absolute; inset: 0; background: linear-gradient(to bottom, rgb(0 0 0 / 0.16) 0%, transparent 28%, transparent 70%, rgb(0 0 0 / 0.28) 100%); pointer-events: none; }
+.kv-media-canvas-art .kv-media-idea-img { width: 100%; height: 100%; object-fit: cover; }
+.kv-media-viewfinder:has(.kv-media-canvas-art) .kv-media-thirds { z-index: 1; --line: rgb(255 255 255 / 0.18); pointer-events: none; }
+.kv-media-viewfinder:has(.kv-media-canvas-art) .kv-media-canvas-tag { z-index: 2; background: rgb(15 17 21 / 0.56); color: #fff; backdrop-filter: blur(8px); }
+.kv-media-viewfinder:has(.kv-media-canvas-art) .kv-media-timeline { z-index: 2; color: rgb(255 255 255 / 0.88); }
 .kv-media-canvas-brief { position: relative; display: -webkit-box; max-width: min(78%, 480px); margin: 0; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 5; color: var(--text-muted); font-size: clamp(13px, 2.4cqw, 18px); line-height: 1.65; text-align: center; animation: kv-media-fade var(--kv-dur-normal) var(--kv-ease-out) both; }
 .kv-media-canvas-brief::before { content: '“'; }
 .kv-media-canvas-brief::after { content: '”'; }
@@ -211,8 +215,7 @@
 .kv-media-workspace.kv-media-library { padding-top: 12px; }
 .kv-media-library-bar { position: sticky; top: -12px; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 0 14px; background: var(--bg); }
 .kv-media-bar-fill { flex: 1; }
-.kv-media-search { display: flex; align-items: center; gap: 6px; width: 220px; min-width: 0; color: var(--text-faint); }
-.kv-media-search > svg { flex: none; }
+.kv-media-search { width: 220px; min-width: 0; }
 .kv-media-day + .kv-media-day { margin-top: 22px; }
 .kv-media-day-title { display: flex; align-items: baseline; gap: 8px; margin: 0 0 10px; color: var(--text); font-size: 12px; font-weight: 600; }
 .kv-media-day-title span { color: var(--text-faint); font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; }
@@ -224,7 +227,7 @@
 .kv-media-card-wrap { animation: kv-media-card-in var(--kv-dur-slow) var(--kv-ease-standard) both; animation-delay: var(--kv-card-delay, 0ms); }
 @keyframes kv-media-card-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: none; } }
 .kv-media-card { position: relative; display: block; width: 100%; padding: 0; overflow: hidden; border: 0; border-radius: 10px; background: transparent; color: inherit; text-align: left; cursor: pointer; transition: background-color var(--kv-dur-fast) var(--kv-ease-out), box-shadow var(--kv-dur-fast) var(--kv-ease-out); }
-.kv-media-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kv-media-card:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 2px; }
 .kv-media-cover { position: relative; display: grid; place-items: center; aspect-ratio: var(--kv-card-ratio); overflow: hidden; border-radius: 10px; background: var(--color-muted); color: var(--text-faint); transition: transform var(--kv-dur-normal) var(--kv-ease-standard); }
 .kv-media-cover img { width: 100%; height: 100%; object-fit: cover; transition: transform calc(var(--kv-dur-slow) * 1.5) var(--kv-ease-standard); }
 .kv-media-card:hover .kv-media-cover img { transform: scale(1.045); }
@@ -270,7 +273,7 @@
 .kv-media-setup-hint { background: var(--color-muted); }
 .kv-media-setup-hint > svg { flex: none; color: var(--text-muted); }
 .kv-media-composer { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 10px 10px 8px; overflow: hidden; border: 1px solid var(--border); border-radius: 16px; background: var(--bg-input); box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 5%, transparent), 0 10px 30px -18px color-mix(in srgb, var(--text) 28%, transparent); transition: border-color var(--kv-dur-fast) var(--kv-ease-out), box-shadow var(--kv-dur-normal) var(--kv-ease-out); }
-.kv-media-composer:focus-within { border-color: var(--border-strong); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent), 0 14px 36px -20px color-mix(in srgb, var(--text) 32%, transparent); }
+.kv-media-composer:focus-within { border-color: var(--kv-focus-border); box-shadow: 0 0 0 3px var(--kv-focus-halo), 0 14px 36px -20px color-mix(in srgb, var(--text) 32%, transparent); }
 /* Light passes across the composer when an idea fills it in. */
 .kv-media-composer-flash { position: absolute; inset: 0; z-index: 0; border-radius: inherit; background: linear-gradient(100deg, transparent 20%, color-mix(in srgb, var(--accent) 16%, transparent) 50%, transparent 80%) 120% 0 / 250% 100% no-repeat; pointer-events: none; animation: kv-media-flash 0.9s var(--kv-ease-out) forwards; }
 @keyframes kv-media-flash { from { background-position: 120% 0; opacity: 1; } to { background-position: -20% 0; opacity: 0; } }
@@ -296,17 +299,17 @@
 .kv-media-generate > svg { transition: transform var(--kv-dur-normal) var(--kv-ease-spring); }
 .kv-media-generate.is-ready:active { transform: scale(0.96); }
 .kv-media-generate.is-busy { background: color-mix(in srgb, var(--text) 9%, transparent); color: var(--text-muted); cursor: progress; }
-.kv-media-generate:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 2px; }
+.kv-media-generate:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 2px; }
 .kv-media-composer-caption { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; margin: 7px 4px 0; text-align: center; }
 .kv-media-composer-caption kbd { margin-left: 8px; padding: 0 5px; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 4px; background: var(--bg-input); color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; line-height: 15px; }
 
 /* ── Narrow containers ── */
 @container kv-media (max-width: 760px) {
-  .kv-media-stage { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .kv-media-stage { flex: 1 0 auto; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 16px; }
   .kv-media-stage.is-idle .kv-media-canvas-wrap { display: none; }
   .kv-media-stage.is-job .kv-media-canvas-wrap { order: -1; height: clamp(220px, 46vh, 420px); min-height: 0; }
   .kv-media-brief { justify-content: flex-start; }
-  .kv-media-scenes { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .kv-media-scenes { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @container kv-media (max-width: 480px) {
   .kv-media-scenes { grid-template-columns: repeat(3, minmax(0, 1fr)); }

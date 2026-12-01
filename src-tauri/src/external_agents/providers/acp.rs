@@ -23,6 +23,7 @@ pub(super) const fn acp_def(
         auth_probe_args: None,
         fallback_models,
         reasoning_options: &[],
+        delegation: crate::external_agents::delegation::NATIVE,
         sandbox_options: &[],
         list_models_args: None,
         list_models_timeout_secs: Some(15),

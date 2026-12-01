@@ -414,7 +414,7 @@ pub async fn chat_mcp_test_server(
 ) -> Result<McpTestResult, String> {
     // tauri command 必须返回 Result 才能用 State<'_, _>；前端仍读 McpTestResult（永不 Err）。
     Ok(
-        match list_server_tools(&state.http, &server, timeout_ms.unwrap_or(60_000)).await {
+        match list_server_tools(&state.http(), &server, timeout_ms.unwrap_or(60_000)).await {
             Ok((tools, icons)) => McpTestResult {
                 success: true,
                 tools,
@@ -1100,7 +1100,7 @@ async fn call_skill_tool(
         })
         .await
         .map_err(|e| e.to_string())??;
-        crate::skills::for_run(std::sync::Arc::new(registry), None)
+        crate::skills::for_run(std::sync::Arc::new(registry))
     };
     let record = context
         .registry()
@@ -1306,7 +1306,9 @@ async fn call_native_tool(
     let workspace = resolve_native_workspace(
         app,
         &settings.chat_tools.native_tools.working_directory,
-        native_ctx.as_ref(),
+        native_ctx
+            .as_ref()
+            .map(|ctx| (ctx.conversation_id.as_str(), ctx.run_id.as_str())),
     )
     .await?;
 
@@ -1471,27 +1473,25 @@ fn read_continuation_footer(result: &ReadFileResult) -> String {
     }
 }
 
-async fn resolve_native_workspace(
+pub(crate) async fn resolve_native_workspace(
     app: &AppHandle,
     working_directory: &str,
-    native_ctx: Option<&NativeToolContext<'_>>,
+    run: Option<(&str, &str)>,
 ) -> Result<NativeToolWorkspace, String> {
-    let Some(native_ctx) = native_ctx else {
+    let Some((conversation_id, run_id)) = run else {
         return Ok(NativeToolWorkspace::standalone());
     };
-    if let Some(directory) = crate::chat::sub_agent::lifecycle::cwd_for_run(
-        &app.state::<AppState>().sub_agents,
-        &native_ctx.run_id,
-    ) {
+    if let Some(directory) =
+        crate::chat::sub_agent::lifecycle::cwd_for_run(&app.state::<AppState>().sub_agents, run_id)
+    {
         return Ok(NativeToolWorkspace::conversation(directory));
     }
-    if let Some(workspace) = crate::automation::workspace_for_conversation(
-        working_directory,
-        &native_ctx.conversation_id,
-    ) {
+    if let Some(workspace) =
+        crate::automation::workspace_for_conversation(working_directory, conversation_id)
+    {
         return workspace;
     }
-    let (owned_app, id) = (app.clone(), native_ctx.conversation_id.clone());
+    let (owned_app, id) = (app.clone(), conversation_id.to_owned());
     let conversation = tokio::task::spawn_blocking(move || {
         crate::chat::storage::load_conversation(&owned_app, &id)
     })
@@ -1501,7 +1501,7 @@ async fn resolve_native_workspace(
     .map_err(|err| {
         format!(
             "Resolve native tool workspace failed for conversation {}: {err}",
-            native_ctx.conversation_id
+            conversation_id
         )
     })?;
     let Some(project) = crate::chat::storage::resolve_conversation_project(app, &conversation)?

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Code2, Eye, FilePen, Layers, ShieldAlert, ShieldCheck, ShieldQuestion, Sparkles, Terminal, Wand2, Zap } from 'lucide-react'
-import { APPROVAL_POLICY_OPTIONS } from './approvalPolicies'
+import { APPROVAL_POLICY_OPTIONS, DEFAULT_APPROVAL_POLICY } from './approvalPolicies'
 import { chatApi, type DshAgentPresetOption } from './api'
 import type { AgentRuntimeConfig, DetectedExternalAgent } from './types'
 
@@ -154,9 +154,9 @@ function externalSandboxModes(
     icon: modeIcon(option.id, option.label),
     tone: 'neutral',
   }))
-  // 未显式选过就跟随 CLI 自己标了「默认」的那档（claude=完全、codex=工作区写）。
+  // 未显式选过就跟随 CLI 自己标了「默认」的那档（claude、codex 均为完全）。
   const fallback = raw.find((option) => option.label.includes('默认')) ?? raw[0]
-  const current = agentRuntime.externalSandbox || fallback?.id || ''
+  const current = agentRuntime.externalSandbox || agentRuntime.external_sandbox || fallback?.id || ''
   return { options, current }
 }
 
@@ -193,7 +193,7 @@ export function derivePermissionModes({
     icon: modeIcon(option.value, option.label),
     tone: 'neutral',
   }))
-  return { options, current: approvalPolicy ?? APPROVAL_POLICY_OPTIONS[1]?.value ?? '' }
+  return { options, current: approvalPolicy ?? DEFAULT_APPROVAL_POLICY }
 }
 
 /** 本地 CLI 档位表要读探测到的 agents 列表（后端长 TTL 缓存，切会话不会重探）。 */

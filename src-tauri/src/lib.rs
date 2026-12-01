@@ -4,6 +4,8 @@ pub mod agents;
 pub mod api;
 pub mod app_data;
 mod app_mcp;
+#[doc(hidden)]
+pub use app_mcp::stdio::{run_stdio_mcp_bridge, STDIO_MCP_BRIDGE_ARG};
 pub mod automation;
 pub mod backup;
 pub mod capture_geometry;
@@ -29,6 +31,7 @@ pub mod macos_ocr;
 pub mod market;
 pub mod mcp;
 pub mod native_tools;
+pub mod network_proxy;
 pub mod notes;
 pub mod offline_models;
 mod opencode_free;
@@ -70,7 +73,7 @@ use tauri::{Emitter, Manager, State};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_single_instance::init as init_single_instance;
 
-use api::build_http_client;
+use api::shared_http_client;
 use commands::initialize_launch_at_startup;
 use native_tools::cleanup_stale_sandbox_exports;
 use screenshot::cleanup_orphan_temp_files;
@@ -355,12 +358,11 @@ pub fn run() {
             }
 
             let mut settings = load_settings(&app.handle());
+            // Before any client, child process or window exists: everything follows one route.
+            network_proxy::install(&settings.network_proxy);
             external_agents::overrides::sync_from_settings(&settings);
-            // 旧版本随应用附带的内置专家已全部下线：启动时清理残留条目，并清空集里
-            // 指向已不存在助手的默认助手。用户自建专家不受影响；清理幂等，旧备份恢复后
-            // 再次出现的条目也会在下次启动被移除。
-            if let Err(err) = chat::storage::remove_builtin_assistants(&app.handle()) {
-                eprintln!("Failed to remove built-in assistants: {err}");
+            if let Err(err) = chat::storage::sync_builtin_assistants(&app.handle()) {
+                eprintln!("Failed to sync built-in assistants: {err}");
             }
 
             if let Err(err) = initialize_launch_at_startup(&app.handle(), &mut settings) {
@@ -382,11 +384,11 @@ pub fn run() {
             });
 
             let offline_models =
-                offline_models::OfflineModelManager::new(&app.handle(), build_http_client());
+                offline_models::OfflineModelManager::new(&app.handle(), shared_http_client());
             app.manage(AppState::base(
                 settings,
                 usage_dir,
-                build_http_client(),
+                shared_http_client(),
                 #[cfg(target_os = "macos")]
                 macos_ocr::MacOcrClient::new(&app.handle()),
                 offline_models.clone(),
@@ -404,6 +406,12 @@ pub fn run() {
             app.manage(connectors::OAuthFlows::default());
             app.manage(voice_codex::VoiceCodexService::default());
             app.manage(app_mcp::KivioServer::default());
+            match chat::orchestration_queue::OrchestrationQueue::load(
+                &app.path().app_data_dir()?.join("orchestration"),
+            ) {
+                Ok(queue) => { app.manage(queue); }
+                Err(error) => eprintln!("Failed to load orchestration queue: {error}"),
+            }
 
             // 崩溃残留的中断草稿日志:按每个 message_id 的最后一行合并回会话文件后删除。
             // setup 返回前完成草稿恢复，确保 UI run 不与日志恢复/删除并发。
@@ -441,6 +449,10 @@ pub fn run() {
             }
             crate::automation::spawn_scheduler(app.handle().clone());
             crate::scheduled_tasks::spawn_scheduler(app.handle().clone());
+            if let Some(queue) = app.try_state::<chat::orchestration_queue::OrchestrationQueue>() {
+                queue.resume(app.handle());
+                app.state::<app_mcp::KivioServer>().resume_developer(app.handle());
+            }
             if let Err(err) = setup_tray(&app.handle()) {
                 eprintln!("Failed to setup tray: {err}");
             }
@@ -539,6 +551,7 @@ pub fn run() {
             provider_oauth::provider_oauth_start,
             provider_oauth::provider_oauth_poll,
             provider_oauth::provider_oauth_cancel,
+            provider_oauth::chatgpt::provider_oauth_chatgpt_accounts,
             provider_oauth::provider_oauth_disconnect,
             provider_oauth::usage::provider_oauth_usage,
             provider_oauth::account::provider_oauth_account,
@@ -571,6 +584,7 @@ pub fn run() {
             backup::webdav::webdav_load,
             backup::webdav::webdav_save,
             backup::webdav::webdav_test,
+            network_proxy::network_proxy_test,
             backup::webdav::webdav_list,
             backup::webdav::webdav_upload,
             backup::webdav::webdav_download,
@@ -587,6 +601,7 @@ pub fn run() {
             commands::commit_translation,
             commands::open_external,
             commands::open_local_file,
+            commands::reveal_local_file,
             commands::open_data_url_file,
             commands::open_html_preview,
             html_preview::open_html_render,
@@ -630,7 +645,6 @@ pub fn run() {
             commands::replace_translation_pack_status,
             commands::replace_translation_pack_install,
             usage::usage_get_stats,
-            usage::usage_get_conversation_cost,
             usage::usage_clear,
             usage::usage_sync_cli,
             chat::commands::interaction::get_request_debug_records,
@@ -643,6 +657,8 @@ pub fn run() {
             chat::popout::chat_list_conversation_popouts,
             // Chat 模块命令
             chat::commands::catalog::chat_get_conversations,
+            chat::commands::catalog::chat_get_conversation_summaries,
+            app_mcp::peers::kivio_peer_settings,
             chat::commands::interaction::chat_list_background_tasks,
             chat::commands::interaction::chat_clear_finished_background_tasks,
             chat::commands::interaction::chat_stop_external_background_task,
@@ -650,9 +666,13 @@ pub fn run() {
             chat::commands::catalog::chat_search_conversations,
             chat::commands::catalog::chat_query_conversations,
             chat::commands::catalog::chat_get_conversation,
+            chat::orchestration::chat_get_delegated_task,
+            chat::orchestration::chat_get_delegation_projection,
+            chat::orchestration::chat_cancel_delegated_task,
             chat::commands::catalog::chat_get_conversation_window,
+            chat::commands::catalog::chat_get_conversation_directory,
             chat::commands::catalog::chat_get_conversation_page,
-            chat::commands::catalog::chat_get_conversation_revision,
+            chat::commands::history_tool_results::chat_get_tool_result,
             chat::export::chat_export_conversation_markdown,
             chat::export::chat_export_set_backup,
             chat::export::chat_import_set_backup,
@@ -669,6 +689,7 @@ pub fn run() {
             chat::commands::catalog::chat_get_conversation_pins,
             chat::commands::catalog::chat_set_conversation_pins,
             chat::commands::catalog::chat_create_project,
+            chat::commands::catalog::chat_clone_project,
             chat::commands::catalog::chat_update_project,
             chat::commands::catalog::chat_delete_project,
             chat::commands::catalog::chat_project_open_folder,
@@ -744,6 +765,7 @@ pub fn run() {
             external_agents::commands::chat_detect_external_agents,
             external_agents::commands::chat_detect_external_agent_models,
             external_agents::commands::chat_external_cli_account,
+            external_agents::commands::chat_external_cli_redeem_codex_reset_credit,
             external_agents::commands::chat_list_external_cli_slash_commands,
             external_agents::commands::chat_external_cli_pi_agent_dir,
             external_agents::commands::chat_external_cli_scan_cc_switch,
@@ -751,6 +773,7 @@ pub fn run() {
             external_agents::commands::chat_external_cli_fetch_relay_models,
             external_agents::installer::chat_external_cli_install_info,
             external_agents::installer::chat_external_cli_install,
+            external_agents::installer::chat_external_cli_cancel_install_wait,
             external_agents::installer::chat_external_cli_open_config_dir,
             external_agents::pi_extensions::chat_pi_extensions_inventory,
             external_agents::pi_extensions::chat_pi_extension_set_enabled,
@@ -822,10 +845,13 @@ pub fn run() {
             plugins::plugins_set_enabled,
             plugins::plugins_uninstall,
             notes::notes_list,
+            notes::notes_search,
             notes::notes_read,
             notes::notes_create,
             notes::notes_update,
             notes::notes_delete,
+            notes::notes_trash_list,
+            notes::notes_restore,
             notes::notes_folders_list,
             notes::notes_folder_create,
             notes::notes_folder_rename,
@@ -842,6 +868,7 @@ pub fn run() {
             automation::commands::automation_validate,
             automation::commands::automation_cancel,
             automation::commands::automation_active_run,
+            automation::commands::chat_workflow_runs,
             automation::commands::automation_export,
             automation::commands::automation_import,
             automation::commands::automation_runs_list,
@@ -866,6 +893,7 @@ pub fn run() {
             chat::knowledge_base::commands::kb_rename_library,
             chat::knowledge_base::commands::kb_delete_library,
             chat::knowledge_base::commands::kb_list_documents,
+            chat::knowledge_base::commands::kb_open_source,
             chat::knowledge_base::commands::kb_delete_document,
             chat::knowledge_base::commands::kb_retrieval_test,
             chat::knowledge_base::ingest::kb_upload_document,
@@ -910,9 +938,12 @@ pub fn run() {
             dock::git::dock_git_diff_stat,
             dock::git::dock_git_add_to_gitignore,
             dock::pull_requests::dock_pr_list,
+            dock::pull_requests::dock_pr_links,
             dock::pull_requests::dock_pr_detail,
             dock::pull_requests::dock_pr_checkout,
             dock::pull_requests::dock_pr_create,
+            app_mcp::device::dock_device_control,
+            html_render::live::dock_preview_control,
             dock::watch::dock_workspace_watch_set,
             dock::terminal::dock_terminal_create,
             dock::terminal::dock_terminal_write,

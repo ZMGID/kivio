@@ -45,17 +45,40 @@ describe('useSettingsMemoryEditor', () => {
     expect(result.current.view.snapshots.l1).toBe('submitted')
   })
 
-  it('refreshes pristine layers but retains an unsaved local layer', async () => {
+  it('refreshes pristine layers and saves dirty layers against their original baseline', async () => {
     const get = vi.fn()
       .mockResolvedValueOnce(memory('old', 'old-two'))
       .mockResolvedValueOnce(memory('remote', 'remote-two'))
-    const memoryPort = port(get)
+    const save = vi.fn(async () => { throw new Error('L1 memory changed on disk. Reload before saving.') })
+    const memoryPort = port(get, save)
     const { result } = renderHook(() => useSettingsMemoryEditor(memoryPort, 'en', true))
     await act(async () => { await Promise.resolve() })
     act(() => result.current.edit('l1', 'local'))
     await act(async () => { await result.current.refresh() })
 
     expect(result.current.view.drafts).toEqual({ l1: 'local', l2: 'remote-two' })
-    expect(result.current.view.snapshots).toEqual({ l1: 'remote', l2: 'remote-two' })
+    await act(async () => { await result.current.save('l1') })
+    expect(save).toHaveBeenCalledWith('l1', 'local', 'old')
+    expect(result.current.view.drafts.l1).toBe('local')
+    expect(result.current.view.error).toContain('Reload before saving')
+  })
+
+  it('can discard one draft and edit the reloaded memory', async () => {
+    const get = vi.fn()
+      .mockResolvedValueOnce(memory('old', 'old-two'))
+      .mockResolvedValueOnce(memory('remote', 'remote-two'))
+    const save = vi.fn(async (_layer: 'l1' | 'l2', content: string) => memory('', content).l2)
+    const memoryPort = port(get, save)
+    const { result } = renderHook(() => useSettingsMemoryEditor(memoryPort, 'en', true))
+    await act(async () => { await Promise.resolve() })
+    act(() => {
+      result.current.edit('l1', 'first draft')
+      result.current.edit('l2', 'second draft')
+    })
+    await act(async () => { await result.current.refresh('l2') })
+    expect(result.current.view.drafts).toEqual({ l1: 'first draft', l2: 'remote-two' })
+    act(() => result.current.edit('l2', 'remote-two plus local'))
+    await act(async () => { await result.current.save('l2') })
+    expect(save).toHaveBeenCalledWith('l2', 'remote-two plus local', 'remote-two')
   })
 })

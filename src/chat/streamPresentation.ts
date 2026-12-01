@@ -19,6 +19,10 @@ export function applyConversationStreamEvent(
 ): boolean {
   if (!acceptStreamRun(snapshot, payload.runId)) return false
   if (payload.messageId) snapshot.messageId = payload.messageId
+  if (payload.type === 'cli_connection_updated') {
+    snapshot.cliConnectingAgent = payload.agent ?? undefined
+    return true
+  }
   if (payload.type === 'run_cancelled') snapshot.streamOutcome = 'cancelled'
   if (payload.type === 'text_segment_replaced') {
     if (!snapshot.segments.some(segment => segment.id === payload.segmentId)) return true
@@ -51,7 +55,10 @@ export function applyConversationStreamEvent(
     return true
   }
   applyStreamDeltaToSnapshot(snapshot, payload, streamPayloadToSegment(payload), now)
-  if (isStreamTerminal(payload)) finalizeReasoningDurationOnDone(snapshot, now)
+  if (isStreamTerminal(payload)) {
+    snapshot.cliConnectingAgent = undefined
+    finalizeReasoningDurationOnDone(snapshot, now)
+  }
   return true
 }
 

@@ -21,12 +21,12 @@ pub(crate) fn fixture(name: &str) -> Vec<Step> {
         "codex-real-turn" => include_str!("fixtures/codex-real-turn.ndjson"),
         "pi-real-turn" => include_str!("fixtures/pi-real-turn.ndjson"),
         "acp-adapted-grok-turn" => include_str!("fixtures/acp-adapted-grok-turn.ndjson"),
+        "acp-adapted-grok-subagent" => include_str!("fixtures/acp-adapted-grok-subagent.ndjson"),
         "claude-recorded-approval" => include_str!("fixtures/claude-recorded-approval.ndjson"),
         "claude-disconnect" => include_str!("fixtures/claude-disconnect.ndjson"),
         "dsh-two-turns" => include_str!("fixtures/dsh-two-turns.ndjson"),
         "dsh-disconnect" => include_str!("fixtures/dsh-disconnect.ndjson"),
         "dsh-stop-next" => include_str!("fixtures/dsh-stop-next.ndjson"),
-        "antigravity-steps" => include_str!("fixtures/antigravity-steps.ndjson"),
         _ => panic!("unknown replay fixture {name}"),
     };
     load(source).expect("valid bounded replay fixture")
@@ -200,7 +200,6 @@ fn replay_loader_rejects_oversized_or_unattributed_records_and_matches_exact_val
         "dsh-two-turns",
         "dsh-disconnect",
         "dsh-stop-next",
-        "antigravity-steps",
     ] {
         assert!(!fixture(name).is_empty());
     }

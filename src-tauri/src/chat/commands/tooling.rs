@@ -1,8 +1,7 @@
 use tauri::AppHandle;
 
-use crate::chat::agent_preparation as agent_prepare;
 use crate::mcp::{self, ChatToolDefinition};
-use crate::settings::{SessionModel, Settings};
+use crate::settings::{skill_globally_available, SessionModel, Settings};
 use crate::skills;
 use crate::state::AppState;
 
@@ -17,12 +16,10 @@ pub(super) fn allowed_mcp_server_ids<'a>(
     {
         return Some(&[]);
     }
-    if crate::chat::voice_orchestrator::is_brain_conversation(conversation) {
-        return None;
-    }
     conversation
         .assistant_snapshot
         .as_ref()
+        .filter(|assistant| assistant.restricts_tools())
         .map(|assistant| assistant.mcp_server_ids.as_slice())
 }
 
@@ -34,24 +31,17 @@ pub(super) fn allowed_mcp_server_ids<'a>(
 ///
 /// `disable_model_invocation` only gates *model* auto-invocation, so it is
 /// intentionally ignored here — an explicit user slash command may still trigger
-/// such a skill. Availability is gated by `skill_allowed_for_conversation`
-/// (Settings enable list, plugin availability, assistant allow-list).
+/// such a skill. Global skill and plugin settings still apply.
 pub(super) fn try_apply_skill_slash_trigger(
     registry: &skills::SkillRegistry,
     chat_tools: &crate::settings::ChatToolsConfig,
-    assistant_snapshot: Option<&crate::chat::types::ChatAssistantSnapshot>,
     content: &str,
 ) -> Option<(String, String)> {
     let matches: Vec<_> = crate::chat::slash_commands::command_ranges(content)
         .into_iter()
         .filter_map(|range| {
             let record = registry.find_by_trigger(&content[range.clone()])?;
-            agent_prepare::skill_allowed_for_conversation(
-                chat_tools,
-                assistant_snapshot,
-                &record.meta.id,
-            )
-            .then_some((range, record))
+            skill_globally_available(chat_tools, &record.meta.id).then_some((range, record))
         })
         .collect();
     let first_id = matches.first()?.1.meta.id.clone();
@@ -78,14 +68,12 @@ pub(super) fn try_apply_skill_slash_trigger(
 pub(super) fn resolve_request_skill(
     registry: &skills::SkillRegistry,
     chat_tools: &mut crate::settings::ChatToolsConfig,
-    assistant_snapshot: Option<&crate::chat::types::ChatAssistantSnapshot>,
     content: &str,
     requested: Option<&str>,
 ) -> (Option<String>, Option<skills::SkillDetail>) {
-    let slash = try_apply_skill_slash_trigger(registry, chat_tools, assistant_snapshot, content);
+    let slash = try_apply_skill_slash_trigger(registry, chat_tools, content);
     let id = resolve_forced_skill_id(
         chat_tools,
-        assistant_snapshot,
         registry,
         slash.as_ref().map(|(id, _)| id.as_str()).or(requested),
     );
@@ -107,7 +95,6 @@ pub(super) fn resolve_request_skill(
 
 pub(super) fn resolve_forced_skill_id(
     chat_tools: &crate::settings::ChatToolsConfig,
-    assistant_snapshot: Option<&crate::chat::types::ChatAssistantSnapshot>,
     registry: &skills::SkillRegistry,
     requested: Option<&str>,
 ) -> Option<String> {
@@ -115,13 +102,7 @@ pub(super) fn resolve_forced_skill_id(
     let enabled = registry
         .records
         .iter()
-        .filter(|record| {
-            agent_prepare::skill_allowed_for_conversation(
-                chat_tools,
-                assistant_snapshot,
-                &record.meta.id,
-            )
-        })
+        .filter(|record| skill_globally_available(chat_tools, &record.meta.id))
         .any(|record| {
             record.meta.id == requested
                 || record.meta.name == requested
@@ -332,6 +313,7 @@ pub(super) fn apply_web_search_mode_tool_filter(
     tools: &mut Vec<ChatToolDefinition>,
     mode: crate::chat::types::WebSearchMode,
     settings: &crate::settings::Settings,
+    attachments: &[crate::chat::types::Attachment],
 ) {
     const SEARCH_WEB_ID: &str = "native__web_search";
     match mode {
@@ -339,6 +321,24 @@ pub(super) fn apply_web_search_mode_tool_filter(
             let present = tools.iter().any(|t| t.id == SEARCH_WEB_ID);
             if !present && crate::mcp::registry::web_search_configured(settings) {
                 tools.push(crate::mcp::types::native_web_search_tool());
+            }
+            if settings.lens.web_search.provider == crate::settings::WebSearchProvider::Deepseek {
+                if let Some(tool) = tools.iter_mut().find(|tool| tool.id == SEARCH_WEB_ID) {
+                    let images: Vec<_> = attachments
+                        .iter()
+                        .filter(|a| a.attachment_type == "image")
+                        .map(|a| &a.path)
+                        .collect();
+                    if !images.is_empty() {
+                        tool.input_schema["properties"]["image_attachment"] = serde_json::json!({
+                            "type": "string", "enum": images,
+                            "description": "For reverse image search, select the image from the current user message. Omit for a text search."
+                        });
+                        tool.description.push_str(
+                            " Use image_attachment to find the source of an attached picture.",
+                        );
+                    }
+                }
             }
         }
         crate::chat::types::WebSearchMode::Builtin | crate::chat::types::WebSearchMode::Off => {
@@ -543,7 +543,7 @@ mod web_search_filter_tests {
                 crate::mcp::types::native_web_search_tool(),
                 crate::mcp::types::native_web_fetch_tool(),
             ];
-            apply_web_search_mode_tool_filter(&mut tools, mode, &settings);
+            apply_web_search_mode_tool_filter(&mut tools, mode, &settings, &[]);
             assert!(
                 !tools.iter().any(|t| t.id == "native__web_search"),
                 "search_web should be stripped in {mode:?}"
@@ -559,7 +559,7 @@ mod web_search_filter_tests {
     fn third_party_keeps_existing_search_web() {
         let settings = crate::settings::Settings::default();
         let mut tools = vec![crate::mcp::types::native_web_search_tool()];
-        apply_web_search_mode_tool_filter(&mut tools, WebSearchMode::ThirdParty, &settings);
+        apply_web_search_mode_tool_filter(&mut tools, WebSearchMode::ThirdParty, &settings, &[]);
         assert!(tools.iter().any(|t| t.id == "native__web_search"));
     }
 }

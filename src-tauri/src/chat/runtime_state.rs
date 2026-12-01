@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex, Weak,
     },
 };
 
@@ -20,6 +20,7 @@ pub(crate) struct ChatRuntimeState {
     resources: super::resources::ResourceSessions,
     next_generation: AtomicU64,
     runs: Mutex<ChatRunIndexes>,
+    generation_effects: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     /// Signalled whenever a conversation's last reply slot is retired, so a
     /// queued send can retry its atomic reservation instead of polling.
     reply_idle: tokio::sync::Notify,
@@ -33,7 +34,7 @@ pub(crate) struct ChatRuntimeState {
 #[derive(Default)]
 struct ChatRunIndexes {
     active_generations: HashMap<String, HashMap<u64, tokio_util::sync::CancellationToken>>,
-    active_replies: HashMap<String, HashSet<String>>,
+    active_replies: HashMap<String, HashMap<String, Option<u64>>>,
     send_reservations: HashMap<String, (String, bool)>,
     pending_steering: HashMap<String, Vec<SteeringMessage>>,
     pending_follow_up: HashMap<String, Vec<SteeringMessage>>,
@@ -119,7 +120,25 @@ impl ChatRuntimeState {
     }
 
     pub(crate) fn cancel_conversation(&self, conversation_id: &str) {
+        self.cancel_reserved_turn(conversation_id, None);
+    }
+
+    pub(crate) fn cancel_reserved_turn(
+        &self,
+        conversation_id: &str,
+        reservation: Option<&str>,
+    ) -> bool {
+        let gate = self.generation_effect_gate(conversation_id);
+        let _effect = gate.lock().unwrap_or_else(|error| error.into_inner());
         let mut indexes = self.indexes();
+        if reservation.is_some_and(|id| {
+            !indexes
+                .send_reservations
+                .get(conversation_id)
+                .is_some_and(|(active, _)| active == id)
+        }) {
+            return false;
+        }
         if let Some((_, cancelled)) = indexes.send_reservations.get_mut(conversation_id) {
             *cancelled = true;
         }
@@ -127,6 +146,7 @@ impl ChatRuntimeState {
         indexes.pending_steering.remove(conversation_id);
         indexes.pending_follow_up.remove(conversation_id);
         self.generation_retired.notify_waiters();
+        true
     }
 
     pub(crate) fn while_generation_active<T>(
@@ -135,12 +155,9 @@ impl ChatRuntimeState {
         generation: u64,
         operation: impl FnOnce() -> T,
     ) -> Option<T> {
-        let indexes = self.indexes();
-        if !indexes
-            .active_generations
-            .get(conversation_id)
-            .is_some_and(|active| active.contains_key(&generation))
-        {
+        let gate = self.generation_effect_gate(conversation_id);
+        let _effect = gate.lock().unwrap_or_else(|error| error.into_inner());
+        if !self.is_generation_active(conversation_id, generation) {
             return None;
         }
         Some(operation())
@@ -159,6 +176,8 @@ impl ChatRuntimeState {
     }
 
     pub(crate) fn end_generation(&self, conversation_id: &str, generation: u64) {
+        let gate = self.generation_effect_gate(conversation_id);
+        let _effect = gate.lock().unwrap_or_else(|error| error.into_inner());
         let mut indexes = self.indexes();
         retire_generation(&mut indexes, conversation_id, generation);
         self.generation_retired.notify_waiters();
@@ -166,6 +185,8 @@ impl ChatRuntimeState {
 
     /// A run-bound stop keeps sibling arms and outer reply/send guards intact.
     pub(crate) fn cancel_generation(&self, conversation_id: &str, generation: u64) -> bool {
+        let gate = self.generation_effect_gate(conversation_id);
+        let _effect = gate.lock().unwrap_or_else(|error| error.into_inner());
         let mut indexes = self.indexes();
         if !is_generation_active(&indexes, conversation_id, generation) {
             return false;
@@ -184,15 +205,15 @@ impl ChatRuntimeState {
         run_id: &str,
         generation: u64,
     ) {
-        let idle = {
+        let gate = self.generation_effect_gate(conversation_id);
+        let _effect = gate.lock().unwrap_or_else(|error| error.into_inner());
+        {
             let mut indexes = self.indexes();
             retire_generation(&mut indexes, conversation_id, generation);
             self.generation_retired.notify_waiters();
-            retire_reply(&mut indexes, conversation_id, run_id)
-        };
-        if idle {
-            self.reply_idle.notify_waiters();
+            retire_reply(&mut indexes, conversation_id, run_id);
         }
+        self.reply_idle.notify_waiters();
     }
 
     pub(crate) fn is_generation_active(&self, conversation_id: &str, generation: u64) -> bool {
@@ -377,6 +398,8 @@ impl ChatRuntimeState {
 
     pub(crate) fn forget_conversation(&self, conversation_id: &str) {
         self.resources.forget(conversation_id);
+        let gate = self.generation_effect_gate(conversation_id);
+        let _effect = gate.lock().unwrap_or_else(|error| error.into_inner());
         {
             let mut indexes = self.indexes();
             cancel_generations(&mut indexes, conversation_id);
@@ -568,13 +591,47 @@ impl ChatRuntimeState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn try_begin_reply(&self, conversation_id: &str, run_id: &str) -> bool {
+        self.try_register_reply(conversation_id, run_id, None)
+    }
+
+    pub(crate) fn try_register_reply(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+        generation: Option<u64>,
+    ) -> bool {
+        use std::collections::hash_map::Entry;
         let mut indexes = self.indexes();
+        if generation
+            .is_some_and(|generation| !is_generation_active(&indexes, conversation_id, generation))
+        {
+            return false;
+        }
         let runs = indexes
             .active_replies
-            .entry(conversation_id.to_string())
+            .entry(conversation_id.to_owned())
             .or_default();
-        runs.insert(run_id.to_string())
+        if let Entry::Vacant(slot) = runs.entry(run_id.to_owned()) {
+            slot.insert(generation);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn cancel_run(&self, conversation_id: &str, run_id: &str) -> bool {
+        self.reply_generation(conversation_id, run_id)
+            .is_some_and(|generation| self.cancel_generation(conversation_id, generation))
+    }
+
+    pub(crate) fn reply_generation(&self, conversation_id: &str, run_id: &str) -> Option<u64> {
+        self.indexes()
+            .active_replies
+            .get(conversation_id)
+            .and_then(|runs| runs.get(run_id))
+            .copied()
+            .flatten()
     }
 
     pub(crate) fn try_reserve_send(&self, conversation_id: &str, run_id: &str) -> bool {
@@ -586,7 +643,7 @@ impl ChatRuntimeState {
         if !runs.is_empty() {
             return false;
         }
-        runs.insert(run_id.to_string());
+        runs.insert(run_id.to_string(), None);
         indexes
             .send_reservations
             .insert(conversation_id.to_string(), (run_id.to_string(), false));
@@ -600,14 +657,37 @@ impl ChatRuntimeState {
             .is_some_and(|runs| !runs.is_empty())
     }
 
-    pub(crate) fn end_reply(&self, conversation_id: &str, run_id: &str) {
-        let idle = {
-            let mut indexes = self.indexes();
-            retire_reply(&mut indexes, conversation_id, run_id)
-        };
-        if idle {
-            self.reply_idle.notify_waiters();
+    pub(crate) fn active_reply_ids(&self, conversation_id: &str) -> Vec<String> {
+        self.indexes()
+            .active_replies
+            .get(conversation_id)
+            .map(|runs| runs.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn wait_for_replies(&self, conversation_id: &str, ids: &[String]) {
+        loop {
+            let changed = self.reply_idle.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self
+                .indexes()
+                .active_replies
+                .get(conversation_id)
+                .is_some_and(|runs| ids.iter().any(|id| runs.contains_key(id)))
+            {
+                return;
+            }
+            changed.await;
         }
+    }
+
+    pub(crate) fn end_reply(&self, conversation_id: &str, run_id: &str) {
+        {
+            let mut indexes = self.indexes();
+            retire_reply(&mut indexes, conversation_id, run_id);
+        }
+        self.reply_idle.notify_waiters();
     }
 
     /// Waits until the conversation has no reply at all, then takes the same
@@ -635,6 +715,22 @@ impl ChatRuntimeState {
 
     pub(crate) async fn lock_conversation_creation(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.conversation_create_lock.lock().await
+    }
+
+    // A generation's external effect and its retirement have one ordering per
+    // conversation. The process-wide index never stays locked during that effect.
+    fn generation_effect_gate(&self, conversation_id: &str) -> Arc<Mutex<()>> {
+        let mut gates = self
+            .generation_effects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = gates.get(conversation_id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::new(Mutex::new(()));
+        gates.insert(conversation_id.to_owned(), Arc::downgrade(&gate));
+        gate
     }
 
     fn indexes(&self) -> std::sync::MutexGuard<'_, ChatRunIndexes> {
@@ -770,7 +866,7 @@ fn retire_reply(indexes: &mut ChatRunIndexes, conversation_id: &str, run_id: &st
         indexes.send_reservations.remove(conversation_id);
     }
     if let Some(runs) = indexes.active_replies.get_mut(conversation_id) {
-        if !runs.remove(run_id) {
+        if runs.remove(run_id).is_none() {
             return false;
         }
         if runs.is_empty() {
@@ -784,6 +880,34 @@ fn retire_reply(indexes: &mut ChatRunIndexes, conversation_id: &str, run_id: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_id_interrupt_stops_only_its_own_live_generation() {
+        let runtime = ChatRuntimeState::default();
+        let first = runtime.begin_generation("thread");
+        let sibling = runtime.begin_generation("thread");
+        assert!(runtime.try_register_reply("thread", "first", Some(first)));
+        assert!(runtime.try_register_reply("thread", "sibling", Some(sibling)));
+        assert!(!runtime.cancel_run("other", "first"));
+        assert!(runtime.cancel_run("thread", "first"));
+        assert!(!runtime.cancel_run("thread", "first"));
+        assert!(runtime.is_generation_active("thread", sibling));
+        assert!(!runtime.try_register_reply("thread", "late", Some(first)));
+    }
+
+    #[test]
+    fn late_task_cancel_cannot_stop_the_next_send_reservation() {
+        let runtime = ChatRuntimeState::default();
+        assert!(runtime.try_reserve_send("thread", "old"));
+        runtime.end_reply("thread", "old");
+        assert!(runtime.try_reserve_send("thread", "new"));
+        let generation = runtime.begin_reply_generation("thread").unwrap();
+        assert!(!runtime.cancel_reserved_turn("thread", Some("old")));
+        assert!(runtime.is_generation_active("thread", generation));
+        assert!(runtime.cancel_reserved_turn("thread", Some("new")));
+        assert!(!runtime.is_generation_active("thread", generation));
+        assert!(runtime.begin_reply_generation("thread").is_none());
+    }
 
     #[tokio::test]
     async fn bound_stop_preserves_sibling_mailbox_and_send_admission_until_guards_release() {
@@ -927,6 +1051,37 @@ mod tests {
             .while_generation_active("conversation", next, || permit.send("new prompt"))
             .is_some());
         assert_eq!(peer.recv().await, Some("new prompt"));
+    }
+
+    #[test]
+    fn one_conversations_active_effect_does_not_delay_stopping_another() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let runtime = ChatRuntimeState::default();
+        let a = runtime.begin_generation("a");
+        let b = runtime.begin_generation("b");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        std::thread::scope(|threads| {
+            let runtime = &runtime;
+            threads.spawn(move || {
+                runtime.while_generation_active("a", a, || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+            });
+            entered_rx.recv().unwrap();
+            threads.spawn(move || {
+                stopped_tx.send(runtime.cancel_generation("b", b)).unwrap();
+            });
+            let stopped = stopped_rx.recv_timeout(Duration::from_secs(2));
+            release_tx.send(()).unwrap();
+            assert_eq!(stopped, Ok(true));
+        });
+        assert!(runtime.is_generation_active("a", a));
+        assert!(!runtime.is_generation_active("b", b));
     }
 
     #[tokio::test]

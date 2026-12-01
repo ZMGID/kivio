@@ -10,6 +10,8 @@ use super::ask_user::{
     take_validated_response, AskUserPromptPayload, AskUserResponseResult, PendingAskUserPrompt,
 };
 
+pub(crate) const DELEGATED_RUNTIME_APPROVAL: &str = "authorize_delegated_runtime";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ToolApprovalOutcome {
     pub approved: bool,
@@ -30,6 +32,7 @@ struct PendingSessionConsent {
 struct PendingToolApproval {
     conversation_id: String,
     tool_name: String,
+    remember: bool,
     sender: oneshot::Sender<ToolApprovalOutcome>,
 }
 
@@ -64,9 +67,13 @@ impl ChatInteractionState {
             .contains(&(conversation_id.to_string(), tool_name.to_ascii_lowercase()))
     }
 
-    pub(crate) fn grant_tool_always_allow(&self, conversation_id: &str, tool_name: &str) {
+    pub(crate) fn grant_tool_always_allow(&self, conversation_id: &str, tool_name: &str) -> bool {
+        if tool_name.eq_ignore_ascii_case(DELEGATED_RUNTIME_APPROVAL) {
+            return false;
+        }
         Self::lock(&self.tool_always_allow)
             .insert((conversation_id.to_string(), tool_name.to_ascii_lowercase()));
+        true
     }
 
     pub(crate) async fn lock_consent_prompt(&self) -> AsyncMutexGuard<'_, ()> {
@@ -111,12 +118,23 @@ impl ChatInteractionState {
         conversation_id: &str,
         tool_name: &str,
     ) -> oneshot::Receiver<ToolApprovalOutcome> {
+        self.begin_scoped_tool_approval(interaction_id, conversation_id, tool_name, true)
+    }
+
+    pub(crate) fn begin_scoped_tool_approval(
+        &self,
+        interaction_id: &str,
+        conversation_id: &str,
+        tool_name: &str,
+        remember: bool,
+    ) -> oneshot::Receiver<ToolApprovalOutcome> {
         let (sender, receiver) = oneshot::channel();
         Self::lock(&self.pending_tool_approvals).insert(
             interaction_id.to_string(),
             PendingToolApproval {
                 conversation_id: conversation_id.to_string(),
                 tool_name: tool_name.to_string(),
+                remember,
                 sender,
             },
         );
@@ -132,13 +150,13 @@ impl ChatInteractionState {
         let Some(pending) = Self::lock(&self.pending_tool_approvals).remove(interaction_id) else {
             return false;
         };
-        if outcome.approved && always {
-            self.grant_tool_always_allow(&pending.conversation_id, &pending.tool_name);
-        }
-        let _ = pending.sender.send(ToolApprovalOutcome {
-            always: outcome.approved && always,
-            ..outcome
-        });
+        let always = outcome.approved
+            && always
+            && pending.remember
+            && self.grant_tool_always_allow(&pending.conversation_id, &pending.tool_name);
+        let _ = pending
+            .sender
+            .send(ToolApprovalOutcome { always, ..outcome });
         true
     }
 
@@ -173,11 +191,26 @@ impl ChatInteractionState {
         interaction_id: &str,
         response: AskUserResponseResult,
     ) -> Result<String, String> {
-        let (pending, response) = take_validated_response(
-            &mut Self::lock(&self.pending_user_prompts),
-            interaction_id,
-            response,
-        )?;
+        self.respond_question(interaction_id, None, response)
+    }
+
+    pub(crate) fn respond_question(
+        &self,
+        interaction_id: &str,
+        authorized_run: Option<&str>,
+        response: AskUserResponseResult,
+    ) -> Result<String, String> {
+        let mut prompts = Self::lock(&self.pending_user_prompts);
+        if let Some(run) = authorized_run {
+            if !prompts
+                .get(interaction_id)
+                .is_some_and(|p| p.run_id == run && !p.prompt.questions.iter().any(|q| q.is_secret))
+            {
+                return Err("No accessible question with this id in the active turn".into());
+            }
+        }
+        let (pending, response) = take_validated_response(&mut prompts, interaction_id, response)?;
+        drop(prompts);
         let run_id = pending.run_id;
         let _ = pending.sender.send(response);
         Ok(run_id)
@@ -187,6 +220,14 @@ impl ChatInteractionState {
         Self::lock(&self.pending_user_prompts)
             .remove(interaction_id)
             .map(|pending| pending.run_id)
+    }
+
+    pub(crate) fn questions_for_run(&self, run: &str) -> Vec<serde_json::Value> {
+        Self::lock(&self.pending_user_prompts)
+            .iter()
+            .filter(|(_, pending)| pending.run_id == run && !pending.prompt.questions.iter().any(|q|q.is_secret))
+            .map(|(id, pending)| serde_json::json!({"id":id,"title":pending.prompt.title,"questions":pending.prompt.questions}))
+            .collect()
     }
 
     pub(crate) fn forget_tool_interactions(&self, interaction_ids: &[String]) {
@@ -242,6 +283,7 @@ mod tests {
         AskUserPromptPayload {
             title: None,
             questions: vec![AskUserQuestion {
+                is_secret: false,
                 id: "choice".into(),
                 prompt: "Choose".into(),
                 options: vec![
@@ -274,6 +316,11 @@ mod tests {
             answers: HashMap::new(),
         };
         assert!(state.respond_user_prompt("tool-1", invalid).is_err());
+        assert!(state.questions_for_run("another-run").is_empty());
+        let mut private = prompt();
+        private.questions[0].is_secret = true;
+        let _private_receiver = state.begin_user_prompt("private", "run-1", private);
+        assert_eq!(state.questions_for_run("run-1").len(), 1);
 
         let valid = AskUserResponseResult {
             phase: ASK_USER_PHASE_ANSWERED.into(),
@@ -285,6 +332,12 @@ mod tests {
                 },
             )]),
         };
+        assert!(state
+            .respond_question("tool-1", Some("another-run"), valid.clone())
+            .is_err());
+        assert!(state
+            .respond_question("private", Some("run-1"), valid.clone())
+            .is_err());
         assert_eq!(
             state.respond_user_prompt("tool-1", valid.clone()).unwrap(),
             "run-1"
@@ -320,6 +373,19 @@ mod tests {
         );
         assert!(consent.await.unwrap());
         assert!(state.respond_session_consent("conv-1", false).is_none());
+    }
+
+    #[tokio::test]
+    async fn delegated_runtime_approval_cannot_be_remembered_for_another_child() {
+        let state = ChatInteractionState::default();
+        let pending = state.begin_tool_approval("approval", "parent", DELEGATED_RUNTIME_APPROVAL);
+        let allow_once = ToolApprovalOutcome {
+            approved: true,
+            ..Default::default()
+        };
+        assert!(state.respond_tool_approval("approval", allow_once.clone(), true));
+        assert_eq!(pending.await.unwrap(), allow_once);
+        assert!(!state.has_tool_always_allow("parent", DELEGATED_RUNTIME_APPROVAL));
     }
 
     #[tokio::test]

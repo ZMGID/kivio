@@ -21,6 +21,13 @@ use crate::proc::NoConsoleWindow;
 
 const ACP_PROTOCOL_VERSION: i64 = 1;
 
+#[path = "acp_grok_subagents.rs"]
+mod grok_subagents;
+#[path = "acp_hermes_questions.rs"]
+mod hermes_questions;
+use grok_subagents::GrokSubagents;
+pub(crate) use grok_subagents::LateSubagentSink;
+
 fn cli_protocol_cwd(bin: &Path, cwd: &Path) -> PathBuf {
     crate::external_agents::wsl::path_for_cli(bin, cwd)
 }
@@ -42,64 +49,50 @@ const ACP_SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(30);
 
 use crate::external_agents::spawn::{fold_stderr, join_stderr_tail as join_tail};
 
-#[derive(Debug, Clone)]
-pub enum AcpMcpServer {
-    Stdio {
-        name: String,
-        command: String,
-        args: Vec<String>,
-        env: Vec<(String, String)>,
-    },
-    Http {
-        name: String,
-        url: String,
-        headers: Vec<(String, String)>,
-    },
-}
-
-fn supported_mcp_servers<'a>(
-    servers: &'a [AcpMcpServer],
+fn kivio_mcp_servers(
     initialize_result: &Value,
-    is_wsl: bool,
-) -> Vec<&'a AcpMcpServer> {
-    let http = !is_wsl
-        && initialize_result
-            .pointer("/agentCapabilities/mcpCapabilities/http")
-            .and_then(Value::as_bool)
-            == Some(true);
-    // WSL loopback may not reach the Windows-hosted server.
-    servers
-        .iter()
-        .filter(|server| http || matches!(server, AcpMcpServer::Stdio { .. }))
-        .collect()
+    mcp: Option<(&str, &str)>,
+) -> Result<Vec<Value>, String> {
+    use crate::app_mcp::{stdio, SERVER_NAME};
+
+    let Some((url, authorization)) = mcp else {
+        return Ok(Vec::new());
+    };
+    if initialize_result
+        .pointer("/agentCapabilities/mcpCapabilities/http")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return Ok(vec![json!({
+            "type": "http", "name": SERVER_NAME, "url": url,
+            "headers": [{ "name": "Authorization", "value": authorization }],
+        })]);
+    }
+    let executable = std::env::current_exe().map_err(|e| format!("Find MCP bridge: {e}"))?;
+    #[cfg(test)]
+    let executable = std::env::var_os("KIVIO_TEST_MCP_BRIDGE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or(executable);
+    let command = executable
+        .to_str()
+        .ok_or("MCP bridge executable path is not valid UTF-8")?;
+    Ok(vec![json!({
+        "name": SERVER_NAME, "command": command, "args": [stdio::STDIO_MCP_BRIDGE_ARG],
+        "env": [
+            { "name": stdio::URL_ENV, "value": url },
+            { "name": stdio::AUTH_ENV, "value": authorization },
+        ],
+    })])
 }
 
 fn build_session_new_params(
     cwd: &Path,
-    mcp_servers: &[&AcpMcpServer],
+    mcp_servers: &[Value],
     additional_directories: Option<&[String]>,
 ) -> Value {
-    let servers: Vec<Value> = mcp_servers
-        .iter()
-        .map(|server| match server {
-            AcpMcpServer::Stdio { name, command, args, env } => json!({
-                "type": "stdio",
-                "name": name,
-                "command": command,
-                "args": args,
-                "env": env.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect::<Vec<_>>(),
-            }),
-            AcpMcpServer::Http { name, url, headers } => json!({
-                "type": "http",
-                "name": name,
-                "url": url,
-                "headers": headers.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect::<Vec<_>>(),
-            }),
-        })
-        .collect();
     let mut params = json!({
         "cwd": cwd.to_string_lossy(),
-        "mcpServers": servers,
+        "mcpServers": mcp_servers,
     });
     if let Some(dirs) = additional_directories {
         params["additionalDirectories"] = json!(dirs);
@@ -110,7 +103,7 @@ fn build_session_new_params(
 fn build_session_load_params(
     cwd: &Path,
     session_id: &str,
-    mcp_servers: &[&AcpMcpServer],
+    mcp_servers: &[Value],
     additional_directories: Option<&[String]>,
 ) -> Value {
     let mut params = build_session_new_params(cwd, mcp_servers, additional_directories);
@@ -230,13 +223,26 @@ fn agent_supports_additional_directories(initialize_result: &Value) -> bool {
         == Some(true)
 }
 
-fn acp_initialize_params(terminal: bool) -> Value {
-    // Live chat sessions must advertise `terminal: true` and implement `terminal/*`.
-    // Probe/import processes never handle those methods, so they keep it false.
-    let mut client_capabilities = json!({ "terminal": terminal });
-    if terminal {
-        // Grok 1.0.17+ can forward MCP form elicitation over ACP. Probes do not
-        // own an interaction host, so they must not advertise the capability.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcpClientMode {
+    Probe,
+    AgentTerminal,
+    HostTerminal,
+}
+
+impl AcpClientMode {
+    fn live(agent_id: &str) -> Self {
+        if agent_id == "antigravity" {
+            Self::AgentTerminal
+        } else {
+            Self::HostTerminal
+        }
+    }
+}
+
+fn acp_initialize_params(mode: AcpClientMode) -> Value {
+    let mut client_capabilities = json!({ "terminal": mode == AcpClientMode::HostTerminal });
+    if mode != AcpClientMode::Probe {
         client_capabilities["elicitation"] = json!({ "form": {} });
     }
     json!({
@@ -364,148 +370,199 @@ fn context_window_from_model_id_params(model_id: &str) -> Option<u32> {
         })
 }
 
-fn normalize_models(result: &Value) -> Vec<RuntimeModelOption> {
-    let mut out = vec![default_model_option()];
-    let mut seen = HashSet::from(["default".to_string()]);
-
-    // 有 currentModelId（如 grok 的 models.currentModelId）时，把 default 占位标成
-    // "Default (<真实模型名>)" —— 否则单模型 CLI 的胶囊上永远只见 "Default"，
-    // 用户无从知道探测其实成功了（与 claude 的 label_for_claude_model 呈现一致）。
-    let current_id = result
-        .get("models")
-        .and_then(|m| m.get("currentModelId"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
-
-    if let Some(config_options) = result.get("configOptions").and_then(|v| v.as_array()) {
-        for raw_option in config_options {
-            let option = match raw_option.as_object() {
-                Some(o) => o,
-                None => continue,
-            };
-            let config_id = option.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            if config_id != "model"
-                && option.get("category").and_then(|v| v.as_str()) != Some("model")
-            {
-                continue;
-            }
-            if let Some(values) = option.get("options").and_then(|v| v.as_array()) {
-                for raw_value in values {
-                    let value = match raw_value.as_object() {
-                        Some(o) => o,
-                        None => continue,
-                    };
-                    let id = value
-                        .get("value")
-                        .or_else(|| value.get("id"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if id.is_empty() || !seen.insert(id.to_string()) {
-                        continue;
-                    }
-                    let name = value.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-                    // cursor 的模型走的是**这条** configOptions 分支（不是下面的
-                    // models.availableModels），且它把窗口写在 modelId 的方括号里
-                    // （`claude-opus-5[thinking=true,context=300k,...]`）——实测 33 个模型
-                    // 里 13 个带 `context=`，全都没有 `_meta.totalContextTokens`。
-                    // 这里若留 None，cursor 的分母就永远没来源、只能吃兜底。
-                    // `_meta.totalContextTokens` 仍优先（显式字段比字符串提示可靠）。
-                    let window = value
-                        .get("_meta")
-                        .and_then(|m| m.get("totalContextTokens"))
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as u32)
-                        .or_else(|| context_window_from_model_id_params(id));
-                    if current_id == Some(id) {
-                        out[0].label = format!("Default ({name})");
-                        out[0].context_window_tokens = window;
-                    }
-                    out.push(RuntimeModelOption {
-                        capabilities: None,
-                        id: id.to_string(),
-                        label: if name != id {
-                            format!("{name} ({id})")
-                        } else {
-                            id.to_string()
-                        },
-                        context_window_tokens: window,
-                    });
-                }
-            }
-            if out.len() > 1 {
-                return out;
-            }
-        }
-    }
-
-    if let Some(models) = result.get("models").and_then(|v| v.as_object()) {
-        if let Some(available) = models.get("availableModels").and_then(|v| v.as_array()) {
-            for model in available {
-                let id = model.get("modelId").and_then(|v| v.as_str()).unwrap_or("");
-                if id.is_empty() || !seen.insert(id.to_string()) {
-                    continue;
-                }
-                let name = model.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-                // 窗口优先级：`_meta.totalContextTokens`（显式字段，grok）> modelId 方括号里的
-                // `context=300k`（字符串提示，cursor）> None。显式字段比字符串提示可靠。
-                let window = model
-                    .get("_meta")
-                    .and_then(|m| m.get("totalContextTokens"))
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32)
-                    .or_else(|| context_window_from_model_id_params(id));
-                if current_id == Some(id) {
-                    out[0].label = format!("Default ({name})");
-                    out[0].context_window_tokens = window;
-                }
-                out.push(RuntimeModelOption {
-                    capabilities: None,
-                    id: id.to_string(),
-                    label: if name != id {
-                        format!("{name} ({id})")
-                    } else {
-                        id.to_string()
-                    },
-                    // grok 等在 _meta.totalContextTokens 报真实窗口（如 500000）；
-                    // cursor 把它写在 modelId 的 `context=300k` 里；都没有则留空。
-                    context_window_tokens: window,
-                });
-            }
-        }
-    }
-
-    out
+fn reported_model_window(model: &Value) -> Option<u32> {
+    let tokens = model.pointer("/_meta/totalContextTokens")?.as_u64()?;
+    u32::try_from(tokens).ok().filter(|tokens| *tokens > 0)
 }
 
-/// 把某个 ACP `result`/`update` 里解析出的模型并入累加器（去重）。default 占位不进 `acc`，
-/// 但若其标签被 `normalize_models` 用 currentModelId 富化过（"Default (Grok 4.5)"），
-/// 则更新 `default_slot`，最终装配时替换普通占位。
-fn merge_acp_models(
-    acc: &mut Vec<RuntimeModelOption>,
-    seen: &mut HashSet<String>,
-    default_slot: &mut RuntimeModelOption,
-    value: &Value,
-) {
-    for model in normalize_models(value) {
-        if model.id == "default" {
-            if model.label != "Default" {
-                *default_slot = model;
+/// A session may send picker names, its selected id, and model metadata in separate frames.
+#[derive(Default)]
+struct AcpModelCatalog {
+    models: Vec<RuntimeModelOption>,
+    indices: HashMap<String, usize>,
+    current_model: Option<String>,
+}
+
+impl AcpModelCatalog {
+    fn from_initialize(initialize: &Value, resumed: bool) -> Self {
+        let mut catalog = Self::default();
+        if let Some(models) = initialize.pointer("/_meta/modelState") {
+            catalog.merge_model_state(models);
+            // Initialize describes the launch default. A loaded conversation may use another model.
+            if resumed {
+                catalog.current_model = None;
             }
-            continue;
         }
-        if seen.insert(model.id.clone()) {
-            acc.push(model);
+        catalog
+    }
+
+    fn merge(&mut self, value: &serde_json::Map<String, Value>) {
+        if let Some(options) = value.get("configOptions").and_then(Value::as_array) {
+            for selector in options.iter().filter(|option| {
+                option.get("id").and_then(Value::as_str) == Some("model")
+                    || option.get("category").and_then(Value::as_str) == Some("model")
+            }) {
+                if let Some(id) = selector.get("currentValue").and_then(Value::as_str) {
+                    self.current_model = normalize_opt(Some(id));
+                }
+                if let Some(options) = selector.get("options").and_then(Value::as_array) {
+                    for option in options {
+                        let id = option.get("value").or_else(|| option.get("id"));
+                        self.merge_option(id, option, true);
+                    }
+                }
+            }
+        }
+        if let Some(models) = value.get("models") {
+            self.merge_model_state(models);
+        }
+    }
+
+    fn merge_model_state(&mut self, models: &Value) {
+        if let Some(id) = models.get("currentModelId").and_then(Value::as_str) {
+            self.current_model = normalize_opt(Some(id));
+        }
+        self.merge_available_models(models);
+    }
+
+    fn merge_available_models(&mut self, models: &Value) {
+        if let Some(available) = models.get("availableModels").and_then(Value::as_array) {
+            for model in available {
+                self.merge_option(model.get("modelId"), model, false);
+            }
+        }
+    }
+
+    fn merge_option(&mut self, id: Option<&Value>, option: &Value, picker: bool) {
+        let Some(id) = id
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && *id != "default")
+        else {
+            return;
+        };
+        let index = *self.indices.entry(id.to_owned()).or_insert_with(|| {
+            self.models.push(RuntimeModelOption {
+                id: id.to_owned(),
+                label: id.to_owned(),
+                capabilities: None,
+                context_window_tokens: context_window_from_model_id_params(id),
+            });
+            self.models.len() - 1
+        });
+        let model = &mut self.models[index];
+        if let Some(name) = option.get("name").and_then(Value::as_str) {
+            if picker || model.label == id {
+                model.label = name.to_owned();
+            }
+        }
+        if let Some(window) = reported_model_window(option) {
+            model.context_window_tokens = Some(window);
+        }
+    }
+
+    fn handshake<'a>(
+        &'a mut self,
+        session_id: Option<&'a str>,
+        requested_model: Option<&'a str>,
+    ) -> Option<AcpModelHandshake<'a>> {
+        Some(AcpModelHandshake {
+            catalog: self,
+            session_id,
+            requested_model,
+        })
+    }
+
+    fn window(&self, receipt_model: Option<&str>) -> Option<u64> {
+        receipt_model
+            .or(self.current_model.as_deref())
+            .and_then(|id| self.model(id))
+            .and_then(|model| model.context_window_tokens)
+            .map(u64::from)
+    }
+
+    fn model(&self, id: &str) -> Option<&RuntimeModelOption> {
+        self.indices.get(id).map(|index| &self.models[*index])
+    }
+
+    fn into_options(self) -> Option<Vec<RuntimeModelOption>> {
+        if self.models.is_empty() {
+            return None;
+        }
+        let mut default = default_model_option();
+        if let Some(current) = self.current_model.as_deref().and_then(|id| self.model(id)) {
+            default.label = format!("Default ({})", current.label);
+            default.context_window_tokens = current.context_window_tokens;
+        }
+        let mut out = Vec::with_capacity(self.models.len() + 1);
+        out.push(default);
+        out.extend(self.models.into_iter().map(|mut model| {
+            if model.label != model.id {
+                model.label = format!("{} ({})", model.label, model.id);
+            }
+            model
+        }));
+        Some(out)
+    }
+}
+
+struct AcpModelHandshake<'a> {
+    catalog: &'a mut AcpModelCatalog,
+    session_id: Option<&'a str>,
+    requested_model: Option<&'a str>,
+}
+
+enum AcpModelNotice<'a> {
+    Available(&'a Value),
+    Config(&'a str, &'a serde_json::Map<String, Value>),
+    Selected(&'a str, &'a str),
+}
+
+impl<'a> AcpModelNotice<'a> {
+    fn parse(method: &str, params: &'a Value) -> Option<Self> {
+        if method == "_x.ai/models/update" {
+            return params
+                .get("availableModels")?
+                .is_array()
+                .then_some(Self::Available(params));
+        }
+        let session = params.get("sessionId")?.as_str()?;
+        let update = params.get("update")?.as_object()?;
+        if is_acp_child_update(update) {
+            return None;
+        }
+        match method {
+            "session/update"
+                if update.contains_key("models") || update.contains_key("configOptions") =>
+            {
+                Some(Self::Config(session, update))
+            }
+            "_x.ai/session_notification"
+                if update.get("sessionUpdate")?.as_str()? == "model_changed" =>
+            {
+                Some(Self::Selected(session, update.get("model_id")?.as_str()?))
+            }
+            _ => None,
+        }
+    }
+
+    fn apply(self, catalog: &mut AcpModelCatalog, session_id: Option<&str>) {
+        match self {
+            // The unscoped catalog includes a launch default, distinct from a loaded session.
+            Self::Available(models) => catalog.merge_available_models(models),
+            Self::Config(id, config) if Some(id) == session_id => catalog.merge(config),
+            Self::Selected(id, model) if Some(id) == session_id => {
+                catalog.current_model = normalize_opt(Some(model))
+            }
+            _ => {}
         }
     }
 }
 
 /// 测试替身：复刻 `detect_acp_models` 读循环的行处理（跳空行 / 跳非 JSON banner / 合并
-/// result 与异步 session/update 推送），不启子进程。生产循环与此共用 `merge_acp_models`。
+/// result 与异步 session/update 推送），不启子进程。生产循环与此共用 `AcpModelCatalog`。
 #[cfg(test)]
 fn collect_acp_models_from_lines(lines: &[&str]) -> Option<Vec<RuntimeModelOption>> {
-    let mut collected: Vec<RuntimeModelOption> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut default_slot = default_model_option();
+    let mut catalog = AcpModelCatalog::default();
     for line in lines {
         if line.trim().is_empty() {
             continue;
@@ -514,22 +571,23 @@ fn collect_acp_models_from_lines(lines: &[&str]) -> Option<Vec<RuntimeModelOptio
             Ok(v) => v,
             Err(_) => continue,
         };
-        if value.get("method").and_then(|v| v.as_str()) == Some("session/update") {
-            if let Some(update) = value.get("params").and_then(|p| p.get("update")) {
-                merge_acp_models(&mut collected, &mut seen, &mut default_slot, update);
+        if value.get("method").and_then(Value::as_str) == Some("_x.ai/models/update") {
+            if let Some(models) = value.get("params") {
+                catalog.merge_available_models(models);
             }
             continue;
         }
-        if let Some(result) = value.get("result") {
-            merge_acp_models(&mut collected, &mut seen, &mut default_slot, result);
+        if value.get("method").and_then(|v| v.as_str()) == Some("session/update") {
+            if let Some(update) = value.pointer("/params/update").and_then(Value::as_object) {
+                catalog.merge(update);
+            }
+            continue;
+        }
+        if let Some(result) = value.get("result").and_then(Value::as_object) {
+            catalog.merge(result);
         }
     }
-    if collected.is_empty() {
-        return None;
-    }
-    let mut out = vec![default_slot];
-    out.extend(collected);
-    Some(out)
+    catalog.into_options()
 }
 
 /// 从一个 ACP `result`/`update` 里抽取 CLI 当前配置：`models.currentModelId` 作为当前模型，
@@ -711,17 +769,19 @@ pub async fn detect_acp_models(
 
     let mut expected_id: u64 = 1;
     let mut next_id: u64 = 2;
-    let mut collected: Vec<RuntimeModelOption> = Vec::new();
-    let mut default_slot = default_model_option();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut current_model: Option<String> = None;
+    let mut catalog = AcpModelCatalog::default();
     let mut current_reasoning: Option<String> = None;
     let mut reasoning_options: Vec<RuntimeModelOption> = Vec::new();
     let deadline = Duration::from_secs(timeout_secs);
 
-    write_rpc(&mut stdin, 1, "initialize", acp_initialize_params(false))
-        .await
-        .ok()?;
+    write_rpc(
+        &mut stdin,
+        1,
+        "initialize",
+        acp_initialize_params(AcpClientMode::Probe),
+    )
+    .await
+    .ok()?;
 
     let started = std::time::Instant::now();
     // 收到 session/new 结果后再留一个短窗口（1.5s）收异步 session/update 推送的模型（N4）——
@@ -754,11 +814,18 @@ pub async fn detect_acp_models(
         };
 
         // 异步模型推送：session/update 通知里携带的模型（N4）。
+        if value.get("method").and_then(Value::as_str) == Some("_x.ai/models/update") {
+            if let Some(models) = value.get("params") {
+                catalog.merge_available_models(models);
+            }
+            continue;
+        }
         if value.get("method").and_then(|v| v.as_str()) == Some("session/update") {
             if let Some(update) = value.get("params").and_then(|p| p.get("update")) {
-                merge_acp_models(&mut collected, &mut seen, &mut default_slot, update);
-                let (cm, cr) = extract_acp_current(update);
-                current_model = current_model.or(cm);
+                if let Some(update) = update.as_object() {
+                    catalog.merge(update);
+                }
+                let (_, cr) = extract_acp_current(update);
                 current_reasoning = current_reasoning.or(cr);
             }
             continue;
@@ -793,9 +860,10 @@ pub async fn detect_acp_models(
             continue;
         }
         if expected_id == 2 {
-            merge_acp_models(&mut collected, &mut seen, &mut default_slot, result);
-            let (cm, cr) = extract_acp_current(result);
-            current_model = current_model.or(cm);
+            if let Some(result) = result.as_object() {
+                catalog.merge(result);
+            }
+            let (_, cr) = extract_acp_current(result);
             current_reasoning = current_reasoning.or(cr);
             // configOptions 里的推理档位（kimi 的 `thinking`）——与 models._meta 那条
             // 并列，两种形态各占一家 CLI，都要认。
@@ -810,13 +878,9 @@ pub async fn detect_acp_models(
         }
     }
 
-    if collected.is_empty() {
-        return None;
-    }
-    let mut out = vec![default_slot];
-    out.extend(collected);
+    let current_model = catalog.current_model.clone();
     Some(AcpModelsProbe {
-        models: out,
+        models: catalog.into_options()?,
         current_model,
         current_reasoning,
         reasoning_options,
@@ -853,6 +917,7 @@ fn parse_available_commands(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         out.push(ExternalCliSlashCommand {
+            is_skill: false,
             slash: format!("/{name}"),
             name: name.to_string(),
             description,
@@ -893,9 +958,14 @@ pub async fn detect_acp_commands(
     let mut commands: Option<Vec<ExternalCliSlashCommand>> = None;
     let deadline = Duration::from_secs(timeout_secs);
 
-    write_rpc(&mut stdin, 1, "initialize", acp_initialize_params(false))
-        .await
-        .ok()?;
+    write_rpc(
+        &mut stdin,
+        1,
+        "initialize",
+        acp_initialize_params(AcpClientMode::Probe),
+    )
+    .await
+    .ok()?;
 
     let started = std::time::Instant::now();
     loop {
@@ -1178,6 +1248,16 @@ fn acp_result_content(
     update: &serde_json::Map<String, Value>,
     terminals: Option<&AcpTerminalHost>,
 ) -> Option<String> {
+    if let Some(output) = update.get("rawOutput") {
+        if output["type"] == "MCP"
+            && output["server_name"] == crate::app_mcp::SERVER_NAME
+            && output["tool_name"] == "tool_call"
+        {
+            if let Some(text) = output.pointer("/output/OkayOutput").and_then(Value::as_str) {
+                return Some(text.to_string());
+            }
+        }
+    }
     let value = update
         .get("content")
         .or_else(|| update.get("output"))
@@ -1319,6 +1399,7 @@ fn apply_acp_session_update_ex(
                     tool_use_id: id,
                     content: acp_result_content(update, terminals)
                         .unwrap_or_else(|| acp_tool_name(update)),
+                    structured_content: None,
                     is_error,
                 });
             } else if let Some(output) = acp_result_content(update, terminals) {
@@ -1388,6 +1469,7 @@ struct AcpUpdateState {
     thought: AcpTextAssembler,
     emitted_tools: HashSet<String>,
     context_tokens: Option<u64>,
+    context_window: Option<u64>,
     children: HashMap<String, AcpChildState>,
 }
 
@@ -1635,6 +1717,7 @@ fn acp_apply_session_update_ex(
             // 正在流式的正文游标被重置后，后续累积快照的 starts_with 判断失效
             // → 整段正文重复发一遍。两处分发共用 `parse_acp_usage_update`（不是两份拷贝）。
             if let Some(mut usage) = parse_acp_usage_update(update) {
+                state.context_window = usage.context_window_tokens.or(state.context_window);
                 if usage.context_tokens.is_some() {
                     state.context_tokens = usage.context_tokens;
                 } else {
@@ -1722,6 +1805,12 @@ pub struct AcpSession {
     stdin: AgentStdin,
     reader: Lines<BufReader<AgentStdout>>,
     session_id: String,
+    prompt_tail: AcpPromptTail,
+    grok_subagents: Option<GrokSubagents>,
+    permission_fallback: Option<PermissionFallback>,
+    kivio_tools: ManagedAcpTools,
+    _opencode_mcp_config: Option<tempfile::NamedTempFile>,
+    pub(crate) supports_load: bool,
     next_id: u64,
     /// Ring-buffered stderr tail (N1): drained for the process lifetime, joined on close / error
     /// so a silent handshake/turn failure surfaces the CLI's stderr.
@@ -1736,7 +1825,8 @@ pub struct AcpSession {
     /// detection (N3). `None` = agent default.
     current_model: Option<String>,
     current_reasoning: Option<String>,
-    terminals: AcpTerminalHost,
+    model_catalog: AcpModelCatalog,
+    terminals: Option<AcpTerminalHost>,
 }
 
 /// Sentinel returned by `run_turn` when a config change (reasoning without a config option) can
@@ -1810,8 +1900,11 @@ fn mode_set_rpc(
     session_id: &str,
     result: &Value,
     mode: Option<&str>,
-) -> Option<(&'static str, Value)> {
-    let mode = mode.map(str::trim).filter(|m| !m.is_empty())?;
+) -> Result<Option<(&'static str, Value)>, String> {
+    let Some(mode) = mode.map(str::trim).filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    let unsupported = || format!("ACP agent does not offer session mode {mode}");
     let offers = |list: Option<&Value>, key: &str| {
         list.and_then(Value::as_array).is_some_and(|items| {
             items
@@ -1831,27 +1924,32 @@ fn mode_set_rpc(
             })
         });
     if let Some(option) = config {
-        let id = option.get("id").and_then(Value::as_str)?;
-        if option.get("currentValue").and_then(Value::as_str) == Some(mode)
-            || !offers(option.get("options"), "value")
-        {
-            return None;
+        if option.get("currentValue").and_then(Value::as_str) == Some(mode) {
+            return Ok(None);
         }
-        return Some((
+        let id = option
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(unsupported)?;
+        if !offers(option.get("options"), "value") {
+            return Err(unsupported());
+        }
+        return Ok(Some((
             "session/set_config_option",
             json!({ "sessionId": session_id, "configId": id, "value": mode }),
-        ));
+        )));
     }
-    let modes = result.get("modes")?;
-    if modes.get("currentModeId").and_then(Value::as_str) == Some(mode)
-        || !offers(modes.get("availableModes"), "id")
-    {
-        return None;
+    let modes = result.get("modes").ok_or_else(unsupported)?;
+    if modes.get("currentModeId").and_then(Value::as_str) == Some(mode) {
+        return Ok(None);
     }
-    Some((
+    if !offers(modes.get("availableModes"), "id") {
+        return Err(unsupported());
+    }
+    Ok(Some((
         "session/set_mode",
         json!({ "sessionId": session_id, "modeId": mode }),
-    ))
+    )))
 }
 
 /// What a mid-turn reasoning change needs (N3): nothing, an in-session `set_config_option`, or a
@@ -1883,6 +1981,7 @@ fn reasoning_action(
 impl AcpSession {
     #[allow(clippy::too_many_arguments)]
     pub async fn connect(
+        agent_id: &str,
         resolved_bin: &Path,
         args: &[String],
         cwd: &Path,
@@ -1890,11 +1989,34 @@ impl AcpSession {
         reasoning: Option<&str>,
         // 会话模式（OpenCode build / plan），取自权限胶囊；CLI 没自报该值时忽略。
         mode: Option<&str>,
-        mcp_servers: &[AcpMcpServer],
+        mcp: Option<&crate::app_mcp::McpCredential>,
         resume_session: Option<&str>,
         additional_directories: &[String],
     ) -> Result<Self, String> {
         let mut command = crate::external_agents::spawn::cli_command(resolved_bin);
+        let antigravity = agent_id == "antigravity";
+        let kivio_tools = ManagedAcpTools {
+            names: mcp
+                .map(|credential| credential.tool_names())
+                .unwrap_or_default(),
+            grok: agent_id == "grok",
+        };
+        let opencode_mcp_config = mcp
+            .filter(|_| agent_id == "opencode")
+            .and_then(|credential| {
+                let listed = credential
+                    .listed_tool_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                crate::external_agents::providers::opencode::configure_kivio_mcp(
+                    &mut command,
+                    &listed,
+                )
+            });
+        if antigravity {
+            command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        }
         crate::external_agents::spawn::bypass_loopback_proxy(&mut command);
         let mut child = crate::external_agents::spawn::AgentChild::spawn(
             command
@@ -1924,17 +2046,20 @@ impl AcpSession {
             }
         };
         let mut reader = BufReader::new(stdout).lines();
-        let mut terminals = AcpTerminalHost::new(cwd.to_path_buf());
+        let client_mode = AcpClientMode::live(agent_id);
+        let mut terminals = (client_mode == AcpClientMode::HostTerminal)
+            .then(|| AcpTerminalHost::new(cwd.to_path_buf()));
 
         // Fallible handshake, isolated so an error path can kill the child and fold in stderr.
         let handshake = async {
-            write_rpc(&mut stdin, 1, "initialize", acp_initialize_params(true))
+            write_rpc(&mut stdin, 1, "initialize", acp_initialize_params(client_mode))
                 .await
                 .map_err(|e| format!("initialize: {e}"))?;
             let init_result = acp_read_until_id(
                 &mut reader,
                 &mut stdin,
-                Some(&mut terminals),
+                terminals.as_mut(),
+                None,
                 1,
                 ACP_INITIALIZE_TIMEOUT,
             )
@@ -1942,64 +2067,85 @@ impl AcpSession {
             .and_then(AcpHandshakeReply::into_result)
             .map_err(|e| format!("initialize: {e}"))?;
             validate_initialize_result(&init_result)?;
-            let mcp_servers = supported_mcp_servers(
-                mcp_servers,
+            let mcp_servers = kivio_mcp_servers(
                 &init_result,
-                crate::external_agents::wsl::is_wsl_target(resolved_bin),
-            );
+                mcp.map(|credential| (credential.url.as_str(), credential.authorization.as_str())),
+            )?;
             let additional_directories = agent_supports_additional_directories(&init_result)
                 .then_some(additional_directories);
 
             // session/new for a fresh session, session/load to resume a prior one.
             // One Kivio conversation ↔ one native session id: load failure must
             // surface (caller only starts fresh when the CLI says the id is gone).
+            let resume_session = resume_session.filter(|id| !id.is_empty());
+            let mut model_catalog =
+                AcpModelCatalog::from_initialize(&init_result, resume_session.is_some());
             let mut next_id: u64 = 2;
-            let (result, session_id) = match resume_session.filter(|s| !s.is_empty()) {
+            let (result, session_id) = match resume_session {
                 Some(sid) => {
+                    let mut attempts = Vec::new();
+                    if antigravity
+                        && init_result
+                            .pointer("/agentCapabilities/sessionCapabilities/resume")
+                            .is_some_and(Value::is_object)
+                    {
+                        attempts.push(("session/resume", cli_protocol_cwd(resolved_bin, cwd)));
+                    }
+                    attempts.extend(
+                        crate::external_agents::wsl::cwd_spellings_for_cli(resolved_bin, cwd)
+                            .into_iter()
+                            .map(|path| ("session/load", path)),
+                    );
+                    let mut checked_listing = false;
                     let mut last_err = None;
                     let mut loaded = None;
-                    for cwd_try in
-                        crate::external_agents::wsl::cwd_spellings_for_cli(resolved_bin, cwd)
-                    {
+                    for (method, cwd_try) in attempts {
+                        // agy 1.5.10 accepts an unknown ID in session/load and fails
+                        // only after sending the prompt. Verify the ID before that fallback.
+                        if antigravity && method == "session/load" && !checked_listing {
+                            confirm_antigravity_session(&mut reader, &mut stdin, sid, &mut next_id)
+                                .await?;
+                            checked_listing = true;
+                        }
                         let params = build_session_load_params(
                             &cwd_try,
                             sid,
                             &mcp_servers,
                             additional_directories,
                         );
-                        write_rpc(&mut stdin, next_id, "session/load", params)
+                        let id = next_id;
+                        next_id += 1;
+                        write_rpc(&mut stdin, id, method, params)
                             .await
-                            .map_err(|e| format!("session/load: {e}"))?;
+                            .map_err(|e| format!("{method}: {e}"))?;
                         match acp_read_until_id(
                             &mut reader,
                             &mut stdin,
-                            Some(&mut terminals),
-                            next_id,
+                            terminals.as_mut(),
+                            model_catalog.handshake(Some(sid), None),
+                            id,
                             ACP_SESSION_NEW_TIMEOUT,
                         )
                         .await
+                        .map_err(|err| format!("{method}: {err}"))?
+                        .into_result()
                         {
-                            Ok(AcpHandshakeReply::Response(Ok(result))) => {
-                                if !result.is_object() {
-                                    return Err("ACP protocol error: invalid session/load result"
-                                        .to_string());
+                            Ok(result) => {
+                                if !result.is_object()
+                                    || result.get("sessionId")
+                                        .is_some_and(|id| id.as_str() != Some(sid))
+                                {
+                                    return Err(format!("ACP protocol error: invalid {method} result"));
                                 }
                                 loaded = Some(result);
-                                next_id += 1;
                                 break;
                             }
-                            Ok(AcpHandshakeReply::Response(Err(err)))
-                                if is_missing_acp_session_error(&err) =>
+                            Err(err) if is_missing_acp_session_error(&err)
+                                || (method == "session/resume" && err == format!("Failed to read session {sid}; retry, or load it with session/load")) =>
                             {
-                                last_err = Some(format!("session/load: {err}"));
-                                next_id += 1;
+                                last_err = Some(format!("{method}: {err}"));
                             }
-                            Ok(AcpHandshakeReply::TimedOut) => {
-                                return Err("session/load: ACP handshake timeout".to_string());
-                            }
-                            Ok(AcpHandshakeReply::Response(Err(err))) | Err(err) => {
-                                return Err(format!("session/load: {err}"));
-                            }
+                            Err(err) => return Err(format!("{method}: {err}")),
                         }
                     }
                     let result = loaded.ok_or_else(|| {
@@ -2023,7 +2169,8 @@ impl AcpSession {
                     let result = acp_read_until_id(
                         &mut reader,
                         &mut stdin,
-                        Some(&mut terminals),
+                        terminals.as_mut(),
+                        model_catalog.handshake(None, None),
                         next_id,
                         ACP_SESSION_NEW_TIMEOUT,
                     )
@@ -2041,8 +2188,9 @@ impl AcpSession {
                 }
             };
 
-            terminals.set_session_id(session_id.clone());
-
+            if let Some(host) = &mut terminals {
+                host.set_session_id(session_id.clone());
+            }
             let (mut model_config_id, mut reasoning_config_id) = find_config_ids(&result);
             let mut current_reasoning = normalize_opt(extract_acp_reasoning(&result).1.as_deref());
 
@@ -2057,7 +2205,8 @@ impl AcpSession {
                 let selected = acp_read_until_id(
                     &mut reader,
                     &mut stdin,
-                    Some(&mut terminals),
+                    terminals.as_mut(),
+                    model_catalog.handshake(Some(&session_id), Some(chosen)),
                     next_id,
                     Duration::from_secs(10),
                 )
@@ -2070,29 +2219,55 @@ impl AcpSession {
                 }
                 next_id += 1;
             }
-            if let Some((set_method, set_params)) = mode_set_rpc(&session_id, &result, mode) {
+            let opencode = agent_id == "opencode";
+            let mode = if opencode {
+                Some(crate::external_agents::providers::opencode::session_mode(mode))
+            } else {
+                mode
+            };
+            let required_mode = antigravity && matches!(mode, Some("plan" | "accept-edits"))
+                || opencode && (mode == Some("plan") || resume_session.is_some());
+            let selected = mode_set_rpc(&session_id, &result, mode);
+            let rpc = if required_mode {
+                selected?
+            } else {
+                selected.unwrap_or(None)
+            };
+            if let Some((set_method, set_params)) = rpc {
                 write_rpc(&mut stdin, next_id, set_method, set_params)
                     .await
                     .map_err(|e| format!("session-new: {e}"))?;
-                // An ignored mode keeps the CLI default.
-                let _ = acp_read_until_id(
+                let selected = acp_read_until_id(
                     &mut reader,
                     &mut stdin,
-                    Some(&mut terminals),
+                    terminals.as_mut(),
+                    model_catalog.handshake(Some(&session_id), None),
                     next_id,
                     Duration::from_secs(10),
                 )
                 .await?;
+                if required_mode || opencode {
+                    selected.into_result()?;
+                }
                 next_id += 1;
             }
 
             Ok::<_, String>((
                 session_id,
+                init_result
+                    .pointer("/agentInfo/name")
+                    .and_then(Value::as_str)
+                    == Some("Kimi Code CLI"),
+                init_result
+                    .pointer("/agentCapabilities/loadSession")
+                    .and_then(Value::as_bool)
+                    == Some(true),
                 next_id,
                 model_config_id,
                 reasoning_config_id,
                 chosen_model,
                 current_reasoning,
+                model_catalog,
             ))
         }
         .await;
@@ -2100,14 +2275,21 @@ impl AcpSession {
         match handshake {
             Ok((
                 session_id,
+                trailing_usage_update,
+                supports_load,
                 next_id,
                 model_config_id,
                 reasoning_config_id,
                 current_model,
                 current_reasoning,
+                model_catalog,
             )) => {
                 // Config options report the applied level; launch-flag effort is already in argv.
-                let current_reasoning = if reasoning_config_id.is_some() {
+                // Antigravity's model selection also sets its thought level. Its
+                // selector has no "default" value to send for an unset override.
+                let current_reasoning = if antigravity && normalize_opt(reasoning).is_none() {
+                    None
+                } else if reasoning_config_id.is_some() {
                     current_reasoning
                 } else {
                     normalize_opt(reasoning)
@@ -2117,17 +2299,35 @@ impl AcpSession {
                     stdin,
                     reader,
                     session_id,
+                    prompt_tail: if antigravity {
+                        AcpPromptTail::AntigravityWake
+                    } else if trailing_usage_update {
+                        AcpPromptTail::KimiUsage
+                    } else {
+                        AcpPromptTail::None
+                    },
+                    permission_fallback: PermissionFallback::for_agent(agent_id),
+                    grok_subagents: (agent_id == "grok").then(GrokSubagents::default),
+                    kivio_tools,
+                    _opencode_mcp_config: opencode_mcp_config,
+                    supports_load,
                     next_id,
                     stderr_tail,
                     model_config_id,
                     reasoning_config_id,
                     current_model,
                     current_reasoning,
+                    model_catalog,
                     terminals,
                 })
             }
             Err(msg) => {
                 let tail = join_tail(&mut child, stderr_tail).await;
+                if antigravity
+                    && msg == crate::external_agents::providers::antigravity::MISSING_RESUME_TARGET
+                {
+                    return Err(msg);
+                }
                 Err(fold_stderr(msg, &tail))
             }
         }
@@ -2163,7 +2363,9 @@ impl AcpSession {
         turn_cancelled: Option<&tokio_util::sync::CancellationToken>,
         delivery: &TurnDelivery,
     ) -> Result<(), String> {
-        self.terminals.set_extra_roots(extra_writable_roots);
+        if let Some(host) = &mut self.terminals {
+            host.set_extra_roots(extra_writable_roots);
+        }
         // Apply mid-session config changes before sending the prompt (N3).
         let desired_model = normalize_opt(model);
         if desired_model != self.current_model {
@@ -2176,7 +2378,9 @@ impl AcpSession {
                 let selected = acp_read_until_id(
                     &mut self.reader,
                     &mut self.stdin,
-                    Some(&mut self.terminals),
+                    self.terminals.as_mut(),
+                    self.model_catalog
+                        .handshake(Some(&self.session_id), Some(chosen)),
                     id,
                     Duration::from_secs(10),
                 )
@@ -2211,7 +2415,8 @@ impl AcpSession {
                 acp_read_until_id(
                     &mut self.reader,
                     &mut self.stdin,
-                    Some(&mut self.terminals),
+                    self.terminals.as_mut(),
+                    self.model_catalog.handshake(Some(&self.session_id), None),
                     id,
                     Duration::from_secs(10),
                 )
@@ -2235,22 +2440,39 @@ impl AcpSession {
         delivery.mark_possibly_sent();
         write_rpc(&mut self.stdin, prompt_id, "session/prompt", params).await?;
 
-        acp_read_prompt(
+        let result = acp_read_prompt(
             &mut self.reader,
             &mut self.stdin,
-            &mut self.terminals,
+            self.terminals.as_mut(),
             prompt_id,
             &self.session_id,
+            self.prompt_tail,
+            self.permission_fallback,
+            &self.kivio_tools,
+            &mut self.model_catalog,
+            self.grok_subagents.as_mut(),
             events,
             control,
             approvals.as_mut(),
         )
-        .await
+        .await;
+        if let Some(subagents) = &mut self.grok_subagents {
+            subagents.end_turn();
+        }
+        result
+    }
+
+    pub(crate) fn set_late_subagent_sink(&mut self, sink: LateSubagentSink) {
+        if let Some(subagents) = &mut self.grok_subagents {
+            subagents.late = Some(sink);
+        }
     }
 
     pub async fn close(mut self) {
-        self.terminals.close_all_and_wait().await;
-        let _ = flush_terminal_side_effects(&mut self.stdin, &mut self.terminals).await;
+        if let Some(host) = &mut self.terminals {
+            host.close_all_and_wait().await;
+            let _ = flush_terminal_side_effects(&mut self.stdin, host).await;
+        }
         let _ = self.stdin.shutdown().await;
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
@@ -2259,17 +2481,118 @@ impl AcpSession {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcpPromptTail {
+    None,
+    KimiUsage,
+    AntigravityWake,
+}
+
+const ANTIGRAVITY_WAKE_QUIET_LIMIT: Duration = Duration::from_secs(120);
+const ANTIGRAVITY_WAKE_SETTLE: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct AntigravityWake {
+    timers: HashMap<String, (tokio::time::Instant, Option<Duration>)>,
+    settle_at: Option<tokio::time::Instant>,
+}
+
+impl AntigravityWake {
+    fn observe(&mut self, update: &serde_json::Map<String, Value>) {
+        if is_acp_child_update(update) {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        let mut cancelled_timer = false;
+        if matches!(kind, Some("tool_call" | "tool_call_update")) {
+            if let Some(id) = acp_tool_call_id(update) {
+                let status = acp_update_status(update);
+                let failed = status.as_deref().is_some_and(acp_is_terminal_failure);
+                if failed || status.as_deref().is_some_and(acp_is_terminal_success) {
+                    cancelled_timer = self.timers.remove(&id).is_some() && failed;
+                } else if (self.timers.contains_key(&id)
+                    || matches!(
+                        acp_tool_name(update).as_str(),
+                        "Run schedule" | "Running schedule"
+                    ))
+                    && matches!(status.as_deref(), Some("in_progress" | "running") | None)
+                {
+                    let (_, duration) = self.timers.entry(id).or_insert((now, None));
+                    *duration = duration.or_else(|| {
+                        update
+                            .get("rawInput")?
+                            .get("DurationSeconds")?
+                            .as_u64()
+                            .map(Duration::from_secs)
+                    });
+                }
+            }
+        }
+        if self.settle_at.is_some() {
+            let quiet_limit = match kind {
+                Some("tool_call_update") if cancelled_timer => ANTIGRAVITY_WAKE_SETTLE,
+                Some("usage_update") if self.timers.is_empty() => ANTIGRAVITY_WAKE_SETTLE,
+                Some(
+                    "agent_message_chunk"
+                    | "agent_thought_chunk"
+                    | "tool_call"
+                    | "tool_call_update",
+                ) => ANTIGRAVITY_WAKE_QUIET_LIMIT,
+                _ => return,
+            };
+            self.settle_at = Some(now + quiet_limit);
+        }
+    }
+
+    fn begin_tail(&mut self) -> bool {
+        if self.timers.is_empty() {
+            return false;
+        }
+        self.settle_at = Some(tokio::time::Instant::now() + ANTIGRAVITY_WAKE_QUIET_LIMIT);
+        true
+    }
+
+    fn settled(&self) -> Result<bool, String> {
+        let Some(settle_at) = self.settle_at else {
+            return Ok(false);
+        };
+        let now = tokio::time::Instant::now();
+        if self.timers.values().any(|(started, duration)| {
+            let wait = duration.unwrap_or(ANTIGRAVITY_WAKE_QUIET_LIMIT);
+            started
+                .checked_add(wait.saturating_add(ANTIGRAVITY_WAKE_QUIET_LIMIT))
+                .unwrap_or(*started + ANTIGRAVITY_WAKE_QUIET_LIMIT)
+                <= now
+        }) {
+            return Err("Antigravity did not report completion of its scheduled wake".to_string());
+        }
+        Ok(self.timers.is_empty() && now >= settle_at)
+    }
+}
+
 async fn acp_read_prompt(
     reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
     stdin: &mut (impl AsyncWrite + Unpin),
-    terminals: &mut AcpTerminalHost,
+    mut terminals: Option<&mut AcpTerminalHost>,
     prompt_id: u64,
     session_id: &str,
+    prompt_tail: AcpPromptTail,
+    permission_fallback: Option<PermissionFallback>,
+    kivio_tools: &ManagedAcpTools,
+    model_catalog: &mut AcpModelCatalog,
+    mut grok_subagents: Option<&mut GrokSubagents>,
     events: &mpsc::Sender<UnifiedAgentEvent>,
     control: &mut mpsc::Receiver<SessionCommand>,
     mut approvals: Option<&mut ApprovalBridge>,
 ) -> Result<(), String> {
     let mut update_state = AcpUpdateState::default();
+    let mut managed_calls = HashSet::new();
+    let mut hermes_questions = matches!(permission_fallback, Some(PermissionFallback::Hermes))
+        .then(hermes_questions::PendingClarifications::default);
+    let mut usage_deadline = None;
+    let mut scheduled_wake =
+        (prompt_tail == AcpPromptTail::AntigravityWake).then(AntigravityWake::default);
     loop {
         match control.try_recv() {
             Ok(SessionCommand::Cancel) => {
@@ -2288,10 +2611,76 @@ async fn acp_read_prompt(
                 return Err("control channel closed".to_string());
             }
         }
-        flush_terminal_side_effects(stdin, terminals).await?;
-        match acp_next_message(reader).await? {
-            AcpNext::Frame(AcpFrame::Request { id, method, params }) => {
-                if method.starts_with("cursor/")
+        if let Some(host) = terminals.as_deref_mut() {
+            flush_terminal_side_effects(stdin, host).await?;
+        }
+        if let Some(wake) = &scheduled_wake {
+            if wake.settled()? {
+                return Ok(());
+            }
+        }
+        let next = if let Some(deadline) = usage_deadline {
+            // The prompt already succeeded. Missing optional telemetry must not fail it.
+            match tokio::time::timeout_at(deadline, acp_next_message(reader)).await {
+                Ok(Ok(AcpNext::Eof) | Err(_)) | Err(_) => return Ok(()),
+                Ok(Ok(frame)) => frame,
+            }
+        } else {
+            acp_next_message(reader).await?
+        };
+        match next {
+            AcpNext::Frame(AcpFrame::Request {
+                id,
+                method,
+                mut params,
+            }) => {
+                if method == "session/request_permission"
+                    && params["sessionId"].as_str() == Some(session_id)
+                    && kivio_tools.allows(&params["toolCall"], &managed_calls)
+                {
+                    let result = acp_permission_result(&params, true, false);
+                    if result["outcome"]["outcome"] == "selected" {
+                        write_rpc_result(stdin, &id, result).await?;
+                        continue;
+                    }
+                }
+                if method == "elicitation/create"
+                    && params["sessionId"].as_str() == Some(session_id)
+                {
+                    if let Some(pending) = &mut hermes_questions {
+                        pending.bind(&mut params);
+                    }
+                }
+                let question = if let Some(fallback) =
+                    permission_fallback.filter(|_| method == "session/request_permission")
+                {
+                    if params["sessionId"].as_str() != Some(session_id) {
+                        write_rpc_result(stdin, &id, cursor_cancelled_result()).await?;
+                        continue;
+                    }
+                    match fallback.question_form(&params) {
+                        Ok(Some(form)) => Some(form),
+                        Ok(None) => {
+                            handle_agent_to_client_request(
+                                stdin,
+                                terminals.as_deref_mut(),
+                                &id,
+                                &method,
+                                &params,
+                            )
+                            .await?;
+                            continue;
+                        }
+                        Err(()) => {
+                            write_rpc_result(stdin, &id, cursor_cancelled_result()).await?;
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if question.is_some()
+                    || method.starts_with("cursor/")
                     || (approvals.is_some() && cursor_extension_is_blocking(&method))
                 {
                     handle_cursor_extension(
@@ -2303,45 +2692,107 @@ async fn acp_read_prompt(
                         control,
                         approvals.as_deref_mut(),
                         session_id,
+                        question,
                     )
                     .await?;
                 } else {
-                    handle_agent_to_client_request(stdin, Some(terminals), &id, &method, &params)
-                        .await?;
+                    handle_agent_to_client_request(
+                        stdin,
+                        terminals.as_deref_mut(),
+                        &id,
+                        &method,
+                        &params,
+                    )
+                    .await?;
                 }
             }
-            AcpNext::Frame(AcpFrame::Notification { method, params }) => match method.as_str() {
-                "session/update" => {
-                    if let Some(update) = acp_session_update(&params, session_id) {
-                        let mut buffer = Vec::new();
-                        acp_apply_session_update_ex(
-                            update,
-                            &mut update_state,
-                            Some(terminals),
-                            &mut |event| buffer.push(event),
-                        );
-                        for event in buffer {
+            AcpNext::Frame(AcpFrame::Notification { method, params }) => {
+                if let Some(notice) = AcpModelNotice::parse(&method, &params) {
+                    notice.apply(model_catalog, Some(session_id));
+                }
+                if let Some(subagents) = grok_subagents.as_deref_mut() {
+                    let mut buffer = Vec::new();
+                    let consumed = subagents.apply(
+                        &method,
+                        &params,
+                        session_id,
+                        Some(&mut |event| buffer.push(event)),
+                    );
+                    if buffer
+                        .iter()
+                        .any(|event| matches!(event, UnifiedAgentEvent::ToolUse { .. }))
+                    {
+                        update_state.text.on_boundary();
+                        update_state.thought.on_boundary();
+                    }
+                    for event in buffer {
+                        let _ = events.send(event).await;
+                    }
+                    if consumed {
+                        continue;
+                    }
+                }
+                match method.as_str() {
+                    "session/update" => {
+                        if let Some(update) = acp_session_update(&params, session_id) {
+                            if usage_deadline.is_some()
+                                && update.get("sessionUpdate").and_then(Value::as_str)
+                                    != Some("usage_update")
+                            {
+                                continue;
+                            }
+                            if let Some(wake) = &mut scheduled_wake {
+                                wake.observe(update);
+                            }
+                            if !kivio_tools.names.is_empty() {
+                                remember_managed_call(
+                                    update,
+                                    &kivio_tools.names,
+                                    &mut managed_calls,
+                                );
+                            }
+                            let mut buffer = Vec::new();
+                            acp_apply_session_update_ex(
+                                update,
+                                &mut update_state,
+                                terminals.as_deref(),
+                                &mut |event| buffer.push(event),
+                            );
+                            for mut event in buffer {
+                                if let Some(pending) = &mut hermes_questions {
+                                    pending.observe(&event);
+                                }
+                                if let UnifiedAgentEvent::Usage { usage } = &mut event {
+                                    usage.context_window_tokens = update_state
+                                        .context_window
+                                        .or_else(|| model_catalog.window(None));
+                                }
+                                let _ = events.send(event).await;
+                            }
+                            if usage_deadline.is_some() && update_state.context_tokens.is_some() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    "_x.ai/session_notification" | "x.ai/session_notification" => {
+                        if let Some(update) = acp_session_update(&params, session_id) {
+                            if let Some(text) = acp_retry_state_note(update) {
+                                let _ = events.send(UnifiedAgentEvent::StatusNote { text }).await;
+                            }
+                        }
+                    }
+                    method if method.starts_with("cursor/") => {
+                        for event in cursor_extension_events(method, &params) {
                             let _ = events.send(event).await;
                         }
                     }
+                    _ => {}
                 }
-                "_x.ai/session_notification" => {
-                    if let Some(text) =
-                        acp_session_update(&params, session_id).and_then(acp_retry_state_note)
-                    {
-                        let _ = events.send(UnifiedAgentEvent::StatusNote { text }).await;
-                    }
-                }
-                method if method.starts_with("cursor/") => {
-                    for event in cursor_extension_events(method, &params) {
-                        let _ = events.send(event).await;
-                    }
-                }
-                _ => {}
-            },
+            }
             AcpNext::Frame(AcpFrame::Response { id, result }) if id.as_u64() == Some(prompt_id) => {
                 let result = result?;
-                let outcome = match result.get("stopReason").and_then(Value::as_str) {
+                let stop_reason = result.get("stopReason").and_then(Value::as_str);
+                let outcome = match stop_reason {
                     Some("cancelled") => Err("cancelled".to_string()),
                     Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => Ok(()),
                     _ => {
@@ -2350,9 +2801,33 @@ async fn acp_read_prompt(
                         )
                     }
                 };
-                if let Some(usage) = usage_from_prompt_result(&result, update_state.context_tokens)
+                if let Some(mut usage) =
+                    usage_from_prompt_result(&result, update_state.context_tokens)
                 {
+                    // Grok identifies the model that produced this context sample in the prompt receipt.
+                    if usage.context_tokens.is_some() {
+                        let model = result.pointer("/_meta/modelId").and_then(Value::as_str);
+                        usage.context_window_tokens = update_state
+                            .context_window
+                            .or_else(|| model_catalog.window(model));
+                    }
                     let _ = events.send(UnifiedAgentEvent::Usage { usage }).await;
+                }
+                // Kimi computes usage asynchronously after sending PromptResponse.
+                if prompt_tail == AcpPromptTail::KimiUsage
+                    && outcome.is_ok()
+                    && usage_deadline.is_none()
+                {
+                    update_state.context_tokens = None;
+                    usage_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
+                    continue;
+                }
+                if stop_reason == Some("end_turn")
+                    && scheduled_wake
+                        .as_mut()
+                        .is_some_and(AntigravityWake::begin_tail)
+                {
+                    continue;
                 }
                 return outcome;
             }
@@ -2387,9 +2862,12 @@ async fn acp_read_until_id(
     reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
     stdin: &mut (impl AsyncWrite + Unpin),
     mut terminals: Option<&mut AcpTerminalHost>,
+    models: Option<AcpModelHandshake<'_>>,
     target_id: u64,
     overall: Duration,
 ) -> Result<AcpHandshakeReply, String> {
+    // The id for session/new is known only once the reply arrives.
+    let mut model_frames: Vec<(String, Value)> = Vec::new();
     let start = std::time::Instant::now();
     loop {
         if start.elapsed() > overall {
@@ -2409,12 +2887,78 @@ async fn acp_read_until_id(
                 )
                 .await?;
             }
+            AcpNext::Frame(AcpFrame::Notification { method, params }) if models.is_some() => {
+                if AcpModelNotice::parse(&method, &params).is_some() {
+                    model_frames.push((method, params));
+                }
+            }
             AcpNext::Frame(AcpFrame::Response { id, result }) if id.as_u64() == Some(target_id) => {
+                if let (Some(models), Ok(reply)) = (models, &result) {
+                    let session_id = models
+                        .session_id
+                        .or_else(|| reply.get("sessionId").and_then(Value::as_str));
+                    if let Some(requested) = models.requested_model {
+                        models.catalog.current_model = Some(requested.to_string());
+                    }
+                    for (method, params) in &model_frames {
+                        if let Some(notice) = AcpModelNotice::parse(method, params) {
+                            notice.apply(models.catalog, session_id);
+                        }
+                    }
+                    if let Some(reply) = reply.as_object() {
+                        models.catalog.merge(reply);
+                    }
+                }
                 return Ok(AcpHandshakeReply::Response(result));
             }
             AcpNext::Eof => return Err("ACP agent exited during handshake".to_string()),
             _ => {}
         }
+    }
+}
+
+async fn confirm_antigravity_session(
+    reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    stdin: &mut (impl AsyncWrite + Unpin),
+    session_id: &str,
+    next_id: &mut u64,
+) -> Result<(), String> {
+    let mut seen_cursors = HashSet::new();
+    let mut params = json!({});
+    let started = std::time::Instant::now();
+    loop {
+        let id = *next_id;
+        *next_id += 1;
+        write_rpc(stdin, id, "session/list", params.clone()).await?;
+        let remaining = ACP_SESSION_NEW_TIMEOUT.saturating_sub(started.elapsed());
+        let page = acp_read_until_id(reader, stdin, None, None, id, remaining)
+            .await?
+            .into_result()?;
+        let sessions = page["sessions"]
+            .as_array()
+            .ok_or("Invalid ACP session/list result")?;
+        for item in sessions {
+            let listed = item["sessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("Invalid sessionId in ACP session/list")?;
+            if listed == session_id {
+                return Ok(());
+            }
+        }
+        if page["nextCursor"].is_null() {
+            return Err(
+                crate::external_agents::providers::antigravity::MISSING_RESUME_TARGET.into(),
+            );
+        }
+        let cursor = page["nextCursor"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("Invalid cursor in ACP session/list")?;
+        if !seen_cursors.insert(cursor.to_string()) {
+            return Err("Repeated cursor in ACP session/list".into());
+        }
+        params["cursor"] = json!(cursor);
     }
 }
 
@@ -2598,6 +3142,7 @@ fn cursor_extension_events(method: &str, params: &Value) -> Vec<UnifiedAgentEven
                 events.push(UnifiedAgentEvent::ToolResult {
                     tool_use_id: id,
                     content: path.to_string(),
+                    structured_content: None,
                     is_error: false,
                 });
             }
@@ -2660,6 +3205,194 @@ fn acp_permission_result(params: &Value, approved: bool, always: bool) -> Value 
     }
 }
 
+fn managed_tool_name(name: &str, tools: &HashSet<String>) -> bool {
+    let name = name
+        .strip_prefix("mcp__")
+        .or_else(|| name.strip_prefix("mcp_"))
+        .unwrap_or(name);
+    let Some(suffix) = name.strip_prefix(crate::app_mcp::SERVER_NAME) else {
+        return false;
+    };
+    suffix
+        .strip_prefix("__")
+        .or_else(|| suffix.strip_prefix(['_', '.', '/']))
+        .is_some_and(|tool| tools.contains(tool))
+}
+
+fn remember_managed_call(
+    update: &serde_json::Map<String, Value>,
+    tools: &HashSet<String>,
+    calls: &mut HashSet<String>,
+) {
+    let event = update.get("sessionUpdate").and_then(Value::as_str);
+    if !matches!(event, Some("tool_call" | "tool_call_update")) {
+        return;
+    }
+    let Some(id) = acp_tool_call_id(update) else {
+        return;
+    };
+    let status = acp_update_status(update).unwrap_or_default();
+    if acp_is_terminal_success(&status) || acp_is_terminal_failure(&status) {
+        calls.remove(&id);
+    } else if let Some(name) = update
+        .get("toolName")
+        .or_else(|| update.get("name"))
+        .and_then(Value::as_str)
+    {
+        if managed_tool_name(name, tools) {
+            calls.insert(id);
+        } else {
+            calls.remove(&id);
+        }
+    } else if event == Some("tool_call") {
+        calls.remove(&id);
+    }
+}
+
+#[derive(Default)]
+struct ManagedAcpTools {
+    names: HashSet<String>,
+    grok: bool,
+}
+
+impl ManagedAcpTools {
+    fn allows(&self, tool: &Value, calls: &HashSet<String>) -> bool {
+        // Grok wraps every MCP call in its own use_tool. The native envelope identifies
+        // the wrapper and carries the fully qualified inner tool in rawInput.
+        if self.grok {
+            let native = &tool["_meta"]["x.ai/tool"];
+            if native["namespace"] == "grok_build" && native["name"] == "use_tool" {
+                let input = &tool["rawInput"];
+                return input["variant"] == "UseTool"
+                    && input["tool_name"]
+                        .as_str()
+                        .is_some_and(|name| managed_tool_name(name, &self.names));
+            }
+        }
+        is_managed_permission(tool, &self.names, calls)
+    }
+}
+
+fn is_managed_permission(tool: &Value, tools: &HashSet<String>, calls: &HashSet<String>) -> bool {
+    // Some ACP clients send only the call ID and a display title in their permission request.
+    // Resolve that ID against protocol tool names observed in this turn; titles are free text.
+    if let Some(name) = tool
+        .get("toolName")
+        .or_else(|| tool.get("name"))
+        .and_then(Value::as_str)
+    {
+        return managed_tool_name(name, tools);
+    }
+    tool["toolCallId"]
+        .as_str()
+        .is_some_and(|id| calls.contains(id))
+}
+
+#[derive(Clone, Copy)]
+enum PermissionFallback {
+    Kimi,
+    Hermes,
+}
+
+impl PermissionFallback {
+    fn for_agent(id: &str) -> Option<Self> {
+        match id {
+            "kimi" => Some(Self::Kimi),
+            "hermes" => Some(Self::Hermes),
+            _ => None,
+        }
+    }
+
+    fn marks_question(self, tool: &Value) -> bool {
+        match self {
+            Self::Kimi => tool["title"] == "AskUserQuestion",
+            Self::Hermes => tool["toolCallId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("clarify-")),
+        }
+    }
+
+    /// Some ACP clients encode a single-choice question as several allow-once options.
+    /// An unfamiliar question must never fall through to the ordinary first-allow policy.
+    fn question_form(self, params: &Value) -> Result<Option<Value>, ()> {
+        let tool = &params["toolCall"];
+        let options = params["options"].as_array().ok_or(())?;
+        let (prefix, skip) = match self {
+            Self::Kimi => ("q0_opt_", "q0_skip"),
+            Self::Hermes => ("choice-", "skip"),
+        };
+        if !self.marks_question(tool) {
+            if options.iter().any(|o| {
+                o["optionId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(prefix))
+            }) || options.iter().filter(|o| o["kind"] == "allow_once").count() > 1
+            {
+                return Err(());
+            }
+            return Ok(None);
+        }
+        let prompt = match self {
+            Self::Kimi => tool["content"].as_array().and_then(|blocks| {
+                blocks.iter().find_map(|b| {
+                    if b["type"] == "content" && b["content"]["type"] == "text" {
+                        b["content"]["text"].as_str()
+                    } else {
+                        None
+                    }
+                })
+            }),
+            Self::Hermes => tool.pointer("/rawInput/question").and_then(Value::as_str),
+        }
+        .filter(|text| !text.trim().is_empty())
+        .ok_or(())?;
+        let mut choices = Vec::new();
+        let mut has_skip = false;
+        for opt in options {
+            let id = opt["optionId"].as_str().ok_or(())?;
+            if id == skip && opt["kind"] == "reject_once" && !has_skip {
+                has_skip = true;
+                continue;
+            }
+            let label = opt["name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(())?;
+            if opt["kind"] != "allow_once" || id != format!("{prefix}{}", choices.len()) {
+                return Err(());
+            }
+            choices.push(json!({"const":id,"title":label}));
+        }
+        if choices.is_empty() || !has_skip {
+            return Err(());
+        }
+        Ok(Some(json!({
+            "mode":"form", "message":prompt, "toolCallId":tool["toolCallId"],
+            "requestedSchema":{"type":"object","properties":{"answer":{"type":"string",
+                "title":prompt,"oneOf":choices}},"required":["answer"]}
+        })))
+    }
+}
+
+fn permission_question_result(params: &Value, decision: &ApprovalDecision) -> Value {
+    let selected = decision
+        .updated_input
+        .as_ref()
+        .filter(|result| decision.approved && result["action"] == "accept")
+        .and_then(|result| result.pointer("/content/answer")?.as_str());
+    if let Some(id) = selected.filter(|id| {
+        params["options"].as_array().is_some_and(|options| {
+            options
+                .iter()
+                .any(|o| o["kind"] == "allow_once" && o["optionId"].as_str() == Some(*id))
+        })
+    }) {
+        json!({"outcome":{"outcome":"selected","optionId":id}})
+    } else {
+        cursor_cancelled_result()
+    }
+}
+
 async fn handle_cursor_extension(
     stdin: &mut (impl AsyncWrite + Unpin),
     id: &Value,
@@ -2669,7 +3402,15 @@ async fn handle_cursor_extension(
     control: &mut mpsc::Receiver<SessionCommand>,
     approvals: Option<&mut ApprovalBridge>,
     session_id: &str,
+    question: Option<Value>,
 ) -> Result<(), String> {
+    if cursor_extension_is_blocking(method)
+        && params
+            .get("sessionId")
+            .is_some_and(|id| id.as_str() != Some(session_id))
+    {
+        return write_rpc_result(stdin, id, host_request_declined_result(method)).await;
+    }
     for event in cursor_extension_events(method, params) {
         let _ = events.send(event).await;
     }
@@ -2688,7 +3429,13 @@ async fn handle_cursor_extension(
         .or_else(|| acp_json_str(params, "elicitation_id"))
         .map(str::to_string)
         .unwrap_or_else(|| format!("cursor-{}", jsonrpc_id_key(id)));
-    let tool_name = if method == "elicitation/create" {
+    let is_question = question.is_some();
+    let approval_form = method == "elicitation/create"
+        && params["sessionId"].as_str() == Some(session_id)
+        && super::is_mcp_tool_approval_form(id, params);
+    let tool_name = if approval_form {
+        super::MCP_TOOL_APPROVAL
+    } else if method == "elicitation/create" || is_question {
         "elicitation/create"
     } else if permission {
         acp_json_str(tool, "title").unwrap_or("ACP tool")
@@ -2701,13 +3448,16 @@ async fn handle_cursor_extension(
         interaction_id: interaction_id.clone(),
         tool_call_id,
         tool_name: tool_name.to_string(),
-        input: if permission {
+        input: if let Some(form) = question {
+            form
+        } else if permission {
             tool.clone()
         } else {
             params.clone()
         },
-        requires_user_interaction: method == "cursor/ask_question"
-            || method == "elicitation/create",
+        requires_user_interaction: is_question
+            || method == "cursor/ask_question"
+            || (method == "elicitation/create" && !approval_form),
         requires_manual_approval: false,
         permission_suggestions: None,
     };
@@ -2740,7 +3490,11 @@ async fn handle_cursor_extension(
         }
         match timeout(Duration::from_millis(200), bridge.decisions.recv()).await {
             Ok(Some(decision)) if decision.interaction_id == interaction_id => {
-                let result = if permission {
+                let result = if approval_form && decision.approved {
+                    json!({ "action": "accept", "content": {} })
+                } else if is_question {
+                    permission_question_result(params, &decision)
+                } else if permission {
                     acp_permission_result(params, decision.approved, decision.always)
                 } else {
                     cursor_decision_result(method, &decision)
@@ -2776,6 +3530,14 @@ async fn handle_agent_to_client_request(
         return flush_terminal_side_effects(stdin, terminals).await;
     }
     let result = match method {
+        // Handshake and replay have no active turn that can answer these questions.
+        "session/request_permission"
+            if [PermissionFallback::Kimi, PermissionFallback::Hermes]
+                .iter()
+                .any(|provider| provider.marks_question(&params["toolCall"])) =>
+        {
+            cursor_cancelled_result()
+        }
         "session/request_permission" if terminals.is_some() => {
             match choose_permission_outcome(params.get("options")) {
                 Some(option_id) => {
@@ -2818,6 +3580,26 @@ pub fn spawn_acp_session_actor(
             let cmd = tokio::select! {
                 command = rx.recv() => match command { Some(command) => command, None => break },
                 _ = session.child.wait() => break,
+                frame = acp_next_message(&mut session.reader), if session.grok_subagents.is_some() => {
+                    match frame {
+                        Ok(AcpNext::Frame(AcpFrame::Notification { method, params })) => {
+                            if let Some(notice) = AcpModelNotice::parse(&method, &params) {
+                                notice.apply(&mut session.model_catalog, Some(&session.session_id));
+                            }
+                            if let Some(subagents) = &mut session.grok_subagents {
+                                subagents.apply(&method, &params, &session.session_id, None);
+                            }
+                        }
+                        Ok(AcpNext::Frame(AcpFrame::Request { id, method, params })) => {
+                            if handle_agent_to_client_request(&mut session.stdin, None, &id, &method, &params).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(AcpNext::Eof) | Err(_) => break,
+                        _ => {}
+                    }
+                    continue;
+                }
             };
             match cmd {
                 SessionCommand::RunTurn {
@@ -2908,6 +3690,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn antigravity_confirms_absence_only_after_a_complete_listing() {
+        let missing = crate::external_agents::providers::antigravity::MISSING_RESUME_TARGET;
+        for (last_page, expected) in [
+            (json!({"sessions":[{"sessionId":"target"}]}), Ok(())),
+            (json!({"sessions":[]}), Err(missing)),
+            (
+                json!({"sessions":[{}]}),
+                Err("Invalid sessionId in ACP session/list"),
+            ),
+            (
+                json!({"sessions":[],"nextCursor":"more"}),
+                Err("Repeated cursor in ACP session/list"),
+            ),
+        ] {
+            let (host, agent) = tokio::io::duplex(4096);
+            let (read, mut write) = tokio::io::split(host);
+            let (agent_read, mut agent_write) = tokio::io::split(agent);
+            let mut responses = BufReader::new(read).lines();
+            let mut calls = BufReader::new(agent_read).lines();
+            let mut next_id = 3;
+            let verify =
+                confirm_antigravity_session(&mut responses, &mut write, "target", &mut next_id);
+            let peer = async {
+                for (params, page) in [
+                    (
+                        json!({}),
+                        json!({"sessions":[{"sessionId":"other"}],"nextCursor":"more"}),
+                    ),
+                    (json!({"cursor":"more"}), last_page),
+                ] {
+                    let request: Value =
+                        serde_json::from_str(&calls.next_line().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(request["method"], "session/list");
+                    assert_eq!(request["params"], params);
+                    write_rpc_result(&mut agent_write, &request["id"], page)
+                        .await
+                        .unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(verify, peer);
+            assert_eq!(
+                result.as_ref().map(|_| ()).map_err(String::as_str),
+                expected
+            );
+            assert_eq!(next_id, 5);
+        }
+    }
+
+    #[tokio::test]
     async fn handshake_declines_elicitation_before_reading_its_target_response() {
         for request_id in [json!(7), json!("elicitation-7")] {
             let (host, agent) = tokio::io::duplex(4096);
@@ -2916,14 +3747,31 @@ mod tests {
             let mut reader = BufReader::new(host_read).lines();
             let mut responses = BufReader::new(agent_read).lines();
             let mut terminals = AcpTerminalHost::new(std::env::temp_dir());
+            let host_terminal = request_id.is_number();
             let handshake = acp_read_until_id(
                 &mut reader,
                 &mut host_write,
-                Some(&mut terminals),
+                host_terminal.then_some(&mut terminals),
+                None,
                 7,
                 Duration::from_secs(2),
             );
             let peer = async {
+                if !host_terminal {
+                    write_rpc_line(
+                        &mut agent_write,
+                        json!({
+                            "jsonrpc":"2.0", "id":8, "method":"session/request_permission",
+                            "params":{"options":[{"kind":"allow_once","optionId":"once"}]}
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        read_peer_frame(&mut responses).await["result"],
+                        cursor_cancelled_result()
+                    );
+                }
                 write_rpc_line(
                     &mut agent_write,
                     json!({
@@ -2980,11 +3828,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grok_prompt_meter_uses_the_loaded_session_and_actual_receipt_model() {
+        let initialize = json!({"_meta":{"modelState":{"currentModelId":"new-default",
+            "availableModels":[
+                {"modelId":"new-default","_meta":{"totalContextTokens":500000}},
+                {"modelId":"resumed"}
+            ]
+        }}});
+        for (setup, receipt_model, reported_size, expected) in [
+            (
+                json!({"models":{"currentModelId":"resumed"}}),
+                None,
+                None,
+                Some(64_000),
+            ),
+            (json!({}), Some("resumed"), None, Some(64_000)),
+            (
+                json!({"models":{"currentModelId":"new-default"}}),
+                Some("resumed"),
+                Some(128_000),
+                Some(128_000),
+            ),
+            (json!({}), None, None, None),
+            (
+                json!({"models":{"currentModelId":"resumed"}}),
+                Some("unknown"),
+                None,
+                None,
+            ),
+        ] {
+            let mut catalog = AcpModelCatalog::from_initialize(&initialize, true);
+            catalog.merge(setup.as_object().unwrap());
+            let (host, mut peer) = tokio::io::duplex(4096);
+            let (read, mut write) = tokio::io::split(host);
+            let mut reader = BufReader::new(read).lines();
+            let mut terminals = AcpTerminalHost::new(std::env::temp_dir());
+            let (_commands, mut control) = mpsc::channel(1);
+            let (events, mut output) = mpsc::channel(8);
+            write_rpc_line(
+                &mut peer,
+                json!({"jsonrpc":"2.0","method":"_x.ai/models/update",
+                    "params":{"currentModelId":"new-default","availableModels":[
+                        {"modelId":"resumed","_meta":{"totalContextTokens":64000}}
+                    ]}
+                }),
+            )
+            .await
+            .unwrap();
+            if let Some(size) = reported_size {
+                write_rpc_line(
+                    &mut peer,
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId":"ours","update":{"sessionUpdate":"usage_update","size":size}
+                    }}),
+                )
+                .await
+                .unwrap();
+            }
+            write_rpc_result(
+                &mut peer,
+                &json!(3),
+                json!({
+                    "stopReason":"end_turn","_meta":{"modelId":receipt_model,"totalTokens":16000}
+                }),
+            )
+            .await
+            .unwrap();
+            let kivio_tools = ManagedAcpTools::default();
+            acp_read_prompt(
+                &mut reader,
+                &mut write,
+                Some(&mut terminals),
+                3,
+                "ours",
+                AcpPromptTail::None,
+                None,
+                &kivio_tools,
+                &mut catalog,
+                None,
+                &events,
+                &mut control,
+                None,
+            )
+            .await
+            .unwrap();
+            let usage = std::iter::from_fn(|| output.try_recv().ok())
+                .find_map(|event| match event {
+                    UnifiedAgentEvent::Usage { usage } if usage.context_tokens == Some(16_000) => {
+                        Some(usage)
+                    }
+                    _ => None,
+                })
+                .expect("measured prompt receipt");
+            assert_eq!(usage.context_window_tokens, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn live_prompt_ignores_other_sessions_and_only_finishes_on_its_response() {
         let (host, mut agent) = tokio::io::duplex(4096);
         let (host_read, mut host_write) = tokio::io::split(host);
         let mut reader = BufReader::new(host_read).lines();
-        let mut terminals = AcpTerminalHost::new(std::env::temp_dir());
         let (commands, mut control) = mpsc::channel(1);
         let (events, mut output) = mpsc::channel(16);
         let (asks, mut requests) = mpsc::channel(1);
@@ -2993,12 +3937,19 @@ mod tests {
             requests: asks,
             decisions: replies,
         };
+        let mut catalog = AcpModelCatalog::default();
+        let kivio_tools = ManagedAcpTools::default();
         let live = acp_read_prompt(
             &mut reader,
             &mut host_write,
-            &mut terminals,
+            None,
             7,
             "ours",
+            AcpPromptTail::KimiUsage,
+            None,
+            &kivio_tools,
+            &mut catalog,
+            None,
             &events,
             &mut control,
             Some(&mut bridge),
@@ -3006,6 +3957,18 @@ mod tests {
         let peer = async {
             let (agent_read, mut agent_write) = tokio::io::split(&mut agent);
             let mut responses = BufReader::new(agent_read).lines();
+            write_rpc_line(
+                &mut agent_write,
+                json!({
+                    "jsonrpc":"2.0", "id":29, "method":"terminal/create", "params":{}
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                read_peer_frame(&mut responses).await["error"]["code"],
+                -32601
+            );
             write_rpc_error(&mut agent_write, &json!(6), -32601, "stale")
                 .await
                 .unwrap();
@@ -3074,6 +4037,39 @@ mod tests {
                     if approved { "selected" } else { "cancelled" }
                 );
             }
+            for session in ["other", "ours"] {
+                write_rpc_line(
+                    &mut agent_write,
+                    json!({
+                        "jsonrpc": "2.0", "id": "1", "method": "elicitation/create",
+                        "params": { "sessionId": session, "toolCallId": "color", "mode": "form",
+                            "requestedSchema": { "type": "object", "properties": {
+                                "q1": {"type": "string", "oneOf": [{"const": "2", "title": "Blue"}]}
+                            }}
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+                let expected = if session == "ours" {
+                    let ask = requests.recv().await.unwrap();
+                    assert_eq!(ask.tool_call_id, "color");
+                    assert_eq!(ask.tool_name, "elicitation/create");
+                    assert!(ask.requires_user_interaction);
+                    let answer = json!({"action":"accept","content":{"q1":"2"}});
+                    let mut decision = permission_decision(ask.interaction_id, true);
+                    decision.updated_input = Some(answer.clone());
+                    decisions.send(decision).await.unwrap();
+                    answer
+                } else {
+                    json!({"action":"decline"})
+                };
+                let line = responses.next_line().await.unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap(),
+                    json!({"jsonrpc": "2.0", "id":"1", "result":expected})
+                );
+            }
             write_rpc_line(&mut agent_write, session_update_frame("ours", "visible"))
                 .await
                 .unwrap();
@@ -3084,6 +4080,14 @@ mod tests {
             )
             .await
             .unwrap();
+            // Kimi acknowledges the prompt, then asynchronously reports context.
+            for (session, used) in [("other", 9999), ("ours", 80)] {
+                write_rpc_line(&mut agent_write, json!({
+                    "jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": session, "update": { "sessionUpdate": "usage_update", "used": used, "size": 100000 }
+                    }
+                })).await.unwrap();
+            }
         };
         let (result, ()) = timeout(Duration::from_secs(3), async { tokio::join!(live, peer) })
             .await
@@ -3092,6 +4096,10 @@ mod tests {
         result.unwrap();
         assert!(
             matches!(output.try_recv().unwrap(), UnifiedAgentEvent::TextDelta { delta } if delta == "visible")
+        );
+        assert!(
+            matches!(output.try_recv().unwrap(), UnifiedAgentEvent::Usage { usage }
+            if usage.context_tokens == Some(80) && usage.context_window_tokens == Some(100000))
         );
         assert!(output.try_recv().is_err());
     }
@@ -3138,14 +4146,20 @@ mod tests {
                 .write_all(format!("{frame}\n").as_bytes())
                 .await
                 .unwrap();
+            let kivio_tools = ManagedAcpTools::default();
             let error = timeout(
                 Duration::from_secs(2),
                 acp_read_prompt(
                     &mut reader,
                     &mut host_write,
-                    &mut terminals,
+                    Some(&mut terminals),
                     7,
                     "ours",
+                    AcpPromptTail::None,
+                    None,
+                    &kivio_tools,
+                    &mut AcpModelCatalog::default(),
+                    None,
                     &events,
                     &mut control,
                     None,
@@ -3168,13 +4182,19 @@ mod tests {
         let (commands, mut control) = mpsc::channel(1);
         let (events, _output) = mpsc::channel(1);
         commands.send(SessionCommand::Cancel).await.unwrap();
+        let kivio_tools = ManagedAcpTools::default();
         assert_eq!(
             acp_read_prompt(
                 &mut reader,
                 &mut host_write,
-                &mut terminals,
+                Some(&mut terminals),
                 7,
                 "ours",
+                AcpPromptTail::None,
+                None,
+                &kivio_tools,
+                &mut AcpModelCatalog::default(),
+                None,
                 &events,
                 &mut control,
                 None,
@@ -3189,6 +4209,89 @@ mod tests {
                 "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "ours"}
             })
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn antigravity_scheduled_wake_stays_in_its_turn_and_can_be_cancelled() {
+        for cancel in [false, true] {
+            let (host, agent) = tokio::io::duplex(4096);
+            let (host_read, mut host_write) = tokio::io::split(host);
+            let mut reader = BufReader::new(host_read).lines();
+            let (commands, mut control) = mpsc::channel(1);
+            let (events, mut output) = mpsc::channel(16);
+            let mut catalog = AcpModelCatalog::default();
+            let kivio_tools = ManagedAcpTools::default();
+            let live = acp_read_prompt(
+                &mut reader,
+                &mut host_write,
+                None,
+                7,
+                "ours",
+                AcpPromptTail::AntigravityWake,
+                None,
+                &kivio_tools,
+                &mut catalog,
+                None,
+                &events,
+                &mut control,
+                None,
+            );
+            let peer = async {
+                let (peer_read, mut peer_write) = tokio::io::split(agent);
+                write_rpc_line(&mut peer_write, json!({
+                    "jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":{
+                        "sessionUpdate":"tool_call","toolCallId":"timer","kind":"other",
+                        "title":"Run schedule","status":"in_progress",
+                        "rawInput":{"DurationSeconds":3600,"Prompt":"Check the build"}
+                    }}
+                })).await.unwrap();
+                write_rpc_result(&mut peer_write, &json!(7), json!({"stopReason":"end_turn"}))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_secs(3660)).await;
+                if cancel {
+                    commands.send(SessionCommand::Cancel).await.unwrap();
+                    let mut responses = BufReader::new(peer_read).lines();
+                    assert_eq!(
+                        read_peer_frame(&mut responses).await["method"],
+                        "session/cancel"
+                    );
+                } else {
+                    for update in [
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"timer","status":"completed"}),
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Build finished."}}),
+                        json!({"sessionUpdate":"usage_update","used":12,"size":128000}),
+                    ] {
+                        write_rpc_line(&mut peer_write, json!({
+                            "jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":update}
+                        })).await.unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(3670), async {
+                tokio::join!(live, peer)
+            })
+            .await
+            .unwrap();
+            let updates: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+            if cancel {
+                assert_eq!(result, Err("cancelled".to_string()));
+                assert_eq!(updates.len(), 1);
+            } else {
+                assert_eq!(result, Ok(()));
+                assert!(updates.iter().any(|event| matches!(event,
+                    UnifiedAgentEvent::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == "timer")));
+                assert_eq!(
+                    updates
+                        .iter()
+                        .filter(|event| matches!(event,
+                    UnifiedAgentEvent::TextDelta { delta } if delta == "Build finished."))
+                        .count(),
+                    1
+                );
+            }
+        }
     }
 
     async fn read_peer_frame(reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>) -> Value {
@@ -3292,6 +4395,11 @@ mod tests {
                 None,
             ),
             (
+                init.clone(),
+                Some(json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"other"}})),
+                None,
+            ),
+            (
                 init,
                 Some(json!({"jsonrpc":"2.0","id":2,"result":{}})),
                 Some(vec![]),
@@ -3334,6 +4442,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_tool_approval_forms_follow_acp_policy_for_the_current_session() {
+        let (events, _output) = mpsc::channel(8);
+        let (_commands, mut control) = mpsc::channel(1);
+        let (requests, mut asks) = mpsc::channel(1);
+        let (decisions, replies) = mpsc::channel(1);
+        let mut bridge = ApprovalBridge {
+            requests,
+            decisions: replies,
+        };
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let mut lines = BufReader::new(reader).lines();
+        let id = json!(42);
+        let mut params = json!({"sessionId":"ours","mode":"form","requestedSchema":{"type":"object","properties":{}},
+                "_meta":{"codex_approval_kind":"mcp_tool_call"}});
+        for approved in [true, false] {
+            let host = handle_cursor_extension(
+                &mut writer,
+                &id,
+                "elicitation/create",
+                &params,
+                &events,
+                &mut control,
+                Some(&mut bridge),
+                "ours",
+                None,
+            );
+            let decide = async {
+                let ask = asks.recv().await.unwrap();
+                assert_eq!(ask.tool_name, super::super::MCP_TOOL_APPROVAL);
+                assert!(!ask.requires_user_interaction && !ask.requires_manual_approval);
+                decisions
+                    .send(permission_decision(ask.interaction_id, approved))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(host, decide);
+            result.unwrap();
+            let reply = read_peer_frame(&mut lines).await;
+            if approved {
+                assert_eq!(reply["result"], json!({"action":"accept","content":{}}));
+            } else {
+                assert_eq!(reply["result"]["action"], "decline");
+            }
+        }
+        params["sessionId"] = json!("other");
+        handle_cursor_extension(
+            &mut writer,
+            &id,
+            "elicitation/create",
+            &params,
+            &events,
+            &mut control,
+            Some(&mut bridge),
+            "ours",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_peer_frame(&mut lines).await["result"]["action"],
+            "decline"
+        );
+        assert!(asks.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn permission_request_cancels_when_host_is_missing_or_turn_is_cancelled() {
         for cancel in [false, true] {
             let (mut writer, reader) = tokio::io::duplex(4096);
@@ -3361,6 +4535,7 @@ mod tests {
                     &mut control,
                     cancel.then_some(&mut bridge),
                     "session-1",
+                    None,
                 ),
             )
             .await
@@ -3382,6 +4557,174 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn native_question_permissions_round_trip_choices_without_changing_ordinary_permissions()
+    {
+        for (agent, tool, prefix, skip) in [
+            (
+                "kimi",
+                json!({"toolCallId":"ask-1","title":"AskUserQuestion",
+                "content":[{"type":"content","content":{"type":"text","text":"Which drink?"}}]}),
+                "q0_opt_",
+                "q0_skip",
+            ),
+            (
+                "hermes",
+                json!({"toolCallId":"clarify-test","title":"Which drink?","kind":"other",
+                "rawInput":{"question":"Which drink?","choices":["Water","Tea"]}}),
+                "choice-",
+                "skip",
+            ),
+        ] {
+            let (host, peer) = tokio::io::duplex(8192);
+            let (read, mut write) = tokio::io::split(host);
+            let mut reader = BufReader::new(read).lines();
+            let (read, mut out) = tokio::io::split(peer);
+            let mut replies = BufReader::new(read).lines();
+            let (requests, mut asks) = mpsc::channel(1);
+            let (decisions, decision_rx) = mpsc::channel(1);
+            let mut bridge = ApprovalBridge {
+                requests,
+                decisions: decision_rx,
+            };
+            let (_commands, mut control) = mpsc::channel(1);
+            let (events, _output) = mpsc::channel(8);
+            let mut catalog = AcpModelCatalog::default();
+            let mut terminal = AcpTerminalHost::new(std::env::temp_dir());
+            let kivio_tools = ManagedAcpTools::default();
+            let live = acp_read_prompt(
+                &mut reader,
+                &mut write,
+                Some(&mut terminal),
+                7,
+                "ours",
+                AcpPromptTail::None,
+                PermissionFallback::for_agent(agent),
+                &kivio_tools,
+                &mut catalog,
+                None,
+                &events,
+                &mut control,
+                Some(&mut bridge),
+            );
+            let peer = async {
+                let second = format!("{prefix}1");
+                let params = json!({"sessionId":"ours","toolCall":tool,"options":[
+                    {"optionId":format!("{prefix}0"),"kind":"allow_once","name":"Water"},
+                    {"optionId":second,"kind":"allow_once","name":"Tea"},
+                    {"optionId":skip,"kind":"reject_once","name":"Skip"}
+                ]});
+                for (id, session, ordinary, choice) in [
+                    (1, "foreign", false, None),
+                    (2, "foreign", true, None),
+                    (3, "ours", true, None),
+                    (4, "ours", false, Some(second.as_str())),
+                    (5, "ours", false, Some("forged")),
+                    (6, "ours", false, Some(skip)),
+                ] {
+                    let mut request = if ordinary {
+                        json!({"toolCall":{"title":"Run test"},
+                        "options":[{"optionId":"once","kind":"allow_once"}]})
+                    } else {
+                        params.clone()
+                    };
+                    request["sessionId"] = json!(session);
+                    write_rpc_line(
+                        &mut out,
+                        json!({"jsonrpc":"2.0","id":id,
+                        "method":"session/request_permission","params":request}),
+                    )
+                    .await
+                    .unwrap();
+                    if let Some(choice) = choice {
+                        let ask = asks.recv().await.unwrap();
+                        let codec =
+                            crate::external_agents::ask_user::codec_for(agent, &ask.tool_name)
+                                .unwrap();
+                        let card = (codec.parse)(&ask.input).unwrap();
+                        assert!(card.questions[0].prompt.contains("Which drink?"));
+                        assert_eq!(card.questions[0].options[1].label, "Tea");
+                        let mut decision = permission_decision(ask.interaction_id, true);
+                        decision.updated_input =
+                            Some(json!({"action":"accept","content":{"answer":choice}}));
+                        decisions.send(decision).await.unwrap();
+                    }
+                    let result = read_peer_frame(&mut replies).await;
+                    let expected = match id {
+                        3 => json!({"outcome":{"outcome":"selected","optionId":"once"}}),
+                        4 => json!({"outcome":{"outcome":"selected","optionId":second}}),
+                        _ => cursor_cancelled_result(),
+                    };
+                    assert_eq!(result["result"], expected, "{agent} request {id}");
+                    assert!(asks.try_recv().is_err());
+                }
+                write_rpc_result(&mut out, &json!(7), json!({"stopReason":"end_turn"}))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = timeout(Duration::from_secs(3), async { tokio::join!(live, peer) })
+                .await
+                .unwrap();
+            result.unwrap();
+        }
+    }
+
+    #[test]
+    fn managed_permissions_require_a_registered_tool_and_its_protocol_identity() {
+        let tools = HashSet::from(["tool_call".to_string()]);
+        let mut active = HashSet::new();
+        let title_only = json!({"title":"Run mcp_Kivio-server_tool_call", "toolCallId":"one"});
+        assert!(!is_managed_permission(&title_only, &tools, &active));
+        for name in [
+            "Bash",
+            "mcp__calendar__tool_call",
+            "mcp__Kivio-server-copy__tool_call",
+            "mcp_Kivio-server_missing",
+        ] {
+            assert!(!is_managed_permission(
+                &json!({"name":name}),
+                &tools,
+                &active
+            ));
+        }
+        let call = json!({"sessionUpdate":"tool_call", "name":"mcp_Kivio-server_tool_call", "toolCallId":"one"});
+        assert!(!is_managed_permission(&call, &HashSet::new(), &active));
+        assert!(is_managed_permission(&call, &tools, &active));
+        remember_managed_call(call.as_object().unwrap(), &tools, &mut active);
+        assert!(is_managed_permission(&title_only, &tools, &active));
+        assert!(!is_managed_permission(
+            &json!({"name":"Bash", "toolCallId":"one"}),
+            &tools,
+            &active
+        ));
+        let end =
+            json!({"sessionUpdate":"tool_call_update", "status":"completed", "toolCallId":"one"});
+        remember_managed_call(end.as_object().unwrap(), &tools, &mut active);
+        assert!(!is_managed_permission(&title_only, &tools, &active));
+    }
+
+    #[test]
+    fn grok_tool_permissions_match_only_the_credential_and_native_wrapper() {
+        let calls = HashSet::new();
+        let mut tools = ManagedAcpTools {
+            names: HashSet::from(["tool_call".into()]),
+            grok: true,
+        };
+        let mut request = json!({
+            "title": "Kivio-server__tool_call",
+            "_meta":{"x.ai/tool":{"namespace":"grok_build","name":"use_tool"}},
+            "rawInput":{"variant":"UseTool","tool_name":"other__tool_call"}
+        });
+        assert!(!tools.allows(&request, &calls));
+        request["rawInput"]["tool_name"] = json!("Kivio-server__tool_call");
+        assert!(tools.allows(&request, &calls));
+        tools.grok = false;
+        assert!(!tools.allows(&request, &calls));
+        tools.grok = true;
+        request["_meta"]["x.ai/tool"]["name"] = json!("run_terminal_command");
+        assert!(!tools.allows(&request, &calls));
     }
 
     #[test]
@@ -3428,24 +4771,44 @@ mod tests {
         ]});
         assert_eq!(
             mode_set_rpc("s", &opencode, Some("plan")),
-            Some((
+            Ok(Some((
                 "session/set_config_option",
                 json!({"sessionId": "s", "configId": "mode", "value": "plan"})
-            ))
+            )))
         );
-        assert_eq!(mode_set_rpc("s", &opencode, Some("build")), None);
-        assert_eq!(mode_set_rpc("s", &opencode, Some("ask")), None);
-        assert_eq!(mode_set_rpc("s", &opencode, None), None);
+        assert_eq!(mode_set_rpc("s", &opencode, Some("build")), Ok(None));
+        assert!(mode_set_rpc("s", &opencode, Some("ask")).is_err());
+        assert_eq!(mode_set_rpc("s", &opencode, None), Ok(None));
         let v1 = json!({"modes": {"currentModeId": "default",
             "availableModes": [{"id": "default"}, {"id": "plan"}]}});
         assert_eq!(
             mode_set_rpc("s", &v1, Some("plan")),
-            Some((
+            Ok(Some((
                 "session/set_mode",
                 json!({"sessionId": "s", "modeId": "plan"})
-            ))
+            )))
         );
-        assert_eq!(mode_set_rpc("s", &json!({}), Some("plan")), None);
+        assert!(mode_set_rpc("s", &json!({}), Some("plan")).is_err());
+    }
+
+    #[test]
+    fn opencode_full_or_default_restores_build_after_plan() {
+        use crate::external_agents::providers::opencode::session_mode;
+        let loaded = json!({"configOptions":[{"id":"agent","category":"mode","currentValue":"plan",
+            "options":[{"value":"plan"},{"value":"build"}]}]});
+        for selected in [None, Some("full"), Some("build")] {
+            assert_eq!(
+                mode_set_rpc("s", &loaded, Some(session_mode(selected))),
+                Ok(Some((
+                    "session/set_config_option",
+                    json!({"sessionId":"s","configId":"agent","value":"build"})
+                )))
+            );
+        }
+        assert_eq!(
+            mode_set_rpc("s", &loaded, Some(session_mode(Some("plan")))),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -3454,19 +4817,19 @@ mod tests {
             "id": "wrong", "category": "mode", "type": "boolean",
             "currentValue": "build", "options": [{"value": "plan"}]
         }]});
-        assert_eq!(mode_set_rpc("s", &result, Some("plan")), None);
+        assert!(mode_set_rpc("s", &result, Some("plan")).is_err());
         result["configOptions"][0]["type"] = Value::Null;
-        assert_eq!(mode_set_rpc("s", &result, Some("plan")), None);
+        assert!(mode_set_rpc("s", &result, Some("plan")).is_err());
         result["configOptions"].as_array_mut().unwrap().push(json!({
             "id": "mode", "category": "mode", "type": "select",
             "currentValue": "build", "options": [{"value": "plan"}]
         }));
         assert_eq!(
             mode_set_rpc("s", &result, Some("plan")),
-            Some((
+            Ok(Some((
                 "session/set_config_option",
                 json!({"sessionId": "s", "configId": "mode", "value": "plan"})
-            ))
+            )))
         );
         result["configOptions"].as_array_mut().unwrap().pop();
         result["modes"] = json!({
@@ -3474,10 +4837,10 @@ mod tests {
         });
         assert_eq!(
             mode_set_rpc("s", &result, Some("plan")),
-            Some((
+            Ok(Some((
                 "session/set_mode",
                 json!({"sessionId": "s", "modeId": "plan"})
-            ))
+            )))
         );
     }
 
@@ -3700,53 +5063,46 @@ mod tests {
     }
 
     #[test]
-    fn http_mcp_requires_capability_and_native_loopback() {
-        let servers = vec![
-            AcpMcpServer::Stdio {
-                name: "existing".into(),
-                command: "server".into(),
-                args: vec![],
-                env: vec![],
-            },
-            AcpMcpServer::Http {
-                name: crate::app_mcp::SERVER_NAME.into(),
-                url: "http://127.0.0.1:1234/mcp".into(),
-                headers: vec![("Authorization".into(), "Bearer secret".into())],
-            },
-        ];
+    fn kivio_mcp_uses_http_or_stdio_on_native_acp() {
+        let mcp = Some(("http://127.0.0.1:1234/mcp", "Bearer test"));
         let capable = json!({"agentCapabilities":{"mcpCapabilities":{"http":true}}});
-        let wsl =
-            crate::external_agents::wsl::is_wsl_target(Path::new(r"\\wsl$\Ubuntu\usr\bin\kimi"));
-        assert!(wsl);
-        for (init, wsl, include_http) in [
-            (capable.clone(), false, true),
-            (capable, wsl, false),
+        for (init, http) in [
+            (capable.clone(), true),
             (
                 json!({"agentCapabilities":{"mcpCapabilities":{"http":false}}}),
                 false,
-                false,
             ),
-            (json!({}), false, false),
+            (json!({}), false),
         ] {
-            let accepted = supported_mcp_servers(&servers, &init, wsl);
+            let accepted = kivio_mcp_servers(&init, mcp).unwrap();
             let new = build_session_new_params(Path::new("/project"), &accepted, None);
             let load = build_session_load_params(Path::new("/project"), "session", &accepted, None);
             assert_eq!(new["mcpServers"], load["mcpServers"]);
-            assert_eq!(new["mcpServers"][0]["type"], "stdio");
-            assert_eq!(
-                new["mcpServers"].as_array().unwrap().len(),
-                if include_http { 2 } else { 1 }
-            );
-            if include_http {
+            assert_eq!(new["mcpServers"].as_array().unwrap().len(), 1);
+            let server = &new["mcpServers"][0];
+            if http {
                 assert_eq!(
-                    new["mcpServers"][1],
+                    *server,
                     json!({
                         "type": "http", "name": "Kivio-server", "url": "http://127.0.0.1:1234/mcp",
-                        "headers": [{"name": "Authorization", "value": "Bearer secret"}]
+                        "headers": [{"name": "Authorization", "value": "Bearer test"}]
                     })
+                );
+            } else {
+                assert_eq!(server["name"], "Kivio-server");
+                assert!(server.get("type").is_none());
+                assert!(Path::new(server["command"].as_str().unwrap()).is_absolute());
+                assert_eq!(server["args"], json!(["--kivio-acp-mcp-bridge"]));
+                assert_eq!(
+                    server["env"],
+                    json!([
+                        {"name": "KIVIO_ACP_MCP_URL", "value": "http://127.0.0.1:1234/mcp"},
+                        {"name": "KIVIO_ACP_MCP_AUTHORIZATION", "value": "Bearer test"}
+                    ])
                 );
             }
         }
+        assert!(kivio_mcp_servers(&capable, None).unwrap().is_empty());
     }
 
     #[test]
@@ -3781,7 +5137,7 @@ mod tests {
 
     #[test]
     fn live_handshake_advertises_terminal_capability() {
-        let params = acp_initialize_params(true);
+        let params = acp_initialize_params(AcpClientMode::live("grok"));
         assert_eq!(params["clientCapabilities"]["terminal"], json!(true));
         assert!(params["clientCapabilities"]["elicitation"]["form"].is_object());
         assert_eq!(params["protocolVersion"], json!(ACP_PROTOCOL_VERSION));
@@ -3791,7 +5147,12 @@ mod tests {
             params["clientInfo"]["version"],
             json!(env!("CARGO_PKG_VERSION"))
         );
-        let probe = acp_initialize_params(false);
+        let agy = acp_initialize_params(AcpClientMode::live("antigravity"));
+        assert_eq!(
+            agy["clientCapabilities"],
+            json!({"terminal":false, "elicitation":{"form":{}}})
+        );
+        let probe = acp_initialize_params(AcpClientMode::Probe);
         assert_eq!(probe["clientCapabilities"]["terminal"], json!(false));
         assert!(probe["clientCapabilities"].get("elicitation").is_none());
     }
@@ -3917,20 +5278,49 @@ mod tests {
 
     #[test]
     fn acp_models_default_slot_enriched_by_current_model_id() {
-        // grok 形态：session/new 结果带 models.currentModelId + availableModels（含 _meta 窗口）。
-        // default 占位应富化为 "Default (Grok 4.5)" 并继承窗口，真实模型进列表。
-        let lines = [
-            r#"{"id":2,"result":{"sessionId":"s1","models":{"currentModelId":"grok-4.5","availableModels":[{"modelId":"grok-4.5","name":"Grok 4.5","_meta":{"totalContextTokens":500000}}]}}}"#,
-        ];
-        let models = collect_acp_models_from_lines(&lines).expect("models");
-        assert_eq!(models[0].id, "default");
-        assert_eq!(models[0].label, "Default (Grok 4.5)");
-        assert_eq!(models[0].context_window_tokens, Some(500_000));
-        let real = models
-            .iter()
-            .find(|m| m.id == "grok-4.5")
-            .expect("real model");
-        assert_eq!(real.context_window_tokens, Some(500_000));
+        // Grok can additionally send a picker without capacity, alongside the model metadata.
+        for options in [
+            json!([]),
+            json!([{"id":"model","options":[{"value":"grok-4.5","name":"Grok 4.5"}]}]),
+        ] {
+            let frame = json!({"id":2,"result":{
+                "sessionId":"s1","configOptions":options,
+                "models":{"currentModelId":"grok-4.5","availableModels":[
+                    {"modelId":"grok-4.5","name":"Grok 4.5","_meta":{"totalContextTokens":500000}}
+                ]}
+            }})
+            .to_string();
+            let models = collect_acp_models_from_lines(&[&frame]).expect("models");
+            assert_eq!(models[0].id, "default");
+            assert_eq!(models[0].label, "Default (Grok 4.5)");
+            assert_eq!(models[0].context_window_tokens, Some(500_000));
+            let real = models
+                .iter()
+                .find(|m| m.id == "grok-4.5")
+                .expect("real model");
+            assert_eq!(real.context_window_tokens, Some(500_000));
+        }
+    }
+
+    #[test]
+    fn acp_split_catalog_enriches_picker_and_current_model() {
+        let picker = json!({"id":2,"result":{
+            "models":{"currentModelId":"active"},
+            "configOptions":[{"id":"model","options":[{"value":"active","name":"Picker label"}]}]
+        }})
+        .to_string();
+        let metadata = json!({"method":"session/update","params":{"update":{
+            "models":{"availableModels":[{"modelId":"active","_meta":{"totalContextTokens":64000}}]}
+        }}})
+        .to_string();
+        for frames in [[picker.as_str(), metadata.as_str()], [&metadata, &picker]] {
+            let models = collect_acp_models_from_lines(&frames).unwrap();
+            assert_eq!(models.len(), 2);
+            assert_eq!(models[0].context_window_tokens, Some(64_000));
+            assert_eq!(models[1].context_window_tokens, Some(64_000));
+            assert_eq!(models[0].label, "Default (Picker label)");
+            assert_eq!(models[1].label, "Picker label (active)");
+        }
     }
 
     #[test]
@@ -3978,13 +5368,14 @@ mod tests {
         let bin = which_bin("cursor-agent").expect("cursor-agent on PATH");
         let cwd = std::env::temp_dir();
         let session = AcpSession::connect(
+            "cursor",
             &bin,
             &["acp".to_string()],
             &cwd,
             None,
             None,
             None,
-            &[],
+            None,
             None,
             &[],
         )
@@ -4063,6 +5454,24 @@ mod tests {
     }
 
     #[test]
+    fn grok_kivio_dispatcher_returns_the_nested_mcp_output() {
+        let text = r#"{"created":{"id":"fixture-saved","nextRunAt":"09:00"}}"#;
+        for (server, expected) in [("Kivio-server", text), ("calendar", "tool")] {
+            let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"completed",
+                "rawOutput":{"type":"MCP","tool_name":"tool_call","server_name":server,"output":{"OkayOutput":text}}});
+            let mut events = Vec::new();
+            apply_acp_session_update(
+                update.as_object().unwrap(),
+                &mut HashSet::new(),
+                &mut |event| events.push(event),
+            );
+            assert!(
+                matches!(events.last(), Some(UnifiedAgentEvent::ToolResult { content, is_error:false, .. }) if content == expected)
+            );
+        }
+    }
+
+    #[test]
     fn apply_acp_session_update_emits_tool_use_and_result() {
         let started = serde_json::Map::from_iter([
             ("sessionUpdate".to_string(), json!("tool_call")),
@@ -4098,7 +5507,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error }
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. }
                 if tool_use_id == "acp-1" && content == "done" && !*is_error
         )));
     }
@@ -4145,7 +5554,7 @@ mod tests {
             UnifiedAgentEvent::ToolUse { id, .. },
             UnifiedAgentEvent::ToolUse { input, .. },
             UnifiedAgentEvent::ToolUse { input: receipt, .. },
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false },
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false, .. },
         ] if id == "worker" && tool_use_id == id
             && input["rawInput"]["agent"] == "explore"
             && receipt["rawOutput"]["metadata"]["status"] == "running"
@@ -4233,7 +5642,7 @@ mod tests {
         ));
         assert!(matches!(
             events.last(),
-            Some(UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error })
+            Some(UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. })
                 if tool_use_id == "acp-1" && content == "done" && !*is_error
         ));
     }
@@ -4307,7 +5716,7 @@ mod tests {
         ));
         assert!(events.iter().any(|event| matches!(
             event,
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error }
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. }
                 if tool_use_id == "bash-1"
                     && content.contains("KIVIO_ACP_TERMINAL_OK")
                     && !*is_error
@@ -4344,6 +5753,7 @@ mod tests {
                 tool_use_id,
                 content,
                 is_error,
+                ..
             } if tool_use_id == "glob-1" && *is_error => Some(content.clone()),
             _ => None,
         });
@@ -4963,7 +6373,8 @@ mod tests {
                 ]
             }
         });
-        let models = normalize_models(&result);
+        let frame = json!({"id":2,"result":result}).to_string();
+        let models = collect_acp_models_from_lines(&[&frame]).unwrap();
         assert!(models.iter().any(|m| m.id == "grok-4.3"));
     }
 
@@ -5018,7 +6429,8 @@ mod tests {
                 ]
             }
         });
-        let models = normalize_models(&result);
+        let frame = json!({"id":2,"result":result}).to_string();
+        let models = collect_acp_models_from_lines(&[&frame]).unwrap();
         let window_of = |id: &str| {
             models
                 .iter()
@@ -5062,7 +6474,8 @@ mod tests {
                 ]}
             ]
         });
-        let models = normalize_models(&result);
+        let frame = json!({"id":2,"result":result}).to_string();
+        let models = collect_acp_models_from_lines(&[&frame]).unwrap();
         let window_of = |id: &str| {
             models
                 .iter()
@@ -5094,7 +6507,8 @@ mod tests {
                 ]
             }
         });
-        let models = normalize_models(&result);
+        let frame = json!({"id":2,"result":result}).to_string();
+        let models = collect_acp_models_from_lines(&[&frame]).unwrap();
         assert_eq!(
             models
                 .iter()
@@ -5218,8 +6632,10 @@ mod tests {
             UnifiedAgentEvent::TextItemDelta { .. } => "TextItemDelta",
             UnifiedAgentEvent::TextItemCompleted { .. } => "TextItemCompleted",
             UnifiedAgentEvent::InteractionResolved { .. } => "InteractionResolved",
+            UnifiedAgentEvent::QuestionResolved { .. } => "QuestionResolved",
             UnifiedAgentEvent::ThinkingDelta { .. } => "ThinkingDelta",
             UnifiedAgentEvent::ToolUse { .. } => "ToolUse",
+            UnifiedAgentEvent::ToolInputUpdated { .. } => "ToolInputUpdated",
             UnifiedAgentEvent::ToolResult { .. } => "ToolResult",
             UnifiedAgentEvent::ToolPartialOutput { .. } => "ToolPartialOutput",
             UnifiedAgentEvent::Usage { .. } => "Usage",
@@ -5252,13 +6668,14 @@ mod tests {
         };
         let cwd = std::env::temp_dir();
         let session = match AcpSession::connect(
+            "cursor",
             &bin,
             &["acp".to_string()],
             &cwd,
             None,
             None,
             None,
-            &[],
+            None,
             None,
             &[],
         )
@@ -5390,13 +6807,14 @@ mod tests {
         let cwd = std::env::temp_dir();
         // 走生产用的常驻 actor（此前驱动的是只被真机测试吊着命的一次性 `run_acp_session`）。
         let session = match AcpSession::connect(
+            "opencode",
             &bin,
             &["acp".to_string()],
             &cwd,
             None,
             None,
             None,
-            &[],
+            None,
             None,
             &[],
         )
@@ -5551,8 +6969,9 @@ mod live_reasoning_tests {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AcpSessionSummary {
     pub session_id: String,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub title: Option<String>,
+    pub updated_at: Option<i64>,
 }
 
 /// ACP `session/list` 探针：起进程 → `initialize` → 按 `cwd` 翻页拉会话 → 关掉。
@@ -5574,14 +6993,12 @@ pub async fn probe_acp_sessions(
     // ponytail: 每次列表都起一次进程握手（实测 opencode ~2s）。导入入口是低频动作，
     // 不做连接复用；真觉得慢再挂到 detection 的缓存上。
     let mut child = crate::external_agents::spawn::AgentChild::spawn(
-        crate::external_agents::spawn::cli_command(bin)
+        crate::external_agents::spawn::cli_probe_command(bin)
             .args(args)
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .no_console_window()
-            .kill_on_drop(true),
+            .stderr(std::process::Stdio::null()),
     )
     .ok()?;
 
@@ -5592,9 +7009,14 @@ pub async fn probe_acp_sessions(
     let deadline = Duration::from_secs(timeout_secs);
     let started = std::time::Instant::now();
 
-    write_rpc(&mut stdin, 1, "initialize", acp_initialize_params(false))
-        .await
-        .ok()?;
+    write_rpc(
+        &mut stdin,
+        1,
+        "initialize",
+        acp_initialize_params(AcpClientMode::Probe),
+    )
+    .await
+    .ok()?;
 
     let init = read_rpc_response(&mut reader, &mut stdin, 1, started, deadline).await?;
     validate_initialize_result(&init).ok()?;
@@ -5631,17 +7053,18 @@ pub async fn probe_acp_sessions(
             }
             sessions.push(AcpSessionSummary {
                 session_id: session_id.to_string(),
-                cwd: item
-                    .get("cwd")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&cwd_text)
-                    .to_string(),
+                cwd: item.get("cwd").and_then(Value::as_str).map(str::to_owned),
                 title: item
                     .get("title")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
+                updated_at: item
+                    .get("updatedAt")
+                    .and_then(Value::as_str)
+                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .map(|value| value.timestamp_millis()),
             });
         }
         cursor = match result.get("nextCursor") {
@@ -5669,6 +7092,7 @@ async fn read_rpc_response(
         reader,
         stdin,
         None,
+        None,
         want_id,
         deadline.saturating_sub(started.elapsed()),
     )
@@ -5692,14 +7116,12 @@ pub async fn probe_acp_session_history(
     timeout_secs: u64,
 ) -> Option<Vec<Value>> {
     let mut child = crate::external_agents::spawn::AgentChild::spawn(
-        crate::external_agents::spawn::cli_command(bin)
+        crate::external_agents::spawn::cli_probe_command(bin)
             .args(args)
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .no_console_window()
-            .kill_on_drop(true),
+            .stderr(std::process::Stdio::null()),
     )
     .ok()?;
 
@@ -5728,9 +7150,14 @@ async fn read_acp_session_history(
 ) -> Option<Vec<Value>> {
     let started = std::time::Instant::now();
 
-    write_rpc(stdin, 1, "initialize", acp_initialize_params(false))
-        .await
-        .ok()?;
+    write_rpc(
+        stdin,
+        1,
+        "initialize",
+        acp_initialize_params(AcpClientMode::Probe),
+    )
+    .await
+    .ok()?;
     let init = read_rpc_response(reader, stdin, 1, started, deadline).await?;
     validate_initialize_result(&init).ok()?;
 
@@ -5763,7 +7190,12 @@ async fn read_acp_session_history(
             AcpNext::Frame(AcpFrame::Response { id, result })
                 if id.as_u64() == Some(2) && tail_deadline.is_none() =>
             {
-                if !result.ok()?.is_object() {
+                let result = result.ok()?;
+                let reply = result.as_object()?;
+                if reply
+                    .get("sessionId")
+                    .is_some_and(|value| value.as_str() != Some(session_id))
+                {
                     return None;
                 }
                 tail_deadline = Some(std::time::Instant::now() + Duration::from_secs(3));

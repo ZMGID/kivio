@@ -20,7 +20,7 @@ export function ProviderModelTestModal({
   providerId,
   baseUrl,
   apiKeys,
-  activeKeyIndex,
+  disabledKeyIndices,
   apiFormat,
   request,
   models,
@@ -30,7 +30,7 @@ export function ProviderModelTestModal({
   providerId: string
   baseUrl: string
   apiKeys: string[]
-  activeKeyIndex?: number
+  disabledKeyIndices?: number[]
   apiFormat: string
   /** 编辑中的请求配置：测试必须和真实聊天带一样的头，否则「测试通过、聊天 403」。 */
   request?: ProviderRequestConfig
@@ -91,7 +91,7 @@ export function ProviderModelTestModal({
           id: providerId,
           baseUrl,
           apiKeys,
-          activeKeyIndex,
+          disabledKeyIndices,
           apiFormat,
           model,
           request,

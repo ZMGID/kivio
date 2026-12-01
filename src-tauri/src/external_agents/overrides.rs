@@ -115,17 +115,23 @@ impl Drop for LaunchUpdate {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LaunchIdentity {
+    owner: LaunchOwner,
+    profile: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct LaunchOwner {
     agent: &'static str,
     binary: PathBuf,
     executable: Option<ExecutableRevision>,
     revision: Option<u64>,
     environment: u64,
-    profile: u64,
+    credentials: Option<u64>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ExecutableRevision {
     len: u64,
     modified: Option<SystemTime>,
@@ -167,6 +173,10 @@ impl std::fmt::Debug for LaunchIdentity {
 }
 
 impl LaunchIdentity {
+    pub(super) fn owner(&self) -> &LaunchOwner {
+        &self.owner
+    }
+
     pub(crate) fn capture(def: &RuntimeAgentDef, bin: &Path) -> Self {
         let (config, revision) = OVERRIDES
             .read()
@@ -209,20 +219,79 @@ impl LaunchIdentity {
         config: Option<&ExternalCliAgentConfig>,
         env: &BTreeMap<OsString, OsString>,
     ) -> Self {
+        let files = provider_profile::launch_file_revision(def, bin, config, env, &*LAUNCH_HASHER);
         Self {
-            agent: def.id,
-            binary: bin.to_owned(),
-            executable: ExecutableRevision::read(bin),
-            revision,
-            environment: LAUNCH_HASHER.hash_one(env),
-            profile: provider_profile::launch_file_revision(def, bin, config, env, &*LAUNCH_HASHER),
+            owner: LaunchOwner {
+                agent: def.id,
+                binary: bin.to_owned(),
+                executable: ExecutableRevision::read(bin),
+                revision,
+                environment: LAUNCH_HASHER.hash_one(env),
+                credentials: files.credentials,
+            },
+            profile: files.profile,
         }
     }
 
     pub(crate) fn still_current(&self, def: &RuntimeAgentDef, bin: &Path) -> bool {
-        self.revision.is_some()
-            && self == &Self::capture(def, bin)
-            && self.revision == launch_revision(def.id)
+        self.ensure_current(def, bin).is_ok()
+    }
+
+    pub(crate) fn ensure_current(&self, def: &RuntimeAgentDef, bin: &Path) -> Result<(), String> {
+        let current = Self::capture(def, bin);
+        self.owner.validate(&current.owner)?;
+        if self.profile != current.profile {
+            return Err("external CLI launch configuration changed (native profile); retry".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn snapshot_for_argv(
+        &self,
+        def: &RuntimeAgentDef,
+        bin: &Path,
+    ) -> Result<Self, String> {
+        let current = Self::capture(def, bin);
+        self.owner.validate(&current.owner)?;
+        Ok(current)
+    }
+}
+impl LaunchOwner {
+    pub(super) fn binary_for(&self, agent: &str) -> Option<&Path> {
+        (self.agent == agent).then_some(self.binary.as_path())
+    }
+
+    /// A matched session may write its native configuration while starting. The launch
+    /// still belongs to this turn only while the host settings and credentials agree.
+    pub(super) fn ensure_current(&self, def: &RuntimeAgentDef, bin: &Path) -> Result<(), String> {
+        self.validate(LaunchIdentity::capture(def, bin).owner())
+    }
+
+    fn validate(&self, current: &Self) -> Result<(), String> {
+        let changed = if self.revision.is_none()
+            || current.revision.is_none()
+            || self.revision != current.revision
+            || current.revision != launch_revision(current.agent)
+        {
+            Some("settings")
+        } else if self.agent != current.agent
+            || self.binary != current.binary
+            || self.executable != current.executable
+        {
+            Some("executable")
+        } else if self.environment != current.environment {
+            Some("environment")
+        } else if self.credentials != current.credentials {
+            Some("credentials")
+        } else {
+            None
+        };
+        match changed {
+            Some(reason) => Err(format!(
+                "external CLI launch configuration changed ({reason}); retry"
+            )),
+            None => Ok(()),
+        }
     }
 }
 
@@ -434,6 +503,7 @@ mod tests {
         std::fs::write(&auth, b"new account").unwrap();
         let second = capture(&environment);
         assert_ne!(first, second);
+        assert!(first.owner != second.owner);
 
         environment.insert("OPENAI_API_KEY".into(), "fixture-key".into());
         let third = capture(&environment);
@@ -460,20 +530,25 @@ mod tests {
         .unwrap();
         assert_eq!(first, capture());
 
-        for setting in [
-            "model_provider = 'relay'",
-            "[model_providers.relay]\nbase_url = 'https://example.com/v1'",
-            "[mcp_servers.node]\ncommand = 'node'",
-            "approval_policy = 'never'",
-            "sandbox_mode = 'read-only'",
-            "[projects.'d:\\work']\ntrust_level = 'trusted'",
-            "[hooks.state.plugin]\ntrusted_hash = 'h'",
-            "[plugins.example]\nenabled = true",
-            "unknown_future_setting = true",
-            "invalid toml",
+        for (setting, same_owner) in [
+            ("model_provider = 'relay'", false),
+            (
+                "[model_providers.relay]\nbase_url = 'https://example.com/v1'",
+                false,
+            ),
+            ("[mcp_servers.node]\ncommand = 'node'", true),
+            ("approval_policy = 'never'", true),
+            ("sandbox_mode = 'read-only'", true),
+            ("[projects.'d:\\work']\ntrust_level = 'trusted'", true),
+            ("[hooks.state.plugin]\ntrusted_hash = 'h'", true),
+            ("[plugins.example]\nenabled = true", true),
+            ("unknown_future_setting = true", true),
+            ("invalid toml", false),
         ] {
             std::fs::write(&config, setting).unwrap();
-            assert_ne!(first, capture(), "{setting}");
+            let changed = capture();
+            assert_ne!(first, changed, "{setting}");
+            assert_eq!(first.owner == changed.owner, same_owner, "{setting}");
         }
     }
 
@@ -493,7 +568,14 @@ mod tests {
                 json!({
                     "sub": user, "exp": rotation, "iat": rotation, "jti": rotation,
                     "at_hash": format!("access-hash-{rotation}"), "rat": rotation,
-                    "https://api.openai.com/auth": {"chatgpt_user_id": user}
+                    "https://api.openai.com/auth": {
+                        "chatgpt_user_id": user,
+                        "chatgpt_account_id": workspace,
+                        "chatgpt_plan_type": "pro",
+                        "chatgpt_subscription_last_checked": rotation,
+                        "chatgpt_subscription_active_until": rotation + 100,
+                        "organizations": [{"id": workspace, "title": format!("Workspace {rotation}")}]
+                    }
                 })
                 .to_string(),
             );

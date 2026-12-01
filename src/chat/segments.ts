@@ -4,6 +4,7 @@ import { unified } from 'unified'
 import { foldToolName } from './askUserTools'
 import { normalizeToolCallStatus } from './toolStatus'
 import { isImageArtifact } from './artifacts'
+import { kivioMcpInvocation } from './kivioMcpTool'
 
 export function segmentToolCallId(segment: ChatMessageSegment): string {
   return segment.tool_call_id ?? segment.toolCallId ?? ''
@@ -35,6 +36,10 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   creategoal: 'todo_write',
   updategoal: 'todo_write',
   readimage: 'read',
+  viewfile: 'read',
+  readfile: 'read_file',
+  writefile: 'write_file',
+  editfile: 'edit_file',
   runcode: 'bash',
   subagent: 'agent',
   subagentfork: 'agent',
@@ -50,13 +55,22 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
 }
 
 function foldedToolName(toolCall: ToolCallRecord): string {
-  return toolRecordRawName(toolCall).toLowerCase().replace(/[_\-\s]/g, '')
+  return foldToolName(toolRecordRawName(toolCall))
 }
 
 export function canonicalToolName(toolCall: ToolCallRecord): string {
-  const raw = toolRecordRawName(toolCall).toLowerCase()
+  const kivio = kivioMcpInvocation(toolCall)
+  switch (kivio?.name) {
+    case 'kivio_web_search': return 'web_search'
+    case 'kivio_web_fetch': return 'web_fetch'
+    case 'kivio_knowledge_search': return 'knowledge_search'
+    case 'kivio_generate_image': return 'mixer_generate_image'
+  }
+  const reportedName = toolRecordRawName(toolCall)
+  const frame = kivio ? null : acpToolFrame(toolCall)
+  const raw = (acpToolAction(frame, reportedName) ?? reportedName).toLowerCase()
   if (toolCall.source === 'native' && (raw === 'native__task' || raw === 'native__wait')) return raw.slice(8)
-  const folded = foldedToolName(toolCall)
+  const folded = foldToolName(raw)
   if (folded === 'strreplaceeditor') {
     const command = recordString(parsedToolArguments(toolCall)?.command)
     if (command === 'view') return 'read'
@@ -90,6 +104,80 @@ function parsedToolArguments(toolCall: ToolCallRecord): Record<string, unknown> 
     return recordObject(JSON.parse(value))
   } catch {
     return null
+  }
+}
+
+function acpToolFrame(toolCall: ToolCallRecord, parsed?: ReturnType<typeof parsedToolArguments>): Record<string, unknown> | null {
+  if (toolCall.source !== 'external_cli') return null
+  const structured = recordObject(toolCall.structured_content ?? toolCall.structuredContent)
+  if (structured?.sessionUpdate === 'tool_call' || structured?.sessionUpdate === 'tool_call_update') return structured
+  const args = parsed === undefined ? parsedToolArguments(toolCall) : parsed
+  return args?.sessionUpdate === 'tool_call' || args?.sessionUpdate === 'tool_call_update' ? args : null
+}
+
+export function isAcpToolCall(toolCall: ToolCallRecord): boolean {
+  return acpToolFrame(toolCall) !== null
+}
+
+function acpToolAction(frame: Record<string, unknown> | null, title: string): string | undefined {
+  if (!frame) return undefined
+  const input = recordObject(frame.rawInput) ?? recordObject(frame.args)
+  const name = [frame.toolName, frame.name, input?.variant].map(recordString).find(value => value.trim())
+  if (name) return name.trim()
+  // ACP kinds are broad. A title can still identify the actual tool (e.g. Glob or Write).
+  const action = /^(read(?:_file)?|edit(?:_file)?|write(?:_file)?|grep|glob(?:_files)?|search_files|web_?search|web_?fetch)(?=$|[:\s])/i.exec(title)?.[1]
+  if (action) return action
+  switch (frame.kind) {
+    case 'read': return 'read'
+    case 'edit': return 'edit'
+    case 'execute':
+      // Gemini can send the command as its title with no rawInput.
+      return !input || Object.keys(input).length === 0 || acpCommand(input) ? 'run_command' : undefined
+    case 'search': return 'search_files'
+    default: return undefined
+  }
+}
+
+function acpCommand(input: Record<string, unknown>): string | undefined {
+  return [input.CommandLine, input.command, input.commandLine, input.command_line]
+    .map(recordString).find(value => value.trim())
+}
+
+export function toolDisplayArguments(toolCall: ToolCallRecord): Record<string, unknown> | null {
+  const parsed = parsedToolArguments(toolCall)
+  if (toolCall.sensitive) return parsed
+  const frame = acpToolFrame(toolCall, parsed)
+  if (!frame) return parsed
+  // Imported ACP history stores the provider arguments directly. Live calls and saved
+  // Kivio turns carry them inside the event, including its file locations.
+  const standaloneArgs = parsed?.sessionUpdate === 'tool_call' || parsed?.sessionUpdate === 'tool_call_update' ? null : parsed
+  const input = recordObject(frame.rawInput) ?? recordObject(frame.args) ?? standaloneArgs
+  const location = Array.isArray(frame.locations)
+    ? frame.locations.map(recordObject).find(item => recordString(item?.path).trim())
+    : undefined
+  const path = location?.path ?? input?.Path ?? input?.path ?? input?.filePath ?? input?.file_path ?? input?.target_file
+  if (!input) return path ? { path } : null
+  const args = { ...input }
+  const command = acpCommand(input)
+  if (command) {
+    args.command = command
+    for (const key of ['CommandLine', 'commandLine', 'command_line']) delete args[key]
+  }
+  if (path) args.path = path
+  if (input.Query) args.query = input.Query
+  if (input.Pattern) args.pattern = input.Pattern
+  return args
+}
+
+export function antigravitySchedule(toolCall: ToolCallRecord): { seconds?: number; prompt: string } | null {
+  const name = toolRecordRawName(toolCall)
+  if (toolCall.source !== 'external_cli' || (name !== 'Run schedule' && name !== 'Running schedule')) return null
+  const args = parsedToolArguments(toolCall) ?? recordObject(toolCall.structured_content ?? toolCall.structuredContent)
+  const input = recordObject(args?.rawInput) ?? recordObject(args?.args) ?? args
+  const seconds = input?.DurationSeconds
+  return {
+    seconds: typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined,
+    prompt: toolCall.sensitive ? '' : recordString(input?.Prompt).trim(),
   }
 }
 
@@ -222,10 +310,10 @@ export function isExternalSubagentToolCall(toolCall: ToolCallRecord): boolean {
     || name === 'ralph'
 }
 
-export type LifecycleSubagentProvider = 'codex' | 'claude' | 'opencode' | 'external'
+export type LifecycleSubagentProvider = 'codex' | 'claude' | 'grok' | 'opencode' | 'gemini' | 'kimi' | 'pi' | 'hermes' | 'dsh' | 'antigravity' | 'external'
 
 export function externalSubagentInput(toolCall: ToolCallRecord): Record<string, unknown> {
-  return { ...recordObject(toolCall.structured_content ?? toolCall.structuredContent), ...toolCallArgObject(toolCall) }
+  return { ...recordObject(toolCall.structured_content ?? toolCall.structuredContent), ...parsedToolArguments(toolCall) }
 }
 
 export function isExternalChildToolCall(toolCall: ToolCallRecord): boolean {
@@ -233,18 +321,48 @@ export function isExternalChildToolCall(toolCall: ToolCallRecord): boolean {
     && Object.hasOwn(recordObject(externalSubagentInput(toolCall)._meta) ?? {}, 'opencode/child-session')
 }
 
-export function lifecycleSubagentProvider(toolCall: ToolCallRecord): LifecycleSubagentProvider | null {
+export function geminiSubagentTitle(title: string) {
+  return /^Running subagent ['"]([^'"]+)['"](?: with inputs: ([\s\S]+))?$/.exec(title)
+}
+
+export function lifecycleSubagentProvider(toolCall: ToolCallRecord, externalAgentId?: string): LifecycleSubagentProvider | null {
   if (toolCall.source !== 'external_cli' || isExternalChildToolCall(toolCall)) return null
   const name = foldedToolName(toolCall)
   const args = externalSubagentInput(toolCall)
-  if (name === 'subagent' && args?.provider === 'codex') return 'codex'
-  if (args?.sessionUpdate === 'tool_call' || args?.sessionUpdate === 'tool_call_update') {
-    const tool = recordString(args.name) || recordString(args.toolName) || name
+  if (name === 'subagent' && args.provider === 'codex') return 'codex'
+  if (name === 'subagent' && args.provider === 'grok') return 'grok'
+  if (args.sessionUpdate === 'tool_call' || args.sessionUpdate === 'tool_call_update') {
+    const meta = recordObject(args._meta)
+    const grok = recordObject(meta?.['x.ai/tool'])
+    if (grok?.namespace === 'grok_build' && grok.kind === 'task' && grok.name === 'spawn_subagent') return 'grok'
+    if (meta?.is_mcp_tool_call === true || recordObject(meta?.['gemini-cli'])?.mcp) return null
+    const title = recordString(args.title) || toolRecordRawName(toolCall)
+    const tool = foldToolName(recordString(args.name) || recordString(args.toolName) || name)
+    const rawInput = recordObject(args.rawInput)
+    if (externalAgentId === 'gemini') return args.kind === 'think' && geminiSubagentTitle(title) ? 'gemini' : null
+    if (externalAgentId === 'kimi') {
+      const agent = typeof rawInput?.description === 'string' && typeof rawInput.prompt === 'string'
+      const swarm = typeof rawInput?.prompt_template === 'string'
+        && (Array.isArray(rawInput.items) || Array.isArray(rawInput.resume_agent_ids))
+      return args.kind === 'other' && (tool === 'agent' || tool === 'agentswarm' || agent || swarm) ? 'kimi' : null
+    }
+    if (externalAgentId === 'hermes') {
+      const action = recordString(rawInput?.action)
+      return /^delegate_task(?:$|:\s)/i.test(title)
+        && !['list', 'steer', 'stop'].includes(action)
+        && !/^delegate_task:\s*(?:list|(?:steer|stop)\s+\S+)(?:\s+…)?$/i.test(title) ? 'hermes' : null
+    }
+    if (externalAgentId === 'antigravity') {
+      return (!args.kind || args.kind === 'other') && /^(?:Running (?:start|invoke)_subagent|Run (?:start|invoke)_subagent\?)$/.test(title)
+        ? 'antigravity' : null
+    }
     if (args.kind === 'think' && tool === 'subagent') return 'opencode'
     if (args.kind && args.kind !== 'think') return null
   }
+  if (externalAgentId === 'pi') return name === 'subagent' || args.type === 'subagent' ? 'pi' : null
+  if (externalAgentId === 'dsh' && (isExternalSubagentToolCall(toolCall) || args.type === 'subagent' || recordObject(args.subagentProgress))) return 'dsh'
   if ((name === 'agent' || name === 'task')
-    && typeof args?.description === 'string' && typeof args.prompt === 'string') return 'claude'
+    && typeof args.description === 'string' && typeof args.prompt === 'string') return 'claude'
   // `SendMessage` 继续已有子代理：后端在任务开工时记下 `resumedSubagent`；其他 SendMessage 仍是普通工具。
   if (name === 'sendmessage' && resumedSubagentName(toolCall) !== null) return 'claude'
   return isExternalSubagentToolCall(toolCall) || args.type === 'subagent' || recordObject(args.subagentProgress)
@@ -274,25 +392,9 @@ export function isNativeIrcToolCall(toolCall: ToolCallRecord): boolean {
 
 const IMAGE_READ_EXT = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif)$/i
 
-function toolCallArgObject(toolCall: ToolCallRecord): Record<string, unknown> | null {
-  const raw = toolCall.arguments ?? toolCall.args ?? toolCall.input
-  if (!raw) return null
-  if (typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>
-  if (typeof raw === 'string') {
-    try {
-      const parsed = JSON.parse(raw) as unknown
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>
-      }
-    } catch {
-      return null
-    }
-  }
-  return null
-}
-
 function toolCallPathList(toolCall: ToolCallRecord): string[] {
-  const args = toolCallArgObject(toolCall)
+  const input = toolDisplayArguments(toolCall)
+  const args = recordObject(input?.rawInput) ?? input
   const paths: string[] = []
   const extra = args?.paths
   if (Array.isArray(extra)) {
@@ -516,14 +618,30 @@ export type TimelineGroupItem =
 export function groupTimelineSegments(
   orderedSegments: ChatMessageSegment[],
   state: 'running' | 'completed' | 'stopped' = 'completed',
-  isPresentation?: (segment: ChatMessageSegment) => boolean,
+  toolRole?: (segment: ChatMessageSegment, afterReply: boolean) => 'presentation' | 'external_cli' | undefined,
 ): TimelineGroupItem[] {
-  // 交付卡属于结果，不应切分 Work，也不应成为隐藏前面正文的过程边界。
-  const presentations = new Set(orderedSegments.filter(segment =>
-    segment.kind === 'tool' && isPresentation?.(segment)))
+  const lastTextIndex = orderedSegments.reduce((last, segment, index) =>
+    segment.kind === 'text' && segmentHasContent(segment) ? index : last, -1)
+  const presentations = new Set<ChatMessageSegment>()
+  let lastCliToolIndex = -1
   let lastProcessIndex = -1
+  let lastAnswerIndex = -1
   orderedSegments.forEach((segment, index) => {
-    if (presentations.has(segment) || isSubagentTimelineSegment(segment)) return
+    if (isSubagentTimelineSegment(segment)) return
+    if (segment.kind === 'tool') {
+      const afterReply = lastTextIndex >= 0 && index > lastTextIndex
+        && (state !== 'running' || orderedSegments[lastTextIndex].phase === 'answer')
+      const role = toolRole?.(segment, afterReply)
+      if (role === 'presentation') {
+        presentations.add(segment)
+        return
+      }
+      if (role === 'external_cli') lastCliToolIndex = index
+    }
+    if (segment.kind === 'text' && segmentHasContent(segment)
+      && (segment.phase === 'answer' || (segment.phase === 'partial_answer' && index === lastTextIndex))) {
+      lastAnswerIndex = index
+    }
     if (segmentHasContent(segment) && (segment.kind !== 'text'
       || segment.phase === 'tool_loop' || segment.phase === 'auxiliary')) {
       lastProcessIndex = index
@@ -532,11 +650,16 @@ export function groupTimelineSegments(
   const hasFinalAnswer = orderedSegments.some((segment, index) =>
     segment.kind === 'text' && segmentHasContent(segment)
     && !/^seg_\d+_cancelled_synthesis$/.test(segment.id)
-    && (segment.phase === 'answer' || (index > lastProcessIndex
+    && (index === lastAnswerIndex || (index > lastProcessIndex
       && (segment.phase === 'plain' || segment.phase === 'synthesis'))))
   const hasCancellationNotice = orderedSegments.some(segment =>
     segment.kind === 'text' && segmentHasContent(segment)
     && /^seg_\d+_cancelled_synthesis$/.test(segment.id))
+  // Unphased CLI replies use Plain/Synthesis for both progress and answers.
+  // Keep the trailing reply intact, and keep partial output if the turn stopped.
+  const foldBefore = lastAnswerIndex < 0 && state === 'completed' && hasFinalAnswer && !hasCancellationNotice
+    ? lastCliToolIndex
+    : lastAnswerIndex
   let process: ChatMessageSegment[] = []
   const body: TimelineGroupItem[] = []
   const flushProcess = () => {
@@ -544,17 +667,19 @@ export function groupTimelineSegments(
     body.push({ type: 'group', segments: process })
     process = []
   }
-  orderedSegments.forEach((segment) => {
+  orderedSegments.forEach((segment, index) => {
     if (!segmentHasContent(segment)) return
     if (presentations.has(segment)) {
       flushProcess()
       body.push({ type: 'presentation', segment })
       return
     }
-    // Unknown legacy text stays readable; tool order alone does not prove commentary.
     const foldText = state !== 'running'
-      && (segment.phase === 'tool_loop' || segment.phase === 'auxiliary')
-      && (state === 'stopped' || hasCancellationNotice || hasFinalAnswer)
+      && ((index < foldBefore && segment.phase !== 'answer'
+        && (state !== 'stopped' || segment.phase !== 'partial_answer'))
+        || (state === 'completed' && segment.phase === 'partial_answer' && index < lastTextIndex)
+        || ((segment.phase === 'tool_loop' || segment.phase === 'auxiliary')
+          && (state === 'stopped' || hasCancellationNotice || hasFinalAnswer)))
     if (segment.kind === 'text' && !foldText) {
       flushProcess()
       body.push({ type: 'text', segment })
@@ -564,11 +689,6 @@ export function groupTimelineSegments(
   })
   flushProcess()
   return body
-}
-
-/** 后端 `started_at` 是 unix 秒；个别路径会写毫秒。 */
-function timestampToMs(value: number): number {
-  return value < 1e12 ? value * 1000 : value
 }
 
 function matchedGroupTools(
@@ -588,42 +708,19 @@ function matchedGroupTools(
   return matched
 }
 
-/**
- * 一组过程的墙钟耗时（Codex「Worked for Xs」）。
- * 取组内工具最早 start → 最晚 complete；没有时间戳时回退思考耗时。
- */
-export function groupWorkDurationMs(
-  segments: ChatMessageSegment[],
-  toolCalls: ToolCallRecord[],
-  toolCallById?: ReadonlyMap<string, ToolCallRecord>,
-  reasoningDurationMs?: number | null,
-): number | null {
-  let minStart: number | null = null
-  let maxEnd: number | null = null
-  for (const tool of matchedGroupTools(segments, toolCalls, toolCallById)) {
-    const start = tool.started_at ?? tool.startedAt
-    const end = tool.completed_at ?? tool.completedAt
-    if (typeof start === 'number') {
-      minStart = minStart == null ? start : Math.min(minStart, start)
-    }
-    if (typeof end === 'number') {
-      maxEnd = maxEnd == null ? end : Math.max(maxEnd, end)
-    }
-  }
-  if (minStart != null && maxEnd != null && maxEnd >= minStart) {
-    const delta = timestampToMs(maxEnd) - timestampToMs(minStart)
-    if (delta > 0) return delta
-  }
-  if (reasoningDurationMs != null && reasoningDurationMs > 0) return reasoningDurationMs
-  return null
-}
-
 export function formatWorkDuration(ms: number): string {
-  const totalSeconds = Math.max(1, Math.round(ms / 1000))
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`
+  if (ms < 10_000) return `${Math.round(ms / 100) / 10}s`
+  const totalSeconds = Math.round(ms / 1000)
   if (totalSeconds < 60) return `${totalSeconds}s`
-  const minutes = Math.floor(totalSeconds / 60)
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor(totalSeconds / 60) % 60
   const seconds = totalSeconds % 60
-  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`
+  const parts = []
+  if (hours > 0) parts.push(`${hours}h`)
+  if (minutes > 0) parts.push(`${minutes}m`)
+  if (seconds > 0 || minutes > 0) parts.push(`${seconds}s`)
+  return parts.join(' ')
 }
 
 export type ToolGroupCategory =
@@ -634,6 +731,7 @@ export type ToolGroupCategory =
   | 'runCommand'
   | 'webFetch'
   | 'webSearch'
+  | 'knowledge'
   | 'listDir'
   | 'fileOps'
   | 'todo'
@@ -676,6 +774,8 @@ function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
       return 'webFetch'
     case 'web_search':
       return 'webSearch'
+    case 'knowledge_search':
+      return 'knowledge'
     case 'ls':
     case 'list_dir':
       return 'listDir'
@@ -752,6 +852,8 @@ function categoryFragment(category: ToolGroupCategory, count: number, fileCountK
       return '搜索代码'
     case 'webSearch':
       return '搜索网络'
+    case 'knowledge':
+      return '检索知识库'
     case 'globFiles':
       return '查找文件'
     case 'todo':
@@ -867,7 +969,7 @@ function buildGroupFragments(
       const paths = new Set<string>()
       let allKnown = true
       for (const tool of categoryTools) {
-        const args = toolCallArgObject(tool)
+        const args = parsedToolArguments(tool)
         const toolPaths = toolCallPathList(tool)
         const extraPath = args?.notebook_path ?? args?.notebookPath ?? args?.relative_path ?? args?.relativePath
         if (typeof extraPath === 'string' && extraPath.trim()) toolPaths.push(extraPath.trim())

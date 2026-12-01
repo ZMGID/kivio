@@ -3,7 +3,7 @@ import { Handle, Position, type Node, type NodeProps } from '@xyflow/react'
 import { Check, Loader2, Minus, Play, Plus, Power, Trash2, X } from 'lucide-react'
 import { IconButton } from '../../../components/Button'
 import { useT } from '../../../components/i18n'
-import { catalogEntry, nodeSummary } from '../nodeCatalog'
+import { catalogEntry, nodeSummary, nodeVisualTone } from '../nodeCatalog'
 import {
   AGENT_SLOTS,
   agentSlotLabel,
@@ -172,10 +172,13 @@ export function FlowNode({ id, data, selected, type }: NodeProps<AutomationRfNod
   const agent = type === 'action.agent'
   const entry = catalogEntry(type ?? '')
   const Icon = entry?.icon
+  const tone = nodeVisualTone(type ?? '')
   const status = useContext(NodeRunStatusContext)[id]
   const issues = useContext(ValidationContext).filter((issue) => issue.nodeId === id)
+  const hasErrorIssue = issues.some((issue) => issue.severity === 'error')
   const chrome = useContext(CanvasChromeContext)
   const taken = chrome.occupied.get(id)
+  const filledSlots = chrome.occupiedSlots.get(id)
   const summary = nodeSummary(type ?? '', data, t)
   return (
     <div
@@ -214,7 +217,16 @@ export function FlowNode({ id, data, selected, type }: NodeProps<AutomationRfNod
         </ToolbarButton>
       </div>
       <div className="kv-automation-node-card">
-        {issues.length > 0 && <span className="kv-node-validation" role="img" aria-label={issues.map((issue) => issue.message).join('; ')} title={issues.map((issue) => issue.message).join('\n')}>!</span>}
+        {issues.length > 0 && (
+          <span
+            className={`kv-node-validation${hasErrorIssue ? ' is-error' : ''}`}
+            role="img"
+            aria-label={issues.map((issue) => issue.message).join('; ')}
+            title={issues.map((issue) => issue.message).join('\n')}
+          >
+            !
+          </span>
+        )}
         {attach ? (
           <Handle
             type="source"
@@ -226,9 +238,33 @@ export function FlowNode({ id, data, selected, type }: NodeProps<AutomationRfNod
         {!trigger && !attach ? (
           <Handle type="target" position={Position.Left} className="kv-automation-handle kv-automation-handle--in" />
         ) : null}
-        {Icon ? (
-          <span className="kv-automation-node-icon" aria-hidden>
-            <Icon size={attach ? 20 : 22} strokeWidth={1.75} />
+        {agent ? (
+          <div className="kv-automation-agent-interior">
+            {Icon ? (
+              <span className={`kv-automation-node-icon kv-automation-tone-badge is-tone-${tone}`} aria-hidden>
+                <Icon size={20} strokeWidth={1.75} />
+              </span>
+            ) : null}
+            <div className="kv-automation-agent-meta">
+              <span className="kv-automation-agent-name">{data.label}</span>
+              <div className="kv-automation-agent-dots">
+                {AGENT_SLOTS.map((slot) => {
+                  const connected = filledSlots?.has(slot) ?? false
+                  const required = isAgentSlotRequired(slot)
+                  const state = connected ? 'is-filled' : required ? 'is-missing' : ''
+                  return (
+                    <span key={slot} className={`kv-automation-agent-dot-item ${state}`.trim()}>
+                      <i aria-hidden />
+                      {agentSlotLabel(slot, t)}
+                    </span>
+                  )
+                })}
+              </div>
+            </div>
+          </div>
+        ) : Icon ? (
+          <span className={`kv-automation-node-icon kv-automation-tone-badge is-tone-${tone}`} aria-hidden>
+            <Icon size={attach ? 18 : 20} strokeWidth={1.75} />
           </span>
         ) : null}
         {status ? <StatusBadge status={status} /> : null}
@@ -242,6 +278,7 @@ export function FlowNode({ id, data, selected, type }: NodeProps<AutomationRfNod
                 : handle === 'default'
                   ? t.chatAutomationSwitchDefault
                   : handle
+            const branchTone = handle === 'true' ? ' is-true' : handle === 'false' ? ' is-false' : ''
             return (
               <Fragment key={handle}>
                 <Handle
@@ -251,7 +288,7 @@ export function FlowNode({ id, data, selected, type }: NodeProps<AutomationRfNod
                   className={`kv-automation-handle kv-automation-handle--${handle}`}
                   style={{ top }}
                 />
-                <span className="kv-automation-branch" style={{ top }}>{label}</span>
+                <span className={`kv-automation-branch${branchTone}`} style={{ top }}>{label}</span>
                 {!taken?.has(handle) ? (
                   <AddNextButton
                     branch={handle}
@@ -272,10 +309,12 @@ export function FlowNode({ id, data, selected, type }: NodeProps<AutomationRfNod
         )}
       </div>
       {agent ? <AgentSlots nodeId={id} /> : null}
-      <div className="kv-automation-node-caption">
-        <span className="kv-automation-node-title">{data.label}</span>
-        {summary ? <span className="kv-automation-node-sub">{summary}</span> : null}
-      </div>
+      {!agent ? (
+        <div className="kv-automation-node-caption">
+          <span className="kv-automation-node-title">{data.label}</span>
+          {summary ? <span className="kv-automation-node-sub">{summary}</span> : null}
+        </div>
+      ) : null}
     </div>
   )
 }

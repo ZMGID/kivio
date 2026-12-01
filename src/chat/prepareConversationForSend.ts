@@ -1,4 +1,4 @@
-import { conversationRuntimeLocked, isPlainBlankConversation } from './conversationFields'
+import { hasEstablishedRuntime, isPlainBlankConversation } from './conversationFields'
 import { resolveProviderWebSearchMode } from '../api/tauri'
 import { agentRuntimesEqual, chatApi, normalizeAgentRuntime } from './api'
 import type {
@@ -108,7 +108,7 @@ export async function prepareConversationForSend(
   }
 
   const draft = intent.draft
-  if (!conversationRuntimeLocked(conversation) && !agentRuntimesEqual(normalizeAgentRuntime(conversation), draft.agentRuntime)) {
+  if (!hasEstablishedRuntime(conversation) && !agentRuntimesEqual(normalizeAgentRuntime(conversation), draft.agentRuntime)) {
     const error = await apply('runtime', () => persistence.setAgentRuntime(conversation!.id, draft.agentRuntime))
     if (error) return error
   }
@@ -124,11 +124,11 @@ export async function prepareConversationForSend(
   }
 
   const kb = conversation.knowledge_base_ids ?? conversation.knowledgeBaseIds ?? []
-  if (draft.knowledgeBaseIds.length > 0 && (
-    kb.length !== draft.knowledgeBaseIds.length || !kb.every((id) => draft.knowledgeBaseIds.includes(id))
-  )) {
+  const expert = conversation.assistant_snapshot ?? conversation.assistantSnapshot
+  const inherited = expert?.mounted_default_ids ?? []
+  if (draft.knowledgeBaseIds.some(id => !kb.includes(id) || inherited.includes(id))) {
     const error = await apply('knowledgeBase', () => persistence.updateConversation(conversation!.id, {
-      knowledgeBaseIds: draft.knowledgeBaseIds,
+      attachKnowledgeBaseIds: draft.knowledgeBaseIds,
     }))
     if (error) return error
   }

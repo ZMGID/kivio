@@ -3,18 +3,22 @@ use super::migration::{
     conversation_has_project_binding, conversation_list_item_has_project_binding,
 };
 use super::*;
+use std::io::Seek;
 
 pub(crate) fn read_conversation_file(path: &Path, id: &str) -> Result<Conversation, String> {
     let content = fs::read_to_string(path).map_err(|e| format!("读取对话文件失败（{id}）：{e}"))?;
     serde_json::from_str(&content).map_err(|e| format!("对话文件已损坏，无法加载（{id}）：{e}"))
 }
 
-/// Only the identity needed to recheck a restart candidate under its keyed lock.
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-pub(crate) struct RestartGoal {
-    pub id: String,
-    pub version: u64,
-    pub status: crate::chat::GoalStatus,
+pub(crate) use crate::chat::types::RestartGoal;
+
+// Modern files start with id, revision and goal_state. Old files can put megabytes
+// of native history first. Sidebar reads leave these to background startup recovery.
+const HEADER_BYTES: u64 = 8192;
+
+pub(super) fn index_revision(path: &Path) -> Result<u64, String> {
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    read_conversation_field(file.take(HEADER_BYTES), "revision").map(|rev| rev.unwrap_or(0))
 }
 
 /// Stop as soon as goal_state is decoded. New files put it before messages;
@@ -22,8 +26,55 @@ pub(crate) struct RestartGoal {
 /// This is candidate discovery, not full-file validation: candidates are loaded
 /// normally again under the repository lock before any change is persisted.
 pub(super) fn read_restart_goal(reader: impl Read) -> Result<Option<RestartGoal>, String> {
-    struct GoalVisitor<'a>(&'a mut Option<Option<RestartGoal>>);
-    impl<'de> serde::de::Visitor<'de> for GoalVisitor<'_> {
+    read_conversation_field::<Option<RestartGoal>>(reader, "goal_state").map(Option::flatten)
+}
+
+pub(crate) fn conversation_stop_goal(path: &Path) -> Result<Option<RestartGoal>, String> {
+    let file = fs::File::open(path).map_err(|error| format!("open conversation Goal: {error}"))?;
+    read_restart_goal(file)
+}
+
+pub(crate) fn conversation_uses_external_runtime(path: &Path) -> Result<bool, String> {
+    let file =
+        fs::File::open(path).map_err(|error| format!("open conversation runtime: {error}"))?;
+    read_conversation_field::<crate::chat::AgentRuntimeConfig>(file, "agent_runtime")
+        .map(|runtime| runtime.is_some_and(|runtime| runtime.is_external()))
+}
+
+/// Per-conversation freshness reads the authoritative atomic body, independently of index.json.
+pub(crate) fn conversation_file_revision(path: &Path) -> Result<Option<u64>, String> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("open conversation revision: {error}")),
+    };
+    let mut prefix = (&mut file).take(HEADER_BYTES);
+    match read_conversation_field(&mut prefix, "revision") {
+        Ok(rev) => return Ok(Some(rev.unwrap_or(0))),
+        Err(error) if prefix.limit() > 0 => return Err(error),
+        Err(_) => {}
+    }
+    if let Some(revision) = crate::chat::history_projection::stamp(&file)
+        .ok()
+        .and_then(|source| super::index::verified_legacy_revision(path, &source))
+    {
+        return Ok(Some(revision));
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    read_conversation_field(file, "revision")
+        .map(|rev| Some(rev.unwrap_or(0)))
+        .map_err(|e| format!("read conversation revision: {e}"))
+}
+
+fn read_conversation_field<T: serde::de::DeserializeOwned>(
+    reader: impl Read,
+    name: &str,
+) -> Result<Option<T>, String> {
+    struct FieldVisitor<'a, T> {
+        name: &'a str,
+        found: &'a mut Option<T>,
+    }
+    impl<'de, T: serde::de::DeserializeOwned> serde::de::Visitor<'de> for FieldVisitor<'_, T> {
         type Value = ();
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -32,12 +83,16 @@ pub(super) fn read_restart_goal(reader: impl Read) -> Result<Option<RestartGoal>
 
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
             while let Some(key) = map.next_key::<String>()? {
-                if key == "goal_state" {
-                    *self.0 = Some(map.next_value()?);
+                if key == self.name {
+                    let value = map.next_value()?;
+                    // EOF can terminate a JSON number even halfway through its digits.
+                    // Require its object delimiter before accepting a bounded prefix.
+                    map.next_key::<serde::de::IgnoredAny>()?;
+                    *self.found = Some(value);
                     // Returning Ok here would make serde_json expect the closing
                     // brace. This private sentinel intentionally cancels parsing;
-                    // only a successfully decoded goal_state enables the fast exit.
-                    return Err(serde::de::Error::custom("Goal header decoded"));
+                    // only a successfully decoded field enables the fast exit.
+                    return Err(serde::de::Error::custom("Conversation header decoded"));
                 }
                 map.next_value::<serde::de::IgnoredAny>()?;
             }
@@ -47,44 +102,98 @@ pub(super) fn read_restart_goal(reader: impl Read) -> Result<Option<RestartGoal>
 
     let mut found = None;
     let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(reader));
-    let result = serde::Deserializer::deserialize_map(&mut deserializer, GoalVisitor(&mut found));
+    let result = serde::Deserializer::deserialize_map(
+        &mut deserializer,
+        FieldVisitor {
+            name,
+            found: &mut found,
+        },
+    );
     match found {
-        Some(goal) => Ok(goal),
+        Some(value) => Ok(Some(value)),
         None => result.map(|()| None).map_err(|error| error.to_string()),
     }
 }
 
-pub(crate) fn restart_goal_candidates(
-    app: &AppHandle,
-) -> Result<Vec<(String, RestartGoal)>, String> {
+#[derive(Default)]
+pub(crate) struct RestartScan {
+    pub goals: Vec<(String, RestartGoal)>,
+    pub verified_rows: Vec<ConversationListItem>,
+}
+
+pub(crate) fn restart_goal_candidates(app: &AppHandle) -> Result<RestartScan, String> {
     restart_goal_candidates_in_dir(&conversations_dir(app)?)
 }
 
-pub(super) fn restart_goal_candidates_in_dir(
-    dir: &Path,
-) -> Result<Vec<(String, RestartGoal)>, String> {
-    // Read the actual files, not index.json: a crash between the conversation
-    // write and the index write must not conceal a running Goal.
-    let mut candidates = Vec::new();
+pub(super) fn restart_goal_candidates_in_dir(dir: &Path) -> Result<RestartScan, String> {
+    let index = super::index::load_index_in_dir(dir).unwrap_or_default();
+    let rows: HashMap<_, _> = index
+        .conversations
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect();
+    let mut scan = RestartScan::default();
     for id in conversation_file_ids_in_dir(dir)? {
         let path = dir.join(format!("{id}.json"));
-        let file = match fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+        let row = rows.get(&id);
+        let goal = match scan_restart_file(&path, row, &mut scan.verified_rows) {
+            Ok(goal) => goal,
             Err(error) => {
-                eprintln!("skip unreadable Goal recovery file {id}: {error}");
+                eprintln!("skip invalid Goal recovery file {id}: {error}");
                 continue;
             }
         };
-        match read_restart_goal(file) {
-            Ok(Some(goal)) if crate::chat::goal::is_running(goal.status) => {
-                candidates.push((id, goal))
-            }
-            Ok(_) => {}
-            Err(error) => eprintln!("skip invalid Goal recovery file {id}: {error}"),
+        if let Some(goal) = goal.filter(|g| crate::chat::goal::is_running(g.status)) {
+            scan.goals.push((id, goal));
         }
     }
-    Ok(candidates)
+    Ok(scan)
+}
+
+fn scan_restart_file(
+    path: &Path,
+    indexed: Option<&ConversationListItem>,
+    verified: &mut Vec<ConversationListItem>,
+) -> Result<Option<RestartGoal>, String> {
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let stamp = crate::chat::history_projection::stamp(&file).ok();
+    if let Some(cache) = indexed
+        .and_then(|r| r.legacy_header.as_ref())
+        .filter(|h| Some(&h.source) == stamp.as_ref())
+    {
+        return Ok(cache.goal.clone());
+    }
+    let mut prefix = Vec::with_capacity(HEADER_BYTES as usize);
+    (&mut file)
+        .take(HEADER_BYTES)
+        .read_to_end(&mut prefix)
+        .map_err(|e| e.to_string())?;
+    // An import may replace a previously verified legacy file with a modern file
+    // at the same revision. Rebuild that row from its new contents as well.
+    if indexed.is_none_or(|row| row.legacy_header.is_none()) {
+        if let Ok(goal) = read_restart_goal(prefix.as_slice()) {
+            if read_conversation_field::<u64>(prefix.as_slice(), "revision").is_ok() {
+                return Ok(goal);
+            }
+        }
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    let conversation: Conversation =
+        serde_json::from_reader(BufReader::new(file)).map_err(|e| e.to_string())?;
+    let goal = conversation.goal_state.as_ref().map(|g| RestartGoal {
+        id: g.id.clone(),
+        version: g.version,
+        status: g.status,
+    });
+    if let Some(source) = stamp {
+        let mut row = ConversationListItem::from(&conversation);
+        row.legacy_header = Some(crate::chat::types::LegacyIndexHeader {
+            source,
+            goal: goal.clone(),
+        });
+        verified.push(row);
+    }
+    Ok(goal)
 }
 
 /// 加载对话详情
@@ -113,6 +222,10 @@ pub(crate) fn write_conversation_file_at_path(
     let content =
         serde_json::to_string(&conversation).map_err(|e| format!("serialize conversation: {e}"))?;
     atomic_write(path, &content, "conversation")?;
+    if let Err(error) = crate::chat::history_projection::record_write(path, &content) {
+        // The JSON commit stands. The next view checks the fingerprint and repairs its rows.
+        eprintln!("could not index conversation {}: {error}", conversation.id);
+    }
     Ok(conversation)
 }
 
@@ -217,6 +330,7 @@ pub(crate) fn delete_conversation(app: &AppHandle, id: &str) -> Result<Vec<Strin
     if path.exists() {
         fs::remove_file(&path).map_err(|e| format!("delete conversation file: {e}"))?;
     }
+    let projection_warnings = crate::chat::history_projection::remove_files(&path);
     index.conversations.retain(|c| c.id != id);
     save_index(app, &index)?;
 
@@ -236,6 +350,8 @@ pub(crate) fn delete_conversation(app: &AppHandle, id: &str) -> Result<Vec<Strin
     };
     let mut warnings =
         remove_conversation_side_artifacts(workspace.as_deref(), attachments_dir.as_deref());
+
+    warnings.extend(projection_warnings);
 
     // 外部 CLI 的会话绑定也要跟着走，否则那条原生会话会永远显示"已导入"、再也导不进来。
     // 只删 Kivio 侧的绑定记录，**不动 CLI 自己的 transcript**（用户在终端里还要 resume）。
@@ -327,11 +443,12 @@ pub fn get_conversations(
         .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
     // 分页
-    if offset >= index.conversations.len() {
-        return Ok(vec![]);
-    }
-    let end = (offset + limit).min(index.conversations.len());
-    Ok(index.conversations[offset..end].to_vec())
+    Ok(index
+        .conversations
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect())
 }
 
 pub(super) fn reusable_blank_index_matches(
@@ -362,8 +479,9 @@ pub fn find_reusable_blank_conversation(
     folder: Option<&str>,
     project_id: Option<&str>,
     set_id: Option<&str>,
-    assistant_id: Option<&str>,
+    assistant: Option<&ChatAssistantSnapshot>,
 ) -> Result<Option<Conversation>, String> {
+    let assistant_id = assistant.map(|expert| expert.id.as_str());
     let mut index = load_index_or_scan(app)?;
     index
         .conversations
@@ -392,13 +510,14 @@ pub fn find_reusable_blank_conversation(
             continue;
         }
         if conversation.messages.is_empty()
-            && !conversation.runtime_locked
+            && !crate::external_agents::session::has_native_context(app, &conversation)
             && conversation.provider_id == provider_id
             && conversation.model == model
             && conversation.folder.as_deref() == folder
             && conversation.project_id.as_deref() == project_id
             && conversation.set_id.as_deref() == set_id
             && conversation.assistant_id.as_deref() == assistant_id
+            && assistant.is_none_or(|expert| conversation.matches_new_expert(expert))
         {
             return Ok(Some(conversation));
         }

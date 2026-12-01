@@ -1,5 +1,6 @@
 //! Publishing and previewing self-contained HTML pages in a conversation.
 mod browser;
+pub(crate) mod live;
 
 use std::{
     borrow::Cow,
@@ -60,6 +61,7 @@ pub(crate) struct HtmlPreviewOutput {
     pub(crate) captured_height: u32,
     pub(crate) console: Vec<browser::ConsoleMessage>,
     pub(crate) missing_images: Vec<String>,
+    pub(crate) observations: Vec<String>,
 }
 
 pub(crate) struct HtmlToolResult {
@@ -1152,12 +1154,13 @@ fn is_automation_preview(conversation_id: &str) -> bool {
     })
 }
 
-pub(crate) async fn preview(
+async fn preview(
     app: &AppHandle,
     conversation_id: &str,
     html: &str,
     width: Option<u32>,
     appearance: Option<&str>,
+    steps: Vec<browser::PreviewStep>,
 ) -> Result<HtmlPreviewOutput, String> {
     validate_html(html)?;
     let dark = match appearance {
@@ -1168,6 +1171,26 @@ pub(crate) async fn preview(
     let width = width
         .unwrap_or(COLUMN_WIDTH)
         .clamp(MIN_PREVIEW_WIDTH, MAX_PREVIEW_WIDTH);
+    let (html, missing_images) = prepare_preview_page(app, conversation_id, html).await?;
+    let executable = browser::executable(app).await?;
+    let captured = browser::capture_steps(&executable, &html, width, dark, steps).await?;
+    Ok(HtmlPreviewOutput {
+        png_base64: captured.png_base64,
+        width,
+        content_height: captured.content_height,
+        captured_height: captured.captured_height,
+        console: captured.console,
+        missing_images,
+        observations: captured.observations,
+    })
+}
+
+async fn prepare_preview_page(
+    app: &AppHandle,
+    conversation_id: &str,
+    html: &str,
+) -> Result<(String, Vec<String>), String> {
+    validate_html(html)?;
     let input = html.to_owned();
     let conversation = if is_automation_preview(conversation_id) {
         None
@@ -1180,7 +1203,7 @@ pub(crate) async fn preview(
         )
     };
     let app_for_prepare = app.clone();
-    let (html, missing_images) = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let paths = conversation
             .as_ref()
             .map(|conversation| conversation_image_paths(&app_for_prepare, conversation))
@@ -1188,17 +1211,7 @@ pub(crate) async fn preview(
         prepare(input, paths)
     })
     .await
-    .map_err(|error| format!("HTML preview task failed: {error}"))??;
-    let executable = browser::executable(app).await?;
-    let captured = browser::capture(&executable, &html, width, dark).await?;
-    Ok(HtmlPreviewOutput {
-        png_base64: captured.png_base64,
-        width,
-        content_height: captured.content_height,
-        captured_height: captured.captured_height,
-        console: captured.console,
-        missing_images,
-    })
+    .map_err(|error| format!("HTML preview task failed: {error}"))?
 }
 
 pub(crate) fn tool_definitions() -> Vec<Value> {
@@ -1219,13 +1232,14 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": HTML_PREVIEW_TOOL,
-            "description": format!("Check before html_render: PNG/contentHeight/console/missing images. Browser installing? Retry in a minute. {page_rules} {LAYOUT_GUIDE} {THEME_GUIDE}"),
+            "description": format!("Check before html_render: PNG screenshot, contentHeight, console, missing images. Browser installing? Retry in a minute. {page_rules} {LAYOUT_GUIDE} {THEME_GUIDE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "html": {"type": "string", "minLength": 1, "maxLength": MAX_HTML_INPUT, "description": "Complete document."},
                     "width": {"type": "integer", "minimum": MIN_PREVIEW_WIDTH, "maximum": MAX_PREVIEW_WIDTH, "default": COLUMN_WIDTH, "description": "Viewport CSS px; ~390 for phones."},
-                    "appearance": {"type": "string", "enum": ["dark", "light"], "default": "dark"}
+                    "appearance": {"type": "string", "enum": ["dark", "light"], "default": "dark"},
+                    "steps": {"description":"Optional ordered actions on this isolated HTML page before the screenshot. Each produces an observation.", "type":"array","maxItems":16,"items":schemars::schema_for!(browser::PreviewStep)}
                 },
                 "required": ["html"]
             }
@@ -1317,12 +1331,23 @@ pub(crate) async fn call_tool(
             } else {
                 None
             };
+            let steps = match args.get("steps") {
+                Some(Value::Array(list)) if list.len() <= 16 => list
+                    .iter()
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Invalid preview step: {e}"))?,
+                None => Vec::new(),
+                _ => return Err("steps must be an array of up to 16 preview actions".into()),
+            };
             let output = preview(
                 app,
                 conversation_id,
                 string_arg(args, "html")?,
                 width,
                 appearance,
+                steps,
             )
             .await?;
             let metadata = json!({
@@ -1331,6 +1356,7 @@ pub(crate) async fn call_tool(
                 "capturedHeight": output.captured_height,
                 "console": output.console,
                 "missingImages": output.missing_images,
+                "observations": output.observations,
             });
             let text = serde_json::to_string(&metadata).map_err(|error| error.to_string())?;
             Ok(HtmlToolResult {
@@ -1345,6 +1371,7 @@ pub(crate) async fn call_tool(
 
 struct PendingRender {
     reference: HtmlRenderReference,
+    arguments_hash: Option<[u8; 32]>,
     created: Instant,
 }
 
@@ -1363,7 +1390,12 @@ fn prune_pending(ledger: &mut PendingLedger, now: Instant) {
 }
 
 /// Called only after an MCP render succeeds; native calls have structured results already.
-pub(crate) fn record_pending_render(conversation_id: &str, reference: HtmlRenderReference) {
+pub(crate) fn record_pending_render(
+    conversation_id: &str,
+    reference: HtmlRenderReference,
+    arguments: &Value,
+) {
+    let arguments_hash = render_arguments_hash(arguments);
     let now = Instant::now();
     let mut ledger = pending_renders().lock();
     prune_pending(&mut ledger, now);
@@ -1372,6 +1404,7 @@ pub(crate) fn record_pending_render(conversation_id: &str, reference: HtmlRender
         .or_default()
         .push_back(PendingRender {
             reference,
+            arguments_hash,
             created: now,
         });
 }
@@ -1384,12 +1417,39 @@ pub(crate) fn take_pending_render(
     conversation_id: &str,
     attachment_id: &str,
 ) -> Option<HtmlRenderReference> {
+    take_pending_render_matching(conversation_id, |entry| {
+        entry.reference.attachment_id == attachment_id
+    })
+}
+
+pub(crate) fn take_pending_render_by_arguments(
+    conversation_id: &str,
+    arguments: &Value,
+) -> Option<HtmlRenderReference> {
+    let hash = render_arguments_hash(arguments)?;
+    take_pending_render_matching(conversation_id, |entry| entry.arguments_hash == Some(hash))
+}
+
+fn render_arguments_hash(arguments: &Value) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+
+    let (html, title, height) = render_args(arguments).ok()?;
+    let mut hash = Sha256::new();
+    hash.update(height.to_le_bytes());
+    hash.update((title.len() as u64).to_le_bytes());
+    hash.update(title);
+    hash.update(html);
+    Some(hash.finalize().into())
+}
+
+fn take_pending_render_matching(
+    conversation_id: &str,
+    matches: impl FnMut(&PendingRender) -> bool,
+) -> Option<HtmlRenderReference> {
     let mut ledger = pending_renders().lock();
     prune_pending(&mut ledger, Instant::now());
     let entries = ledger.get_mut(conversation_id)?;
-    let position = entries
-        .iter()
-        .position(|entry| entry.reference.attachment_id == attachment_id)?;
+    let position = entries.iter().position(matches)?;
     let reference = entries.remove(position)?.reference;
     if entries.is_empty() {
         ledger.remove(conversation_id);
@@ -1879,10 +1939,10 @@ mod tests {
     fn pending_is_per_conversation_by_attachment_id_and_expires() {
         let first = format!("conv_{}", uuid::Uuid::new_v4());
         let second = format!("conv_{}", uuid::Uuid::new_v4());
-        record_pending_render(&first, reference("same", "first"));
-        record_pending_render(&first, reference("other", "other"));
-        record_pending_render(&first, reference("same", "second"));
-        record_pending_render(&second, reference("same", "separate"));
+        record_pending_render(&first, reference("same", "first"), &Value::Null);
+        record_pending_render(&first, reference("other", "other"), &Value::Null);
+        record_pending_render(&first, reference("same", "second"), &Value::Null);
+        record_pending_render(&second, reference("same", "separate"), &Value::Null);
         assert_eq!(
             take_pending_render(&first, "second").unwrap().attachment_id,
             "second"
@@ -1911,9 +1971,9 @@ mod tests {
     fn revocation_clears_only_the_named_conversation() {
         let first = format!("conv_{}", uuid::Uuid::new_v4());
         let second = format!("conv_{}", uuid::Uuid::new_v4());
-        record_pending_render(&first, reference("first", "first"));
-        record_pending_render(&first, reference("other", "other"));
-        record_pending_render(&second, reference("second", "second"));
+        record_pending_render(&first, reference("first", "first"), &Value::Null);
+        record_pending_render(&first, reference("other", "other"), &Value::Null);
+        record_pending_render(&second, reference("second", "second"), &Value::Null);
         clear_pending_renders(&first);
         assert!(take_pending_render(&first, "first").is_none());
         assert!(take_pending_render(&first, "other").is_none());

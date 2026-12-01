@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 use tauri::{AppHandle, Manager};
@@ -560,6 +561,105 @@ fn edit_parent(
         .filter(|record| record.conversation_id == conversation))
 }
 
+struct StagedFile {
+    tempfile: tempfile::TempPath,
+    destination: PathBuf,
+}
+
+impl StagedFile {
+    fn write(directory: &Path, destination: PathBuf, bytes: &[u8]) -> Result<Self, String> {
+        let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.as_file().sync_all().map_err(|e| e.to_string())?;
+        Ok(Self {
+            tempfile: file.into_temp_path(),
+            destination,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct StagedGeneratedImages {
+    files: Vec<StagedFile>,
+    records: Vec<StagedFile>,
+    artifacts: Vec<ChatToolArtifact>,
+}
+
+impl StagedGeneratedImages {
+    pub(crate) fn publish(self) -> Result<Vec<ChatToolArtifact>, String> {
+        let mut published = Vec::new();
+        for file in self.files.into_iter().chain(self.records) {
+            if let Err(error) = file.tempfile.persist_noclobber(&file.destination) {
+                for path in published.iter().rev() {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(format!("Could not publish generated image: {error}"));
+            }
+            published.push(file.destination);
+        }
+        Ok(self.artifacts)
+    }
+}
+
+/// Blocking preparation owns its temporary files even when the awaiting call is dropped.
+pub(crate) fn stage_generated_images(
+    app: &AppHandle,
+    conversation: &str,
+    message: &str,
+    arguments: &Value,
+    artifacts: Vec<ChatToolArtifact>,
+) -> Result<StagedGeneratedImages, String> {
+    if artifacts.is_empty() {
+        return Ok(StagedGeneratedImages::default());
+    }
+    let root = root(app)?;
+    let attachments = super::storage::conversation_attachments_dir(app, conversation)?;
+    fs::create_dir_all(root.join("records")).map_err(|e| e.to_string())?;
+    let parent = if artifacts.len() == 1 {
+        edit_parent(&root, conversation, arguments)?
+    } else {
+        None
+    };
+    let mut staged = StagedGeneratedImages {
+        files: Vec::with_capacity(artifacts.len()),
+        records: Vec::with_capacity(artifacts.len()),
+        artifacts: Vec::with_capacity(artifacts.len()),
+    };
+    for mut artifact in artifacts {
+        let id = format!("art_{}", uuid::Uuid::new_v4().simple());
+        let destination = attachments.join(format!("{id}-{}", persist_filename(&artifact.name)));
+        let bytes = bytes_for(&artifact, None)?;
+        artifact.id = Some(id.clone());
+        artifact.path = Some(destination.to_string_lossy().into_owned());
+        artifact.size_bytes = Some(bytes.len() as u64);
+        artifact.data_url = super::attachments::make_thumbnail_data_url(&bytes).unwrap_or_default();
+        let record = ArtifactRecord {
+            work_id: parent
+                .as_ref()
+                .map_or_else(|| id.clone(), |r| r.work_id.clone()),
+            parent_id: parent.as_ref().map(|r| r.id.clone()),
+            id: id.clone(),
+            conversation_id: conversation.to_owned(),
+            message_id: message.to_owned(),
+            title: artifact.name.clone(),
+            created_at: chrono::Utc::now().timestamp(),
+            source_tool: "mixer_generate_image".to_owned(),
+            delivered: true,
+            artifact: artifact.clone(),
+        };
+        staged
+            .files
+            .push(StagedFile::write(&root, destination, &bytes)?);
+        staged.records.push(StagedFile::write(
+            &root,
+            record_path(&root, &id)?,
+            &serde_json::to_vec(&record).map_err(|e| e.to_string())?,
+        )?);
+        staged.artifacts.push(artifact);
+    }
+    Ok(staged)
+}
+
 pub fn prepare_output<'a>(
     app: &AppHandle,
     conversation_id: &str,
@@ -820,13 +920,10 @@ fn import_conversation(
 
 /// Window metadata only: resolve dependencies without changing message ownership,
 /// delivery state, or the stored conversation. No original image bytes are read.
-pub(crate) fn history_reference_artifacts(
-    messages: &[ChatMessage],
-    range: std::ops::Range<usize>,
-) -> Vec<ChatToolArtifact> {
+pub(crate) fn missing_history_artifact_ids(messages: &[ChatMessage]) -> HashSet<String> {
     let mut needed = HashSet::new();
     let mut present = HashSet::new();
-    for message in &messages[range] {
+    for message in messages {
         let mut text = message.content.clone();
         for segment in &message.segments {
             if let Some(segment_text) = &segment.text {
@@ -864,21 +961,7 @@ pub(crate) fn history_reference_artifacts(
         );
     }
     needed.retain(|id| !present.contains(id));
-    if needed.is_empty() {
-        return Vec::new();
-    }
-    let mut selected = std::collections::BTreeMap::new();
-    for artifact in messages.iter().flat_map(|message| {
-        message
-            .artifacts
-            .iter()
-            .chain(message.tool_calls.iter().flat_map(|tool| &tool.artifacts))
-    }) {
-        if let Some(id) = artifact.id.as_ref().filter(|id| needed.contains(*id)) {
-            selected.insert(id, artifact);
-        }
-    }
-    selected.into_values().cloned().collect()
+    needed
 }
 
 fn referenced_ids(text: &str) -> HashSet<String> {
@@ -1440,6 +1523,35 @@ mod tests {
         assert!(!dir.path().join("files").exists());
         assert_eq!(fs::read_dir(dir.path().join("records")).unwrap().count(), 1);
         assert_eq!(fs::read(&file).unwrap(), b"workbook");
+    }
+
+    #[test]
+    fn image_publish_failure_rolls_back_files_and_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("files");
+        let records = dir.path().join("records");
+        fs::create_dir(&files).unwrap();
+        fs::create_dir(&records).unwrap();
+        let existing = records.join("art_existing.json");
+        fs::write(&existing, b"existing record").unwrap();
+        let stage = |target, bytes: &[u8]| StagedFile::write(dir.path(), target, bytes).unwrap();
+        let images = StagedGeneratedImages {
+            files: vec![
+                stage(files.join("one.png"), b"one"),
+                stage(files.join("two.png"), b"two"),
+            ],
+            records: vec![
+                stage(records.join("art_new.json"), b"new record"),
+                stage(existing.clone(), b"replacement"),
+            ],
+            artifacts: Vec::new(),
+        };
+
+        assert!(images.publish().is_err());
+        assert_eq!(fs::read_dir(files).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(records).unwrap().count(), 1);
+        assert_eq!(fs::read(existing).unwrap(), b"existing record");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

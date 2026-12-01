@@ -10,27 +10,12 @@ use crate::external_agents::slash::is_claude_init;
 use crate::external_agents::spawn::{parse_json_line, spawn_agent, write_probe_stdin};
 use crate::external_agents::types::{RuntimeBuildOptions, RuntimeContext, RuntimeModelOption};
 
-/// Built-in Claude Code model catalog, initially ported from desktop-cc-gui
-/// (`engine/status.rs::get_builtin_claude_models`), updated for Claude Code 2.1.293.
-///
-/// Claude CLI 没有 list-models RPC。cc-gui 的做法是：
-/// 1. 只暴露 4 个家族档位（Fable / Opus / Sonnet / Haiku），catalog id 钉死当前代
-/// 2. `~/.claude/settings.json` 的 `env.ANTHROPIC_DEFAULT_*` / 进程 env **改写**
-///    每档的 runtime model + 展示名（tier id 不变，所以四行不会因映射到同一模型而折叠）
-/// 3. **不起进程**探测模型列表
-///
-/// 保留家族档位结构；Kivio 额外在列表头保留 `default`（Auto / 不传
-/// `--model`），这是本应用胶囊语义，cc-gui 没有这一行。
-const CLAUDE_BUILTIN_TIERS: &[(&str, &str)] = &[
-    ("claude-fable-5-1", "Fable 5.1"),
-    ("claude-opus-5-5", "Opus 5.5"),
-    ("claude-sonnet-5-5", "Sonnet 5.5"),
-    ("claude-haiku-5-5", "Haiku 5.5"),
-];
+use crate::external_agents::providers::claude::CLAUDE_BUILTIN_TIERS;
 
 /// 上一代 catalog id。旧会话可能还存着它们；仍按家族走 settings/env 覆盖，
 /// 没有覆盖时原样透传（用户当初显式选的就是这一代）。
 const LEGACY_CLAUDE_TIERS: &[&str] = &[
+    "claude-fable-5-1",
     "claude-fable-5",
     "claude-opus-5",
     "claude-sonnet-5",
@@ -389,8 +374,6 @@ pub fn resolve_claude_cli_model(selected: &str) -> String {
         return selected.to_string();
     }
     // 只对 builtin catalog id 做家族映射；用户手填 / 旧会话里的自定义 id 原样透传。
-    // Existing conversations may still store the previous Fable tier. Preserve its
-    // provider override semantics even though the picker now offers Fable 5.1.
     let is_catalog = LEGACY_CLAUDE_TIERS.contains(&selected)
         || CLAUDE_BUILTIN_TIERS.iter().any(|(id, _)| *id == selected);
     if !is_catalog {
@@ -449,13 +432,11 @@ pub fn map_claude_config_to_catalog_id(raw: &str) -> Option<String> {
         return Some(raw.to_string());
     }
     // Bare aliases + concrete ids → current curated tier.
-    match claude_model_family_key(raw) {
-        Some("fable") => Some("claude-fable-5-1".to_string()),
-        Some("opus") => Some("claude-opus-5-5".to_string()),
-        Some("sonnet") => Some("claude-sonnet-5-5".to_string()),
-        Some("haiku") => Some("claude-haiku-5-5".to_string()),
-        _ => None,
-    }
+    let family = claude_model_family_key(raw)?;
+    CLAUDE_BUILTIN_TIERS
+        .iter()
+        .find(|(id, _)| claude_model_family_key(id) == Some(family))
+        .map(|(id, _)| (*id).to_string())
 }
 
 /// 胶囊「当前模型」：settings.json 顶层 `model`，否则 `ANTHROPIC_MODEL`，再否则
@@ -531,11 +512,7 @@ fn claude_config_dir() -> Option<PathBuf> {
 /// CLI 把「本轮实际生效的档位」导给 hook / Bash 用（zod 描述原文："Also exposed to hook
 /// commands and Bash as the CLAUDE_EFFORT env var"）。真正的输入覆盖是
 /// `CLAUDE_CODE_EFFORT_LEVEL`（`ait()` 只读它，且 `unset` / `auto` 视为「没配」）。
-/// 读错的后果不是「读不到」而是**读到别人的**：Kivio 若从 Claude Code 内启动，
-/// `CLAUDE_EFFORT` 会被继承进来（本机 `env | grep CLAUDE` 可见，且它不在
-/// `spawn::PARENT_SESSION_ENV_VARS` 的剥离清单里），胶囊显示的就是宿主那一轮的档位，
-/// 与用户的 claude 配置无关。
-
+/// Kivio 从 Claude Code 启动时，`CLAUDE_EFFORT` 表示宿主轮次的档位。
 ///
 /// 返回值必须落在 `defs/claude.rs` 的 `REASONING` 选项 id 集合内，否则前端选不中；
 /// 认不出的值一律 `None`（显示「自动」），不猜、不 panic。
@@ -651,15 +628,6 @@ mod tests {
         assert_eq!(
             context_window_from_claude_model_alias("opus[1M]"),
             Some(1_000_000)
-        );
-    }
-
-    #[test]
-    fn builtin_catalog_matches_supported_claude_tiers() {
-        assert_eq!(
-            &crate::external_agents::providers::claude::CLAUDE_AGENT_DEF.fallback_models[1..],
-            CLAUDE_BUILTIN_TIERS,
-            "fallback and configured model catalogs must stay aligned",
         );
     }
 
@@ -840,6 +808,10 @@ mod tests {
         assert_eq!(
             map_claude_config_to_catalog_id("claude-opus-4-8"),
             map_claude_config_to_catalog_id("opus")
+        );
+        assert_eq!(
+            map_claude_config_to_catalog_id("claude-fable-5-1").as_deref(),
+            Some("claude-fable-5-1")
         );
         assert_eq!(map_claude_config_to_catalog_id("my-gateway-x"), None);
         assert_eq!(map_claude_config_to_catalog_id("default"), None);

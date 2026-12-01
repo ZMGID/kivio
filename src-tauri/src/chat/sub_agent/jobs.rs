@@ -515,6 +515,12 @@ impl JobManager {
         self.lock().get(job_id).map(|job| job.snapshot.status)
     }
 
+    pub(crate) fn has_running_in_root(&self, root: &str) -> bool {
+        self.lock()
+            .values()
+            .any(|job| job.snapshot.root == root && job.snapshot.status == JobStatus::Running)
+    }
+
     /// Running jobs owned by `owner_id` in `root`, registration order.
     pub fn running(&self, root: &str, owner_id: &str) -> Vec<JobSnapshot> {
         self.select(root, owner_id, |job| {

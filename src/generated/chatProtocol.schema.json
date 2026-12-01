@@ -61,6 +61,12 @@
         "id": {
           "type": "string"
         },
+        "isSecret": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "options": {
           "items": {
             "$ref": "#/$defs/ChatAskUserOptionPayload"
@@ -501,6 +507,47 @@
     },
     "ChatConversationEventEnvelope": {
       "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "conversationId": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "protocolVersion": {
+              "const": 1,
+              "type": "integer"
+            },
+            "revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "scope": {
+              "const": "conversation",
+              "type": "string"
+            },
+            "turnModel": {
+              "$ref": "#/$defs/TurnModel"
+            },
+            "type": {
+              "const": "turn_model_updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "messageId",
+            "turnModel",
+            "protocolVersion",
+            "scope",
+            "conversationId",
+            "revision"
+          ],
+          "type": "object"
+        },
         {
           "additionalProperties": false,
           "properties": {
@@ -2140,6 +2187,59 @@
         },
         {
           "additionalProperties": false,
+          "properties": {
+            "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "baseRevision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "conversationId": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "protocolVersion": {
+              "const": 1,
+              "type": "integer"
+            },
+            "runId": {
+              "type": "string"
+            },
+            "scope": {
+              "const": "run",
+              "type": "string"
+            },
+            "seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "cli_connection_updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "protocolVersion",
+            "scope",
+            "conversationId",
+            "runId",
+            "messageId",
+            "seq",
+            "baseRevision"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Pi `clear_queue` 在取消时退回的立刻引导 / follow-up 原文，前端写回输入框。\n只在直播路径消费；快照回放忽略（避免打开旧对话时污染输入框）。",
           "properties": {
             "baseRevision": {
@@ -2373,6 +2473,14 @@
     "ChatRunRecoveryMetadata": {
       "additionalProperties": false,
       "properties": {
+        "activeArmCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "armIndex": {
           "format": "uint32",
           "minimum": 0,
@@ -2487,13 +2595,14 @@
             "auxiliary",
             "plain",
             "tool_loop",
-            "synthesis"
+            "synthesis",
+            "partial_answer"
           ],
           "type": "string"
         },
         {
           "const": "answer",
-          "description": "Explicit provider answer, including a partial answer.",
+          "description": "Final provider answer. Older records also used this for partial answers.",
           "type": "string"
         }
       ]
@@ -2785,6 +2894,63 @@
         "interrupted"
       ],
       "type": "string"
+    },
+    "TurnModel": {
+      "additionalProperties": false,
+      "description": "Model selection of an admitted single-model user turn, preserved across history windows.",
+      "properties": {
+        "current": {
+          "$ref": "#/$defs/TurnModelSelection"
+        },
+        "previous": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnModelSelection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "current"
+      ],
+      "type": "object"
+    },
+    "TurnModelSelection": {
+      "additionalProperties": false,
+      "properties": {
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "provider_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "provider_name"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

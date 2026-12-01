@@ -21,7 +21,6 @@ interface ProvidersTabProps {
   lang: Lang
   /** 外壳当前选中的供应商；新增后外壳会把它指向新建的那一条。 */
   selectedProvider: ModelProvider | undefined
-  revealedKeys: Set<string>
   gzipInfoOpen: Set<string>
   onSelectProvider: (id: string) => void
   onReorderProviders: (fromId: string, toId: string) => void
@@ -31,8 +30,8 @@ interface ProvidersTabProps {
   onSetProviderIcon: (id: string, dataUrl: string) => void
   onRequestDeleteProvider: (id: string) => void
   onToggleGzipInfo: (id: string) => void
-  onToggleKeyReveal: (keyId: string) => void
   onOpenModelPicker: (id: string) => void
+  onFetchModels: (id: string) => Promise<boolean>
   onOpenModelTest: (id: string) => void
   onOpenModelDrawer: (target: { providerId: string; model: string }) => void
   onRemoveEnabledModel: (providerId: string, model: string) => void
@@ -53,7 +52,6 @@ export function ProvidersTab({
   t,
   lang,
   selectedProvider,
-  revealedKeys,
   gzipInfoOpen,
   onSelectProvider,
   onReorderProviders,
@@ -63,9 +61,9 @@ export function ProvidersTab({
   onSetProviderIcon,
   onRequestDeleteProvider,
   onToggleGzipInfo,
-  onToggleKeyReveal,
   onOpenModelPicker,
   onOpenModelTest,
+  onFetchModels,
   onOpenModelDrawer,
   onRemoveEnabledModel,
 }: ProvidersTabProps) {
@@ -125,14 +123,14 @@ export function ProvidersTab({
   const presetMatches = useMemo(() => {
     const q = presetQuery.trim().toLowerCase()
     const list = q
-      ? PROVIDER_PRESETS.filter((preset) => matchesQuery(q, preset.name, preset.baseUrl))
+      ? PROVIDER_PRESETS.filter((preset) => matchesQuery(q, preset.label?.[lang] ?? preset.name, preset.baseUrl))
       : PROVIDER_PRESETS
     const rest = list.filter((preset) => !preset.sponsored)
     if (presetSortAz) {
       rest.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
     }
     return [...list.filter((preset) => preset.sponsored), ...rest]
-  }, [presetQuery, presetSortAz])
+  }, [lang, presetQuery, presetSortAz])
 
   if (opened) {
     const enabled = isProviderEnabled(opened)
@@ -175,10 +173,11 @@ export function ProvidersTab({
               <span className={`kv-tag ${enabled && configured ? 'ok' : enabled ? 'warn' : ''}`}>
                 {!enabled
                   ? (zh ? '已停用' : 'Disabled')
-                  : configured ? t.connectionOk : t.permissionMissing}
+                  : configured ? t.connectionOk : opened.request.oauth ? t.permissionMissing : (zh ? '密钥已停用' : 'Keys disabled')}
               </span>
               <Button
                 size="sm"
+                disabled={!configured}
                 onClick={() => onOpenModelTest(opened.id)}
                 data-tauri-drag-region="false"
               >
@@ -239,15 +238,15 @@ export function ProvidersTab({
         )}
         <ProviderDetail
           provider={opened}
+          settings={settings}
+          onFetchModels={onFetchModels}
           t={t}
           lang={lang}
-          revealedKeys={revealedKeys}
           gzipInfoOpen={gzipInfoOpen}
           requestPageOpen={requestPageOpen}
           onRequestPageOpenChange={setRequestPageOpen}
           onUpdateProvider={onUpdateProvider}
           onToggleGzipInfo={onToggleGzipInfo}
-          onToggleKeyReveal={onToggleKeyReveal}
           onOpenModelPicker={onOpenModelPicker}
           onOpenModelDrawer={onOpenModelDrawer}
           onRemoveEnabledModel={onRemoveEnabledModel}
@@ -382,7 +381,7 @@ export function ProvidersTab({
                   data-tauri-drag-region="false"
                 >
                   <ProviderIcon name={preset.name} baseUrl={preset.baseUrl} size={18} />
-                  <span className="kv-provider-preset-tile-name">{preset.name}</span>
+                  <span className="kv-provider-preset-tile-name">{preset.label?.[lang] ?? preset.name}</span>
                   {preset.sponsored ? (
                     <Heart
                       size={12}

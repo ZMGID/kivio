@@ -195,9 +195,7 @@ pub(super) async fn analyze_chat_images_with_auxiliary_model(
         .get_provider(&auxiliary_model.provider_id)
         .ok_or_else(|| "Vision auxiliary provider not found".to_string())?
         .clone();
-    if !provider.authentication_ready() {
-        return Err(format_chat_login_required_error(&provider.name));
-    }
+    provider.require_authentication(|| format_chat_login_required_error(&provider.name))?;
     if auxiliary_model.model.trim().is_empty() {
         return Err(chat_missing_model_error());
     }
@@ -833,6 +831,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         }
     }
 

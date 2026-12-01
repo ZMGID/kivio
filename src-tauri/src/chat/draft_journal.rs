@@ -323,6 +323,7 @@ mod tests {
 
     fn draft(id: &str, content: &str) -> ChatMessage {
         ChatMessage {
+            turn_model: None,
             irc_message: None,
             id: id.to_string(),
             role: "assistant".to_string(),
@@ -342,6 +343,7 @@ mod tests {
             anchor_usage: None,
             cache_pair_input: None,
             cache_pair_read: None,
+            run_duration_ms: None,
             group_id: None,
             provider_id: None,
             model: None,

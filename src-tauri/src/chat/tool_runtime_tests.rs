@@ -113,9 +113,14 @@ impl ExecuteTestHost {
     struct ExecuteTestExecutor {
         calls: AtomicUsize,
         structured_content: Option<Value>,
+        workspace: Option<crate::native_tools::NativeToolWorkspace>,
     }
 
     impl ToolExecutor for ExecuteTestExecutor {
+        fn read_workspace<'a>(&'a self, _: &'a ToolExecutionContext<'a>) -> AgentHostFuture<'a, Option<crate::native_tools::NativeToolWorkspace>> {
+            Box::pin(async move { self.workspace.clone() })
+        }
+
         fn call<'a>(
             &'a self, _progress: &'a ToolProgress,
             _ctx: &'a ToolExecutionContext<'a>,
@@ -525,6 +530,7 @@ impl ExecuteTestHost {
         });
         let executor = Arc::new(ExecuteTestExecutor::default());
         let mut settings = Settings::default();
+        settings.chat_tools.approval_policy = "always_confirm".into();
         let tool = sensitive_test_tool();
         let call = || {
             test_pending_call(
@@ -639,8 +645,8 @@ impl ExecuteTestHost {
     async fn successful_tool_records_trace_and_structured_content() {
         let host = Arc::new(ExecuteTestHost::default());
         let executor = Arc::new(ExecuteTestExecutor {
-            calls: AtomicUsize::new(0),
             structured_content: Some(serde_json::json!({ "answer": 42 })),
+            ..Default::default()
         });
         let settings = Settings::default();
         let mut tool = sensitive_test_tool();
@@ -672,6 +678,58 @@ impl ExecuteTestHost {
         // JSON（record/前端仍持有完整 structured_content）。MCP 契约见下一个测试。
         assert!(!content.contains("structuredContent"));
         assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn native_reads_only_skip_consent_inside_the_working_directory() {
+        use crate::mcp::types::{native_read_file_tool, native_search_files_tool, native_glob_files_tool};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("ok.txt"), "inside").unwrap();
+        std::fs::write(temp.path().join("outside.txt"), "outside").unwrap();
+        let executor = Arc::new(ExecuteTestExecutor {
+            workspace: Some(crate::native_tools::NativeToolWorkspace::conversation(root)),
+            ..Default::default()
+        });
+        let mut settings = Settings::default();
+        settings.chat_tools.approval_policy = "readonly_auto_sensitive_confirm".into();
+        for parallel_arm in [false, true] {
+            let host = Arc::new(ExecuteTestHost { parallel_arm, deny_consent: true, ..Default::default() });
+            for (tool, args, allowed) in [
+                (native_read_file_tool(), serde_json::json!({"path":"ok.txt"}), true),
+                (native_read_file_tool(), serde_json::json!({"path":"tool://"}), true),
+                (native_read_file_tool(), serde_json::json!({"path":"."}), true),
+                (native_search_files_tool(), serde_json::json!({"path":"ok.txt","query":"inside"}), true),
+                (native_search_files_tool(), serde_json::json!({"query":"inside"}), false),
+                (native_glob_files_tool(), serde_json::json!({"pattern":"*.txt"}), false),
+                (native_read_file_tool(), serde_json::json!({"path":"../outside.txt"}), false),
+                (native_read_file_tool(), serde_json::json!({"paths":["ok.txt","../outside.txt"]}), false),
+                (native_search_files_tool(), serde_json::json!({"path":"..","query":"outside"}), false),
+            ] {
+                let (record, _, _) = execute_tool_call(&host, &executor, &settings, &test_execution_context(),
+                    &tool, test_pending_call("r", &tool.name, args)).await;
+                assert_eq!(matches!(record.status, ToolCallStatus::Success), allowed, "{}", tool.name);
+            }
+            assert_eq!(host.consents.load(Ordering::SeqCst), if parallel_arm { 0 } else { 5 });
+            assert_eq!(host.approvals.load(Ordering::SeqCst), 0);
+        }
+        let host = Arc::new(ExecuteTestHost { deny_approval: true, ..Default::default() });
+        settings.chat_tools.approval_policy = "always_confirm".into();
+        let (record, _, _) = execute_tool_call(&host, &executor, &settings, &test_execution_context(),
+            &native_read_file_tool(), test_pending_call("r","read",serde_json::json!({"path":"ok.txt"}))).await;
+        assert!(matches!(record.status, ToolCallStatus::Skipped));
+        assert_eq!(host.approvals.load(Ordering::SeqCst), 1);
+        settings.chat_tools.approval_policy = "readonly_auto_sensitive_confirm".into();
+        let mut host = host_with_hook(temp.path(), "PreToolUse", serde_json::json!({
+            "hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"review"}
+        }));
+        host.deny_approval = true;
+        let host = Arc::new(host);
+        let (record, _, _) = execute_tool_call(&host, &executor, &settings, &test_execution_context(),
+            &native_read_file_tool(), test_pending_call("r","read",serde_json::json!({"path":"ok.txt"}))).await;
+        assert!(matches!(record.status, ToolCallStatus::Skipped));
+        assert_eq!(host.approvals.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -776,8 +834,8 @@ impl ExecuteTestHost {
     async fn mcp_tool_content_still_carries_structured_content() {
         let host = Arc::new(ExecuteTestHost::default());
         let executor = Arc::new(ExecuteTestExecutor {
-            calls: AtomicUsize::new(0),
             structured_content: Some(serde_json::json!({ "answer": 42 })),
+            ..Default::default()
         });
         let settings = Settings::default();
         let mut tool = sensitive_test_tool();
@@ -876,20 +934,6 @@ impl ExecuteTestHost {
         assert_eq!(
             effective_tool_timeout_ms(&settings, &tool, &arguments),
             crate::chat::image_generation::IMAGE_GENERATION_TIMEOUT_MS
-        );
-    }
-
-    #[test]
-    fn voice_orchestration_wait_owns_its_timeout() {
-        let mut tool = crate::mcp::types::native_save_assistant_tool();
-        tool.name = "kivio_send_message".into();
-        assert_eq!(
-            effective_tool_timeout_ms(
-                &Settings::default(),
-                &tool,
-                &serde_json::json!({"wait": true})
-            ),
-            NO_OUTER_TOOL_TIMEOUT
         );
     }
 
@@ -1047,7 +1091,7 @@ impl ExecuteTestHost {
                         tool,
                         &serde_json::json!({"action":"delete"})
                     ),
-                    policy == "always_confirm" || (tool.name == "automation" && policy != "auto")
+                    tool.name == "automation" && policy != "auto"
                 );
                 assert!(!tool.parallel_safe());
                 assert!(!tool.is_read_only_tool());

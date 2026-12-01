@@ -270,7 +270,7 @@ async fn refresh_with_urls(dir: &Path, force: bool, urls: &[&str]) -> Result<i64
         return Ok(fetched);
     }
     attempts.insert(dir.to_path_buf(), std::time::Instant::now());
-    let client = reqwest::Client::builder()
+    let client = crate::network_proxy::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
@@ -318,7 +318,12 @@ pub(super) fn reprice(
     providers: &[ModelProvider],
     only_missing: bool,
 ) -> Result<(), String> {
-    let tx = db.transaction().map_err(|e| e.to_string())?;
+    // Read-then-write: take the write lock up front so busy_timeout applies. A deferred
+    // transaction fails immediately with "database is locked" when another writer commits
+    // between the read snapshot and the first UPDATE (WAL cannot upgrade a stale snapshot).
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("usage database: {e}"))?;
     let rows = tx
         .prepare("SELECT * FROM records WHERE cost_source NOT IN ('user_override','cli_reported') AND (?1=0 OR cost_usd IS NULL)")
         .map_err(|e| e.to_string())?
@@ -327,8 +332,8 @@ pub(super) fn reprice(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| e.to_string())?;
     for mut r in rows {
-        r.cost_usd = None;
-        r.cost_source = "unavailable".into();
+        let previous_cost = r.cost_usd.take();
+        let previous_source = std::mem::replace(&mut r.cost_source, "unavailable".into());
         if let Some(provider) = providers
             .iter()
             .find(|provider| provider.id == r.provider_id)
@@ -350,11 +355,13 @@ pub(super) fn reprice(
             r.cost_usd = Some(cost);
             r.cost_source = "litellm".into();
         }
-        tx.execute(
-            "UPDATE records SET cost_usd=?1,cost_source=?2 WHERE id=?3",
-            rusqlite::params![r.cost_usd, r.cost_source, r.id],
-        )
-        .map_err(|e| e.to_string())?;
+        if r.cost_usd != previous_cost || r.cost_source != previous_source {
+            tx.execute(
+                "UPDATE records SET cost_usd=?1,cost_source=?2 WHERE id=?3",
+                rusqlite::params![r.cost_usd, r.cost_source, r.id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -363,8 +370,32 @@ pub(super) fn reprice(
 mod tests {
     use super::*;
 
+    // The price table is shared by all model calls in one application process.
+    fn run_with_own_price_cache() -> bool {
+        let thread = std::thread::current();
+        let test = thread.name().expect("named pricing test");
+        if std::env::var("KIVIO_PRICING_TEST").as_deref() == Ok(test) {
+            return false;
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("KIVIO_PRICING_TEST", test)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        true
+    }
+
     #[test]
     fn stale_disk_load_does_not_replace_newer_prices() {
+        if run_with_own_price_cache() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let old = serde_json::json!({"stale-test":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002}});
         let new = serde_json::json!({"stale-test":{"input_cost_per_token":0.000004,"output_cost_per_token":0.000008}});
@@ -416,6 +447,9 @@ mod tests {
 
     #[test]
     fn reference_models_and_provider_prices_match_live_calls_and_history() {
+        if run_with_own_price_cache() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let mut db = store::open(temp.path()).unwrap();
         let document = serde_json::json!({"reference-model":{
@@ -536,6 +570,9 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_falls_back_from_invalid_prices_and_keeps_cache_during_failure_backoff() {
+        if run_with_own_price_cache() {
+            return;
+        }
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -626,6 +663,9 @@ mod tests {
 
     #[test]
     fn cached_prices_reprice_history_without_overwriting_reported_or_custom_costs() {
+        if run_with_own_price_cache() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let mut db = store::open(temp.path()).unwrap();
         let row:UsageRecord=serde_json::from_value(serde_json::json!({"id":"auto","createdAt":1,"completedAt":1,"durationMs":0,"source":"chat","operation":"chat_tools_planning","providerId":"p","providerName":"p","model":"deepseek-v4.1-flash","apiFormat":"openai_chat","status":"success","usageSource":"provider_reported","inputTokens":1000,"outputTokens":100,"costSource":"unavailable"})).unwrap();

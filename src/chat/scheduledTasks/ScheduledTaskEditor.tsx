@@ -1,16 +1,16 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { ArrowUpRight, CalendarClock, Check, History, MessageSquare, Plus, Search, Trash2 } from 'lucide-react'
+import { ArrowUpRight, CalendarClock, Check, History, Info, MessageSquare, Plus, Trash2 } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type { ScheduleRule as ScheduledTaskSchedule, ScheduledTask, ScheduledTaskRun, ScheduledTaskTarget } from '../../api/scheduledTaskContracts'
 import { Button } from '../../components/Button'
 import { confirmDialog } from '../../components/dialogQueue'
 import { useLang, useT } from '../../components/i18n'
-import { FieldBlock, Input, Select, TextArea, Toggle } from '../../settings/public/controls'
+import { Input, SearchInput, Select, TextArea, Toggle } from '../../settings/public/controls'
 import { chatApi } from '../api'
-import { ModelSelector } from '../ModelSelector'
+import { ScheduledRuntimeFields } from './ScheduledRuntimeFields'
 import type { ChatProject, ConversationListItem, ConversationSearchHit } from '../types'
 import { ScheduleDialog } from './ScheduleDialog'
-import { clockTime, formatScheduleTime, friendlyScheduleTime, weekdayLabels } from './scheduleSummary'
+import { clockTime, formatScheduleTime, friendlyScheduleTime, scheduledConversationCli, scheduleTimezone, weekdayLabels } from './scheduleSummary'
 
 function defaultSchedule(kind: ScheduledTaskSchedule['kind']): ScheduledTaskSchedule {
   switch (kind) {
@@ -21,6 +21,7 @@ function defaultSchedule(kind: ScheduledTaskSchedule['kind']): ScheduledTaskSche
     case 'monthly': return { kind, days: [1], hour: 9, minute: 0 }
     case 'yearly': return { kind, month: 1, day: 1, hour: 9, minute: 0 }
     case 'cron': return { kind, expr: '0 9 * * 1-5' }
+    case 'webhook': return { kind }
   }
 }
 
@@ -30,7 +31,7 @@ function localDateTime(at: number): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}T${clockTime(date.getHours(), date.getMinutes())}`
 }
 
-type ConversationChoice = Pick<ConversationListItem, 'id' | 'title' | 'project_id' | 'projectId' | 'folder' | 'updated_at'>
+type ConversationChoice = Pick<ConversationListItem, 'id' | 'title' | 'project_id' | 'projectId' | 'folder' | 'updated_at' | 'agent_runtime' | 'agentRuntime'>
 
 export type RegisterTaskLeaveGuard = (guard: (() => Promise<boolean>) | null) => void
 
@@ -61,9 +62,9 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
     queued: t.chatSchedulesQueued, running: t.chatSchedulesRunning, succeeded: t.chatSchedulesSucceeded,
     failed: t.chatSchedulesFailed, skipped: t.chatSchedulesSkipped, interrupted: t.chatSchedulesInterrupted,
   }
-  const statusDot: Record<ScheduledTaskRun['status'], string> = {
-    queued: 'bg-amber-500', running: 'bg-blue-500', succeeded: 'bg-emerald-500',
-    failed: 'bg-red-500', skipped: 'bg-neutral-400', interrupted: 'bg-neutral-400',
+  const pillTone: Record<ScheduledTaskRun['status'], string> = {
+    queued: 'is-queued', running: 'is-running', succeeded: 'is-succeeded',
+    failed: 'is-failed', skipped: 'is-muted', interrupted: 'is-muted',
   }
   const remove = async (run: ScheduledTaskRun) => {
     if (!await confirmDialog({ message: t.chatSchedulesRunDeleteConfirm, confirmLabel: t.dialogDelete, danger: true })) return
@@ -74,30 +75,72 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
     } catch (err) { setError(String(err)) }
     finally { setDeleting(null) }
   }
-  return <div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto px-5 py-4">
-    {error && <p role="alert" className="mb-3 text-sm text-[var(--danger)]">{error}</p>}
-    {!runs ? <p className="text-sm text-[var(--color-muted-foreground)]">{t.chatSchedulesLoading}</p>
-      : runs.length === 0 ? <div className="py-12 text-center text-[var(--color-muted-foreground)]"><History className="mx-auto mb-3" size={24} /><p>{t.chatSchedulesHistoryEmpty}</p></div>
-      : <><div className="flex flex-col gap-2">{runs.slice(currentPage * 8, (currentPage + 1) * 8).map(run => {
-        const duration = run.startedAt !== null && run.finishedAt !== null ? Math.max(0, run.finishedAt - run.startedAt) : null
-        return <article key={run.id} className="rounded-lg border border-[var(--color-border)] p-3">
-          <div className="flex items-center justify-between gap-3"><span className="flex items-center gap-2 text-sm font-medium"><span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${statusDot[run.status]}`} />{labels[run.status]}</span>
-            <span className="text-xs text-[var(--color-muted-foreground)]">{run.trigger === 'manual' ? t.chatSchedulesTriggerManual : t.chatSchedulesTriggerSchedule}</span></div>
-          <p className="mt-2 text-xs tabular-nums text-[var(--color-muted-foreground)]" title={`${t.chatSchedulesScheduledAt}: ${formatScheduleTime(run.scheduledAt, lang)}`}>
-            {formatScheduleTime(run.startedAt ?? run.createdAt, lang)}{duration !== null && <> · {duration}{t.chatSchedulesSeconds}</>}</p>
-          {run.error && <p className="mt-2 break-words text-xs text-[var(--danger)]">{run.error}</p>}
-          <div className="mt-2 flex items-center justify-between gap-2">
-            {run.conversationId ? <Button size="sm" variant="ghost" onClick={() => onOpenConversation(run.conversationId!)}>{t.chatSchedulesOpenConversation}<ArrowUpRight size={13} /></Button> : <span />}
-            {run.status !== 'queued' && run.status !== 'running' && <Button size="sm" variant="ghost" disabled={deleting !== null} onClick={() => { void remove(run) }} aria-label={`${t.dialogDelete} · ${formatScheduleTime(run.createdAt, lang)}`}><Trash2 size={13} />{t.dialogDelete}</Button>}
+  return <div className="kv-task-dialog-body custom-scrollbar">
+    {error && <p role="alert" className="mb-3 text-xs text-[var(--danger)]">{error}</p>}
+    {!runs ? <p className="text-sm text-[var(--text-muted)]">{t.chatSchedulesLoading}</p>
+      : runs.length === 0 ? (
+        <div className="kv-task-history-empty">
+          <span className="kv-tasks-empty-icon" aria-hidden="true"><History size={20} strokeWidth={1.6} /></span>
+          <p className="m-0">{t.chatSchedulesHistoryEmpty}</p>
+        </div>
+      ) : (
+        <>
+          <div className="kv-task-history-list">
+            {runs.slice(currentPage * 8, (currentPage + 1) * 8).map(run => {
+              const duration = run.startedAt !== null && run.finishedAt !== null ? Math.max(0, run.finishedAt - run.startedAt) : null
+              return (
+                <article key={run.id} className="kv-task-history-card">
+                  <div className="kv-task-history-head">
+                    <div className="flex items-center gap-2">
+                      <span className={`kv-task-pill ${pillTone[run.status]}`}>
+                        <span className="kv-task-pill-dot" aria-hidden="true" />
+                        {labels[run.status]}
+                      </span>
+                      <span className="kv-task-pill is-muted">
+                        {run.trigger === 'webhook' ? 'Webhook' : run.trigger === 'manual' ? t.chatSchedulesTriggerManual : t.chatSchedulesTriggerSchedule}
+                      </span>
+                    </div>
+                    <span className="text-xs tabular-nums text-[var(--text-muted)]" title={`${t.chatSchedulesScheduledAt}: ${formatScheduleTime(run.scheduledAt, lang)}`}>
+                      {formatScheduleTime(run.startedAt ?? run.createdAt, lang)}
+                      {duration !== null && <> · {duration}{t.chatSchedulesSeconds}</>}
+                    </span>
+                  </div>
+                  {run.error && <p className="kv-task-history-error">{run.error}</p>}
+                  <div className="kv-task-history-foot">
+                    {run.conversationId ? (
+                      <Button size="sm" variant="ghost" onClick={() => onOpenConversation(run.conversationId!)}>
+                        {t.chatSchedulesOpenConversation}
+                        <ArrowUpRight size={13} />
+                      </Button>
+                    ) : <span />}
+                    {run.status !== 'queued' && run.status !== 'running' && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={deleting !== null}
+                        onClick={() => { void remove(run) }}
+                        aria-label={`${t.dialogDelete} · ${formatScheduleTime(run.createdAt, lang)}`}
+                      >
+                        <Trash2 size={13} />
+                        {t.dialogDelete}
+                      </Button>
+                    )}
+                  </div>
+                </article>
+              )
+            })}
           </div>
-        </article>
-      })}</div>
-        {pages > 1 && <nav className="mt-4 flex items-center justify-between gap-2" aria-label={t.chatSchedulesHistory}>
-          <Button size="sm" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>{t.chatSchedulesPreviousPage}</Button>
-          <span className="text-xs text-[var(--color-muted-foreground)]">{t.chatSchedulesPage.replace('{page}', String(currentPage + 1)).replace('{pages}', String(pages))}</span>
-          <Button size="sm" disabled={currentPage + 1 >= pages} onClick={() => setPage(currentPage + 1)}>{t.chatSchedulesNextPage}</Button>
-        </nav>}
-      </>}
+          {pages > 1 && (
+            <nav className="mt-4 flex items-center justify-between gap-2" aria-label={t.chatSchedulesHistory}>
+              <Button size="sm" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>{t.chatSchedulesPreviousPage}</Button>
+              <span className="text-xs tabular-nums text-[var(--text-muted)]">
+                {t.chatSchedulesPage.replace('{page}', String(currentPage + 1)).replace('{pages}', String(pages))}
+              </span>
+              <Button size="sm" disabled={currentPage + 1 >= pages} onClick={() => setPage(currentPage + 1)}>{t.chatSchedulesNextPage}</Button>
+            </nav>
+          )}
+        </>
+      )}
   </div>
 }
 
@@ -168,8 +211,6 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     setSchedule(next)
     if (next.kind === 'interval') setIntervalUnit(next.minutes >= 60 && next.minutes % 60 === 0 ? 'hours' : 'minutes')
   }
-  const offset = -new Date().getTimezoneOffset()
-  const timezone = `GMT${offset < 0 ? '-' : '+'}${Math.floor(Math.abs(offset) / 60)}${Math.abs(offset) % 60 ? `:${String(Math.abs(offset) % 60).padStart(2, '0')}` : ''}`
   const conversationId = existingTarget.conversationId
   const showConversationSearch = targetKind === 'conversation' && (!conversationId || choosingConversation)
 
@@ -183,9 +224,11 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
   useEffect(() => {
     if (!conversationId) return
     let cancelled = false
-    void chatApi.getConversation(conversationId)
-      .then(conversation => { if (!cancelled) setSelectedConversation(conversation) })
-      .catch(() => { if (!cancelled) setSelectedConversation({ id: conversationId, title: t.chatSchedulesDeletedConversation, updated_at: 0 }) })
+    void chatApi.getConversationSummaries([conversationId])
+      .then(([conversation]) => {
+        if (!cancelled) setSelectedConversation(conversation ?? { id: conversationId, title: t.chatSchedulesDeletedConversation, updated_at: 0 })
+      })
+      .catch(err => { if (!cancelled) setError(String(err)) })
     return () => { cancelled = true }
   }, [conversationId, t.chatSchedulesDeletedConversation])
 
@@ -244,166 +287,447 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     { kind: 'weekly', label: t.chatSchedulesWeekly }, { kind: 'monthly', label: t.chatSchedulesMonthly },
     { kind: 'yearly', label: t.chatSchedulesYearly }, { kind: 'interval', label: t.chatSchedulesInterval },
     { kind: 'cron', label: t.chatSchedulesCron },
+    ...(schedule.kind === 'webhook' ? [{ kind: 'webhook' as const, label: 'Webhook' }] : []),
   ]
   const conversationLocation = (conversation: ConversationChoice) => {
     const projectId = conversation.project_id ?? conversation.projectId
-    return projects.find(project => project.id === projectId)?.name ?? conversation.folder ?? t.chatSchedulesNoProject
+    const location = projects.find(project => project.id === projectId)?.name ?? conversation.folder ?? t.chatSchedulesNoProject
+    return [location, scheduledConversationCli(conversation)].filter(Boolean).join(' · ')
   }
   const selected = selectedConversation?.id === conversationId ? selectedConversation : null
   const searchReady = results?.query === query
 
-  return <ScheduleDialog title={task ? t.chatSchedulesEdit : t.chatSchedulesNew} onClose={() => { void requestClose() }} width={640}>
-    {task && <div className="kv-seg mx-5 mb-2 mt-3 w-fit shrink-0" role="tablist" aria-label={t.chatSchedulesEdit}>
-      {(['settings', 'history'] as const).map(value => <button key={value} type="button" role="tab" id={`${fieldId}-${value}`} aria-selected={tab === value} aria-controls={`${fieldId}-panel`} className={tab === value ? 'active' : ''} disabled={saving} onClick={() => setTab(value)}>
-        {value === 'settings' ? t.chatSchedulesSettings : t.chatSchedulesHistory}
-      </button>)}
-    </div>}
-    {tab === 'history' && task ? <div id={`${fieldId}-panel`} role="tabpanel" aria-labelledby={`${fieldId}-history`} className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <TaskHistory taskId={task.id} onOpenConversation={id => { void openConversation(id) }} />
-    </div> : <form id={`${fieldId}-panel`} role={task ? 'tabpanel' : undefined} aria-labelledby={task ? `${fieldId}-settings` : undefined} className="flex min-h-0 flex-1 flex-col overflow-hidden" onSubmit={event => { event.preventDefault(); void save() }}>
-      <div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto px-5 py-3">
-        <fieldset disabled={saving} className="m-0 min-w-0 border-0 p-0">
-        <FieldBlock label={t.chatSchedulesName} htmlFor={`${fieldId}-name`}><Input id={`${fieldId}-name`} autoFocus value={name} onChange={setName} aria-invalid={Boolean(nameError)} aria-describedby={nameError ? `${fieldId}-name-error` : undefined} />
-          {nameError && <p id={`${fieldId}-name-error`} className="mt-2 text-xs text-[var(--danger)]" role="alert">{nameError}</p>}
-        </FieldBlock>
-        <FieldBlock label={t.chatSchedulesPrompt} htmlFor={`${fieldId}-prompt`}><TextArea id={`${fieldId}-prompt`} value={prompt} onChange={setPrompt} rows={5} placeholder={t.chatSchedulesPrompt}
-          aria-invalid={Boolean(promptError)} aria-describedby={promptError ? `${fieldId}-prompt-error` : undefined}
-          onKeyDown={event => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void save() } }} />
-          {promptError && <p id={`${fieldId}-prompt-error`} className="mt-2 text-xs text-[var(--danger)]" role="alert">{promptError}</p>}
-        </FieldBlock>
-        <FieldBlock label={t.chatSchedulesSchedule}>
-          <div className="kv-seg flex-wrap" role="group" aria-label={t.chatSchedulesSchedule}>
-            {scheduleKinds.map(({ kind, label }) => <button key={kind} type="button" aria-pressed={schedule.kind === kind}
-              onClick={() => switchSchedule(kind)}
-              className={schedule.kind === kind ? 'active' : ''}>{label}</button>)}
-          </div>
-          {schedule.kind === 'once' && <FieldBlock label={t.chatSchedulesDateTime}>
-            <Input type="datetime-local" value={localDateTime(schedule.at)} aria-label={t.chatSchedulesDateTime}
-              onChange={value => setSchedule({ ...schedule, at: value ? Math.floor(new Date(value).getTime() / 1000) : 0 })} />
-          </FieldBlock>}
-          {schedule.kind === 'interval' && <FieldBlock label={t.chatSchedulesInterval}>
-            <div className="grid grid-cols-2 gap-3">
-              <Input type="number" min={intervalUnit === 'hours' ? 1 / 60 : 1} max={intervalUnit === 'hours' ? 8760 : 525600} step={intervalUnit === 'hours' ? 'any' : 1}
-                value={String(intervalUnit === 'hours' ? schedule.minutes / 60 : schedule.minutes)}
-                aria-label={intervalUnit === 'hours' ? t.chatSchedulesHours : t.chatSchedulesMinutes}
-                onChange={value => setSchedule({ ...schedule, minutes: Number(value) * (intervalUnit === 'hours' ? 60 : 1) })} />
-              <Select value={intervalUnit} onChange={setIntervalUnit} ariaLabel={t.chatSchedulesInterval}
-                options={[{ value: 'minutes', label: t.chatSchedulesMinutes }, { value: 'hours', label: t.chatSchedulesHours }]} />
-            </div>
-          </FieldBlock>}
-          {(schedule.kind === 'daily' || schedule.kind === 'weekly' || schedule.kind === 'monthly' || schedule.kind === 'yearly') && <FieldBlock label={t.chatSchedulesTime}>
-            <div className="max-w-[180px]"><Input type="time" value={clockTime(schedule.hour, schedule.minute)} aria-label={t.chatSchedulesTime}
-              onChange={value => { const [hour, minute] = value.split(':').map(Number); setSchedule({ ...schedule, hour, minute }) }} /></div>
-          </FieldBlock>}
-          {schedule.kind === 'weekly' && <FieldBlock label={t.chatSchedulesWeekdays}>
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label={t.chatSchedulesWeekdays}>
-              {[1, 2, 3, 4, 5, 6, 0].map(day => <button key={day} type="button" aria-label={weekdayNames[day]} aria-pressed={schedule.weekdays.includes(day)}
-                onClick={() => setSchedule({ ...schedule, weekdays: schedule.weekdays.includes(day)
-                  ? schedule.weekdays.filter(value => value !== day) : [...schedule.weekdays, day] })}
-                className={`rounded-full border px-3 py-1.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-[var(--color-ring)] ${schedule.weekdays.includes(day)
-                  ? 'border-[var(--color-primary)] bg-[var(--color-primary)] text-[var(--color-primary-foreground)]'
-                  : 'border-[var(--color-border)] text-[var(--color-muted-foreground)] hover:bg-[var(--color-muted)]'}`}>{lang === 'zh' ? weekdayNames[day].replace('周', '') : weekdayNames[day].slice(0, 3)}</button>)}
-            </div>
-          </FieldBlock>}
-          {schedule.kind === 'monthly' && <FieldBlock label={t.chatSchedulesMonthDays}>
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label={t.chatSchedulesMonthDays}>
-              {Array.from({ length: 31 }, (_, index) => index + 1).map(day => <Button key={day} size="sm" variant={schedule.days.includes(day) ? 'primary' : 'default'} aria-pressed={schedule.days.includes(day)}
-                onClick={() => setSchedule({ ...schedule, days: schedule.days.includes(day) ? schedule.days.filter(value => value !== day) : [...schedule.days, day] })}>{day}</Button>)}
-            </div>
-          </FieldBlock>}
-          {schedule.kind === 'yearly' && <div className="grid grid-cols-2 gap-3">
-            <FieldBlock label={t.chatSchedulesMonth}><Select value={String(schedule.month)} ariaLabel={t.chatSchedulesMonth} onChange={value => setSchedule({ ...schedule, month: Number(value) })}
-              options={Array.from({ length: 12 }, (_, index) => ({ value: String(index + 1), label: t.chatSchedulesMonthOption.replace('{month}', String(index + 1)) }))} /></FieldBlock>
-            <FieldBlock label={t.chatSchedulesDay}><Select value={String(schedule.day)} ariaLabel={t.chatSchedulesDay} onChange={value => setSchedule({ ...schedule, day: Number(value) })}
-              options={Array.from({ length: 31 }, (_, index) => ({ value: String(index + 1), label: t.chatSchedulesDayOption.replace('{day}', String(index + 1)) }))} /></FieldBlock>
-          </div>}
-          {schedule.kind === 'cron' && <FieldBlock label={t.chatSchedulesCron}>
-            <Input mono value={schedule.expr} onChange={expr => setSchedule({ ...schedule, expr })} aria-label={t.chatSchedulesCron} />
-            <p className="mt-2 font-mono text-xs text-[var(--color-muted-foreground)]">{t.chatSchedulesCronHint}</p>
-          </FieldBlock>}
-          {schedule.kind !== 'interval' && <p className="mt-2 text-xs text-[var(--color-muted-foreground)]">{t.chatSchedulesLocalTimezone} {timezone}</p>}
-          <div className="mt-2 flex items-start gap-2 text-xs text-[var(--color-muted-foreground)]" aria-live="polite" aria-busy={!previewReady}>
-            <CalendarClock size={14} strokeWidth={1.75} className="mt-0.5 shrink-0" />
-            {!previewReady ? <p>{t.chatSchedulesPreviewPending}</p>
-              : preview.error ? <p role="alert" className="break-words whitespace-pre-wrap text-[var(--danger)]">{preview.error}</p>
-              : preview.times.length === 0 ? <p>{t.chatSchedulesPreviewEmpty}</p>
-              : <p>{t.chatSchedulesPreview}{lang === 'zh' ? '：' : ': '}{preview.times.slice(0, 3)
-                .map(time => friendlyScheduleTime(time, t, lang)).join(lang === 'zh' ? '、' : ', ')}{preview.times.length > 3 && '…'}</p>}
-          </div>
-        </FieldBlock>
-        <FieldBlock label={t.chatSchedulesTarget}>
-          {!task && <div className="grid grid-cols-2 gap-3" role="group" aria-label={t.chatSchedulesTarget}>
-            {[
-              { kind: 'newConversation' as const, label: t.chatSchedulesNewConversation, hint: t.chatSchedulesNewConversationHint, Icon: Plus },
-              { kind: 'conversation' as const, label: t.chatSchedulesExistingConversation, hint: t.chatSchedulesExistingConversationHint, Icon: MessageSquare },
-            ].map(({ kind, label, hint, Icon }) => <button key={kind} type="button" aria-pressed={targetKind === kind} onClick={() => setTargetKind(kind)}
-              className={`flex min-w-0 flex-col gap-2 rounded-lg border p-3 text-left transition-colors focus-visible:outline-2 focus-visible:outline-[var(--color-ring)] ${targetKind === kind
-                ? 'border-[var(--color-primary)] bg-[var(--color-muted)]' : 'border-[var(--color-border)] hover:bg-[var(--color-muted)]'}`}>
-              <span className="flex items-center gap-2 text-xs font-medium"><Icon size={15} strokeWidth={1.75} className="shrink-0" /><span className="flex-1">{label}</span>{targetKind === kind && <Check size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-primary)]" />}</span>
-              <span className="text-xs leading-5 text-[var(--color-muted-foreground)]">{hint}</span>
-            </button>)}
-          </div>}
-          <p className="mt-2 text-xs leading-5 text-[var(--color-muted-foreground)]">{t.chatSchedulesApprovalNote}</p>
-        </FieldBlock>
-        {targetKind === 'newConversation' ? <>
-          <FieldBlock label={t.chatSchedulesModel}>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" variant={newTarget.model ? 'ghost' : 'primary'} aria-pressed={!newTarget.model}
-                onClick={() => setNewTarget({ ...newTarget, providerId: null, model: null })}>{t.chatSchedulesDefaultModel}</Button>
-              <ModelSelector currentProviderId={newTarget.providerId ?? ''} currentModel={newTarget.model ?? ''}
-                onModelChange={(providerId, model) => setNewTarget({ ...newTarget, providerId, model })} />
-            </div>
-          </FieldBlock>
-          <FieldBlock label={t.chatSchedulesThinkingLevel}><Select value={newTarget.thinkingLevel ?? ''} ariaLabel={t.chatSchedulesThinkingLevel}
-            onChange={value => setNewTarget({ ...newTarget, thinkingLevel: value ? value as 'off' | 'low' | 'medium' | 'high' : null })}
-            options={[{ value: '', label: t.chatSchedulesFollowGlobal }, { value: 'off', label: t.chatSchedulesThinkingOff }, { value: 'low', label: t.chatSchedulesThinkingLow }, { value: 'medium', label: t.chatSchedulesThinkingMedium }, { value: 'high', label: t.chatSchedulesThinkingHigh }]} /></FieldBlock>
-          <FieldBlock label={t.chatSchedulesProject}>
-            <Select value={newTarget.projectId ?? ''} ariaLabel={t.chatSchedulesProject}
-              onChange={projectId => setNewTarget({ ...newTarget, projectId: projectId || null })}
-              options={[{ value: '', label: t.chatSchedulesNoProject }, ...projects.map(project => ({ value: project.id, label: project.name }))]} />
-          </FieldBlock>
-        </> : <FieldBlock label={t.chatSchedulesChooseConversation}>
-          {conversationId && <div className="mb-3 flex items-center gap-3 rounded-lg border border-[var(--color-border)] bg-[var(--color-muted)] p-3">
-            <MessageSquare size={16} strokeWidth={1.75} className="shrink-0 text-[var(--color-muted-foreground)]" />
-            <div className="min-w-0 flex-1"><p className="truncate text-sm font-medium">{selected?.title || conversationId}</p>
-              {selected && <p className="truncate text-xs text-[var(--color-muted-foreground)]">{conversationLocation(selected)}</p>}
-            </div>
-            {onOpenConversation && <Button size="sm" variant="ghost" onClick={() => { void openConversation(conversationId) }}>{t.chatSchedulesOpenConversation}</Button>}
-            <Button size="sm" variant="ghost" onClick={() => setChoosingConversation(true)}>{t.chatSchedulesChangeConversation}</Button>
-          </div>}
-          {showConversationSearch && <>
-            <div className="flex items-center gap-2"><Search size={16} strokeWidth={1.75} className="shrink-0 text-[var(--color-muted-foreground)]" />
-              <Input value={query} onChange={setQuery} placeholder={t.chatSchedulesSearchConversation} aria-label={t.chatSchedulesSearchConversation}
-                aria-invalid={Boolean(targetError)} aria-describedby={targetError ? `${fieldId}-target-error` : undefined} />
-            </div>
-            <div className="custom-scrollbar mt-2 max-h-[220px] overflow-y-auto" aria-busy={!searchReady && !searchError}>
-              {searchReady && results.items.map(conversation => <button key={conversation.id} type="button" aria-pressed={conversationId === conversation.id}
-                className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left hover:bg-[var(--color-muted)] focus-visible:outline-2 focus-visible:outline-[var(--color-ring)]"
-                onClick={() => { setSelectedConversation(conversation); setExistingTarget({ kind: 'conversation', conversationId: conversation.id }); setChoosingConversation(false) }}>
-                <MessageSquare size={15} strokeWidth={1.75} className="shrink-0 text-[var(--color-muted-foreground)]" />
-                <span className="min-w-0 flex-1"><span className="block truncate text-sm">{conversation.title}</span>
-                  <span className="block truncate text-xs text-[var(--color-muted-foreground)]">{conversationLocation(conversation)} · {friendlyScheduleTime(conversation.updated_at, t, lang)}</span>
-                </span>
-                {conversationId === conversation.id && <Check size={15} strokeWidth={1.75} className="shrink-0 text-[var(--color-primary)]" />}
-              </button>)}
-              {!searchError && <>{!searchReady ? <p className="py-3 text-xs text-[var(--color-muted-foreground)]">{t.chatSchedulesLoading}</p>
-                : results.items.length === 0 && <p className="py-3 text-xs text-[var(--color-muted-foreground)]">{t.chatSchedulesNoConversations}</p>}</>}
-            </div>
-            {searchError && <p className="mt-2 break-words whitespace-pre-wrap text-xs text-[var(--danger)]" role="alert">{searchError}</p>}
-          </>}
-          {targetError && <p id={`${fieldId}-target-error`} className="mt-2 text-xs text-[var(--danger)]" role="alert">{targetError}</p>}
-        </FieldBlock>}
-        </fieldset>
+  const headerTabs = task ? (
+    <div className="kv-seg shrink-0" role="tablist" aria-label={t.chatSchedulesEdit}>
+      {(['settings', 'history'] as const).map(value => (
+        <button
+          key={value}
+          type="button"
+          role="tab"
+          id={`${fieldId}-${value}`}
+          aria-selected={tab === value}
+          aria-controls={`${fieldId}-panel`}
+          className={tab === value ? 'active' : ''}
+          disabled={saving}
+          onClick={() => setTab(value)}
+        >
+          {value === 'settings' ? t.chatSchedulesSettings : t.chatSchedulesHistory}
+        </button>
+      ))}
+    </div>
+  ) : undefined
+
+  const projectField = (
+    <div className="kv-task-field">
+      <span className="kv-task-field-label">{t.chatSchedulesProject}</span>
+      <Select
+        value={newTarget.projectId ?? ''}
+        ariaLabel={t.chatSchedulesProject}
+        onChange={projectId => {
+          if (projectId === (newTarget.projectId ?? '')) return
+          const runtime = newTarget.agentRuntime
+          setNewTarget({
+            ...newTarget,
+            projectId: projectId || null,
+            agentRuntime: runtime?.kind === 'external'
+              ? { ...runtime, externalModel: null, externalReasoning: null, externalServiceTier: null }
+              : runtime,
+          })
+        }}
+        options={[{ value: '', label: t.chatSchedulesNoProject }, ...projects.map(project => ({ value: project.id, label: project.name }))]}
+      />
+      {newTarget.agentRuntime?.kind === 'external' && (
+        <span className="kv-task-field-hint">{t.chatSchedulesProjectCliDefaults}</span>
+      )}
+    </div>
+  )
+
+  return <ScheduleDialog title={task ? t.chatSchedulesEdit : t.chatSchedulesNew} headerExtra={headerTabs} onClose={() => { void requestClose() }} width={660}>
+    {tab === 'history' && task ? (
+      <div id={`${fieldId}-panel`} role="tabpanel" aria-labelledby={`${fieldId}-history`} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <TaskHistory taskId={task.id} onOpenConversation={id => { void openConversation(id) }} />
       </div>
-      <footer className="shrink-0 border-t border-[var(--color-border)] bg-[var(--color-background)] px-5 py-4">
-        {error && <p className="mb-3 break-words whitespace-pre-wrap text-sm text-[var(--danger)]" role="alert">{error}</p>}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-xs"><Toggle checked={enabled} onChange={setEnabled} disabled={saving} ariaLabel={t.chatSchedulesEnabled} /><span>{t.chatSchedulesEnabled}</span></div>
-          <div className="flex items-center gap-2"><Button onClick={() => { void requestClose() }} disabled={saving}>{t.cancel}</Button>
-            <Button disabled={!canSave} onClick={() => { void save(true) }}>{t.chatSchedulesSaveAndRun}</Button>
-            <Button type="submit" variant="primary" disabled={!canSave}>{t.save}</Button></div>
+    ) : (
+      <form
+        id={`${fieldId}-panel`}
+        role={task ? 'tabpanel' : undefined}
+        aria-labelledby={task ? `${fieldId}-settings` : undefined}
+        className="flex min-h-0 flex-1 flex-col overflow-hidden"
+        onSubmit={event => { event.preventDefault(); void save() }}
+      >
+        <div className="kv-task-dialog-body custom-scrollbar">
+          <fieldset disabled={saving} className="kv-task-form-sections m-0 min-w-0 border-0 p-0">
+            {/* Section 1: Name & Prompt */}
+            <div className="kv-task-form-group">
+              <div className="kv-task-field">
+                <label className="kv-task-field-label" htmlFor={`${fieldId}-name`}>{t.chatSchedulesName}</label>
+                <Input
+                  id={`${fieldId}-name`}
+                  autoFocus
+                  value={name}
+                  onChange={setName}
+                  placeholder={t.chatSchedulesNamePlaceholder}
+                  aria-invalid={Boolean(nameError)}
+                  aria-describedby={nameError ? `${fieldId}-name-error` : undefined}
+                />
+                {nameError && <p id={`${fieldId}-name-error`} className="kv-task-field-error" role="alert">{nameError}</p>}
+              </div>
+
+              <div className="kv-task-field">
+                <label className="kv-task-field-label" htmlFor={`${fieldId}-prompt`}>{t.chatSchedulesPrompt}</label>
+                <TextArea
+                  id={`${fieldId}-prompt`}
+                  value={prompt}
+                  onChange={setPrompt}
+                  rows={3}
+                  maxRows={7}
+                  placeholder={t.chatSchedulesPromptPlaceholder}
+                  aria-invalid={Boolean(promptError)}
+                  aria-describedby={promptError ? `${fieldId}-prompt-error` : undefined}
+                  onKeyDown={event => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void save() } }}
+                />
+                {promptError && <p id={`${fieldId}-prompt-error`} className="kv-task-field-error" role="alert">{promptError}</p>}
+              </div>
+            </div>
+
+            {/* Section 2: Schedule */}
+            <div className="kv-task-field">
+              <span className="kv-task-field-label">{t.chatSchedulesSchedule}</span>
+              <div className="kv-task-panel">
+                <div className="kv-task-panel-body">
+                  <div className="kv-seg w-fit flex-wrap" role="group" aria-label={t.chatSchedulesSchedule}>
+                    {scheduleKinds.map(({ kind, label }) => (
+                      <button
+                        key={kind}
+                        type="button"
+                        aria-pressed={schedule.kind === kind}
+                        onClick={() => switchSchedule(kind)}
+                        className={schedule.kind === kind ? 'active' : ''}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {schedule.kind === 'once' && (
+                    <div className="kv-task-field max-w-[260px]">
+                      <label className="kv-task-field-label" htmlFor={`${fieldId}-once`}>{t.chatSchedulesDateTime}</label>
+                      <Input
+                        id={`${fieldId}-once`}
+                        type="datetime-local"
+                        value={localDateTime(schedule.at)}
+                        aria-label={t.chatSchedulesDateTime}
+                        onChange={value => setSchedule({ ...schedule, at: value ? Math.floor(new Date(value).getTime() / 1000) : 0 })}
+                      />
+                    </div>
+                  )}
+
+                  {schedule.kind === 'interval' && (
+                    <div className="kv-task-field">
+                      <span className="kv-task-field-label">{t.chatSchedulesInterval}</span>
+                      <div className="kv-task-grid-2 max-w-[320px]">
+                        <Input
+                          type="number"
+                          min={intervalUnit === 'hours' ? 1 / 60 : 1}
+                          max={intervalUnit === 'hours' ? 8760 : 525600}
+                          step={intervalUnit === 'hours' ? 'any' : 1}
+                          value={String(intervalUnit === 'hours' ? schedule.minutes / 60 : schedule.minutes)}
+                          aria-label={intervalUnit === 'hours' ? t.chatSchedulesHours : t.chatSchedulesMinutes}
+                          onChange={value => setSchedule({ ...schedule, minutes: Number(value) * (intervalUnit === 'hours' ? 60 : 1) })}
+                        />
+                        <Select
+                          value={intervalUnit}
+                          onChange={setIntervalUnit}
+                          ariaLabel={t.chatSchedulesInterval}
+                          options={[{ value: 'minutes', label: t.chatSchedulesMinutes }, { value: 'hours', label: t.chatSchedulesHours }]}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {schedule.kind === 'daily' && (
+                    <div className="kv-task-field max-w-[168px]">
+                      <label className="kv-task-field-label" htmlFor={`${fieldId}-time`}>{t.chatSchedulesTime}</label>
+                      <Input
+                        id={`${fieldId}-time`}
+                        type="time"
+                        value={clockTime(schedule.hour, schedule.minute)}
+                        aria-label={t.chatSchedulesTime}
+                        onChange={value => { const [hour, minute] = value.split(':').map(Number); setSchedule({ ...schedule, hour, minute }) }}
+                      />
+                    </div>
+                  )}
+
+                  {schedule.kind === 'weekly' && (
+                    <>
+                      <div className="kv-task-field">
+                        <span className="kv-task-field-label">{t.chatSchedulesWeekdays}</span>
+                        <div className="kv-task-weekdays" role="group" aria-label={t.chatSchedulesWeekdays}>
+                          {[1, 2, 3, 4, 5, 6, 0].map(day => (
+                            <button
+                              key={day}
+                              type="button"
+                              aria-label={weekdayNames[day]}
+                              aria-pressed={schedule.weekdays.includes(day)}
+                              className="kv-task-day-pill"
+                              onClick={() => setSchedule({
+                                ...schedule,
+                                weekdays: schedule.weekdays.includes(day)
+                                  ? schedule.weekdays.filter(value => value !== day)
+                                  : [...schedule.weekdays, day],
+                              })}
+                            >
+                              {lang === 'zh' ? weekdayNames[day].replace('周', '') : weekdayNames[day].slice(0, 3)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="kv-task-field max-w-[168px]">
+                        <label className="kv-task-field-label" htmlFor={`${fieldId}-time`}>{t.chatSchedulesTime}</label>
+                        <Input
+                          id={`${fieldId}-time`}
+                          type="time"
+                          value={clockTime(schedule.hour, schedule.minute)}
+                          aria-label={t.chatSchedulesTime}
+                          onChange={value => { const [hour, minute] = value.split(':').map(Number); setSchedule({ ...schedule, hour, minute }) }}
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  {schedule.kind === 'monthly' && (
+                    <>
+                      <div className="kv-task-field max-w-[168px]">
+                        <label className="kv-task-field-label" htmlFor={`${fieldId}-time`}>{t.chatSchedulesTime}</label>
+                        <Input
+                          id={`${fieldId}-time`}
+                          type="time"
+                          value={clockTime(schedule.hour, schedule.minute)}
+                          aria-label={t.chatSchedulesTime}
+                          onChange={value => { const [hour, minute] = value.split(':').map(Number); setSchedule({ ...schedule, hour, minute }) }}
+                        />
+                      </div>
+                      <div className="kv-task-field">
+                        <span className="kv-task-field-label">{t.chatSchedulesMonthDays}</span>
+                        <div className="kv-task-month-grid" role="group" aria-label={t.chatSchedulesMonthDays}>
+                          {Array.from({ length: 31 }, (_, index) => index + 1).map(day => (
+                            <button
+                              key={day}
+                              type="button"
+                              className="kv-task-day-pill"
+                              aria-pressed={schedule.days.includes(day)}
+                              onClick={() => setSchedule({
+                                ...schedule,
+                                days: schedule.days.includes(day)
+                                  ? schedule.days.filter(value => value !== day)
+                                  : [...schedule.days, day],
+                              })}
+                            >
+                              {day}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {schedule.kind === 'yearly' && (
+                    <div className="kv-task-grid-3">
+                      <div className="kv-task-field">
+                        <span className="kv-task-field-label">{t.chatSchedulesMonth}</span>
+                        <Select
+                          value={String(schedule.month)}
+                          ariaLabel={t.chatSchedulesMonth}
+                          onChange={value => setSchedule({ ...schedule, month: Number(value) })}
+                          options={Array.from({ length: 12 }, (_, index) => ({
+                            value: String(index + 1),
+                            label: t.chatSchedulesMonthOption.replace('{month}', String(index + 1)),
+                          }))}
+                        />
+                      </div>
+                      <div className="kv-task-field">
+                        <span className="kv-task-field-label">{t.chatSchedulesDay}</span>
+                        <Select
+                          value={String(schedule.day)}
+                          ariaLabel={t.chatSchedulesDay}
+                          onChange={value => setSchedule({ ...schedule, day: Number(value) })}
+                          options={Array.from({ length: 31 }, (_, index) => ({
+                            value: String(index + 1),
+                            label: t.chatSchedulesDayOption.replace('{day}', String(index + 1)),
+                          }))}
+                        />
+                      </div>
+                      <div className="kv-task-field">
+                        <label className="kv-task-field-label" htmlFor={`${fieldId}-time`}>{t.chatSchedulesTime}</label>
+                        <Input
+                          id={`${fieldId}-time`}
+                          type="time"
+                          value={clockTime(schedule.hour, schedule.minute)}
+                          aria-label={t.chatSchedulesTime}
+                          onChange={value => { const [hour, minute] = value.split(':').map(Number); setSchedule({ ...schedule, hour, minute }) }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {schedule.kind === 'cron' && (
+                    <div className="kv-task-field">
+                      <label className="kv-task-field-label" htmlFor={`${fieldId}-cron`}>{t.chatSchedulesCron}</label>
+                      <Input
+                        id={`${fieldId}-cron`}
+                        mono
+                        value={schedule.expr}
+                        onChange={expr => setSchedule({ ...schedule, expr })}
+                        aria-label={t.chatSchedulesCron}
+                      />
+                      <p className="kv-task-field-hint font-mono">{t.chatSchedulesCronHint}</p>
+                    </div>
+                  )}
+                </div>
+
+                <div className="kv-task-panel-foot" aria-live="polite" aria-busy={!previewReady}>
+                  <div className="kv-task-preview-line">
+                    <CalendarClock size={14} strokeWidth={1.75} className="mt-0.5 shrink-0" aria-hidden="true" />
+                    {!previewReady ? <p>{t.chatSchedulesPreviewPending}</p>
+                      : preview.error ? <p role="alert" className="break-words whitespace-pre-wrap text-[var(--danger)]">{preview.error}</p>
+                      : preview.times.length === 0 ? <p>{t.chatSchedulesPreviewEmpty}</p>
+                      : <p>{t.chatSchedulesPreview}{lang === 'zh' ? '：' : ': '}{preview.times.slice(0, 3)
+                        .map(time => friendlyScheduleTime(time, t, lang)).join(lang === 'zh' ? '、' : ', ')}{preview.times.length > 3 && '…'}</p>}
+                  </div>
+                  {schedule.kind !== 'interval' && (
+                    <span className="kv-task-tz-badge">{t.chatSchedulesLocalTimezone} {scheduleTimezone(previewReady ? preview.times[0] ?? null : null)}</span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Section 3: Target & Runtime */}
+            <div className="kv-task-field">
+              <span className="kv-task-field-label">{t.chatSchedulesTarget}</span>
+              {!task && (
+                <div className="kv-task-target-cards" role="group" aria-label={t.chatSchedulesTarget}>
+                  {[
+                    { kind: 'newConversation' as const, label: t.chatSchedulesNewConversation, hint: t.chatSchedulesNewConversationHint, Icon: Plus },
+                    { kind: 'conversation' as const, label: t.chatSchedulesExistingConversation, hint: t.chatSchedulesExistingConversationHint, Icon: MessageSquare },
+                  ].map(({ kind, label, hint, Icon }) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      aria-pressed={targetKind === kind}
+                      onClick={() => setTargetKind(kind)}
+                      className="kv-task-target-card"
+                    >
+                      <span className="kv-task-target-card-head">
+                        <Icon size={15} strokeWidth={1.75} className="kv-task-target-card-icon shrink-0" aria-hidden="true" />
+                        <span className="flex-1">{label}</span>
+                        {targetKind === kind && <Check size={14} strokeWidth={2.2} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />}
+                      </span>
+                      <span className="kv-task-target-card-hint">{hint}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="kv-task-panel mt-1">
+                <div className="kv-task-panel-body">
+                  {targetKind === 'newConversation' ? (
+                    <ScheduledRuntimeFields target={newTarget} onChange={setNewTarget} projectField={projectField} />
+                  ) : (
+                    <div className="kv-task-field">
+                      <span className="kv-task-field-label">{t.chatSchedulesChooseConversation}</span>
+                      {conversationId && (
+                        <div className="kv-task-conv-selected">
+                          <MessageSquare size={15} strokeWidth={1.75} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+                          <div className="min-w-0 flex-1">
+                            <p className="m-0 truncate text-[13px] font-medium text-[var(--text)]">{selected?.title || conversationId}</p>
+                            {selected && <p className="m-0 mt-0.5 truncate text-[11.5px] text-[var(--text-muted)]">{conversationLocation(selected)}</p>}
+                          </div>
+                          {onOpenConversation && (
+                            <Button size="sm" variant="ghost" onClick={() => { void openConversation(conversationId) }}>
+                              {t.chatSchedulesOpenConversation}
+                            </Button>
+                          )}
+                          <Button size="sm" variant="ghost" onClick={() => setChoosingConversation(true)}>
+                            {t.chatSchedulesChangeConversation}
+                          </Button>
+                        </div>
+                      )}
+                      {showConversationSearch && (
+                        <>
+                          <SearchInput
+                            value={query}
+                            onChange={setQuery}
+                            clearLabel={lang === 'zh' ? '清除搜索' : 'Clear search'}
+                            placeholder={t.chatSchedulesSearchConversation}
+                            aria-label={t.chatSchedulesSearchConversation}
+                            aria-invalid={Boolean(targetError)}
+                            aria-describedby={targetError ? `${fieldId}-target-error` : undefined}
+                          />
+                          <div className="kv-task-conv-list custom-scrollbar" aria-busy={!searchReady && !searchError}>
+                            {searchReady && results.items.map(conversation => (
+                              <button
+                                key={conversation.id}
+                                type="button"
+                                aria-pressed={conversationId === conversation.id}
+                                className="kv-task-conv-option"
+                                onClick={() => {
+                                  setSelectedConversation(conversation)
+                                  setExistingTarget({ kind: 'conversation', conversationId: conversation.id })
+                                  setChoosingConversation(false)
+                                }}
+                              >
+                                <MessageSquare size={14} strokeWidth={1.75} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+                                <span className="min-w-0 flex-1">
+                                  <span className="block truncate text-[13px] font-medium text-[var(--text)]">{conversation.title}</span>
+                                  <span className="block truncate text-[11.5px] text-[var(--text-muted)]">
+                                    {conversationLocation(conversation)} · {friendlyScheduleTime(conversation.updated_at, t, lang)}
+                                  </span>
+                                </span>
+                                {conversationId === conversation.id && (
+                                  <Check size={14} strokeWidth={2.2} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                                )}
+                              </button>
+                            ))}
+                            {!searchError && (
+                              !searchReady ? (
+                                <p className="px-2.5 py-2 text-xs text-[var(--text-muted)]">{t.chatSchedulesLoading}</p>
+                              ) : results.items.length === 0 && (
+                                <p className="px-2.5 py-2 text-xs text-[var(--text-muted)]">{t.chatSchedulesNoConversations}</p>
+                              )
+                            )}
+                          </div>
+                          {searchError && <p className="kv-task-field-error break-words whitespace-pre-wrap" role="alert">{searchError}</p>}
+                        </>
+                      )}
+                      {targetError && <p id={`${fieldId}-target-error`} className="kv-task-field-error" role="alert">{targetError}</p>}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <p className="kv-task-note mt-1">
+                <Info size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>{t.chatSchedulesApprovalNote}</span>
+              </p>
+            </div>
+          </fieldset>
         </div>
-      </footer>
-    </form>}
+
+        <footer className="kv-task-dialog-footer">
+          {error && <p className="mb-2.5 break-words whitespace-pre-wrap text-xs text-[var(--danger)]" role="alert">{error}</p>}
+          <div className="kv-task-dialog-footer-bar">
+            <div className="kv-task-enable-label">
+              <Toggle checked={enabled} onChange={setEnabled} disabled={saving} ariaLabel={t.chatSchedulesEnabled} />
+              <span>{t.chatSchedulesEnabled}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button variant="ghost" onClick={() => { void requestClose() }} disabled={saving}>{t.cancel}</Button>
+              <Button disabled={!canSave} onClick={() => { void save(true) }}>{t.chatSchedulesSaveAndRun}</Button>
+              <Button type="submit" variant="primary" disabled={!canSave}>{t.save}</Button>
+            </div>
+          </div>
+        </footer>
+      </form>
+    )}
   </ScheduleDialog>
 }

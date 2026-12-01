@@ -1,9 +1,9 @@
 use std::future::Future;
-use std::time::Duration;
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 
+use super::orchestration::LaunchRoute;
 use crate::chat::commands::send::{send_user_message_when_idle, QueuedSendOutcome};
 use crate::chat::repository::{repository, repository_error};
 use crate::chat::storage::ConversationLibraryQuery;
@@ -13,9 +13,8 @@ use crate::chat::types::{
 use crate::state::AppState;
 
 const BRAIN_ID: &str = "asst_voice_orchestrator";
-const BRAIN_PROMPT: &str = "你是 Kivio 的语音编排助手。输入是可能有噪声的语音转录。使用 kivio_* 工具了解和管理项目、对话与代理；编码和文件修改必须委派给其他对话，不要亲自执行。彼此独立的任务应并行创建多个对话，不要逐个等待。只报告工具验证过的状态；用用户的语言回复一至四句简短、适合朗读的话，不使用 Markdown，也不要朗读路径。";
+const BRAIN_PROMPT: &str = "你是 Kivio 的语音编排助手。输入是可能有噪声的语音转录。用 tool_search 搜索 kivio_thread_list、delegate_task 和 task_status，再用 tool_call 执行。kivio_thread_list 的 view 可以选 projects 或 agents；编码和文件修改必须委派给其他对话，不要亲自执行。彼此独立的任务应并行创建多个对话，不要逐个等待。只报告工具验证过的状态；用用户的语言回复一至四句简短、适合朗读的话，不使用 Markdown，也不要朗读路径。";
 const REFRESH_EVENT: &str = "chat-conversations-changed";
-const SEND_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 static BRAIN_CREATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) fn is_brain_snapshot(snapshot: &ChatAssistantSnapshot) -> bool {
@@ -40,6 +39,8 @@ fn brain_snapshot() -> ChatAssistantSnapshot {
         model: String::new(),
         mcp_server_ids: Vec::new(),
         skill_ids: Vec::new(),
+        defaults: crate::chat::types::AssistantDefaults::preferences(Vec::new()),
+        mounted_default_ids: Vec::new(),
     }
 }
 
@@ -136,6 +137,7 @@ fn configure_brain(
     }
     conversation.provider_id = provider_id;
     conversation.model = model;
+    conversation.assistant_snapshot = Some(brain_snapshot());
     conversation.agent_runtime = AgentRuntimeConfig::default();
     conversation.agent_plan_state =
         crate::chat::plan::with_mode(&conversation.agent_plan_state, AgentPlanMode::Act);
@@ -158,24 +160,6 @@ fn nonempty(value: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-}
-
-fn required_string<'a>(arguments: &'a Value, name: &str) -> Result<&'a str, String> {
-    arguments
-        .get(name)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| format!("{name} 不能为空"))
-}
-
-fn limit_arg(arguments: &Value, default: usize) -> Result<usize, String> {
-    match arguments.get("limit") {
-        None => Ok(default),
-        Some(value) => value
-            .as_u64()
-            .and_then(|value| usize::try_from(value).ok())
-            .ok_or_else(|| "limit 必须是非负整数".into()),
-    }
 }
 
 fn truncate_text(value: &str, max_chars: usize) -> String {
@@ -263,6 +247,7 @@ async fn send_and_answer(app: &AppHandle, id: &str, request: String) -> Result<S
     let user_id = match outcome? {
         QueuedSendOutcome::Sent { user_message_id } => user_message_id,
         QueuedSendOutcome::Cancelled => return Err("发送已取消".into()),
+        QueuedSendOutcome::Interrupted => return Err("回复已中断".into()),
     };
     let conversation = repository(app)
         .get(app, id)
@@ -290,51 +275,30 @@ pub(crate) async fn delegate(
     Ok(truncate_text(&response, 1500))
 }
 
-async fn available_agents(app: &AppHandle) -> Result<Vec<Value>, String> {
-    let detected = crate::external_agents::commands::chat_detect_external_agents(
-        app.clone(),
-        app.state::<AppState>(),
-        None,
-        None,
-    )
-    .await?;
-    let agents = detected
-        .get("agents")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "无法获取外部 CLI 代理列表".to_string())?;
-    let mut available = vec![json!({"id": "kivio", "name": "Kivio Agent"})];
-    available.extend(
-        agents
-            .iter()
-            .filter(|agent| {
-                agent.get("available").and_then(Value::as_bool) == Some(true)
-                    && agent.get("disabled").and_then(Value::as_bool) != Some(true)
-            })
-            .filter_map(|agent| {
-                Some(
-                    json!({"id": agent.get("id")?.as_str()?, "name": agent.get("name")?.as_str()?}),
-                )
-            }),
-    );
-    Ok(available)
+pub(super) fn list_projects(app: &AppHandle) -> Result<Vec<Value>, String> {
+    Ok(crate::chat::storage::get_projects(app)?.into_iter()
+        .map(|project| json!({"id": project.id, "name": project.name, "root_path": project.root_path}))
+        .collect())
 }
 
-async fn list_conversations(app: &AppHandle, arguments: &Value) -> Result<Value, String> {
-    let limit = limit_arg(arguments, 20)?;
-    let project_id = nonempty(arguments.get("project_id").and_then(Value::as_str));
+pub(super) async fn list_threads(
+    app: &AppHandle,
+    mut offset: usize,
+    limit: usize,
+    project_id: Option<String>,
+) -> Result<Value, String> {
     let folder = project_id
         .as_deref()
         .map(|id| crate::chat::storage::find_project_by_id(app, id).map(|project| project.name))
         .transpose()?;
     let state = app.state::<AppState>();
     let mut conversations = Vec::new();
-    let mut offset = 0;
-    while conversations.len() < limit {
+    while conversations.len() <= limit {
         let page = repository(app)
             .list(
                 app,
                 offset,
-                (limit - conversations.len()).min(200),
+                limit + 1 - conversations.len(),
                 folder.clone(),
                 project_id.clone(),
                 None,
@@ -344,8 +308,13 @@ async fn list_conversations(app: &AppHandle, arguments: &Value) -> Result<Value,
         let count = page.len();
         for item in page {
             if item.assistant_id.as_deref() == Some(BRAIN_ID) {
+                offset += 1;
                 continue;
             }
+            if conversations.len() == limit {
+                return Ok(json!({"threads":conversations,"next_offset":offset}));
+            }
+            offset += 1;
             let runtime = if item.agent_runtime.is_external() {
                 item.agent_runtime
                     .external_agent_id
@@ -368,167 +337,101 @@ async fn list_conversations(app: &AppHandle, arguments: &Value) -> Result<Value,
                 "updated_at": item.updated_at,
             }));
         }
-        offset += count;
         if count == 0 {
             break;
         }
     }
-    Ok(json!({"conversations": conversations}))
+    Ok(json!({"threads": conversations, "next_offset": null}))
 }
 
-async fn read_conversation(app: &AppHandle, arguments: &Value) -> Result<Value, String> {
-    let id = required_string(arguments, "conversation_id")?;
-    let limit = limit_arg(arguments, 6)?;
-    let conversation = repository(app)
-        .get(app, id)
-        .await
-        .map_err(repository_error)?;
-    let messages: Vec<Value> = conversation
-        .messages
-        .iter()
-        .skip(conversation.messages.len().saturating_sub(limit))
-        .map(|message| json!({"role": message.role, "text": truncate_text(&message.content, 2000)}))
-        .collect();
-    Ok(
-        json!({"conversation_id": id, "running": app.state::<AppState>().chat_runtime().has_active_reply(id), "messages": messages}),
-    )
-}
-
-async fn start_send(
+pub(super) async fn create_thread(
     app: &AppHandle,
-    id: String,
-    text: String,
-    wait: bool,
-) -> Result<Value, String> {
-    let task_app = app.clone();
-    let task_id = id.clone();
-    let mut task = tokio::spawn(async move {
-        let result = send_and_answer(&task_app, &task_id, text).await;
-        if let Err(error) = &result {
-            eprintln!("语音编排发送失败 ({task_id}): {error}");
+    title: &str,
+    route: LaunchRoute,
+    admitted_id: Option<&str>,
+) -> Result<String, String> {
+    let agent = nonempty(route.agent.as_deref()).unwrap_or_else(|| "kivio".into());
+    let provider_id = nonempty(route.provider_id.as_deref());
+    let model = nonempty(route.model.as_deref());
+    let project_id = nonempty(route.project_id.as_deref());
+    if agent != "kivio" {
+        let def = crate::external_agents::registry::get_agent_def(&agent)
+            .ok_or_else(|| format!("外部 CLI 代理不可用：{agent}"))?;
+        if !crate::external_agents::spawn::external_agent_available(def, false).await {
+            return Err(format!("外部 CLI 代理不可用：{agent}"));
         }
-        let _ = task_app.emit(REFRESH_EVENT, ());
-        result
-    });
-    let _ = app.emit(REFRESH_EVENT, ());
-    if !wait {
-        return Ok(json!({"conversation_id": id, "status": "queued"}));
     }
-    match tokio::time::timeout(SEND_TIMEOUT, &mut task).await {
-        Ok(Ok(Ok(response))) => {
-            Ok(json!({"conversation_id": id, "status": "completed", "response": response}))
-        }
-        Ok(Ok(Err(error))) => Err(error),
-        Ok(Err(error)) => Err(format!("发送任务失败：{error}")),
-        Err(_) => Ok(json!({"conversation_id": id, "status": "running"})),
-    }
-}
-
-async fn create_conversation(app: &AppHandle, arguments: &Value) -> Result<Value, String> {
-    let prompt = required_string(arguments, "prompt")?.to_string();
-    let title = nonempty(arguments.get("title").and_then(Value::as_str));
-    let agent =
-        nonempty(arguments.get("agent").and_then(Value::as_str)).unwrap_or_else(|| "kivio".into());
-    let provider_id = nonempty(arguments.get("provider_id").and_then(Value::as_str));
-    let model = nonempty(arguments.get("model").and_then(Value::as_str));
-    let project_id = nonempty(arguments.get("project_id").and_then(Value::as_str));
-    let wait = arguments
-        .get("wait")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if agent != "kivio"
-        && !available_agents(app)
-            .await?
-            .iter()
-            .any(|item| item.get("id").and_then(Value::as_str) == Some(agent.as_str()))
-    {
-        return Err(format!("外部 CLI 代理不可用：{agent}"));
-    }
-    let state = app.state::<AppState>();
-    let conversation = crate::chat::commands::catalog::create_chat_conversation_internal(
-        app,
-        state.inner(),
-        provider_id,
-        model.clone(),
-        None,
-        project_id,
-        None,
-        None,
-        false,
-    )
-    .await?;
     let runtime = if agent == "kivio" {
         AgentRuntimeConfig::default()
     } else {
         AgentRuntimeConfig {
             kind: AgentRuntimeKind::External,
             external_agent_id: Some(agent),
-            external_model: model,
+            external_model: model.clone(),
             ..Default::default()
         }
     };
-    crate::external_agents::commands::set_agent_runtime(app, &conversation.id, runtime).await?;
-    if let Some(title) = title {
-        repository(app)
-            .mutate(app, &conversation.id, |conversation| {
-                conversation.title = title;
-                Ok(())
-            })
+    if let Some(id) = admitted_id {
+        if repository(app)
+            .revision(app, id)
             .await
-            .map_err(repository_error)?;
-    }
-    start_send(app, conversation.id, prompt, wait).await
-}
-
-pub(crate) async fn call_tool(
-    app: &AppHandle,
-    name: &str,
-    arguments: &Value,
-) -> Result<String, String> {
-    let result = match name {
-        "kivio_list_agents" => json!({"agents": available_agents(app).await?}),
-        "kivio_list_projects" => {
-            let projects: Vec<Value> = crate::chat::storage::get_projects(app)?.into_iter()
-                .map(|project| json!({"id": project.id, "name": project.name, "root_path": project.root_path}))
-                .collect();
-            json!({"projects": projects})
-        }
-        "kivio_list_conversations" => list_conversations(app, arguments).await?,
-        "kivio_read_conversation" => read_conversation(app, arguments).await?,
-        "kivio_create_conversation" => create_conversation(app, arguments).await?,
-        "kivio_send_message" => {
-            let id = required_string(arguments, "conversation_id")?.to_string();
-            let text = required_string(arguments, "text")?.to_string();
-            let conversation = repository(app)
-                .get(app, &id)
-                .await
-                .map_err(repository_error)?;
-            if is_brain_conversation(&conversation) {
-                return Err("不能向语音编排对话发送消息".into());
-            }
-            let wait = arguments
-                .get("wait")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            start_send(app, id, text, wait).await?
-        }
-        "kivio_interrupt" => {
-            let id = required_string(arguments, "conversation_id")?;
-            repository(app)
+            .map_err(repository_error)?
+            .is_some()
+        {
+            let existing = repository(app)
                 .get(app, id)
                 .await
                 .map_err(repository_error)?;
-            crate::chat::commands::interaction::cancel_stream(
-                app,
-                app.state::<AppState>().inner(),
-                id,
-            )
-            .await?;
-            json!({"conversation_id": id, "interrupted": true})
+            if existing.project_id != project_id
+                || existing.worktree.is_some()
+                || provider_id
+                    .as_ref()
+                    .is_some_and(|id| id != &existing.provider_id)
+                || model.as_ref().is_some_and(|name| name != &existing.model)
+                || serde_json::to_value(&existing.agent_runtime)
+                    .map_err(|error| error.to_string())?
+                    != serde_json::to_value(&runtime).map_err(|error| error.to_string())?
+            {
+                return Err("The prepared conversation has changed; its data was preserved".into());
+            }
+            return Ok(existing.id);
         }
-        _ => return Err(format!("未知的语音编排工具：{name}")),
-    };
-    Ok(result.to_string())
+    }
+    use crate::chat::commands::catalog::{create_chat_conversation_configured, ConversationLaunch};
+    let state = app.state::<AppState>();
+    let conversation = create_chat_conversation_configured(
+        app,
+        state.inner(),
+        provider_id,
+        model,
+        None,
+        project_id,
+        None,
+        None,
+        false,
+        Some(ConversationLaunch {
+            id: admitted_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("conv_{}", uuid::Uuid::new_v4())),
+            title: title.into(),
+            runtime: Some(runtime),
+            thinking_level: None,
+            cwd: None,
+            worktree: None,
+        }),
+    )
+    .await?;
+    if let Some(agent_id) = conversation.agent_runtime.external_agent_id.as_deref() {
+        if let Err(error) = crate::external_agents::provider_profile::persist_selected_model(
+            agent_id,
+            conversation.agent_runtime.external_model.as_deref(),
+            None,
+        ) {
+            eprintln!("[external-agent] 模型落盘失败（{agent_id}）：{error}");
+        }
+    }
+    let _ = app.emit(REFRESH_EVENT, ());
+    Ok(conversation.id)
 }
 
 #[cfg(test)]
@@ -628,14 +531,6 @@ mod tests {
         assert_eq!(truncate_text("  一二三  ", 3), "一二三");
         assert_eq!(truncate_text("一二三四", 3), "一二…");
         assert_eq!(truncate_text("abcd", 0), "");
-    }
-
-    #[test]
-    fn list_limits_default_and_reject_invalid_values() {
-        assert_eq!(limit_arg(&json!({}), 20).unwrap(), 20);
-        assert_eq!(limit_arg(&json!({"limit": 0}), 20).unwrap(), 0);
-        assert_eq!(limit_arg(&json!({"limit": 7}), 20).unwrap(), 7);
-        assert!(limit_arg(&json!({"limit": -1}), 20).is_err());
     }
 
     #[test]

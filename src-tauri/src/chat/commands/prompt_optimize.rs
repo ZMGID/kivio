@@ -180,13 +180,13 @@ async fn optimize_prompt_with_model(
             "No usable model. Configure one in Mixer or Models first.",
         ));
     };
-    if !provider.authentication_ready() {
-        return Err(localize(
+    provider.require_authentication(|| {
+        localize(
             &language,
             "当前模型需要账号登录，请先在设置里登录",
             "Please log in to this model's provider in Settings.",
-        ));
-    }
+        )
+    })?;
     if model.trim().is_empty() {
         return Err(localize(
             &language,
@@ -314,6 +314,7 @@ mod tests {
 
     fn test_message(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
+            turn_model: None,
             irc_message: None,
             id: format!("msg_{}_{}", role, content.len()),
             role: role.to_string(),
@@ -333,6 +334,7 @@ mod tests {
             anchor_usage: None,
             cache_pair_input: None,
             cache_pair_read: None,
+            run_duration_ms: None,
             group_id: None,
             provider_id: None,
             model: None,
@@ -412,6 +414,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         }
     }
 

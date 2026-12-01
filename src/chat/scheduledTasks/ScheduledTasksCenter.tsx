@@ -3,15 +3,17 @@ import { createPortal } from 'react-dom'
 import { AlertCircle, ArrowUpRight, CalendarCheck, Clock, History, MessageSquarePlus, MoreHorizontal, Play, Plus, SquarePen, Trash2 } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type { ScheduleRule, ScheduledTask } from '../../api/scheduledTaskContracts'
+import { ErrorNotice } from '../../components/AppNotice'
 import { Button, IconButton } from '../../components/Button'
 import { confirmDialog } from '../../components/dialogQueue'
 import { useLang, useT } from '../../components/i18n'
 import { Toggle } from '../../settings/public/controls'
 import { chatApi } from '../api'
+import { conversationHash } from '../chatRoutes'
 import { usePopoverMenu } from '../usePopoverMenu'
 import { useClampedMenuPosition } from '../useClampedMenuPosition'
 import { ScheduledTaskEditor, type RegisterTaskLeaveGuard } from './ScheduledTaskEditor'
-import { formatScheduleTime, friendlyScheduleTime, scheduleSummary } from './scheduleSummary'
+import { formatScheduleTime, friendlyScheduleTime, scheduleSummary, scheduledConversationCli, scheduleTimezone } from './scheduleSummary'
 import { useScheduledTasks } from './useScheduledTasks'
 
 
@@ -55,17 +57,21 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
   const { tasks, liveRuns, error: loadError } = useScheduledTasks()
   const [editor, setEditor] = useState<{ task: ScheduledTask | null; template?: { name: string; prompt: string; schedule: ScheduleRule }; initialTab?: 'settings' | 'history' } | null>(null)
   const [menu, setMenu] = useState<{ task: ScheduledTask; left: number; top: number } | null>(null)
-  const [titles, setTitles] = useState<Record<string, string | null>>({})
+  const [destinations, setDestinations] = useState<Record<string, { title: string; cli: string } | null>>({})
+  const [destinationError, setDestinationError] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState('')
   useEffect(() => {
     if (!tasks) return
     let cancelled = false
     const ids = [...new Set(tasks.map(task => task.conversationId))]
-    void Promise.all(ids.map(async id => {
-      try { return [id, (await chatApi.getConversation(id)).title] as const }
-      catch { return [id, null] as const }
-    })).then(entries => { if (!cancelled) setTitles(Object.fromEntries(entries)) })
+    void chatApi.getConversationSummaries(ids).then(items => {
+      if (cancelled) return
+      const next: typeof destinations = Object.fromEntries(ids.map(id => [id, null]))
+      for (const item of items) next[item.id] = { title: item.title, cli: scheduledConversationCli(item) }
+      setDestinations(next)
+      setDestinationError('')
+    }).catch(err => { if (!cancelled) setDestinationError(String(err)) })
     return () => { cancelled = true }
   }, [tasks])
 
@@ -80,46 +86,145 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
     if (!await confirmDialog({ message: t.chatSchedulesDeleteConfirm.replace('{name}', task.name), confirmLabel: t.dialogDelete, danger: true })) return
     await mutate(task.id, () => api.scheduledTaskDelete(task.id))
   }
-  const templates: { name: string; prompt: string; schedule: ScheduleRule }[] = [
-    { name: t.chatSchedulesTemplateNewsName, prompt: t.chatSchedulesTemplateNews, schedule: { kind: 'daily', hour: 9, minute: 0 } },
-    { name: t.chatSchedulesTemplateWeekName, prompt: t.chatSchedulesTemplateWeek, schedule: { kind: 'weekly', weekdays: [1], hour: 9, minute: 0 } },
-    { name: t.chatSchedulesTemplateReportName, prompt: t.chatSchedulesTemplateReport, schedule: { kind: 'weekly', weekdays: [1, 2, 3, 4, 5], hour: 18, minute: 0 } },
+  const templates: { name: string; prompt: string; badge: string; schedule: ScheduleRule }[] = [
+    { name: t.chatSchedulesTemplateNewsName, prompt: t.chatSchedulesTemplateNews, badge: scheduleSummary({ kind: 'daily', hour: 9, minute: 0 }, t, lang), schedule: { kind: 'daily', hour: 9, minute: 0 } },
+    { name: t.chatSchedulesTemplateWeekName, prompt: t.chatSchedulesTemplateWeek, badge: scheduleSummary({ kind: 'weekly', weekdays: [1], hour: 9, minute: 0 }, t, lang), schedule: { kind: 'weekly', weekdays: [1], hour: 9, minute: 0 } },
+    { name: t.chatSchedulesTemplateReportName, prompt: t.chatSchedulesTemplateReport, badge: lang === 'zh' ? '工作日 18:00' : 'Weekdays 18:00', schedule: { kind: 'weekly', weekdays: [1, 2, 3, 4, 5], hour: 18, minute: 0 } },
   ]
   const body = <>
-    <div className="custom-scrollbar mx-auto flex min-h-0 w-full max-w-[880px] flex-1 flex-col overflow-y-auto px-6 pb-6">
-      {(error || loadError) && <p className="mb-3 text-[13px] text-danger" role="alert">{error || loadError}</p>}
-      {!tasks ? <p className="text-[13px] text-neutral-500">{t.chatSchedulesLoading}</p> : tasks.length === 0 ? <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--theme-surface-border)] px-6 py-14 text-center dark:border-white/[0.1]">
-        <span className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--theme-surface-muted)] text-neutral-400"><Clock size={23} strokeWidth={1.5} /></span>
-        <h2 className="text-[15px] font-medium text-neutral-800">{t.chatSchedulesEmpty}</h2>
-        <p className="mt-2 max-w-[24rem] text-[13px] leading-relaxed text-neutral-500">{t.chatSchedulesEmptyHint}</p>
-        <div className="mt-5 flex items-center gap-2">
-          <Button size="sm" variant="primary" onClick={onCreateByChat}><MessageSquarePlus size={14} strokeWidth={1.75} />{t.chatTasksCreateByChat}</Button>
-          <Button size="sm" onClick={() => setEditor({ task: null })}><Plus size={14} strokeWidth={1.75} />{t.chatTasksCreateManually}</Button>
-        </div>
-        <div className="mt-8 flex max-w-[34rem] flex-wrap justify-center gap-2">{templates.map(template => <Button key={template.name} size="sm" onClick={() => setEditor({ task: null, template })}>{template.prompt}</Button>)}</div>
-      </div> : <ul className="flex flex-col gap-2">{tasks.map(task => {
-        const Icon = task.status === 'completed' ? CalendarCheck : Clock
-        const live = liveRuns.get(task.id)
-        const running = live?.status === 'running' || live?.status === 'queued' ? live.status : null
-        const target = t.chatSchedulesSendTo.replace('{title}', titles[task.conversationId] === null ? t.chatSchedulesDeletedConversation : titles[task.conversationId] ?? t.chatSchedulesLoading)
-        return <li key={task.id} className="flex items-center gap-3 rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-4 py-3 dark:border-white/[0.08]">
-          <button type="button" className="flex min-w-0 flex-1 items-center gap-3 text-left" onClick={() => setEditor({ task })}>
-            <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--theme-surface-muted)] dark:bg-white/[0.06] ${!task.enabled ? 'text-neutral-400 dark:text-neutral-500' : 'text-neutral-600'}`}><Icon size={16} strokeWidth={1.75} /></span>
-            <span className="min-w-0"><span className={`block truncate text-[14px] font-medium ${!task.enabled ? 'text-neutral-500' : 'text-neutral-900'}`}>{task.name}</span>
-              <span className="mt-0.5 block truncate text-[12px] text-neutral-500" title={`${scheduleSummary(task.schedule, t, lang)} · ${target}`}>{scheduleSummary(task.schedule, t, lang)} · {target}</span>
-            </span>
-          </button>
-          <div className="flex shrink-0 flex-col items-end gap-1">
-            <span className="text-[12px] tabular-nums text-neutral-500" title={formatScheduleTime(task.nextRunAt, lang)}>{task.status === 'completed' ? t.chatSchedulesCompleted : !task.enabled ? t.chatSchedulesDisabled : friendlyScheduleTime(task.nextRunAt, t, lang)}</span>
-            {(running || task.lastError) && <span className="flex items-center gap-1.5">
-              {running && <span className="rounded-md bg-blue-500/10 px-1.5 py-0.5 text-[10px] text-blue-600 dark:text-blue-400">{running === 'queued' ? t.chatSchedulesQueued : t.chatSchedulesRunning}</span>}
-              {task.lastError && <span title={task.lastError} className="flex items-center gap-1 rounded-md bg-red-500/10 px-1.5 py-0.5 text-[10px] text-danger"><AlertCircle size={11} />{t.chatSchedulesFailed}</span>}
-            </span>}
+    <div className="kv-tasks-scroll custom-scrollbar">
+      <div className="kv-tasks-body-inner">
+        {(error || loadError || destinationError) && <ErrorNotice message={error || loadError || destinationError} />}
+        {!tasks ? (
+          <p className="text-[13px] text-[var(--text-muted)]">{t.chatSchedulesLoading}</p>
+        ) : tasks.length === 0 ? (
+          <div className="kv-tasks-empty-wrap chat-motion-fade-up">
+            <div className="kv-tasks-empty">
+              <span className="kv-tasks-empty-icon" aria-hidden="true">
+                <Clock size={22} strokeWidth={1.6} />
+              </span>
+              <h2>{t.chatSchedulesEmpty}</h2>
+              <p>{t.chatSchedulesEmptyHint}</p>
+              <div className="kv-tasks-empty-actions" data-tauri-drag-region="false">
+                <Button variant="primary" onClick={onCreateByChat}>
+                  <MessageSquarePlus size={14} strokeWidth={1.75} />
+                  {t.chatTasksCreateByChat}
+                </Button>
+                <Button onClick={() => setEditor({ task: null })}>
+                  <Plus size={14} strokeWidth={1.75} />
+                  {t.chatTasksCreateManually}
+                </Button>
+              </div>
+            </div>
+            <section aria-label={t.chatSchedulesTemplatesTitle}>
+              <div className="kv-tasks-templates-head">
+                <h3>{t.chatSchedulesTemplatesTitle}</h3>
+              </div>
+              <div className="kv-tasks-templates">
+                {templates.map(template => (
+                  <button
+                    key={template.name}
+                    type="button"
+                    className="kv-tasks-template-card"
+                    onClick={() => setEditor({ task: null, template })}
+                  >
+                    <span className="kv-tasks-template-top">
+                      <span className="kv-tasks-template-badge" title={template.badge}>
+                        <Clock size={11} strokeWidth={1.8} aria-hidden="true" />
+                        <span className="kv-tasks-template-badge-text">{template.badge}</span>
+                      </span>
+                      <ArrowUpRight size={14} strokeWidth={1.75} className="kv-tasks-template-arrow" aria-hidden="true" />
+                    </span>
+                    <span className="kv-tasks-template-title">{template.name}</span>
+                    <p className="kv-tasks-template-prompt">{template.prompt}</p>
+                  </button>
+                ))}
+              </div>
+            </section>
           </div>
-          <Toggle checked={task.enabled} disabled={busy !== null} ariaLabel={`${t.chatSchedulesEnabled} · ${task.name}`} onChange={enabled => { void mutate(task.id, () => api.scheduledTaskSetEnabled(task.id, enabled)) }} />
-          <IconButton size="sm" variant="ghost" label={`${t.chatTasksMore} · ${task.name}`} onClick={event => { const rect = event.currentTarget.getBoundingClientRect(); setMenu({ task, left: rect.right - 176, top: rect.bottom + 4 }) }}><MoreHorizontal size={16} strokeWidth={1.75} /></IconButton>
-        </li>
-      })}</ul>}
+        ) : (
+          <ul className="kv-task-list">
+            {tasks.map(task => {
+              const Icon = task.status === 'completed' ? CalendarCheck : Clock
+              const live = liveRuns.get(task.id)
+              const running = live?.status === 'running' || live?.status === 'queued' ? live.status : null
+              const destination = destinations[task.conversationId]
+              const rule = scheduleSummary(task.schedule, t, lang)
+              const hasClockTime = task.schedule.kind !== 'interval' && task.schedule.kind !== 'webhook'
+              const next = task.status === 'completed' ? t.chatSchedulesCompleted : !task.enabled ? t.chatSchedulesDisabled
+                : task.nextRunAt !== null ? `${t.chatSchedulesNextRun} ${friendlyScheduleTime(task.nextRunAt, t, lang)}` : null
+              const iconTone = task.status === 'completed' ? 'is-completed' : task.enabled ? 'is-active' : ''
+              return (
+                <li key={task.id} className={`kv-task-card${!task.enabled ? ' is-paused' : ''}`}>
+                  <div className={`kv-task-card-icon ${iconTone}`} aria-hidden="true">
+                    <Icon size={17} strokeWidth={1.75} />
+                  </div>
+                  <div className="kv-task-card-copy">
+                    <button type="button" className="kv-task-card-main kv-schedule-edit" aria-label={`${t.chatSchedulesEdit} · ${task.name}`} onClick={() => setEditor({ task })}>
+                      <span className="kv-task-card-title-row">
+                        <span className="kv-task-card-title">{task.name}</span>
+                        {running && (
+                          <span className={`kv-task-pill ${running === 'queued' ? 'is-queued' : 'is-running'}`}>
+                            <span className="kv-task-pill-dot" aria-hidden="true" />
+                            {running === 'queued' ? t.chatSchedulesQueued : t.chatSchedulesRunning}
+                          </span>
+                        )}
+                        {task.lastError && (
+                          <span title={task.lastError} className="kv-task-pill is-failed">
+                            <AlertCircle size={11} strokeWidth={2} aria-hidden="true" />
+                            {t.chatSchedulesFailed}
+                          </span>
+                        )}
+                      </span>
+                      <span className="kv-schedule-prompt">{task.prompt}</span>
+                    </button>
+                    <div className="kv-task-card-meta kv-schedule-details">
+                      <span>{rule}{hasClockTime && ` ${scheduleTimezone(task.schedule.kind === 'once' ? task.schedule.at : task.nextRunAt)}`}</span>
+                      {next && <span title={formatScheduleTime(task.nextRunAt, lang)}>{next}</span>}
+                      {destination !== null ? (
+                        <a href={conversationHash(task.conversationId)}
+                          title={t.chatSchedulesOpenConversation}
+                          aria-label={destination?.title ? `${t.chatSchedulesOpenConversation} · ${destination.title}` : t.chatSchedulesOpenConversation}
+                          onClick={event => {
+                            event.preventDefault()
+                            onOpenConversation(task.conversationId)
+                          }}>{destination?.title || t.chatSchedulesOpenConversation}</a>
+                      ) : <span>{t.chatSchedulesDeletedConversation}</span>}
+                      {destination?.cli && <span>{destination.cli}</span>}
+                    </div>
+                  </div>
+                  <div className="kv-task-card-side">
+                    <IconButton
+                      size="sm"
+                      variant="ghost"
+                      className="kv-task-card-reveal"
+                      disabled={busy !== null}
+                      label={`${t.chatSchedulesRunNow} · ${task.name}`}
+                      onClick={() => { void mutate(task.id, () => api.scheduledTaskRunNow(task.id)) }}
+                    >
+                      <Play size={14} strokeWidth={1.75} />
+                    </IconButton>
+                    <Toggle
+                      checked={task.enabled}
+                      disabled={busy !== null}
+                      ariaLabel={`${t.chatSchedulesEnabled} · ${task.name}`}
+                      onChange={enabled => { void mutate(task.id, () => api.scheduledTaskSetEnabled(task.id, enabled)) }}
+                    />
+                    <IconButton
+                      size="sm"
+                      variant="ghost"
+                      label={`${t.chatTasksMore} · ${task.name}`}
+                      onClick={event => { const rect = event.currentTarget.getBoundingClientRect(); setMenu({ task, left: rect.right - 176, top: rect.bottom + 4 }) }}
+                    >
+                      <MoreHorizontal size={16} strokeWidth={1.75} />
+                    </IconButton>
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </div>
     </div>
     {editor && <ScheduledTaskEditor task={editor.task} template={editor.template} initialTab={editor.initialTab} registerLeaveGuard={registerLeaveGuard}
       onOpenConversation={onOpenConversation} onClose={() => setEditor(null)} onSaved={() => setEditor(null)} />}

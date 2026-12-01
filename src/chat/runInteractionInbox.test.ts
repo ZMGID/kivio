@@ -44,6 +44,7 @@ describe('run interaction inbox', () => {
 
     expect(inbox.getSnapshot().toolConfirm?.toolCallId).toBe('first')
     expect(inbox.getSnapshot().pendingToolConversationIds).toEqual(['a', 'b'])
+    expect([...inbox.getSnapshot().waitingConversations.entries()]).toEqual([['a', 'approval'], ['b', 'approval']])
     inbox.observe({ kind: 'toolWithdrawn', conversationId: 'a', interactionId: 'first' })
     expect(inbox.getSnapshot().toolConfirm?.toolCallId).toBe('second')
     inbox.activate('b')
@@ -58,6 +59,30 @@ describe('run interaction inbox', () => {
     inbox.observe({ kind: 'toolWithdrawn', conversationId: 'a', interactionId: 'stale' })
     inbox.observe({ kind: 'toolRequested', payload: tool('a', 'r1', 'stale') })
     expect(inbox.getSnapshot().toolConfirm).toBeNull()
+  })
+
+  it('drops interactions absent from a recovered run while keeping its still-pending question and draft', () => {
+    const { inbox } = setup()
+    inbox.activate('a')
+    inbox.observe({ kind: 'runStarted', conversationId: 'a', runId: 'r1' })
+    inbox.observe({ kind: 'toolRequested', payload: tool('a', 'r1', 'answer-in-popout') })
+    inbox.observe({ kind: 'consentRequested', payload: consent('a', 'r1') })
+    const question = user('a', 'r1', 'question')
+    inbox.observe({ kind: 'userPromptRequested', payload: question })
+    inbox.observe({ kind: 'toolRequested', payload: tool('b', 'r2', 'unrelated') })
+    const draft = inbox.getSnapshot().userPromptDraft
+
+    inbox.reconcileRun('a', 'r1', [{
+      type: 'user_prompt_requested', interactionId: question.interactionId,
+      toolCallId: question.toolCallId, name: question.name, source: question.source,
+      prompt: { title: null, questions: [] }, structuredContent: null,
+    }])
+    expect(inbox.getSnapshot()).toMatchObject({ toolConfirm: null, sessionConsent: null, userPrompt: question })
+    expect(inbox.getSnapshot().userPromptDraft).toBe(draft)
+    inbox.observe({ kind: 'toolRequested', payload: tool('a', 'r1', 'answer-in-popout') })
+    expect(inbox.getSnapshot().toolConfirm).toBeNull()
+    inbox.activate('b')
+    expect(inbox.getSnapshot().toolConfirm?.interactionId).toBe('unrelated')
   })
 
   it('keeps tool, consent, and user prompts distinct per conversation', () => {
@@ -75,6 +100,17 @@ describe('run interaction inbox', () => {
     expect(inbox.getSnapshot().toolConfirm).toBeNull()
     expect(inbox.getSnapshot().sessionConsent).toBeNull()
     expect(inbox.getSnapshot().userPrompt?.toolCallId).toBe('user-b')
+    // Approval > consent > input per conversation, and unrelated activate preserves map reference
+    const beforeActivate = inbox.getSnapshot().waitingConversations
+    expect(beforeActivate.get('a')).toBe('approval')
+    expect(beforeActivate.get('b')).toBe('input')
+    inbox.activate('a')
+    expect(inbox.getSnapshot().waitingConversations).toBe(beforeActivate)
+    inbox.observe({ kind: 'toolWithdrawn', conversationId: 'a', interactionId: 'tool-a' })
+    expect(inbox.getSnapshot().waitingConversations.get('a')).toBe('consent')
+    inbox.observe({ kind: 'runTerminal', conversationId: 'a', runId: 'r1' })
+    expect(inbox.getSnapshot().waitingConversations.has('a')).toBe(false)
+    expect(inbox.getSnapshot().waitingConversations.get('b')).toBe('input')
   })
 
   it('clears stale same-run interactions only on the first start and fences late terminal events', () => {

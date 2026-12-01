@@ -62,11 +62,14 @@ export function RunStatusCapsule({
       {open ? (
         <div
           id={listId}
-          className="kv-automation-run-popover custom-scrollbar"
+          className="kv-automation-run-popover chat-motion-popover custom-scrollbar"
           role="dialog"
           aria-label={t.chatAutomationExecutions}
         >
-          <div className="kv-automation-run-popover-head">{t.chatAutomationExecutions}</div>
+          <div className="kv-automation-run-popover-head">
+            <span>{t.chatAutomationExecutions}</span>
+            {recent.length > 0 ? <span className="kv-automation-node-pill">{recent.length}</span> : null}
+          </div>
           {recent.length === 0 ? (
             <p className="kv-automation-run-popover-empty">{t.chatAutomationExecutionsEmpty}</p>
           ) : (
@@ -84,10 +87,14 @@ export function RunStatusCapsule({
                       <span />
                     )}
                   </div>
-                  {onOpenRun && run.id !== '__live__' && run.status !== 'running' && <Button size="sm" variant="ghost" onClick={() => { onOpenRun(run.id); setOpen(false) }}>
-                    {english ? 'View details' : '查看详情'}
-                  </Button>}
                   {run.error ? <p className="kv-automation-run-row-error">{run.error}</p> : null}
+                  {onOpenRun && run.id !== '__live__' && run.status !== 'running' && (
+                    <div className="kv-automation-run-row-foot">
+                      <Button size="sm" variant="ghost" onClick={() => { onOpenRun(run.id); setOpen(false) }}>
+                        {english ? 'View details' : '查看详情'}
+                      </Button>
+                    </div>
+                  )}
                 </li>
               ))}
             </ul>

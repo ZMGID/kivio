@@ -17,6 +17,13 @@ use serde_json::Value;
 use std::{sync::Arc, time::Instant};
 
 pub trait ToolDispatcher: Send + Sync {
+    fn read_workspace<'a>(
+        &'a self,
+        _ctx: &'a ToolExecutionContext<'a>,
+    ) -> AgentHostFuture<'a, Option<crate::native_tools::NativeToolWorkspace>> {
+        Box::pin(async { None })
+    }
+
     fn call<'a>(
         &'a self,
         progress: &'a ToolProgress,
@@ -130,6 +137,7 @@ impl ApplicationToolContext<'_> {
 
 async fn before_tool_call(
     host: &ApplicationToolContext<'_>,
+    dispatcher: &dyn ToolDispatcher,
     settings: &Settings,
     ctx: &ToolExecutionContext<'_>,
     tool: &ChatToolDefinition,
@@ -231,7 +239,30 @@ async fn before_tool_call(
     let requires_approval = tool_call_requires_approval(settings, tool, &call.arguments);
     let interactive_approval = host.supports_interactive_approval();
     let asks_user = tool.source == "native" && ask_user::is_ask_user_tool_name(&tool.name);
-    if !interactive_approval && (hook_approval_reason.is_some() || requires_approval || asks_user) {
+    let policy = settings.chat_tools.approval_policy.as_str();
+    let mut needs_consent = crate::chat::agent_preparation::tool_requires_session_consent(tool)
+        && !matches!(policy, "auto" | "always_confirm");
+    if needs_consent
+        && hook_approval_reason.is_none()
+        && policy == "readonly_auto_sensitive_confirm"
+        && tool.is_read_only_tool()
+    {
+        let arguments = &call.arguments;
+        if tool.name == "read"
+            && arguments["path"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("tool://"))
+        {
+            needs_consent = false;
+        } else if matches!(tool.name.as_str(), "read" | "ls" | "grep") {
+            if let Some(workspace) = dispatcher.read_workspace(ctx).await {
+                needs_consent = !workspace.contains_read_targets(&tool.name, arguments);
+            }
+        }
+    }
+    if !interactive_approval
+        && (hook_approval_reason.is_some() || requires_approval || needs_consent || asks_user)
+    {
         let reason = "多答模式无法安全审批；请改用单模型执行，或在设置中显式选择自动授权。Interactive approval is unavailable in parallel answers; use single-model mode or explicitly select automatic authorization.";
         record.status = AgentToolStatus::Skipped;
         record.duration_ms = Some(0);
@@ -262,31 +293,15 @@ async fn before_tool_call(
         return Ok(ToolPreparation::Complete(record, content, Vec::new()));
     }
 
-    // Gate. The file/shell tools (read/write/edit/bash/grep/find/ls) are
-    // governed by a single per-conversation **session consent**: prompt once,
-    // then run freely with full-disk access for the rest of the conversation.
-    // `approval_policy`: "auto" implicitly consents (no prompt); "always_confirm"
-    // confirms each call (the per-call prompt IS the gate — no separate session
-    // consent); the legacy read-only policy prompts once per conversation. Everything else (MCP
-    // tools, etc.) keeps the existing per-call approval.
+    // A tool hook, a session grant and per-call approval are alternative ways to authorize a call.
     let skip = |record: &mut AgentToolCall, reason: &str| {
         record.status = AgentToolStatus::Skipped;
         record.completed_at = Some(chrono::Local::now().timestamp());
         record.error = Some(reason.to_string());
     };
 
-    if !hook_approved
-        && interactive_approval
-        && crate::chat::agent_preparation::tool_requires_session_consent(tool)
-    {
-        let policy = settings.chat_tools.approval_policy.as_str();
-        if policy == "always_confirm" {
-            if !host.request_tool_approval(ctx, &record).await {
-                skip(&mut record, "Tool call was not approved");
-                let content = record.error.clone().unwrap_or_default();
-                return Ok(ToolPreparation::Complete(record, content, Vec::new()));
-            }
-        } else if policy != "auto" && !host.request_session_consent(ctx).await {
+    if !hook_approved && needs_consent {
+        if !host.request_session_consent(ctx).await {
             skip(&mut record, "用户未授权本会话使用文件 / 命令工具");
             let content = record.error.clone().unwrap_or_default();
             return Ok(ToolPreparation::Complete(record, content, Vec::new()));
@@ -707,6 +722,7 @@ impl crate::chat::agent::execute::ToolExecutor for ApplicationToolExecutor {
             };
             before_tool_call(
                 &host,
+                self.dispatcher.as_ref(),
                 &self.snapshot.settings,
                 &self.snapshot.context(ctx),
                 self.definition(tool),

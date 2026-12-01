@@ -4,6 +4,7 @@ use tauri::{AppHandle, Manager};
 use crate::chat::agent::history::RuntimeMessage;
 #[cfg(test)]
 use crate::chat::agent::host::InputPersistence;
+use crate::chat::agent::host::ToolDispatchCheckpoint;
 use crate::chat::CompactionBoundaryRecord;
 use crate::mcp::{self, ChatToolDefinition};
 use crate::skills;
@@ -278,26 +279,38 @@ impl crate::chat::agent::AgentHost for ChatAgentHost {
             if self.suppress_partial_persist {
                 return;
             }
-            let (tool_records, segments) = crate::chat::agent_presentation::project_snapshot(
-                tool_records,
-                segments,
-                Some(&self.run_id),
-            );
-            if let Err(err) = persist_partial_assistant_snapshot(
+            if let Err(err) = self
+                .checkpoint_tool_dispatch(ToolDispatchCheckpoint {
+                    conversation_id,
+                    message_id,
+                    tool_records,
+                    segments,
+                    completed_messages: api_messages,
+                    history,
+                })
+                .await
+            {
+                eprintln!("persist partial assistant snapshot failed: {err}");
+            }
+        })
+    }
+
+    fn checkpoint_tool_dispatch<'a>(
+        &'a self,
+        checkpoint: ToolDispatchCheckpoint<'a>,
+    ) -> crate::chat::agent::AgentHostFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if self.suppress_partial_persist {
+                return Err("Task dispatch requires a single-model reply".into());
+            }
+            persist_assistant_draft(
                 &self.app,
-                conversation_id,
-                message_id,
-                &tool_records,
-                &segments,
-                api_messages,
-                history,
+                &self.run_id,
+                checkpoint,
                 self.source_anchor,
                 &self.source_branch_id,
             )
             .await
-            {
-                eprintln!("persist partial assistant snapshot failed: {err}");
-            }
         })
     }
 
@@ -483,41 +496,69 @@ impl crate::chat::agent::AgentHost for ProbeAgentHost {
         history: &'a kivio_agent_sdk::agent::SessionHistory,
     ) -> crate::chat::agent::AgentHostFuture<'a, ()> {
         Box::pin(async move {
-            let source = match crate::chat::repository::repository(&self.app)
-                .get(&self.app, conversation_id)
+            if let Err(error) = self
+                .checkpoint_tool_dispatch(ToolDispatchCheckpoint {
+                    conversation_id,
+                    message_id,
+                    tool_records,
+                    segments,
+                    completed_messages: api_messages,
+                    history,
+                })
                 .await
             {
-                Ok(conversation) => conversation.builtin_history,
-                Err(error) => {
-                    eprintln!("probe: cannot load draft source: {error}");
-                    return;
-                }
-            };
-            let Some(source) = source else {
-                return;
-            };
-            let (tool_records, segments) = crate::chat::agent_presentation::project_snapshot(
-                tool_records,
-                segments,
-                Some(&self.run_id),
-            );
-            if let Err(err) = persist_partial_assistant_snapshot(
+                eprintln!("probe: persist partial assistant snapshot failed: {error}");
+            }
+        })
+    }
+
+    fn checkpoint_tool_dispatch<'a>(
+        &'a self,
+        checkpoint: ToolDispatchCheckpoint<'a>,
+    ) -> crate::chat::agent::AgentHostFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let source = crate::chat::repository::repository(&self.app)
+                .get(&self.app, checkpoint.conversation_id)
+                .await
+                .map_err(crate::chat::repository::repository_error)?
+                .builtin_history
+                .ok_or("Conversation has no saved draft source")?;
+            persist_assistant_draft(
                 &self.app,
-                conversation_id,
-                message_id,
-                &tool_records,
-                &segments,
-                api_messages,
-                history,
+                &self.run_id,
+                checkpoint,
                 source.snapshot.active_leaf(),
                 &source.active_branch_id,
             )
             .await
-            {
-                eprintln!("probe: persist partial assistant snapshot failed: {err}");
-            }
         })
     }
+}
+
+async fn persist_assistant_draft(
+    app: &AppHandle,
+    run_id: &str,
+    checkpoint: ToolDispatchCheckpoint<'_>,
+    source_anchor: Option<kivio_agent_sdk::agent::EntryId>,
+    source_branch_id: &str,
+) -> Result<(), String> {
+    let (tools, segments) = crate::chat::agent_presentation::project_snapshot(
+        checkpoint.tool_records,
+        checkpoint.segments,
+        Some(run_id),
+    );
+    persist_partial_assistant_snapshot(
+        app,
+        checkpoint.conversation_id,
+        checkpoint.message_id,
+        &tools,
+        &segments,
+        checkpoint.completed_messages,
+        checkpoint.history,
+        source_anchor,
+        source_branch_id,
+    )
+    .await
 }
 
 #[cfg(debug_assertions)]
@@ -584,6 +625,30 @@ pub(super) struct RegistryToolExecutor {
     pub(super) video_analysis: tokio::sync::Mutex<crate::chat::video_analysis::VideoTool>,
 }
 impl crate::chat::tool_runtime::ToolDispatcher for RegistryToolExecutor {
+    fn read_workspace<'a>(
+        &'a self,
+        ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+    ) -> crate::chat::agent::AgentHostFuture<'a, Option<crate::native_tools::NativeToolWorkspace>>
+    {
+        Box::pin(async move {
+            let directory = self
+                .app
+                .state::<AppState>()
+                .settings_read()
+                .chat_tools
+                .native_tools
+                .working_directory
+                .clone();
+            mcp::registry::resolve_native_workspace(
+                &self.app,
+                &directory,
+                Some((ctx.tool_conversation_id, ctx.run_id)),
+            )
+            .await
+            .ok()
+        })
+    }
+
     fn call<'a>(
         &'a self,
         progress: &'a crate::chat::agent::execute::ToolProgress,

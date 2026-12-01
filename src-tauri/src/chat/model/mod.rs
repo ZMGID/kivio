@@ -33,9 +33,9 @@ use openai::OpenAiChatProvider;
 use responses::OpenAiResponsesProvider;
 pub use types::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ModelTransport<'a> {
-    client: &'a reqwest::Client,
+    client: reqwest::Client,
     runtime: &'a ProviderRuntimeState,
     retry_attempts: usize,
     request_debug: &'a (dyn Fn() -> Option<&'a RequestDebugState> + Sync),
@@ -68,6 +68,7 @@ struct ProviderConfig<'a> {
     claude_code: bool,
     codex_identity: bool,
     codex_oauth: bool,
+    chatgpt_plan: bool,
     antigravity: bool,
     opencode_free: bool,
 }
@@ -86,26 +87,45 @@ impl<'a> ProviderConfig<'a> {
             claude_code: crate::provider_request::is_claude_code_identity(provider),
             codex_identity: crate::provider_request::is_codex_identity(provider),
             codex_oauth: crate::provider_oauth::is_codex(provider),
+            chatgpt_plan: crate::provider_oauth::is_chatgpt(provider),
             antigravity: crate::provider_oauth::antigravity::is_provider(provider),
             opencode_free: provider.is_opencode_free(),
         }
     }
+}
 
-    // DeepSeek's built-in search uses Responses, or Messages on its Anthropic endpoint.
-    fn protocol_for_request(&self, request: &GenerateRequest) -> ProviderApiFormat {
-        if request.options.builtin_web_search
-            && request.options.tool_choice != ToolChoice::None
-            && crate::utils::is_official_deepseek_api(self.base_url)
-        {
-            if crate::utils::is_official_deepseek_anthropic_api(self.base_url) {
-                return ProviderApiFormat::AnthropicMessages;
-            }
-            if self.api_format == ProviderApiFormat::OpenAiChat {
-                return ProviderApiFormat::OpenAiResponses;
-            }
-        }
-        self.api_format
+fn adapt_request_protocol(
+    provider: &mut ModelProvider,
+    request: &mut GenerateRequest,
+) -> Result<(), ModelError> {
+    let deepseek_search = request.options.builtin_web_search
+        && request.options.tool_choice != ToolChoice::None
+        && crate::utils::is_official_deepseek_api(&provider.base_url);
+    if deepseek_search && crate::utils::is_official_deepseek_anthropic_api(&provider.base_url) {
+        provider.api_format = ProviderApiFormat::AnthropicMessages.as_str().into();
+        return Ok(());
     }
+    if provider.api_format_kind() != ProviderApiFormat::OpenAiChat {
+        return Ok(());
+    }
+    let defaults = provider.model_extra_body(&request.model);
+    let use_responses = deepseek_search
+        || reqwest::Url::parse(&provider.base_url)
+            .ok()
+            .is_some_and(|endpoint| {
+                kivio_agent_sdk::model::openai::chat_requires_responses(
+                    request, &endpoint, defaults,
+                )
+            });
+    if use_responses {
+        let defaults =
+            kivio_agent_sdk::model::responses::translate_chat_route_options(request, defaults)?;
+        if let Some(info) = provider.model_overrides.get_mut(&request.model) {
+            info.extra_body = Some(defaults);
+        }
+        provider.api_format = ProviderApiFormat::OpenAiResponses.as_str().into();
+    }
+    Ok(())
 }
 
 pub(crate) async fn generate_with_chat_provider(
@@ -141,13 +161,14 @@ async fn call_chat_provider(
     state: &AppState,
     provider: &ModelProvider,
     retry_attempts: usize,
-    request: GenerateRequest,
+    mut request: GenerateRequest,
     sink: Option<&mut (dyn StreamSink + Send)>,
 ) -> Result<GenerateOutput, ModelError> {
     crate::chat::video::validate_request(provider, &request)?;
-    let resolved = crate::provider_oauth::resolve_provider(state, provider)
+    let mut resolved = crate::provider_oauth::resolve_provider(state, provider)
         .await
         .map_err(ModelError::new)?;
+    adapt_request_protocol(&mut resolved, &mut request)?;
     let config = ProviderConfig::from_settings(&resolved);
     let request_debug = || state.request_debug_enabled().then(|| state.request_debug());
     let record_usage = |input: UsageRecordInput<'_>| crate::usage::record_model_call(state, input);
@@ -163,7 +184,7 @@ async fn call_chat_provider(
     let anthropic;
     let responses;
     let gemini;
-    let adapter: &(dyn LanguageModelProvider + Sync) = match config.protocol_for_request(&request) {
+    let adapter: &(dyn LanguageModelProvider + Sync) = match config.api_format {
         ProviderApiFormat::OpenAiChat => {
             openai = OpenAiChatProvider::new(transport, config);
             &openai
@@ -190,7 +211,7 @@ async fn call_chat_provider(
 #[cfg(test)]
 mod anonymous_http_tests {
     use super::*;
-    use crate::settings::{ModelProvider, ProviderCustomHeader};
+    use crate::settings::{ModelProvider, ProviderCustomHeader, ProviderProxyMode};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const FORMATS: [&str; 5] = [
@@ -275,13 +296,247 @@ mod anonymous_http_tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         };
-        provider.request.use_system_proxy = false;
         provider.request.custom_headers.push(ProviderCustomHeader {
             key: "X-Local-Routing".into(),
             value: "preserved".into(),
         });
         provider
+    }
+
+    #[tokio::test]
+    async fn codex_oauth_generation_uses_its_account_and_requires_streaming() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use serde_json::{json, Value};
+
+        let reply = format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"type":"response.output_text.delta","delta":"answer"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[]}})
+        );
+        let (url, server) = endpoint(vec![("200 OK", reply)], false).await;
+        let claims = json!({"https://api.openai.com/auth":{"chatgpt_account_id":"workspace"}});
+        let key = format!("test.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let mut provider = provider("openai_responses", url, vec![key.clone()]);
+        provider.request.oauth = Some(serde_json::from_value(json!({"provider":"codex"})).unwrap());
+        provider.request.cli_identity = "codex".into();
+        let state = crate::state::AppState::new_headless(Default::default(), std::env::temp_dir());
+        let adapter = OpenAiResponsesProvider::new(
+            ModelTransport::for_test(&state, &provider),
+            ProviderConfig::from_settings(&provider),
+        );
+        let result = adapter
+            .generate(GenerateRequest {
+                model: "local-model".into(),
+                system: "Answer briefly.".into(),
+                messages: vec![ModelMessage::text(ModelRole::User, "hello")],
+                tools: vec![],
+                options: GenerateOptions {
+                    max_tokens: 64,
+                    provider_options: json!({"store":true,"temperature":0.8,"previous_response_id":"stale"}),
+                    ..Default::default()
+                },
+                metadata: RequestMetadata::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.text, "answer");
+        let requests = server.await.unwrap();
+        let (headers, body) = requests[0].split_once("\r\n\r\n").unwrap();
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.contains("chatgpt-account-id: workspace"));
+        assert!(headers.contains("originator: kivio"));
+        assert!(headers.contains("accept: text/event-stream"));
+        assert!(headers.contains(&format!(
+            "authorization: bearer {}",
+            key.to_ascii_lowercase()
+        )));
+        assert!(!headers.contains("\r\nversion:"));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["instructions"], "Answer briefly.");
+        for field in ["max_output_tokens", "temperature", "previous_response_id"] {
+            assert!(body.get(field).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn chatgpt_plan_replays_local_tool_results_and_requires_completed_inference() {
+        use serde_json::{json, Value};
+
+        let call = json!({"type":"function_call","namespace":"kivio","id":"fc_1",
+            "name":"read","call_id":"call_1","arguments":"{\"path\":\"a\"}","status":"completed"});
+        let event = |event: Value| format!("data: {event}\n\n");
+        let done = |output: Value| {
+            event(
+                json!({"type":"response.completed","response":{"status":"completed","output":output}}),
+            )
+        };
+        let delta = event(json!({"type":"response.output_text.delta","delta":"partial"}));
+        let responses = vec![
+            (
+                "200 OK",
+                event(json!({"type":"response.output_item.done","item":call})) + &done(json!([])),
+            ),
+            (
+                "200 OK",
+                done(
+                    json!([{"type":"message","content":[{"type":"output_text","text":"answer"}]}]),
+                ),
+            ),
+            (
+                "200 OK",
+                delta.clone()
+                    + &event(json!({"type":"response.failed","response":{"error":{
+                "code":"subscription_sharing_usage_limit_exceeded","message":"app limit","param":"model"}}})),
+            ),
+            (
+                "200 OK",
+                event(
+                    json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}),
+                ),
+            ),
+            ("200 OK", delta),
+            (
+                "200 OK",
+                event(json!({"type":"response.failed","response":{"error":{
+                    "code":"server_is_overloaded","type":"service_unavailable_error","param":null,
+                    "headers":{"retry-after":"358","retry-after-ms":"358000"},
+                    "message":"Our servers are currently overloaded. Please try again later."}}})),
+            ),
+            (
+                "403 Forbidden",
+                json!({"detail":"region unavailable"}).to_string(),
+            ),
+        ];
+        let (url, server) = endpoint(responses, false).await;
+        let mut provider = provider("openai_responses", url, vec!["test-oauth".into()]);
+        provider.request.oauth =
+            Some(serde_json::from_value(json!({"provider":"chatgpt"})).unwrap());
+        provider.request.cli_identity = "codex".into();
+        let state = crate::state::AppState::new_headless(Default::default(), std::env::temp_dir());
+        let adapter = OpenAiResponsesProvider::new(
+            ModelTransport::for_test(&state, &provider),
+            ProviderConfig::from_settings(&provider),
+        );
+        let mut request = GenerateRequest {
+            model: "account-model".into(),
+            system: "Read the requested file.".into(),
+            messages: vec![ModelMessage::text(ModelRole::User, "read a")],
+            tools: vec![ModelTool {
+                name: "read".into(),
+                description: "Read a file".into(),
+                input_schema: json!({"type":"object"}),
+            }],
+            options: GenerateOptions {
+                max_tokens: 64,
+                builtin_web_search: true,
+                provider_options: json!({"temperature":0.9,"previous_response_id":"stale","metadata":{},"prompt_cache_options":{"ttl":"30m"},"store":true}),
+                ..Default::default()
+            },
+            metadata: RequestMetadata {
+                conversation_id: Some("conv_plan".into()),
+                ..Default::default()
+            },
+        };
+        let out = adapter
+            .stream(request.clone(), &mut |_: StreamPart| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(out.tool_calls[0].function_name, "read");
+        assert_eq!(out.tool_calls[0].arguments, json!({"path":"a"}));
+        request.messages.push(out.replay_message());
+        request.messages.push(ModelMessage {
+            role: ModelRole::Tool,
+            content: vec![MessagePart::ToolResult {
+                tool_call_id: out.tool_calls[0].id.clone(),
+                content: "file contents".into(),
+                is_error: false,
+                artifacts: vec![],
+            }],
+        });
+        assert_eq!(
+            adapter.generate(request.clone()).await.unwrap().text,
+            "answer"
+        );
+        let limit = adapter.generate(request.clone()).await.unwrap_err();
+        assert_eq!(
+            limit.provider_code.as_deref(),
+            Some("subscription_sharing_usage_limit_exceeded")
+        );
+        assert!(!limit.is_retryable_stream_error());
+        for detail in ["app limit", "model", "https://chatgpt.com/settings/usage"] {
+            assert!(limit.message.contains(detail));
+        }
+        assert!(adapter
+            .generate(request.clone())
+            .await
+            .unwrap_err()
+            .message
+            .contains("max_output_tokens"));
+        assert!(adapter
+            .generate(request.clone())
+            .await
+            .unwrap_err()
+            .is_retryable_stream_error());
+        let overload = adapter.generate(request.clone()).await.unwrap_err();
+        assert!(overload.is_retryable_stream_error(), "{overload}");
+        assert_eq!(overload.kind, ModelErrorKind::ProviderUnavailable);
+        assert_eq!(
+            overload.provider_code.as_deref(),
+            Some("server_is_overloaded")
+        );
+        assert_eq!(
+            overload.retry_after,
+            Some(std::time::Duration::from_secs(358))
+        );
+        let admission = adapter.generate(request).await.unwrap_err();
+        assert_eq!(admission.status, Some(403));
+        assert!(admission.message.contains("region unavailable"));
+
+        let requests = server.await.unwrap();
+        for wire in &requests {
+            let (headers, json) = wire.split_once("\r\n\r\n").unwrap();
+            let headers = headers.to_ascii_lowercase();
+            assert!(headers.starts_with("post /v1/responses "));
+            assert!(headers.contains("authorization: bearer test-oauth"));
+            assert!(headers.contains("accept: text/event-stream"));
+            for obsolete in [
+                "chatgpt-account-id:",
+                "originator:",
+                "openai-beta:",
+                "x-local-routing:",
+                "x-session-id:",
+            ] {
+                assert!(!headers.contains(obsolete), "{headers}");
+            }
+            let body: Value = serde_json::from_str(json).unwrap();
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["store"], false);
+            for field in [
+                "max_output_tokens",
+                "prompt_cache_options",
+                "previous_response_id",
+                "temperature",
+                "metadata",
+            ] {
+                assert!(body.get(field).is_none());
+            }
+            assert_eq!(body["tools"][0]["type"], "namespace");
+            assert_eq!(body["tools"][0]["tools"][0]["name"], "read");
+            assert_eq!(body["tools"][1]["type"], "web_search");
+        }
+        let next: Value =
+            serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(next["input"][0]["role"], "user");
+        assert_eq!(next["input"][1]["namespace"], "kivio");
+        assert_eq!(next["input"][1]["call_id"], "call_1");
+        assert_eq!(
+            next["input"][2],
+            json!({"type":"function_call_output","call_id":"call_1","output":"file contents"})
+        );
     }
 
     async fn call(
@@ -971,6 +1226,94 @@ mod anonymous_http_tests {
         }
     }
 
+    #[test]
+    fn official_chat_routes_function_tools_and_their_options_to_responses() {
+        use serde_json::json;
+        for (base, model, search, routed) in [
+            ("https://api.openai.com/v1", "gpt-6.2-sol", false, true),
+            ("https://api.deepseek.com/v1", "deepseek-v4-pro", true, true),
+            ("https://gateway.example/v1", "gpt-6.2-sol", false, false),
+        ] {
+            let mut provider = provider("openai_chat", base.into(), Vec::new());
+            let mut request = GenerateRequest {
+                model: model.into(),
+                system: String::new(),
+                messages: vec![ModelMessage::text(ModelRole::User, "Look this up.")],
+                tools: vec![ModelTool {
+                    name: "lookup".into(),
+                    description: "Look up a value".into(),
+                    input_schema: json!({"type":"object"}),
+                }],
+                options: GenerateOptions {
+                    builtin_web_search: search,
+                    provider_options: json!({"tool_choice":{"type":"function","function":{"name":"lookup"}}}),
+                    ..Default::default()
+                },
+                metadata: Default::default(),
+            };
+            adapt_request_protocol(&mut provider, &mut request).unwrap();
+            let config = ProviderConfig::from_settings(&provider);
+            if routed {
+                assert_eq!(config.api_format, ProviderApiFormat::OpenAiResponses);
+                assert_eq!(
+                    request.options.provider_options["tool_choice"],
+                    json!({"type":"function","name":"lookup"})
+                );
+            } else {
+                assert_eq!(config.api_format, ProviderApiFormat::OpenAiChat);
+                assert_eq!(
+                    request.options.provider_options["tool_choice"]["function"]["name"],
+                    "lookup"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn model_body_defaults_reach_each_endpoint_without_changing_delivery() {
+        use serde_json::{json, Value};
+        let state = crate::state::test_app_state();
+        for format in FORMATS {
+            for stream in [false, true] {
+                let (url, server) =
+                    endpoint(vec![("200 OK", success(format, stream))], false).await;
+                let mut provider = provider(format, url, Vec::new());
+                provider.model_overrides.insert("local-model".into(), crate::settings::ModelInfo {
+                    extra_body: Some(json!({"vendor_option": {"mode":"custom"}, "model":"wrong-route", "stream": !stream, "stream_options": {"include_usage":true}})),
+                    ..Default::default()
+                });
+                let output = call(&state, &provider, stream).await.unwrap();
+                assert_eq!(output.text, "anonymous ok");
+                let captured = server.await.unwrap();
+                let (headers, payload) = captured[0].split_once("\r\n\r\n").unwrap();
+                let body: Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(body["vendor_option"], json!({"mode":"custom"}), "{format}");
+                if !stream || matches!(format, "gemini" | "anthropic_messages" | "xai_responses") {
+                    assert!(body.get("stream_options").is_none(), "{format}");
+                }
+                if format == "gemini" {
+                    assert!(body.get("model").is_none());
+                    assert!(body.get("stream").is_none());
+                    assert_eq!(
+                        headers
+                            .lines()
+                            .next()
+                            .unwrap()
+                            .contains(":streamGenerateContent"),
+                        stream
+                    );
+                } else {
+                    assert_eq!(body["model"], "local-model");
+                    assert_eq!(
+                        body["stream"].as_bool().unwrap_or(false),
+                        stream,
+                        "{format}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn anonymous_model_protocols_reach_endpoint_and_return_response() {
         for format in FORMATS {
@@ -978,7 +1321,8 @@ mod anonymous_http_tests {
                 for stream in [false, true] {
                     let (url, server) =
                         endpoint(vec![("200 OK", success(format, stream))], false).await;
-                    let provider = provider(format, url, keys.clone());
+                    let mut provider = provider(format, url, keys.clone());
+                    provider.request.proxy_mode = ProviderProxyMode::Direct;
                     let state = crate::state::test_app_state();
                     let output = call(&state, &provider, stream).await.unwrap();
                     assert_eq!(output.text, "anonymous ok", "{format}, stream={stream}");
@@ -987,6 +1331,37 @@ mod anonymous_http_tests {
                     assert_anonymous(&captured[0]);
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_proxy_mode_selects_the_route_for_each_model_protocol() {
+        for format in FORMATS {
+            let (proxy_url, proxy) = endpoint(vec![("200 OK", success(format, true))], false).await;
+            let (origin, direct) = endpoint(vec![("200 OK", success(format, true))], false).await;
+            let mut state = crate::state::test_app_state();
+            state.http = reqwest::Client::builder()
+                .no_proxy()
+                .proxy(reqwest::Proxy::all(proxy_url.trim_end_matches("/v1")).unwrap())
+                .build()
+                .unwrap()
+                .into();
+            let mut provider = provider(format, "http://provider.test/v1".into(), Vec::new());
+            let output = call(&state, &provider, true).await.unwrap();
+            assert_eq!(output.text, "anonymous ok", "{format}");
+            assert!(
+                proxy.await.unwrap()[0].starts_with("POST http://provider.test/"),
+                "{format}"
+            );
+
+            provider.base_url = origin;
+            provider.request.proxy_mode = ProviderProxyMode::Direct;
+            let output = call(&state, &provider, true).await.unwrap();
+            assert_eq!(output.text, "anonymous ok", "{format}");
+            assert!(
+                direct.await.unwrap()[0].starts_with("POST /v1/"),
+                "{format}"
+            );
         }
     }
 
@@ -1089,6 +1464,68 @@ mod anonymous_http_tests {
     }
 
     #[tokio::test]
+    async fn responses_retry_records_the_body_that_succeeded_and_limits_learning_to_one_model() {
+        use serde_json::{json, Value};
+        let temp = tempfile::tempdir().unwrap();
+        let mut settings = crate::settings::Settings::default();
+        settings.chat_tools.request_debug_enabled = true;
+        let state = AppState::new_headless(settings, temp.path().join("usage"));
+        let (url, server) = endpoint(
+            vec![
+                (
+                    "400 Bad Request",
+                    json!({"error":{"message":"unsupported reasoning item"}}).to_string(),
+                ),
+                ("200 OK", success("openai_responses", false)),
+            ],
+            false,
+        )
+        .await;
+        let provider = provider("openai_responses", url.clone(), Vec::new());
+        let request = GenerateRequest {
+            model: "local-model".into(),
+            system: String::new(),
+            messages: vec![
+                ModelMessage {
+                    role: ModelRole::Assistant,
+                    content: vec![MessagePart::ReasoningItem {
+                        model: "local-model".into(),
+                        source: None,
+                        item: json!({"type":"reasoning","id":"rs_old","encrypted_content":"old","summary":[]}),
+                    }],
+                },
+                ModelMessage::text(ModelRole::User, "Continue"),
+            ],
+            tools: vec![],
+            options: Default::default(),
+            metadata: Default::default(),
+        };
+        let output = generate_with_chat_provider(&state, &provider, 1, request)
+            .await
+            .unwrap();
+        assert_eq!(output.text, "anonymous ok");
+        let bodies: Vec<Value> = server
+            .await
+            .unwrap()
+            .iter()
+            .map(|wire| serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["input"][0]["type"], "reasoning");
+        assert_eq!(bodies[1]["input"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            crate::chat::request_debug::snapshot(&state)[0].request.body,
+            bodies[1]
+        );
+        assert!(state
+            .provider_runtime()
+            .reasoning_replay_unsupported(&url, "local-model"));
+        assert!(!state
+            .provider_runtime()
+            .reasoning_replay_unsupported(&url, "other-model"));
+    }
+
+    #[tokio::test]
     async fn model_protocols_use_selected_client_and_record_provider_metadata() {
         let temp = tempfile::tempdir().unwrap();
         let mut settings = crate::settings::Settings::default();
@@ -1099,35 +1536,31 @@ mod anonymous_http_tests {
             "x-client-route",
             reqwest::header::HeaderValue::from_static("shared"),
         );
-        state.http = reqwest::Client::builder()
-            .no_proxy()
-            .default_headers(headers)
-            .build()
-            .unwrap();
+        state.http = crate::network_proxy::SharedHttp::fixed(
+            reqwest::Client::builder()
+                .no_proxy()
+                .default_headers(headers)
+                .build()
+                .unwrap(),
+        );
 
         for format in FORMATS {
-            for use_system_proxy in [true, false] {
-                let (url, server) = endpoint(vec![("200 OK", success(format, false))], false).await;
-                let mut provider = provider(format, url, Vec::new());
-                provider.request.use_system_proxy = use_system_proxy;
-                let output = call(&state, &provider, false).await.unwrap();
-                assert_eq!(output.text, "anonymous ok");
-                let captured = server.await.unwrap();
-                assert_eq!(
-                    header(&captured[0], "x-client-route"),
-                    use_system_proxy.then_some("shared")
-                );
-                assert_eq!(header(&captured[0], "x-local-routing"), Some("preserved"));
+            let (url, server) = endpoint(vec![("200 OK", success(format, false))], false).await;
+            let provider = provider(format, url, Vec::new());
+            let output = call(&state, &provider, false).await.unwrap();
+            assert_eq!(output.text, "anonymous ok");
+            let captured = server.await.unwrap();
+            assert_eq!(header(&captured[0], "x-client-route"), Some("shared"));
+            assert_eq!(header(&captured[0], "x-local-routing"), Some("preserved"));
 
-                let records = crate::chat::request_debug::snapshot(&state);
-                let record = records.first().unwrap();
-                assert_eq!(record.provider_id, provider.id);
-                assert_eq!(record.provider_name, provider.name);
-                assert_eq!(record.api_format, format);
-            }
+            let records = crate::chat::request_debug::snapshot(&state);
+            let record = records.first().unwrap();
+            assert_eq!(record.provider_id, provider.id);
+            assert_eq!(record.provider_name, provider.name);
+            assert_eq!(record.api_format, format);
         }
         let usage = crate::usage::today_usage(&state.usage_dir).unwrap();
-        assert_eq!(usage.summary.total_requests as usize, FORMATS.len() * 2);
+        assert_eq!(usage.summary.total_requests as usize, FORMATS.len());
     }
 
     #[tokio::test]
@@ -1144,8 +1577,24 @@ mod anonymous_http_tests {
                 false,
             )
             .await;
-            let provider = provider(format, url, vec!["invalid-key".into(), "valid-key".into()]);
+            let mut provider = provider(
+                format,
+                url,
+                vec![
+                    "disabled-first".into(),
+                    "invalid-key".into(),
+                    "disabled-backup".into(),
+                    "valid-key".into(),
+                ],
+            );
+            provider.disabled_key_indices = vec![0, 2];
             let state = crate::state::test_app_state();
+            let mut all_off = provider.clone();
+            all_off.disabled_key_indices = (0..all_off.api_keys.len()).collect();
+            let error = call_with_retries(&state, &all_off, false, 2)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("No enabled API keys"));
             // Unified RetryBudget counts key switches as retries; attempts=1 cannot
             // leave room to try the backup key after a 401.
             assert_eq!(

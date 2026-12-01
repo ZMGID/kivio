@@ -1,4 +1,49 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Preserve readable multiline terminal output without its display control sequences.
+pub(crate) fn strip_control_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI `ESC [ … final-byte`; other escapes drop just the next char.
+            if chars.next_if_eq(&'[').is_some() {
+                while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
+            } else {
+                chars.next();
+            }
+        } else if c == '\n' || c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Move an entry on the same filesystem without replacing its destination.
+pub(crate) fn rename_no_replace(source: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        Ok(renameat_with(
+            CWD,
+            source,
+            CWD,
+            target,
+            RenameFlags::NOREPLACE,
+        )?)
+    }
+    #[cfg(windows)]
+    {
+        use windows::{core::HSTRING, Win32::Storage::FileSystem::MoveFileW};
+        unsafe {
+            MoveFileW(
+                &HSTRING::from(source.as_os_str()),
+                &HSTRING::from(target.as_os_str()),
+            )
+        }
+        .map_err(|err| std::io::Error::from_raw_os_error(err.code().0 & 0xffff))
+    }
+}
 
 /// Strip the Windows `\\?\` / `\\?\UNC\` prefix that `fs::canonicalize` adds.
 ///

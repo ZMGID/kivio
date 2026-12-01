@@ -1,7 +1,7 @@
 # Kivio Rust 后端 Cargo 配置
 [package]
 name = "kivio"
-version = "4.0.0"
+version = "4.0.4"
 description = "Kivio Desktop - Screen-level AI assistant for macOS/Windows"
 authors = ["ZM"]
 license = "GPL-3.0-or-later"
@@ -41,12 +41,14 @@ kivio-agent-sdk = { path = "../crates/kivio-agent-sdk", features = ["skills", "m
 # 2.12 包含运行时和 Tao 的 DPI 句柄泄漏修复，避免 Windows 无边框缩放逐渐卡顿。
 tauri = { version = "2.12", features = ["tray-icon", "macos-private-api"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 # DeepSeek Harness 的用户设置是 YAML；模型探测必须结构化读取 models/providers 数组，
 # 不能用逐行字符串扫描（注释、引号、嵌套 route 都会误判）。
 serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
+yaml-edit = { version = "0.3.6", default-features = false }
 # OpenCode 官方配置允许 JSONC；与 cc-switch 一样用 JSON5 解析器兼容注释与尾逗号。
 json5 = "0.4"
+jsonc-parser = { version = "0.34", features = ["cst"] }
 schemars = "1.2.2"
 ts-rs = { version = "12.0.1", features = ["serde-json-impl"] }
 # gzip：api.rs 请求体压缩开关 + rapidocr 模型解包（跨平台）
@@ -84,11 +86,11 @@ axum-server = { version = "0.7", features = ["tls-rustls"] }
 rcgen = "0.13"
 
 # HTTP 客户端与异步运行时
-reqwest = { version = "0.13", features = ["json", "rustls", "multipart", "form", "stream"] }
-tokio = { version = "1", features = ["time", "process", "io-util", "net", "sync", "rt-multi-thread", "macros", "fs"] }
+reqwest = { version = "0.13", features = ["json", "rustls", "multipart", "form", "stream", "socks"] }
+tokio = { version = "1", features = ["time", "process", "io-std", "io-util", "net", "sync", "rt-multi-thread", "macros", "fs"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 quick-xml = { version = "0.41", features = ["serialize"] }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["codec", "io"] }
 scraper = "0.23"
 html-escape = "0.2"
 regex = "1"
@@ -117,7 +119,7 @@ similar = { version = "2.7", default-features = false }
 
 # 工具库
 base64 = "0.22"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native"] }
 # 连接器 OAuth（PKCE + DCR + loopback）：sha2 算 code_challenge，rand 生成 code_verifier，
 # url 构造/解析 authorize URL 与回调 query。
@@ -145,6 +147,7 @@ oar-ocr = { version = "0.8", default-features = false, features = ["simd"] }
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-23"] }
 croner = "4"
 jsonschema = { version = "0.60.2", default-features = false }
+jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
 
 # macOS 平台特有依赖（系统 API 调用）
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -168,10 +171,12 @@ screencapturekit = { version = "1.5", features = ["macos_14_0"] }
 # #[cfg(unix)] 代码在 Linux 构建会报 `use of undeclared crate libc`。
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 
 # Windows 平台特有依赖（屏幕截图、选中文本捕获）
 [target.'cfg(target_os = "windows")'.dependencies]
 xcap = "0.8"
+winapi-util = "0.1.11"
 # 直接调用以拿到 Mica 的真实结果。0.8+ 会传播 DwmSetWindowAttribute 的 HRESULT；
 # 旧版只按系统 build 判支持并丢弃调用失败，前端会误把透明外壳打开。
 window-vibrancy = "0.8"
@@ -185,6 +190,7 @@ windows = { version = "0.61.3", features = [
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Security",
+  "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Console",
   "Win32_System_DataExchange",
@@ -204,6 +210,7 @@ windows = { version = "0.61.3", features = [
 custom-protocol = ["tauri/custom-protocol"]
 
 [dev-dependencies]
+tauri = { version = "2.12", features = ["test"] }
 # Named DST zones keep schedule regressions independent of the process timezone.
 chrono-tz = "0.10"
 # 测试用：test-util 提供 tokio 暂停时钟（start_paused），让重试退避 sleep 在单测中瞬时跳过。

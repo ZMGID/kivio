@@ -6,6 +6,7 @@ import { subagentsApi } from '../../api/subagents'
 import { useRightDock } from '../hooks/useRightDock'
 import { requestDockDiffPreview, requestDockMarkdownPreview, requestDockPreview, requestDockSubagent } from './dockPreview'
 import { SubagentLifecycleEvent } from '../SubagentTimelineEvents'
+import { ChatMarkdown } from '../ChatMarkdown'
 import { RightDock } from './RightDock'
 
 const { loadedPanels } = vi.hoisted(() => ({ loadedPanels: [] as string[] }))
@@ -15,7 +16,7 @@ vi.mock('./FileTreePanel', () => {
   return {
     FileTreePanel: ({ active, previewRequest, revealPath }: {
       active: boolean
-      previewRequest: { kind: string; nonce: number; path?: string; text?: string } | null
+      previewRequest: { kind: string; nonce: number; path?: string; text?: string; line?: number } | null
       revealPath: string | null
     }) => (
       <div
@@ -23,6 +24,7 @@ vi.mock('./FileTreePanel', () => {
         data-active={active}
         data-preview-kind={previewRequest?.kind}
         data-preview-path={previewRequest?.path}
+        data-preview-line={previewRequest?.line}
         data-preview-nonce={previewRequest?.nonce}
       >
         <input aria-label="File search" defaultValue="" />
@@ -56,7 +58,11 @@ vi.mock('../../api/settingsCache', () => ({
   subscribeSettings: () => () => {},
 }))
 vi.mock('../../api/tauri', () => ({ api: {
+  openLocalFile: vi.fn(async () => {}),
   chatListBackgroundTasks: vi.fn(),
+  chatWorkflowRuns: vi.fn(async () => ({ runs: [] })),
+  onThreadWorkflowsChanged: vi.fn(async () => () => {}),
+  onAutomationRun: vi.fn(async () => () => {}),
   chatKillBackgroundCommand: vi.fn(),
   chatStopExternalBackgroundTask: vi.fn(),
   chatClearFinishedBackgroundTasks: vi.fn(),
@@ -153,6 +159,26 @@ describe('RightDock tabs', () => {
     expect(screen.getByRole('button', { name: /Review tests/ })).not.toHaveAttribute('aria-haspopup')
     expect(snapshot).toHaveBeenCalledWith('conv-1')
   })
+
+  it('shows saved external CLI subagents with their result and duration in Tasks', () => {
+    HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
+    HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
+    const title = "Running subagent 'reviewer' with inputs: { task: Inspect tests }"
+    render(<RightDock {...dockProps({ activeTab: 'tasks', externalAgentId: 'gemini', conversationMessages: [{
+      id: 'answer', role: 'assistant', timestamp: 1, content: '', tool_calls: [{
+        id: 'review', name: title, source: 'external_cli', status: 'success', started_at: 1796030000, completed_at: 1796030012,
+        arguments: { sessionUpdate: 'tool_call', kind: 'think', title }, result_preview: 'Tests verified',
+      }],
+    }] })} />)
+    fireEvent.click(screen.getByText('任务'))
+    const tasks = within(screen.getByRole('region', { name: '子代理' }))
+    fireEvent.click(tasks.getByText('已结束 · 1'))
+    const row = tasks.getByRole('button', { name: 'reviewer 已完成' })
+    expect(within(row).getByText('12s')).toBeVisible()
+    fireEvent.click(row)
+    expect(within(screen.getByRole('dialog', { name: 'reviewer' })).getByText('Tests verified')).toBeVisible()
+  })
+
   it('opens the same read-only sidebar from the chat and task list', async () => {
     vi.spyOn(subagentsApi, 'snapshot').mockResolvedValue({ runningCount: 0, agents: [{
       id: 'Scout', displayName: 'Review tests', parentId: 'Main', generation: 1, agentType: 'scout',
@@ -279,11 +305,11 @@ describe('RightDock tabs', () => {
     }
   })
 
-  it('renders panels immediately on opening without waiting for hover or an import', () => {
+  it('renders panels immediately on opening without waiting for hover or an import', async () => {
     const props = dockProps({ open: false })
     const { rerender } = render(<RightDock {...props} />)
-    expect(loadedPanels).toHaveLength(4)
-    expect(loadedPanels).toEqual(expect.arrayContaining(['files', 'git', 'pulls', 'terminal']))
+    // 文件 / Git / PR 随 Dock 静态加载；终端代码独立分包，见 RightDock.terminalLoading.test.tsx。
+    expect(loadedPanels).toEqual(expect.arrayContaining(['files', 'git', 'pulls']))
     expect(screen.queryByTestId('terminal-panel')).toBeNull()
 
     rerender(<RightDock {...props} open />)
@@ -295,7 +321,7 @@ describe('RightDock tabs', () => {
     expect(screen.getByTestId('git-panel')).toBeVisible()
 
     rerender(<RightDock {...props} open activeTab="terminal" openTabRequest={{ tab: 'terminal' }} />)
-    expect(screen.getByTestId('terminal-panel')).toHaveAttribute('data-active', 'true')
+    expect(await screen.findByTestId('terminal-panel')).toHaveAttribute('data-active', 'true')
   })
 
   it('exposes files, git, pull requests, terminal, and tasks — not trajectory', async () => {
@@ -403,6 +429,20 @@ describe('RightDock external requests', () => {
     window.localStorage.clear()
   })
 
+  it.each([
+    ['C:/Work/Kivio/src/chat/CompactionDivider.tsx#L23', 'CompactionDivider.tsx', '23'],
+    ['<docs/工程 说明.md:12>', 'docs/工程 说明.md', '12'],
+    ['file:///tmp/project/a%20b.py:3:2', 'a b.py', '3'],
+  ])('opens the clicked Markdown file link %s in the files panel', async (href, path, line) => {
+    render(<><DockHarness /><ChatMarkdown conversationId="conv-1" content={`[本地改动](${href})`} /></>)
+    await act(async () => {})
+    fireEvent.click(screen.getByRole('link', { name: /本地改动/ }))
+    const panel = screen.getByTestId('files-panel')
+    expect(panel).toBeVisible()
+    expect(panel).toHaveAttribute('data-preview-path', path)
+    expect(panel).toHaveAttribute('data-preview-line', line)
+  })
+
   it('shows the launcher on ordinary open but displays the first and repeated files previews', async () => {
     render(<DockHarness />)
     await act(async () => {})
@@ -480,7 +520,7 @@ describe('RightDock external requests', () => {
     fireEvent.click(screen.getByText('Toggle dock'))
     expect(screen.queryByTestId('terminal-panel')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '终端 t' }))
-    const terminal = screen.getByTestId('terminal-panel')
+    const terminal = await screen.findByTestId('terminal-panel')
     expect(terminal).toHaveAttribute('data-active', 'true')
 
     fireEvent.click(screen.getByRole('button', { name: '打开面板' }))

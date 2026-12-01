@@ -1,23 +1,25 @@
+import type { ExternalModelChange } from './externalModelEffort'
 import { memo } from 'react'
 import { ExternalLink } from 'lucide-react'
 import { IconButton } from '../components/Button'
 import { i18n, type Lang } from '../components/i18n'
-import { ExternalModelSelector, RuntimePicker } from './RuntimePicker'
-import { ModelSelector } from './ModelSelector'
+import { AgentModelPicker } from './AgentModelPicker'
 import { PermissionPicker } from './PermissionPicker'
 import { ExternalCliAccount } from './ExternalCliAccount'
-import { ThinkingLevelSelector } from './ThinkingLevelSelector'
+import type { CliAccountConversation } from './useChatCliAccountScope'
 import { SidebarToggleIcon } from './SidebarToggleIcon'
 import { usesNativeTitlebar } from './platform'
 import { WorkspaceActionsMenu, type WorkspaceEnvironment } from './dock/WorkspaceActionsMenu'
 import { ConversationHistoryBranches, type HistoryBranchActions } from './ConversationHistoryBranches'
 import type { WorkspaceUsageSource } from './dock/WorkspaceUsageSection'
-import type { AgentRuntimeConfig, ConversationContextState, DetectedExternalAgent, ThinkingLevel } from './types'
+import type { AgentRuntimeConfig, Conversation, ConversationContextState, DetectedExternalAgent, ThinkingLevel } from './types'
 
 export interface ConversationTitlebarControlsProps {
+  readOnly?: boolean
   activeAgentRuntime: AgentRuntimeConfig
   externalAgent?: DetectedExternalAgent
-  conversationId: string | null
+  conversation: (CliAccountConversation & Partial<Pick<Conversation, 'messages'>>) | null
+  draftProjectId?: string | null
   /** 有消息、或主窗已被弹出占住：锁死 kind / agent。 */
   runtimeLocked: boolean
   usesExternalRuntime: boolean
@@ -29,7 +31,7 @@ export interface ConversationTitlebarControlsProps {
   dockOpen: boolean
   uiLang: Lang
   onRuntimeChange: (runtime: AgentRuntimeConfig) => void | Promise<void>
-  onExternalModelChange: (model: string, reasoning?: string | null, serviceTier?: string | null) => void | Promise<void>
+  onExternalModelChange: ExternalModelChange
   onModelChange: (providerId: string, model: string) => void | Promise<void>
   onThinkingLevelChange: (level: ThinkingLevel | null) => void | Promise<void>
   onApprovalPolicyChange: (policy: string) => void
@@ -40,10 +42,12 @@ export interface ConversationTitlebarControlsProps {
   onToggleDock: () => void
   /** 会话工作目录；无项目对话也可能有（Git 仍只给项目对话）。 */
   workdir: string
+  workspaceReadOnly?: boolean
   /** 关联项目名；无项目对话不显示 Git。 */
   projectName: string | null
   onOpenGitPanel: () => void
   onOpenTasks: () => void
+  onOpenConversation?: (id: string) => void
   historyBranches?: HistoryBranchActions | null
   environment?: WorkspaceEnvironment | null
   usage?: WorkspaceUsageSource | null
@@ -52,9 +56,11 @@ export interface ConversationTitlebarControlsProps {
 
 /** 会话页顶栏控件。非 mac 渲染进全宽标题栏带，mac 仍留在主区 52px 顶栏。 */
 export const ConversationTitlebarControls = memo(function ConversationTitlebarControls({
+  readOnly = false,
   activeAgentRuntime,
   externalAgent,
-  conversationId,
+  conversation,
+  draftProjectId,
   runtimeLocked,
   usesExternalRuntime,
   usesChatRuntime,
@@ -74,56 +80,42 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
   onOpenPopout,
   onToggleDock,
   workdir,
+  workspaceReadOnly,
   projectName,
   onOpenGitPanel,
   onOpenTasks,
+  onOpenConversation,
   historyBranches,
   environment,
   usage,
   contextState,
 }: ConversationTitlebarControlsProps) {
-  // 工作区面板对所有 agent 对话可用；无项目对话里不含 Git，且默认收起（见 WorkspaceActionsMenu）。
+  // 工作区面板对所有 agent 对话可用；无项目对话里不含 Git。
+  const conversationId = conversation?.id ?? null
   const showWorkspace = !usesChatRuntime
   return (
-    <>
-      <div className="flex min-w-0 items-center gap-1">
-        <div className="shrink-0" data-tauri-drag-region="false">
-          <RuntimePicker
+    <fieldset className="contents" disabled={readOnly}>
+      <div key={conversationId} className="flex min-w-0 items-center gap-1">
+        <div className="min-w-0 max-w-full shrink" data-tauri-drag-region="false">
+          <AgentModelPicker
             agentRuntime={activeAgentRuntime}
-            onRuntimeChange={onRuntimeChange}
             conversationId={conversationId}
             locked={runtimeLocked}
+            busy={busy}
+            readOnly={readOnly}
+            providerId={activeProviderId}
+            model={activeModel}
+            thinkingLevel={thinkingLevel}
+            onRuntimeChange={onRuntimeChange}
+            onModelChange={onModelChange}
+            onExternalModelChange={onExternalModelChange}
+            onThinkingLevelChange={onThinkingLevelChange}
           />
         </div>
-        <div className="min-w-0 max-w-full shrink" data-tauri-drag-region="false">
-          {usesExternalRuntime ? (
-            <ExternalModelSelector
-              agentRuntime={activeAgentRuntime}
-              onModelChange={onExternalModelChange}
-              conversationId={conversationId}
-            />
-          ) : (
-            <ModelSelector
-              currentProviderId={activeProviderId}
-              currentModel={activeModel}
-              onModelChange={onModelChange}
-            />
-          )}
-        </div>
-        {!usesExternalRuntime && (
-          <div className="shrink-0 chat-thinking-pill-wrap" data-tauri-drag-region="false">
-            <ThinkingLevelSelector
-              currentProviderId={activeProviderId}
-              currentModel={activeModel}
-              value={thinkingLevel}
-              onChange={onThinkingLevelChange}
-            />
-          </div>
-        )}
         <div className="shrink-0" data-tauri-drag-region="false">
           <PermissionPicker
             agentRuntime={activeAgentRuntime}
-            conversationId={conversationId}
+            externalAgent={externalAgent}
             approvalPolicy={approvalPolicy}
             onApprovalPolicyChange={onApprovalPolicyChange}
             onSandboxChange={onSandboxChange}
@@ -132,7 +124,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
         </div>
         {usesExternalRuntime && (
           <div className="shrink-0" data-tauri-drag-region="false">
-            <ExternalCliAccount agent={externalAgent} conversationId={conversationId} />
+            <ExternalCliAccount agent={externalAgent} conversation={conversation} draftProjectId={draftProjectId} />
           </div>
         )}
       </div>
@@ -154,7 +146,9 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
           <ConversationHistoryBranches conversationId={conversationId} lang={uiLang} {...historyBranches} />
         )}
         {showWorkspace && (
-          <WorkspaceActionsMenu workdir={workdir} projectName={projectName} conversationId={conversationId} dockOpen={dockOpen} lang={uiLang} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState} />
+          <WorkspaceActionsMenu workdir={workdir} projectName={projectName} conversationId={conversationId}
+            conversationMessages={conversation?.messages} externalAgentId={activeAgentRuntime.kind === 'external' ? activeAgentRuntime.externalAgentId ?? undefined : undefined}
+            dockOpen={dockOpen} lang={uiLang} readOnly={readOnly || workspaceReadOnly} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} onOpenConversation={onOpenConversation} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState} />
         )}
         {usesNativeTitlebar && !usesChatRuntime && !dockOpen && (
           <div className="shrink-0" data-tauri-drag-region="false">
@@ -171,6 +165,6 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
           </div>
         )}
       </div>
-    </>
+    </fieldset>
   )
 })

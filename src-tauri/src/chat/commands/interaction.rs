@@ -1,14 +1,15 @@
 use std::{collections::HashMap, time::Duration};
 
 use serde_json::Value;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tokio::time::timeout;
 
 use crate::chat::agent::execute::truncate_chars;
 use crate::chat::attachments::{compose_text_attachments_for_api, TextAttachmentInput};
-use crate::chat::{AgentPlanState, ChatMessageSegment, ToolCallRecord};
+use crate::chat::{AgentPlanState, ChatMessage, ChatMessageSegment, Conversation, ToolCallRecord};
 use crate::external_agents::types::CapabilitySupport;
 use crate::state::AppState;
+use crate::utils::strip_control_chars;
 
 use super::catalog::strip_transcripts_for_frontend;
 
@@ -131,40 +132,19 @@ pub(crate) enum UserStopScope {
     BackgroundWait,
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct StopOutcome {
+    pub(crate) warning: Option<String>,
+}
+
 /// 取消指定对话的生成，或停止等待仍在后台运行的任务。
 #[tauri::command]
 pub(crate) async fn chat_cancel_stream(
     app: AppHandle,
-    state: State<'_, AppState>,
     conversation_id: String,
     scope: Option<UserStopScope>,
-) -> Result<(), String> {
-    let persisted = cancel_user_generation(
-        state.inner(),
-        &conversation_id,
-        scope.unwrap_or_default(),
-        || {
-            let last_user_id = crate::chat::storage::load_conversation(&app, &conversation_id)
-                .ok()
-                .filter(|conversation| {
-                    conversation.agent_runtime.kind == crate::chat::types::AgentRuntimeKind::Builtin
-                })
-                .and_then(|conversation| {
-                    conversation
-                        .messages
-                        .into_iter()
-                        .rev()
-                        .find(|message| message.role == "user")
-                        .map(|message| message.id)
-                });
-            last_user_id.map_or(Ok(()), |id| {
-                let path = crate::chat::draft_journal::stop_fence_path(&app, &conversation_id)?;
-                crate::chat::storage::atomic_write(&path, &id, "conversation stop marker")
-            })
-        },
-    );
-    pause_goal_after_cancel(&app, &conversation_id).await?;
-    persisted
+) -> Result<StopOutcome, String> {
+    stop_generation(&app, &conversation_id, Some(scope.unwrap_or_default())).await
 }
 
 pub(super) fn cancel_user_generation<R>(
@@ -186,41 +166,226 @@ pub(super) fn cancel_user_generation<R>(
 
 pub(crate) async fn cancel_stream(
     app: &AppHandle,
-    state: &AppState,
     conversation_id: &str,
-) -> Result<(), String> {
-    state.cancel_chat_generation(conversation_id);
-    pause_goal_after_cancel(app, conversation_id).await
+) -> Result<StopOutcome, String> {
+    stop_generation(app, conversation_id, None).await
 }
 
-async fn pause_goal_after_cancel(app: &AppHandle, conversation_id: &str) -> Result<(), String> {
-    if let Ok(conversation) = crate::chat::repository::repository(app)
-        .mutate(app, conversation_id, |conversation| {
-            if let Some(goal) = conversation
-                .goal_state
-                .as_mut()
-                .filter(|g| crate::chat::goal::is_running(g.status))
-            {
-                goal.version += 1;
-                goal.status = crate::chat::types::GoalStatus::Paused;
-                goal.status_reason = Some("Paused by user".into());
-                goal.active_run_id = None;
-                goal.updated_at = chrono::Local::now().timestamp();
-            }
-            Ok(())
+async fn stop_generation(
+    app: &AppHandle,
+    conversation_id: &str,
+    scope: Option<UserStopScope>,
+) -> Result<StopOutcome, String> {
+    let app_for_stop = app.clone();
+    let stopped_id = conversation_id.to_owned();
+    let repository = crate::chat::repository::repository(app);
+    let (goal, fence_result) = repository
+        .with_conversation_storage(
+            conversation_id,
+            move || {
+                // Capture the stopped Goal/turn while holding the same storage
+                // lock used by Send, Goal Resume/Edit and conversation deletion.
+                let path = crate::chat::storage::conversation_file_path(&app_for_stop, &stopped_id);
+                let goal = path
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|path| crate::chat::storage::conversation_stop_goal(path))
+                    .map(|goal| goal.filter(|goal| crate::chat::goal::is_running(goal.status)));
+                let state = app_for_stop.state::<AppState>();
+                let persist_fence = scope.is_some();
+                let capture = || {
+                    let fence = if persist_fence {
+                        path.and_then(|path| write_stop_fence(&app_for_stop, &stopped_id, &path))
+                    } else {
+                        Ok(())
+                    };
+                    (goal, fence)
+                };
+                Ok(if let Some(scope) = scope {
+                    cancel_user_generation(state.inner(), &stopped_id, scope, capture)
+                } else {
+                    state.cancel_chat_generation(&stopped_id);
+                    capture()
+                })
+            },
+            "stop conversation",
+        )
+        .await
+        .map_err(crate::chat::repository::repository_error)?;
+
+    let goal_result = match goal {
+        Ok(Some(goal)) => pause_stopped_goal(app, conversation_id, &goal).await,
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
+    let warning = match (fence_result, goal_result) {
+        (Ok(()), Ok(())) => None,
+        (Err(fence), Ok(())) => Some(format!("Generation stopped. Its stop marker could not be saved. {fence}")),
+        (Ok(()), Err(goal)) => Some(format!("Generation stopped. Goal state could not be published. {goal}")),
+        (Err(fence), Err(goal)) => Some(format!("Generation stopped. Its stop marker and Goal state could not be published. {fence}\n{goal}")),
+    };
+    Ok(StopOutcome { warning })
+}
+
+/// A stop can win before a reply or its first token is written. Anchor that stop
+/// on the question so it survives reload without inventing an assistant reply.
+pub(super) async fn mark_unanswered_stop(
+    app: &AppHandle,
+    conversation: &mut Conversation,
+) -> Result<(), String> {
+    let Some(user) = super::messages::last_turn_user(&conversation.messages) else {
+        return Ok(());
+    };
+    let user_id = &user.id;
+    let saved = crate::chat::repository::repository(app)
+        .mutate_if(app, &conversation.id, None, |latest| {
+            Ok(record_unanswered_stop(&mut latest.messages, user_id))
+        })
+        .await
+        .map_err(crate::chat::repository::repository_error)?;
+    if let Some(saved) = saved {
+        *conversation = saved;
+    }
+    Ok(())
+}
+
+fn record_unanswered_stop(messages: &mut [ChatMessage], user_id: &str) -> bool {
+    let Some(index) = super::messages::last_turn_user_index(messages) else {
+        return false;
+    };
+    let user = &mut messages[index];
+    if user.id != user_id || user.stream_outcome.as_deref() == Some("cancelled") {
+        return false;
+    }
+    user.stream_outcome = Some("cancelled".into());
+    true
+}
+
+#[cfg(test)]
+mod timeline_stop_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unanswered_question_records_an_early_stop() {
+        let message = |id: &str, role: &str| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "role": role, "content": "", "timestamp": 1
+            }))
+            .unwrap()
+        };
+        let mut messages = vec![message("first", "user"), message("next", "user")];
+        assert!(!record_unanswered_stop(&mut messages, "first"));
+        assert!(record_unanswered_stop(&mut messages, "next"));
+        assert_eq!(messages[1].stream_outcome.as_deref(), Some("cancelled"));
+        assert!(!record_unanswered_stop(&mut messages, "next"));
+        messages.push(message("reply", "assistant"));
+        messages[1].stream_outcome = None;
+        assert!(!record_unanswered_stop(&mut messages, "next"));
+        assert!(messages[1].stream_outcome.is_none());
+    }
+}
+
+fn write_stop_fence(app: &AppHandle, id: &str, path: &std::path::Path) -> Result<(), String> {
+    use crate::chat::storage;
+
+    if storage::conversation_uses_external_runtime(path)? {
+        return Ok(());
+    }
+    let conversation = storage::read_conversation_file(path, id)?;
+    let user = conversation
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user");
+    user.map_or(Ok(()), |message| {
+        let path = crate::chat::draft_journal::stop_fence_path(app, id)?;
+        storage::atomic_write(&path, &message.id, "conversation stop marker")
+    })
+}
+
+async fn pause_stopped_goal(
+    app: &AppHandle,
+    conversation_id: &str,
+    stopped_goal: &crate::chat::storage::RestartGoal,
+) -> Result<(), String> {
+    use crate::chat::repository::{
+        recover_committed, repository, repository_error, ConversationRepositoryError,
+    };
+
+    match repository(app)
+        .mutate_if(app, conversation_id, None, |conversation| {
+            Ok(pause_matching_goal(conversation, stopped_goal))
         })
         .await
     {
-        crate::chat::goal::emit_goal_state(app, &conversation);
+        Ok(Some(conversation)) => crate::chat::goal::emit_goal_state(app, &conversation),
+        Ok(None) => {}
+        Err(error @ ConversationRepositoryError::Committed { .. }) => {
+            let (conversation, warning) = recover_committed(app, error).await?;
+            crate::chat::goal::emit_goal_state(app, &conversation);
+            return Err(warning);
+        }
+        Err(error) => return Err(repository_error(error)),
     }
     Ok(())
+}
+
+fn pause_matching_goal(
+    conversation: &mut crate::chat::Conversation,
+    stopped_goal: &crate::chat::storage::RestartGoal,
+) -> bool {
+    let Some(goal) = conversation.goal_state.as_mut().filter(|goal| {
+        goal.id == stopped_goal.id
+            && goal.version == stopped_goal.version
+            && crate::chat::goal::is_running(goal.status)
+    }) else {
+        return false;
+    };
+    goal.version += 1;
+    goal.status = crate::chat::types::GoalStatus::Paused;
+    goal.status_reason = Some("Paused by user".into());
+    goal.active_run_id = None;
+    goal.updated_at = chrono::Local::now().timestamp();
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn delayed_stop_only_pauses_the_goal_version_it_captured() {
+    let mut conversation: crate::chat::Conversation = serde_json::from_value(serde_json::json!({
+        "id": "conv_stop", "title": "Stop", "provider_id": "provider", "model": "model",
+        "created_at": 1, "updated_at": 1, "messages": [],
+    }))
+    .unwrap();
+    assert!(conversation.goal_state.is_none());
+    let goal = crate::chat::goal::start(&mut conversation, "Check the run").unwrap();
+    let mut stopped = crate::chat::storage::RestartGoal {
+        id: goal.id,
+        version: goal.version,
+        status: goal.status,
+    };
+    // A Resume/Edit that wins the next storage slot advances this version.
+    conversation.goal_state.as_mut().unwrap().version += 1;
+    assert!(!pause_matching_goal(&mut conversation, &stopped));
+    assert_eq!(
+        conversation.goal_state.as_ref().unwrap().status,
+        crate::chat::GoalStatus::Active
+    );
+
+    stopped.version += 1;
+    assert!(pause_matching_goal(&mut conversation, &stopped));
+    assert_eq!(
+        conversation.goal_state.as_ref().unwrap().status,
+        crate::chat::GoalStatus::Paused
+    );
+    assert!(!pause_matching_goal(&mut conversation, &stopped));
 }
 
 /// 响应敏感工具调用确认。`always=true` 时额外把「本对话内该工具不再询问」落进
 /// `chat_tool_always_allow`——决策通道本身仍是 bool，三态只存在于这一层。
 #[tauri::command]
-pub(crate) fn chat_confirm_tool_call(
-    app: AppHandle,
+pub(crate) fn chat_confirm_tool_call<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<AppState>,
     interaction_id: String,
     approved: bool,
@@ -277,7 +442,13 @@ pub(crate) fn chat_list_background_tasks(
     state: State<AppState>,
     conversation_id: Option<String>,
 ) -> Vec<serde_json::Value> {
-    let wanted = conversation_id.as_deref();
+    background_task_rows(&state, conversation_id.as_deref())
+}
+
+pub(crate) fn background_task_rows(
+    state: &AppState,
+    wanted: Option<&str>,
+) -> Vec<serde_json::Value> {
     let mut out: Vec<(std::time::SystemTime, serde_json::Value)> = Vec::new();
 
     {
@@ -362,29 +533,42 @@ pub(crate) async fn chat_stop_external_background_task(
     conversation_id: String,
     task_id: String,
 ) -> Result<(), String> {
+    request_external_background_stop(&state, &conversation_id, &task_id, None).await?;
+    Ok(())
+}
+
+pub(crate) async fn request_external_background_stop(
+    state: &AppState,
+    conversation_id: &str,
+    task_id: &str,
+    required_kind: Option<&str>,
+) -> Result<bool, String> {
     let tasks = state.external_background_tasks();
-    let Some(target) = tasks.lookup_stop(&conversation_id, &task_id) else {
-        return Ok(());
+    let Some(target) = tasks.lookup_stop(conversation_id, task_id) else {
+        return Ok(false);
     };
-    if target.status != "running" {
-        return Ok(());
+    if target.status != "running" || required_kind.is_some_and(|kind| target.kind != kind) {
+        return Ok(false);
     }
     if state
         .external_live_sessions()
-        .is_identity_current(&conversation_id, &target.owner)
+        .is_identity_current(conversation_id, &target.owner)
     {
         if let Some(control) = target.owner.sender() {
-            let _ = control
+            control
                 .send(
                     crate::external_agents::session::live::SessionCommand::StopTask {
                         task_id: target.native_task_id,
                     },
                 )
-                .await;
+                .await
+                .map_err(|_| "The external CLI session closed before accepting the stop request")?;
+            tasks.mark_stopped(conversation_id, task_id);
+            return Ok(true);
         }
     }
-    tasks.mark_stopped(&conversation_id, &task_id);
-    Ok(())
+    tasks.mark_stopped(conversation_id, task_id);
+    Ok(false)
 }
 
 /// 从 UI 终止一个后台命令。复用 agent 的 `kill_background`（整组杀 + 标记 Killed）。
@@ -457,45 +641,19 @@ pub(crate) async fn chat_steer_message(
     conversation_id: String,
     steer_id: String,
     content: String,
+    attachments: Option<Vec<String>>,
     text_attachments: Option<Vec<TextAttachmentInput>>,
 ) -> Result<bool, String> {
-    if defer_command_injection(&content) {
-        return Ok(false);
-    }
-    let content = compose_text_attachments_for_api(&content, &text_attachments.unwrap_or_default());
-    let Some(message) = crate::chat::agent::SteeringMessage::new(steer_id, &content) else {
-        return Ok(false);
-    };
-    // 常驻 CLI 会话优先：这条对话由外部 CLI 在跑时，内置信箱根本没人来取。
-    if let Some((control, definition)) = state
-        .external_live_sessions()
-        .injection_control(&conversation_id)
-    {
-        if definition.steering != CapabilitySupport::Native {
-            return Ok(false);
-        }
-        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
-        let sent = control
-            .send(
-                crate::external_agents::session::live::SessionCommand::Steer {
-                    id: message.id,
-                    text: message.text,
-                    images: Vec::new(),
-                    kind: crate::external_agents::session::live::MessageInjectionKind::Steer,
-                    accepted: accepted_tx,
-                },
-            )
-            .await
-            .is_ok();
-        if !sent {
-            return Ok(false);
-        }
-        // actor 每条命令都会答复；真丢了（actor 中途没了）按未受理处理。
-        return Ok(accepted_rx.await.unwrap_or(false));
-    }
-    Ok(state
-        .chat_runtime()
-        .push_steering(&conversation_id, message))
+    inject_running_message(
+        &state,
+        conversation_id,
+        steer_id,
+        content,
+        attachments.unwrap_or_default(),
+        text_attachments,
+        crate::external_agents::session::live::MessageInjectionKind::Steer,
+    )
+    .await
 }
 
 // Commands need the normal send path's skill/protocol resolution. Returning false
@@ -508,6 +666,99 @@ fn defer_command_injection(content: &str) -> bool {
 #[cfg(test)]
 mod command_injection_tests {
     use super::defer_command_injection;
+
+    #[tokio::test]
+    async fn native_injection_preserves_attachments_and_requires_the_actor_receipt() {
+        use crate::external_agents::session::live::{
+            LaunchConfig, LiveSession, MessageInjectionKind, SessionCommand, SessionControl,
+        };
+        use std::sync::{atomic::AtomicBool, Arc};
+        for (agent, kind, receipt) in [
+            ("codex", MessageInjectionKind::Steer, true),
+            ("codex", MessageInjectionKind::Steer, false),
+            ("pi", MessageInjectionKind::FollowUp, true),
+        ] {
+            let state = crate::state::test_app_state();
+            let (sender, mut commands) = tokio::sync::mpsc::channel(1);
+            let (observed, observation) = tokio::sync::oneshot::channel();
+            let control = SessionControl::spawn(sender, async move {
+                let Some(SessionCommand::Steer {
+                    id,
+                    text,
+                    images,
+                    kind,
+                    accepted,
+                }) = commands.recv().await
+                else {
+                    panic!("missing input command");
+                };
+                let _ = observed.send((id, text, images.len(), kind));
+                let _ = accepted.send(receipt);
+            });
+            state.external_live_sessions().register(
+                "injection".into(),
+                LiveSession {
+                    control,
+                    _chat_credential: None,
+                    agent_id: agent.into(),
+                    cwd: "/tmp".into(),
+                    launch_config: LaunchConfig::default(),
+                    last_activity: std::time::Instant::now(),
+                    child_pid: None,
+                    turns_served: 1,
+                    busy: Arc::new(AtomicBool::new(true)),
+                },
+            );
+            let image = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("icons/32x32.png");
+            let accepted = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                super::inject_running_message(
+                    &state,
+                    "injection".into(),
+                    "q1".into(),
+                    "Look".into(),
+                    vec![
+                        image.to_string_lossy().into_owned(),
+                        "/tmp/notes.pdf".into(),
+                    ],
+                    Some(vec![crate::chat::attachments::TextAttachmentInput {
+                        name: "paste.txt".into(),
+                        content: "source material".into(),
+                    }]),
+                    kind,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(accepted, receipt);
+            let (id, text, images, actual_kind) = observation.await.unwrap();
+            assert_eq!(id, "q1");
+            assert_eq!(actual_kind, kind);
+            assert_eq!(images, 1);
+            assert!(
+                text.contains("Look")
+                    && text.contains("source material")
+                    && text.contains("/tmp/notes.pdf")
+            );
+        }
+        let state = crate::state::test_app_state();
+        let _generation = state.chat_runtime().begin_generation("builtin");
+        assert!(
+            !super::inject_running_message(
+                &state,
+                "builtin".into(),
+                "q1".into(),
+                "Look".into(),
+                vec!["/tmp/notes.pdf".into()],
+                None,
+                MessageInjectionKind::Steer,
+            )
+            .await
+            .unwrap(),
+            "a text-only runtime must preserve disk attachments for normal delivery"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn cancellation_releases_a_pending_request_without_poll_delay() {
@@ -564,6 +815,28 @@ pub(crate) async fn chat_follow_up_message(
     attachments: Vec<String>,
     text_attachments: Option<Vec<TextAttachmentInput>>,
 ) -> Result<bool, String> {
+    inject_running_message(
+        &state,
+        conversation_id,
+        follow_up_id,
+        content,
+        attachments,
+        text_attachments,
+        crate::external_agents::session::live::MessageInjectionKind::FollowUp,
+    )
+    .await
+}
+
+/// One delivery owner for both injection intents: preserve attachments and await the actor receipt.
+async fn inject_running_message(
+    state: &AppState,
+    conversation_id: String,
+    message_id: String,
+    content: String,
+    attachments: Vec<String>,
+    text_attachments: Option<Vec<TextAttachmentInput>>,
+    kind: crate::external_agents::session::live::MessageInjectionKind,
+) -> Result<bool, String> {
     if defer_command_injection(&content) {
         return Ok(false);
     }
@@ -577,7 +850,15 @@ pub(crate) async fn chat_follow_up_message(
         .external_live_sessions()
         .injection_control(&conversation_id)
     {
-        if definition.follow_up != CapabilitySupport::Native {
+        let support = match kind {
+            crate::external_agents::session::live::MessageInjectionKind::Steer => {
+                definition.steering
+            }
+            crate::external_agents::session::live::MessageInjectionKind::FollowUp => {
+                definition.follow_up
+            }
+        };
+        if support != CapabilitySupport::Native {
             return Ok(false);
         }
         let (images, degraded_images) = if definition.image_input == CapabilitySupport::Native {
@@ -597,17 +878,17 @@ pub(crate) async fn chat_follow_up_message(
         if content.trim().is_empty() && images.is_empty() {
             return Ok(false);
         }
-        let text = crate::chat::agent::SteeringMessage::new(follow_up_id.clone(), &content)
+        let text = crate::chat::agent::SteeringMessage::new(message_id.clone(), &content)
             .map(|message| message.text)
             .unwrap_or_default();
         let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
         let sent = control
             .send(
                 crate::external_agents::session::live::SessionCommand::Steer {
-                    id: follow_up_id,
+                    id: message_id,
                     text,
                     images,
-                    kind: crate::external_agents::session::live::MessageInjectionKind::FollowUp,
+                    kind,
                     accepted: accepted_tx,
                 },
             )
@@ -622,12 +903,17 @@ pub(crate) async fn chat_follow_up_message(
     if !image_paths.is_empty() || !file_paths.is_empty() {
         return Ok(false);
     }
-    let Some(message) = crate::chat::agent::SteeringMessage::new(follow_up_id, &content) else {
+    let Some(message) = crate::chat::agent::SteeringMessage::new(message_id, &content) else {
         return Ok(false);
     };
-    Ok(state
-        .chat_runtime()
-        .push_follow_up(&conversation_id, message))
+    Ok(match kind {
+        crate::external_agents::session::live::MessageInjectionKind::Steer => state
+            .chat_runtime()
+            .push_steering(&conversation_id, message),
+        crate::external_agents::session::live::MessageInjectionKind::FollowUp => state
+            .chat_runtime()
+            .push_follow_up(&conversation_id, message),
+    })
 }
 
 pub(super) fn emit_chat_plan_state(
@@ -727,8 +1013,8 @@ pub(crate) async fn request_tool_approval(
 }
 
 /// 同 `request_tool_approval`，但把用户选的那一档也带回来（计划批准的三选一）。
-pub(crate) async fn request_tool_approval_outcome(
-    app: &AppHandle,
+pub(crate) async fn request_tool_approval_outcome<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &AppState,
     conversation_id: &str,
     run_id: &str,
@@ -736,11 +1022,35 @@ pub(crate) async fn request_tool_approval_outcome(
     record: &ToolCallRecord,
     interaction_id: &str,
 ) -> crate::chat::interaction_state::ToolApprovalOutcome {
+    request_scoped_tool_approval(
+        app,
+        state,
+        conversation_id,
+        run_id,
+        generation,
+        record,
+        interaction_id,
+        true,
+    )
+    .await
+}
+
+pub(crate) async fn request_scoped_tool_approval<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    conversation_id: &str,
+    run_id: &str,
+    generation: u64,
+    record: &ToolCallRecord,
+    interaction_id: &str,
+    remember: bool,
+) -> crate::chat::interaction_state::ToolApprovalOutcome {
     // 用户此前对该工具按过「总是允许」→ 本对话内直接放行，不弹卡、不占挂起表。
     // 内置 agent 与外部 CLI 都走这个函数，所以一处判断两条路同时生效。
-    if state
-        .chat_interactions()
-        .has_tool_always_allow(conversation_id, &record.name)
+    if remember
+        && state
+            .chat_interactions()
+            .has_tool_always_allow(conversation_id, &record.name)
     {
         return crate::chat::interaction_state::ToolApprovalOutcome {
             approved: true,
@@ -748,10 +1058,11 @@ pub(crate) async fn request_tool_approval_outcome(
             always: true,
         };
     }
-    let rx = state.chat_interactions().begin_tool_approval(
+    let rx = state.chat_interactions().begin_scoped_tool_approval(
         interaction_id,
         conversation_id,
         &record.name,
+        remember,
     );
     let summary = format_tool_approval_summary(record);
     crate::chat::protocol::emit_run_event(
@@ -765,7 +1076,7 @@ pub(crate) async fn request_tool_approval_outcome(
             server_id: record.server_id.clone(),
             target: summary.target,
             arguments_preview: summary.detail,
-            sensitivity: "sensitive".to_string(),
+            sensitivity: if remember { "sensitive" } else { "once" }.to_string(),
         },
     );
     // 墙钟超时会把晚到的「允许」变成 Codex 的 `Rejected("rejected by user")`：卡片撤了，
@@ -791,7 +1102,7 @@ pub(crate) async fn request_tool_approval_outcome(
 }
 
 /// 通知前端撤掉某条审批卡（已超时 / 已取消 / 询问方已经不在了，答复不再有意义）。
-pub(crate) fn withdraw_tool_confirm(app: &AppHandle, interaction_id: &str) {
+pub(crate) fn withdraw_tool_confirm<R: tauri::Runtime>(app: &AppHandle<R>, interaction_id: &str) {
     crate::chat::protocol::withdraw_tool_approval(app, interaction_id);
 }
 
@@ -916,6 +1227,30 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                 .map(str::to_string)
         })
     };
+    if record.server_id.as_deref() == Some(crate::app_mcp::SERVER_NAME) {
+        match record.name.as_str() {
+            "kivio_feedback" => {
+                let title = parsed.as_ref().and_then(|value| value["title"].as_str());
+                let body = parsed.as_ref().and_then(|value| value["body"].as_str());
+                if let (Some(title), Some(body)) = (title, body) {
+                    return ToolApprovalSummary {
+                        target: Some(title.to_owned()),
+                        detail: format!("{title}\n\n{body}"),
+                    };
+                }
+            }
+            "kivio_environment" | "kivio_theme" => {
+                return ToolApprovalSummary {
+                    target: None,
+                    detail: parsed
+                        .as_ref()
+                        .and_then(|value| serde_json::to_string_pretty(value).ok())
+                        .unwrap_or_else(|| record.arguments.clone()),
+                };
+            }
+            _ => {}
+        }
+    }
     let mut target = None;
     let mut lines = Vec::new();
     // 工具名归一化：内置 agent 用小写 snake_case（`bash` / `write`），而**外部 CLI 报的是
@@ -923,6 +1258,22 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
     // 的话外部 CLI 的审批卡永远落进 `_` 分支、只剩一坨截断的 JSON（与 spec 第 23 条前端
     // 工具卡踩过的是同一个坑）。字段名同理：claude 用 `file_path`，我们用 `path`。
     match record.name.to_ascii_lowercase().as_str() {
+        crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL => {
+            target = field(&["agent"]);
+            let mode = match (field(&["sandbox_label"]), field(&["sandbox"])) {
+                (Some(label), Some(id)) => format!("{label} ({id})"),
+                (_, Some(id)) => id,
+                _ => "CLI 当前配置".into(),
+            };
+            lines.push(format!("目标运行模式：{mode}"));
+            if let Some(cwd) = field(&["cwd"]) {
+                lines.push(format!("工作目录：{cwd}"));
+            }
+            lines.push("目标 CLI 无法保证沿用当前对话的权限限制。允许后，这条子对话及后续发给它的消息将使用上面的运行模式。".into());
+            if let Some(task) = field(&["task", "title"]) {
+                lines.push(format!("任务：{}", truncate_chars(&task, 600)));
+            }
+        }
         "bash" | "run_command" | "write_stdin" => {
             if let Some(command) = field(&["command"]) {
                 target = Some(truncate_chars(
@@ -1091,22 +1442,4 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             detail: lines.join("\n"),
         }
     }
-}
-
-fn strip_control_chars(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            // CSI `ESC [ … final-byte`; other escapes drop just the next char.
-            if chars.next_if_eq(&'[').is_some() {
-                while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
-            } else {
-                chars.next();
-            }
-        } else if c == '\n' || c == '\t' || !c.is_control() {
-            out.push(c);
-        }
-    }
-    out.trim().to_string()
 }

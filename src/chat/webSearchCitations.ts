@@ -5,6 +5,7 @@
 // 拆成独立模块（非组件），避免 ToolCallBlock.tsx 触发 react-refresh/only-export-components。
 import type { ToolCallRecord } from './types'
 import { canonicalToolName } from './segments'
+import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
 
 export interface WebCitationView {
   /** 卡片目录里的 1-based 编号（对应答案正文里的 `[n]` 角标）。 */
@@ -55,7 +56,9 @@ export function hostOf(url: string): string {
 export function webSearchCardView(toolCall: ToolCallRecord): WebSearchCardView | null {
   const name = canonicalToolName(toolCall)
   if (name !== 'web_search' && name !== 'search_web') return null
-  const structured = asObject(toolCall.structured_content ?? toolCall.structuredContent)
+  const structured = kivioMcpInvocation(toolCall)?.name === 'kivio_web_search'
+    ? kivioMcpResult(toolCall)
+    : asObject(toolCall.structured_content ?? toolCall.structuredContent)
   if (!structured) return null
   const rawCitations = Array.isArray(structured.citations) ? structured.citations : []
   const citations = rawCitations

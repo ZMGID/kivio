@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { chatApi } from './api'
 import { dockApi } from './dock/api'
+import { cacheKey, resetPullRequestCache, writeCache } from './dock/pullRequestCache'
 import { ConversationList } from './ConversationList'
 import type { ConversationListItem } from './types'
 
@@ -45,6 +46,7 @@ function renderList(onRenameConversation = vi.fn()) {
 
 afterEach(() => {
   vi.restoreAllMocks()
+  resetPullRequestCache()
 })
 
 describe('ConversationList project branch', () => {
@@ -267,8 +269,8 @@ describe('ConversationList generating wave', () => {
   })
 })
 
-describe('ConversationList folder marker', () => {
-  it('shows the owning project as a glyph with its name as tooltip, not inline text', () => {
+describe('ConversationList folder marker and metadata slots', () => {
+  it('omits the project glyph from single-line rows while keeping the project name in tooltip', () => {
     vi.spyOn(dockApi, 'projectIcon').mockResolvedValue(null)
     render(
       <ConversationList
@@ -278,11 +280,117 @@ describe('ConversationList folder marker', () => {
         projects={[{ id: 'project', name: 'Kivio Mobile', root_path: '/p', created_at: 1, updated_at: 1 }]}
       />,
     )
-    expect(screen.getByLabelText('Kivio Mobile')).toBeInTheDocument()
+    expect(screen.queryByLabelText('Kivio Mobile')).not.toBeInTheDocument()
     const row = screen.getByRole('button', { name: '原会话标题' })
     fireEvent.mouseEnter(row)
     expect(row.title).toContain('Kivio Mobile')
     expect(screen.queryByText('Kivio Mobile')).not.toBeInTheDocument()
+  })
+
+  it('shows the external CLI icon in the trailing slot and hides it for Kivio built-in runtimes', () => {
+    const { container } = render(
+      <ConversationList
+        {...listProps}
+        conversations={[
+          { ...conversation, id: 'ext', title: '外部对话', agent_runtime: { kind: 'external', externalAgentId: 'claude' } },
+          { ...conversation, id: 'builtin', title: '内置对话', agent_runtime: { kind: 'builtin' } },
+        ]}
+      />,
+    )
+    expect(screen.getByLabelText('Claude Code')).toBeInTheDocument()
+    expect(container.querySelectorAll('.kv-conv-cli-icon')).toHaveLength(1)
+  })
+
+  it('places scheduled clock in left slot, prioritizes PR in left slot and spills clock to right, and fuses running/waiting states', () => {
+    writeCache(cacheKey('/repo', 'open'), {
+      status: 'ready',
+      hint: '',
+      viewer: 'alice',
+      repository: 'org/repo',
+      repositoryUrl: 'https://github.com/org/repo',
+      defaultBranch: 'main',
+      currentBranch: 'main',
+      current: null,
+      totalCount: 1,
+      items: [{
+        number: 148,
+        title: 'Tasks header polish',
+        url: 'https://github.com/org/repo/pull/148',
+        state: 'open',
+        createdAt: '2026-11-30T00:00:00Z',
+        updatedAt: '2026-11-30T00:00:00Z',
+        additions: 10,
+        deletions: 2,
+        changedFiles: 1,
+        headRef: 'feat/tasks-ui',
+        baseRef: 'main',
+        crossRepository: false,
+        author: 'alice',
+        authorAvatar: '',
+        labels: [],
+        comments: 0,
+        checks: 'success',
+        reviewDecision: '',
+        conflicting: false,
+        reviewRequested: false,
+      }],
+      endCursor: null,
+      hasMore: false,
+    })
+
+    const { container } = render(
+      <ConversationList
+        {...listProps}
+        projects={[{ id: 'p1', name: 'Kivio', root_path: '/repo', created_at: 1, updated_at: 1 }]}
+        conversations={[
+          {
+            ...conversation,
+            id: 'both-wait',
+            title: 'PR 与定时共存且等待审批',
+            project_id: 'p1',
+            worktree: { path: '/repo-wt/tasks', branch: 'feat/tasks-ui' },
+          },
+          {
+            ...conversation,
+            id: 'sched-run',
+            title: '仅定时且运行中',
+          },
+          {
+            ...conversation,
+            id: 'plain-wait',
+            title: '普通对话等待回复',
+          },
+        ]}
+        generatingConversationIds={new Set(['both-wait', 'sched-run', 'plain-wait'])}
+        waitingConversations={new Map([
+          ['both-wait', 'approval'],
+          ['plain-wait', 'input'],
+        ])}
+        scheduledTaskNamesByConversation={new Map([
+          ['both-wait', ['每日巡检']],
+          ['sched-run', ['晨报']],
+        ])}
+      />,
+    )
+
+    const rows = container.querySelectorAll('.kv-conv-row')
+    // Row 0: PR wins left slot with waiting ring (beats generating), scheduled clock spills to trailing, plus 待审批 pill & worktree branch glyph
+    expect(rows[0].querySelector('.kv-lead-icon[data-waiting]')).toBeInTheDocument()
+    expect(rows[0].querySelector('.kv-lead-wait-ring')).toBeInTheDocument()
+    expect(rows[0].querySelector('.kv-conv-trailing')?.textContent).toContain('待审批')
+    expect(rows[0].querySelector('.kv-conv-trailing [aria-label="定时任务：每日巡检"]')).toBeInTheDocument()
+    expect(rows[0].querySelector('.kv-conv-trailing [aria-label="Worktree 分支：feat/tasks-ui"]')).toBeInTheDocument()
+
+    // Row 1: Scheduled clock takes left slot with blue running orbit ring; no duplicate clock in trailing
+    expect(rows[1].querySelector('.kv-lead-icon[data-running]')).toBeInTheDocument()
+    expect(rows[1].querySelector('.kv-lead-orbit-ring')).toBeInTheDocument()
+    expect(rows[1].querySelector('.kv-conv-trailing [aria-label="定时任务：晨报"]')).toBeNull()
+
+    // Row 2: Plain conversation waiting shows amber wait mark (not running wave) + 待回复 pill
+    expect(rows[2].querySelector('.kv-run-mark[data-waiting]')).toBeInTheDocument()
+    expect(rows[2].querySelector('.kv-wait-mark')).toBeInTheDocument()
+    expect(rows[2].querySelector('.kv-run-mark-ring')).toBeNull()
+    expect(rows[2].querySelector('.kv-conv-trailing')?.textContent).toContain('待回复')
   })
 
   it('marks the selected row', () => {
@@ -292,6 +400,20 @@ describe('ConversationList folder marker', () => {
 })
 
 describe('ConversationList trailing status', () => {
+  it('shows a snoozed thread and its settled state when the snooze expires', () => {
+    vi.useFakeTimers()
+    try {
+      const triage = { unread: false, settled: true, snoozed_until: Date.now() + 60_000 }
+      render(<ConversationList {...listProps} conversations={[{ ...conversation, triage }]} />)
+      expect(screen.getByLabelText(/稍后处理/)).toBeInTheDocument()
+      act(() => vi.advanceTimersByTime(60_000))
+      expect(screen.getByLabelText('已处理')).toBeInTheDocument()
+      expect(screen.queryByLabelText(/稍后处理/)).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('shows no age in the row and puts the relative time into the row tooltip', () => {
     const nowSec = Math.floor(Date.now() / 1000)
     const { container } = render(

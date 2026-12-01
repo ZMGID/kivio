@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { useLayoutEffect } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GitRepoState } from '../../api/dockContracts'
 import { WorkspaceActionsMenu } from './WorkspaceActionsMenu'
@@ -6,6 +7,10 @@ import { ChatRouteKeepAlive } from '../ChatRouteKeepAlive'
 import { getNotices } from '../../components/appNoticeStore'
 import type { SubagentRoster } from '../../api/subagents'
 import type { BackgroundTaskInfo } from '../../api/tauri'
+import { patchSnapshot, reset as resetStream } from '../streamingStore'
+import type { ToolCallRecord } from '../types'
+
+const panelStorageKey = 'kivio-chat-workspace-panel'
 
 const mocks = vi.hoisted(() => ({
   badge: { state: null as GitRepoState | null, diffStat: null, loading: false },
@@ -15,7 +20,6 @@ const mocks = vi.hoisted(() => ({
   tasks: [] as BackgroundTaskInfo[],
   stopBackgroundTask: vi.fn(),
   getBranches: vi.fn(),
-  panelChoice: new Map<string, boolean>(),
   itemOverrides: {} as Record<string, boolean>,
   rememberedEditor: null as string | null,
   rememberEditor: vi.fn(),
@@ -48,13 +52,15 @@ vi.mock('./useGitBadge', () => ({
 vi.mock('../useBackgroundTasks', () => ({ useBackgroundTasks: () => mocks.tasks, stopBackgroundTask: mocks.stopBackgroundTask }))
 vi.mock('../useSubagentRoster', () => ({ useSubagentRoster: () => ({ roster: mocks.roster, refresh: vi.fn() }) }))
 vi.mock('../AgentAvatar', () => ({ AgentAvatar: () => null }))
-vi.mock('../AgentProgress', () => ({ AgentStatus: () => null }))
+vi.mock('../AgentProgress', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../AgentProgress')>(),
+  AgentStatus: () => null,
+}))
 vi.mock('../api', () => ({ chatApi: { getBranches: mocks.getBranches, generateCommitMessage: mocks.generateCommitMessage } }))
-vi.mock('../persistence', () => ({
+vi.mock('../persistence', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../persistence')>(),
   getRememberedEditor: () => mocks.rememberedEditor,
   rememberEditor: mocks.rememberEditor,
-  getWorkspacePanelOpen: (id: string) => mocks.panelChoice.get(id) ?? null,
-  rememberWorkspacePanelOpen: (id: string, open: boolean) => { mocks.panelChoice.set(id, open) },
   getWorkspaceItemOverrides: () => mocks.itemOverrides,
   rememberWorkspaceItemOverrides: (next: Record<string, boolean>) => { mocks.itemOverrides = next },
 }))
@@ -85,7 +91,7 @@ beforeEach(() => {
   mocks.badgeWorkdirs = []
   mocks.tasks = []
   mocks.stopBackgroundTask.mockResolvedValue(undefined)
-  mocks.panelChoice.clear()
+  window.localStorage.removeItem(panelStorageKey)
   mocks.itemOverrides = {}
   mocks.rememberedEditor = null
   mocks.roster = null
@@ -105,16 +111,34 @@ beforeEach(() => {
   })
   mocks.dockApi.gitSwitchBranch.mockResolvedValue({ ok: true, state: { ...ready, head: 'dev' }, stdout: '', stderr: '', message: '' })
   HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
+  HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
 })
 
 afterEach(() => {
   cleanup()
+  resetStream()
   vi.clearAllMocks()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
 describe('WorkspaceActionsMenu', () => {
+  it('reserves the destination panel width before the message list measures a switched conversation', () => {
+    const measured: string[] = []
+    function Conversation({ id }: { id: string }) {
+      useLayoutEffect(() => {
+        measured.push(document.documentElement.style.getPropertyValue('--chat-details-inset'))
+      }, [id])
+      return <WorkspaceActionsMenu workdir="/repo" projectName={id === 'loose' ? null : 'Repo'} conversationId={id} dockOpen={false} lang="zh" />
+    }
+    const view = render(<Conversation id="first" />)
+    measured.length = 0
+    view.rerender(<Conversation id="second" />)
+    view.rerender(<Conversation id="loose" />)
+    view.rerender(<Conversation id="first" />)
+    expect(measured).toEqual(['316px', '', '316px'])
+  })
+
   it.each(['center', 'settings'])('removes the inline panel and its menus on %s, restoring the saved choice on return', async (route) => {
     const panel = <WorkspaceActionsMenu workdir="/repo" projectName="Repo" conversationId="c1" dockOpen={false} lang="zh" />
     const view = render(<ChatRouteKeepAlive activeKey="conversation">{panel}</ChatRouteKeepAlive>)
@@ -162,6 +186,37 @@ describe('WorkspaceActionsMenu', () => {
     expect(within(panel).getByText('Finished')).toBeVisible()
     expect(within(panel).queryByText('已休眠')).not.toBeInTheDocument()
     expect(within(panel).getByRole('button', { name: '停止子代理 Active' })).toBeVisible()
+  })
+
+  it('shows live Grok subagents in the workspace and folds persisted results after completion', () => {
+    const live: ToolCallRecord = {
+      id: 'call-1', conversationId: 'c1', messageId: 'answer', name: 'subagent', source: 'external_cli', status: 'running',
+      arguments: { provider: 'grok', description: 'Review model releases' },
+    }
+    const remote: ToolCallRecord = { ...live, id: 'call-elsewhere', conversationId: 'c2',
+      arguments: { provider: 'grok', description: 'Other conversation agent' } }
+    const props = { workdir: '/repo', projectName: null, conversationId: 'c1', dockOpen: false, inlineAllowed: false, lang: 'zh' } satisfies Parameters<typeof WorkspaceActionsMenu>[0]
+    const view = render(<WorkspaceActionsMenu {...props} />)
+    act(() => patchSnapshot({ toolCalls: [live, remote], messageId: 'answer' }))
+    fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
+    const panel = within(screen.getByRole('dialog', { name: '工作区' }))
+    expect(panel.getByRole('button', { name: /Review model releases/ })).toBeVisible()
+    expect(panel.getByText('1 个运行中')).toBeVisible()
+    expect(panel.queryByText('Other conversation agent')).not.toBeInTheDocument()
+
+    view.rerender(<WorkspaceActionsMenu {...props} conversationMessages={[
+      { id: 'answer', role: 'assistant', content: '', timestamp: 1,
+        tool_calls: [{ ...live, status: 'success', result_preview: 'Release notes verified' }] },
+    ]} />)
+    expect(panel.queryByText('1 个运行中')).not.toBeInTheDocument()
+    act(() => resetStream())
+    expect(panel.getByText('Review model releases')).not.toBeVisible()
+    fireEvent.click(panel.getByText(/已结束/))
+    expect(panel.getByText('Review model releases')).toBeVisible()
+    fireEvent.click(panel.getByRole('button', { name: /Review model releases/ }))
+    const details = screen.getByRole('dialog', { name: 'Review model releases' })
+    fireEvent.pointerDown(within(details).getByText('Release notes verified'))
+    expect(details).toBeVisible()
   })
 
   it.each([
@@ -421,11 +476,8 @@ describe('WorkspaceActionsMenu', () => {
     expect(screen.getByRole('complementary', { name: '工作区' })).toBeInTheDocument()
     view.rerender(<WorkspaceActionsMenu {...props} projectName={null} conversationId="loose" />)
     expect(screen.queryByRole('complementary', { name: '工作区' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
-    expect(mocks.panelChoice.get('loose')).toBe(true)
     view.rerender(<WorkspaceActionsMenu {...props} projectName="Repo" conversationId="old" />)
-    fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
-    expect(mocks.panelChoice.get('old')).toBe(false)
+    expect(screen.getByRole('complementary', { name: '工作区' })).toBeInTheDocument()
   })
 
   it('omits folder rows for a chat without a working directory', () => {
@@ -433,8 +485,8 @@ describe('WorkspaceActionsMenu', () => {
     expect(within(panel).queryByRole('button', { name: /打开/ })).not.toBeInTheDocument()
   })
 
-  it('never restores an inline preference as an automatic popover on another conversation', () => {
-    mocks.panelChoice.set('saved-open', true)
+  it('never restores the auto-open preference as a popover on another conversation', () => {
+    window.localStorage.setItem(panelStorageKey, 'true')
     const props = { workdir: '/repo', projectName: 'Repo', dockOpen: true, inlineAllowed: false, lang: 'zh' as const }
     const view = render(<WorkspaceActionsMenu {...props} conversationId="first" />)
     view.rerender(<WorkspaceActionsMenu {...props} conversationId="saved-open" />)
@@ -442,28 +494,33 @@ describe('WorkspaceActionsMenu', () => {
     expect(mocks.badgeWorkdirs.every((workdir) => !workdir)).toBe(true)
   })
 
-  it('keeps inline and popover choices separate through window resizing', () => {
-    mocks.panelChoice.set('c1', false)
+  it('remembers titlebar toggles in a narrow window when the panel can open inline again', () => {
+    window.localStorage.setItem(panelStorageKey, 'false')
     const resize = (width: number) => act(() => {
       vi.stubGlobal('innerWidth', width)
       fireEvent(window, new Event('resize'))
     })
     resize(1200)
     render(<WorkspaceActionsMenu workdir="/repo" projectName="Repo" conversationId="c1" dockOpen={false} lang="zh" />)
+    expect(screen.queryByRole('complementary', { name: '工作区' })).not.toBeInTheDocument()
     resize(800)
-    fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
+    const toggle = screen.getByRole('button', { name: /^工作区/ })
+    fireEvent.click(toggle)
     expect(screen.getByRole('dialog', { name: '工作区' })).toBeInTheDocument()
+    fireEvent.click(toggle)
     resize(1200)
     expect(screen.queryByRole('complementary', { name: '工作区' })).not.toBeInTheDocument()
-    expect(mocks.panelChoice.get('c1')).toBe(false)
     resize(800)
     expect(screen.queryByRole('dialog', { name: '工作区' })).not.toBeInTheDocument()
+    fireEvent.click(toggle)
+    resize(1200)
+    expect(screen.getByRole('complementary', { name: '工作区' })).toBeInTheDocument()
   })
 
   it('restores an explicitly opened no-project panel after narrowing and widening the window', () => {
     render(<WorkspaceActionsMenu workdir="/repo" projectName={null} conversationId="new" dockOpen={false} lang="zh" />)
     fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
-    expect(mocks.panelChoice.get('new')).toBe(true)
+    expect(window.localStorage.getItem(panelStorageKey)).toBe('true')
     act(() => { vi.stubGlobal('innerWidth', 800); fireEvent(window, new Event('resize')) })
     expect(screen.queryByRole('dialog', { name: '工作区' })).not.toBeInTheDocument()
     act(() => { vi.stubGlobal('innerWidth', 1200); fireEvent(window, new Event('resize')) })
@@ -481,25 +538,50 @@ describe('WorkspaceActionsMenu', () => {
     expect(screen.queryByRole('dialog', { name: '工作区' })).not.toBeInTheDocument()
   })
 
-  it('unmounts nested menus when leaving the conversation', async () => {
-    const props = { workdir: '/repo', projectName: 'Repo', dockOpen: false, inlineAllowed: false, lang: 'zh' as const }
+  it.each([false, true])('unmounts nested menus when leaving the conversation (inlineAllowed=%s)', async (inlineAllowed) => {
+    const props = { workdir: '/repo', projectName: 'Repo', dockOpen: false, inlineAllowed, lang: 'zh' as const }
     const view = render(<WorkspaceActionsMenu {...props} conversationId="first" />)
-    fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
+    if (!inlineAllowed) fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
     await screen.findByRole('button', { name: '用 VS Code 打开' })
     fireEvent.click(screen.getByRole('button', { name: '选择打开方式' }))
     expect(screen.getByRole('menu')).toBeInTheDocument()
     view.rerender(<WorkspaceActionsMenu {...props} conversationId="second" />)
     expect(screen.queryByRole('menu')).not.toBeInTheDocument()
     expect(screen.queryByRole('dialog', { name: '工作区' })).not.toBeInTheDocument()
+    if (inlineAllowed) expect(screen.getByRole('complementary', { name: '工作区' })).toBeInTheDocument()
   })
 
-  it('keeps a manual collapse of a project chat across remounts', () => {
+  it('remembers the last manual toggle across projects, new chats and remounts', () => {
     const props = { workdir: '/repo', projectName: 'Repo', conversationId: 'new', dockOpen: false, lang: 'zh' as const }
     const view = render(<WorkspaceActionsMenu {...props} />)
     expect(screen.getByRole('complementary', { name: '工作区' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
+    expect(window.localStorage.getItem(panelStorageKey)).toBe('false')
+    view.rerender(<WorkspaceActionsMenu {...props} workdir="/other" projectName="Other" conversationId={null} />)
+    expect(screen.queryByRole('complementary', { name: '工作区' })).not.toBeInTheDocument()
     view.unmount()
-    render(<WorkspaceActionsMenu {...props} />)
+    const reopened = render(<WorkspaceActionsMenu {...props} conversationId="other" />)
+    expect(screen.queryByRole('complementary', { name: '工作区' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
+    expect(window.localStorage.getItem(panelStorageKey)).toBe('true')
+    reopened.unmount()
+    render(<WorkspaceActionsMenu {...props} projectName={null} />)
+    expect(screen.getByRole('complementary', { name: '工作区' })).toBeInTheDocument()
+  })
+
+  it('uses the most recent legacy toggle for any project', () => {
+    window.localStorage.setItem(panelStorageKey, '{"old-chat":true,"latest-chat":false}')
+    render(<WorkspaceActionsMenu workdir="/repo" projectName="Repo" conversationId="new" dockOpen={false} lang="zh" />)
+    expect(screen.getByRole('button', { name: /^工作区/ })).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it('responds to a workspace preference change from another window', () => {
+    render(<WorkspaceActionsMenu workdir="/repo" projectName="Repo" conversationId="c1" dockOpen={false} lang="zh" />)
+    expect(screen.getByRole('complementary', { name: '工作区' })).toBeInTheDocument()
+    act(() => {
+      window.localStorage.setItem(panelStorageKey, 'false')
+      window.dispatchEvent(new StorageEvent('storage', { key: panelStorageKey }))
+    })
     expect(screen.queryByRole('complementary', { name: '工作区' })).not.toBeInTheDocument()
   })
 
@@ -650,5 +732,6 @@ describe('WorkspaceActionsMenu', () => {
     expect(screen.getByRole('dialog', { name: '工作区' })).toBeInTheDocument()
     act(() => { fireEvent.keyDown(document, { key: 'Escape' }) })
     expect(screen.queryByRole('dialog', { name: '工作区' })).not.toBeInTheDocument()
+    expect(window.localStorage.getItem(panelStorageKey)).toBe('true')
   })
 })

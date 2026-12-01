@@ -13,7 +13,6 @@
   --border-strong: var(--theme-surface-border-strong);
   --border-input: var(--theme-surface-border-strong);
   --divider: var(--theme-surface-titlebar);
-  --accent-ring: color-mix(in srgb, var(--accent) 32%, transparent);
   --warn: #b86200;
   --warn-soft: color-mix(in srgb, var(--warn) 12%, var(--theme-surface));
   --success: #1f7a4d;
@@ -32,7 +31,10 @@
 
 .dark .kv,
 .kv[data-theme="dark"] {
-  --accent-ring: color-mix(in srgb, var(--accent) 32%, transparent);
+  --accent-ring: color-mix(in srgb, var(--accent) 22%, transparent);
+  --kv-focus-ring: color-mix(in srgb, var(--text) 42%, transparent);
+  --kv-focus-border: color-mix(in srgb, var(--text) 38%, var(--theme-surface-border-strong));
+  --kv-focus-halo: color-mix(in srgb, var(--text) 14%, transparent);
   --warn: #e6a04a;
   --success: #58c08a;
   --shadow-sm: 0 1px 1px rgba(0, 0, 0, 0.4);
@@ -584,13 +586,12 @@ summary.kv-group-title {
 /* ===== 共享基础控件 =====
    按钮、输入、选择、开关、分段、复选框的唯一样式来源。尺寸取自 index.css 的 --kv-control-*：
    同一行里的按钮、输入框、下拉框等高（md 28px / sm 24px），圆角一致。
-   状态约定：悬停加深边框或底色；键盘聚焦画强调色轮廓；文本输入聚焦为强调色边框 + 光环；
+   状态约定：悬停加深边框或底色；键盘聚焦画中性墨灰柔环；文本输入聚焦为深一阶中性边 + 淡光晕；
    禁用降低不透明度并换成禁止光标。页面样式只负责布局，不在外部重写这些状态。 */
 
-/* 键盘聚焦环。鼠标操作期间由 shared-surfaces.css 的 data-focus-source 规则统一隐藏。
-   选择器带 html[data-focus-source]，优先级需高于聊天外壳的 button:focus { outline: none }。 */
-html[data-focus-source="keyboard"] :is(.kv-btn, .kv-icon-btn, .kv-toggle, .kv-seg button, .kv-suggest-input-toggle, .kv-hotkey-clear, .kv-chip-x, .kv-search-clear):focus-visible {
-  outline: 2px solid var(--accent);
+/* 键盘聚焦环。鼠标操作期间由 shared-surfaces.css 的 data-focus-source 规则统一隐藏。 */
+html[data-focus-source="keyboard"] :is(.kv-btn, .kv-icon-btn, .kv-toggle, .kv-seg button, .kv-checkbox, .kv-suggest-input-toggle, .kv-hotkey-clear, .kv-chip-x, .kv-search-clear):focus-visible {
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 1px;
 }
 html[data-focus-source="keyboard"] .kv-btn.primary:focus-visible {
@@ -705,8 +706,8 @@ html[data-focus-source="keyboard"] .kv-btn.primary:focus-visible {
 .kv-select:focus-visible,
 .kv-select[aria-expanded="true"] {
   outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-ring);
+  border-color: var(--kv-focus-border);
+  box-shadow: 0 0 0 3px var(--kv-focus-halo);
 }
 .kv-select:focus { outline: none; }
 :is(.kv-input, .kv-textarea, .kv-select):disabled {
@@ -897,6 +898,7 @@ input[type="search"]::-webkit-search-decoration {
   padding-left: 28px;
   padding-right: 26px;
 }
+.kv-search .kv-input::placeholder { color: var(--color-neutral-600); }
 .kv-search-clear {
   position: absolute;
   right: 4px;
@@ -909,7 +911,7 @@ input[type="search"]::-webkit-search-decoration {
   padding: 0;
   border: none;
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text-muted);
   cursor: default;
   transition: background-color var(--kv-dur-fast) var(--kv-ease-out), color var(--kv-dur-fast) var(--kv-ease-out);
 }
@@ -973,10 +975,6 @@ input[type="search"]::-webkit-search-decoration {
 .kv-checkbox:is(:checked, :indeterminate)::before {
   opacity: 1;
   transform: none;
-}
-.kv-checkbox:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
 }
 .kv-checkbox:disabled {
   opacity: 0.5;
@@ -1558,7 +1556,7 @@ input[type="search"]::-webkit-search-decoration {
 .kv-provider-card:hover { border-color: var(--border-strong); }
 .kv-provider-card:active { background: var(--bg-input-subtle); }
 html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 1px;
 }
 /* 合成层提升只在拖拽排序期间启用，常态开启会让 WebView2 间歇性吞掉首个 pointer 事件。 */
@@ -1596,6 +1594,7 @@ html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
 .kv-provider-card-grip:hover { color: var(--text); }
 .kv-provider-card-grip:active { cursor: grabbing; }
 .kv-provider-card-icon {
+  position: relative;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -1606,12 +1605,41 @@ html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
   border-radius: 9px;
   background: var(--bg);
 }
+.kv-provider-card:has(.kv-provider-account-tag.ok) > .kv-provider-card-icon::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--bg);
+  border-radius: 50%;
+  background: var(--success);
+  pointer-events: none;
+}
 .kv-provider-card-text {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+.kv-provider-card-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  block-size: 18px;
+}
+.kv-provider-account-tag {
+  flex: 0 0 auto;
+  gap: 4px;
+  max-inline-size: 75%;
+  min-inline-size: 0;
+}
+.kv-provider-account-tag svg { flex-shrink: 0; }
+.kv-provider-account-tag > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .kv-provider-card-name {
   font-size: 13px;
@@ -1624,14 +1652,15 @@ html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
 }
 .kv-provider-card-url {
   font-size: 12px;
-  line-height: 1.35;
+  line-height: 16px;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .kv-provider-card.is-off .kv-provider-card-icon,
-.kv-provider-card.is-off .kv-provider-card-text { opacity: 0.55; }
+.kv-provider-card.is-off .kv-provider-card-name,
+.kv-provider-card.is-off .kv-provider-card-url { opacity: 0.55; }
 .kv-provider-card-tags,
 .kv-provider-card-actions {
   flex-shrink: 0;
@@ -1640,9 +1669,39 @@ html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
   gap: 6px;
 }
 .kv-provider-card-actions { gap: 4px; }
+.kv-provider-card-usage {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.kv-provider-card-usage-track {
+  inline-size: 64px;
+  block-size: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--bg-active);
+}
+.kv-provider-card-usage-track > span {
+  display: block;
+  block-size: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+.kv-provider-card-usage[data-level="warning"] .kv-provider-card-usage-track > span { background: var(--warn); }
+.kv-provider-card-usage[data-level="critical"] .kv-provider-card-usage-track > span { background: var(--danger); }
+.kv-provider-card-usage[data-level="critical"] .tabular-nums { color: var(--danger); }
+.kv-provider-card-usage[data-state="error"] { color: var(--text-faint); }
+.kv-provider-card.is-off .kv-provider-card-usage { opacity: 0.55; }
 .kv-provider-card-actions > .kv-toggle { margin-right: 6px; }
 @container settings-shell (max-width: 560px) {
   .kv-provider-card-tags { display: none; }
+  .kv-provider-card-usage-label,
+  .kv-provider-card-usage-track { display: none; }
 }
 
 /* 供应商顶栏：图标 + 名称 + 状态 + 测试 + 启用 + 删除，一行说清「是谁、通不通、开没开」。 */
@@ -2374,7 +2433,15 @@ html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
   align-items: center;
   gap: 4px;
 }
+.kv-cli-nav-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
 .kv-cli-nav-updates {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2418,7 +2485,7 @@ html[data-focus-source="keyboard"] .kv-provider-card:focus-visible {
   cursor: default;
 }
 html[data-focus-source="keyboard"] .kv-cli-nav-select:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: -2px;
 }
 /* 停用 / 未安装的压暗，选中或悬停时恢复，方便看清要操作的是谁。 */
@@ -2520,13 +2587,15 @@ html[data-focus-source="keyboard"] .kv-cli-nav-select:focus-visible {
 }
 .kv-cli-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   margin-bottom: 14px;
 }
 .kv-cli-head .kv-cli-iconbox { border-radius: 10px; }
 .kv-cli-head-main {
-  flex: 1;
+  flex: 1 1 max-content;
+  flex-wrap: wrap;
   min-width: 0;
   display: flex;
   align-items: baseline;
@@ -2688,12 +2757,13 @@ a.kv-btn { text-decoration: none; }
 .kv-cli-section { margin-top: 22px; }
 .kv-cli-section-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-height: 28px;
 }
 .kv-cli-section-title {
-  flex: 1;
+  flex: 1 1 max-content;
   min-width: 0;
   margin: 0;
   font-size: 13px;
@@ -2701,7 +2771,8 @@ a.kv-btn { text-decoration: none; }
   color: var(--text);
 }
 .kv-cli-section-actions {
-  flex-shrink: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2736,6 +2807,56 @@ a.kv-btn { text-decoration: none; }
   font-size: 12px;
   line-height: 1.5;
   color: var(--text-muted);
+}
+
+/* ---- 网络搜索页 ----
+   沿用上面的「左列表 + 右详情」。服务商列表比 CLI 长得多，左栏随页面滚动、不吸顶，
+   每行收成单行：图标、名称，右侧是承担的角色和配置状态点。 */
+.kv-websearch-nav {
+  position: static;
+  width: 232px;
+}
+.kv-websearch-defaults {
+  container: websearch-defaults / inline-size;
+}
+.kv-websearch-defaults .kv-row-control {
+  width: 240px;
+}
+@container websearch-defaults (max-width: 420px) {
+  .kv-websearch-defaults .kv-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+  }
+  .kv-websearch-defaults .kv-row-text { grid-column: 2; }
+  .kv-websearch-defaults .kv-row-control {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+}
+@container settings-shell (max-width: 720px) {
+  .kv-websearch-nav { width: 100%; }
+}
+.kv-websearch-nav .kv-cli-nav-select {
+  gap: 9px;
+  padding: 5px 0 5px 6px;
+}
+.kv-websearch-nav-group {
+  padding: 6px 8px 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-faint);
+}
+.kv-websearch-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.kv-websearch-dot.ok {
+  background: var(--success);
+  box-shadow: none;
 }
 
 /* ---- 供应商 ---- */
@@ -2800,7 +2921,7 @@ a.kv-btn { text-decoration: none; }
   background: var(--text-onaccent);
 }
 html[data-focus-source="keyboard"] .kv-cli-radio:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 1px;
 }
 
@@ -2939,7 +3060,7 @@ code.kv-cli-mono {
   opacity: 1;
 }
 html[data-focus-source="keyboard"] .kv-cli-entry:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--kv-focus-ring);
   outline-offset: 2px;
   border-radius: 6px;
 }
@@ -3445,6 +3566,15 @@ html[data-focus-source="keyboard"] .kv-cli-entry:focus-visible {
   background: var(--accent-soft);
   color: var(--accent);
 }
+.kv-provider-account-tag.ok {
+  color: color-mix(in srgb, var(--success) 75%, var(--text));
+}
+.kv-provider-account-tag.warn {
+  color: color-mix(in srgb, var(--warn) 75%, var(--text));
+}
+.kv-provider-account-tag.accent {
+  color: color-mix(in srgb, var(--accent) 75%, var(--text));
+}
 .kv-inline-error {
   font-size: 12px;
   color: var(--danger);
@@ -3633,7 +3763,8 @@ dialog.kv-modal::backdrop {
   outline: none;
 }
 .kv-pasted-text-editor-textarea:focus {
-  border-color: var(--ring, color-mix(in srgb, var(--accent) 45%, transparent));
+  border-color: var(--kv-focus-border);
+  box-shadow: 0 0 0 3px var(--kv-focus-halo);
 }
 .kv-model-picker-header {
   display: flex;
@@ -4156,8 +4287,8 @@ dialog.kv-modal::backdrop {
   transition: border-color var(--kv-dur-fast) var(--kv-ease-out), background-color var(--kv-dur-fast) var(--kv-ease-out);
 }
 .theme-card:hover:not(:disabled) { border-color: var(--theme-surface-border-strong); background: var(--theme-surface-soft); }
-.theme-card.is-selected { border-color: var(--accent); }
-.theme-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.theme-card.is-selected { border-color: var(--kv-focus-border); background: var(--theme-surface-soft); }
+.theme-card:focus-visible { outline: 2px solid var(--kv-focus-ring); outline-offset: 3px; }
 .theme-card:disabled { opacity: 0.55; cursor: not-allowed; }
 .theme-card-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .theme-card-mini { display: flex; height: 56px; overflow: hidden; border: 1px solid; border-radius: 6px; }

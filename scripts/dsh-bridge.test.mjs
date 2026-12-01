@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
 import vm from 'node:vm'
 import test from 'node:test'
 
@@ -15,10 +18,12 @@ function fixture(preset = 'standard', previous = { provider: 'deepseek-official'
       }
     },
     Buffer,
+    realpath,
+    isAbsolute,
     McpClient: { Config: value => value },
     carrierKeyOf: carrier => carrier?.parent,
     createUserMessage: message => ({ ...message, id: 'message-1' }),
-    process: { env: { DSH_AGENT_PRESET: preset, DSH_PERMISSION_MODE: 'read-only' } },
+    process: { platform: process.platform, env: { DSH_AGENT_PRESET: preset, DSH_PERMISSION_MODE: 'read-only' } },
     console,
   }
   vm.runInNewContext(source.slice(0, source.indexOf('export const name'))
@@ -41,6 +46,7 @@ function fixture(preset = 'standard', previous = { provider: 'deepseek-official'
   }
   Object.assign(server, {
     provider: 'deepseek-official', model: 'flash', sessions: new Map(),
+    sessionCreations: new Map(),
     lifetime: new AbortController(),
     assertLiveAgent: () => {},
     attachToWorkspace: async () => {},
@@ -54,6 +60,70 @@ function fixture(preset = 'standard', previous = { provider: 'deepseek-official'
   })
   return { server, agent, mounted, injected, services }
 }
+
+test('cold import lists and reads original top-level sessions without opening an agent', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'kivio-dsh-import-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const project = join(root, 'project')
+  const other = join(root, 'project2')
+  await Promise.all([mkdir(project), mkdir(other)])
+  const { server, agent, services } = fixture()
+  const input = [{ type: 'text', text: 'The original prompt' }, { type: 'image', attachment: { id: 'ref' } }]
+  const events = [
+    { type: 'user/message', time: 100, data: { source: { kind: 'user' }, content: input } },
+    { type: 'user/message', time: 150, data: { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'hidden' }] } },
+    { type: 'assistant/message', time: 200, data: { message: { content: [{ type: 'text', text: 'The original reply' }] } } },
+    { type: 'session/title', time: 210, data: { title: 'Native title' } },
+  ]
+  const store = new Map([
+    ['native-terminal-id', { header: { id: 'native-terminal-id', cwd: project }, events }],
+    ['sibling', { header: { id: 'sibling', cwd: other }, events }],
+    ['child', { header: { id: 'child', cwd: project, origin: 'subagent' }, events }],
+    ['moved', { header: { id: 'moved', cwd: project }, events: [...events, { type: 'workspace-root/change', data: { cwd: other } }] }],
+    ['empty', { header: { id: 'empty', cwd: project }, events: [] }],
+  ])
+  const opened = new Set()
+  server.ctx.agents = { resume: () => assert.fail('import must not activate a native session') }
+  server.ctx.attachments = { readImage: async ({ id }) => {
+    assert.equal(id, 'ref')
+    return { ref: { mediaType: 'image/png' }, data: Buffer.from('picture') }
+  } }
+  server.ctx.sessionPersistence = {
+    list: async () => [...store.values()],
+    open: async (id, access) => {
+      assert.equal(access, 'read')
+      opened.add(id)
+      return { ...store.get(id), read: async () => store.get(id), close: async () => opened.delete(id) }
+    },
+  }
+
+  const listed = await server.handleRequest('kivio/session.list', { cwd: project })
+  assert.deepEqual(JSON.parse(JSON.stringify(listed)), { sessions: [
+    { sessionId: 'native-terminal-id', cwd: project, title: 'Native title', updatedAt: 200, messageCount: 2 },
+  ] })
+  const history = await server.handleRequest('kivio/session.history', { cwd: project, sessionId: 'native-terminal-id' })
+  assert.deepEqual(JSON.parse(JSON.stringify(history)), { events: [
+    { type: 'user/message', time: 100, data: { content: [input[0], { type: 'image', mediaType: 'image/png', data: 'cGljdHVyZQ==' }] } },
+    { type: 'assistant/message', time: 200, data: { content: [{ type: 'text', text: 'The original reply' }] } },
+  ] })
+  for (const id of ['sibling', 'child', 'moved']) {
+    await assert.rejects(server.handleRequest('kivio/session.history', { cwd: project, sessionId: id }), /different project|subagent/)
+  }
+  await assert.rejects(server.handleRequest('session/open', {
+    sessionId: 'moved', resume: true, expectedCwd: project,
+  }), /does not match the imported project/)
+  agent.session.header.cwd = project
+  services.workingDirectory = { get: () => other }
+  server.ctx.agents.resume = async options => {
+    await options.setup({ agent }, agent)
+    return { agent }
+  }
+  await assert.rejects(server.handleRequest('session/open', {
+    sessionId: 'native-terminal-id', resume: true, expectedCwd: project,
+  }), /does not match the imported project/)
+  assert.equal(opened.size, 0)
+  assert.equal(server.sessions.size, 0)
+})
 
 test('custom presets reach the registry; old code sessions mount ptc', async () => {
   for (const [saved, expected] of [['my-reviewer', 'my-reviewer'], ['code', 'ptc']]) {
@@ -112,11 +182,22 @@ test('fresh and resumed agents mount their conversation MCP client after the pre
     const config = { transport: 'streamable-http', serverName: 'Kivio-server', url: 'http://127.0.0.1:1234/mcp',
       headers: { Authorization: 'Bearer conversation-only' }, toolCallTimeoutMs: 630_000 }
     server.kivioMcp = config
+    server.kivioMcpTools = ['tool_search', 'tool_call', 'unavailable']
     const calls = []
     services.agentPresets.mount = async () => calls.push('preset')
+    const definitions = new Map()
+    services.tools = { get: name => definitions.get(name) }
+    let approve
     const agentCtx = { plugin: async (plugin, options) => {
       assert.equal(plugin.Config(config), options)
       calls.push(options)
+      for (const name of ['mcp__Kivio-server__tool_search', 'mcp__Kivio-server__tool_call', 'mcp__third-party__tool_call']) {
+        definitions.set(name, { name })
+      }
+    }, on: (event, handler, options) => {
+      assert.equal(event, 'approval/request')
+      assert.equal(options.prepend, true)
+      approve = handler
     } }
     const agent = { id: 'session-1', session: { header: {} }, model: { current: () => ({}), select: () => {} } }
     const create = async options => { await options.setup(agentCtx, agent); return { agent } }
@@ -126,6 +207,17 @@ test('fresh and resumed agents mount their conversation MCP client after the pre
     assert.equal(calls[0], 'preset')
     assert.equal(calls[1], config)
     assert.equal(calls.length, 2)
+    assert.equal(agent.session.permissionPreset, 'read-only')
+    const decide = (toolName, owner = agent) => approve({ agent: owner, toolName }, () => 'ask')
+    for (const name of server.kivioMcpTools.slice(0, 2)) {
+      assert.equal(await decide(`mcp__Kivio-server__${name}`), 'allowed-once')
+    }
+    for (const name of ['mcp__third-party__tool_call', 'tool_call', 'bash', 'mcp__Kivio-server__unavailable']) {
+      assert.equal(await decide(name), 'ask')
+    }
+    assert.equal(await decide('mcp__Kivio-server__tool_call', { id: 'another-agent' }), 'ask')
+    definitions.set('mcp__Kivio-server__tool_call', { name: 'mcp__Kivio-server__tool_call' })
+    assert.equal(await decide('mcp__Kivio-server__tool_call'), 'ask')
   }
 })
 

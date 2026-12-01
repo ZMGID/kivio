@@ -1,11 +1,13 @@
-import type { ProviderApiFormat } from '../api/tauri'
+import type { Lang } from '../components/i18n'
+import type { ProviderApiFormat, ProviderOAuthConfig } from '../api/tauri'
 
 // Presets only prefill provider metadata. Models are fetched from the provider API
 // and explicitly enabled by the user.
 
 export type ProviderPreset = {
-  oauth?: 'codex' | 'kimi' | 'antigravity'
+  oauth?: ProviderOAuthConfig['provider']
   name: string
+  label?: Partial<Record<Lang, string>>
   /** OpenAI-compatible base URL, usually including /v1. */
   baseUrl: string
   /** 申请 API Key 的页面（在 API 密钥区显示「获取 API Key」引导链接）。本地/无需 key 的可省略。 */
@@ -18,14 +20,14 @@ export type ProviderPreset = {
 
 /** 顺序：赞助中转 → 国内 Coding / Token 套餐 → 一线实验室 → 云厂商/聚合 → 本地 → 少用的。 */
 export const PROVIDER_PRESETS: ProviderPreset[] = [
+  { name: 'ChatGPT', label: { zh: 'ChatGPT 登录', en: 'ChatGPT Sign In' }, baseUrl: 'https://api.openai.com/v1', apiFormat: 'openai_responses', oauth: 'chatgpt' },
   { name: 'Codex OAuth', baseUrl: 'https://chatgpt.com/backend-api/codex', apiFormat: 'openai_responses', oauth: 'codex' },
   { name: 'Kimi OAuth', baseUrl: 'https://api.kimi.com/coding/v1', oauth: 'kimi' },
   { name: 'Antigravity OAuth', baseUrl: 'https://daily-cloudcode-pa.googleapis.com', apiFormat: 'gemini', oauth: 'antigravity' },
   { name: 'OpenCode Free', baseUrl: 'https://opencode.ai/zen/v1' },
   {
-    name: 'Hezubus',
-    baseUrl: 'https://hezubus.cc/',
-    apiKeyUrl: 'https://hezubus.cc/console',
+    name: 'Crab-ai',
+    baseUrl: 'https://api-slb.crab-ai.net/v1',
     sponsored: true,
   },
   {
@@ -50,8 +52,24 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   },
   {
     name: 'OpenCode Go',
-    baseUrl: 'https://opencode.ai/zen/go/v1',
+    baseUrl: 'https://opencode.ai/inference/go/v1',
     apiKeyUrl: 'https://opencode.ai/auth',
+  },
+  {
+    name: 'OpenDesign Cloud',
+    baseUrl: 'https://amr-link.open-design.ai/v1',
+    apiKeyUrl: 'https://open-design.ai/cloud/dashboard',
+  },
+  {
+    name: 'Command Code (Chat)',
+    baseUrl: 'https://api.commandcode.ai/provider/v1',
+    apiKeyUrl: 'https://commandcode.ai/settings/keys',
+  },
+  {
+    name: 'Command Code (Messages)',
+    baseUrl: 'https://api.commandcode.ai/provider/v1',
+    apiKeyUrl: 'https://commandcode.ai/settings/keys',
+    apiFormat: 'anthropic_messages',
   },
   {
     name: 'DeepSeek',
@@ -81,6 +99,11 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     apiKeyUrl: 'https://platform.moonshot.cn/console/api-keys',
   },
   {
+    name: 'Moonshot Intl',
+    baseUrl: 'https://api.moonshot.ai/v1',
+    apiKeyUrl: 'https://platform.kimi.ai/console/api-keys',
+  },
+  {
     name: 'GLM',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
     apiKeyUrl: 'https://open.bigmodel.cn/usercenter/apikeys',
@@ -108,14 +131,59 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     apiKeyUrl: 'https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey',
   },
   {
+    name: 'Xiaomi MiMo',
+    baseUrl: 'https://api.xiaomimimo.com/v1',
+    apiKeyUrl: 'https://platform.xiaomimimo.com/',
+  },
+  {
+    name: 'LongCat',
+    baseUrl: 'https://api.longcat.chat/openai/v1',
+    apiKeyUrl: 'https://longcat.ai/platform',
+  },
+  {
+    name: 'Tencent TokenHub',
+    baseUrl: 'https://tokenhub.tencentmaas.com/v1',
+    apiKeyUrl: 'https://console.cloud.tencent.com/tokenhub/apikey?regionId=1',
+  },
+  {
+    name: 'Tencent TokenHub Intl',
+    baseUrl: 'https://tokenhub-intl.tencentcloudmaas.com/v1',
+    apiKeyUrl: 'https://console.tencentcloud.com/tokenhub/apikey?regionId=1',
+  },
+  {
     name: 'SiliconFlow',
     baseUrl: 'https://api.siliconflow.cn/v1',
     apiKeyUrl: 'https://cloud.siliconflow.cn/account/ak',
   },
   {
+    name: 'SiliconFlow Intl',
+    baseUrl: 'https://api.siliconflow.com/v1',
+    apiKeyUrl: 'https://cloud.siliconflow.com/account/ak',
+  },
+  {
     name: 'OpenRouter',
     baseUrl: 'https://openrouter.ai/api/v1',
     apiKeyUrl: 'https://openrouter.ai/keys',
+  },
+  {
+    name: 'Kilo Gateway',
+    baseUrl: 'https://ai-gateway.kilo.ai/api/v1',
+    apiKeyUrl: 'https://kilo.ai/docs/getting-started/setup-authentication#kilo-gateway-api-key',
+  },
+  {
+    name: 'ZenMux',
+    baseUrl: 'https://zenmux.ai/api/v1',
+    apiKeyUrl: 'https://zenmux.ai/platform/pay-as-you-go',
+  },
+  {
+    name: 'AIHubMix',
+    baseUrl: 'https://aihubmix.com/v1',
+    apiKeyUrl: 'https://console.aihubmix.com/',
+  },
+  {
+    name: 'Chutes',
+    baseUrl: 'https://llm.chutes.ai/v1',
+    apiKeyUrl: 'https://www.chutes.ai/docs/getting-started/authentication#api-keys',
   },
   {
     name: 'Grok',
@@ -157,6 +225,41 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     name: 'Perplexity',
     baseUrl: 'https://api.perplexity.ai',
     apiKeyUrl: 'https://www.perplexity.ai/settings/api',
+  },
+  {
+    name: 'PPIO',
+    baseUrl: 'https://api.ppio.com/openai/v1',
+    apiKeyUrl: 'https://ppio.com/settings/key-management',
+  },
+  {
+    name: 'Vercel AI Gateway',
+    baseUrl: 'https://ai-gateway.vercel.sh/v1',
+    apiKeyUrl: 'https://vercel.com/d?title=AI+Gateway+API+Keys&to=%2F%5Bteam%5D%2F~%2Fai-gateway%2Fapi-keys',
+  },
+  {
+    name: 'NVIDIA NIM',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    apiKeyUrl: 'https://build.nvidia.com/models',
+  },
+  {
+    name: 'Cerebras',
+    baseUrl: 'https://api.cerebras.ai/v1',
+    apiKeyUrl: 'https://cloud.cerebras.ai/',
+  },
+  {
+    name: 'DeepInfra',
+    baseUrl: 'https://api.deepinfra.com/v1/openai',
+    apiKeyUrl: 'https://deepinfra.com/dash/keys',
+  },
+  {
+    name: 'SambaNova',
+    baseUrl: 'https://api.sambanova.ai/v1',
+    apiKeyUrl: 'https://cloud.sambanova.ai/apis',
+  },
+  {
+    name: 'Novita AI',
+    baseUrl: 'https://api.novita.ai/openai/v1',
+    apiKeyUrl: 'https://novita.ai/settings/key-management',
   },
   {
     name: 'Ollama',

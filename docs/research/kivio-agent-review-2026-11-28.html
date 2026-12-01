@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Kivio Agent 的执行路径、状态归属、与 Pi 和 OpenCode 的比较，以及按优先级排列的优化建议。">
+  <title>Kivio Agent 架构审查</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f5f2eb;
+      --surface: #fffdf8;
+      --ink: #211f1a;
+      --muted: #57554c;
+      --line: #d8d1c4;
+      --accent: #8b3526;
+      --tint: #f1e1d6;
+      --green: #305647;
+      --green-bg: #e4eee6;
+      --dark: #252b26;
+      --body: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+      --mono: "Cascadia Code", Consolas, monospace;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-padding-top: 24px; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.75 var(--body); }
+    a { color: var(--accent); text-underline-offset: .21em; }
+    a:hover { text-decoration-thickness: 2px; }
+    :focus-visible { outline: 2px solid #a7422c; outline-offset: 4px; }
+    h1, h2, h3, p { margin: 0; }
+    h2 { font-size: clamp(1.65rem, 3vw, 2.3rem); line-height: 1.22; letter-spacing: -.035em; }
+    h3 { font-size: 1.13rem; line-height: 1.42; }
+    p + p { margin-top: .65rem; }
+    code { font-family: var(--mono); font-size: .89em; overflow-wrap: anywhere; }
+    ul, ol { padding-inline-start: 1.4rem; }
+    li + li { margin-top: .28rem; }
+    .skip { position: absolute; top: 8px; left: 8px; z-index: 2; padding: 8px 12px; background: var(--surface); transform: translateY(-160%); }
+    .skip:focus { transform: none; }
+    .hero { background: var(--dark); color: #f8f4e8; border-bottom: 4px solid #b75a41; }
+    .hero-inner { width: min(100% - 64px, 1280px); margin: auto; padding: 55px 0 60px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(230px, 306px); gap: 52px; align-items: end; }
+    .hero h1 { font-size: clamp(2.35rem, 5.7vw, 5rem); line-height: 1.05; letter-spacing: -.055em; }
+    .hero p { margin-top: 20px; color: #e9e7da; max-width: 44rem; font-size: 1.06rem; }
+    .meta { margin: 0; border-left: 1px solid #5c665a; padding-left: 23px; font-size: .875rem; }
+    .meta > div { display: grid; grid-template-columns: 5rem 1fr; gap: 8px; padding: 6px 0; }
+    .meta dt { color: #cbcfc3; }
+    .meta dd { margin: 0; }
+    .layout { width: min(100% - 64px, 1280px); margin: 0 auto; display: grid; grid-template-columns: 150px minmax(0, 1fr); column-gap: 38px; }
+    .contents { align-self: start; position: sticky; top: 28px; padding-top: 34px; }
+    .contents a { display: block; padding: 6px 0 6px 12px; border-left: 1px solid var(--line); color: var(--muted); text-decoration: none; font-size: .89rem; }
+    .contents a:hover, .contents a:focus-visible { border-color: var(--accent); color: var(--accent); }
+    main { min-width: 0; padding-bottom: 55px; }
+    section { padding: 35px 0; border-bottom: 1px solid var(--line); }
+    section > p { margin-top: 12px; }
+    .lead { font-size: 1.13rem; max-width: 53rem; }
+    .callout { margin-top: 19px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 1px solid var(--line); background: var(--surface); }
+    .callout > div { padding: 16px 18px; }
+    .callout > div + div { border-inline-start: 1px solid var(--line); }
+    .callout p { font-size: .91rem; color: var(--muted); margin-top: 6px; }
+    .stage { margin-top: 20px; }
+    .shared { padding: 14px 17px; background: var(--dark); color: #f8f4e8; border-radius: 6px; }
+    .shared p { margin-top: 4px; color: #e9e7da; font-size: .9rem; }
+    .lanes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; margin: 14px 0; }
+    .lane { border: 1px solid var(--line); background: var(--surface); border-radius: 6px; padding: 16px 17px; min-width: 0; }
+    .lane h3 { color: var(--green); }
+    .lane ol { margin: 8px 0 0; font-size: .92rem; }
+    .lanes li::marker { color: var(--green); font-family: var(--mono); }
+    .ref { margin-top: 9px; font-size: .84rem; color: var(--muted); }
+    .ref a { display: inline-block; margin-inline-end: .85rem; max-width: 100%; overflow-wrap: anywhere; }
+    .data { margin-top: 19px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: .91rem; }
+    caption { text-align: left; padding: 12px 14px; color: var(--muted); }
+    th, td { padding: 11px 14px; vertical-align: top; border-bottom: 1px solid var(--line); }
+    thead th { background: #ebe7dd; }
+    tbody tr:last-child > * { border-bottom: 0; }
+    .owners th[scope="row"] { width: 22%; }
+    .compare { min-width: 800px; }
+    .compare th[scope="row"] { width: 14%; }
+    .compare thead th:not(:first-child) { width: 28.65%; }
+    .scroll-hint { display: none; }
+    .facts { display: grid; gap: 10px; margin-top: 19px; }
+    .finding { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+    .finding:target { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .finding summary { padding: 14px 16px; cursor: pointer; }
+    .finding summary::marker { color: var(--accent); }
+    .finding summary:hover { background: #f3eee4; }
+    .finding h3 { display: inline; }
+    .tag { display: inline-block; color: var(--green); background: var(--green-bg); font: 700 .8rem/1.4 var(--mono); border-radius: 3px; padding: 3px 6px; margin-inline: 4px; }
+    .tag.p1 { color: var(--accent); background: var(--tint); }
+    .finding-body { padding: 1px 17px 16px; font-size: .94rem; }
+    .finding-body p { max-width: 57rem; }
+    .finding-body p + p { margin-top: .5rem; }
+    .steps { margin: 16px 0 0; list-style: none; padding: 0; counter-reset: phase; }
+    .steps li { border-top: 1px solid var(--line); padding: 13px 0; display: grid; grid-template-columns: 31px minmax(0, 1fr); gap: 12px; counter-increment: phase; }
+    .steps li::before { content: counter(phase); font: .94rem/1.8 var(--mono); color: var(--accent); }
+    .steps p { margin-top: 5px; color: var(--muted); }
+    .validation { margin-bottom: 0; }
+    .validation code { overflow-wrap: anywhere; }
+    footer { padding: 20px 0 0; font-size: .85rem; color: var(--muted); }
+    @media (max-width: 850px) {
+      .hero-inner, .layout { width: calc(100% - 40px); }
+      .hero-inner { grid-template-columns: 1fr; gap: 20px; padding: 38px 0; }
+      .meta { padding-inline-start: 12px; }
+      .layout { display: block; }
+      .contents { position: static; display: flex; flex-wrap: wrap; padding: 12px 0; gap: 3px 12px; border-bottom: 1px solid var(--line); }
+      .contents a { border: 0; padding: 6px 0; }
+      section { padding: 28px 0; }
+      .compare tr > :first-child { position: sticky; left: 0; box-shadow: 1px 0 var(--line); }
+      .compare tbody th { background: var(--surface); }
+      .scroll-hint { display: block; margin-top: 8px; color: var(--muted); font-size: .84rem; }
+    }
+    @media (max-width: 550px) {
+      .hero-inner, .layout { width: calc(100% - 30px); }
+      .callout, .lanes { grid-template-columns: 1fr; }
+      .callout > div + div { border-inline-start: 0; border-top: 1px solid var(--line); }
+      th, td { padding: 9px; }
+      .finding summary { padding: 12px; }
+      .finding h3 { font-size: 1rem; }
+    }
+    @media print {
+      :root { --paper: white; --surface: white; }
+      .hero { color: var(--ink); background: white; }
+      .hero p, .meta dt, .shared p, .shared { color: var(--ink); background: white; }
+      .hero-inner, .layout { width: 100%; display: block; }
+      .hero-inner { padding: 0 0 14px; }
+      .hero h1 { font-size: 30pt; }
+      .contents, .skip { display: none; }
+      .compare { min-width: 0; }
+      .data { overflow: visible; }
+      table { font-size: 8pt; }
+      tr, .finding, .steps li { break-inside: avoid; }
+      h2, h3 { break-after: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#main">跳到正文</a>
+  <header class="hero">
+    <div class="hero-inner">
+      <div>
+        <h1>Kivio Agent<br>架构审查</h1>
+        <p>发送、工具、上下文和恢复如何连接。对照 Pi、OpenCode v2、Codex 与 oh-my-pi，确定最值得先改的地方。</p>
+      </div>
+      <dl class="meta">
+        <div><dt>审查基线</dt><dd><code>8a25a050</code></dd></div>
+        <div><dt>项目版本</dt><dd><code>4.0.4</code> 工作树</dd></div>
+        <div><dt>核查日期</dt><dd><time datetime="2026-11-28">2026-11-28</time></dd></div>
+      </dl>
+    </div>
+  </header>
+  <div class="layout">
+    <nav class="contents" aria-label="报告目录">
+      <a href="#summary">结论</a>
+      <a href="#flow">执行路径</a>
+      <a href="#owners">状态与归属</a>
+      <a href="#compare">同类对照</a>
+      <a href="#findings">问题与建议</a>
+      <a href="#next">实施顺序</a>
+      <a href="#verification">验证范围</a>
+    </nav>
+    <main id="main">
+      <section id="summary">
+        <h2>优先修正完成态和中断恢复</h2>
+        <p class="lead">用户需要知道任务是否真的完成、停止后能从哪里接着做。当前最值得投入的是 Goal 的验收证据、检查点写入失败和命令退出状态。保留内置 SDK 与外部 CLI 的运行时分工，两条路径共用桌面对话和展示。</p>
+        <div class="callout">
+          <div><h3><a href="#goal">Goal 的验证容易失真</a></h3><p>一次成功的工具调用或一个有效附件引用，可能被当作通过验收。</p></div>
+          <div><h3><a href="#checkpoint">草稿写失败缺少可见结果</a></h3><p>检查点失败时只写日志，运行可以继续，恢复可能只能用更早的状态。</p></div>
+          <div><h3><a href="#shell">有限命令被误判为常驻</a></h3><p>npm 的参数分隔符会让 Vite 构建进入后台，只先返回作业 ID。</p></div>
+        </div>
+      </section>
+
+      <section id="flow">
+        <h2>一条发送入口，两条执行路径</h2>
+        <div class="stage" aria-label="Kivio Agent 执行路径">
+          <div class="shared">
+            <h3>接收消息并取得对话运行权</h3>
+            <p>React 聊天界面经 Tauri 进入 <code>chat_send_message</code>。<code>ChatSendReservation</code> 阻止同一对话重复启动。普通发送先保存用户消息，随后选择本轮回复路径。</p>
+          </div>
+          <div class="lanes">
+            <article class="lane">
+              <h3>内置 Kivio Agent</h3>
+              <ol>
+                <li>桌面宿主解析模型和权限，组装项目指令、技能目录、工具和历史。多答由宿主分派并合并结果。</li>
+                <li><code>session_policy::run_session</code> 调用 Rust SDK。SDK 在模型请求、工具执行和下一步之间推进，处理超限、空回复、取消和续跑。</li>
+                <li>运行时在模型步骤前及准备结束时接收新输入。工具由宿主做授权并执行，结果回到模型；用户可停止或从检查点继续。</li>
+              </ol>
+            </article>
+            <article class="lane">
+              <h3>外部 CLI 代理</h3>
+              <ol>
+                <li>运行时注册表和适配器选择本机 CLI，使用绑定的原生会话及原工作目录续聊。</li>
+                <li>Pi 走 RPC，OpenCode 走 ACP，Codex 走 App Server。各 CLI 管自己的模型循环；Kivio 投影事件并接入受授权的工具。</li>
+                <li>回退时按协议对齐原生历史。部分适配器建立新会话并补一次可见历史。显示快照和原生上下文各自持有。</li>
+              </ol>
+            </article>
+          </div>
+          <div class="shared">
+            <h3>流式展示由协议层维护，持久状态由仓库提交</h3>
+            <p>协议按运行 ID 和序号维护流式状态，窗口重开可同步。仓库以 revision 提交对话。看到流式内容、SDK 返回结果和终态落盘是三个时点。</p>
+          </div>
+        </div>
+        <p class="ref"><a href="../../src/chat/api.ts#L1724">前端发送绑定 · api.ts:1724</a><a href="../../src-tauri/src/chat/commands/send.rs#L80">发送与保存 · send.rs:80</a><a href="../../src-tauri/src/chat/commands/reply.rs#L249">运行时分支 · reply.rs:249</a><a href="../../src-tauri/src/chat/session_policy.rs#L426">Rust 宿主 · session_policy.rs:426</a><a href="../../src-tauri/src/chat/protocol.rs#L1077">流式与重连 · protocol.rs:1077</a><a href="../adr/0006-rewind-realigns-external-cli-sessions.md">外部会话回退 · ADR-0006</a></p>
+        <p>Kivio Chat 共享内置基础设施，并在准备回复时选择自己的提示词和工具。下文的内置运行时分析以 Kivio Agent 为主。当前桌面通过同进程拥有的异步任务执行内置工具，历史上的独立 Agent worker 设计已标记为未采用。</p>
+        <p class="ref"><a href="../../src-tauri/src/chat/commands/reply.rs#L381">Chat 与 Agent 的分流 · reply.rs:381</a><a href="../kivio-agent-runtime-architecture.md">历史架构方案及其状态</a></p>
+      </section>
+
+      <section id="owners">
+        <h2>从动作找到状态负责人</h2>
+        <div class="data" tabindex="0" role="region" aria-label="模块归属表">
+          <table class="owners">
+            <thead><tr><th scope="col">模块</th><th scope="col">负责什么</th><th scope="col">先读哪里</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">桌面运行与仓库</th><td>发送预留、停止 epoch、对话 revision、回复与多答提交。中间草稿进日志，启动时恢复，已提交的终态优先。</td><td><a href="../../src-tauri/src/chat/commands/reply_runtime.rs#L74">发送预留</a> · <a href="../../src-tauri/src/chat/repository.rs#L994">对话仓库</a> · <a href="../../src-tauri/src/chat/draft_journal.rs#L160">草稿恢复</a></td></tr>
+              <tr><th scope="row">Rust SDK</th><td>单次运行的步骤、工具结果、预算和结束原因。<code>SessionHistory</code> 保存事实及分支，按活动分支投影模型上下文。库用户能用 <code>AgentSession</code>，桌面直接接宿主协议。</td><td><a href="../../crates/kivio-agent-sdk/src/agent/loop_.rs#L266">模型循环</a> · <a href="../../crates/kivio-agent-sdk/src/agent/session_history.rs#L67">会话历史树</a> · <a href="../../crates/kivio-agent-sdk/README.md">SDK 契约</a></td></tr>
+              <tr><th scope="row">模型和上下文</th><td>供应商适配器生成请求，应用策略负责历史投影、压缩预算和媒体处理。上下文压缩影响发给模型的视图。应用记忆独立保存，L1 最多 5,000 字节，溢出的旧内容归档到 L2，L2 可检索。</td><td><a href="../../crates/kivio-agent-sdk/src/model/mod.rs">模型适配</a> · <a href="../../src-tauri/src/chat/context_policy.rs#L195">上下文准备</a> · <a href="../../src-tauri/src/chat/memory.rs#L598">L1 与 L2</a></td></tr>
+              <tr><th scope="row">工具、技能与 Hook</th><td>对话资源快照持有技能目录及插件资源，技能正文按需读取。工具目录应用模式和角色过滤。低频原生工具用 <code>tool://</code> 发现，执行时依据目标工具校验；Hook 参与本轮决策。</td><td><a href="../../CONTEXT.md#L33">技能目录</a> · <a href="../../src-tauri/src/chat/tool_runtime.rs#L231">工具审批</a> · <a href="../../src-tauri/src/chat/workflow_hooks.rs#L378">Hook 运行</a> · <a href="../adr/0008-low-frequency-tools-load-on-demand.md">按需工具 ADR</a></td></tr>
+              <tr><th scope="row">子代理与运行时输入</th><td>内置 <code>task</code> 管批量派工，子代理有独立身份、历史、作业和信箱。后台结果可送回父代理。自动化和子代理复用内置执行核心；宿主接收 shell、LSP 和 MCP 等运行时输入。</td><td><a href="../adr/0007-subagents-follow-omp.md">OMP 行为契约</a> · <a href="../../src-tauri/src/chat/sub_agent/task.rs#L1191">内置派工</a> · <a href="../../src-tauri/src/chat/sub_agent/delivery.rs#L329">结果投递</a> · <a href="../../src-tauri/src/chat/runtime_injections.rs#L236">运行时输入</a></td></tr>
+              <tr><th scope="row">外部会话与编排</th><td>CLI 适配器拥有进程及续聊协议。<code>Kivio-server</code> 持有监听器和按对话或通话签发的凭据，编排队列负责跨对话委派、去重和恢复。<code>delegate_task</code> 创建或驱动独立 Kivio 对话。</td><td><a href="../../src-tauri/src/external_agents/run.rs#L1753">常驻 CLI 会话</a> · <a href="../../src-tauri/src/app_mcp.rs#L729">聊天 MCP 凭据</a> · <a href="../../src-tauri/src/chat/orchestration_queue.rs#L738">编排队列</a></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>内置 <code>task</code> 的作业与跨对话 <code>delegate_task</code> 的队列项有各自的身份和生命周期。面板可以统一说明它们的状态，两套运行记录继续由各自负责人持有。</p>
+      </section>
+
+      <section id="compare">
+        <h2>Pi 可参考会话投影，OpenCode 可参考权限表达</h2>
+        <p>以公开文档和源码核对可观察的功能。表内 OpenCode 指 v2。Pi 指官方默认 CLI 和公开的 SDK，oh-my-pi 单独比较。</p>
+        <div class="data" tabindex="0" role="region" aria-label="Kivio、Pi、OpenCode 对照表，可横向滚动">
+          <table class="compare">
+            <thead><tr><th scope="col">维度</th><th scope="col">Kivio Agent</th><th scope="col">Pi</th><th scope="col">OpenCode v2</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">运行方式</th><td>Rust SDK 执行内置模型循环。桌面宿主也能用外部 CLI 处理一条对话。</td><td>TypeScript 核心提供模型与工具循环。CLI、扩展和 RPC 建在核心之上。<p class="ref"><a href="https://github.com/earendil-works/pi">仓库</a><a href="https://github.com/earendil-works/pi/blob/main/packages/agent/src/agent-loop.ts">Agent 循环</a></p></td><td>CLI、服务和可嵌入 SDK 共享运行逻辑。v2 SDK 可在进程内装载服务及路由。<p class="ref"><a href="https://opencode.ai/docs/build/sdk/">v2 SDK</a></p></td></tr>
+              <tr><th scope="row">会话与回退</th><td>SDK 内已有分支树。桌面对话主文件原子替换，草稿进 JSONL。外部 CLI 历史按协议对齐，聊天回退保留文件改动。</td><td>JSONL 条目记录 <code>id</code> 与 <code>parentId</code>，以活动叶节点构造模型输入，可从历史做分支。<p class="ref"><a href="https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/session-manager.ts#L1388">会话管理源码</a></p></td><td>快照支持在工作区范围内回退对话及文件更改，提交改写前可 redo。<p class="ref"><a href="https://opencode.ai/docs/snapshots/">文件与会话快照</a></p></td></tr>
+              <tr><th scope="row">上下文</th><td>应用策略与 SDK 协作管理预算、摘要、近期完整工具组和媒体裁剪。应用 L1/L2 记忆另有存储。</td><td>压缩可手动或自动触发。配置分别控制剩余容量与近期保留量，可按模型覆盖。<p class="ref"><a href="https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/compaction.md">压缩契约</a></p></td><td>v2 文档说明摘要、保留近期上下文及后台预生成。预生成可能降低等待，也可能为用不到的摘要付费。<p class="ref"><a href="https://opencode.ai/docs/compaction/#background-compaction">后台压缩及代价</a></p></td></tr>
+              <tr><th scope="row">工具权限与扩展</th><td>宿主按运行模式、角色和目标工具执行检查。有审批、会话权限、插件 Hook 和 MCP。外部 CLI 的能力随适配器和代理配置变化。</td><td>扩展、技能和提示模板是定制入口。CLI 默认继承启动进程权限；官方列出外部隔离方案。<p class="ref"><a href="https://pi.dev/">扩展入口</a><a href="https://github.com/earendil-works/pi#permissions--containerization">权限与隔离</a></p></td><td>以 action、resource、effect 表达规则，最后匹配的规则生效，可在代理级细化。<p class="ref"><a href="https://opencode.ai/docs/permissions/">权限规则</a></p></td></tr>
+              <tr><th scope="row">子代理</th><td>内置支持异步子代理、信箱、停放和复活。跨 CLI 委派沿用独立对话队列与工作目录检查。</td><td>默认 CLI 省去子代理及计划模式，交由扩展或包实现。<p class="ref"><a href="https://pi.dev/">默认功能与扩展</a></p></td><td>有 primary 与 subagent，内置 Build、Plan、General、Explore。可用规则限制调用对象或工具。<p class="ref"><a href="https://opencode.ai/docs/agents/">代理定义</a></p></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="scroll-hint">横向滚动可查看全部对照列。</p>
+        <p><strong>权限表达。</strong> 借鉴 OpenCode 的 action、resource 和 effect，把 Kivio 当前会话已生效的模式、工作目录、审批方式和限制原因显示在操作附近。桌面审批、CLI 策略及操作系统隔离仍由各自负责人执行。</p>
+        <p class="ref"><a href="https://opencode.ai/docs/permissions/">OpenCode 权限规则</a><a href="../../src-tauri/src/external_agents/delegation.rs#L125">跨代理权限映射</a><a href="../../src-tauri/src/chat/tool_runtime.rs#L231">内置审批入口</a></p>
+        <p><strong>Codex App Server。</strong> 它把线程、轮次和条目分开，并用 <code>expectedTurnId</code> 约束运行中的追加。这适合用作 Kivio 跨 CLI 能力回归的参照。以用户动作验证续聊、追加、取消和回退，保留适配器对不支持操作的明确反馈。</p>
+        <p class="ref"><a href="https://learn.chatgpt.com/docs/app-server">Codex App Server 协议</a><a href="../../src-tauri/src/external_agents/session/codex_app_server.rs">Kivio Codex 适配器</a></p>
+        <p><strong>oh-my-pi。</strong> ADR-0007 已选用其派工、投递和子代理保留身份的设计。最有价值的对照是父代理停止后抑制自动唤醒、park 后继续时恢复权限，以及报告只投递一次。工作区文件回滚属于另一项产品决策。</p>
+        <p class="ref"><a href="https://github.com/can1357/oh-my-pi">oh-my-pi 官方仓库</a><a href="../adr/0007-subagents-follow-omp.md">Kivio 采用的行为契约</a></p>
+      </section>
+
+      <section id="findings">
+        <h2>六个可以定位到源码的改进点</h2>
+        <p>P1 优先修复完成态与恢复可靠性。P2 按影响排期。每项注明证据范围，展开可看修复位置与验收场景。</p>
+        <div class="facts">
+          <details class="finding" id="goal" open>
+            <summary><h3><span class="tag p1">P1</span> Goal 把有效引用当成了验收证明</h3></summary>
+            <div class="finding-body">
+              <p><strong>已复现校验行为。</strong> 用当前 <code>validate</code> 函数和合成工具记录运行离线测试。一个有效的 Markdown 附件引用可以满足“测试通过”的条目。成功的 <code>bash</code> 后面再出现另一个 <code>bash</code>，旧证据仍有效；加入 <code>todo_write</code> 又会让旧证据失效。当前变更判断依赖工具名称，校验也允许用 URL 或模型自检作为证据。</p>
+              <p><strong>最小改法。</strong> 在 Goal 所属模块区分可执行检查、产物交付和人工或模型确认。对验证型条目要求明确的检查结果。工作区版本能判定时绑定版本，执行可能改动相关文件而取不到版本时标成待确认。</p>
+              <p><strong>验收。</strong> 附件存在只满足产物条目。测试通过后修改相关文件会使结果过期。更新 Todo 保留原检查结果。</p>
+              <p class="ref"><a href="../../src-tauri/src/chat/goal/evidence.rs#L104">证据校验 · evidence.rs:104</a><a href="../../src-tauri/src/chat/goal.rs#L238">变更分类 · goal.rs:238</a></p>
+            </div>
+          </details>
+          <details class="finding" id="checkpoint" open>
+            <summary><h3><span class="tag p1">P1</span> 检查点写失败后仍可能继续派工</h3></summary>
+            <div class="finding-body">
+              <p><strong>源码确认控制流。</strong> 单模型运行中，SDK 对标记为需先写检查点的原生 <code>task</code> 等待宿主回调，随后开始工具轮。桌面宿主在草稿写失败时仅记录日志，回调返回 <code>()</code>。若随后中断，恢复能依赖的检查点可能早于用户看到的进度。子代理的独立接收与恢复记录有自己的保护，仍需故障注入验证用户最后看到的结果。</p>
+              <p><strong>最小改法。</strong> 给派工前的必要检查点一个可返回错误的契约。由现有运行负责人承接失败并结束该次派工。继续允许普通展示草稿尽力保存，在出现保存失败时明确呈现恢复状态。</p>
+              <p><strong>验收。</strong> 让草稿目录拒绝写入，触发需要检查点的 <code>task</code>，核对 UI 错误、作业是否提交及重启后实际可继续的状态。</p>
+              <p class="ref"><a href="../../crates/kivio-agent-sdk/src/agent/rounds.rs#L44">派工前检查点 · rounds.rs:44</a><a href="../../src-tauri/src/chat/commands/agent_host.rs#L268">桌面写入回调 · agent_host.rs:268</a><a href="../../src-tauri/src/chat/draft_journal.rs#L179">启动恢复 · draft_journal.rs:179</a></p>
+            </div>
+          </details>
+          <details class="finding" id="shell" open>
+            <summary><h3><span class="tag">P2</span> 命令分类把有限构建送到后台</h3></summary>
+            <div class="finding-body">
+              <p><strong>已复现分类器行为。</strong> 当前 Rust 函数对 <code>npm exec vite build</code> 返回前台，对 <code>npm exec vite -- build</code> 返回后台。用本地 npm 给后一种写法加 <code>--help</code>，Vite 显示的是构建命令帮助。后台启动回执先返回作业 ID，构建退出码需要另行查询。若任务把回执当作构建结束，用户可能先收到完成说明。</p>
+              <p><strong>最小改法。</strong> 在现有分类器定位 <code>vite</code> 和子命令时处理 npm 的参数分隔符。工具结果与 Goal 证据应区分已启动、成功退出和失败退出。</p>
+              <p><strong>验收。</strong> 两种 build 写法都等待退出，带参数的 Vite 开发服务器仍进入后台。后台作业须记录最终成功退出才能充当检查结果。</p>
+              <p class="ref"><a href="../../src-tauri/src/native_tools/shell.rs#L438">前后台分支 · shell.rs:438</a><a href="../../src-tauri/src/native_tools/shell.rs#L621">命令分类 · shell.rs:621</a><a href="../../src-tauri/src/native_tools/shell.rs#L907">后台回执 · shell.rs:907</a><a href="https://docs.npmjs.com/cli/v11/commands/npm-exec/#npx-vs-npm-exec">npm 参数规则</a></p>
+            </div>
+          </details>
+          <details class="finding" id="history" open>
+            <summary><h3><span class="tag">P2</span> 长会话仍重复复制和写入完整历史</h3></summary>
+            <div class="finding-body">
+              <p><strong>源码确认工作量，延迟待测。</strong> 保存检查点时，宿主克隆 <code>SessionHistory</code>，草稿日志序列化完整快照。主文件正式提交时再序列化整份 <code>Conversation</code>。草稿追加已经省去每步重写主文件，快照成本仍会随树增长。日志超过 16 MiB 时，下次写入会整理并保留每条消息的最新完整快照。</p>
+              <p><strong>最小改法。</strong> 先按短会话、长会话、多分支回放量出草稿字节、暂停时间和最终提交耗时。若重复快照是主因，在现有草稿负责人内试用可恢复的增量记录。以 Pi 的活动分支投影做对照，保留旧 JSONL 的恢复能力。</p>
+              <p><strong>验收。</strong> 比较同一回放的磁盘字节及等待时间。旧格式恢复、选中分支、未配对工具调用和提交失败均通过测试。</p>
+              <p class="ref"><a href="../../src-tauri/src/chat/commands/messages.rs#L595">检查点组装 · messages.rs:595</a><a href="../../src-tauri/src/chat/draft_journal.rs#L73">快照与日志 · draft_journal.rs:73</a><a href="../../src-tauri/src/chat/storage/conversations.rs#L216">主文件提交 · conversations.rs:216</a></p>
+            </div>
+          </details>
+          <details class="finding" id="debug" open>
+            <summary><h3><span class="tag">P2</span> 长任务的首个模型异常会被近期请求覆盖</h3></summary>
+            <div class="finding-body">
+              <p><strong>源码确认保留规则。</strong> 启用 Request Debug 后，全局缓冲区满 50 条便淘汰最早记录，磁盘镜像跟随缓冲区。长任务或多会话并行时，最早一条解释恢复降级的请求可能先被淘汰。当前记录从模型适配器开始，单靠它无法定位会话、审批与提交之间的失败。</p>
+              <p><strong>最小改法。</strong> 给现有诊断补按运行 ID 留存的有限异常摘要，记录阶段、尝试次数、错误类别和终态。默认以结构化元数据定位故障，减少保存正文的需要。</p>
+              <p><strong>验收。</strong> 首次异常后再跑 51 次请求，仍能在同一运行 ID 下定位首个失败及最终结果。清理诊断后两处记录都消失。</p>
+              <p class="ref"><a href="../../src-tauri/src/chat/request_debug.rs#L28">缓冲区和镜像 · request_debug.rs:28</a><a href="../../src-tauri/src/external_agents/diagnostics.rs">外部协议诊断</a></p>
+            </div>
+          </details>
+          <details class="finding" id="capabilities" open>
+            <summary><h3><span class="tag">P2</span> 跨 CLI 能力需要按实际会话验证</h3></summary>
+            <div class="finding-body">
+              <p><strong>设计风险。</strong> Pi、OpenCode、Codex 对追加、取消、回退和权限的支持跟各自协议及版本绑定。ADR-0006 已定义不同回退策略。ACP 导入依赖会话枚举和重放。旧版本和不完整握手会影响 UI 能给出的承诺。</p>
+              <p><strong>最小改法。</strong> 用现有注册表和实际握手结果显示当前会话可用操作。为本机 Pi、OpenCode v2 和 Codex 建一组共享行为验收，用各协议的原生方式检查续聊、追加、停止、回退、重启及 MCP 注入。</p>
+              <p><strong>验收。</strong> 操作成功后检查原生会话 ID、工作目录、可见历史和下一轮上下文。降级时显示本轮采用的方式并保留源会话。</p>
+              <p class="ref"><a href="../../src-tauri/src/external_agents/registry.rs">运行时注册表</a><a href="../../src-tauri/src/external_agents/session/acp.rs#L2037">ACP 会话协商</a><a href="../adr/0003-acp-agents-import-via-protocol.md">导入协议 · ADR-0003</a><a href="../adr/0006-rewind-realigns-external-cli-sessions.md">回退语义 · ADR-0006</a></p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section id="next">
+        <h2>按可独立验收的顺序改</h2>
+        <ol class="steps">
+          <li><div><h3>修好命令结果与 Goal 验证</h3><p>先交付 shell 分类修复，再验证 Goal 能区分进程已启动、退出成功、产物存在和目标已通过。改动落在 shell 与 Goal 的现有负责人。</p></div></li>
+          <li><div><h3>补检查点失败与恢复契约</h3><p>在现有宿主接口表达必要保存的结果。验证断电以外的进程中断、写入失败、真实重启和子任务只投递一次。</p></div></li>
+          <li><div><h3>让长任务可诊断</h3><p>用运行 ID 关联首个异常和终态。回放长会话后再决定是否增量化历史、调整压缩或引入后台摘要。分别观测请求等待、保存字节和压缩开销。</p></div></li>
+          <li><div><h3>用同一组用例验收各 CLI</h3><p>先测 Pi、OpenCode v2、Codex，再覆盖其他 ACP 代理。保留原工作目录绑定、显示快照语义、按需工具授权及 OMP 子代理契约。</p></div></li>
+        </ol>
+        <p>OpenCode 的文件回滚可作为独立需求评估。它要处理用户自己的修改、多窗口写入和工具正在运行时的边界，现有聊天回退已有明确语义。后台压缩也适合等实测确认摘要等待占比较高后再试。</p>
+        <p class="ref"><a href="../engineering-standards.md">统一工程规范</a><a href="../adr/0001-imported-cli-conversations-stay-on-their-cli.md">原 CLI 与原工作目录</a><a href="../adr/0002-imported-history-is-a-snapshot.md">导入历史快照</a><a href="https://opencode.ai/docs/snapshots/">OpenCode 快照范围</a></p>
+      </section>
+
+      <section id="verification">
+        <h2>证据与验证范围</h2>
+        <ul class="validation">
+          <li><code>cargo test --locked --manifest-path crates/kivio-agent-sdk/Cargo.toml --lib</code>，223 项通过。</li>
+          <li><code>cargo test --locked --manifest-path crates/kivio-agent-sdk/Cargo.toml --test planning_recovery</code>，10 项通过，包括空回复重试撤回已展示的草稿。旧报告 F14 已有对应修复和回归覆盖。</li>
+          <li><code>npm run architecture:check</code>，12 项检查器测试通过，配置的前端架构边界检查通过。</li>
+          <li>以 <code>rustc --test</code> 编译当前源码中的 Goal 校验和 shell 分类函数，用合成记录和命令字符串复现对应行为。探针覆盖函数边界，桌面端到端场景留待故障注入。</li>
+          <li>对照代理的功能来自上游官方资料及所链接源码。各代理真实模型请求、跨 CLI 实机联测、崩溃注入与性能对跑均未执行。</li>
+          <li>在 Edge 离线验证了 1440 px 与 390 px 布局、目录链接、键盘展开和对照表的横向滚动。</li>
+        </ul>
+        <p class="ref"><a href="../research/agent-runtime-test-2026-11-10.md">历史运行故障调查</a><a href="../../crates/kivio-agent-sdk/tests/planning_recovery.rs">空回复离线测试</a><a href="../../CONTEXT.md">Kivio 领域术语</a></p>
+      </section>
+      <footer>本报告按工作树基线审查。源码链接相对仓库路径，行号以审查提交为准。</footer>
+    </main>
+  </div>
+</body>
+</html>

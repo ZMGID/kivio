@@ -1,8 +1,16 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { createPortal } from 'react-dom'
 import { Boxes, Eraser } from 'lucide-react'
 import { useT } from '../components/i18n'
 import { messageNavigatorProximityWidth, type MessageNavigatorNode } from './messageNavigator'
+
+const TICK_HEIGHT = 11
+const MAX_VISIBLE_TICKS = 25
+const VIEWPORT_STYLE: CSSProperties & { '--message-navigator-tick-height': string } = {
+  '--message-navigator-tick-height': `${TICK_HEIGHT}px`,
+  maxHeight: `min(100%, ${MAX_VISIBLE_TICKS * TICK_HEIGHT}px)`,
+}
 
 interface PreviewAnchor {
   node: MessageNavigatorNode
@@ -14,6 +22,7 @@ interface MessageNavigatorProps {
   nodes: MessageNavigatorNode[]
   activeNodeId: string | null
   visibleNodeIds: string[]
+  onBrowse?: () => void
   onNavigate: (node: MessageNavigatorNode) => void
 }
 
@@ -36,13 +45,27 @@ function MessageNavigatorBase({
   activeNodeId,
   visibleNodeIds,
   onNavigate,
+  onBrowse,
 }: MessageNavigatorProps) {
   const t = useT()
   const viewportRef = useRef<HTMLDivElement>(null)
+  const browsingRailRef = useRef(false)
   const proximityFrameRef = useRef<number | null>(null)
   const proximityPointerYRef = useRef(0)
   const [preview, setPreview] = useState<PreviewAnchor | null>(null)
   const visibleNodeIdSet = new Set(visibleNodeIds)
+  const windowed = nodes.length > 64
+  const virtualizer = useVirtualizer({
+    count: nodes.length,
+    getScrollElement: () => viewportRef.current,
+    estimateSize: () => TICK_HEIGHT,
+    enabled: windowed,
+    overscan: 6,
+  })
+  const ticks = virtualizer.getVirtualItems()
+  const first = windowed ? ticks[0]?.index ?? 0 : 0
+  const end = windowed ? (ticks.at(-1)?.index ?? -1) + 1 : nodes.length
+  const activeIndex = activeNodeId ? nodes.findIndex(node => node.id === activeNodeId) : -1
 
   useEffect(() => () => {
     if (proximityFrameRef.current != null) cancelAnimationFrame(proximityFrameRef.current)
@@ -58,27 +81,27 @@ function MessageNavigatorBase({
       event.preventDefault()
       event.stopPropagation()
       let delta = event.deltaY
-      if (event.deltaMode === 1) delta *= 13
+      if (event.deltaMode === 1) delta *= TICK_HEIGHT
       else if (event.deltaMode === 2) delta *= el.clientHeight
       if (delta === 0) return
+      browsingRailRef.current = true
       el.scrollTop += delta
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
   }, [])
 
-  useEffect(() => {
-    if (!activeNodeId) return
+  useLayoutEffect(() => {
     const viewport = viewportRef.current
-    const active = [...(viewport?.querySelectorAll<HTMLElement>('[data-message-navigator-id]') ?? [])]
-      .find((element) => element.dataset.messageNavigatorId === activeNodeId)
-    if (!viewport || !active) return
-    const viewportRect = viewport.getBoundingClientRect()
-    const activeRect = active.getBoundingClientRect()
-    if (activeRect.top < viewportRect.top || activeRect.bottom > viewportRect.bottom) {
-      active.scrollIntoView({ block: 'nearest' })
+    if (!viewport || activeIndex < 0 || browsingRailRef.current) return
+    // Scroll only the rail. scrollIntoView would also scroll its ancestors.
+    const top = activeIndex * TICK_HEIGHT
+    const bottom = top + TICK_HEIGHT
+    if (top < viewport.scrollTop) viewport.scrollTop = top
+    else if (bottom > viewport.scrollTop + viewport.clientHeight) {
+      viewport.scrollTop = bottom - viewport.clientHeight
     }
-  }, [activeNodeId])
+  }, [activeIndex, activeNodeId])
 
   const showPreview = (node: MessageNavigatorNode, button: HTMLButtonElement) => {
     const rect = button.getBoundingClientRect()
@@ -111,6 +134,7 @@ function MessageNavigatorBase({
   }
 
   const clearPointerProximity = () => {
+    browsingRailRef.current = false
     if (proximityFrameRef.current != null) cancelAnimationFrame(proximityFrameRef.current)
     proximityFrameRef.current = null
     viewportRef.current?.querySelectorAll<HTMLElement>('.chat-message-navigator-node')
@@ -120,15 +144,20 @@ function MessageNavigatorBase({
 
   return (
     <>
-      <aside className="chat-message-navigator" aria-label={t.chatTurnNavigator}>
+      <aside className="chat-message-navigator" aria-label={t.chatTurnNavigator}
+        onPointerEnter={onBrowse} onFocusCapture={onBrowse}>
         <div
           ref={viewportRef}
           className="chat-message-navigator-viewport"
+          style={VIEWPORT_STYLE}
           onMouseMove={handlePointerMove}
           onMouseLeave={clearPointerProximity}
         >
-          <div className="chat-message-navigator-track">
-            {nodes.map((node, index) => {
+          <div
+            className="chat-message-navigator-track"
+            style={windowed ? { paddingTop: first * TICK_HEIGHT, paddingBottom: (nodes.length - end) * TICK_HEIGHT } : undefined}
+          >
+            {nodes.slice(first, end).map((node, offset) => {
               const active = node.id === activeNodeId
               return (
                 <button
@@ -143,10 +172,13 @@ function MessageNavigatorBase({
                       : node.kind === 'clear'
                         ? t.contextClearDividerAria
                         : t.chatTurnLabel
-                            .replace('{n}', String(index + 1))
+                            .replace('{n}', String(first + offset + 1))
                             .replace('{title}', node.title)
                   }
-                  onClick={() => onNavigate(node)}
+                  onClick={() => {
+                    browsingRailRef.current = false
+                    onNavigate(node)
+                  }}
                   onMouseEnter={(event) => showPreview(node, event.currentTarget)}
                   onFocus={(event) => showPreview(node, event.currentTarget)}
                   onBlur={() => setPreview(null)}
@@ -195,6 +227,7 @@ export const MessageNavigator = memo(
     prev.activeNodeId === next.activeNodeId
     && prev.visibleNodeIds.length === next.visibleNodeIds.length
     && prev.visibleNodeIds.every((id, index) => id === next.visibleNodeIds[index])
+    && prev.onBrowse === next.onBrowse
     && prev.onNavigate === next.onNavigate
     && nodesEqual(prev.nodes, next.nodes)
   ),

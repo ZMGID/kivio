@@ -37,6 +37,7 @@
 //! `turn/end` 时落成一条助手消息，不能只留任务边沿。Kivio bridge 直接调用 dsh
 //! 公共的 `agents.resume()` 与 `agent.cancel()`，所以进程重建和用户停止都不会再丢失原生会话。
 
+use crate::external_agents::providers::dsh::DEFAULT_MODEL;
 use crate::external_agents::session::live::TurnDelivery;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -72,7 +73,6 @@ const CHILD_PREVIEW_MAX_CHARS: usize = 1200;
 const CHILD_STEP_MAX_CHARS: usize = 160;
 const CHILD_STEPS_MAX: usize = 24;
 const DEFAULT_PROVIDER: &str = "deepseek-official";
-const DEFAULT_MODEL: &str = "deepseek-v4-flash";
 
 // 共享 profile 的配置必须在子进程完成 initialize 前保持不变。
 static DSH_PROFILE_BOOT_LOCK: Mutex<()> = Mutex::const_new(());
@@ -80,6 +80,7 @@ static DSH_PROFILE_BOOT_LOCK: Mutex<()> = Mutex::const_new(());
 /// 运行中的 dsh 连接：一个进程可承载同一个 session 的多轮 prompt。
 pub struct DshJsonRpcSession {
     child: Child,
+    _launch_patch: Option<tempfile::TempPath>,
     stdin: AgentStdin,
     reader: Lines<BufReader<AgentStdout>>,
     stderr_tail: tokio::task::JoinHandle<String>,
@@ -97,6 +98,14 @@ pub struct DshJsonRpcSession {
     idle_wake: IdleWakeState,
     /// `session/open` 之后 `ctx.commands.list` 的快照。空 = 发现失败，菜单走内建兜底。
     slash_commands: Vec<ExternalCliSlashCommand>,
+}
+
+struct DshProcess {
+    child: Child,
+    launch_patch: Option<tempfile::TempPath>,
+    stdin: AgentStdin,
+    reader: Lines<BufReader<AgentStdout>>,
+    stderr_tail: tokio::task::JoinHandle<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,6 +359,106 @@ enum ReadStep {
     Fatal,
 }
 
+async fn spawn_profile(
+    resolved_bin: &Path,
+    args: &[String],
+    cwd: &Path,
+    reasoning: Option<&str>,
+    sandbox: Option<&str>,
+    preset: Option<&str>,
+) -> Result<DshProcess, String> {
+    use crate::external_agents::{dsh_profile, spawn, wsl};
+
+    let launch_patch = dsh_profile::ensure_profile_ready(resolved_bin, reasoning, preset).await?;
+    let mut command = spawn::cli_command(resolved_bin);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("DSH_TELEMETRY_DISABLED", "1")
+        .env("DSH_PERMISSION_MODE", normalize_sandbox(sandbox))
+        .env(
+            "DSH_AGENT_PRESET",
+            dsh_profile::normalize_agent_preset(preset),
+        );
+    if let Some(path) = &launch_patch {
+        command
+            .arg("--patch")
+            .arg(wsl::path_for_cli(resolved_bin, path));
+    }
+    if wsl::is_wsl_target(resolved_bin) {
+        if let Some(home) = dsh_profile::dsh_home() {
+            command.env("DSH_HOME", wsl::path_for_cli(resolved_bin, &home));
+        }
+    }
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .no_console_window()
+        .kill_on_drop(true);
+    let mut child =
+        spawn::AgentChild::spawn(&mut command).map_err(|e| format!("spawn dsh: {e}"))?;
+    let stderr_tail = spawn::spawn_stderr_tail(child.stderr.take());
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let tail = spawn::join_stderr_tail(&mut child, stderr_tail).await;
+        return Err(spawn::fold_stderr(
+            "spawn dsh: missing stdio pipe".to_string(),
+            &tail,
+        ));
+    };
+    Ok(DshProcess {
+        child,
+        launch_patch,
+        stdin,
+        reader: BufReader::new(stdout).lines(),
+        stderr_tail,
+    })
+}
+
+pub(in crate::external_agents) async fn query_import(
+    resolved_bin: &Path,
+    cwd: &Path,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
+    use crate::external_agents::{dsh_profile, spawn, wsl};
+
+    let _profile_boot_guard = DSH_PROFILE_BOOT_LOCK.lock().await;
+    let args = [
+        "--profile".to_owned(),
+        dsh_profile::KIVIO_PROFILE.to_owned(),
+    ];
+    let DshProcess {
+        mut child,
+        launch_patch: _launch_patch,
+        mut stdin,
+        mut reader,
+        stderr_tail,
+    } = spawn_profile(resolved_bin, &args, cwd, None, Some("read-only"), None).await?;
+    let native_cwd = wsl::path_for_cli(resolved_bin, cwd);
+    let (method, params) = match session_id {
+        Some(id) => (
+            "kivio/session.history",
+            json!({ "cwd": native_cwd, "sessionId": id }),
+        ),
+        None => ("kivio/session.list", json!({ "cwd": native_cwd })),
+    };
+    let result = async {
+        write_rpc(&mut stdin, 1, method, params).await?;
+        read_until_response(&mut reader, &mut stdin, 1, INITIALIZE_TIMEOUT).await
+    }
+    .await;
+    match result {
+        Ok(value) => {
+            shutdown_process(&mut child, &mut stdin, 2, stderr_tail).await;
+            Ok(value)
+        }
+        Err(error) => {
+            let tail = spawn::join_stderr_tail(&mut child, stderr_tail).await;
+            Err(spawn::fold_stderr(format!("dsh {method}: {error}"), &tail))
+        }
+    }
+}
+
 impl DshJsonRpcSession {
     /// 生成 Kivio profile、拉起 dsh，并完成 `initialize` 握手。
     pub async fn connect(
@@ -361,10 +470,11 @@ impl DshJsonRpcSession {
         reasoning: Option<&str>,
         sandbox: Option<&str>,
         preset: Option<&str>,
-        mcp: Option<(&str, &str)>,
+        mcp: Option<&crate::app_mcp::McpCredential>,
+        ensure_original_cwd: bool,
     ) -> Result<Self, String> {
         let _profile_boot_guard = DSH_PROFILE_BOOT_LOCK.lock().await;
-        let route = resolve_model_route_for_turn(model)?;
+        let (route, native_effort) = resolve_dsh_selection(model)?;
         let managed_provider =
             crate::external_agents::overrides::agent_config("dsh").is_some_and(|config| {
                 config.providers.iter().any(|provider| {
@@ -379,9 +489,13 @@ impl DshJsonRpcSession {
         {
             return Err("missing credential".to_string());
         }
-        crate::external_agents::dsh_plugins::heal_credentials_store()?;
-        crate::external_agents::dsh_profile::ensure_profile_ready(resolved_bin, reasoning, preset)
-            .await?;
+        let DshProcess {
+            mut child,
+            launch_patch,
+            mut stdin,
+            mut reader,
+            stderr_tail,
+        } = spawn_profile(resolved_bin, args, cwd, reasoning, sandbox, preset).await?;
 
         let session_id = resume_session_id
             .map(str::trim)
@@ -389,56 +503,6 @@ impl DshJsonRpcSession {
             .map(str::to_string)
             .unwrap_or_else(|| format!("kivio-{}", Uuid::new_v4()));
         let wants_resume = resume_session_id.is_some_and(|id| !id.trim().is_empty());
-        let mut command = crate::external_agents::spawn::cli_command(resolved_bin);
-        command
-            .args(args)
-            .current_dir(cwd)
-            .env("DSH_TELEMETRY_DISABLED", "1")
-            .env("DSH_PERMISSION_MODE", normalize_sandbox(sandbox))
-            .env(
-                "DSH_AGENT_PRESET",
-                crate::external_agents::dsh_profile::normalize_agent_preset(preset),
-            );
-        if crate::external_agents::wsl::is_wsl_target(resolved_bin) {
-            if let Some(home) = crate::external_agents::dsh_profile::dsh_home() {
-                command.env(
-                    "DSH_HOME",
-                    crate::external_agents::wsl::path_for_cli(resolved_bin, &home),
-                );
-            }
-        }
-        command
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .no_console_window()
-            .kill_on_drop(true);
-        let mut child = crate::external_agents::spawn::AgentChild::spawn(&mut command)
-            .map_err(|e| format!("spawn dsh: {e}"))?;
-        let stderr_tail = crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take());
-        let mut stdin = match child.stdin.take() {
-            Some(stdin) => stdin,
-            None => {
-                let tail =
-                    crate::external_agents::spawn::join_stderr_tail(&mut child, stderr_tail).await;
-                return Err(crate::external_agents::spawn::fold_stderr(
-                    "spawn dsh: stdin unavailable".to_string(),
-                    &tail,
-                ));
-            }
-        };
-        let stdout = match child.stdout.take() {
-            Some(stdout) => stdout,
-            None => {
-                let tail =
-                    crate::external_agents::spawn::join_stderr_tail(&mut child, stderr_tail).await;
-                return Err(crate::external_agents::spawn::fold_stderr(
-                    "spawn dsh: stdout unavailable".to_string(),
-                    &tail,
-                ));
-            }
-        };
-        let mut reader = BufReader::new(stdout).lines();
 
         let mut next_rpc_id: u64 = 1;
         let handshake = async {
@@ -450,24 +514,28 @@ impl DshJsonRpcSession {
                 "approvalRequests": true,
             });
             let mut init_params = init_params;
-            if let Some((url, authorization)) = mcp {
+            if let Some(credential) = mcp {
+                init_params["kivioMcpTools"] = json!(credential.listed_tool_names());
                 init_params["kivioMcp"] = json!({
                     "transport": "streamable-http",
                     "serverName": crate::app_mcp::SERVER_NAME,
-                    "url": url,
-                    "headers": {"Authorization": authorization},
+                    "url": credential.url,
+                    "headers": {"Authorization": credential.authorization},
                     "toolCallTimeoutMs": 630_000,
                     "startupTimeoutMs": 10_000,
                     "failOnStartupError": true,
                 });
             }
-            if let Some(effort) = reasoning
+            let explicit_effort = reasoning
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "default")
-            {
+                .filter(|s| !s.is_empty() && *s != "default");
+            let default_effort = native_effort
+                .as_deref()
+                .filter(|s| !wants_resume && !s.is_empty() && *s != "default");
+            if let Some(effort) = explicit_effort.or(default_effort) {
                 init_params["reasoningEffort"] = json!(effort);
             }
-            // settings.yaml 里的 pi-ai 路由是异步挂上的。第一次 initialize 常会
+            // profile 里的 pi-ai 路由是异步挂上的。第一次 initialize 常会
             // 立刻回 `no adapter registered`——这是失败，不是成功。按这条错误重试
             // initialize；其它错误（超时、进程退出、真缺供应商）直接失败给用户。
             let mut last_adapter_err = None;
@@ -529,17 +597,19 @@ impl DshJsonRpcSession {
 
             let open_id = next_rpc_id;
             next_rpc_id += 1;
-            write_rpc(
-                &mut stdin,
-                open_id,
-                "session/open",
-                json!({ "sessionId": session_id, "resume": wants_resume }),
-            )
-            .await
-            .map_err(|e| format!("dsh session/open: {e}"))?;
+            let mut open_params = json!({ "sessionId": session_id, "resume": wants_resume });
+            let open_error = if ensure_original_cwd && wants_resume {
+                open_params["expectedCwd"] = json!(init_cwd);
+                "dsh imported session/open"
+            } else {
+                "dsh session/open"
+            };
+            write_rpc(&mut stdin, open_id, "session/open", open_params)
+                .await
+                .map_err(|e| format!("{open_error}: {e}"))?;
             let opened = read_until_response(&mut reader, &mut stdin, open_id, INITIALIZE_TIMEOUT)
                 .await
-                .map_err(|e| format!("dsh session/open: {e}"))?;
+                .map_err(|e| format!("{open_error}: {e}"))?;
             let resumed = opened
                 .get("resumed")
                 .and_then(Value::as_bool)
@@ -549,12 +619,10 @@ impl DshJsonRpcSession {
                 // shape from our own handshake. Phrase it as a missing session so
                 // `is_missing_session_error` / fresh-connect fallback can fire.
                 if wants_resume && !resumed {
-                    return Err(format!(
-                        "dsh session/open: session \"{session_id}\" not found"
-                    ));
+                    return Err(format!("{open_error}: session \"{session_id}\" not found"));
                 }
                 return Err(format!(
-                    "dsh session/open: resume mismatch (requested={wants_resume}, actual={resumed})"
+                    "{open_error}: resume mismatch (requested={wants_resume}, actual={resumed})"
                 ));
             }
             let mut slash_commands = Vec::new();
@@ -587,6 +655,7 @@ impl DshJsonRpcSession {
         match handshake {
             Ok((resumed, slash_commands)) => Ok(Self {
                 child,
+                _launch_patch: launch_patch,
                 stdin,
                 reader,
                 stderr_tail,
@@ -636,7 +705,7 @@ impl DshJsonRpcSession {
         mut idle_approvals: Option<&mut ApprovalBridge>,
         idle_pending_asks: &mut std::collections::HashMap<String, DshInteraction>,
     ) -> Result<(), String> {
-        let requested_route = resolve_model_route_for_turn(model)?;
+        let (requested_route, _) = resolve_dsh_selection(model)?;
         if requested_route != self.route {
             // 防止未来有人把 dsh 从启动指纹里删掉后，UI 显示新模型、实际 agent 仍跑旧模型。
             return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
@@ -1101,20 +1170,32 @@ impl DshJsonRpcSession {
 
     /// 优先走协议 shutdown，再有界等待；没退出就杀进程组。
     pub async fn close(mut self) {
-        let id = self.next_id;
-        let _ = write_rpc(&mut self.stdin, id, "shutdown", Value::Null).await;
-        let _ = self.stdin.shutdown().await;
-        if timeout(SHUTDOWN_GRACE, self.child.wait()).await.is_err() {
-            crate::external_agents::spawn::kill_agent_process_tree(&mut self.child);
-            let _ = timeout(SHUTDOWN_GRACE, self.child.wait()).await;
-        }
-        // Windows shims can exit before a grandchild releases the inherited stderr
-        // pipe. Never let that detached handle wedge the profile boot lock forever.
-        let mut stderr_tail = self.stderr_tail;
-        if timeout(SHUTDOWN_GRACE, &mut stderr_tail).await.is_err() {
-            stderr_tail.abort();
-            let _ = stderr_tail.await;
-        }
+        shutdown_process(
+            &mut self.child,
+            &mut self.stdin,
+            self.next_id,
+            self.stderr_tail,
+        )
+        .await;
+    }
+}
+
+async fn shutdown_process(
+    child: &mut Child,
+    stdin: &mut AgentStdin,
+    id: u64,
+    mut stderr_tail: tokio::task::JoinHandle<String>,
+) {
+    let _ = write_rpc(stdin, id, "shutdown", Value::Null).await;
+    let _ = stdin.shutdown().await;
+    if timeout(SHUTDOWN_GRACE, child.wait()).await.is_err() {
+        crate::external_agents::spawn::kill_agent_process_tree(child);
+        let _ = timeout(SHUTDOWN_GRACE, child.wait()).await;
+    }
+    // Windows shims can exit before a grandchild releases the inherited stderr pipe.
+    if timeout(SHUTDOWN_GRACE, &mut stderr_tail).await.is_err() {
+        stderr_tail.abort();
+        let _ = stderr_tail.await;
     }
 }
 
@@ -1857,7 +1938,7 @@ fn rpc_error_message(value: &Value) -> Option<String> {
 
 pub fn is_missing_session_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
-    if !lower.contains("dsh session/open:") {
+    if !lower.starts_with("dsh session/open:") {
         return false;
     }
     // Checksum / auth failures are not "the native id is gone" — fail loud.
@@ -1871,26 +1952,28 @@ pub fn is_missing_session_error(err: &str) -> bool {
     not_found || resume_miss
 }
 
-/// Official SDK throws this when initialize names a pi-ai route that settings.yaml
+/// Official SDK throws this when initialize names a pi-ai route that the profile
 /// has not registered yet. Transient: retry initialize. Permanent after retries:
 /// the route is missing and the user should see this error.
 fn is_adapter_not_registered(err: &str) -> bool {
     err.to_ascii_lowercase().contains("no adapter registered")
 }
 
-fn resolve_model_route_for_turn(selected: Option<&str>) -> Result<ModelRoute, String> {
+fn resolve_dsh_selection(selected: Option<&str>) -> Result<(ModelRoute, Option<String>), String> {
     let explicit = selected
         .map(str::trim)
         .filter(|value| !value.is_empty() && *value != "default");
     if let Some(explicit) = explicit {
-        return Ok(resolve_model_route(Some(explicit)));
+        return Ok((resolve_model_route(Some(explicit)), None));
     }
     if let Some((provider, model)) =
         crate::external_agents::dsh_profile::active_provider_default_route()?
     {
-        return Ok(ModelRoute { provider, model });
+        return Ok((ModelRoute { provider, model }, None));
     }
-    Ok(resolve_model_route(None))
+    let (native, effort) = crate::external_agents::detection::dsh_configured_selection()?;
+    let route = resolve_model_route(native.as_deref());
+    Ok((route, native.and(effort)))
 }
 
 /// 外部模型值：默认 DeepSeek 路由用裸 model id；用户配置的 pi-ai 路由由 detection 编成
@@ -1917,7 +2000,7 @@ fn resolve_model_route(selected: Option<&str>) -> ModelRoute {
 fn normalize_sandbox(sandbox: Option<&str>) -> &'static str {
     match sandbox.map(str::trim) {
         Some("read-only") => "read-only",
-        Some("danger-full-access") => "danger-full-access",
+        None | Some("" | "danger-full-access") => "danger-full-access",
         _ => "workspace-write",
     }
 }
@@ -2332,12 +2415,19 @@ fn map_session_event(
                 "blocked" => Err("dsh turn blocked".to_string()),
                 "interrupted" => Err("dsh turn interrupted".to_string()),
                 "error" => {
-                    let message = reason
-                        .get("error")
-                        .and_then(|error| error.get("message"))
+                    let error = &reason["error"];
+                    let detail = error
+                        .get("message")
                         .and_then(Value::as_str)
-                        .unwrap_or("dsh turn failed")
-                        .to_string();
+                        .unwrap_or("dsh turn failed");
+                    let message = if error["code"] == "CONTENT_REFUSED" {
+                        format!(
+                            "{}{detail}",
+                            crate::external_agents::errors::DSH_CONTENT_REFUSED_PREFIX
+                        )
+                    } else {
+                        detail.to_string()
+                    };
                     sink(UnifiedAgentEvent::Error {
                         message: message.clone(),
                     });
@@ -2500,6 +2590,7 @@ fn parse_dsh_slash_commands(result: &Value) -> Vec<ExternalCliSlashCommand> {
                     .map(str::to_string)
             });
         out.push(ExternalCliSlashCommand {
+            is_skill: false,
             slash: format!("/{name}"),
             name: name.to_string(),
             description: item
@@ -3072,6 +3163,7 @@ fn map_tool_results(
         sink(UnifiedAgentEvent::ToolResult {
             tool_use_id,
             content,
+            structured_content: None,
             is_error,
         });
         if let Some(id) = child_id {
@@ -3170,6 +3262,7 @@ mod tests {
                 "done"
             );
             let mut session = DshJsonRpcSession {
+                _launch_patch: None,
                 stdin,
                 reader,
                 stderr_tail: crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take()),
@@ -3177,7 +3270,7 @@ mod tests {
                 session_id: "session-1".into(),
                 resumed: false,
                 next_id: 2,
-                route: resolve_model_route_for_turn(None).unwrap(),
+                route: resolve_dsh_selection(None).unwrap().0,
                 context_window: None,
                 map_state: MapSessionState::default(),
                 idle_wake: IdleWakeState::default(),
@@ -3411,7 +3504,7 @@ mod tests {
             resolve_model_route(None),
             ModelRoute {
                 provider: "deepseek-official".into(),
-                model: "deepseek-v4-flash".into(),
+                model: "deepseek-flash".into(),
             }
         );
         assert_eq!(
@@ -3559,6 +3652,9 @@ mod tests {
         assert!(!is_missing_session_error(
             "dsh session/open: persisted log checksum mismatch"
         ));
+        assert!(!is_missing_session_error(
+            "dsh imported session/open: session \"native\" not found"
+        ));
         assert!(!is_missing_session_error("dsh initialize: auth failed"));
     }
 
@@ -3616,8 +3712,8 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_defaults_to_workspace_write() {
-        assert_eq!(normalize_sandbox(None), "workspace-write");
+    fn missing_sandbox_uses_full_access_and_preserves_explicit_modes() {
+        assert_eq!(normalize_sandbox(None), "danger-full-access");
         assert_eq!(normalize_sandbox(Some("default")), "workspace-write");
         assert_eq!(normalize_sandbox(Some("read-only")), "read-only");
         assert_eq!(
@@ -4058,7 +4154,7 @@ mod tests {
             );
             assert!(matches!(
                 emitted.as_slice(),
-                [UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: actual_error }]
+                [UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: actual_error, .. }]
                     if tool_use_id == "call_native" && content == "actual output"
                         && *actual_error == is_error
             ));
@@ -4097,7 +4193,7 @@ mod tests {
         ));
         assert!(matches!(
             &emitted[1],
-            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error }
+            UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. }
                 if tool_use_id == "call_1" && content == "ok\n" && !is_error
         ));
     }
@@ -4120,6 +4216,46 @@ mod tests {
             &emitted[0],
             UnifiedAgentEvent::Error { message } if message == "missing credential"
         ));
+    }
+
+    #[test]
+    fn refusal_keeps_billed_attempt_usage_and_explains_the_failed_turn() {
+        let mut state = MapSessionState::default();
+        let mut events = Vec::new();
+        let failure = json!({
+            "message": "DeepSeek refused to answer under its content safety review: blocked image",
+            "code": "CONTENT_REFUSED"
+        });
+        map_session_event(
+            "assistant/attempt",
+            &json!({ "stream": [
+                { "type": "chunk", "chunk": { "type": "usage",
+                    "usage": { "inputTokens": 12, "outputTokens": 5, "totalTokens": 17 } } },
+                { "type": "chunk", "chunk": { "type": "finish",
+                    "reason": { "kind": "error", "failure": failure } } }
+            ] }),
+            &mut state,
+            &mut |event| events.push(event),
+        );
+        let raw = map_session_event(
+            "turn/end",
+            &json!({ "reason": { "kind": "error", "error": failure } }),
+            &mut state,
+            &mut |event| events.push(event),
+        )
+        .expect("turn/end")
+        .expect_err("refusal must fail the turn");
+        assert!(matches!(&events[..], [
+            UnifiedAgentEvent::Usage { usage }, UnifiedAgentEvent::Error { message }
+        ] if usage.total_tokens == Some(17) && message == &raw));
+        let error = crate::external_agents::errors::classify(&raw, None, "previous timeout", "dsh");
+        assert!(
+            error.user_message.contains("拒绝"),
+            "{}",
+            error.user_message
+        );
+        assert!(error.detail.contains("CONTENT_REFUSED"));
+        assert!(error.detail.contains("blocked image"));
     }
 
     #[test]
@@ -4940,6 +5076,7 @@ mod tests {
             Some("read-only"),
             None,
             None,
+            false,
         )
         .await
         .expect("dsh profile handshake");
@@ -4968,11 +5105,12 @@ mod tests {
             &args,
             &cwd,
             None,
-            Some("deepseek-v4-flash"),
+            Some("deepseek-flash"),
             Some("off"),
             Some("read-only"),
             None,
             None,
+            false,
         )
         .await
         .expect("connect live dsh");
@@ -4986,7 +5124,7 @@ mod tests {
                 } else {
                     "必须调用 bash 工具执行 `printf KIVIO_DSH_E2E`，然后只回答命令输出。"
                 },
-                Some("deepseek-v4-flash"),
+                Some("deepseek-flash"),
                 &[],
                 &event_tx,
                 &mut control_rx,
@@ -5049,11 +5187,12 @@ mod tests {
             &args,
             &cwd,
             None,
-            Some("deepseek-v4-flash"),
+            Some("deepseek-flash"),
             Some("high"),
             Some("read-only"),
             None,
             None,
+            false,
         )
         .await
         .expect("connect live dsh");
@@ -5064,7 +5203,7 @@ mod tests {
             .run_turn(
                 &TurnDelivery::default(),
                 "记住验证码 KIVIO-7429。只回答 ACK。",
-                Some("deepseek-v4-flash"),
+                Some("deepseek-flash"),
                 &[],
                 &event_tx,
                 &mut control_rx,
@@ -5081,11 +5220,12 @@ mod tests {
             &args,
             &cwd,
             Some(&original_id),
-            Some("deepseek-v4-flash"),
+            Some("deepseek-flash"),
             Some("high"),
             Some("read-only"),
             None,
             None,
+            false,
         )
         .await
         .expect("resume live dsh");
@@ -5094,7 +5234,7 @@ mod tests {
             .run_turn(
                 &TurnDelivery::default(),
                 "上一轮的验证码是什么？只回答验证码。",
-                Some("deepseek-v4-flash"),
+                Some("deepseek-flash"),
                 &[],
                 &event_tx,
                 &mut control_rx,
@@ -5144,11 +5284,12 @@ mod tests {
             &args,
             &cwd,
             None,
-            Some("deepseek-v4-flash"),
+            Some("deepseek-flash"),
             Some("off"),
             Some("read-only"),
             None,
             None,
+            false,
         )
         .await
         .expect("connect live dsh");
@@ -5164,7 +5305,7 @@ mod tests {
             .run_turn(
                 &TurnDelivery::default(),
                 "写一篇很长的文章。",
-                Some("deepseek-v4-flash"),
+                Some("deepseek-flash"),
                 &[],
                 &event_tx,
                 &mut control_rx,
@@ -5180,7 +5321,7 @@ mod tests {
             .run_turn(
                 &TurnDelivery::default(),
                 "只回答 READY。",
-                Some("deepseek-v4-flash"),
+                Some("deepseek-flash"),
                 &[],
                 &event_tx,
                 &mut control_rx,

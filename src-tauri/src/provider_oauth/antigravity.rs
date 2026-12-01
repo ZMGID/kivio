@@ -1,11 +1,7 @@
 //! Protocol adapted from Rahul Arya's pi-antigravity (MIT); see docs/licenses/.
 use super::*;
-use rand::RngCore;
 use sha2::{Digest, Sha256};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpSocket},
-};
+use tokio::net::{TcpListener, TcpSocket};
 
 pub const BASE: &str = "https://daily-cloudcode-pa.googleapis.com";
 pub(super) const CLIENT: &str =
@@ -36,11 +32,6 @@ fn sessions() -> &'static Mutex<HashMap<String, Session>> {
     static SESSIONS: OnceLock<Mutex<HashMap<String, Session>>> = OnceLock::new();
     SESSIONS.get_or_init(Default::default)
 }
-fn random_secret() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
-}
 pub fn is_provider(p: &ModelProvider) -> bool {
     p.request
         .oauth
@@ -56,7 +47,7 @@ pub(crate) fn model_includes_effort(model: &str) -> bool {
         )
     })
 }
-pub(super) async fn start(proxy: bool) -> Result<Login, String> {
+pub(super) async fn start(proxy_mode: ProviderProxyMode) -> Result<Login, String> {
     let mut active = sessions().lock().await;
     active.retain(|_, s| s.expires > now());
     if !active.is_empty() {
@@ -81,7 +72,7 @@ pub(super) async fn start(proxy: bool) -> Result<Login, String> {
     let task = tokio::spawn(async move {
         tokio::time::timeout(
             Duration::from_secs(300),
-            authorize(listener, state, verifier, proxy),
+            authorize(listener, state, verifier, proxy_mode),
         )
         .await
         .map_err(|_| "Antigravity login expired; start again".to_string())?
@@ -144,58 +135,12 @@ async fn authorize(
     listener: TcpListener,
     state: String,
     verifier: String,
-    proxy: bool,
+    proxy_mode: ProviderProxyMode,
 ) -> Result<Tokens, String> {
-    let code = loop {
-        let (mut socket, _) = listener
-            .accept()
-            .await
-            .map_err(|_| "OAuth callback listener failed")?;
-        let result = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut bytes = Vec::new();
-            loop {
-                let mut block = [0; 1024];
-                let n = socket
-                    .read(&mut block)
-                    .await
-                    .map_err(|_| "Callback read failed")?;
-                if n == 0 {
-                    return Err("Incomplete callback");
-                }
-                bytes.extend_from_slice(&block[..n]);
-                if bytes.len() > 8192 {
-                    return Err("Callback too large");
-                }
-                if bytes.windows(4).any(|b| b == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            callback(
-                std::str::from_utf8(&bytes).map_err(|_| "Invalid callback encoding")?,
-                &state,
-            )
-        })
-        .await;
-        let accepted = matches!(result, Ok(Ok(_)));
-        let status = if accepted {
-            "200 OK"
-        } else {
-            "400 Bad Request"
-        };
-        let body = if accepted {
-            "Authorization received. Return to Kivio to finish signing in."
-        } else {
-            "Invalid OAuth callback. Return to your Google sign-in page."
-        };
-        let reply = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-        let _ =
-            tokio::time::timeout(Duration::from_secs(2), socket.write_all(reply.as_bytes())).await;
-        if let Ok(Ok(code)) = result {
-            break code.ok_or("Google authorization was declined")?;
-        }
-    };
-    drop(listener);
-    let client = http(proxy)?;
+    let code = super::wait_for_callback(listener, |request| callback(request, &state))
+        .await?
+        .ok_or("Google authorization was declined")?;
+    let client = http(proxy_mode)?;
     let (status, value) = response_json(client.post(TOKEN_URL).form(&[
         ("client_id", CLIENT),
         ("client_secret", CLIENT_SECRET),
@@ -258,6 +203,7 @@ pub(super) async fn poll(id: &str) -> Option<Result<PollResult, String>> {
                 status: "authorized",
                 interval: 0,
                 auth: Some(OAuthConfig {
+                    requires_reauthorization: false,
                     provider: "antigravity".into(),
                     credential_id: Some(id.into()),
                     project_id: None,
@@ -302,7 +248,7 @@ pub(super) async fn control(
 
 pub(super) async fn models(provider: &ModelProvider) -> Result<Vec<String>, String> {
     let value = control(
-        &http(provider.request.use_system_proxy)?,
+        &http(provider.request.proxy_mode)?,
         provider
             .preferred_api_key()
             .ok_or("Missing OAuth session")?,
@@ -331,24 +277,21 @@ fn parse_models(value: &Value) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
+pub(crate) fn is_custom_model(model: &str) -> bool {
+    model.starts_with("claude-") || model.starts_with("gpt-oss-")
+}
+
 pub fn wrap_request(provider: &ModelProvider, model: &str, mut body: Value) -> Value {
-    let custom = model.starts_with("claude-") || model.starts_with("gpt-oss-");
+    let custom = is_custom_model(model);
     if let Some(tools) = body["tools"].as_array_mut() {
         tools.retain(|t| t["functionDeclarations"].is_array());
-        for tool in tools {
-            if let Some(decls) = tool["functionDeclarations"].as_array_mut() {
-                for decl in decls {
-                    if let Some(schema) = decl.as_object_mut().and_then(|d| d.remove("parameters"))
-                    {
-                        decl[if custom {
-                            "parameters"
-                        } else {
-                            "parametersJsonSchema"
-                        }] = if custom {
-                            custom_schema(&schema)
-                        } else {
-                            schema
-                        };
+        if custom {
+            for tool in tools {
+                if let Some(declarations) = tool["functionDeclarations"].as_array_mut() {
+                    for declaration in declarations {
+                        if let Some(schema) = declaration.get_mut("parameters") {
+                            *schema = custom_schema(schema);
+                        }
                     }
                 }
             }
@@ -438,6 +381,7 @@ fn custom_schema(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[tokio::test]
     async fn cancel_releases_listener_without_saving_credentials() {
         let listener = callback_listener("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -447,7 +391,7 @@ mod tests {
             listener,
             "test-state".into(),
             "test-verifier".into(),
-            false,
+            ProviderProxyMode::Direct,
         ));
         sessions().lock().await.insert(
             id.clone(),
@@ -469,7 +413,7 @@ mod tests {
             listener,
             "expected".into(),
             "verifier".into(),
-            false,
+            ProviderProxyMode::Direct,
         ));
         for (state, status) in [("wrong", "400 Bad Request"), ("expected", "200 OK")] {
             let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();

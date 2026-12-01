@@ -30,8 +30,8 @@
 //!    合并进现有文件；`managed:kimi-code` OAuth 段与其它用户配置原样保留。首次接管前
 //!    整份备份，切回「CLI 自身配置」时还原。
 //! 7. **dsh 的 Kivio 私有 profile** —— provider 本体由 `dsh_profile.rs` 写进
-//!    `profiles/kivio/cordis.patch.yml` 的 `llm-pi-ai.providers`；本层把 `apiKeyEnv`
-//!    指向的 Key 注入 Kivio 启动的进程。`settings.yaml` 只回写已存在路由上的模型
+//!    本次启动补丁的 `llm-pi-ai.providers`；本层把 `apiKeyEnv`
+//!    指向的 Key 注入 Kivio 启动的进程。dsh 原生配置只回写已存在路由上的模型
 //!    `input` / `defaultInput` / `reasoningEfforts`（官方 web 贴图与 effort 门控），
 //!    不新建供应商、不写密钥。
 //!
@@ -141,13 +141,17 @@ pub(crate) fn native_file_update(path: &Path) -> Result<NativeFileUpdate, String
         )],
         true,
     )?;
-    let lock = NATIVE_CONFIG_LOCK
-        .lock()
-        .map_err(|_| "原生 CLI 配置写锁已损坏")?;
+    let lock = lock_native_config()?;
     Ok(NativeFileUpdate {
         _resource: resource,
         _lock: lock,
     })
+}
+
+pub(crate) fn lock_native_config() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    NATIVE_CONFIG_LOCK
+        .lock()
+        .map_err(|_| "原生 CLI 配置写锁已损坏".into())
 }
 
 fn effective_env_path(
@@ -245,11 +249,14 @@ fn toml_config_path_in(
         .map(|home| home.join("config.toml"))
 }
 
-pub(super) fn effective_dsh_path(config: &ExternalCliAgentConfig) -> Option<PathBuf> {
+pub(super) fn effective_dsh_home(config: &ExternalCliAgentConfig) -> Option<PathBuf> {
     let def = get_agent_def("dsh")?;
     effective_env_path(def, config, "DSH_HOME")
         .or_else(|| effective_user_home(def, config).map(|home| home.join(".dsh")))
-        .map(|home| home.join("settings.yaml"))
+}
+
+fn effective_dsh_path(config: &ExternalCliAgentConfig) -> Option<PathBuf> {
+    effective_dsh_home(config).map(|home| super::dsh_plugins::native_settings_path(&home))
 }
 
 fn validate_private_target(path: &Path) -> Result<(), String> {
@@ -1085,13 +1092,19 @@ pub(super) fn launch_profile_changed(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct NativeLaunchRevision {
+    pub(super) profile: u64,
+    pub(super) credentials: Option<u64>,
+}
+
 pub(super) fn launch_file_revision(
     def: &RuntimeAgentDef,
     bin: &Path,
     config: Option<&ExternalCliAgentConfig>,
     env: &BTreeMap<OsString, OsString>,
     hasher: &impl BuildHasher,
-) -> u64 {
+) -> NativeLaunchRevision {
     use ProviderProfileStrategy::*;
 
     let env_path = |key: &str| {
@@ -1145,36 +1158,195 @@ pub(super) fn launch_file_revision(
         Grok | Kimi if !wsl => files.extend(toml_config_path_in(def, &env_path)),
         Dsh if !wsl => {
             if let Some(home) = env_path("DSH_HOME").or_else(super::dsh_profile::dsh_home) {
-                files.extend([home.join(".credentials.yaml"), home.join(".env")]);
+                files.extend([
+                    home.join(".credentials.yaml"),
+                    home.join(".env"),
+                    super::dsh_plugins::native_settings_path(&home),
+                    home.join("cordis.patch.yml"),
+                ]);
             }
         }
         _ => {}
     }
 
-    let revisions: Vec<_> = files
-        .into_iter()
-        .filter_map(|path| {
-            let revision = launch_config_file_revision(&path, def.provider_profile, hasher)?;
-            Some((path, revision))
-        })
-        .collect();
-    hasher.hash_one(revisions)
+    let mut profile = Vec::new();
+    let mut credentials = Vec::new();
+    for path in files {
+        if let Some(file) = launch_config_file_revision(&path, def.provider_profile, hasher) {
+            if let Some(owner) = file.credentials {
+                credentials.push((path.clone(), owner));
+            }
+            profile.push((path, file.profile));
+        }
+    }
+    NativeLaunchRevision {
+        profile: hasher.hash_one(profile),
+        credentials: (!credentials.is_empty()).then(|| hasher.hash_one(credentials)),
+    }
+}
+
+// These are explicit credential inputs in native configuration. Preserve the provider name
+// in the digest so moving a secret between routes changes ownership as well.
+pub(super) fn configured_credentials(
+    strategy: ProviderProfileStrategy,
+    config: &Value,
+    hasher: &impl BuildHasher,
+) -> Option<u64> {
+    use ProviderProfileStrategy::*;
+    let mut values = Vec::new();
+    let mut collect = |name: &str, obj: &Value, keys: &[&str]| {
+        for key in keys {
+            if let Some(value) = obj
+                .get(*key)
+                .filter(|value| !value.is_null() && value.as_str() != Some(""))
+            {
+                values.push((name.to_owned(), (*key).to_owned(), value.to_string()));
+            }
+        }
+    };
+    let (routes, keys): (_, &[&str]) = match strategy {
+        Claude => {
+            collect("", config, &["apiKeyHelper"]);
+            collect(
+                "env",
+                &config["env"],
+                &[
+                    "ANTHROPIC_AUTH_TOKEN",
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_BASE_URL",
+                    "CLAUDE_CODE_USE_VERTEX",
+                    "CLAUDE_CODE_USE_BEDROCK",
+                ],
+            );
+            (&Value::Null, &[])
+        }
+        Codex => {
+            collect(
+                "",
+                config,
+                &[
+                    "model_provider",
+                    "chatgpt_base_url",
+                    "cli_auth_credentials_store",
+                    "forced_login_method",
+                    "forced_chatgpt_workspace_id",
+                ],
+            );
+            (
+                &config["model_providers"],
+                &[
+                    "base_url",
+                    "env_key",
+                    "experimental_bearer_token",
+                    "http_headers",
+                    "env_http_headers",
+                    "auth",
+                ],
+            )
+        }
+        Grok => {
+            collect(
+                "",
+                config,
+                &[
+                    "api_key",
+                    "base_url",
+                    "auth",
+                    "endpoints",
+                    "grok_com_config",
+                ],
+            );
+            if config["model"].is_object() {
+                collect("models", &config["models"], &["default"]);
+            }
+            (
+                &config["model"],
+                &["base_url", "api_key", "api_key_env", "headers"],
+            )
+        }
+        Kimi => {
+            if let Some(model) = config["default_model"].as_str() {
+                collect("selected model", &config["models"][model], &["provider"]);
+            }
+            (
+                &config["providers"],
+                &[
+                    "base_url",
+                    "baseUrl",
+                    "api_key",
+                    "api_key_env",
+                    "apiKey",
+                    "apiKeyEnv",
+                    "custom_headers",
+                    "customHeaders",
+                    "oauth",
+                ],
+            )
+        }
+        Pi => (&config["providers"], &["baseUrl", "apiKey", "headers"]),
+        Dsh => {
+            for (key, fields) in [
+                ("llm-deepseek", &["baseURL", "apiKeyEnv", "apiKey"][..]),
+                ("agent-default-model", &["provider"][..]),
+                ("api-gateway", &["provider"][..]),
+            ] {
+                collect(key, &config[key], fields);
+            }
+            (
+                &config["llm-pi-ai"]["providers"],
+                &["baseURL", "apiKeyEnv", "apiKey", "headers"],
+            )
+        }
+        OpenCode => {
+            if let Some((provider, _)) = config["model"].as_str().and_then(|id| id.split_once('/'))
+            {
+                collect(
+                    "selected provider",
+                    &serde_json::json!({"id":provider}),
+                    &["id"],
+                );
+            }
+            (&config["provider"], &["baseURL", "apiKey", "headers"])
+        }
+        _ => return None,
+    };
+    if let Some(routes) = routes.as_object() {
+        for (name, route) in routes {
+            let options = if strategy == OpenCode {
+                &route["options"]
+            } else {
+                route
+            };
+            collect(name, options, keys);
+        }
+    }
+    (!values.is_empty()).then(|| hasher.hash_one(values))
 }
 
 fn launch_config_file_revision(
     path: &Path,
     strategy: ProviderProfileStrategy,
     hasher: &impl BuildHasher,
-) -> Option<u64> {
+) -> Option<NativeLaunchRevision> {
+    let file = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    let credential_file = matches!(
+        file,
+        "auth.json" | ".credentials.json" | ".credentials.yaml" | ".env"
+    );
+    let revision = |profile: u64| NativeLaunchRevision {
+        profile,
+        credentials: Some(profile),
+    };
     let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() {
         return None;
     }
-    // shortcut: use metadata for large files. Stream a digest if a CLI starts storing large credential files.
+    // A configuration we cannot parse might carry credentials. Keep its revision pinned
+    // until the next send, including the bounded fallback for oversized files.
     const LIMIT: u64 = 2 * 1024 * 1024;
     let metadata_revision = || hasher.hash_one((metadata.len(), metadata.modified().ok()));
     if metadata.len() > LIMIT {
-        return Some(metadata_revision());
+        return Some(revision(metadata_revision()));
     }
     let mut content = Vec::new();
     if std::fs::File::open(path)
@@ -1182,7 +1354,7 @@ fn launch_config_file_revision(
         .is_err()
         || content.len() as u64 > LIMIT
     {
-        return Some(metadata_revision());
+        return Some(revision(metadata_revision()));
     }
     match (strategy, path.file_name().and_then(OsStr::to_str)) {
         (
@@ -1207,13 +1379,20 @@ fn launch_config_file_revision(
                         config.remove(key);
                     }
                 }
-                return (strategy != ProviderProfileStrategy::Codex || !config.is_empty())
-                    .then(|| hasher.hash_one(toml::Value::Table(config).to_string()));
+                let credentials = serde_json::to_value(&config)
+                    .ok()
+                    .and_then(|values| configured_credentials(strategy, &values, hasher));
+                return (strategy != ProviderProfileStrategy::Codex || !config.is_empty()).then(
+                    || NativeLaunchRevision {
+                        profile: hasher.hash_one(toml::Value::Table(config).to_string()),
+                        credentials,
+                    },
+                );
             }
         }
         (ProviderProfileStrategy::Codex, Some("auth.json")) => {
             if let Some(auth) = codex_launch_auth(&content) {
-                return Some(hasher.hash_one(auth.to_string()));
+                return Some(revision(hasher.hash_one(auth.to_string())));
             }
         }
         (
@@ -1258,8 +1437,31 @@ fn launch_config_file_revision(
                 let empty_is_default = claude_settings
                     || pi_settings
                     || (strategy == ProviderProfileStrategy::Pi && name == "auth.json");
-                return (!empty_is_default || !config.is_empty())
-                    .then(|| hasher.hash_one(Value::Object(config).to_string()));
+                let is_empty = config.is_empty();
+                let config = Value::Object(config);
+                return (!empty_is_default || !is_empty).then(|| {
+                    let profile = hasher.hash_one(config.to_string());
+                    NativeLaunchRevision {
+                        profile,
+                        credentials: if credential_file {
+                            (!is_empty).then_some(profile)
+                        } else {
+                            configured_credentials(strategy, &config, hasher)
+                        },
+                    }
+                });
+            }
+        }
+        (ProviderProfileStrategy::Dsh, Some("cordis.patch.yml" | "settings.yaml")) => {
+            if let Some(settings) = std::str::from_utf8(&content)
+                .ok()
+                .and_then(|text| super::dsh_plugins::declared_settings(path, text).ok())
+                .and_then(|settings| serde_json::to_value(settings).ok())
+            {
+                return Some(NativeLaunchRevision {
+                    profile: hasher.hash_one(&content),
+                    credentials: configured_credentials(strategy, &settings, hasher),
+                });
             }
         }
         (ProviderProfileStrategy::Dsh, Some(".credentials.yaml")) => {
@@ -1268,15 +1470,15 @@ fn launch_config_file_revision(
                     .ok()
                     .and_then(|value| serde_json::to_value(value).ok())
             {
-                return Some(hasher.hash_one(Value::Object(config).to_string()));
+                return Some(revision(hasher.hash_one(Value::Object(config).to_string())));
             }
         }
         _ => {}
     }
-    Some(hasher.hash_one(content))
+    Some(revision(hasher.hash_one(content)))
 }
 
-fn codex_launch_auth(content: &[u8]) -> Option<Value> {
+pub(super) fn codex_launch_auth(content: &[u8]) -> Option<Value> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
     let mut auth: Value = serde_json::from_slice(content).ok()?;
@@ -1300,6 +1502,17 @@ fn codex_launch_auth(content: &[u8]) -> Option<Value> {
         .or_else(|| identity.get("user_id"))?
         .as_str()
         .filter(|s| !s.trim().is_empty())?;
+    // Subscription checks, plan metadata and organization labels can change on an ordinary
+    // token refresh. Only ownership belongs to the process reuse identity.
+    claims
+        .get_mut("https://api.openai.com/auth")?
+        .as_object_mut()?
+        .retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "chatgpt_user_id" | "user_id" | "chatgpt_account_id"
+            )
+        });
     // Compare known ownership, not rotating secrets; Codex still validates the actual credentials.
     claims.retain(|key, _| {
         matches!(
@@ -2610,7 +2823,7 @@ fn validate_native_auth(
 }
 
 /// 解析写入 CLI 原生配置的 provider id：显式 nativeProviderId → 显示名 slug → 内部 id slug。
-fn resolve_native_provider_id(provider: &ExternalCliProvider) -> Result<String, String> {
+pub(crate) fn resolve_native_provider_id(provider: &ExternalCliProvider) -> Result<String, String> {
     let configured = provider.native_provider_id.trim();
     if !configured.is_empty() {
         if !valid_explicit_native_provider_id(configured) {
@@ -3651,6 +3864,7 @@ mod tests {
             ("pi", "PI_CODING_AGENT_DIR", "models.json"),
             ("opencode", "XDG_CONFIG_HOME", "opencode/opencode.json"),
             ("dsh", "DSH_HOME", "settings.yaml"),
+            ("dsh", "DSH_HOME", "profiles/kivio/cordis.patch.yml"),
         ] {
             let root = tempfile::tempdir().unwrap();
             let _root = isolated_profiles(root.path());

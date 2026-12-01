@@ -49,6 +49,7 @@ pub struct AppState {
     /// 组合根只负责生命周期，调用方只能走原子行为方法。
     chat_interactions: crate::chat::interaction_state::ChatInteractionState,
     external_discovery: crate::external_agents::discovery_state::ExternalDiscoveryState,
+    pub(crate) external_accounts: crate::external_agents::account::AccountSnapshots,
     /// Phase 2 持久会话注册表：conversation_id → 活会话（仅持有控制通道，不持有 Child）。
     /// 仅在 get/insert/remove 时短暂持锁，绝不跨 turn await 持锁。
     external_live_sessions: crate::external_agents::session::live::LiveSessionRegistry,
@@ -63,10 +64,8 @@ pub struct AppState {
     /// without needing an AppHandle threaded through every call path.
     pub usage_dir: PathBuf,
     pub(crate) usage_ledger: crate::usage::UsageLedger,
-    pub http: Client,
-    /// 直连客户端（忽略系统/环境代理）。只有当某个供应商关掉「跟随系统代理」时才构造，
-    /// 默认全跟随系统代理的用户不会多出一个连接池。
-    http_direct: std::sync::OnceLock<Client>,
+    /// 跟随全局代理的共享客户端，经 `http()` 取用；代理设置变更后自动重建。
+    pub(crate) http: crate::network_proxy::SharedHttp,
     /// macOS Apple Vision OCR sidecar 客户端。只有系统 OCR 路径会拉起。
     #[cfg(target_os = "macos")]
     pub macos_ocr: std::sync::Arc<MacOcrClient>,
@@ -183,7 +182,7 @@ impl AppState {
     pub(crate) fn base(
         settings: Settings,
         usage_dir: PathBuf,
-        http: Client,
+        http: impl Into<crate::network_proxy::SharedHttp>,
         #[cfg(target_os = "macos")] macos_ocr: std::sync::Arc<MacOcrClient>,
         offline_models: std::sync::Arc<OfflineModelManager>,
         rapidocr: std::sync::Arc<RapidOcrClient>,
@@ -194,7 +193,7 @@ impl AppState {
             &usage_dir,
             settings.chat_tools.request_debug_enabled,
         );
-        let provider_runtime = crate::chat::provider_runtime::ProviderRuntimeState::new(&settings);
+        let provider_runtime = crate::chat::provider_runtime::ProviderRuntimeState::default();
         AppState {
             settings: RwLock::new(settings),
             settings_transaction: std::sync::Mutex::new(()),
@@ -211,6 +210,7 @@ impl AppState {
             chat_interactions: crate::chat::interaction_state::ChatInteractionState::default(),
             external_discovery:
                 crate::external_agents::discovery_state::ExternalDiscoveryState::default(),
+            external_accounts: Default::default(),
             external_live_sessions:
                 crate::external_agents::session::live::LiveSessionRegistry::default(),
             pending_chat_external_sends:
@@ -220,8 +220,7 @@ impl AppState {
             usage_dir,
             usage_ledger: Default::default(),
             note_catalog: Default::default(),
-            http,
-            http_direct: std::sync::OnceLock::new(),
+            http: http.into(),
             #[cfg(target_os = "macos")]
             macos_ocr,
             offline_models,
@@ -247,28 +246,31 @@ impl AppState {
     /// chat-generation state, session-consent set, `http`, and `usage_dir`; the
     /// rest are inert defaults kept for struct completeness.
     pub fn new_headless(settings: Settings, usage_dir: PathBuf) -> Self {
-        let offline_models = OfflineModelManager::headless(crate::api::build_http_client());
+        let offline_models = OfflineModelManager::headless(crate::api::shared_http_client());
         Self::base(
             settings,
             usage_dir,
-            crate::api::build_http_client(),
+            crate::api::shared_http_client(),
             #[cfg(target_os = "macos")]
             MacOcrClient::headless(),
             offline_models.clone(),
             RapidOcrClient::headless(offline_models),
         )
     }
-    /// 该供应商应当使用的 HTTP 客户端。默认跟随系统代理（与加这个开关之前一致），
-    /// 关掉时用忽略代理的直连客户端。
-    pub fn client_for(&self, provider: &crate::settings::ModelProvider) -> &Client {
+    /// 共享 HTTP 客户端（跟随全局代理）。克隆很便宜，调用方按次取用。
+    pub fn http(&self) -> Client {
+        self.http.get()
+    }
+
+    /// OAuth 供应商使用禁止重定向的推理客户端。
+    pub fn client_for(&self, provider: &crate::settings::ModelProvider) -> Client {
+        let mode = provider.request.proxy_mode;
         if provider.request.oauth.is_some() {
-            return crate::provider_oauth::inference_client(provider.request.use_system_proxy);
+            return crate::provider_oauth::inference_client(mode);
         }
-        if provider.request.use_system_proxy {
-            &self.http
-        } else {
-            self.http_direct
-                .get_or_init(crate::api::build_direct_http_client)
+        match mode {
+            crate::settings::ProviderProxyMode::Inherit => self.http(),
+            crate::settings::ProviderProxyMode::Direct => crate::api::direct_http_client(),
         }
     }
 
@@ -315,6 +317,7 @@ impl AppState {
         let mut current = self.settings.write().unwrap_or_else(|e| e.into_inner());
         self.native_diagnostics
             .set_enabled(canonical.chat_tools.request_debug_enabled);
+        crate::network_proxy::install(&canonical.network_proxy);
         *current = canonical.clone();
         let revision = self.advance_settings_revision();
         Ok(SettingsSnapshot {
@@ -392,7 +395,7 @@ impl AppState {
             let settings = self.settings_read();
             crate::mcp::McpManagerConfig::from_settings(&settings)
         };
-        crate::mcp::McpManager::new(&self.mcp_runtime, &self.http, config, self)
+        crate::mcp::McpManager::new(&self.mcp_runtime, self.http(), config, self)
     }
 
     pub(crate) async fn mcp_resource_connection(
@@ -611,12 +614,16 @@ mod tests {
         test_app_state()
     }
 
+    fn test_keys(count: usize) -> Vec<String> {
+        (0..count).map(|i| i.to_string()).collect()
+    }
+
     #[test]
     fn pick_active_key_returns_none_when_total_zero() {
         let st = test_state();
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p", 0, &HashSet::new()),
+                .pick_active_key("p", &test_keys(0), &HashSet::new()),
             None
         );
     }
@@ -740,6 +747,7 @@ mod tests {
         use crate::external_agents::types::ExternalCliSlashCommand;
         let st = test_state();
         let cmd = |name: &str| ExternalCliSlashCommand {
+            is_skill: false,
             slash: format!("/{name}"),
             name: name.to_string(),
             description: None,
@@ -867,7 +875,7 @@ mod tests {
         let st = test_state();
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p", 3, &HashSet::new()),
+                .pick_active_key("p", &test_keys(3), &HashSet::new()),
             Some(0)
         );
     }
@@ -885,45 +893,48 @@ mod tests {
             .prompt_cache_retention_unsupported("endpoint-a"));
         assert!(!st
             .provider_runtime()
-            .reasoning_replay_unsupported("endpoint-a"));
+            .reasoning_replay_unsupported("endpoint-a", "model-a"));
         assert!(!st
             .provider_runtime()
             .prompt_cache_key_unsupported("endpoint-b"));
         st.provider_runtime()
             .mark_prompt_cache_retention_unsupported("endpoint-a");
         st.provider_runtime()
-            .mark_reasoning_replay_unsupported("endpoint-b");
+            .mark_reasoning_replay_unsupported("endpoint-b", "model-a");
         assert!(st
             .provider_runtime()
             .prompt_cache_retention_unsupported("endpoint-a"));
         assert!(st
             .provider_runtime()
-            .reasoning_replay_unsupported("endpoint-b"));
+            .reasoning_replay_unsupported("endpoint-b", "model-a"));
         assert!(!st
             .provider_runtime()
-            .reasoning_replay_unsupported("endpoint-a"));
+            .reasoning_replay_unsupported("endpoint-b", "model-b"));
+        assert!(!st
+            .provider_runtime()
+            .reasoning_replay_unsupported("endpoint-a", "model-a"));
     }
 
     #[test]
-    fn pick_active_key_prefers_last_known_good_idx() {
+    fn successful_backup_does_not_override_list_priority() {
         let st = test_state();
-        st.provider_runtime().mark_key_ok("p", 2);
+        st.provider_runtime().mark_key_ok("p", "2");
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p", 3, &HashSet::new()),
-            Some(2)
+                .pick_active_key("p", &test_keys(3), &HashSet::new()),
+            Some(0)
         );
     }
 
     #[test]
-    fn prefer_key_sets_active_and_clears_cooldowns() {
+    fn cooldown_follows_the_key_when_order_changes() {
         let st = test_state();
-        st.provider_runtime().mark_key_failed("p", 1);
-        st.provider_runtime().prefer_key("p", 1);
+        st.provider_runtime().mark_key_failed("p", "0");
+        let keys = ["1".to_owned(), "0".to_owned()];
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p", 3, &HashSet::new()),
-            Some(1)
+                .pick_active_key("p", &keys, &HashSet::new()),
+            Some(0)
         );
     }
 
@@ -934,7 +945,8 @@ mod tests {
         tried.insert(0);
         // active 是 0（没记录过 ok），但 0 已 tried → 应返回 1（环绕扫描下一个）
         assert_eq!(
-            st.provider_runtime().pick_active_key("p", 3, &tried),
+            st.provider_runtime()
+                .pick_active_key("p", &test_keys(3), &tried),
             Some(1)
         );
     }
@@ -942,11 +954,11 @@ mod tests {
     #[test]
     fn pick_active_key_skips_cooled_down_indices() {
         let st = test_state();
-        st.provider_runtime().mark_key_failed("p", 0); // 0 进入冷却
-                                                       // active 默认 0；0 在冷却 → 应跳到 1
+        st.provider_runtime().mark_key_failed("p", "0"); // 0 进入冷却
+                                                         // active 默认 0；0 在冷却 → 应跳到 1
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p", 3, &HashSet::new()),
+                .pick_active_key("p", &test_keys(3), &HashSet::new()),
             Some(1)
         );
     }
@@ -955,13 +967,13 @@ mod tests {
     fn pick_active_key_falls_back_to_cooled_when_all_cooled_but_untried() {
         let st = test_state();
         // 三个 key 全部冷却
-        st.provider_runtime().mark_key_failed("p", 0);
-        st.provider_runtime().mark_key_failed("p", 1);
-        st.provider_runtime().mark_key_failed("p", 2);
+        st.provider_runtime().mark_key_failed("p", "0");
+        st.provider_runtime().mark_key_failed("p", "1");
+        st.provider_runtime().mark_key_failed("p", "2");
         // 但都没试过 → 兜底返回某个 idx（不是 None），让用户至少有 key 用
         assert!(st
             .provider_runtime()
-            .pick_active_key("p", 3, &HashSet::new())
+            .pick_active_key("p", &test_keys(3), &HashSet::new())
             .is_some());
     }
 
@@ -972,24 +984,28 @@ mod tests {
         tried.insert(0);
         tried.insert(1);
         tried.insert(2);
-        assert_eq!(st.provider_runtime().pick_active_key("p", 3, &tried), None);
+        assert_eq!(
+            st.provider_runtime()
+                .pick_active_key("p", &test_keys(3), &tried),
+            None
+        );
     }
 
     #[test]
     fn mark_key_ok_clears_cooldown() {
         let st = test_state();
-        st.provider_runtime().mark_key_failed("p", 0);
+        st.provider_runtime().mark_key_failed("p", "0");
         // 此时 0 在冷却
         assert_ne!(
             st.provider_runtime()
-                .pick_active_key("p", 2, &HashSet::new()),
+                .pick_active_key("p", &test_keys(2), &HashSet::new()),
             Some(0)
         );
         // 标记成功后冷却被清除 + active 设为 0
-        st.provider_runtime().mark_key_ok("p", 0);
+        st.provider_runtime().mark_key_ok("p", "0");
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p", 2, &HashSet::new()),
+                .pick_active_key("p", &test_keys(2), &HashSet::new()),
             Some(0)
         );
     }
@@ -997,11 +1013,11 @@ mod tests {
     #[test]
     fn cooldowns_are_per_provider() {
         let st = test_state();
-        st.provider_runtime().mark_key_failed("p1", 0);
+        st.provider_runtime().mark_key_failed("p1", "0");
         // p1 idx 0 冷却不影响 p2 idx 0
         assert_eq!(
             st.provider_runtime()
-                .pick_active_key("p2", 2, &HashSet::new()),
+                .pick_active_key("p2", &test_keys(2), &HashSet::new()),
             Some(0)
         );
     }
@@ -1011,10 +1027,10 @@ mod tests {
         // 用户原来有 5 个 key，active=4；删了 3 个，现在 total=2
         // pick_active_key 应该 clamp 到 total-1，不 panic
         let st = test_state();
-        st.provider_runtime().mark_key_ok("p", 4);
+        st.provider_runtime().mark_key_ok("p", "4");
         let result = st
             .provider_runtime()
-            .pick_active_key("p", 2, &HashSet::new());
+            .pick_active_key("p", &test_keys(2), &HashSet::new());
         assert!(result.is_some());
         assert!(result.unwrap() < 2);
     }

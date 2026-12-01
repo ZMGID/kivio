@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { api, isTauriRuntime, type ChatToolDefinition, type ModelProvider } from '../../api/tauri'
 import { getSettingsCached } from '../../api/settingsCache'
-import { FieldBlock, Select } from '../../settings/public/controls'
+import { FieldBlock, Select, TextArea } from '../../settings/public/controls'
 import { isProviderEnabled, type SelectOption } from '../../settings/public/providers'
 import { useT } from '../../components/i18n'
 import { chatApi, type DetectedExternalAgent } from '../api'
@@ -147,19 +147,10 @@ export function AgentInspector({
   )
   const cliModelOptions = useMemo(
     () => withOrphanOption(
-      [
-        {
-          value: '',
-          label: t.chatRuntimeAutoCliDefault,
-          title: cliCurrentModel
-            ? `${t.chatRuntimeAutoCliDefault} · ${cliCurrentModel}`
-            : t.chatRuntimeAutoCliDefault,
-        },
-        ...cliModels.map((model) => ({ value: model.id, label: model.label || model.id })),
-      ],
+      cliModels.map((model) => ({ value: model.id, label: model.label || model.id })),
       agent.externalModel ?? '',
     ),
-    [agent.externalModel, cliCurrentModel, cliModels, t.chatRuntimeAutoCliDefault],
+    [agent.externalModel, cliModels],
   )
 
   const toolIdsKey = agent.toolIds.join('\0')
@@ -260,7 +251,8 @@ export function AgentInspector({
         ) : (
           <FieldBlock label={t.chatAutomationAgentModel}>
             <Select
-              value={agent.externalModel ?? ''}
+              value={agent.externalModel || cliCurrentModel || ''}
+              placeholder={t.chatSelectModel}
               onChange={(value) => patch(withRuntimeKind(
                 { ...agent, externalModel: value || null },
                 'external',
@@ -279,12 +271,11 @@ export function AgentInspector({
         required
         focused={false}
       >
-        <textarea
-          className="kv-textarea custom-scrollbar"
+        <TextArea
           rows={7}
           value={agent.prompt}
           placeholder={t.chatAutomationNodePromptPlaceholder}
-          onChange={(event) => patch({ ...agent, prompt: event.target.value })}
+          onChange={(prompt) => patch({ ...agent, prompt })}
         />
         <p className="kv-automation-inspector-note">{t.chatAutomationVarsHint}</p>
       </Section>

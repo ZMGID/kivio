@@ -10,7 +10,7 @@ use std::{
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures::{FutureExt, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 use tokio::{
@@ -29,7 +29,7 @@ use super::{MAX_HEIGHT, MIN_HEIGHT};
 use pipe_process::{spawn_browser, stop_browser};
 
 const MANIFEST: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
-const PAGE_URL: &str = "https://kivio-preview.invalid/render";
+pub(super) const PAGE_URL: &str = "https://kivio-preview.invalid/render";
 use crate::html_preview::PREVIEW_CSP;
 const INSTALLING: &str = "The preview browser is installing; call again in a minute.";
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -49,6 +49,133 @@ pub(crate) struct Capture {
     pub(crate) content_height: u32,
     pub(crate) captured_height: u32,
     pub(crate) console: Vec<ConsoleMessage>,
+    pub(crate) observations: Vec<String>,
+    pub(crate) accessibility_tree: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum PreviewStep {
+    Click {
+        selector: String,
+    },
+    Fill {
+        selector: String,
+        text: String,
+    },
+    Hover {
+        selector: String,
+    },
+    Press {
+        selector: String,
+        key: String,
+    },
+    Select {
+        selector: String,
+        values: Vec<String>,
+    },
+    Scroll {
+        selector: String,
+        delta_x: i32,
+        delta_y: i32,
+    },
+    Drag {
+        selector: String,
+        target: String,
+    },
+    Upload {
+        selector: String,
+        name: String,
+        data_base64: String,
+    },
+    WaitFor {
+        selector: String,
+    },
+    ReadText {
+        selector: String,
+    },
+    Evaluate {
+        expression: String,
+    },
+}
+
+impl PreviewStep {
+    async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        &self,
+        cdp: &mut Cdp<R, W>,
+    ) -> Result<String, String> {
+        if let Self::Upload {
+            name, data_base64, ..
+        } = self
+        {
+            crate::chat::orchestration::inputs::UploadedFile {
+                name: name.clone(),
+                data_base64: data_base64.clone(),
+            }
+            .validate()?;
+        }
+        if let Self::Press { selector, key } = self {
+            cdp.element_step(json!({"action":"focus","selector":selector}))
+                .await?;
+            let code = match key.as_str() {
+                "Enter" => 13,
+                "Tab" => 9,
+                "Escape" => 27,
+                "Backspace" => 8,
+                "ArrowLeft" => 37,
+                "ArrowUp" => 38,
+                "ArrowRight" => 39,
+                "ArrowDown" => 40,
+                " " => 32,
+                _ if key.chars().count() == 1 => {
+                    key.to_ascii_uppercase().chars().next().unwrap() as u32
+                }
+                _ => return Err("Unsupported preview key".into()),
+            };
+            let pressed_text = match key.as_str() {
+                "Enter" => "\r",
+                s if s.chars().count() == 1 => s,
+                _ => "",
+            };
+            cdp.call("Input.dispatchKeyEvent",json!({"type":"keyDown","key":key,"windowsVirtualKeyCode":code,"text":pressed_text}),true).await?;
+            cdp.call(
+                "Input.dispatchKeyEvent",
+                json!({"type":"keyUp","key":key,"windowsVirtualKeyCode":code}),
+                true,
+            )
+            .await?;
+            return Ok("pressed".into());
+        }
+        let expression = match self {
+            Self::Evaluate { expression } => {
+                format!("(async () => {{ const v=await ({expression}); return (typeof v === 'string' ? v : JSON.stringify(v) ?? 'null').slice(0,16384) }})()")
+            }
+            step => {
+                return cdp
+                    .element_step(serde_json::to_value(step).map_err(|e| e.to_string())?)
+                    .await
+            }
+        };
+        let result = cdp
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression":expression, "awaitPromise":true, "returnByValue":true,
+                }),
+                true,
+            )
+            .await?;
+        if let Some(exception) = result.get("exceptionDetails") {
+            let message = exception["exception"]["description"]
+                .as_str()
+                .unwrap_or("page script failed");
+            return Err(message.chars().take(1024).collect());
+        }
+        result["result"]["value"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "Browser returned no observation".into())
+    }
 }
 
 fn platform() -> Result<&'static str, String> {
@@ -126,7 +253,7 @@ fn is_executable(path: &Path) -> bool {
     true
 }
 
-fn system_browser() -> Option<PathBuf> {
+pub(super) fn system_browser() -> Option<PathBuf> {
     let roots = match std::env::consts::OS {
         "windows" => ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
             .into_iter()
@@ -258,7 +385,7 @@ pub(crate) async fn executable(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 async fn install_browser(root: &Path, platform: &str) -> Result<(), String> {
-    let client = reqwest::Client::builder()
+    let client = crate::network_proxy::client_builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(300))
@@ -501,7 +628,7 @@ fn extract_archive(archive: &Path, output: &Path, platform: &str) -> Result<(), 
     Ok(())
 }
 
-fn theme_css(dark: bool) -> String {
+pub(super) fn theme_css(dark: bool) -> String {
     let (
         scheme,
         background,
@@ -616,18 +743,146 @@ fn console_event(method: &str, params: &Value) -> Option<ConsoleMessage> {
     })
 }
 
-struct Cdp<R, W> {
+pub(super) struct Cdp<R, W> {
     reader: BufReader<R>,
+    read_frame: Vec<u8>,
     writer: W,
     next_id: u64,
+    element_refs: HashMap<String, i64>,
     session: Option<String>,
     body: Option<String>,
     fulfill_id: Option<u64>,
+    next_dialog: Option<(bool, String)>,
+    allow_dialogs: bool,
+    development_origin: Option<url::Origin>,
     loaded: HashSet<String>,
     console: Vec<ConsoleMessage>,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
+    pub(super) fn has_page(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub(super) async fn set_color_scheme(&mut self, dark: bool) -> Result<(), String> {
+        self.call(
+            "Emulation.setEmulatedMedia",
+            json!({"features":[{
+                "name":"prefers-color-scheme", "value":if dark { "dark" } else { "light" }
+            }]}),
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn accessibility_snapshot(&mut self) -> Result<Value, String> {
+        self.element_refs.clear();
+        let frame_tree = self.call("Page.getFrameTree", json!({}), true).await?;
+        let mut frames = vec![&frame_tree["frameTree"]];
+        let mut entries = Vec::new();
+        let generation = uuid::Uuid::new_v4().simple();
+        while let Some(frame) = frames.pop() {
+            if let Some(children) = frame["childFrames"].as_array() {
+                frames.extend(children.iter().rev());
+            }
+            let Some(frame_id) = frame["frame"]["id"].as_str() else {
+                continue;
+            };
+            let tree = self
+                .call(
+                    "Accessibility.getFullAXTree",
+                    json!({"frameId":frame_id}),
+                    true,
+                )
+                .await?;
+            for node in tree["nodes"].as_array().into_iter().flatten() {
+                if node["ignored"] == true {
+                    continue;
+                }
+                let role = node["role"]["value"].as_str().unwrap_or("");
+                if role == "InlineTextBox" {
+                    continue;
+                }
+                let name: String = node["name"]["value"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(180)
+                    .collect();
+                if role == "generic" && name.is_empty() {
+                    continue;
+                }
+                let mut entry = json!({"frame":frame_id,"id":node["nodeId"],"parent":node["parentId"],"role":role,"name":name});
+                if let Some(backend) = node["backendDOMNodeId"].as_i64() {
+                    let reference = format!("aria-ref={generation}-{}", entries.len());
+                    self.element_refs.insert(reference.clone(), backend);
+                    entry["ref"] = json!(reference);
+                }
+                entries.push(entry);
+                if entries.len() == 128 {
+                    return Ok(json!({"nodes":entries,"truncated":true}));
+                }
+            }
+        }
+        Ok(json!({"nodes":entries,"truncated":false}))
+    }
+
+    async fn element_step(&mut self, step: Value) -> Result<String, String> {
+        let mut handles = Vec::new();
+        let mut receiver = None;
+        for key in ["selector", "target"] {
+            let Some(reference) = step[key].as_str().filter(|s| s.starts_with("aria-ref=")) else {
+                handles.push(json!({"value":null}));
+                continue;
+            };
+            let backend = self
+                .element_refs
+                .get(reference)
+                .copied()
+                .ok_or("Stale accessibility reference; take a new snapshot")?;
+            let resolved = self
+                .call(
+                    "DOM.resolveNode",
+                    json!({"backendNodeId":backend,"objectGroup":"kivio-preview-step"}),
+                    true,
+                )
+                .await?;
+            let object = resolved["object"]["objectId"]
+                .as_str()
+                .ok_or("The referenced element is unavailable")?
+                .to_owned();
+            receiver = Some(object.clone());
+            handles.push(json!({"objectId":object}));
+        }
+        let script = include_str!("preview_step.js");
+        let result = if let Some(object) = receiver {
+            let response = self.call("Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":script,
+                "arguments":[{"value":step},handles[0],handles[1]],"awaitPromise":true,"returnByValue":true}),true).await;
+            self.call(
+                "Runtime.releaseObjectGroup",
+                json!({"objectGroup":"kivio-preview-step"}),
+                true,
+            )
+            .await?;
+            response?
+        } else {
+            self.call("Runtime.evaluate",json!({"expression":format!("({script})({step})"),"awaitPromise":true,"returnByValue":true}),true).await?
+        };
+        if let Some(error) = result.get("exceptionDetails") {
+            return Err(error["exception"]["description"]
+                .as_str()
+                .unwrap_or("Preview action failed")
+                .chars()
+                .take(1024)
+                .collect());
+        }
+        result["result"]["value"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "Browser returned no observation".into())
+    }
+
     async fn send(&mut self, method: &str, params: Value, session: bool) -> Result<u64, String> {
         self.next_id += 1;
         let id = self.next_id;
@@ -653,7 +908,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
     }
 
     async fn receive(&mut self) -> Result<Value, String> {
-        let mut frame = Vec::new();
+        let value = self.read_message().await?;
+        self.handle_message(&value).await?;
+        Ok(value)
+    }
+
+    pub(super) async fn read_message(&mut self) -> Result<Value, String> {
         loop {
             let chunk = self
                 .reader
@@ -665,17 +925,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
             }
             let end = chunk.iter().position(|byte| *byte == 0);
             let length = end.unwrap_or(chunk.len());
-            if frame.len() + length > MAX_CDP_MESSAGE {
+            if self.read_frame.len() + length > MAX_CDP_MESSAGE {
                 return Err("Browser response exceeds 64 MiB".into());
             }
-            frame.extend_from_slice(&chunk[..length]);
+            self.read_frame.extend_from_slice(&chunk[..length]);
             self.reader.consume(length + usize::from(end.is_some()));
             if end.is_some() {
                 break;
             }
         }
-        let value: Value =
-            serde_json::from_slice(&frame).map_err(|e| format!("Invalid browser response: {e}"))?;
+        serde_json::from_slice(&std::mem::take(&mut self.read_frame))
+            .map_err(|e| format!("Invalid browser response: {e}"))
+    }
+
+    pub(super) async fn handle_message(&mut self, value: &Value) -> Result<(), String> {
         if value["id"].as_u64() == self.fulfill_id && self.fulfill_id.is_some() {
             self.fulfill_id = None;
             if !value["error"].is_null() {
@@ -684,7 +947,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
         }
         if let Some(method) = value["method"].as_str() {
             let params = &value["params"];
-            if method == "Fetch.requestPaused" {
+            if method == "Target.detachedFromTarget"
+                && self
+                    .session
+                    .as_deref()
+                    .is_some_and(|session| params["sessionId"] == session)
+            {
+                self.session = None;
+                return Err("The preview tab was closed".into());
+            } else if method == "Fetch.requestPaused" {
                 let id = params["requestId"]
                     .as_str()
                     .ok_or("Invalid paused browser request")?
@@ -693,6 +964,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
                     && params["resourceType"].as_str() == Some("Document");
                 if is_page && self.body.is_some() {
                     let body = self.body.take().expect("checked above");
+                    let policy = if self.allow_dialogs {
+                        format!("{PREVIEW_CSP} allow-modals")
+                    } else {
+                        PREVIEW_CSP.to_owned()
+                    };
                     self.fulfill_id = Some(
                         self.send(
                             "Fetch.fulfillRequest",
@@ -700,7 +976,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
                                 "requestId": id, "responseCode": 200,
                                 "responseHeaders": [
                                     {"name":"Content-Type", "value":"text/html; charset=utf-8"},
-                                    {"name":"Content-Security-Policy", "value":PREVIEW_CSP},
+                                    {"name":"Content-Security-Policy", "value":policy},
                                     {"name":"Cache-Control", "value":"no-store"}
                                 ], "body":body
                             }),
@@ -708,6 +984,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
                         )
                         .await?,
                     );
+                } else if self.development_origin.as_ref().is_some_and(|origin| {
+                    params["request"]["url"]
+                        .as_str()
+                        .and_then(|value| url::Url::parse(value).ok())
+                        .is_some_and(|url| &url.origin() == origin)
+                }) {
+                    self.send("Fetch.continueRequest", json!({"requestId":id}), true)
+                        .await?;
                 } else {
                     self.send(
                         "Fetch.failRequest",
@@ -716,6 +1000,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
                     )
                     .await?;
                 }
+            } else if matches!(method, "Page.frameNavigated" | "Page.frameDetached") {
+                self.element_refs.clear();
+            } else if method == "Page.javascriptDialogOpening" {
+                let (accept, text) = self.next_dialog.take().unwrap_or_default();
+                self.send(
+                    "Page.handleJavaScriptDialog",
+                    json!({"accept":accept,"promptText":text}),
+                    true,
+                )
+                .await?;
             } else if method == "Page.lifecycleEvent" && params["name"] == "load" {
                 if let Some(loader) = params["loaderId"].as_str() {
                     self.loaded.insert(loader.to_owned());
@@ -726,10 +1020,43 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
                 }
             }
         }
-        Ok(value)
+        Ok(())
     }
 
-    async fn call(&mut self, method: &str, params: Value, session: bool) -> Result<Value, String> {
+    pub(super) async fn navigate_html(&mut self, html: &str) -> Result<(), String> {
+        self.element_refs.clear();
+        self.development_origin = None;
+        self.body = Some(STANDARD.encode(html));
+        self.call(
+            "Fetch.enable",
+            json!({"patterns":[{"urlPattern":"*","resourceType":"Document"}]}),
+            true,
+        )
+        .await?;
+        load_page(self, PAGE_URL).await
+    }
+    pub(super) async fn navigate_development_url(&mut self, url: &url::Url) -> Result<(), String> {
+        self.element_refs.clear();
+        self.development_origin = Some(url.origin());
+        self.body = None;
+        self.call(
+            "Fetch.enable",
+            json!({"patterns":[{"urlPattern":"*"}]}),
+            true,
+        )
+        .await?;
+        load_page(self, url.as_str()).await
+    }
+    pub(super) fn set_dialog(&mut self, accept: bool, text: String) {
+        self.next_dialog = Some((accept, text));
+    }
+
+    pub(super) async fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        session: bool,
+    ) -> Result<Value, String> {
         let id = self.send(method, params, session).await?;
         loop {
             let mut response = self.receive().await?;
@@ -749,14 +1076,21 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     html: &str,
     width: u32,
     dark: bool,
-) -> Result<Capture, String> {
+    steps: &[PreviewStep],
+    live: Option<super::live::LiveSession>,
+) -> Result<Option<Capture>, String> {
     let mut cdp = Cdp {
         reader: BufReader::new(reader),
+        read_frame: Vec::new(),
         writer,
         next_id: 0,
+        element_refs: HashMap::new(),
         session: None,
         body: Some(STANDARD.encode(html)),
         fulfill_id: None,
+        next_dialog: None,
+        allow_dialogs: live.is_some(),
+        development_origin: None,
         loaded: HashSet::new(),
         console: Vec::new(),
     };
@@ -795,21 +1129,23 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         true,
     )
     .await?;
-    cdp.call(
-        "Emulation.setEmulatedMedia",
-        json!({"features":[{
-            "name":"prefers-color-scheme", "value":if dark { "dark" } else { "light" }
-        }]}),
-        true,
-    )
-    .await?;
-    cdp.call(
-        "Emulation.setDefaultBackgroundColorOverride",
-        json!({"color":{"r":0,"g":0,"b":0,"a":0}}),
-        true,
-    )
-    .await?;
-    let css = serde_json::to_string(&theme_css(dark)).map_err(|e| e.to_string())?;
+    cdp.set_color_scheme(dark).await?;
+    let css = if live.is_some() {
+        format!(
+            "@media (prefers-color-scheme: dark){{{}}}@media (prefers-color-scheme: light){{{}}}",
+            theme_css(true),
+            theme_css(false),
+        )
+    } else {
+        cdp.call(
+            "Emulation.setDefaultBackgroundColorOverride",
+            json!({"color":{"r":0,"g":0,"b":0,"a":0}}),
+            true,
+        )
+        .await?;
+        theme_css(dark)
+    };
+    let css = serde_json::to_string(&css).map_err(|e| e.to_string())?;
     let source = format!(
         r#"(() => {{ const css = {css}; const install = () => {{ if (!document.documentElement) return false; const style = document.createElement('style'); style.textContent = css; document.documentElement.prepend(style); return true; }}; if (!install()) {{ const observer = new MutationObserver(() => {{ if (install()) observer.disconnect(); }}); observer.observe(document, {{childList:true,subtree:true}}); }} }})()"#
     );
@@ -825,9 +1161,23 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         true,
     )
     .await?;
-    let navigation = cdp
-        .call("Page.navigate", json!({"url":PAGE_URL}), true)
-        .await?;
+    load_page(&mut cdp, PAGE_URL).await?;
+    if let Some(session) = live {
+        if session.visible {
+            cdp.call("Page.bringToFront", json!({}), true).await?;
+        }
+        super::live::serve(&mut cdp, session, width, dark).await?;
+        return Ok(None);
+    }
+    capture_page(&mut cdp, width, steps).await.map(Some)
+}
+
+pub(super) async fn load_page<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    cdp: &mut Cdp<R, W>,
+    url: &str,
+) -> Result<(), String> {
+    cdp.loaded.clear();
+    let navigation = cdp.call("Page.navigate", json!({"url":url}), true).await?;
     if let Some(error) = navigation["errorText"].as_str() {
         return Err(format!("Could not load preview: {error}"));
     }
@@ -847,6 +1197,22 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             "Preview did not settle: {}",
             settled["exceptionDetails"]
         ));
+    }
+    Ok(())
+}
+
+pub(super) async fn capture_page<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    cdp: &mut Cdp<R, W>,
+    width: u32,
+    steps: &[PreviewStep],
+) -> Result<Capture, String> {
+    let mut observations = Vec::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        observations.push(
+            step.run(cdp)
+                .await
+                .map_err(|error| format!("Preview step {}: {error}", index + 1))?,
+        );
     }
     let measured = cdp.call("Runtime.evaluate", json!({
         "expression":"Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)",
@@ -876,7 +1242,9 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         png_base64,
         content_height,
         captured_height,
-        console: cdp.console,
+        console: std::mem::take(&mut cdp.console),
+        observations,
+        accessibility_tree: None,
     })
 }
 
@@ -973,11 +1341,17 @@ fn browser_slots() -> &'static Semaphore {
     &SLOTS
 }
 
-pub(crate) async fn capture(
+#[cfg(test)]
+async fn capture(exe: &Path, html: &str, width: u32, dark: bool) -> Result<Capture, String> {
+    capture_steps(exe, html, width, dark, Vec::new()).await
+}
+
+pub(super) async fn capture_steps(
     exe: &Path,
     html: &str,
     width: u32,
     dark: bool,
+    steps: Vec<PreviewStep>,
 ) -> Result<Capture, String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let permit = timeout_at(deadline, browser_slots().acquire())
@@ -989,7 +1363,9 @@ pub(crate) async fn capture(
     // The detached worker owns cleanup even if the caller cancels or times out.
     let task = tokio::spawn(async move {
         let _permit = permit;
-        run_capture(&exe, &html, width, dark, deadline).await
+        run_capture(&exe, &html, width, dark, &steps, deadline, None)
+            .await?
+            .ok_or_else(|| "Missing preview snapshot".to_string())
     });
     timeout_at(deadline, task)
         .await
@@ -997,13 +1373,15 @@ pub(crate) async fn capture(
         .map_err(|e| format!("Preview browser task failed: {e}"))?
 }
 
-async fn run_capture(
+pub(super) async fn run_capture(
     exe: &Path,
     html: &str,
     width: u32,
     dark: bool,
+    steps: &[PreviewStep],
     deadline: Instant,
-) -> Result<Capture, String> {
+    live: Option<super::live::LiveSession>,
+) -> Result<Option<Capture>, String> {
     let profile = tempfile::Builder::new()
         .prefix("kivio-html-preview-")
         .tempdir()
@@ -1011,7 +1389,6 @@ async fn run_capture(
     let mut profile_arg = std::ffi::OsString::from("--user-data-dir=");
     profile_arg.push(profile.path());
     let mut args: Vec<OsString> = [
-        "--headless=new",
         "--remote-debugging-pipe",
         "--no-first-run",
         "--no-default-browser-check",
@@ -1025,6 +1402,22 @@ async fn run_capture(
     .into_iter()
     .map(OsString::from)
     .collect();
+    if !live.as_ref().is_some_and(|session| session.visible) {
+        args.push("--headless=new".into());
+    }
+    // Edge's compatibility relaunch loses the inherited DevTools pipes.
+    #[cfg(windows)]
+    if exe
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("msedge.exe"))
+    {
+        args.push("--edge-skip-compat-layer-relaunch".into());
+    }
+    args.extend(
+        crate::network_proxy::browser_proxy_args()
+            .into_iter()
+            .map(OsString::from),
+    );
     args.push(profile_arg);
     args.push("about:blank".into());
     let (child, reader, writer, mut stderr) =
@@ -1050,9 +1443,12 @@ async fn run_capture(
             .map_or(0, |(index, _)| index);
         text[start..].to_owned()
     });
-    let result = timeout_at(deadline, page_capture(reader, writer, html, width, dark))
-        .await
-        .unwrap_or_else(|_| Err("HTML preview timed out after 15 seconds".into()));
+    let result = timeout_at(
+        deadline,
+        page_capture(reader, writer, html, width, dark, steps, live),
+    )
+    .await
+    .unwrap_or_else(|_| Err("HTML preview timed out after reaching its browser deadline".into()));
     let waited = stop_browser(child)
         .await
         .map_err(|e| format!("Stop preview browser: {e}"));
@@ -1269,11 +1665,16 @@ mod tests {
         });
         let mut cdp = Cdp {
             reader: BufReader::new(reader),
+            read_frame: Vec::new(),
             writer,
             next_id: 0,
+            element_refs: HashMap::new(),
             session: None,
             body: None,
             fulfill_id: None,
+            next_dialog: None,
+            allow_dialogs: false,
+            development_origin: None,
             loaded: HashSet::new(),
             console: Vec::new(),
         };
@@ -1392,11 +1793,16 @@ mod tests {
         let (child, reader, writer, _stderr) = spawn_browser(&exe, &args).unwrap();
         let mut cdp = Cdp {
             reader: BufReader::new(reader),
+            read_frame: Vec::new(),
             writer,
             next_id: 0,
+            element_refs: HashMap::new(),
             session: None,
             body: None,
             fulfill_id: None,
+            next_dialog: None,
+            allow_dialogs: false,
+            development_origin: None,
             loaded: HashSet::new(),
             console: Vec::new(),
         };
@@ -1525,6 +1931,50 @@ mod tests {
         );
         assert!(theme_css(true).contains("--foreground:#f0f0f3"));
         assert!(theme_css(false).contains("--foreground:#1d1d1f"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a locally installed Chromium-family browser"]
+    async fn interacts_with_a_real_preview_before_capturing_it() {
+        let browser = system_browser().expect("install a Chromium-family browser to run this test");
+        let html = r#"<input id="field"><button onclick="setTimeout(() => {const p = document.createElement('p'); p.textContent = document.querySelector('input').value; document.body.append(p)}, 50)">Save</button>"#;
+        let steps = vec![
+            PreviewStep::Fill {
+                selector: "#field".into(),
+                text: "Kivio".into(),
+            },
+            PreviewStep::Click {
+                selector: "button".into(),
+            },
+            PreviewStep::WaitFor {
+                selector: "p".into(),
+            },
+            PreviewStep::ReadText {
+                selector: "p".into(),
+            },
+            PreviewStep::Evaluate {
+                expression: "document.querySelectorAll('button').length".into(),
+            },
+        ];
+        let result = capture_steps(&browser, html, 320, false, steps)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.observations,
+            ["filled", "clicked", "found", "Kivio", "1"]
+        );
+        assert!(STANDARD
+            .decode(result.png_base64)
+            .unwrap()
+            .starts_with(b"\x89PNG"));
+        let missing = vec![PreviewStep::Click {
+            selector: "#missing".into(),
+        }];
+        assert!(capture_steps(&browser, html, 320, false, missing)
+            .await
+            .err()
+            .unwrap()
+            .contains("No element matched"));
     }
 
     #[tokio::test]

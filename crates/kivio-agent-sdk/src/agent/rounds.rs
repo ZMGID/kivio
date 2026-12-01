@@ -1,6 +1,7 @@
 use super::content::{AgentToolCall, AgentToolStatus};
 use super::error::AgentFailure;
 use super::history::RuntimeMessage;
+use super::host::ToolDispatchCheckpoint;
 use crate::model::{FinishKind, MessagePart, ModelMessage, ModelRole};
 use std::sync::Arc;
 
@@ -35,7 +36,7 @@ pub(crate) async fn run_tool_round(
     round: u32,
     planned: PlannedToolRound,
 ) -> ToolRoundOutcome {
-    let _draft_guard = planned.drafts;
+    let drafts = planned.drafts;
     let config = env.config;
     let host = env.host;
     let assistant_message = RuntimeMessage::model(planned.message);
@@ -44,23 +45,43 @@ pub(crate) async fn run_tool_round(
     state.generated_api_messages.push(assistant_message);
     let mut task_records = planned.tool_calls.iter().filter_map(|call| {
         let tool = match_tool_call(&state.tools, &call.function_name)?;
-        tool.checkpoint_before_dispatch
+        (tool.checkpoint_before_dispatch && call.arguments_parse_error.is_none())
             .then(|| pending_tool_record(tool, call, round))
     });
-    if let Some(first) = task_records.next() {
+    if let Some(first) = task_records
+        .next()
+        .filter(|_| planned.finish_kind != Some(FinishKind::Length))
+    {
         let mut records = state.tool_records.clone();
         records.push(first);
         records.extend(task_records);
-        // The current tool-call message has no results yet, so it is not replayable.
-        host.persist_partial_assistant(
-            &config.conversation_id,
-            &config.message_id,
-            &records,
-            state.segment_builder.segments(),
-            &state.generated_api_messages[..state.generated_api_messages.len() - 1],
-            &state.history,
-        )
-        .await;
+        let checkpoint = ToolDispatchCheckpoint {
+            conversation_id: &config.conversation_id,
+            message_id: &config.message_id,
+            tool_records: &records,
+            segments: state.segment_builder.segments(),
+            completed_messages: &state.generated_api_messages
+                [..state.generated_api_messages.len() - 1],
+            history: &state.history,
+        };
+        if let Err(error) = host.checkpoint_tool_dispatch(checkpoint).await {
+            drafts.disable_speculation();
+            let message = format!("Could not save the tool dispatch checkpoint: {error}");
+            for call in &planned.tool_calls {
+                let record = match match_tool_call(&state.tools, &call.function_name) {
+                    Some(tool) => invalid_tool_arguments_record(call, tool, round, message.clone()),
+                    None => unknown_tool_record(call, round, message.clone()),
+                };
+                host.tool_updated(&record);
+                state.tool_records.push(record);
+                let result = RuntimeMessage::model(tool_error_message(call.id.clone(), &message));
+                state.history.push(result.clone());
+                state.generated_api_messages.push(result);
+            }
+            return ToolRoundOutcome::Failed(AgentFailure::host("checkpoint_tool_dispatch")(
+                message,
+            ));
+        }
     }
     let round_result = execute_tool_round(
         host,

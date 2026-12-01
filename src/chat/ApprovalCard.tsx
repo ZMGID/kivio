@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useId, type KeyboardEvent } from 'react'
 import { ShieldQuestion } from 'lucide-react'
 import { Button } from '../components/Button'
 
@@ -22,60 +22,37 @@ interface ApprovalCardProps {
   error?: string
 }
 
-function isEditableTarget(node: EventTarget | null): boolean {
-  const el = node as HTMLElement | null
-  if (!el || !el.tagName) return false
-  const tag = el.tagName.toLowerCase()
-  return tag === 'input' || tag === 'textarea' || el.isContentEditable
-}
-
-/**
- * 内联审批卡：工具审批与会话级授权共用。刻意**不做模态遮罩**——审批要能一边看上文一边决定。
- *
- * 键盘：数字键按动作顺序触发，Ctrl/Cmd+Enter 触发主动作，Esc 触发第一项（拒绝）。
- * 挂载时把焦点移到主动作按钮上，否则焦点还在输入框里、数字键会被当成正文输入。
- */
 export function ApprovalCard({ title, subtitle, detail, actions, error }: ApprovalCardProps) {
-  const actionsRef = useRef(actions)
-  actionsRef.current = actions
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      // 输入框优先：composer 的 Ctrl+Enter 是发送，数字键是正文，都不能抢。
-      if (isEditableTarget(e.target)) return
-      const list = actionsRef.current
-      if (e.key === 'Escape') {
-        if (!list.length || list[0].disabled) return
-        e.preventDefault()
-        list[0].onSelect()
-        return
-      }
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-        const primary = list.find((action) => action.primary && !action.disabled)
-        if (!primary) return
-        e.preventDefault()
-        primary.onSelect()
-        return
-      }
-      if (e.ctrlKey || e.metaKey || e.altKey) return
-      const index = Number(e.key) - 1
-      if (!Number.isInteger(index) || index < 0 || index >= list.length) return
-      if (list[index].disabled) return
-      e.preventDefault()
-      list[index].onSelect()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
-
+  const titleId = useId()
   const [deny, ...rest] = actions
 
+  function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const { currentTarget, target, key, ctrlKey, metaKey } = event
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.repeat || event.altKey || event.shiftKey) return
+    if (!(target instanceof HTMLElement) || !currentTarget.contains(target) ||
+      !currentTarget.contains(currentTarget.ownerDocument.activeElement) || target.isContentEditable ||
+      target.closest('input, textarea, select, [role="textbox"], [role="combobox"]')) return
+
+    let action: ApprovalAction | undefined
+    if (ctrlKey || metaKey) {
+      if (key === 'Enter') action = actions.find(candidate => candidate.primary && !candidate.disabled)
+    } else if (key === 'Escape') {
+      action = deny
+    } else if (/^[1-9]$/.test(key)) {
+      action = actions[Number(key) - 1]
+    }
+    if (!action || action.disabled) return
+    event.preventDefault()
+    event.stopPropagation()
+    action.onSelect()
+  }
+
   return (
-    <div className="not-prose mx-auto mb-2 w-full rounded-md border border-neutral-200/70 bg-[var(--theme-surface)]/90 px-3 py-2.5 text-[12px] leading-5 text-neutral-700 shadow-[0_10px_28px_-26px_rgba(0,0,0,0.45),0_1px_2px_rgba(0,0,0,0.035)]">
+    <div role="group" aria-labelledby={titleId} onKeyDown={handleKeyDown} className="not-prose mx-auto mb-2 w-full rounded-md border border-neutral-200/70 bg-[var(--theme-surface)]/90 px-3 py-2.5 text-[12px] leading-5 text-neutral-700 shadow-[0_10px_28px_-26px_rgba(0,0,0,0.45),0_1px_2px_rgba(0,0,0,0.035)]">
       <div className="flex items-start gap-2">
         <ShieldQuestion size={16} className="mt-0.5 shrink-0 text-accent" />
         <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-semibold text-neutral-900">
+          <div id={titleId} className="text-[13px] font-semibold text-neutral-900">
             {title}
           </div>
           {subtitle && (
@@ -86,7 +63,7 @@ export function ApprovalCard({ title, subtitle, detail, actions, error }: Approv
         </div>
       </div>
       {detail && (
-        <pre className="custom-scrollbar mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-md bg-neutral-100 px-2.5 py-2 text-[11px] leading-relaxed text-neutral-700">
+        <pre tabIndex={0} role="region" aria-labelledby={titleId} className="custom-scrollbar mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-md bg-neutral-100 px-2.5 py-2 text-[11px] leading-relaxed text-neutral-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring">
           {detail}
         </pre>
       )}
@@ -108,12 +85,12 @@ export function ApprovalCard({ title, subtitle, detail, actions, error }: Approv
 }
 
 function ActionButton({ action, index }: { action: ApprovalAction; index: number }) {
+  const shortcut = index === 0 ? ' Escape' : action.primary ? ' Control+Enter Meta+Enter' : ''
   return (
     <Button
       size="sm"
       variant={action.primary ? 'primary' : 'default'}
-      // 焦点必须落在卡片上，否则还留在输入框里、数字键会被当成正文输入。
-      autoFocus={action.primary}
+      aria-keyshortcuts={`${index + 1}${shortcut}`}
       onClick={action.onSelect}
       disabled={action.disabled}
     >

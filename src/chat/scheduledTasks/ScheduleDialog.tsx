@@ -3,8 +3,9 @@ import { IconButton } from '../../components/Button'
 import { useT } from '../../components/i18n'
 import { X } from 'lucide-react'
 
-export function ScheduleDialog({ title, onClose, children, width = 560 }: {
+export function ScheduleDialog({ title, headerExtra, onClose, children, width = 560 }: {
   title: string
+  headerExtra?: ReactNode
   onClose: () => void
   children: ReactNode
   width?: number
@@ -30,9 +31,12 @@ export function ScheduleDialog({ title, onClose, children, width = 560 }: {
       if (fromBackdrop) onClose()
     }}>
     <div className="flex max-h-[calc(100dvh-48px)] min-h-0 flex-col">
-      <header className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--color-border)] px-5 py-4">
-        <h2 id={titleId} className="min-w-0 break-words text-[15px] font-semibold">{title}</h2>
-        <IconButton label={t.chatSchedulesClose} variant="ghost" onClick={onClose}><X size={18} strokeWidth={1.75} /></IconButton>
+      <header className="kv-task-dialog-header">
+        <div className="kv-task-dialog-title-group">
+          <h2 id={titleId} className="kv-task-dialog-title">{title}</h2>
+          {headerExtra}
+        </div>
+        <IconButton label={t.chatSchedulesClose} variant="ghost" onClick={onClose}><X size={16} strokeWidth={1.75} /></IconButton>
       </header>
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
     </div>

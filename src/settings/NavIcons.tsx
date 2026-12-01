@@ -259,13 +259,12 @@ export function ScheduleIcon(props: IconProps) {
   )
 }
 
-// 任务：剪贴板 + 勾；悬停重新勾一次
+// 任务：开口圆环 + 破框对勾；悬停顺滑重绘对勾
 export function TasksIcon(props: IconProps) {
   return (
     <svg {...svgProps(props)} aria-hidden="true">
-      <rect x="5" y="4.5" width="14" height="16.5" rx="3" />
-      <path d="M9.5 3 H14.5 A1 1 0 0 1 15.5 4 V5.5 A1 1 0 0 1 14.5 6.5 H9.5 A1 1 0 0 1 8.5 5.5 V4 A1 1 0 0 1 9.5 3 Z" />
-      <path data-nav-motion="tasks" pathLength={1} d="M8.75 13 L11 15.25 L15.25 11" />
+      <path d="M15.85 4.7 A8.25 8.25 0 1 0 20.2 11.15" />
+      <path data-nav-motion="tasks" pathLength={1} d="M8.75 11.75 L11.5 14.5 L20 6" />
     </svg>
   )
 }
@@ -306,12 +305,14 @@ export function DefaultPluginIcon(props: IconProps) {
   )
 }
 
-// Skill：一大一小两颗内凹四角星
+// Skill：斜杠指令 / + 顺斜率排布的规则线（无套框，贴合斜杠调用与结构化技能语义）
 export function DefaultSkillIcon(props: IconProps) {
   return (
     <svg {...svgProps(props)} aria-hidden="true">
-      <path d="M10 3 C10.6 7 13 9.4 17 10 C13 10.6 10.6 13 10 17 C9.4 13 7 10.6 3 10 C7 9.4 9.4 7 10 3 Z" />
-      <path d="M18 14 C18.2 15.6 19.4 16.8 21 17 C19.4 17.2 18.2 18.4 18 20 C17.8 18.4 16.6 17.2 15 17 C16.6 16.8 17.8 15.6 18 14 Z" />
+      <path d="M9.25 5 L5 19" />
+      <path d="M12.5 7.5 H19.25" />
+      <path d="M11.15 12 H19.25" />
+      <path d="M9.8 16.5 H16.5" />
     </svg>
   )
 }

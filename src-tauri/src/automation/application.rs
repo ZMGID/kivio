@@ -160,7 +160,7 @@ pub(crate) fn automation_working_directory(app: &AppHandle) -> String {
 }
 
 pub(crate) fn http_client(app: &AppHandle) -> reqwest::Client {
-    app.state::<AppState>().http.clone()
+    app.state::<AppState>().http()
 }
 
 pub(crate) async fn run_captured_command(
@@ -488,7 +488,7 @@ async fn run_builtin_agent_node(
     let events = WorkflowAgentEvents::default();
     let executor = std::sync::Arc::new(WorkflowToolExecutor {
         app: app.clone(),
-        skills: skills::for_run(registry.clone(), None),
+        skills: skills::for_run(registry.clone()),
     });
     let retry_attempts = if settings.retry_enabled {
         settings.retry_attempts as usize
@@ -706,6 +706,7 @@ fn extra_loaded_skill_bodies(
 
 fn workflow_user_message(content: String) -> ChatMessage {
     ChatMessage {
+        turn_model: None,
         irc_message: None,
         id: format!("msg_{}", uuid::Uuid::new_v4()),
         role: "user".to_string(),
@@ -725,6 +726,7 @@ fn workflow_user_message(content: String) -> ChatMessage {
         anchor_usage: None,
         cache_pair_input: None,
         cache_pair_read: None,
+        run_duration_ms: None,
         group_id: None,
         provider_id: None,
         model: None,
@@ -845,6 +847,7 @@ async fn load_or_create_external_conversation(
     let conversation = Conversation {
         builtin_history: None,
         external_history: None,
+        agent_handoffs: Vec::new(),
         external_cwd: None,
         worktree: None,
         runtime_locked: false,

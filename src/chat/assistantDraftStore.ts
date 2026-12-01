@@ -1,6 +1,6 @@
 import { createWindowStore } from '../utils/windowStore'
 import { chatApi } from './api'
-import type { ChatAssistant } from './types'
+import { assistantToolPolicy, type ChatAssistant } from './types'
 
 export type AssistantSaveStatus = 'idle' | 'saving' | 'saved' | 'error'
 
@@ -53,6 +53,7 @@ export function resetAssistantDraftStore() {
 export function normalizeAssistantForDraft(assistant: ChatAssistant): ChatAssistant {
   return {
     ...assistant,
+    tool_policy: assistantToolPolicy(assistant),
     description: assistant.description ?? '',
     icon: assistant.icon ?? 'bot',
     color: assistant.color ?? '#6A8FBD',
@@ -62,6 +63,7 @@ export function normalizeAssistantForDraft(assistant: ChatAssistant): ChatAssist
     model: assistant.model ?? '',
     mcp_server_ids: assistant.mcp_server_ids ?? assistant.mcpServerIds ?? [],
     skill_ids: assistant.skill_ids ?? assistant.skillIds ?? [],
+    knowledge_base_ids: assistant.knowledge_base_ids ?? assistant.knowledgeBaseIds ?? [],
     enabled: assistant.enabled ?? true,
     installed: assistant.installed ?? true,
     archived: assistant.archived ?? false,
@@ -95,6 +97,7 @@ function draftPayload(draft: ChatAssistant): ChatAssistant {
     model: draft.provider_id ? (draft.model ?? '').trim() : '',
     mcp_server_ids: normalizeStringList(draft.mcp_server_ids ?? draft.mcpServerIds),
     skill_ids: normalizeStringList(draft.skill_ids ?? draft.skillIds),
+    knowledge_base_ids: normalizeStringList(draft.knowledge_base_ids ?? draft.knowledgeBaseIds),
     enabled: draft.enabled ?? true,
     installed: draft.installed ?? true,
     archived: false,

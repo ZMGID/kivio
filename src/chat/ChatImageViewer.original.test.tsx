@@ -32,4 +32,47 @@ describe('ChatImageViewer original export', () => {
     expect(screen.getByRole('button', { name: '复制图片' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '图片另存为' })).toBeDisabled()
   })
+
+  it('portals controls into the titlebar host without rendering a second inline header', () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    try {
+      const { container } = render(
+        <ChatImageViewer
+          item={{ src: 'data:image/png;base64,VEhVTUI=', name: 'shot.png' }}
+          onClose={() => {}}
+          toolbarInTitlebar
+          toolbarHost={host}
+        />,
+      )
+      expect(container.querySelector('header')).toBeNull()
+      expect(host.textContent).toContain('shot.png')
+      const zoomIn = screen.getByRole('button', { name: '放大' })
+      const reset = screen.getByRole('button', { name: '重置缩放' })
+      expect(host.contains(zoomIn)).toBe(true)
+      expect(reset).toHaveTextContent('100%')
+      fireEvent.click(zoomIn)
+      expect(reset).toHaveTextContent('125%')
+      fireEvent.click(reset)
+      expect(reset).toHaveTextContent('100%')
+    } finally {
+      host.remove()
+    }
+  })
+
+  it('reserves macOS traffic-light inset on native titlebar when sidebar is collapsed', () => {
+    const { container } = render(
+      <ChatImageViewer
+        item={{ src: 'data:image/png;base64,VEhVTUI=', name: 'mac.png' }}
+        onClose={() => {}}
+        usesNativeTitlebar
+        sidebarCollapsed
+        titlebarMacInsetClass="pl-[92px]"
+      />,
+    )
+    const header = container.querySelector('header')
+    expect(header).not.toBeNull()
+    expect(header?.className).toContain('chat-titlebar-row--collapsed-mac')
+    expect(header?.className).toContain('pl-[92px]')
+  })
 })

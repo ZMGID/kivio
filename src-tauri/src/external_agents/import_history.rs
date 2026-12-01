@@ -11,8 +11,16 @@
 //! 解析器是**纯函数**：不碰 `AppHandle`、不写盘。内联图片原样吐给调用方，由导入命令决定
 //! 落到哪个对话的附件目录——那才是知道对话 id 的地方。
 
+use super::session::codex_app_server::codex_message_phase;
 use serde_json::Value;
 use uuid::Uuid;
+
+#[path = "import/dsh_history.rs"]
+mod dsh;
+#[path = "import/pi_history.rs"]
+mod pi;
+pub(super) use dsh::parse_dsh_history;
+pub(super) use pi::{parse_pi_history, pi_history_preview};
 
 use crate::chat::types::{
     ChatMessage, ChatMessageSegment, ChatMessageSegmentKind, ChatMessageSegmentPhase,
@@ -76,6 +84,7 @@ impl Pending {
     fn push_segment(
         &mut self,
         kind: ChatMessageSegmentKind,
+        phase: ChatMessageSegmentPhase,
         text: Option<String>,
         tool: Option<String>,
     ) {
@@ -84,7 +93,7 @@ impl Pending {
         self.segments.push(ChatMessageSegment {
             id: Uuid::new_v4().to_string(),
             kind,
-            phase: ChatMessageSegmentPhase::Plain,
+            phase,
             order,
             step_number: None,
             round: None,
@@ -101,6 +110,7 @@ impl Pending {
             (!self.reasoning.trim().is_empty()).then(|| self.reasoning.trim().to_string());
         Some(ImportedMessage {
             message: ChatMessage {
+                turn_model: None,
                 irc_message: None,
                 id: Uuid::new_v4().to_string(),
                 role: self.role,
@@ -122,6 +132,7 @@ impl Pending {
                 anchor_usage: None,
                 cache_pair_input: None,
                 cache_pair_read: None,
+                run_duration_ms: None,
                 group_id: None,
                 // 导入的消息不归属任何 Kivio provider——续聊由 CLI 承担（ADR-0001）。
                 provider_id: None,
@@ -193,6 +204,7 @@ pub fn parse_claude_history(raw: &str) -> Vec<ImportedMessage> {
             pending.text.push_str(text.trim());
             pending.push_segment(
                 ChatMessageSegmentKind::Text,
+                ChatMessageSegmentPhase::Plain,
                 Some(text.trim().to_string()),
                 None,
             );
@@ -259,6 +271,7 @@ fn apply_user_block(block: &Value, pending: &mut Pending, out: &mut [ImportedMes
                 pending.text.push_str(text.trim());
                 pending.push_segment(
                     ChatMessageSegmentKind::Text,
+                    ChatMessageSegmentPhase::Plain,
                     Some(text.trim().to_string()),
                     None,
                 );
@@ -315,6 +328,7 @@ fn apply_assistant_block(block: &Value, pending: &mut Pending) {
                 pending.text.push_str(text.trim());
                 pending.push_segment(
                     ChatMessageSegmentKind::Text,
+                    ChatMessageSegmentPhase::Plain,
                     Some(text.trim().to_string()),
                     None,
                 );
@@ -333,6 +347,7 @@ fn apply_assistant_block(block: &Value, pending: &mut Pending) {
                 pending.reasoning.push_str(text.trim());
                 pending.push_segment(
                     ChatMessageSegmentKind::Reasoning,
+                    ChatMessageSegmentPhase::Plain,
                     Some(text.trim().to_string()),
                     None,
                 );
@@ -356,7 +371,12 @@ fn apply_assistant_block(block: &Value, pending: &mut Pending) {
                 .get("input")
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "{}".to_string());
-            pending.push_segment(ChatMessageSegmentKind::Tool, None, Some(id.clone()));
+            pending.push_segment(
+                ChatMessageSegmentKind::Tool,
+                ChatMessageSegmentPhase::Plain,
+                None,
+                Some(id.clone()),
+            );
             pending.tool_calls.push(ToolCallRecord {
                 id,
                 name,
@@ -419,6 +439,10 @@ fn image_from_block(block: &Value) -> Option<ImportedImage> {
 
 impl Pending {
     fn push_text(&mut self, text: &str) {
+        self.push_text_in_phase(text, ChatMessageSegmentPhase::Plain);
+    }
+
+    fn push_text_in_phase(&mut self, text: &str, phase: ChatMessageSegmentPhase) {
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -427,7 +451,12 @@ impl Pending {
             self.text.push('\n');
         }
         self.text.push_str(text);
-        self.push_segment(ChatMessageSegmentKind::Text, Some(text.to_string()), None);
+        self.push_segment(
+            ChatMessageSegmentKind::Text,
+            phase,
+            Some(text.to_string()),
+            None,
+        );
     }
 
     fn push_reasoning(&mut self, text: &str) {
@@ -441,6 +470,7 @@ impl Pending {
         self.reasoning.push_str(text);
         self.push_segment(
             ChatMessageSegmentKind::Reasoning,
+            ChatMessageSegmentPhase::Plain,
             Some(text.to_string()),
             None,
         );
@@ -450,7 +480,12 @@ impl Pending {
         if id.is_empty() {
             return;
         }
-        self.push_segment(ChatMessageSegmentKind::Tool, None, Some(id.clone()));
+        self.push_segment(
+            ChatMessageSegmentKind::Tool,
+            ChatMessageSegmentPhase::Plain,
+            None,
+            Some(id.clone()),
+        );
         self.tool_calls.push(ToolCallRecord {
             id,
             name,
@@ -481,7 +516,7 @@ fn resolve_tool_result(
     pending: &mut Pending,
     out: &mut [ImportedMessage],
     call_id: &str,
-    text: String,
+    result_preview: impl FnOnce(&ToolCallRecord) -> String,
     is_error: bool,
 ) {
     for record in pending.tool_calls.iter_mut().chain(
@@ -490,6 +525,7 @@ fn resolve_tool_result(
             .flat_map(|m| m.message.tool_calls.iter_mut()),
     ) {
         if record.id == call_id {
+            let text = result_preview(record);
             record.status = if is_error {
                 ToolCallStatus::Error
             } else {
@@ -663,7 +699,7 @@ pub fn parse_grok_history(raw: &str) -> Vec<ImportedMessage> {
                 let text = truncate_tool_result(
                     entry.get("content").and_then(Value::as_str).unwrap_or(""),
                 );
-                resolve_tool_result(&mut pending, &mut out, call_id, text, false);
+                resolve_tool_result(&mut pending, &mut out, call_id, |_| text, false);
             }
             _ => {}
         }
@@ -714,7 +750,11 @@ pub fn parse_codex_history(raw: &str) -> Vec<ImportedMessage> {
             }
             ("event_msg", "agent_message") => {
                 switch_role(&mut pending, &mut out, "assistant", ts);
-                pending.push_text(payload.get("message").and_then(Value::as_str).unwrap_or(""));
+                pending.push_text_in_phase(
+                    payload.get("message").and_then(Value::as_str).unwrap_or(""),
+                    codex_message_phase(payload.get("phase").and_then(Value::as_str))
+                        .unwrap_or(ChatMessageSegmentPhase::Plain),
+                );
             }
             // 0.152+ 默认 paginated 线程不再写 `user_message` / `agent_message`，正文只在
             // `item_completed` 的 TurnItem 里（本机 0.158 rollout 核实）。两种格式不会同文件混写。
@@ -723,7 +763,9 @@ pub fn parse_codex_history(raw: &str) -> Vec<ImportedMessage> {
                     continue;
                 };
                 switch_role(&mut pending, &mut out, role, ts);
-                pending.push_text(&text);
+                let phase =
+                    codex_message_phase(payload.pointer("/item/phase").and_then(Value::as_str));
+                pending.push_text_in_phase(&text, phase.unwrap_or(ChatMessageSegmentPhase::Plain));
             }
             ("response_item", "reasoning") => {
                 switch_role(&mut pending, &mut out, "assistant", ts);
@@ -779,10 +821,25 @@ pub fn parse_codex_history(raw: &str) -> Vec<ImportedMessage> {
                 let Some(call_id) = payload.get("call_id").and_then(Value::as_str) else {
                     continue;
                 };
-                let text = truncate_tool_result(
-                    payload.get("output").and_then(Value::as_str).unwrap_or(""),
+                let output = payload.get("output").and_then(Value::as_str).unwrap_or("");
+                resolve_tool_result(
+                    &mut pending,
+                    &mut out,
+                    call_id,
+                    |record| {
+                        if super::ask_user::is_codex_question_tool(&record.name) {
+                            truncate_tool_result(
+                                &super::ask_user::codex_question_result_for_history(
+                                    &record.arguments,
+                                    output,
+                                ),
+                            )
+                        } else {
+                            truncate_tool_result(output)
+                        }
+                    },
+                    false,
                 );
-                resolve_tool_result(&mut pending, &mut out, call_id, text, false);
             }
             _ => {}
         }
@@ -880,6 +937,15 @@ pub fn parse_acp_updates(updates: &[Value]) -> Vec<ImportedMessage> {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "{}".to_string());
                 pending.push_tool(id, name, arguments);
+                if let (Some(record), Some(kind)) = (
+                    pending.tool_calls.last_mut(),
+                    update.get("kind").and_then(Value::as_str),
+                ) {
+                    record.structured_content = Some(serde_json::json!({
+                        "sessionUpdate": "tool_call",
+                        "kind": kind,
+                    }));
+                }
                 apply_acp_tool_status(&mut pending, &mut out, update);
             }
             "tool_call_update" => apply_acp_tool_status(&mut pending, &mut out, update),
@@ -915,39 +981,35 @@ fn append_acp_text(pending: &mut Pending, update: &Value, is_reasoning: bool) {
         }
         _ => {}
     }
-    if collected.trim().is_empty() {
+    let kind = if is_reasoning {
+        ChatMessageSegmentKind::Reasoning
+    } else {
+        ChatMessageSegmentKind::Text
+    };
+    let adjacent = pending
+        .segments
+        .last()
+        .is_some_and(|segment| segment.kind == kind);
+    if collected.is_empty() || (!adjacent && collected.trim().is_empty()) {
         return;
     }
-    // chunk 是逐片来的：直接续在末尾，不额外插换行，也不新起一个段落——
-    // 每片一个段落会让一句话在界面上碎成一串。
     let target = if is_reasoning {
         &mut pending.reasoning
     } else {
         &mut pending.text
     };
-    let fresh = target.is_empty();
     target.push_str(&collected);
-    if fresh {
-        let kind = if is_reasoning {
-            ChatMessageSegmentKind::Reasoning
-        } else {
-            ChatMessageSegmentKind::Text
-        };
-        pending.push_segment(kind, Some(String::new()), None);
-    }
-    // 段落文本跟着累积的正文走，避免和 `content` 不一致。
-    let latest = if is_reasoning {
-        pending.reasoning.clone()
+    if let Some(segment) = pending
+        .segments
+        .last_mut()
+        .filter(|segment| segment.kind == kind)
+    {
+        segment
+            .text
+            .get_or_insert_with(String::new)
+            .push_str(&collected);
     } else {
-        pending.text.clone()
-    };
-    let want = if is_reasoning {
-        ChatMessageSegmentKind::Reasoning
-    } else {
-        ChatMessageSegmentKind::Text
-    };
-    if let Some(segment) = pending.segments.iter_mut().rev().find(|s| s.kind == want) {
-        segment.text = Some(latest);
+        pending.push_segment(kind, ChatMessageSegmentPhase::Plain, Some(collected), None);
     }
 }
 
@@ -986,7 +1048,7 @@ fn apply_acp_tool_status(pending: &mut Pending, out: &mut Vec<ImportedMessage>, 
         }
         return;
     }
-    resolve_tool_result(pending, out, id, truncate_tool_result(&text), is_error);
+    resolve_tool_result(pending, out, id, |_| truncate_tool_result(&text), is_error);
 }
 
 #[cfg(test)]
@@ -995,6 +1057,35 @@ mod tests {
 
     fn jsonl(lines: &[&str]) -> String {
         lines.join("\n")
+    }
+
+    #[test]
+    fn acp_import_keeps_text_and_tool_steps_in_order() {
+        use serde_json::json;
+        let updates = [
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":"Checking"}}),
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":" "}}),
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":"the file."}}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"read","title":"Check the fixture","kind":"read","rawInput":{"path":"probe.txt"}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"read","status":"completed"}),
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":"Done."}}),
+        ];
+        let messages = parse_acp_updates(&updates);
+        let message = &messages[0].message;
+        assert_eq!(message.segments.len(), 3);
+        assert_eq!(
+            message.segments[0].text.as_deref(),
+            Some("Checking the file.")
+        );
+        assert_eq!(message.segments[1].tool_call_id.as_deref(), Some("read"));
+        assert_eq!(message.segments[2].text.as_deref(), Some("Done."));
+        assert_eq!(
+            message.tool_calls[0]
+                .structured_content
+                .as_ref()
+                .and_then(|payload| payload.get("kind")),
+            Some(&json!("read"))
+        );
     }
 
     #[test]
@@ -1083,6 +1174,30 @@ mod tests {
     }
 
     #[test]
+    fn imported_codex_question_drops_private_answers_and_keeps_public_answers() {
+        let input = serde_json::json!({"questions":[
+            {"id":"public","question":"Color?"},{"id":"private","question":"Code?","is_secret":true}
+        ]});
+        let call = serde_json::json!({"type":"response_item","payload":{"type":"function_call",
+            "name":"request_user_input","call_id":"ask","arguments":input.to_string()}});
+        for output in [
+            r#"{"answers":{"public":{"answers":["Blue"]},"private":{"answers":["sample-code"]}}}"#,
+            "an unstructured echo of sample-code",
+        ] {
+            let result = serde_json::json!({"type":"response_item","payload":{
+                "type":"function_call_output","call_id":"ask","output":output}});
+            let history = parse_codex_history(&format!("{call}\n{result}"));
+            let record = &history[0].message.tool_calls[0];
+            assert!(!serde_json::to_string(&record)
+                .unwrap()
+                .contains("sample-code"));
+            if output.starts_with('{') {
+                assert!(record.result_preview.as_ref().unwrap().contains("Blue"));
+            }
+        }
+    }
+
+    #[test]
     fn codex_reads_both_tool_families() {
         // 只认 function_call 的话，apply_patch 那些回合会凭空少掉。
         let raw = jsonl(&[
@@ -1136,6 +1251,20 @@ mod tests {
         assert_eq!(msgs[0].message.content, "修一下闪烁");
         assert!(msgs[1].message.content.contains("先看渲染流程。"));
         assert!(msgs[1].message.content.contains("已修复。"));
+        let phases: Vec<_> = msgs[1]
+            .message
+            .segments
+            .iter()
+            .filter(|s| s.kind == ChatMessageSegmentKind::Text)
+            .map(|s| &s.phase)
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                &ChatMessageSegmentPhase::ToolLoop,
+                &ChatMessageSegmentPhase::Answer
+            ]
+        );
         assert_eq!(msgs[1].message.tool_calls.len(), 1);
     }
 

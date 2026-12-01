@@ -3,8 +3,8 @@ import type { DetectedExternalAgent } from '../../api/externalCliSettings'
 import { Button, IconButton } from '../../components/Button'
 import { i18n, type Lang } from '../../components/i18n'
 import { getCliInstallJob } from '../cliInstallJobs'
-import { SearchInput, Toggle } from '../components'
-import { deriveCliMaintenance, getCliInstallInfo } from './cliMaintenance'
+import { Toggle } from '../components'
+import { cliInstallWaitLabel, deriveCliMaintenance, getCliInstallInfo } from './cliMaintenance'
 import { IconBox } from './shared'
 
 export type AgentRow = {
@@ -17,11 +17,10 @@ export type AgentRow = {
 }
 
 /**
- * 左栏：全部 CLI，已安装的在前。
+ * 左栏：按已启用、已停用、未安装的顺序显示 CLI。
  *
  * 每行两层信息：名称 + 版本（有新版本多一个箭头），下面一行是它当前的状态。
- * 启用开关就在行上，不必点进去；停用和未安装的整行压暗但留在原位——
- * 拨一下开关就让这一行跳到别的分组里，用户会找不到它。
+ * 启用开关就在行上，停用和未安装的行使用较淡的样式。
  */
 export function AgentSidebar({
   lang,
@@ -29,8 +28,6 @@ export function AgentSidebar({
   selectedId,
   onSelect,
   onToggle,
-  query,
-  onQuery,
   scanning,
   scanFailed,
   onRescan,
@@ -42,8 +39,6 @@ export function AgentSidebar({
   selectedId: string | null
   onSelect: (id: string) => void
   onToggle: (id: string, enabled: boolean) => void
-  query: string
-  onQuery: (value: string) => void
   scanning: boolean
   scanFailed: boolean
   onRescan: () => void
@@ -54,16 +49,16 @@ export function AgentSidebar({
   const t = i18n[lang]
 
   return (
-    <nav className="kv-cli-nav" aria-label={t.externalAgentsSearch}>
-      <div className="kv-cli-search">
-        <SearchInput
-          className="min-w-0 flex-1"
-          value={query}
-          onChange={onQuery}
-          placeholder={t.externalAgentsSearch}
-          aria-label={t.externalAgentsSearch}
-          clearLabel={t.dialogClear}
-        />
+    <nav className="kv-cli-nav" aria-label={t.tabExternalAgents}>
+      <div className="kv-cli-nav-actions">
+        {updatableIds.length > 1 && (
+          <div className="kv-cli-nav-updates">
+            <span>{t.externalAgentsUpdatesCount.replace('{count}', String(updatableIds.length))}</span>
+            <Button size="sm" variant="ghost" onClick={onUpdateAll}>
+              {t.externalAgentsUpdateAll}
+            </Button>
+          </div>
+        )}
         <IconButton
           size="sm"
           variant="ghost"
@@ -75,19 +70,11 @@ export function AgentSidebar({
         </IconButton>
       </div>
 
-      {updatableIds.length > 1 && (
-        <div className="kv-cli-nav-updates">
-          <span>{t.externalAgentsUpdatesCount.replace('{count}', String(updatableIds.length))}</span>
-          <Button size="sm" variant="ghost" onClick={onUpdateAll}>
-            {t.externalAgentsUpdateAll}
-          </Button>
-        </div>
-      )}
-
       <div className="kv-cli-nav-list custom-scrollbar">
         {rows.map(({ agent, disabled, summary, attention }) => {
           const maintenance = deriveCliMaintenance(agent, getCliInstallInfo(agent.id))
-          const running = getCliInstallJob(agent.id).running
+          const job = getCliInstallJob(agent.id)
+          const waitLabel = cliInstallWaitLabel(job, agent.name, t)
           const selected = agent.id === selectedId
           const off = disabled || !agent.available
           return (
@@ -109,8 +96,8 @@ export function AgentSidebar({
                     {agent.available && maintenance.localVersion && (
                       <span className="kv-cli-nav-version">{maintenance.localVersion}</span>
                     )}
-                    {running ? (
-                      <span className="kv-cli-updating-dot" aria-label={t.externalAgentsInstalling} />
+                    {job.running ? (
+                      <span className="kv-cli-updating-dot" aria-label={waitLabel ?? t.externalAgentsInstalling} />
                     ) : (
                       !off &&
                       maintenance.state === 'outdated' && (
@@ -126,7 +113,7 @@ export function AgentSidebar({
                       )
                     )}
                   </span>
-                  <span className={`kv-cli-nav-sub ${attention ? 'warn' : ''}`}>{summary}</span>
+                  <span className={`kv-cli-nav-sub ${attention ? 'warn' : ''}`}>{waitLabel ?? summary}</span>
                 </span>
               </button>
               {agent.available && (
@@ -147,7 +134,7 @@ export function AgentSidebar({
               ? t.externalAgentsRescanning
               : scanFailed
                 ? t.externalAgentsDetectFailed
-                : t.externalAgentsNoMatch}
+                : t.externalAgentsEmpty}
           </p>
         )}
       </div>

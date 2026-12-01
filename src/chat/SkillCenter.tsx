@@ -962,11 +962,10 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
           <CenterHeader
             heading={heading ?? (
               <h1 className="flex items-center gap-2.5">
-                <SkillIcon size={24} className="text-[var(--color-muted-foreground)]" />
+                <SkillIcon size={22} className="text-[var(--text-muted)]" />
                 Skill
               </h1>
             )}
-            subtitle={t.chatSkillPageSubtitle}
             actions={<>
               <IconButton size="md" label={t.chatSkillOpenSkillFolder} onClick={() => void handleOpenSkillFolder()}>
                 <ExternalLink size={16} />

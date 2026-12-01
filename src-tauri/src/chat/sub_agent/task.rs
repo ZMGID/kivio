@@ -756,10 +756,22 @@ fn soft_error(content: String) -> McpToolCallResult {
     }
 }
 
+pub(crate) fn require_task_tool(tools: &[ChatToolDefinition]) -> Result<(), String> {
+    if tools
+        .iter()
+        .any(|tool| tool.source == "native" && tool.name == TASK_TOOL_NAME)
+    {
+        Ok(())
+    } else {
+        Err("Task dispatch is unavailable in this reply.".into())
+    }
+}
+
 async fn prepare(
     ctx: &SubAgentCallCtx<'_>,
     invocation: spawn::ModelInvocation,
 ) -> Result<(Settings, String, String, Vec<PlannedTask>), String> {
+    require_task_tool(ctx.native_ctx.run_tools)?;
     if ctx.native_ctx.depth > 0 && crate::chat::plan::is_plan_mode(ctx.native_ctx.plan_state) {
         return Err("Plan-mode subagents cannot spawn additional agents.".into());
     }

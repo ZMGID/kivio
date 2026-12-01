@@ -6,6 +6,7 @@ import type {
 import {
   chatProtocolTesting,
   configureChatProtocolFilter,
+  knownChatConversationRevision,
   setExclusiveConversationIds,
   subscribeChatProtocolIssues,
   syncChatProtocol,
@@ -142,6 +143,33 @@ describe('chat protocol sequencing', () => {
     chatProtocolTesting.ingest(event(5, 'text_delta'))
     await flushSync()
     expect(invokeMock.mock.calls.some((call) => call[0] === 'chat_sync_state')).toBe(true)
+  })
+
+  it('replays the missing answer prefix when a running popout returns to the main window', async () => {
+    setExclusiveConversationIds(['conversation'])
+    const seen: string[] = []
+    chatProtocolTesting.subscribe((item) => {
+      if (item.scope === 'run' && item.type === 'text_delta') seen.push(item.delta)
+    })
+    chatProtocolTesting.ingest(event(1))
+    chatProtocolTesting.ingest({
+      ...event(5), type: 'tool_approval_withdrawn', interactionId: 'approval',
+    })
+    setExclusiveConversationIds([])
+    invokeMock.mockImplementation((command, { request }) => {
+      if (command !== 'chat_sync_state') return Promise.resolve()
+      return Promise.resolve({
+        protocolVersion: 1,
+        conversationRevision: 1,
+        missingRunIds: [],
+        runs: request.cursors.length
+          ? [{ kind: 'events', runId: 'run', fromSeq: 6, throughSeq: 6, events: [event(6, 'text_delta')] }]
+          : [{ kind: 'snapshot', snapshot: snapshot({ lastSeq: 6, content: 'Answer written in the popout' }) }],
+      })
+    })
+    await syncChatProtocol('conversation')
+    chatProtocolTesting.ingest(event(7, 'text_delta'))
+    expect(seen).toEqual(['Answer written in the popout', '7'])
   })
 
   it('still syncs a lifecycle gap on a Conversation subscriber', async () => {
@@ -428,12 +456,15 @@ describe('chat protocol sequencing', () => {
     ))).toEqual(['reasoning', 'tool', 'text'])
   })
 
-  it('restores retry progress when returning to a running conversation', () => {
+  it('restores retry and CLI connection progress when returning to a running conversation', () => {
     const seen: ChatRunEventEnvelope[] = []
     chatProtocolTesting.subscribe((item) => { if (item.scope === 'run') seen.push(item) })
     const retry = { attempt: 2, maxRetries: 10, retryAtMs: 8000, reason: 'Server overloaded' }
-    chatProtocolTesting.applySnapshot(snapshot({ statusNote: 'retry 2/10', retryStatus: retry }))
-    expect(seen.at(-1)).toMatchObject({ type: 'status_note_updated', note: 'retry 2/10', retry })
+    chatProtocolTesting.applySnapshot(snapshot({ statusNote: 'retry 2/10', retryStatus: retry, cliConnectingAgent: 'Codex CLI' }))
+    expect(seen.slice(1)).toMatchObject([
+      { type: 'status_note_updated', note: 'retry 2/10', retry },
+      { type: 'cli_connection_updated', agent: 'Codex CLI' },
+    ])
   })
 
   it('marks snapshot events as restored deliveries', () => {
@@ -503,6 +534,44 @@ describe('chat protocol sync', () => {
     invokeMock.mockResolvedValue(syncResult(8))
     await syncChatProtocol('conversation')
     expect(issues).toEqual(['resync_required'])
+  })
+
+  it('accepts an older backup revision when the retained source has been replaced', async () => {
+    invokeMock.mockResolvedValue(syncResult(7))
+    await syncChatProtocol('conversation')
+    invokeMock.mockResolvedValue(syncResult(3))
+    const result = await syncChatProtocol('conversation', { revision: 7, source: 'replaced' })
+    expect(result?.conversationRevision).toBe(3)
+    expect(result?.historyReplay).toBeUndefined()
+    expect(knownChatConversationRevision('conversation')).toBe(3)
+  })
+
+  it('resumes one retained window and its live run while a concurrent event arrives', async () => {
+    const seen: number[] = []
+    chatProtocolTesting.subscribe(item => { if (item.scope === 'run') seen.push(item.seq) })
+    chatProtocolTesting.ingest(event(1))
+    const after = { revision: 1, source: 'old' }
+    const historyReplay = { after, through: { revision: 2, source: 'new' }, patches: [
+      { revision: 2, updatedAt: 10, events: [{ type: 'title_updated', title: 'Changed elsewhere' }] },
+    ] }
+    let release!: () => void
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command !== 'chat_sync_state') return
+      expect(args.request).toMatchObject({ after, cursors: [{ runId: 'run', lastSeq: 1 }] })
+      await new Promise<void>(resolve => { release = resolve })
+      return { ...syncResult(2), historyReplay, runs: [
+        { kind: 'events', runId: 'run', fromSeq: 2, throughSeq: 2, events: [event(2, 'text_delta')] },
+      ] }
+    })
+    const resumed = syncChatProtocol('conversation', after)
+    const shared = syncChatProtocol('conversation', after)
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    chatProtocolTesting.ingest(event(3, 'text_delta'))
+    release()
+    expect(await resumed).toEqual({ conversationRevision: 2, historyReplay })
+    expect(await shared).toEqual(await resumed)
+    expect(seen).toEqual([1, 2, 3])
+    expect(invokeMock.mock.calls.filter(call => call[0] === 'chat_sync_state')).toHaveLength(1)
   })
 
   it('stops sending cursors once a run reaches a terminal state', async () => {

@@ -99,4 +99,20 @@ describe('buildToolApprovalActions', () => {
     await Promise.resolve()
     expect(p.resolve).toHaveBeenCalledWith(true)
   })
+
+  it('names the target CLI and approves only this child thread', () => {
+    const p = ports()
+    const item = { ...payload('authorize_delegated_runtime'), target: 'Kimi CLI' }
+    expect(toolApprovalTitle(item)).toBe('允许 Kimi CLI 使用自己的运行权限？')
+    const actions = buildToolApprovalActions(item, false, p)
+    expect(actions.map(({ label }) => label)).toEqual(['拒绝', '允许这条子对话'])
+    actions[1].onSelect()
+    expect(p.resolve).toHaveBeenCalledWith(true)
+    expect(p.persistSandbox).not.toHaveBeenCalled()
+  })
+
+  it('offers a single approval for a one-time external operation', () => {
+    const actions = buildToolApprovalActions({ ...payload('create_pull_request'), sensitivity: 'once' }, false, ports())
+    expect(actions.map(({ label }) => label)).toEqual(['拒绝', '允许一次'])
+  })
 })

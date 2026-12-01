@@ -16,8 +16,10 @@ use super::context::{
     compute_context_state, emit_chat_context_state, persist_context_state_best_effort,
 };
 use super::fan_out::run_reply_fan_out;
+use super::interaction::mark_unanswered_stop;
 use super::reply_runtime::{resolve_reply_arms, ChatSendReservation, CHAT_REPLY_BUSY_ERROR};
 use super::title::{generate_title, is_placeholder_title};
+use super::turn_model::{emit_turn_model, record_turn_model};
 
 /// Continue an already-active Goal without creating a synthetic user message.
 #[tauri::command]
@@ -57,7 +59,7 @@ pub(crate) async fn chat_continue_goal(
     .await;
     strip_transcripts_for_frontend(&mut conversation);
     match outcome {
-        Ok(()) => Ok(serde_json::json!({
+        Ok(_) => Ok(serde_json::json!({
             "success": true,
             "conversation": conversation,
         })),
@@ -111,6 +113,7 @@ pub(crate) async fn chat_send_message(
         user_message_id,
         send_reservation.interruption_epoch(),
         None,
+        None,
     )
     .await
 }
@@ -118,6 +121,36 @@ pub(crate) async fn chat_send_message(
 pub(crate) enum QueuedSendOutcome {
     Sent { user_message_id: String },
     Cancelled,
+    Interrupted,
+}
+
+pub(crate) enum AutomationTurnOutcome {
+    Completed(String),
+    Failed(String),
+    Interrupted,
+}
+
+pub(crate) type SendTargetCheck<'a> =
+    &'a (dyn Fn(&Conversation) -> Result<(), String> + Send + Sync);
+
+fn is_plan_approval(content: &str) -> bool {
+    matches!(
+        content.trim(),
+        "开始执行" | "按计划执行" | "执行计划" | "按这条计划开始执行。"
+    )
+}
+
+pub(crate) fn validate_automation_prompt(content: &str) -> Result<(), String> {
+    if content.trim().is_empty() {
+        return Err("Message text is required".into());
+    }
+    if content.trim_start().starts_with('/')
+        || !crate::chat::slash_commands::command_ranges(content).is_empty()
+        || is_plan_approval(content)
+    {
+        return Err("Automated messages cannot execute slash commands or approve plans".into());
+    }
+    Ok(())
 }
 
 struct SendCompletion<'a>(&'a (dyn Fn() + Send + Sync));
@@ -155,28 +188,217 @@ pub(crate) async fn send_user_message_when_idle(
     // Clear the scheduled-turn guard before releasing Chat's send reservation.
     let _completion = SendCompletion(on_send_finished);
     let user_message_id = format!("msg_{}", Uuid::new_v4());
+    let reply = send_backend_user_message(
+        app,
+        conversation_id,
+        content,
+        &user_message_id,
+        Vec::new(),
+        &send_reservation,
+        on_user_message_saved,
+        None,
+    )
+    .await?;
+    match queued_turn_reply(&reply, &user_message_id)? {
+        QueuedReply::Completed(_) => Ok(QueuedSendOutcome::Sent { user_message_id }),
+        QueuedReply::Interrupted => Ok(QueuedSendOutcome::Interrupted),
+    }
+}
+
+pub(crate) async fn send_automation_message_when_idle(
+    app: &AppHandle,
+    conversation_id: &str,
+    claim: impl FnOnce(&str) -> Result<Option<(String, String)>, String>,
+    check_target: &(dyn Fn(&str, &Conversation) -> Result<(), String> + Send + Sync),
+) -> Result<Option<(String, AutomationTurnOutcome)>, String> {
+    send_automation_with_inputs(app, conversation_id, claim, check_target, |_| {
+        Ok(Default::default())
+    })
+    .await
+}
+
+pub(crate) async fn send_automation_with_inputs(
+    app: &AppHandle,
+    conversation_id: &str,
+    claim: impl FnOnce(&str) -> Result<Option<(String, String)>, String>,
+    check_target: &(dyn Fn(&str, &Conversation) -> Result<(), String> + Send + Sync),
+    load_inputs: impl FnOnce(
+        &str,
+    ) -> Result<super::super::orchestration::inputs::DeliveryInputs, String>,
+) -> Result<Option<(String, AutomationTurnOutcome)>, String> {
+    let state = app.state::<AppState>();
+    let Some((reservation, id, content)) =
+        claim_automation_message_when_idle(state.inner(), conversation_id, claim).await?
+    else {
+        return Ok(None);
+    };
+    let outcome = async {
+        validate_automation_prompt(&content)?;
+        let inputs = load_inputs(&id)?;
+        let directory = if inputs.attachments.is_empty() {
+            None
+        } else {
+            Some(tempfile::tempdir().map_err(|e| e.to_string())?)
+        };
+        let paths = directory
+            .as_ref()
+            .map(|dir| inputs.materialize(dir.path()))
+            .transpose()?
+            .unwrap_or_default();
+        let content = inputs.prompt(content);
+        send_backend_user_message(
+            app,
+            conversation_id,
+            content,
+            &id,
+            paths,
+            &reservation,
+            &|| {},
+            Some(&|target| check_target(&id, target)),
+        )
+        .await
+        .and_then(|reply| automation_turn_outcome(&reply, &id))
+    }
+    .await
+    .unwrap_or_else(|error| match error.as_str() {
+        "cancelled" => AutomationTurnOutcome::Interrupted,
+        _ => AutomationTurnOutcome::Failed(error),
+    });
+    Ok(Some((id, outcome)))
+}
+
+async fn claim_automation_message_when_idle<'a>(
+    state: &'a AppState,
+    conversation_id: &str,
+    claim: impl FnOnce(&str) -> Result<Option<(String, String)>, String>,
+) -> Result<Option<(ChatSendReservation<'a>, String, String)>, String> {
+    let reservation = ChatSendReservation::acquire_when_idle(state, conversation_id).await;
+    Ok(claim(reservation.id())?.map(|(id, text)| (reservation, id, text)))
+}
+
+async fn send_backend_user_message(
+    app: &AppHandle,
+    conversation_id: &str,
+    content: String,
+    user_message_id: &str,
+    attachments: Vec<String>,
+    reservation: &ChatSendReservation<'_>,
+    on_user_message_saved: &(dyn Fn() + Send + Sync),
+    check_target: Option<SendTargetCheck<'_>>,
+) -> Result<serde_json::Value, String> {
     let outcome = send_reserved(
         app.clone(),
         app.state::<AppState>(),
         conversation_id.to_string(),
         content,
-        Vec::new(),
+        attachments,
         None,
         None,
         None,
-        Some(user_message_id.clone()),
-        send_reservation.interruption_epoch(),
+        Some(user_message_id.to_string()),
+        reservation.interruption_epoch(),
         Some(on_user_message_saved),
+        check_target,
     )
     .await?;
+    if let Some(summary) = outcome["replyError"].as_str() {
+        return Err(summary.to_owned());
+    }
     if outcome.get("success").and_then(|value| value.as_bool()) == Some(true) {
-        Ok(QueuedSendOutcome::Sent { user_message_id })
+        Ok(outcome)
     } else {
         Err(outcome
             .get("error")
             .and_then(|value| value.as_str())
             .unwrap_or("发送失败")
             .to_string())
+    }
+}
+
+pub(crate) fn automation_turn_outcome(
+    outcome: &serde_json::Value,
+    user_id: &str,
+) -> Result<AutomationTurnOutcome, String> {
+    match queued_turn_reply(outcome, user_id)? {
+        QueuedReply::Completed("") => Err("The queued turn has no completed text reply".into()),
+        QueuedReply::Completed(text) => Ok(AutomationTurnOutcome::Completed(text.to_owned())),
+        QueuedReply::Interrupted => Ok(AutomationTurnOutcome::Interrupted),
+    }
+}
+
+enum QueuedReply<'a> {
+    Completed(&'a str),
+    Interrupted,
+}
+
+fn queued_turn_reply<'a>(
+    outcome: &'a serde_json::Value,
+    user_id: &str,
+) -> Result<QueuedReply<'a>, String> {
+    let conversation = &outcome["conversation"];
+    let messages = conversation["messages"]
+        .as_array()
+        .ok_or("Message history is unavailable")?;
+    let user_index = messages
+        .iter()
+        .position(|message| message["role"] == "user" && message["id"] == user_id)
+        .ok_or("The queued message was not saved")?;
+    let user = &messages[user_index];
+    let interrupted = |message: &serde_json::Value| {
+        matches!(
+            message["stream_outcome"].as_str(),
+            Some("cancelled" | "interrupted")
+        )
+    };
+    if interrupted(user) {
+        return Ok(QueuedReply::Interrupted);
+    }
+    let mut first = None;
+    let mut was_interrupted = false;
+    let mut completed_without_text = false;
+    for message in messages[user_index + 1..]
+        .iter()
+        .take_while(|message| message["role"] != "user")
+        .filter(|message| {
+            message["role"] == "assistant"
+                && message["irc_message"].is_null()
+                && !message["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("subagent-result-"))
+                && message["group_id"] == user["group_id"]
+        })
+    {
+        was_interrupted |= interrupted(message);
+        if !message["degraded"].is_null()
+            || message["stream_outcome"]
+                .as_str()
+                .is_some_and(|status| status != "completed")
+        {
+            continue;
+        }
+        let Some(text) = message["content"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+        else {
+            completed_without_text = true;
+            continue;
+        };
+        if message["group_id"]
+            .as_str()
+            .is_some_and(|group| conversation["group_selections"][group] == message["id"])
+        {
+            return Ok(QueuedReply::Completed(text));
+        }
+        first.get_or_insert(text);
+    }
+    if let Some(text) = first {
+        Ok(QueuedReply::Completed(text))
+    } else if completed_without_text {
+        Ok(QueuedReply::Completed(""))
+    } else if was_interrupted {
+        Ok(QueuedReply::Interrupted)
+    } else {
+        Err("回复失败，详情见目标对话".into())
     }
 }
 
@@ -213,6 +435,7 @@ pub(crate) async fn resume_subagents_when_idle(
         None,
     )
     .await
+    .map(|_| ())
 }
 
 struct MainRecovery<'a> {
@@ -230,7 +453,13 @@ fn main_recovery(conversation: &Conversation) -> Option<MainRecovery<'_>> {
         .iter()
         .rposition(|message| message.role == "user")?;
     let user = &conversation.messages[user_index];
-    if user.group_id.is_some()
+    let handed_off = conversation.agent_handoffs.last().is_some_and(|handoff| {
+        conversation.messages[user_index..]
+            .iter()
+            .any(|m| m.id == handoff.after_message_id)
+    });
+    if handed_off
+        || user.group_id.is_some()
         || user_index < super::context::context_replay_start_index(conversation)
     {
         return None;
@@ -426,6 +655,39 @@ mod recovery_tests {
     }
 
     #[test]
+    fn turn_model_uses_the_retained_user_turn_after_reload_and_regenerate() {
+        let mut chat = conversation(vec![user("first"), user("second"), user("third")]);
+        let settings = crate::settings::Settings::default();
+        chat.agent_runtime.kind = crate::chat::types::AgentRuntimeKind::External;
+        chat.agent_runtime.external_agent_id = Some("claude".into());
+        chat.agent_runtime.external_model = Some("claude-opus-5-5".into());
+        chat.agent_runtime.external_reasoning = Some("high".into());
+        super::record_turn_model(&mut chat, 0, &settings);
+        super::record_turn_model(&mut chat, 1, &settings);
+        assert!(chat.messages[1]
+            .turn_model
+            .as_ref()
+            .unwrap()
+            .previous
+            .is_none());
+        chat.agent_runtime.external_model = Some("claude-sonnet-5-5".into());
+        chat.agent_runtime.external_reasoning = Some("medium".into());
+        super::record_turn_model(&mut chat, 2, &settings);
+        let mut reopened: Conversation =
+            serde_json::from_slice(&serde_json::to_vec(&chat).unwrap()).unwrap();
+        let turn = reopened.messages[2].turn_model.as_ref().unwrap();
+        assert_eq!(
+            turn.previous.as_ref().unwrap().model_name.as_deref(),
+            Some("Opus 5.5")
+        );
+        assert_eq!(turn.current.model_name.as_deref(), Some("Sonnet 5.5"));
+        assert_eq!(turn.current.effort.as_deref(), Some("medium"));
+        reopened.messages.truncate(2);
+        super::record_turn_model(&mut reopened, 1, &settings);
+        assert_eq!(reopened.messages[1].turn_model, chat.messages[2].turn_model);
+    }
+
+    #[test]
     fn latest_parent_checkpoint_survives_background_reports_but_not_a_newer_turn() {
         let mut conversation = conversation(vec![
             user("old-user"),
@@ -515,6 +777,104 @@ mod recovery_tests {
     }
 }
 
+#[cfg(test)]
+mod automation_send_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn queue_claim_runs_after_busy_reply_and_uses_current_head() {
+        let state = crate::state::test_app_state();
+        let conversation_id = "queued-thread";
+        let busy = ChatSendReservation::try_acquire(&state, conversation_id).unwrap();
+        let head = std::sync::Mutex::new(("first".to_string(), "old head".to_string()));
+        let waiting = claim_automation_message_when_idle(&state, conversation_id, |_| {
+            Ok(Some(head.lock().unwrap().clone()))
+        });
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        *head.lock().unwrap() = ("second".to_string(), "edited head".to_string());
+        drop(busy);
+        let (reservation, id, text) = waiting.await.unwrap().unwrap();
+        assert_eq!((id.as_str(), text.as_str()), ("second", "edited head"));
+        assert!(ChatSendReservation::try_acquire(&state, conversation_id).is_none());
+        drop(reservation);
+        assert!(ChatSendReservation::try_acquire(&state, conversation_id).is_some());
+    }
+
+    #[test]
+    fn automation_cannot_trigger_slash_commands_or_plan_approval() {
+        for text in [
+            "  ",
+            "   /goal finish",
+            "请启动/goal 新任务",
+            "Please use /review before finishing",
+            " / ",
+            "开始执行",
+            "  按计划执行\n",
+            "执行计划",
+            "按这条计划开始执行。",
+        ] {
+            assert!(validate_automation_prompt(text).is_err(), "{text}");
+        }
+        for text in [
+            "Please continue the review",
+            "请解释 `/goal` 的用途",
+            "Read C:/repo/plan.md",
+            "你可以解释为什么有人会说“开始执行”吗？",
+        ] {
+            assert!(validate_automation_prompt(text).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn response_from_send_matches_user_id_and_excludes_background_reports() {
+        let reply = json!({"conversation": {
+            "messages": [
+                {"id": "manual", "role": "user", "content": "same question"},
+                {"id": "old", "role": "assistant", "content": "prior answer"},
+                {"id": "target", "role": "user", "content": "same question"},
+                {"id": "subagent-result-job", "role": "assistant", "content": "background job"},
+                {"id": "irc", "role": "assistant", "content": "background message", "irc_message": {}},
+                {"id": "other-arm", "role": "assistant", "content": "different group", "group_id": "other"},
+                {"id": "answer", "role": "assistant", "content": " the exact answer\n", "stream_outcome": "completed"},
+                {"id": "later", "role": "user", "content": "same question"},
+                {"id": "next", "role": "assistant", "content": "later answer"}
+            ]
+        }});
+        assert!(matches!(
+            automation_turn_outcome(&reply, "target").unwrap(),
+            AutomationTurnOutcome::Completed(text) if text == " the exact answer\n"
+        ));
+        assert!(automation_turn_outcome(&reply, "unknown").is_err());
+    }
+
+    #[test]
+    fn cancelled_turn_does_not_return_partial_text_and_fan_out_uses_selected_result() {
+        let reply = json!({"conversation": {
+            "group_selections": {"g": "picked"},
+            "messages": [
+                {"id": "grouped", "role": "user", "group_id": "g"},
+                {"id": "degraded", "role": "assistant", "group_id": "g", "content": "degraded", "degraded": {}},
+                {"id": "first", "role": "assistant", "group_id": "g", "content": "first"},
+                {"id": "picked", "role": "assistant", "group_id": "g", "content": "picked"},
+                {"id": "stopped", "role": "user"},
+                {"id": "partial", "role": "assistant", "content": "partial", "stream_outcome": "cancelled"},
+                {"id": "next", "role": "user"},
+                {"id": "next-answer", "role": "assistant", "content": "next"}
+            ]
+        }});
+        assert!(matches!(
+            automation_turn_outcome(&reply, "grouped").unwrap(),
+            AutomationTurnOutcome::Completed(text) if text == "picked"
+        ));
+        assert!(matches!(
+            automation_turn_outcome(&reply, "stopped").unwrap(),
+            AutomationTurnOutcome::Interrupted
+        ));
+    }
+}
+
 /// The send transaction; the caller already holds the conversation's send reservation.
 #[allow(clippy::too_many_arguments)]
 async fn send_reserved(
@@ -529,6 +889,7 @@ async fn send_reserved(
     user_message_id: Option<String>,
     interruption_epoch: u64,
     on_user_message_saved: Option<&(dyn Fn() + Send + Sync)>,
+    check_target: Option<SendTargetCheck<'_>>,
 ) -> Result<serde_json::Value, String> {
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("send_reserved entered");
@@ -612,11 +973,11 @@ async fn send_reserved(
             )
             .await
         } else {
-            Ok(())
+            Ok(None)
         };
         strip_transcripts_for_frontend(&mut conversation);
         return Ok(match outcome {
-            Ok(()) => serde_json::json!({ "success": true, "conversation": conversation }),
+            Ok(_) => serde_json::json!({ "success": true, "conversation": conversation }),
             Err(error) if error == "cancelled" => {
                 serde_json::json!({ "success": true, "conversation": conversation })
             }
@@ -638,12 +999,8 @@ async fn send_reserved(
     }
 
     let plan_message_id = plan_message_id.or_else(|| {
-        (conversation.agent_plan_state.document.is_some()
-            && matches!(
-                content.trim(),
-                "开始执行" | "按计划执行" | "执行计划" | "按这条计划开始执行。"
-            ))
-        .then(String::new)
+        (conversation.agent_plan_state.document.is_some() && is_plan_approval(&content))
+            .then(String::new)
     });
     let selected_plan = if let Some(id) = plan_message_id.as_deref() {
         let snapshot = crate::chat::plan_document::prepare_execution(&app, &mut conversation, id)?;
@@ -695,6 +1052,34 @@ async fn send_reserved(
     // Keep the user's command and task verbatim. Skill instructions are resolved
     // in reply preparation, so send, retry and edit all use the same path.
 
+    let queue = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>();
+    let mut context_transfer = None;
+    if let Some(queue) = queue.as_ref() {
+        if let Some(transfer) = queue
+            .transfers(&conversation_id)
+            .into_iter()
+            .find(|t| t.target == conversation_id && t.delivered_to.is_none())
+        {
+            let name = transfer.filename();
+            if let Some(previous) = conversation.messages.iter().find(|m| {
+                m.attachments
+                    .iter()
+                    .any(|a| a.name == name && a.content.as_deref() == Some(&transfer.text))
+            }) {
+                queue.consume_transfer(&transfer.id, &previous.id)?;
+            } else if transfer.target_scope
+                == crate::chat::orchestration::credential_stamp(&app, &conversation)?
+            {
+                text_attachments.push(TextAttachmentInput {
+                    name,
+                    content: transfer.text.clone(),
+                });
+                context_transfer = Some(transfer);
+            } else {
+                queue.consume_transfer(&transfer.id, "scope_changed")?;
+            }
+        }
+    }
     let mut message_attachments = save_message_attachments(&app, &conversation_id, attachments)?;
     // 虚拟文本附件（memory:// 标记、不落盘）：持久化附件记录（含正文，随对话消息保存，
     // 不生成独立磁盘文件），使回复完成后已发送消息的气泡仍能展示并可点击查看内容。
@@ -725,7 +1110,9 @@ async fn send_reserved(
     // 多模型一问多答（任务 06-30）：从会话级 reply_models 解析本次要并行的「臂」。
     // 0/1 个有效臂 → 单模型现状路径（行为完全不变，防回归 AC5）。≥2 → fan-out。
     // 仅普通（Act）模式生效（R11）：plan 模式下不 fan-out。
-    let reply_arms = {
+    let reply_arms = if conversation.agent_runtime.is_external() {
+        Vec::new()
+    } else {
         let settings = state.settings_read();
         resolve_reply_arms(&settings, &conversation.reply_models)?
     };
@@ -740,6 +1127,7 @@ async fn send_reserved(
 
     // 创建用户消息
     let user_message = ChatMessage {
+        turn_model: None,
         irc_message: None,
         id: user_message_id,
         role: "user".to_string(),
@@ -759,6 +1147,7 @@ async fn send_reserved(
         anchor_usage: None,
         cache_pair_input: None,
         cache_pair_read: None,
+        run_duration_ms: None,
         group_id: group_id.clone(),
         provider_id: None,
         model: None,
@@ -783,13 +1172,24 @@ async fn send_reserved(
     };
     let saved = crate::chat::repository::repository(&app)
         .mutate(&app, &conversation_id, {
+            let app = app.clone();
+            let app_state = state.inner();
             let user_message = user_message.clone();
             let provisional_title = provisional_title.clone();
             let goal_started = goal_started.clone();
             let waiting_goal_guard = waiting_goal_guard.clone();
             let selected_plan = selected_plan.clone();
             let plan_message_id = plan_message_id.clone();
+            let transfer_scope = context_transfer.as_ref().map(|t|t.target_scope.clone());
             move |latest| {
+                if let Some(expected)=transfer_scope.as_deref() {
+                    if crate::chat::orchestration::credential_stamp(&app,latest)? != expected {
+                        return Err("The context transfer destination changed".into());
+                    }
+                }
+                if let Some(check) = check_target {
+                    check(latest)?;
+                }
                 if latest
                     .messages
                     .iter()
@@ -797,12 +1197,18 @@ async fn send_reserved(
                 {
                     return Err(format!("message already exists: {}", user_message.id));
                 }
-                if !latest.agent_runtime.is_external() {
+                if latest.agent_runtime.is_external() {
+                    crate::external_agents::session::handoff::check_before_user_append(&app, latest)?;
+                } else {
                     crate::chat::session_history::ensure_migrated(latest)?;
                     crate::chat::session_history::admit_pending_reports(latest)?;
                     crate::chat::session_history::admit_input(latest, &user_message.id, vec![user_fact])?;
                 }
                 latest.messages.push(user_message);
+                if !fan_out {
+                    let index = latest.messages.len() - 1;
+                    record_turn_model(latest, index, &app_state.settings_read());
+                }
                 // 往归档对话里继续发 = 重新启用。否则侧栏排除归档后，乐观行一剪这条就消失。
                 latest.archived = false;
                 if let Some(plan) = selected_plan {
@@ -850,6 +1256,21 @@ async fn send_reserved(
         }
         Err(error) => return Err(crate::chat::repository::repository_error(error)),
     };
+    if let (Some(queue), Some(transfer)) = (queue, context_transfer) {
+        if let Err(error) = queue.consume_transfer(&transfer.id, &user_message.id) {
+            eprintln!(
+                "Cannot acknowledge context transfer {}: {error}",
+                transfer.id
+            );
+        }
+    }
+    if let Some(message) = conversation.messages.last().filter(|m| {
+        m.turn_model
+            .as_ref()
+            .is_some_and(|turn| turn.previous.is_some())
+    }) {
+        emit_turn_model(&app, &conversation, message);
+    }
     let resumed = state
         .sub_agents
         .resume_user_turn(&conversation_id, interruption_epoch);
@@ -860,6 +1281,7 @@ async fn send_reserved(
         on_user_message_saved();
     }
     if !resumed {
+        mark_unanswered_stop(&app, &mut conversation).await?;
         strip_transcripts_for_frontend(&mut conversation);
         return Ok(
             serde_json::json!({ "success": true, "conversation": conversation, "warning": warning }),
@@ -867,36 +1289,18 @@ async fn send_reserved(
     }
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("message saved; computing context");
-    match compute_context_state(
-        &app,
-        &state,
-        &conversation,
-        Some(api_content.as_str()),
-        &last_user_image_paths,
-    )
-    .await
-    {
-        Ok(context_state) => {
-            // Usage is a cache. A concurrent refresh/rename must not abort an
-            // already persisted user message or overwrite a newer summary.
-            conversation = persist_context_state_best_effort(
-                &app,
-                &conversation_id,
-                conversation,
-                context_state,
-            )
+    // Usage is a cache. A concurrent refresh/rename must not abort an
+    // already persisted user message or overwrite a newer summary.
+    let context_state = compute_context_state(&app, state.inner(), &conversation);
+    conversation =
+        persist_context_state_best_effort(&app, &conversation_id, conversation, context_state)
             .await?;
-            emit_chat_context_state(
-                &app,
-                &conversation.id,
-                conversation.revision,
-                &conversation.context_state,
-            );
-        }
-        Err(err) => {
-            eprintln!("Context usage estimate failed before send: {err}");
-        }
-    }
+    emit_chat_context_state(
+        &app,
+        &conversation.id,
+        conversation.revision,
+        &conversation.context_state,
+    );
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("context computed");
     let forced_skill_id = active_skill_id
@@ -906,6 +1310,7 @@ async fn send_reserved(
         .map(str::to_string);
 
     if state.sub_agents.user_interrupted(&conversation_id) {
+        mark_unanswered_stop(&app, &mut conversation).await?;
         strip_transcripts_for_frontend(&mut conversation);
         return Ok(
             serde_json::json!({ "success": true, "conversation": conversation, "warning": warning }),
@@ -928,6 +1333,9 @@ async fn send_reserved(
             forced_skill_id.as_deref(),
         )
         .await;
+        if fan_out_outcome.as_ref().is_err_and(|e| e == "cancelled") {
+            mark_unanswered_stop(&app, &mut conversation).await?;
+        }
         strip_transcripts_for_frontend(&mut conversation);
         return match fan_out_outcome {
             Ok(()) => Ok(serde_json::json!({
@@ -963,14 +1371,19 @@ async fn send_reserved(
     // 剥离按臂做、且在各臂最后一次写盘之后。发送前超上下文那条提前返回的分支会先 rollback
     // 再持久化，若在 match 前统一剥，就会把剥光的对话写回磁盘、永久丢掉盘上转录。
     match reply_outcome {
-        Ok(()) => {
+        Ok(summary) => {
             strip_transcripts_for_frontend(&mut conversation);
-            Ok(serde_json::json!({
+            let mut response = serde_json::json!({
                 "success": true,
                 "conversation": conversation, "warning": warning,
-            }))
+            });
+            if let Some(summary) = summary {
+                response["replyError"] = summary.into();
+            }
+            Ok(response)
         }
         Err(err) if err == "cancelled" => {
+            mark_unanswered_stop(&app, &mut conversation).await?;
             strip_transcripts_for_frontend(&mut conversation);
             Ok(serde_json::json!({
                 "success": true,

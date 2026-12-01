@@ -1,11 +1,13 @@
 import type { ChatToolArtifact, ToolCallRecord } from './types'
 import { normalizeToolCallStatus } from './toolStatus'
+import { artifactReferenceId, referencedArtifactIds } from './artifactReferences'
+import { kivioMcpInvocation, kivioMcpResult, kivioMcpResultText } from './kivioMcpTool'
 
 export interface ArtifactPresentation {
   artifactIds: string[]
   caption?: string
   /** Missing on historical records, which keep their original visible delivery. */
-  mode?: 'prepare' | 'preview'
+  mode?: 'prepare' | 'preview' | 'generated_image'
 }
 
 export function artifactId(artifact: ChatToolArtifact): string {
@@ -21,6 +23,16 @@ function isNativePresentationTool(toolCall: ToolCallRecord): boolean {
 export function artifactPresentationFromToolCall(
   toolCall: ToolCallRecord,
 ): ArtifactPresentation | null {
+  if (normalizeToolCallStatus(toolCall.status) === 'completed'
+    && kivioMcpInvocation(toolCall)?.name === 'kivio_generate_image') {
+    const images = kivioMcpResult(toolCall)?.images
+    const ids = Array.isArray(images) ? images.flatMap((image: unknown) => {
+      if (!image || typeof image !== 'object' || !('id' in image) || typeof image.id !== 'string') return []
+      const id = artifactReferenceId(`artifact:${image.id}`)
+      return id ? [id] : []
+    }) : [...referencedArtifactIds(kivioMcpResultText(toolCall) ?? '')]
+    return ids.length ? { artifactIds: [...new Set(ids)], mode: 'generated_image' } : null
+  }
   if (!isNativePresentationTool(toolCall)) return null
   const structured = toolCall.structured_content ?? toolCall.structuredContent
   if (!structured || typeof structured !== 'object') return null
@@ -51,6 +63,20 @@ export interface HtmlRenderReference {
   height: number
 }
 
+export function messageFromKivioTool(tool: ToolCallRecord): string | undefined {
+  if ((tool.server_id ?? tool.serverId) !== 'Kivio-server') return
+  const output = tool.structured_content ?? tool.structuredContent
+  if (output && typeof output === 'object' && 'kivioMessage' in output && typeof output.kivioMessage === 'string') {
+    return output.kivioMessage
+  }
+}
+
+export function kivioMessageReceiptId(tool: ToolCallRecord): string | undefined {
+  if (normalizeToolCallStatus(tool.status) !== 'completed' || kivioMcpInvocation(tool)?.name !== 'send_to_user') return
+  const result = kivioMcpResult(tool)
+  if (result?.sent === true && typeof result.message_id === 'string') return result.message_id
+}
+
 export function htmlRenderReferenceFromToolCall(toolCall: ToolCallRecord): HtmlRenderReference | null {
   if (normalizeToolCallStatus(toolCall.status) !== 'completed') return null
   const structured = toolCall.structured_content ?? toolCall.structuredContent
@@ -64,9 +90,10 @@ export function htmlRenderReferenceFromToolCall(toolCall: ToolCallRecord): HtmlR
 
 export function isPresentationToolCall(toolCall: ToolCallRecord): boolean {
   if (isNativePresentationTool(toolCall)) return true
+  if (normalizeToolCallStatus(toolCall.status) !== 'completed') return false
   const structured = toolCall.structured_content ?? toolCall.structuredContent
-  return normalizeToolCallStatus(toolCall.status) === 'completed'
-    && !!structured && typeof structured === 'object' && 'type' in structured && structured.type === 'html_render'
+  return (!!structured && typeof structured === 'object' && 'type' in structured && structured.type === 'html_render')
+    || artifactPresentationFromToolCall(toolCall) !== null
 }
 
 export function isVisiblePresentation(toolCall: ToolCallRecord): boolean {

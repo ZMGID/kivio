@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
 import { peekSettings, subscribeSettings } from '../../api/settingsCache'
+import { notifyError } from '../../components/appNoticeStore'
+import { useT } from '../../components/i18n'
 import type { AgentRuntimeConfig } from '../api'
 import { dockApi } from '../dock/api'
+import { deviceApi } from '../dock/deviceApi'
+import { previewApi } from '../dock/previewApi'
 import {
   onDockDiffPreviewRequest,
   onDockMarkdownPreviewRequest,
@@ -19,8 +23,10 @@ import {
   rememberDockWidth,
   rememberTreeExpanded,
 } from '../persistence'
+import { formatComposerFileMention } from '../slashCommands'
 import { insertTextIntoComposer } from '../composerInsert'
 import { useDockSubagent } from './useDockSubagent'
+import { useTauriEvent } from './useTauriEvent'
 
 export interface UseRightDockOptions {
   conversationId: string | null
@@ -41,38 +47,30 @@ export function useRightDock({
   agentRuntimeKind,
   worktreePath,
 }: UseRightDockOptions) {
+  const t = useT()
   const [open, setOpen] = useState(() => getRememberedDockOpen())
   const [width, setWidthState] = useState(() => getRememberedDockWidth())
   const [tab, setTabState] = useState<DockTab>(() => getRememberedDockTab())
   const [openTabRequest, setOpenTabRequest] = useState<DockOpenTabRequest | null>(null)
-  const [resolvedWorkdir, setWorkdir] = useState('')
-  const workdir = worktreePath || resolvedWorkdir
   const [workingRoot, setWorkingRoot] = useState(() =>
     peekSettings()?.chatTools.nativeTools.workingDirectory,
   )
+  const [directory, setDirectory] = useState<{
+    conversationId: string | null
+    scope: string
+    path: string
+  } | null>(null)
+  const scope = JSON.stringify([projectId, agentRuntimeKind, workingRoot])
+  const currentDirectory = directory?.scope === scope && directory.conversationId === conversationId
+  const workdir = worktreePath || (currentDirectory ? directory.path : '')
+  // 同项目切换时可以保留标题栏的画面；文件树和操作仍等待当前对话的目录。
+  const retainedWorkdir = !worktreePath && !currentDirectory && projectId && directory?.scope === scope ? directory.path : ''
   useEffect(() => subscribeSettings((settings) => {
     setWorkingRoot(settings.chatTools.nativeTools.workingDirectory)
   }), [])
   const [treeExpanded, setTreeExpandedState] = useState<string[]>([])
   const [reveal, setReveal] = useState<DockRevealRequest>(null)
   const [preview, setPreview] = useState<DockPreviewRequest>(null)
-
-  // 工作目录跟随当前会话 / 选中项目 / agent runtime 变化，由后端 dock_resolve_cwd 解析。
-  useEffect(() => {
-    if (worktreePath) return
-    let cancelled = false
-    dockApi
-      .resolveCwd(conversationId, projectId)
-      .then((cwd) => {
-        if (!cancelled) setWorkdir(cwd)
-      })
-      .catch(() => {
-        if (!cancelled) setWorkdir('')
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [conversationId, projectId, agentRuntimeKind, workingRoot, worktreePath])
 
   // 文件树展开状态按 workdir 持久化，workdir 切换时重新载入。
   useEffect(() => {
@@ -86,6 +84,14 @@ export function useRightDock({
     setOpen(true)
     rememberDockOpen(true)
   }, [])
+
+  useEffect(() => deviceApi.subscribe(({ conversationId: changed, kind }) => {
+    if (kind === 'opened' && changed === conversationId) showTab('devices')
+  }), [conversationId, showTab])
+
+  useTauriEvent(previewApi.subscribe, ({ conversationId: changed, kind }) => {
+    if (kind === 'opened' && changed === conversationId) showTab('preview')
+  }, [conversationId, showTab])
 
   // 按请求对象身份确认，避免旧请求的确认清除更新的请求。
   const onOpenTabRequestHandled = useCallback((request: DockOpenTabRequest) => {
@@ -134,17 +140,47 @@ export function useRightDock({
     setReveal((prev) => ({ path, nonce: (prev?.nonce ?? 0) + 1 }))
   }, [showTab])
 
-  // 工具卡片点文件名 → dock 查看器预览（解析规则见 dockPreviewTarget）。
-  useEffect(() => onDockPreviewRequest((rawPath) => {
-    const target = resolveDockPreviewTarget(rawPath, workdir)
-    if (!target) return
-    showTab('files')
-    if (target.revealRel) {
-      const revealRel = target.revealRel
-      setReveal((prev) => ({ path: revealRel, nonce: (prev?.nonce ?? 0) + 1 }))
+  // A click during a conversation switch must wait for that conversation's directory.
+  useEffect(() => {
+    let active = true
+    let cwd = worktreePath ?? ''
+    let resolving = !cwd
+    let pending: (() => void) | undefined
+    setPreview(null)
+    setReveal(null)
+    if (resolving) {
+      void dockApi.resolveCwd(conversationId, projectId).catch(() => '').then((resolved) => {
+        if (!active) return
+        resolving = false
+        cwd = resolved
+        setDirectory({ conversationId, scope, path: cwd })
+        pending?.()
+      })
+    } else {
+      setDirectory(null)
     }
-    setPreview((prev) => ({ kind: 'file', ...target.request, nonce: (prev?.nonce ?? 0) + 1 }))
-  }), [showTab, workdir])
+    const unsubscribe = onDockPreviewRequest((rawPath, link) => {
+      if (link?.conversationId && link.conversationId !== conversationId) return false
+      const openFile = () => {
+        const target = resolveDockPreviewTarget(rawPath, cwd)
+        if (!target) {
+          notifyError(t.chatMsgOpenLinkFailed + rawPath)
+          return
+        }
+        showTab('files')
+        const path = target.revealRel
+        if (path) setReveal((prev) => ({ path, nonce: (prev?.nonce ?? 0) + 1 }))
+        setPreview((prev) => ({
+          kind: 'file', ...target.request, line: link?.line,
+          readOnly: !!link && path === null, nonce: (prev?.nonce ?? 0) + 1,
+        }))
+      }
+      if (resolving) pending = openFile
+      else openFile()
+      return true
+    })
+    return () => { active = false; unsubscribe() }
+  }, [conversationId, projectId, scope, worktreePath, showTab, t.chatMsgOpenLinkFailed])
 
   // 工具卡片点 +N -N 徽标 → dock 侧栏渲染整份带色 diff。
   useEffect(() => onDockDiffPreviewRequest((payload) => {
@@ -161,7 +197,7 @@ export function useRightDock({
 
   /** 文件树「插入 @ 引用」：经 composerInsert 文本信道注入输入框正文。 */
   const insertMention = useCallback((path: string) => {
-    insertTextIntoComposer(`@${path} `)
+    insertTextIntoComposer(`${formatComposerFileMention(path)} `)
   }, [])
 
   return {
@@ -171,6 +207,8 @@ export function useRightDock({
     openTabRequest,
     onOpenTabRequestHandled,
     workdir,
+    workspaceWorkdir: workdir || retainedWorkdir,
+    workspaceReadOnly: Boolean(retainedWorkdir),
     treeExpanded,
     reveal,
     preview,

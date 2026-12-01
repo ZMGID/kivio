@@ -1,8 +1,8 @@
 //! 设置页「本地 CLI Agent」的安装/更新支撑：官方安装方式表、npm registry 最新版查询、
 //! 带流式日志的安装执行、配置目录打开。
 //!
-//! ponytail: 查版本 / 跑官方命令 / 打开目录。**没有**卸载、没有取消、没有多后端策略协商。
-//! 自动维护只执行预览捕获的 npm 目标；未证明归属的安装使用官方手动指引。
+//! ponytail: 查版本 / 跑官方命令 / 打开目录。等待可取消，命令启动后执行到结束或超时。
+//! 自动维护只执行预览捕获的安装目标；未证明归属的安装使用官方手动指引。
 //! npm / pnpm / yarn / bun 的安装命令一律钉死 `registry.npmjs.org`：国内镜像经常
 //! 缺 `@deepseek-ai/*` 这类新包，用户自己的 `.npmrc` 不能把安装带跑偏。
 use crate::external_agents::spawn::CliProcessOutput;
@@ -14,27 +14,44 @@ use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncReadExt;
 
 use crate::external_agents::registry::get_agent_def;
-use crate::external_agents::types::{AgentInstallSpec, LatestVersionStrategy, PostInstallStrategy};
+use crate::external_agents::types::{
+    AgentInstallSpec, LatestVersionStrategy, PostInstallStrategy, RuntimeAgentDef, UpdateStrategy,
+};
 use crate::proc::NoConsoleWindow;
 
-use super::session::live::{resource_path, runtime_resources, ResourceLease, MAINTENANCE_OWNER};
+use super::session::live::{
+    npm_package_resource, resource_path, runtime_resources, LiveSessionRegistry, MaintenanceWait,
+    MAINTENANCE_OWNER,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
+mod managed;
+use managed::{AntigravityAsset, ManagedSource};
+
+enum InstallSource {
+    NewNpm {
+        prefix: PathBuf,
+    },
+    Npm {
+        prefix: PathBuf,
+        package: &'static str,
+    },
+    Managed(ManagedSource),
+}
+
 struct PreparedInstall {
     agent: String,
     binary: PathBuf,
-    prefix: PathBuf,
-    package: String,
+    source: InstallSource,
     version: String,
     identity: super::overrides::LaunchIdentity,
-    command: CommandPlan,
+    action: InstallAction,
     environment: BTreeMap<OsString, OsString>,
     target_environment: BTreeMap<OsString, OsString>,
     created: Instant,
-    existed: bool,
 }
 static INSTALL_PLANS: LazyLock<Mutex<HashMap<String, PreparedInstall>>> =
     LazyLock::new(Default::default);
@@ -140,28 +157,82 @@ pub(crate) fn proven_npm_prefix(binary: &Path, package: &str) -> Option<PathBuf>
     None
 }
 
+pub(super) fn installed_npm_package(
+    def: &RuntimeAgentDef,
+    binary: &Path,
+) -> Option<(&'static str, PathBuf)> {
+    let previous = match def.install.update {
+        UpdateStrategy::NpmPackageMigration {
+            previous_package, ..
+        } => Some(previous_package),
+        _ => None,
+    };
+    def.install
+        .npm_package
+        .into_iter()
+        .chain(previous)
+        .find_map(|package| proven_npm_prefix(binary, package).map(|prefix| (package, prefix)))
+}
+
 fn npm_shim_matches(shim: &str, target: &str) -> bool {
-    let expected = format!(
-        r#"@echo off
+    if target
+        .strip_prefix("%dp0%/")
+        .is_none_or(|path| path.contains(['"', '%', '!', '\r', '\n']))
+    {
+        return false;
+    }
+    const PREAMBLE: &str = r#"@echo off
 goto start
 :find_dp0
 set dp0=%~dp0
 exit /b
 :start
 setlocal
-call :find_dp0
-if exist "%dp0%/node.exe" (
+call :find_dp0"#;
+    const NODE_SETUP: &str = r#"if exist "%dp0%/node.exe" (
 set "_prog=%dp0%/node.exe"
 ) else (
 set "_prog=node"
 set pathext=%pathext:;.js;=;%
-)
-endlocal & goto #_undefined_# 2>nul || title %comspec% & "%_prog%" "{target}" %*"#
-    );
-    shim.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .eq(expected.lines())
+)"#;
+    const NODE_COMMAND: &str =
+        r#"endlocal & goto #_undefined_# 2>nul || title %comspec% & "%_prog%""#;
+    let mut lines = shim.lines().map(str::trim).filter(|line| !line.is_empty());
+    if !lines
+        .by_ref()
+        .take(PREAMBLE.lines().count())
+        .eq(PREAMBLE.lines())
+    {
+        return false;
+    }
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let command = if target.ends_with(".exe") {
+        first
+    } else {
+        if !std::iter::once(first)
+            .chain(lines.by_ref())
+            .take(NODE_SETUP.lines().count())
+            .eq(NODE_SETUP.lines())
+        {
+            return false;
+        }
+        let Some(args) = lines
+            .next()
+            .and_then(|line| line.strip_prefix(NODE_COMMAND))
+            .and_then(|args| args.strip_prefix([' ', '\t']))
+        else {
+            return false;
+        };
+        args.trim_start_matches([' ', '\t'])
+    };
+    let quoted_target = format!("\"{target}\"");
+    command
+        .strip_prefix(&quoted_target)
+        .and_then(|args| args.strip_prefix([' ', '\t']))
+        .is_some_and(|args| args.trim_start_matches([' ', '\t']) == "%*")
+        && lines.next().is_none()
 }
 
 fn consume_plan(id: &str, agent: &str) -> Result<PreparedInstall, String> {
@@ -216,11 +287,13 @@ fn capture_command_environment(
     }
 }
 
-async fn prepare_install(
+async fn prepare_npm_install(
     http: &reqwest::Client,
     def: &super::types::RuntimeAgentDef,
     binary: Option<&Path>,
+    installed: Option<(&'static str, PathBuf)>,
     version: Option<&str>,
+    environment: BTreeMap<OsString, OsString>,
 ) -> Result<PreparedInstall, String> {
     if super::overrides::custom_path(def.id).is_some() && binary.is_none() {
         return Err("自定义 CLI 路径不可用，请先修复该路径".into());
@@ -231,44 +304,25 @@ async fn prepare_install(
     if def.install.requires_pnpm && !pnpm_is_ready().await {
         return Err("请先按 https://pnpm.io/installation 安装 pnpm，再刷新安装计划".into());
     }
-    let package = def
-        .install
-        .npm_package
+    let package = installed
+        .as_ref()
+        .map(|(package, _)| *package)
+        .or(def.install.npm_package)
         .ok_or("此原生安装尚无可验证的固定版本命令，请按官方文档维护")?;
     let version = version
         .filter(|value| extract_semver(value).as_deref() == Some(*value))
         .ok_or("无法确定准确目标版本，请刷新后重试")?;
-    let environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    let npm_name = if cfg!(windows) { "npm.cmd" } else { "npm" };
-    let npm = environment_value(&environment, "PATH")
-        .and_then(|path| {
-            std::env::split_paths(path)
-                .map(|dir| dir.join(npm_name))
-                .find(|path| path.is_absolute() && path.is_file())
-        })
-        .ok_or("请先按官方文档安装 Node.js/npm")?;
-    let prefix = if let Some(binary) = binary {
-        proven_npm_prefix(binary, package)
-            .ok_or("无法验证此 CLI 的 npm 安装归属，请按官方文档更新")?
+    let npm = find_npm(&environment).ok_or(if def.id == "claude" && binary.is_none() {
+        "未找到 npm。可按官方文档安装 Claude Code 原生版，然后重新扫描"
     } else {
-        let mut command = super::spawn::cli_command(&npm);
-        command
-            .env_clear()
-            .envs(&environment)
-            .args(["prefix", "-g"])
-            .current_dir(isolated_npm_cwd());
-        let output = tokio::time::timeout(Duration::from_secs(10), command.group_output())
-            .await
-            .map_err(|_| "npm prefix 查询超时")?
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err("无法确认 npm 安装目录".into());
-        }
-        let prefix = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-        if !prefix.is_absolute() {
-            return Err("npm 返回了非绝对安装目录".into());
-        }
+        "请先按官方文档安装 Node.js/npm"
+    })?;
+    let prefix = if let Some((_, prefix)) = installed {
         prefix
+    } else if binary.is_some() {
+        return Err("未识别此路径的安装方式，请用原安装方式更新".into());
+    } else {
+        npm_global_prefix(&npm, &environment).await?
     };
     let command_name = if binary.is_none() {
         let manifest: serde_json::Value = http
@@ -291,59 +345,111 @@ async fn prepare_install(
     } else {
         def.bin.to_string()
     };
-    let target = binary.map(Path::to_path_buf).unwrap_or_else(|| {
-        if cfg!(windows) {
-            prefix.join(format!("{command_name}.cmd"))
-        } else {
-            prefix.join("bin").join(command_name)
-        }
-    });
+    let target = binary
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| npm_global_command(&prefix, &command_name));
     if binary.is_none() && target.exists() {
         return Err("安装目录已存在未知来源的命令，请手动检查".into());
     }
-    let mut args = npm_install_plan(package, def.install.npm_install_args, host_platform()).args;
-    args.retain(|arg| !arg.ends_with("@latest"));
-    args.extend([
-        "--prefix".into(),
-        prefix.to_string_lossy().into_owned(),
-        format!("{package}@{version}"),
-    ]);
-    let mut command = CommandPlan::owned(npm.to_string_lossy(), args);
-    command.current_dir = Some(isolated_npm_cwd());
+    let command = npm_install_plan(
+        &npm,
+        &prefix,
+        package,
+        version,
+        def.install.npm_install_args,
+    );
+    let source = if binary.is_some() {
+        InstallSource::Npm { prefix, package }
+    } else {
+        InstallSource::NewNpm { prefix }
+    };
+    Ok(prepare_install(
+        def,
+        target,
+        source,
+        version,
+        InstallAction::Command(command),
+        environment,
+    ))
+}
+
+fn prepare_install(
+    def: &super::types::RuntimeAgentDef,
+    target: PathBuf,
+    source: InstallSource,
+    version: &str,
+    action: InstallAction,
+    environment: BTreeMap<OsString, OsString>,
+) -> PreparedInstall {
     let target_command = super::spawn::agent_probe_command(def, &target);
     let mut target_environment = environment.clone();
     capture_command_environment(&mut target_environment, &target_command);
-    Ok(PreparedInstall {
+    PreparedInstall {
         agent: def.id.into(),
         identity: super::overrides::LaunchIdentity::capture(def, &target),
         binary: target,
-        prefix,
-        package: package.into(),
+        source,
         version: version.into(),
-        command,
+        action,
         environment,
         target_environment,
         created: Instant::now(),
-        existed: binary.is_some(),
-    })
+    }
 }
 
 fn install_spec(agent_id: &str) -> Option<&'static AgentInstallSpec> {
     get_agent_def(agent_id).map(|def| &def.install)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HostPlatform {
-    Unix,
-    Windows,
+fn find_npm(environment: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    std::env::split_paths(environment_value(environment, "PATH")?)
+        .map(|path| path.join(name))
+        .find(|path| path.is_absolute() && path.is_file())
 }
 
-fn host_platform() -> HostPlatform {
-    if cfg!(windows) {
-        HostPlatform::Windows
-    } else {
-        HostPlatform::Unix
+async fn npm_global_prefix(
+    npm: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Result<PathBuf, String> {
+    let mut command = super::spawn::cli_command(npm);
+    command
+        .env_clear()
+        .envs(environment)
+        .args(["prefix", "-g"])
+        .current_dir(isolated_npm_cwd());
+    let output = tokio::time::timeout(Duration::from_secs(10), command.group_output())
+        .await
+        .map_err(|_| "npm prefix 查询超时")?
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("无法确认 npm 安装目录".into());
     }
+    let prefix = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if !prefix.is_absolute() {
+        return Err("npm 返回了非绝对安装目录".into());
+    }
+    Ok(prefix)
+}
+
+fn npm_global_command(prefix: &Path, command: &str) -> PathBuf {
+    if cfg!(windows) {
+        prefix.join(format!("{command}.cmd"))
+    } else {
+        prefix.join("bin").join(command)
+    }
+}
+
+pub(super) async fn find_global_npm_agent(
+    def: &RuntimeAgentDef,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Option<PathBuf> {
+    let package = def.install.npm_package?;
+    let npm = find_npm(environment)?;
+    let prefix = npm_global_prefix(&npm, environment).await.ok()?;
+    let binary = npm_global_command(&prefix, def.bin);
+    proven_npm_prefix(&binary, package)?;
+    Some(binary)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,6 +458,21 @@ struct CommandPlan {
     args: Vec<String>,
     display: String,
     current_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InstallAction {
+    Command(CommandPlan),
+    Antigravity(AntigravityAsset),
+}
+
+impl InstallAction {
+    fn display(&self) -> &str {
+        match self {
+            Self::Command(command) => &command.display,
+            Self::Antigravity(asset) => asset.url.as_str(),
+        }
+    }
 }
 
 impl CommandPlan {
@@ -411,15 +532,11 @@ fn needs_deepseek_scope_registry(package: &str, extra_args: &[&str]) -> bool {
             .any(|arg| arg.starts_with("@deepseek-ai/"))
 }
 
-/// `node --version` 输出 → (major, minor, patch)。认 `v24.13.0` / `24.13.0`。
-
-/// dsh 官方 `engines.node`：`^22.19.0 || >=24.0.0`（不含 23）。
-
-fn prepend_path_dirs(dirs: &[PathBuf]) {
-    let current = std::env::var("PATH").unwrap_or_default();
+pub(crate) fn node_install_path() -> String {
+    let current = crate::path_env::refreshed_path();
     let sep = if cfg!(windows) { ';' } else { ':' };
     let mut extra = Vec::new();
-    for dir in dirs {
+    for dir in known_node_dirs() {
         if !dir.is_dir() {
             continue;
         }
@@ -430,15 +547,10 @@ fn prepend_path_dirs(dirs: &[PathBuf]) {
             extra.push(value);
         }
     }
-    if extra.is_empty() {
-        return;
-    }
-    if current.is_empty() {
-        std::env::set_var("PATH", extra.join(&sep.to_string()));
-    } else {
+    if !current.is_empty() {
         extra.push(current);
-        std::env::set_var("PATH", extra.join(&sep.to_string()));
     }
+    extra.join(&sep.to_string())
 }
 
 fn path_eq(left: &str, right: &str) -> bool {
@@ -478,11 +590,6 @@ fn known_node_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-pub(crate) fn expose_node_on_path() {
-    crate::path_env::refresh_path_now();
-    prepend_path_dirs(&known_node_dirs());
-}
-
 /// `npm install -g` 仍会读「当前项目」的 `.npmrc`。`tauri dev` 的 cwd 是仓库根，
 /// 仓库 `.npmrc` 写了 `legacy-peer-deps=true`，peer 整包不装。给全局安装一个
 /// 自带 package.json 的空项目，npm 就不会再往上走到仓库。
@@ -502,6 +609,9 @@ fn isolated_npm_cwd() -> PathBuf {
 
 fn configure_install_command(command: &mut tokio::process::Command, plan: &CommandPlan) {
     command.args(&plan.args);
+    if let Some(directory) = &plan.current_dir {
+        command.current_dir(directory);
+    }
     command.env_remove("npm_config_devdir");
     command.env_remove("NPM_CONFIG_DEVDIR");
     if uses_js_package_manager(plan) {
@@ -559,8 +669,8 @@ async fn stream_install_child(
     let mut out_buf = [0u8; 1024];
     let mut err_buf = [0u8; 1024];
 
-    let pump = async {
-        loop {
+    let pump = async move {
+        let status = loop {
             let out = async {
                 match stdout.as_mut() {
                     Some(reader) => Some(reader.read(&mut out_buf).await),
@@ -621,7 +731,9 @@ async fn stream_install_child(
                     }
                 },
             }
-        }
+        }?;
+        child.reap().await?;
+        Ok::<_, std::io::Error>(status)
     };
 
     match tokio::time::timeout(Duration::from_secs(timeout_secs), pump).await {
@@ -631,20 +743,19 @@ async fn stream_install_child(
             false
         }
         Err(_) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
             emit(format!("安装超时（{timeout_secs}s），已放弃"));
             false
         }
     }
 }
 
-fn npm_install_plan(package: &str, extra_args: &[&str], platform: HostPlatform) -> CommandPlan {
-    let program = if platform == HostPlatform::Windows {
-        "npm.cmd"
-    } else {
-        "npm"
-    };
+fn npm_install_plan(
+    npm: &Path,
+    prefix: &Path,
+    package: &str,
+    version: &str,
+    extra_args: &[&str],
+) -> CommandPlan {
     // `--progress=false`：npm 默认进度条用 `\r` 刷同一行。按行读会看起来像卡住，
     // 管道缓冲区填满后安装进程还会死锁。关掉进度条，改走普通日志行。
     let mut args = vec!["install", "-g", "--progress=false", NPMJS_REGISTRY_FLAG];
@@ -652,12 +763,13 @@ fn npm_install_plan(package: &str, extra_args: &[&str], platform: HostPlatform) 
         args.push(DEEPSEEK_SCOPE_REGISTRY_FLAG);
     }
     args.extend_from_slice(extra_args);
-    let package = format!("{package}@latest");
-    args.push(&package);
-    CommandPlan::direct(program, &args)
+    let specifier = format!("{package}@{version}");
+    let prefix = prefix.to_string_lossy();
+    args.extend(["--prefix", &prefix, &specifier]);
+    let mut command = CommandPlan::direct(npm.to_string_lossy(), &args);
+    command.current_dir = Some(isolated_npm_cwd());
+    command
 }
-
-/// 已安装时优先让当前二进制自更新；Kimi/Gemini 没有可用的无交互入口，按安装来源处理。
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -722,9 +834,49 @@ async fn latest_version(http: &reqwest::Client, spec: &AgentInstallSpec) -> Opti
     }
 }
 
-async fn antigravity_latest_version(http: &reqwest::Client) -> Option<String> {
+async fn antigravity_latest_version(
+    http: &reqwest::Client,
+    binary: Option<&Path>,
+) -> Option<String> {
+    // agy's installer reads the release manifest for the target platform. A WSL
+    // launcher can target a different userspace, so use the upstream release there.
+    if !binary.is_some_and(super::wsl::is_wsl_target) {
+        if let Some(url) = antigravity_manifest_url() {
+            if let Some(version) = release_version(http, &url, "version").await {
+                return Some(version);
+            }
+        }
+    }
+    release_version(
+        http,
+        "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest",
+        "tag_name",
+    )
+    .await
+}
+
+fn antigravity_manifest_url() -> Option<String> {
+    let platform = antigravity_manifest_platform()?;
+    Some(format!("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{platform}.json"))
+}
+
+fn antigravity_manifest_platform() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some("darwin_arm64"),
+        ("macos", "x86_64") => Some("darwin_amd64"),
+        ("windows", "aarch64") => Some("windows_arm64"),
+        ("windows", "x86_64") => Some("windows_amd64"),
+        ("linux", "aarch64") if cfg!(target_env = "musl") => Some("linux_arm64_musl"),
+        ("linux", "x86_64") if cfg!(target_env = "musl") => Some("linux_amd64_musl"),
+        ("linux", "aarch64") => Some("linux_arm64"),
+        ("linux", "x86_64") => Some("linux_amd64"),
+        _ => None,
+    }
+}
+
+async fn release_version(http: &reqwest::Client, url: &str, field: &str) -> Option<String> {
     let value: serde_json::Value = http
-        .get("https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest")
+        .get(url)
         .header(reqwest::header::USER_AGENT, "Kivio")
         .timeout(Duration::from_secs(8))
         .send()
@@ -735,23 +887,40 @@ async fn antigravity_latest_version(http: &reqwest::Client) -> Option<String> {
         .json()
         .await
         .ok()?;
-    extract_semver(value.get("tag_name")?.as_str()?)
+    extract_semver(value.get(field)?.as_str()?)
 }
 
 async fn hermes_latest_version(http: &reqwest::Client) -> Option<String> {
-    let value: serde_json::Value = http
+    let result = http
         .get("https://api.github.com/repos/NousResearch/hermes-agent/releases/latest")
         .header(reqwest::header::USER_AGENT, "Kivio")
         .timeout(Duration::from_secs(8))
         .send()
         .await
+        .and_then(reqwest::Response::error_for_status);
+    if let Ok(response) = result {
+        if let Ok(value) = response.json().await {
+            if let Some(version) = hermes_version_from_release(&value) {
+                return Some(version);
+            }
+        }
+    }
+    let response = http
+        .head("https://github.com/NousResearch/hermes-agent/releases/latest")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
         .ok()?
         .error_for_status()
-        .ok()?
-        .json()
-        .await
         .ok()?;
-    hermes_version_from_release(&value)
+    hermes_version_from_redirect(response.url())
+}
+
+fn hermes_version_from_redirect(url: &reqwest::Url) -> Option<String> {
+    let base = "https://github.com/NousResearch/hermes-agent/releases/tag/v";
+    let version = url.as_str().strip_prefix(base)?;
+    let major = version.split('.').next()?.parse::<u32>().ok()?;
+    (!(2000..3000).contains(&major) && is_numeric_core(version)).then(|| version.to_owned())
 }
 
 fn hermes_version_from_release(value: &serde_json::Value) -> Option<String> {
@@ -953,22 +1122,19 @@ pub async fn chat_external_cli_install_info(
         .and_then(crate::external_agents::spawn::cached_cli_version)
         .as_deref()
         .and_then(extract_semver);
-    let latest_version = match spec.latest_version {
-        LatestVersionStrategy::Registry => latest_version(&state.http, spec).await,
-        LatestVersionStrategy::AntigravityRelease => antigravity_latest_version(&state.http).await,
-        LatestVersionStrategy::HermesRelease => hermes_latest_version(&state.http).await,
-    };
+    let environment = std::env::vars_os().collect();
+    let (latest_version, prepared) = maintenance_preview(
+        &state.http(),
+        def,
+        resolved_path.as_deref(),
+        local_version.as_deref(),
+        environment,
+    )
+    .await;
     let update_available = match (&local_version, &latest_version) {
         (Some(local), Some(latest)) => version_is_newer(local, latest),
         _ => false,
     };
-    let prepared = prepare_install(
-        &state.http,
-        def,
-        resolved_path.as_deref(),
-        latest_version.as_deref(),
-    )
-    .await;
     let (plan_id, command, manual_reason, binary_path, source) = match prepared {
         Ok(mut plan) => {
             if preview_revision != super::overrides::launch_revision(def.id)
@@ -982,9 +1148,14 @@ pub async fn chat_external_cli_install_info(
                 plan.identity = identity;
             }
             let id = uuid::Uuid::new_v4().to_string();
-            let display = plan.command.display.clone();
+            let display = plan.action.display().to_string();
             let binary = plan.binary.to_string_lossy().into_owned();
-            let source = format!("npm ({})", plan.prefix.display());
+            let source = match &plan.source {
+                InstallSource::NewNpm { prefix } | InstallSource::Npm { prefix, .. } => {
+                    format!("npm ({})", prefix.display())
+                }
+                InstallSource::Managed(source) => source.label().to_owned(),
+            };
             let mut plans = INSTALL_PLANS.lock().map_err(|_| "安装计划锁不可用")?;
             plans.retain(|_, old| {
                 old.created.elapsed() < Duration::from_secs(600) && old.agent != agent_id
@@ -1031,14 +1202,130 @@ pub async fn chat_external_cli_install_info(
     })
 }
 
+async fn maintenance_preview(
+    http: &reqwest::Client,
+    def: &super::types::RuntimeAgentDef,
+    binary: Option<&Path>,
+    local_version: Option<&str>,
+    environment: BTreeMap<OsString, OsString>,
+) -> (Option<String>, Result<PreparedInstall, String>) {
+    if let Some((binary, source)) = binary.and_then(|binary| {
+        ManagedSource::resolve(def, binary, &environment).map(|source| (binary, source))
+    }) {
+        let offer = match source.offer(http, binary, &environment).await {
+            Ok(offer) => offer,
+            Err(reason) => return (None, Err(reason)),
+        };
+        let prepared = if local_version.is_none_or(|local| version_is_newer(local, &offer.version))
+        {
+            Ok(prepare_install(
+                def,
+                binary.to_owned(),
+                InstallSource::Managed(source),
+                &offer.version,
+                offer.action,
+                environment,
+            ))
+        } else {
+            Err("已是当前更新渠道的最新版本".into())
+        };
+        return (Some(offer.version), prepared);
+    }
+
+    let spec = &def.install;
+    let installed_npm = binary.and_then(|binary| installed_npm_package(def, binary));
+    let latest = match spec.latest_version {
+        LatestVersionStrategy::Registry => match &installed_npm {
+            Some((package, _)) => npm_latest_version(http, package).await,
+            None => latest_version(http, spec).await,
+        },
+        LatestVersionStrategy::AntigravityRelease => antigravity_latest_version(http, binary).await,
+        LatestVersionStrategy::HermesRelease => hermes_latest_version(http).await,
+    };
+    let prepared = if local_version
+        .zip(latest.as_deref())
+        .is_some_and(|(local, latest)| !version_is_newer(local, latest))
+    {
+        Err("已是当前更新渠道的最新版本".into())
+    } else {
+        prepare_npm_install(
+            http,
+            def,
+            binary,
+            installed_npm,
+            latest.as_deref(),
+            environment,
+        )
+        .await
+    };
+    (latest, prepared)
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum InstallProgress<'a> {
+    WaitingForCli,
+    WaitingForWriter,
+    Running,
+    Output { line: &'a str },
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct InstallLogEvent {
-    agent_id: String,
-    plan_id: String,
-    line: Option<String>,
-    done: bool,
-    success: bool,
+struct InstallLogEvent<'a> {
+    agent_id: &'a str,
+    plan_id: &'a str,
+    #[serde(flatten)]
+    progress: InstallProgress<'a>,
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum InstallOutcome {
+    Installed,
+    Cancelled,
+}
+
+use tokio_util::sync::CancellationToken;
+
+struct InstallJob {
+    agent: String,
+    cancel: CancellationToken,
+}
+
+static INSTALL_JOBS: LazyLock<Mutex<HashMap<String, (String, CancellationToken)>>> =
+    LazyLock::new(Default::default);
+
+impl InstallJob {
+    fn start(agent: &str, plan: &str) -> Result<Self, String> {
+        let mut jobs = INSTALL_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.contains_key(agent) {
+            return Err("此 CLI 已有安装或更新任务".into());
+        }
+        let cancel = CancellationToken::new();
+        jobs.insert(agent.into(), (plan.into(), cancel.clone()));
+        Ok(Self {
+            agent: agent.into(),
+            cancel,
+        })
+    }
+}
+
+impl Drop for InstallJob {
+    fn drop(&mut self) {
+        INSTALL_JOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.agent);
+    }
+}
+
+#[tauri::command]
+pub fn chat_external_cli_cancel_install_wait(plan_id: String) {
+    let jobs = INSTALL_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, cancel)) = jobs.values().find(|(plan, _)| plan == &plan_id) {
+        cancel.cancel();
+    }
 }
 
 const INSTALL_TIMEOUT_SECS: u64 = 300;
@@ -1155,73 +1442,134 @@ fn flush_progress_line(acc: &mut Vec<u8>) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-/// 跑 `install_command` 并把 stdout/stderr 按行流到 `external-cli-install` 事件。
-///
-/// ponytail: 不支持中途取消——安装是低频一次性动作，超时（300s）就自己结束。
 #[tauri::command]
 pub async fn chat_external_cli_install(
     app: AppHandle,
+    state: tauri::State<'_, crate::state::AppState>,
     agent_id: String,
     plan_id: String,
-) -> Result<(), String> {
+) -> Result<InstallOutcome, String> {
     let def = get_agent_def(&agent_id).ok_or("未知外部 Agent")?;
+    let job = InstallJob::start(&agent_id, &plan_id)?;
     let plan = consume_plan(&plan_id, &agent_id)?;
-    let mut keys = runtime_resources(Some(def.id), &plan.binary);
-    keys.push(format!("prefix:{}", resource_path(&plan.prefix)));
-    let lease = ResourceLease::acquire(keys, true)?;
-    if !plan.identity.still_current(def, &plan.binary)
-        || (plan.existed
-            && proven_npm_prefix(&plan.binary, &plan.package)
-                .as_ref()
-                .map(|path| resource_path(path))
-                != Some(resource_path(&plan.prefix)))
-    {
-        return Err("CLI 路径、配置或安装来源已改变，请刷新安装计划".into());
-    }
-    let emit = |line: String| {
+    let publish = |progress: InstallProgress<'_>| {
         let _ = app.emit(
             "external-cli-install",
             InstallLogEvent {
-                agent_id: agent_id.clone(),
-                plan_id: plan_id.clone(),
-                line: Some(line),
-                done: false,
-                success: false,
+                agent_id: &agent_id,
+                plan_id: &plan_id,
+                progress,
             },
         );
     };
-    let result = MAINTENANCE_OWNER
-        .scope(lease.clone(), async {
-            let mut command = super::spawn::cli_command(&plan.command.program);
-            command.env_clear().envs(&plan.environment);
-            configure_install_command(&mut command, &plan.command);
-            command.current_dir(
-                plan.command
-                    .current_dir
-                    .as_ref()
-                    .expect("npm project directory"),
-            );
-            pin_official_npm_registry(&mut command);
-            emit(format!("$ {}", plan.command.display));
-            let child = super::spawn::AgentChild::spawn(&mut command)
-                .map_err(|e| format!("启动安装命令失败: {e}"))?;
-            if !stream_install_child(child, &emit, INSTALL_TIMEOUT_SECS).await {
-                return Err("安装或更新失败；原路径仍保留，请按官方文档修复该安装".into());
+    execute_install_plan(
+        &state.http(),
+        state.external_live_sessions(),
+        def,
+        &plan,
+        &job.cancel,
+        &publish,
+    )
+    .await
+}
+
+async fn execute_install_plan(
+    http: &reqwest::Client,
+    sessions: &LiveSessionRegistry,
+    def: &super::types::RuntimeAgentDef,
+    plan: &PreparedInstall,
+    cancel: &CancellationToken,
+    publish: &(impl Fn(InstallProgress<'_>) + Sync),
+) -> Result<InstallOutcome, String> {
+    let mut keys = runtime_resources(Some(def.id), &plan.binary);
+    if let InstallSource::NewNpm { prefix } = &plan.source {
+        if let Some(package) = def.install.npm_package {
+            keys.push(npm_package_resource(prefix, package));
+        }
+    }
+    let writer = match &plan.source {
+        InstallSource::NewNpm { prefix } | InstallSource::Npm { prefix, .. } => {
+            Some(format!("prefix:{}", resource_path(prefix)))
+        }
+        InstallSource::Managed(source) => source.lock_key(),
+    };
+    let Some(lease) = sessions
+        .prepare_maintenance(
+            std::slice::from_ref(&plan.agent),
+            keys,
+            writer,
+            Some((cancel, &|reason| {
+                publish(match reason {
+                    MaintenanceWait::Cli => InstallProgress::WaitingForCli,
+                    MaintenanceWait::Writer => InstallProgress::WaitingForWriter,
+                })
+            })),
+        )
+        .await?
+    else {
+        return Ok(InstallOutcome::Cancelled);
+    };
+    if cancel.is_cancelled() {
+        return Ok(InstallOutcome::Cancelled);
+    }
+    publish(InstallProgress::Running);
+    let emit = &|line: String| publish(InstallProgress::Output { line: &line });
+    MAINTENANCE_OWNER
+        .scope(lease, async {
+            let stale = || "CLI 路径、配置或安装来源已改变，请刷新安装计划".to_string();
+            if !plan.identity.still_current(def, &plan.binary) {
+                return Err(stale());
             }
-            finish_cli_install(def, &plan, &emit).await
+            match &plan.source {
+                InstallSource::Npm { prefix, package } => {
+                    if proven_npm_prefix(&plan.binary, package)
+                        .as_deref()
+                        .map(resource_path)
+                        != Some(resource_path(prefix))
+                    {
+                        return Err(stale());
+                    }
+                }
+                InstallSource::Managed(source) => {
+                    if ManagedSource::resolve(def, &plan.binary, &plan.environment).as_ref()
+                        != Some(source)
+                    {
+                        return Err(stale());
+                    }
+                    let offer = source.offer(http, &plan.binary, &plan.environment).await?;
+                    if offer.version != plan.version
+                        || offer.action != plan.action
+                        || !plan.identity.still_current(def, &plan.binary)
+                    {
+                        return Err(stale());
+                    }
+                }
+                InstallSource::NewNpm { .. } => {}
+            }
+            match &plan.action {
+                InstallAction::Command(command_plan) => {
+                    let mut command = super::spawn::cli_command(&command_plan.program);
+                    let mut environment = plan.environment.clone();
+                    if let InstallSource::Managed(source) = &plan.source {
+                        source.configure_environment(&mut environment);
+                    }
+                    command.env_clear().envs(&environment);
+                    configure_install_command(&mut command, command_plan);
+                    emit(format!("$ {}", command_plan.display));
+                    let child = super::spawn::AgentChild::spawn(&mut command)
+                        .map_err(|e| format!("启动安装命令失败: {e}"))?;
+                    if !stream_install_child(child, emit, INSTALL_TIMEOUT_SECS).await {
+                        return Err("安装或更新失败；原路径仍保留，请按官方文档修复该安装".into());
+                    }
+                }
+                InstallAction::Antigravity(asset) => {
+                    asset.install(http, def, plan, emit).await?;
+                }
+            }
+            finish_cli_install(def, plan, emit).await?;
+            Ok(InstallOutcome::Installed)
         })
-        .await;
-    let _ = app.emit(
-        "external-cli-install",
-        InstallLogEvent {
-            agent_id,
-            plan_id,
-            line: None,
-            done: true,
-            success: result.is_ok(),
-        },
-    );
-    result
+        .await
 }
 
 /// 在系统文件管理器里打开该 CLI 的配置目录。
@@ -1252,6 +1600,96 @@ fn open_path(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn homebrew_updates_the_selected_launcher_and_rejects_a_changed_offer() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let prefix = fixture.path();
+        let bin = prefix.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let binary = bin.join("opencode");
+        for version in ["1.2.3", "1.2.4", "1.2.5"] {
+            let keg_bin = prefix.join(format!("Cellar/opencode/{version}/bin"));
+            std::fs::create_dir_all(&keg_bin).unwrap();
+            let executable = keg_bin.join("opencode");
+            std::fs::write(&executable, format!("#!/bin/sh\necho {version}\n")).unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink("../Cellar/opencode/1.2.3/bin/opencode", &binary).unwrap();
+
+        let brew = bin.join("brew");
+        std::fs::write(
+            &brew,
+            r#"#!/bin/sh
+set -eu
+test "$HOMEBREW_NO_AUTO_UPDATE" = 1
+prefix="${0%/bin/brew}"
+case "$*" in
+    --prefix) echo "$prefix" ;;
+    "info --json=v2 --formula opencode")
+        latest=$(/bin/cat "$prefix/latest")
+        printf '{"formulae":[{"full_name":"fixture/tap/opencode","versions":{"stable":"%s"},"linked_keg":"1.2.3"}]}\n' "$latest" ;;
+    "upgrade --formula fixture/tap/opencode")
+        latest=$(/bin/cat "$prefix/latest")
+        /bin/ln -sf "../Cellar/opencode/$latest/bin/opencode" "$prefix/bin/opencode" ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&brew, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(prefix.join("latest"), "1.2.4").unwrap();
+
+        let http = reqwest::Client::new();
+        let def = get_agent_def("opencode").unwrap();
+        let sessions = LiveSessionRegistry::default();
+        let preview = || {
+            maintenance_preview(
+                &http,
+                def,
+                Some(&binary),
+                Some("1.2.3"),
+                std::env::vars_os().collect(),
+            )
+        };
+        let (latest, plan) = preview().await;
+        assert_eq!(latest.as_deref(), Some("1.2.4"));
+        let plan = plan.unwrap();
+        std::fs::write(prefix.join("latest"), "1.2.5").unwrap();
+        assert!(execute_install_plan(
+            &http,
+            &sessions,
+            def,
+            &plan,
+            &CancellationToken::new(),
+            &|_| {}
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            std::fs::read_link(&binary).unwrap(),
+            Path::new("../Cellar/opencode/1.2.3/bin/opencode")
+        );
+
+        let (_, refreshed) = preview().await;
+        execute_install_plan(
+            &http,
+            &sessions,
+            def,
+            &refreshed.unwrap(),
+            &CancellationToken::new(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_link(&binary).unwrap(),
+            Path::new("../Cellar/opencode/1.2.5/bin/opencode")
+        );
+    }
+
     fn write_version_probe(dir: &Path, windows: &str, unix: &str) -> PathBuf {
         let path = dir.join(if cfg!(windows) { "probe.cmd" } else { "probe" });
         let script = if cfg!(windows) {
@@ -1274,15 +1712,15 @@ mod tests {
         PreparedInstall {
             agent: agent.into(),
             binary: binary.into(),
-            prefix: binary.parent().unwrap().into(),
-            package: "fixture".into(),
+            source: InstallSource::NewNpm {
+                prefix: binary.parent().unwrap().into(),
+            },
             version: version.into(),
             identity: super::super::overrides::LaunchIdentity::capture(def, binary),
-            command: CommandPlan::direct("unused", &[]),
+            action: InstallAction::Command(CommandPlan::direct("unused", &[])),
             target_environment: environment.clone(),
             environment,
             created: Instant::now(),
-            existed: binary.exists(),
         }
     }
     #[cfg(windows)]
@@ -1355,6 +1793,213 @@ mod tests {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn queued_install_waits_for_its_turn_then_its_writer_and_can_cancel() {
+        use super::super::session::live::ResourceLease;
+        let root = tempfile::tempdir().unwrap();
+        let probe = write_version_probe(root.path(), "echo 1.2.3", "echo 1.2.3");
+        let def = RuntimeAgentDef {
+            id: "queue-fixture",
+            ..get_agent_def("codex").unwrap().clone()
+        };
+        let plan = prepare_install(
+            &def,
+            probe.clone(),
+            InstallSource::NewNpm {
+                prefix: root.path().into(),
+            },
+            "1.2.3",
+            InstallAction::Command(CommandPlan::direct(probe.to_string_lossy(), &[])),
+            std::env::vars_os().collect(),
+        );
+        let sessions = LiveSessionRegistry::default();
+        let http = reqwest::Client::new();
+        let phases = Mutex::new(Vec::new());
+        let publish = |event: InstallProgress<'_>| {
+            let phase = match event {
+                InstallProgress::WaitingForCli => "cli",
+                InstallProgress::WaitingForWriter => "writer",
+                InstallProgress::Running => "running",
+                InstallProgress::Output { .. } => return,
+            };
+            phases.lock().unwrap().push(phase);
+        };
+        let turn = ResourceLease::pending(def.id).unwrap();
+        let cancel = CancellationToken::new();
+        let task = execute_install_plan(&http, &sessions, &def, &plan, &cancel, &publish);
+        tokio::pin!(task);
+        assert!(futures::poll!(&mut task).is_pending());
+        assert_eq!(*phases.lock().unwrap(), ["cli"]);
+        let writer = format!("prefix:{}", resource_path(root.path()));
+        let other_cancel = CancellationToken::new();
+        let other_writer = || {
+            sessions.prepare_maintenance(
+                &[],
+                vec![],
+                Some(writer.clone()),
+                Some((&other_cancel, &|_| {})),
+            )
+        };
+        let std::task::Poll::Ready(Ok(Some(other))) = futures::poll!(Box::pin(other_writer()))
+        else {
+            panic!("waiting turn held prefix");
+        };
+        drop(turn);
+        assert!(futures::poll!(&mut task).is_pending());
+        assert_eq!(*phases.lock().unwrap(), ["cli", "writer"]);
+        cancel.cancel();
+        assert_eq!(task.await.unwrap(), InstallOutcome::Cancelled);
+        assert_eq!(*phases.lock().unwrap(), ["cli", "writer"]);
+        let retry = CancellationToken::new();
+        let task = execute_install_plan(&http, &sessions, &def, &plan, &retry, &publish);
+        tokio::pin!(task);
+        assert!(futures::poll!(&mut task).is_pending());
+        let next_turn = ResourceLease::pending(def.id).expect("turn accepted while writer queued");
+        let next_writer = other_writer();
+        tokio::pin!(next_writer);
+        assert!(futures::poll!(&mut next_writer).is_pending());
+        drop(other);
+        assert!(futures::poll!(&mut task).is_pending());
+        assert_eq!(*phases.lock().unwrap(), ["cli", "writer", "writer", "cli"]);
+        let std::task::Poll::Ready(Ok(Some(next_writer))) = futures::poll!(&mut next_writer) else {
+            panic!("install waiting for a new turn held the writer");
+        };
+        retry.cancel();
+        assert_eq!(task.await.unwrap(), InstallOutcome::Cancelled);
+        drop(next_turn);
+        let retry = CancellationToken::new();
+        let task = execute_install_plan(&http, &sessions, &def, &plan, &retry, &publish);
+        tokio::pin!(task);
+        assert!(futures::poll!(&mut task).is_pending());
+        drop(next_writer);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            InstallOutcome::Installed
+        );
+        assert_eq!(
+            *phases.lock().unwrap(),
+            ["cli", "writer", "writer", "cli", "writer", "running"]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "installs official Codex and Grok packages in a temporary npm prefix"]
+    async fn install_grok_during_a_codex_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let prefix = root.path().join("npm");
+        let home = root.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        env.retain(|key, _| {
+            !environment_key_matches(key, std::ffi::OsStr::new("npm_config_prefix"))
+        });
+        env.insert("npm_config_prefix".into(), prefix.as_os_str().into());
+        env.insert("CODEX_HOME".into(), home.as_os_str().into());
+        let http = reqwest::Client::new();
+        let sessions = LiveSessionRegistry::default();
+        let install = |agent| {
+            let env = env.clone();
+            let (http, sessions, prefix) = (&http, &sessions, &prefix);
+            async move {
+                let def = get_agent_def(agent).unwrap();
+                let latest = latest_version(http, &def.install).await.unwrap();
+                let plan = prepare_npm_install(http, def, None, None, Some(&latest), env)
+                    .await
+                    .unwrap();
+                assert!(plan.binary.starts_with(prefix));
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(330),
+                    execute_install_plan(
+                        http,
+                        sessions,
+                        def,
+                        &plan,
+                        &CancellationToken::new(),
+                        &|event| match event {
+                            InstallProgress::Output { line } => println!("{line}"),
+                            InstallProgress::Running => {}
+                            _ => panic!("an unrelated live CLI blocked installation"),
+                        },
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(outcome, InstallOutcome::Installed);
+                plan.binary
+            }
+        };
+        let codex = install("codex").await;
+        let def = get_agent_def("codex").unwrap();
+        assert!(installed_npm_package(def, &codex).is_some());
+        // Hold a real Codex turn at its model request while Grok is installed.
+        let request = CancellationToken::new();
+        let reply = CancellationToken::new();
+        let (started, finish) = (request.clone(), reply.clone());
+        let router = axum::Router::new().route("/v1/responses", axum::routing::post(move || async move {
+            started.cancel();
+            finish.cancelled().await;
+            let item = serde_json::json!({"type":"message","id":"msg_cli","role":"assistant","status":"completed",
+                "content":[{"type":"output_text","text":"INSTALL_TEST_OK"}]});
+            let events = [
+                serde_json::json!({"type":"response.created","response":{"id":"resp_cli","status":"in_progress","output":[]}}),
+                serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_cli","type":"message","role":"assistant","content":[]}}),
+                serde_json::json!({"type":"response.output_text.delta","item_id":"msg_cli","output_index":0,"content_index":0,"delta":"INSTALL_TEST_OK"}),
+                serde_json::json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                serde_json::json!({"type":"response.completed","response":{"id":"resp_cli","model":"gpt-5","status":"completed","output":[item]}}),
+            ];
+            let body: String = events.iter().map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())).collect();
+            ([("content-type", "text/event-stream")], body)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                r#"
+model = "gpt-5"
+model_provider = "fixture"
+[model_providers.fixture]
+name = "Fixture"
+base_url = "http://127.0.0.1:{port}/v1"
+wire_api = "responses"
+"#
+            ),
+        )
+        .unwrap();
+        let mut command = super::super::spawn::agent_probe_command(def, &codex);
+        command
+            .args([
+                "exec",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "Reply with INSTALL_TEST_OK",
+            ])
+            .env("CODEX_HOME", &home)
+            .current_dir(root.path())
+            .stdout(std::process::Stdio::piped());
+        let child = super::super::spawn::AgentChild::spawn(&mut command).unwrap();
+        tokio::time::timeout(Duration::from_secs(45), request.cancelled())
+            .await
+            .unwrap();
+        install("grok").await;
+        reply.cancel();
+        let output = tokio::time::timeout(Duration::from_secs(45), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "INSTALL_TEST_OK"
+        );
+    }
     #[test]
     fn npm_entry_uses_manifest_alias_and_rejects_comment_only_shim() {
         let def = get_agent_def("opencode").unwrap();
@@ -1367,6 +2012,73 @@ mod tests {
             "@echo off\nrem \"%dp0%/node_modules/fixture/bin.js\"\necho wrong",
             "%dp0%/node_modules/fixture/bin.js"
         ));
+    }
+
+    #[test]
+    fn npm_windows_shim_accepts_node_and_native_entrypoints() {
+        let preamble = "@echo off\ngoto start\n:find_dp0\nset dp0=%~dp0\nexit /b\n:start\nsetlocal\ncall :find_dp0\n";
+        let node_target = "%dp0%/node_modules/@openai/codex/bin/codex.js";
+        let node = format!(
+            "{preamble}\nif exist \"%dp0%/node.exe\" (\n  set \"_prog=%dp0%/node.exe\"\n) else (\n  set \"_prog=node\"\n  set pathext=%pathext:;.js;=;%\n)\n\nendlocal & goto #_undefined_# 2>nul || title %comspec% & \"%_prog%\"  \"{node_target}\" %*\n"
+        );
+        let exe_target = "%dp0%/node_modules/@opencode/cli/bin/opencode.exe";
+        let exe = format!("{preamble}\"{exe_target}\"   %*\n");
+        assert!(npm_shim_matches(&node, node_target));
+        assert!(npm_shim_matches(&exe, exe_target));
+        assert!(!npm_shim_matches(&node, exe_target));
+        assert!(!npm_shim_matches(
+            &format!("{exe}echo redirected\n"),
+            exe_target
+        ));
+        assert!(!npm_shim_matches(&exe.replace("   %*", "& %*"), exe_target));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn claude_npm_discovery_finds_verified_shim_outside_path() {
+        let root = tempfile::tempdir().unwrap();
+        let npm_dir = root.path().join("npm-bin");
+        let prefix = root.path().join("global prefix");
+        let package = prefix.join("node_modules/@anthropic-ai/claude-code");
+        std::fs::create_dir_all(&npm_dir).unwrap();
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(
+            npm_dir.join("npm.cmd"),
+            "@echo off\r\necho %KIVIO_FIXTURE_PREFIX%\r\n",
+        )
+        .unwrap();
+        std::fs::write(package.join("bin/claude.exe"), b"fixture").unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","bin":{"claude":"bin/claude.exe"}}"#,
+        )
+        .unwrap();
+        let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        env.retain(|name, _| !environment_key_matches(name, std::ffi::OsStr::new("PATH")));
+        env.insert("PATH".into(), npm_dir.into_os_string());
+        env.insert("KIVIO_FIXTURE_PREFIX".into(), prefix.as_os_str().into());
+        let def = get_agent_def("claude").unwrap();
+        let shim = prefix.join("claude.cmd");
+        std::fs::write(&shim, "@echo off\r\necho unrelated\r\n").unwrap();
+        assert_eq!(find_global_npm_agent(def, &env).await, None);
+        std::fs::write(
+            &shim,
+            "@echo off\r\ngoto start\r\n:find_dp0\r\nset dp0=%~dp0\r\nexit /b\r\n:start\r\nsetlocal\r\ncall :find_dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n",
+        )
+        .unwrap();
+        assert_eq!(find_global_npm_agent(def, &env).await, Some(shim));
+    }
+
+    #[test]
+    fn hermes_redirect_only_accepts_the_repositories_cli_version_tags() {
+        let base = "https://github.com/NousResearch/hermes-agent/releases/tag/";
+        let version = |tag: &str| {
+            hermes_version_from_redirect(&reqwest::Url::parse(&format!("{base}{tag}")).unwrap())
+        };
+        assert_eq!(version("v0.23.4").as_deref(), Some("0.23.4"));
+        assert!(version("v2026.9.14").is_none());
+        assert!(version("v0.23.4+canary.20261125").is_none());
+        assert!(version("v0.23.4-rc.1").is_none());
     }
     #[test]
     fn npm_source_requires_real_manifest_global_layout_and_entry() {
@@ -1401,6 +2113,83 @@ mod tests {
             std::fs::write(local.join("main.js"), b"fixture").unwrap();
             assert!(proven_npm_prefix(&local.join("main.js"), "fixture").is_none());
         }
+    }
+
+    #[test]
+    fn opencode_npm_maintenance_preserves_the_installed_major_channel() {
+        let root = tempfile::tempdir().unwrap();
+        let def = get_agent_def("opencode").unwrap();
+        for package in ["opencode-ai", "@opencode/cli"] {
+            let prefix = root
+                .path()
+                .join(if package == "opencode-ai" { "v1" } else { "v2" });
+            let modules = if cfg!(windows) {
+                "node_modules"
+            } else {
+                "lib/node_modules"
+            };
+            let package_dir = prefix.join(modules).join(package);
+            std::fs::create_dir_all(&package_dir).unwrap();
+            std::fs::write(
+                package_dir.join("package.json"),
+                serde_json::json!({"name":package,"bin":{"opencode":"bin.js"}}).to_string(),
+            )
+            .unwrap();
+            let entry = package_dir.join("bin.js");
+            std::fs::write(&entry, b"fixture").unwrap();
+            let (actual_package, actual_prefix) = installed_npm_package(def, &entry).unwrap();
+            assert_eq!(actual_package, package);
+            assert_eq!(resource_path(&actual_prefix), resource_path(&prefix));
+            let resources = runtime_resources(Some(def.id), &entry);
+            assert!(resources.contains(&npm_package_resource(&prefix, package)));
+            assert!(!resources.contains(&format!("prefix:{}", resource_path(&prefix))));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "downloads the official Windows release into a temporary installation"]
+    async fn antigravity_updates_a_copy_of_the_installed_windows_cli() {
+        let fixture = tempfile::tempdir().unwrap();
+        let original =
+            std::env::var_os("KIVIO_TEST_AGY").expect("set KIVIO_TEST_AGY to an older agy.exe");
+        let binary = fixture.path().join("agy/bin/agy.exe");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::copy(original, &binary).unwrap();
+        let def = get_agent_def("antigravity").unwrap();
+        let mut environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        environment
+            .retain(|key, _| !environment_key_matches(key, std::ffi::OsStr::new("LOCALAPPDATA")));
+        environment.insert("LOCALAPPDATA".into(), fixture.path().as_os_str().into());
+        let installed = verify_cli_version(def, &binary, Duration::from_secs(20))
+            .await
+            .unwrap();
+        let http = reqwest::Client::new();
+        let (latest, plan) =
+            maintenance_preview(&http, def, Some(&binary), Some(&installed), environment).await;
+        let plan = plan.unwrap();
+        let expected = latest.unwrap();
+        assert!(version_is_newer(&installed, &expected));
+        execute_install_plan(
+            &http,
+            &LiveSessionRegistry::default(),
+            def,
+            &plan,
+            &CancellationToken::new(),
+            &|event| {
+                if let InstallProgress::Output { line } = event {
+                    println!("{line}")
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            verify_cli_version(def, &binary, Duration::from_secs(20))
+                .await
+                .unwrap(),
+            expected
+        );
     }
 
     #[cfg(windows)]
@@ -1591,9 +2380,11 @@ endlocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
     #[test]
     fn npm_install_pins_official_registry_and_deepseek_scope() {
         let dsh = npm_install_plan(
+            Path::new("npm.cmd"),
+            Path::new("global"),
             "@deepseek-ai/dsh",
+            "1.2.3",
             &["@deepseek-ai/cordis-plugin-group@latest"],
-            HostPlatform::Windows,
         );
         assert_eq!(dsh.program, "npm.cmd");
         assert!(dsh
@@ -1603,10 +2394,20 @@ endlocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             .args
             .contains(&"--@deepseek-ai:registry=https://registry.npmjs.org/".to_string()));
 
-        let claude = npm_install_plan("@anthropic-ai/claude-code", &[], HostPlatform::Unix);
+        let spec = &get_agent_def("claude").unwrap().install;
+        let claude = npm_install_plan(
+            Path::new("npm"),
+            Path::new("global"),
+            spec.npm_package.unwrap(),
+            "1.2.3",
+            spec.npm_install_args,
+        );
         assert!(claude
             .args
             .contains(&"--registry=https://registry.npmjs.org/".to_string()));
+        assert!(claude
+            .args
+            .contains(&"--allow-scripts=@anthropic-ai/claude-code".to_string()));
         assert!(!claude
             .args
             .iter()

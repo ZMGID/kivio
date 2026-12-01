@@ -32,7 +32,7 @@
   --color-primary: var(--text);
   --color-primary-foreground: var(--theme-surface);
   --color-sidebar: var(--theme-surface-soft);
-  --color-ring: var(--accent);
+  --color-ring: var(--kv-focus-ring);
   --color-accent: var(--accent);
   --color-accent-hover: var(--accent-hover);
   --color-accent-soft: var(--accent-soft);
@@ -116,6 +116,12 @@
 /* 自定义 dark 变体：通过 .dark 类启用深色模式。色值不在这里翻转。 */
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* 聊天优先使用平台界面字体，避免 Windows 的 system-ui 先匹配到 CJK 字体。 */
+:root[data-chat-window] {
+  --chat-font-sans-default: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", sans-serif;
+  --font-sans: var(--chat-font-sans-custom, var(--chat-font-sans-default));
+}
+
 html,
 body {
   height: 100%;
@@ -154,27 +160,31 @@ html.windows body {
 
 /* 启动前兜底。主题运行时会把当前明/暗色板的全部语义 token 写到 html 上，覆盖这里。 */
 :root {
-  --theme-surface: #fdfcfa;
-  --theme-surface-soft: #f9f8f6;
-  --theme-surface-muted: #f4f3f1;
-  --theme-surface-hover: #eeedeb;
-  --theme-surface-active: #e7e6e4;
-  --theme-surface-titlebar: #eae9e7;
-  --theme-surface-border: #e2e1df;
-  --theme-surface-border-strong: #d2d1cf;
-  --text: #1d1d1f;
-  --text-muted: #6b6b73;
-  --text-faint: #9c9ca3;
-  --accent: #2f6ff0;
-  --accent-hover: #2960d8;
-  --accent-soft: #e6efff;
+  --theme-surface: #fdfefe;
+  --theme-surface-soft: #f5f6f7;
+  --theme-surface-muted: #eff1f3;
+  --theme-surface-hover: #ebeef1;
+  --theme-surface-active: #e3e7eb;
+  --theme-surface-titlebar: #f5f6f7;
+  --theme-surface-border: #e2e5e8;
+  --theme-surface-border-strong: #cdd2d8;
+  --text: #202328;
+  --text-muted: #575e69;
+  --text-faint: #626b77;
+  --accent: #2b60ce;
+  --accent-hover: #2353b8;
+  --accent-soft: #e7efff;
   --text-onaccent: #ffffff;
   --danger: #c4341c;
   --danger-soft: #fdecea;
   /* 成功 / 警告不随主题色板变化，只分明暗（值取自原先成对使用的 emerald-600/400、amber-700/400）。 */
   --success: #059669;
   --warning: #b45309;
-  --accent-ring: color-mix(in srgb, var(--accent) 32%, transparent);
+  --accent-ring: color-mix(in srgb, var(--accent) 16%, transparent);
+  /* 全局焦点与输入聚焦令牌：中性墨灰柔环，避免高饱和蓝框打断纸面秩序。 */
+  --kv-focus-ring: color-mix(in srgb, var(--text) 46%, transparent);
+  --kv-focus-border: color-mix(in srgb, var(--text) 42%, var(--theme-surface-border-strong));
+  --kv-focus-halo: color-mix(in srgb, var(--text) 10%, transparent);
   --bg-input: var(--theme-surface);
   --bg-hover: var(--theme-surface-hover);
   --border-input: var(--theme-surface-border-strong);
@@ -192,6 +202,10 @@ html.windows body {
 .dark {
   --success: #34d399;
   --warning: #fbbf24;
+  --accent-ring: color-mix(in srgb, var(--accent) 22%, transparent);
+  --kv-focus-ring: color-mix(in srgb, var(--text) 42%, transparent);
+  --kv-focus-border: color-mix(in srgb, var(--text) 38%, var(--theme-surface-border-strong));
+  --kv-focus-halo: color-mix(in srgb, var(--text) 14%, transparent);
   --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.35), 0 1px 1px rgba(0, 0, 0, 0.3);
 }
 

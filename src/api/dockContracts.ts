@@ -151,6 +151,13 @@ export type PullRequestListStatus = 'ready' | 'not_repo' | 'gh_missing' | 'gh_un
 
 export type PullRequestLabel = { name: string; color: string }
 
+export type LinkedPullRequest = {
+  number: number
+  title: string
+  url: string
+  watching: boolean
+}
+
 export type PullRequestItem = {
   number: number
   title: string
@@ -236,6 +243,17 @@ function pickBoolean(record: RawRecord, camel: string, snake: string, fallback =
 function pickStringArray(record: RawRecord, camel: string, snake: string): string[] {
   const value = pick<unknown>(record, camel, snake, [])
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+}
+
+export function normalizeLinkedPullRequests(raw: unknown): LinkedPullRequest[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap((value: unknown) => {
+    const { number, title, url, watching } = asRecord(value)
+    return typeof number === 'number' && Number.isSafeInteger(number) && number > 0
+      && typeof title === 'string' && typeof url === 'string' && typeof watching === 'boolean'
+      ? [{ number, title, url, watching }]
+      : []
+  })
 }
 
 export function normalizeDockFsEntry(raw: unknown): DockFsEntry {

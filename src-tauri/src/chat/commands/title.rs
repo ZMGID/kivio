@@ -510,6 +510,7 @@ mod tests {
             compress_request_body: false,
             request: Default::default(),
             active_key_index: 0,
+            disabled_key_indices: Vec::new(),
         }
     }
 
@@ -635,6 +636,7 @@ mod tests {
 
     fn test_chat_message(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
+            turn_model: None,
             irc_message: None,
             id: format!("msg_{role}"),
             role: role.to_string(),
@@ -654,6 +656,7 @@ mod tests {
             anchor_usage: None,
             cache_pair_input: None,
             cache_pair_read: None,
+            run_duration_ms: None,
             group_id: None,
             provider_id: None,
             model: None,

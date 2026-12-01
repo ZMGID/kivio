@@ -1,11 +1,13 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { useState } from 'react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { ExternalAgentsSettings } from './ExternalAgentsSettings'
-import { externalCliSettingsApi, onExternalCliInstallLog } from '../api/externalCliSettings'
+import { externalCliSettingsApi, onExternalCliInstallLog, type ExternalCliInstallInfo } from '../api/externalCliSettings'
 import { resetCliInstallJobsForTests } from './cliInstallJobs'
 import { resetCliInstallInfoForTests } from './externalAgents/cliMaintenance'
 import type { Settings as SettingsData } from '../api/tauri'
 import type { ProviderCapabilities } from '../generated/chatProtocol'
+import { makeSettings } from './tabs/testFixtures'
 
 const preparedInstall = vi.hoisted(() => ({
   planId: 'prepared-plan',
@@ -31,6 +33,7 @@ vi.mock('../api/externalCliSettings', () => ({
       configDir: '/home/u/.claude',
     }),
     externalCliInstall: vi.fn(),
+    cancelExternalCliInstallWait: vi.fn().mockResolvedValue(undefined),
     externalCliImportCcSwitch: vi.fn(),
     externalCliScanCcSwitch: vi.fn().mockResolvedValue({ providers: [], skipped: 0 }),
     externalCliFetchRelayModels: vi.fn().mockResolvedValue([]),
@@ -175,9 +178,28 @@ describe('ExternalAgentsSettings', () => {
     expect(screen.getByText('可执行文件')).toBeInTheDocument()
     expect(screen.getByPlaceholderText('/usr/local/bin/claude')).toHaveValue('')
     expect(screen.getByText('环境变量')).toBeInTheDocument()
+    expect(screen.queryByRole('switch', { name: '获取额度' })).not.toBeInTheDocument()
     expect(await screen.findByText('/home/u/.claude')).toBeInTheDocument()
     expect(screen.queryByText('已检测到')).not.toBeInTheDocument()
     expect(mockDetect).toHaveBeenCalled()
+  })
+
+  it('lets Antigravity opt in to quota fetching from CLI management', async () => {
+    mockDetect.mockResolvedValue([
+      { id: 'antigravity', name: 'Antigravity CLI', available: true, models: [], capabilities },
+    ])
+    const { updateChat, rerender } = renderPanel()
+    const toggle = await screen.findByRole('switch', { name: '获取额度' })
+    expect(toggle).toHaveAttribute('aria-checked', 'false')
+    fireEvent.click(toggle)
+    expect(updateChat).toHaveBeenLastCalledWith({ antigravityQuotaEnabled: true })
+
+    const settings = makeSettings()
+    settings.chat = { ...settings.chat, antigravityQuotaEnabled: true }
+    rerender(<ExternalAgentsSettings lang="zh" settings={settings} updateChat={updateChat} />)
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(toggle)
+    expect(updateChat).toHaveBeenLastCalledWith({ antigravityQuotaEnabled: false })
   })
 
   it('flags a CLI that still needs a sign-in', async () => {
@@ -277,6 +299,80 @@ describe('ExternalAgentsSettings', () => {
     expect(screen.queryByText('安装日志')).not.toBeInTheDocument()
   })
 
+  it('offers Claude provider setup after retrying a failed first install', async () => {
+    const agent = { id: 'claude', name: 'Claude Code', capabilities, models: [] }
+    const preview: ExternalCliInstallInfo = {
+      agentId: 'claude', localVersion: null, latestVersion: '1.1.0', updateAvailable: false,
+      command: 'npm install', docsUrl: 'https://code.claude.com/docs/en/setup', configDir: null,
+      ...preparedInstall,
+    }
+    mockDetect.mockResolvedValue([{ ...agent, available: false }])
+    mockInstallInfo.mockResolvedValue({ ...preview, planId: 'retry-plan' }).mockResolvedValueOnce(preview)
+    mockInstall.mockRejectedValueOnce(new Error('download interrupted'))
+    mockInstall.mockImplementationOnce(async () => {
+      mockDetect.mockResolvedValue([{ ...agent, available: true, version: '1.1.0', authStatus: 'auth_required' }])
+      mockInstallInfo.mockResolvedValue({ ...preview, localVersion: '1.1.0', planId: null })
+    })
+    renderPanel()
+
+    fireEvent.click(await screen.findByRole('button', { name: '安装' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('安装失败')
+    expect(screen.getByText('Error: download interrupted')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '添加供应商' })).not.toBeInTheDocument()
+    fireEvent.click(await screen.findByRole('button', { name: '安装' }))
+
+    fireEvent.click(await screen.findByRole('button', { name: '添加供应商' }))
+    const dialog = screen.getByRole('dialog', { name: '添加 Claude Code 供应商' })
+    expect(within(dialog).getByRole('button', { name: '添加并使用' })).toBeInTheDocument()
+    expect(mockInstall).toHaveBeenLastCalledWith('claude', 'retry-plan')
+    expect(mockDetect).toHaveBeenCalledWith(true)
+  })
+
+  it('does not resubmit completed batch updates while refreshing their plans', async () => {
+    const agents = [
+      { id: 'claude', name: 'Claude Code', available: true, capabilities, models: [], version: '1.0.0' },
+      { id: 'codex', name: 'Codex', available: true, capabilities, models: [], version: '1.0.0' },
+    ]
+    mockDetect.mockResolvedValue(agents)
+    const previews = new Map<string, (info: ExternalCliInstallInfo) => void>()
+    const preview = (agentId: string, patch: Partial<ExternalCliInstallInfo> = {}): ExternalCliInstallInfo => ({
+      agentId,
+      localVersion: '1.0.0',
+      latestVersion: '1.1.0',
+      updateAvailable: true,
+      command: 'npm install',
+      docsUrl: 'https://example.com',
+      configDir: null,
+      ...preparedInstall,
+      planId: `initial-${agentId}`,
+      ...patch,
+    })
+    mockInstallInfo.mockImplementation(async agentId => preview(agentId))
+    renderPanel()
+    const updateAll = await screen.findByRole('button', { name: '全部更新' })
+    mockInstallInfo.mockImplementation(agentId => new Promise(resolve => { previews.set(agentId, resolve) }))
+    fireEvent.click(updateAll)
+    await waitFor(() => expect(previews.size).toBe(2))
+    expect(screen.getByRole('status')).toHaveTextContent('安装完成')
+
+    await act(async () => { fireEvent.click(updateAll) })
+    expect(mockInstall.mock.calls).toEqual([['claude', 'initial-claude'], ['codex', 'initial-codex']])
+    expect(screen.getByRole('status')).toHaveTextContent('安装完成')
+
+    mockInstallInfo.mockImplementation(async agentId => preview(agentId, {
+      localVersion: '1.1.0', updateAvailable: false, planId: null,
+    }))
+    await act(async () => {
+      previews.get('claude')?.(preview('claude', { localVersion: '1.1.0', updateAvailable: false, planId: null }))
+      previews.get('codex')?.(preview('codex', { latestVersion: '1.2.0', planId: 'new-codex' }))
+    })
+    expect(screen.getByText('已是最新')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('Codex'))
+    fireEvent.click(await screen.findByRole('button', { name: '更新' }))
+    await waitFor(() => expect(mockInstall).toHaveBeenLastCalledWith('codex', 'new-codex'))
+    expect(mockInstall).toHaveBeenCalledTimes(3)
+  })
+
   it('keeps an in-flight update visible after switching CLIs and coming back', async () => {
     let finishInstall: () => void = () => {}
     mockInstall.mockImplementation(
@@ -285,15 +381,7 @@ describe('ExternalAgentsSettings', () => {
           finishInstall = resolve
         }),
     )
-    let emit:
-      | ((event: {
-          agentId: string
-          planId: string
-          line: string | null
-          done: boolean
-          success: boolean
-        }) => void)
-      | undefined
+    let emit: Parameters<typeof mockOnInstallLog>[0] | undefined
     mockOnInstallLog.mockImplementation(async (handler) => {
       emit = handler
       return () => {}
@@ -306,18 +394,22 @@ describe('ExternalAgentsSettings', () => {
     })
     expect(screen.getByLabelText('执行中…')).toBeInTheDocument()
 
+    emit?.({ agentId: 'claude', planId: 'prepared-plan', kind: 'waitingForCli' })
+    expect(await screen.findByRole('button', { name: '取消等待' })).toBeEnabled()
+    expect(screen.getByRole('status')).toHaveTextContent('等待 Claude Code 当前任务结束')
+
     fireEvent.click(screen.getByText('Codex'))
     await waitFor(() => {
       expect(screen.queryByRole('status')).not.toBeInTheDocument()
     })
-    expect(screen.getByLabelText('执行中…')).toBeInTheDocument()
+    expect(screen.getByLabelText('等待 Claude Code 当前任务结束')).toBeInTheDocument()
 
+    emit?.({ agentId: 'claude', planId: 'prepared-plan', kind: 'running' })
     emit?.({
       agentId: 'claude',
       planId: 'prepared-plan',
       line: '$ npm install -g @anthropic-ai/claude-code@latest',
-      done: false,
-      success: false,
+      kind: 'output',
     })
 
     fireEvent.click(screen.getByText('Claude Code'))
@@ -333,6 +425,37 @@ describe('ExternalAgentsSettings', () => {
       expect(screen.getByRole('status')).toHaveTextContent('安装完成')
     })
     expect(screen.getByRole('status')).not.toHaveTextContent('DeepSeek')
+  })
+
+  it('cancels a queued installation and offers a fresh update without reporting failure', async () => {
+    let emit: Parameters<typeof mockOnInstallLog>[0] | undefined
+    mockOnInstallLog.mockImplementation(async handler => {
+      emit = handler
+      return () => {}
+    })
+    let finish: (value: 'cancelled') => void = () => {}
+    mockInstall.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    vi.mocked(externalCliSettingsApi.cancelExternalCliInstallWait).mockImplementation(async () => {
+      finish('cancelled')
+    })
+    renderPanel()
+    fireEvent.click(await screen.findByRole('button', { name: '更新' }))
+    await waitFor(() => expect(mockInstall).toHaveBeenCalledOnce())
+    const originalPreview = await mockInstallInfo.mock.results[0].value
+    let finishPreview: (info: ExternalCliInstallInfo) => void = () => {}
+    mockInstallInfo.mockImplementationOnce(() => new Promise(resolve => { finishPreview = resolve }))
+    emit?.({ agentId: 'claude', planId: 'prepared-plan', kind: 'waitingForWriter' })
+    fireEvent.click(await screen.findByRole('button', { name: '取消等待' }))
+    expect(externalCliSettingsApi.cancelExternalCliInstallWait).toHaveBeenCalledWith('prepared-plan')
+    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument())
+    const oldUpdate = screen.queryByRole('button', { name: '更新' })
+    if (oldUpdate) fireEvent.click(oldUpdate)
+    expect(mockInstall).toHaveBeenCalledOnce()
+
+    finishPreview({ ...originalPreview, planId: 'retry-plan' })
+    mockInstall.mockResolvedValue()
+    fireEvent.click(await screen.findByRole('button', { name: '更新' }))
+    await waitFor(() => expect(mockInstall).toHaveBeenLastCalledWith('claude', 'retry-plan'))
   })
 
   it('reminds about the DeepSeek key only after a dsh install finishes', async () => {
@@ -604,18 +727,39 @@ describe('ExternalAgentsSettings', () => {
     expect(screen.getByText('可执行文件')).toBeInTheDocument()
   })
 
-  it('toggles a CLI from its list row without moving it', async () => {
-    const { updateChat } = renderPanel({ externalCliAgents: { claude: { disabled: true } } })
+  it('moves a CLI below enabled CLIs when disabled and back when enabled', async () => {
+    mockDetect.mockResolvedValue([
+      { id: 'claude', name: 'Claude Code', available: true, capabilities, models: [] },
+      { id: 'codex', name: 'Codex', available: false, capabilities, models: [] },
+      { id: 'pi', name: 'Pi', available: true, capabilities, models: [] },
+    ])
+    function Panel() {
+      const [settings, setSettings] = useState(() => makeSettings())
+      return (
+        <ExternalAgentsSettings
+          lang="zh"
+          settings={settings}
+          updateChat={(updates) => setSettings((current) => ({ ...current, chat: { ...current.chat, ...updates } }))}
+        />
+      )
+    }
+    render(<Panel />)
 
-    expect(await screen.findByText('已停用')).toBeInTheDocument()
-    const toggle = screen.getByRole('switch', { name: 'Claude Code 启用' })
-    expect(toggle).toHaveAttribute('aria-checked', 'false')
-    // 停用的仍排在没装的前面。
-    const names = [...document.querySelectorAll('.kv-cli-nav-name')].map((node) => node.textContent)
-    expect(names).toEqual(['Claude Code', 'Codex'])
+    const list = within(screen.getByRole('navigation', { name: '本地 CLI 管理' }))
+    const toggle = await list.findByRole('switch', { name: 'Claude Code 启用' })
+    const claude = list.getByRole('button', { name: /^Claude Code/ })
+    const pi = list.getByRole('button', { name: /^Pi\b/ })
+    const codex = list.getByRole('button', { name: /^Codex/ })
+    const rows = () => list.getAllByRole('button', { name: /^(Claude Code|Codex|Pi\b)/ })
+    expect(rows()).toEqual([claude, pi, codex])
 
     fireEvent.click(toggle)
-    expect(updateChat).toHaveBeenCalledWith({ externalCliAgents: { claude: { disabled: false } } })
+    expect(toggle).toHaveAttribute('aria-checked', 'false')
+    expect(rows()).toEqual([pi, claude, codex])
+
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    expect(rows()).toEqual([claude, pi, codex])
   })
 
   it('activating a provider writes currentProvider', async () => {
@@ -642,6 +786,32 @@ describe('ExternalAgentsSettings', () => {
         }),
       }),
     )
+  })
+
+  it.each([
+    { authStatus: 'auth_required', button: '添加并使用', activates: true },
+    { authStatus: 'ok', button: '添加', activates: false },
+  ])('adds the first Claude provider with CLI auth status $authStatus', async ({ authStatus, button, activates }) => {
+    mockDetect.mockResolvedValue([
+      { id: 'claude', name: 'Claude Code', available: true, capabilities, models: [], authStatus },
+    ])
+    const { updateChat } = renderPanel()
+    fireEvent.click(await screen.findByRole('button', { name: '添加供应商' }))
+    const dialog = within(screen.getByRole('dialog', { name: '添加 Claude Code 供应商' }))
+    fireEvent.change(dialog.getByPlaceholderText('例如：我的中转站'), { target: { value: 'First relay' } })
+    fireEvent.change(dialog.getByPlaceholderText('https://example.com/anthropic'), {
+      target: { value: 'https://relay.example/anthropic' },
+    })
+    fireEvent.change(dialog.getByPlaceholderText('sk-…'), { target: { value: 'sk-test' } })
+    fireEvent.click(dialog.getByRole('button', { name: button }))
+
+    expect(updateChat).toHaveBeenCalledTimes(1)
+    const config = updateChat.mock.calls[0][0].externalCliAgents.claude
+    expect(config.providers).toEqual([expect.objectContaining({
+      name: 'First relay',
+      env: expect.arrayContaining([{ key: 'ANTHROPIC_AUTH_TOKEN', value: 'sk-test' }]),
+    })])
+    expect(config.currentProvider).toBe(activates ? config.providers[0].id : undefined)
   })
 
   it('keeps Pi providers independent while allowing one default', async () => {
@@ -954,11 +1124,11 @@ describe('ExternalAgentsSettings', () => {
     fireEvent.click(entry.closest('button')!)
 
     expect(await screen.findByText('Pi Package')).toBeInTheDocument()
-    expect(screen.queryByPlaceholderText('搜索 CLI')).not.toBeInTheDocument()
+    expect(screen.queryByRole('navigation', { name: '本地 CLI 管理' })).not.toBeInTheDocument()
     expect(screen.queryByText('可执行文件')).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: /返回/ }))
-    expect(await screen.findByPlaceholderText('搜索 CLI')).toBeInTheDocument()
+    expect(await screen.findByRole('navigation', { name: '本地 CLI 管理' })).toBeInTheDocument()
     expect(screen.getByText('可执行文件')).toBeInTheDocument()
   })
 
@@ -991,11 +1161,11 @@ describe('ExternalAgentsSettings', () => {
     fireEvent.click(entry.closest('button')!)
 
     expect(await screen.findByText('注册 /skill:name 命令')).toBeInTheDocument()
-    expect(screen.queryByPlaceholderText('搜索 CLI')).not.toBeInTheDocument()
+    expect(screen.queryByRole('navigation', { name: '本地 CLI 管理' })).not.toBeInTheDocument()
     expect(screen.queryByText('可执行文件')).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: /返回/ }))
-    expect(await screen.findByPlaceholderText('搜索 CLI')).toBeInTheDocument()
+    expect(await screen.findByRole('navigation', { name: '本地 CLI 管理' })).toBeInTheDocument()
     expect(screen.getByText('可执行文件')).toBeInTheDocument()
   })
 

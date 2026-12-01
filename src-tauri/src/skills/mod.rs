@@ -8,10 +8,11 @@ pub use discover::{
     legacy_app_data_skills_dir, read_skill_record, user_skills_dir,
 };
 pub use kivio_agent_sdk::skills::{
-    activate_skill, extract_skill_name, format_catalog, parse, slugify, substitute_arguments,
-    SkillTool,
+    activate_skill, extract_skill_name, format_catalog_with_preferences, parse, slugify,
+    substitute_arguments, SkillTool,
 };
 pub use parse::parse_skill_markdown;
+pub(crate) use runtime::for_assistant;
 pub use runtime::{for_run, read_selected, SkillRunContext};
 pub use types::{
     SkillDetail, SkillImportResult, SkillListResult, SkillMeta, SkillOpenFolderResult,

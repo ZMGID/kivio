@@ -4,7 +4,6 @@ use crate::chat::agent_preparation as agent_prepare;
 use crate::chat::model::ModelUsage;
 use crate::chat::model_metadata::context_window_for_model;
 use crate::chat::types::{ContextUsageSegment, Conversation, ConversationContextState};
-use crate::external_agents::detection::detect_single_agent;
 use crate::external_agents::kimi_usage;
 use crate::external_agents::registry::get_agent_def;
 use crate::external_agents::session::claude_init::{
@@ -94,6 +93,11 @@ pub fn context_window_for_external_model(
         return (Some(tokens as usize), false);
     }
 
+    // A fresh discovery session describes today's Grok default, not the model of this turn.
+    if uses_grok_session_default(agent_id, lookup_id) {
+        return (None, true);
+    }
+
     if let Some(models) = detected_models {
         if let Some(found) = models.iter().find(|item| item.id == lookup_id) {
             if let Some(tokens) = found.context_window_tokens {
@@ -169,8 +173,7 @@ pub struct ExternalSessionUsage {
 ///
 /// `total_tokens` 缺失时退回 `input + output`（改动前落盘的旧会话没有 total）。
 ///
-/// **分子口径只有这一个真源**：轮末的权威计算走它。曾经那条实时通道也走它（正是为了不让
-/// 生成过程中的数字与轮末的权威值分叉），那条通道已删 —— 外部 CLI 的占用现在一轮只更新一次。
+/// 用于旧消息的兼容读取；实时显示只采用独立的 context_tokens，不从累计计费推算。
 pub(crate) fn cli_reported_context_tokens(usage: &ModelUsage) -> usize {
     usage
         .context_tokens
@@ -193,7 +196,7 @@ fn usage_has_token_numbers(usage: &ModelUsage) -> bool {
 pub fn collect_external_session_usage(
     conversation: &Conversation,
     agent_id: &str,
-    work_dir: Option<&Path>,
+    wire_session: Option<(&Path, Option<&str>)>,
 ) -> ExternalSessionUsage {
     let mut latest: Option<&ModelUsage> = None;
     let mut latest_index: Option<usize> = None;
@@ -253,28 +256,31 @@ pub fn collect_external_session_usage(
         .context_state
         .compaction_boundaries
         .iter()
-        .filter(|boundary| boundary.token_estimate_after > 0)
         .max_by_key(|boundary| boundary.created_at);
     if let Some(boundary) = newest_boundary {
-        let anchor_index = boundary
+        let anchor = boundary
             .display_after_message_id
             .as_deref()
-            .and_then(|anchor| {
-                conversation
-                    .messages
-                    .iter()
-                    .position(|message| message.id == anchor)
-            });
+            .unwrap_or(&boundary.source_until_message_id);
+        let anchor_index = conversation
+            .messages
+            .iter()
+            .position(|message| message.id == anchor);
         let boundary_is_newer = match (anchor_index, latest_index) {
             (Some(anchor), Some(usage_at)) => anchor >= usage_at,
-            (_, None) => true,
-            (None, Some(_)) => false,
+            (Some(_), None) => true,
+            (None, _) => false,
         };
         if boundary_is_newer {
             return ExternalSessionUsage {
                 input_tokens: boundary.token_estimate_after,
                 output_tokens: 0,
-                token_count_source: TOKEN_COUNT_CLI,
+                // Legacy boundary records encoded a missing post-count as zero.
+                token_count_source: if boundary.token_estimate_after == 0 {
+                    "unknown"
+                } else {
+                    TOKEN_COUNT_CLI
+                },
                 reported_context_window: reported_window,
             };
         }
@@ -293,18 +299,30 @@ pub fn collect_external_session_usage(
         .map(|def| def.usage_fallback)
         .unwrap_or(UsageFallbackStrategy::None);
     if usage_fallback == UsageFallbackStrategy::KimiWireLog {
-        if let Some(usage) = work_dir.and_then(kimi_usage::latest_turn_usage) {
-            return ExternalSessionUsage {
-                // kimi 的 input_tokens 已含 cache（inputOther + CacheRead + CacheCreation），
-                // 加上 output 才与上面 CLI 实报分支的「上下文占用」口径一致。
-                input_tokens: usage
-                    .input_tokens
-                    .saturating_add(usage.output_tokens)
-                    .min(usize::MAX as u64) as usize,
-                output_tokens: usage.output_tokens as usize,
-                token_count_source: TOKEN_COUNT_CLI,
-                reported_context_window: None,
-            };
+        if let Some((cwd, native_id)) = wire_session {
+            // A shared project or default directory can contain many unrelated chats.
+            let dedicated = conversation.project_id.is_none()
+                && cwd.file_name() == Some(std::ffi::OsStr::new(&conversation.id));
+            if native_id.is_some() || dedicated {
+                if let Some(reading) = kimi_usage::latest_measurement(cwd, native_id) {
+                    let tokens = reading.context_tokens();
+                    return ExternalSessionUsage {
+                        input_tokens: tokens.unwrap_or(0) as usize,
+                        output_tokens: match reading {
+                            kimi_usage::WireMeasurement::Request(usage) => {
+                                usage.output_tokens as usize
+                            }
+                            _ => 0,
+                        },
+                        token_count_source: if tokens.is_some() {
+                            TOKEN_COUNT_CLI
+                        } else {
+                            "unknown"
+                        },
+                        reported_context_window: reported_window,
+                    };
+                }
+            }
         }
     }
 
@@ -322,14 +340,193 @@ pub fn collect_external_session_usage(
     }
 }
 
+/// A model change invalidates both sides of the meter. Keep the sequence and timeline
+/// so a delayed snapshot from the previous model cannot become current again.
+pub(crate) fn reset_changed_external_meter(
+    state: &mut ConversationContextState,
+    agent_id: &str,
+    model: &str,
+) -> bool {
+    if state.context_source.as_deref() != Some(CONTEXT_SOURCE_EXTERNAL)
+        || (state.external_agent_id.as_deref() == Some(agent_id)
+            && state.external_model == normalized_external_model(model))
+    {
+        return false;
+    }
+    state.external_agent_id = Some(agent_id.to_owned());
+    state.external_model = normalized_external_model(model);
+    state.lifecycle_id = state.lifecycle_id.saturating_add(1);
+    state.measurement_seq = state.measurement_seq.saturating_add(1);
+    set_external_meter_values(state, None, None);
+    true
+}
+
+/// A rewound native session can have a different context from every retained request.
+pub(crate) fn invalidate_external_history_meter(conversation: &mut Conversation) {
+    let state = &mut conversation.context_state;
+    let agent = conversation.agent_runtime.external_agent_id.as_ref();
+    let model = normalized_external_model(
+        conversation
+            .agent_runtime
+            .external_model
+            .as_deref()
+            .unwrap_or_default(),
+    );
+    let same_model = state.context_source.as_deref() == Some(CONTEXT_SOURCE_EXTERNAL)
+        && state.external_agent_id.as_ref() == agent
+        && state.external_model == model;
+    state.context_source = Some(CONTEXT_SOURCE_EXTERNAL.into());
+    state.external_agent_id = agent.cloned();
+    state.external_model = model;
+    state.measurement_seq = state.measurement_seq.saturating_add(1);
+    state.lifecycle_id = state.lifecycle_id.saturating_add(1);
+    let window = state
+        .context_window_tokens
+        .filter(|_| same_model && !state.context_window_estimated);
+    set_external_meter_values(state, None, window.map(|n| n as u64));
+}
+
+fn set_external_meter_values(
+    state: &mut ConversationContextState,
+    tokens: Option<u64>,
+    window: Option<u64>,
+) {
+    state.estimated_input_tokens = tokens.unwrap_or(0).min(usize::MAX as u64) as usize;
+    state.token_count_source = tokens.map(|_| TOKEN_COUNT_CLI.to_owned());
+    state.context_window_tokens = window.map(|tokens| tokens.min(usize::MAX as u64) as usize);
+    state.context_window_estimated = false;
+    state.usage_ratio = tokens
+        .zip(window)
+        .filter(|(_, window)| *window > 0)
+        .map(|(tokens, window)| tokens as f32 / window as f32);
+    state.status = external_context_status(state.usage_ratio);
+    state.session_input_tokens = tokens.map(|_| state.estimated_input_tokens);
+    state.session_output_tokens = None;
+    state.reported_context_tokens = None;
+    state.cache_hit_rate = None;
+    state.request_measurement = None;
+    state.segments.clear();
+    state.last_measured_at = chrono::Local::now().timestamp();
+}
+
+/// One ordered display measurement, independent of accumulated billing. The run owns
+/// this snapshot until message settlement; the same sequence travels live and to disk.
+pub(crate) fn apply_external_context_event(
+    state: &mut ConversationContextState,
+    agent_id: &str,
+    model: &str,
+    event: &crate::external_agents::types::UnifiedAgentEvent,
+) -> Option<crate::chat::protocol::ChatContextUsagePayload> {
+    use crate::external_agents::types::UnifiedAgentEvent;
+    let (tokens, window, compacted) = match event {
+        UnifiedAgentEvent::Usage { usage }
+            if usage.context_tokens.is_some() || usage.context_window_tokens.is_some() =>
+        {
+            (
+                usage.context_tokens.or_else(|| {
+                    (state.token_count_source.as_deref() == Some(TOKEN_COUNT_CLI))
+                        .then_some(state.estimated_input_tokens as u64)
+                }),
+                usage.context_window_tokens.filter(|window| *window > 0),
+                false,
+            )
+        }
+        UnifiedAgentEvent::CliCompacted { post_tokens, .. } => (*post_tokens, None, true),
+        _ => return None,
+    };
+    // A Grok default prompt may have resolved to another native model since the previous
+    // turn. Its reader supplies the matching capacity when the session knows it.
+    let keep_previous_window = compacted || !uses_grok_session_default(agent_id, model);
+    let window = window.or_else(|| {
+        state
+            .context_window_tokens
+            .filter(|_| keep_previous_window && !state.context_window_estimated)
+            .map(|tokens| tokens as u64)
+    });
+    if !compacted
+        && state.context_source.as_deref() == Some(CONTEXT_SOURCE_EXTERNAL)
+        && state.external_agent_id.as_deref() == Some(agent_id)
+        && state.external_model == normalized_external_model(model)
+        && state.measurement_seq > 0
+        && state.token_count_source.as_deref() == tokens.map(|_| TOKEN_COUNT_CLI)
+        && tokens.unwrap_or(0) == state.estimated_input_tokens as u64
+        && window == state.context_window_tokens.map(|tokens| tokens as u64)
+    {
+        return None;
+    }
+    state.measurement_seq = state.measurement_seq.saturating_add(1);
+    if compacted {
+        state.lifecycle_id = state.lifecycle_id.saturating_add(1);
+    }
+    state.context_source = Some(CONTEXT_SOURCE_EXTERNAL.into());
+    state.external_agent_id = Some(agent_id.into());
+    state.external_model = normalized_external_model(model);
+    set_external_meter_values(state, tokens, window);
+    Some(crate::chat::protocol::ChatContextUsagePayload {
+        used_tokens: tokens.unwrap_or(0),
+        token_count_source: state.token_count_source.clone(),
+        context_window_tokens: window,
+        cache_input_tokens: None,
+        cache_read_tokens: None,
+        measurement_seq: state.measurement_seq,
+        lifecycle_id: state.lifecycle_id,
+        segments: Some(Vec::new()),
+    })
+}
+
 pub fn compute_external_context_state(
     conversation: &Conversation,
     agent_id: &str,
     model: &str,
     detected_models: Option<&[RuntimeModelOption]>,
     compact_usage: Option<&ModelUsage>,
-    work_dir: Option<&Path>,
+    wire_session: Option<(&Path, Option<&str>)>,
 ) -> ConversationContextState {
+    let reading =
+        read_external_measurement(conversation, agent_id, model, compact_usage, wire_session);
+    context_state_from_reading(conversation, agent_id, model, detected_models, reading)
+}
+
+enum ExternalMeasurement {
+    Settled(Box<ConversationContextState>),
+    Legacy(ExternalSessionUsage),
+}
+
+impl ExternalMeasurement {
+    fn needs_model_capacity(&self) -> bool {
+        match self {
+            Self::Settled(state) => {
+                state.token_count_source.as_deref() == Some(TOKEN_COUNT_CLI)
+                    && state.context_window_tokens.is_none()
+            }
+            Self::Legacy(usage) => {
+                usage.token_count_source == TOKEN_COUNT_CLI
+                    && usage
+                        .reported_context_window
+                        .is_none_or(|window| window == 0)
+            }
+        }
+    }
+}
+
+fn read_external_measurement(
+    conversation: &Conversation,
+    agent_id: &str,
+    model: &str,
+    compact_usage: Option<&ModelUsage>,
+    wire_session: Option<(&Path, Option<&str>)>,
+) -> ExternalMeasurement {
+    // New streaming measurements include an explicit unknown after compaction.
+    let stored = &conversation.context_state;
+    if compact_usage.is_none() && stored.context_source.as_deref() == Some(CONTEXT_SOURCE_EXTERNAL)
+    {
+        let mut snapshot = stored.clone();
+        if reset_changed_external_meter(&mut snapshot, agent_id, model)
+            || snapshot.measurement_seq > 0
+        {
+            return ExternalMeasurement::Settled(Box::new(snapshot));
+        }
+    }
     let usage = compact_usage
         .map(|item| ExternalSessionUsage {
             // 与 collect_external_session_usage 同口径（含 cache），否则压缩后那一次刷新
@@ -339,28 +536,47 @@ pub fn compute_external_context_state(
             token_count_source: TOKEN_COUNT_CLI,
             reported_context_window: item.context_window_tokens,
         })
-        .unwrap_or_else(|| collect_external_session_usage(conversation, agent_id, work_dir));
+        .unwrap_or_else(|| collect_external_session_usage(conversation, agent_id, wire_session));
+    ExternalMeasurement::Legacy(usage)
+}
 
+fn context_state_from_reading(
+    conversation: &Conversation,
+    agent_id: &str,
+    model: &str,
+    detected_models: Option<&[RuntimeModelOption]>,
+    reading: ExternalMeasurement,
+) -> ConversationContextState {
+    let usage = match reading {
+        ExternalMeasurement::Settled(mut snapshot) => {
+            if snapshot.context_window_tokens.is_none()
+                && snapshot.token_count_source.as_deref() == Some(TOKEN_COUNT_CLI)
+            {
+                let (window, estimated) =
+                    context_window_for_external_model(agent_id, model, detected_models, None);
+                if let Some(window) = window.filter(|n| *n > 0 && !estimated) {
+                    let used = snapshot.estimated_input_tokens as u64;
+                    set_external_meter_values(&mut snapshot, Some(used), Some(window as u64));
+                }
+            }
+            return *snapshot;
+        }
+        ExternalMeasurement::Legacy(usage) => usage,
+    };
     let (context_window_tokens, context_window_estimated) = context_window_for_external_model(
         agent_id,
         model,
         detected_models,
         usage.reported_context_window,
     );
-    // **CLI 还没报过任何数 ⇒ 什么都不显示**（分子分母全空，前端就地退回「—」）。
-    //
-    // 走到这里的只有首轮（`collect_external_session_usage` 的最后一条兜底：拿会话转录估算
-    // 的那个分支 —— 第二轮起总有上一条 assistant 消息的实报值）。此前那一档显示的是
-    // 「0% · ~19 / 200.0K」：分子是转录估算（不含 CLI 的系统提示 / 工具表 / 读过的文件，
-    // 差一个数量级），分母是静态表编的（`claude-sonnet-5` 表里 200K，而 CLI 实报 1M
-    // ——`[1m]` beta）。两个数都是假的，凑出来的百分比也是假的。
-    //
-    // 首轮答完就有真值了（轮末权威计算 = CLI 实报），空一小会儿比给个错的强。代价：**从不
-    // 上报用量的 CLI** 会一直显示「—」；那也比一个差一个数量级的估算诚实。
+    // Without a measured numerator we can retain a reported capacity, but no ratio.
     if usage.token_count_source != TOKEN_COUNT_CLI {
         return ConversationContextState {
             estimated_input_tokens: 0,
-            context_window_tokens: None,
+            context_window_tokens: usage
+                .reported_context_window
+                .filter(|n| *n > 0)
+                .map(|n| n as usize),
             context_window_estimated: false,
             auto_compact_threshold_tokens: None,
             usage_ratio: None,
@@ -370,9 +586,9 @@ pub fn compute_external_context_state(
             cache_hit_rate: None,
             last_measured_at: chrono::Local::now().timestamp(),
             last_compressed_at: conversation.context_state.last_compressed_at,
-            compressed_message_count: 0,
+            compressed_message_count: conversation.context_state.compressed_message_count,
             compression_count: conversation.context_state.compression_count,
-            summary: None,
+            summary: conversation.context_state.summary.clone(),
             compaction_boundaries: conversation.context_state.compaction_boundaries.clone(),
             clear_boundaries: conversation.context_state.clear_boundaries.clone(),
             warning: conversation.context_state.warning.clone(),
@@ -410,9 +626,9 @@ pub fn compute_external_context_state(
         cache_hit_rate: None,
         last_measured_at: chrono::Local::now().timestamp(),
         last_compressed_at,
-        compressed_message_count: 0,
+        compressed_message_count: conversation.context_state.compressed_message_count,
         compression_count,
-        summary: None,
+        summary: conversation.context_state.summary.clone(),
         compaction_boundaries: conversation.context_state.compaction_boundaries.clone(),
         clear_boundaries: conversation.context_state.clear_boundaries.clone(),
         warning: conversation.context_state.warning.clone(),
@@ -423,6 +639,10 @@ pub fn compute_external_context_state(
         external_agent_id: Some(agent_id.to_string()),
         external_model: normalized_external_model(model),
     }
+}
+
+fn uses_grok_session_default(agent_id: &str, model: &str) -> bool {
+    agent_id == "grok" && matches!(model.trim(), "" | "default")
 }
 
 /// `default` / 空串都当「没指定模型」（不是一个叫 default 的模型）。
@@ -465,51 +685,94 @@ fn external_context_segments(usage: &ExternalSessionUsage) -> Vec<ContextUsageSe
     }]
 }
 
-/// `probe_cwd` = 模型探测用的 cwd；`work_dir` = 会话的**执行** cwd
-/// （`workspace::resolve_effective_cwd`），只用于按 workDir 关联 kimi 的落盘日志。
-/// 两者语义不同（见 spec 第 11b 条），故分开传，不复用同一个参数。
+/// Use the same cached model discovery as the picker for a missing capacity.
 pub async fn compute_external_context_state_with_probe(
+    app: &tauri::AppHandle,
+    state: &crate::state::AppState,
     conversation: &Conversation,
-    probe_models: bool,
+    work_dir: &Path,
+) -> ConversationContextState {
+    let (agent_id, model) = external_runtime(conversation);
+    let native_id = kimi_meter_session(app, conversation, agent_id, None);
+    let reading = read_external_measurement(
+        conversation,
+        agent_id,
+        model,
+        None,
+        Some((work_dir, native_id.as_deref())),
+    );
+    let def = get_agent_def(agent_id)
+        .filter(|_| reading.needs_model_capacity() && !uses_grok_session_default(agent_id, model));
+    let catalog = if let Some(def) = def {
+        super::commands::discover_agent_models(
+            app,
+            state,
+            def,
+            Some(&conversation.id),
+            None,
+            false,
+            false,
+        )
+        .await
+        .ok()
+        .map(|(catalog, _, _)| catalog.models)
+    } else {
+        None
+    };
+    context_state_from_reading(conversation, agent_id, model, catalog.as_deref(), reading)
+}
+
+pub(crate) fn compute_cached_external_context_state(
+    app: &tauri::AppHandle,
+    conversation: &Conversation,
     compact_usage: Option<&ModelUsage>,
-    cached_models: Option<&[RuntimeModelOption]>,
-    probe_cwd: Option<&Path>,
+    models: Option<&[RuntimeModelOption]>,
     work_dir: Option<&Path>,
 ) -> ConversationContextState {
-    let agent_id = conversation
-        .agent_runtime
-        .external_agent_id
-        .as_deref()
-        .filter(|id| !id.trim().is_empty())
-        .unwrap_or("");
-    let model = conversation
-        .agent_runtime
-        .external_model
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("default");
-    let detected_models = if probe_models {
-        if let Some(def) = get_agent_def(agent_id) {
-            let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-            Some(
-                detect_single_agent(def, probe_cwd.unwrap_or(fallback_cwd.as_path()))
-                    .await
-                    .models,
-            )
-        } else {
-            None
-        }
-    } else {
-        cached_models.map(|models| models.to_vec())
-    };
+    let (agent_id, model) = external_runtime(conversation);
+    let native_id = kimi_meter_session(app, conversation, agent_id, compact_usage);
     compute_external_context_state(
         conversation,
         agent_id,
         model,
-        detected_models.as_ref().map(|models| models.as_slice()),
+        models,
         compact_usage,
-        work_dir,
+        work_dir.map(|cwd| (cwd, native_id.as_deref())),
     )
+}
+
+fn kimi_meter_session(
+    app: &tauri::AppHandle,
+    conversation: &Conversation,
+    agent_id: &str,
+    compact_usage: Option<&ModelUsage>,
+) -> Option<String> {
+    (agent_id == "kimi" && !has_settled_context(conversation, compact_usage))
+        .then(|| super::session::bound_native_session_id(app, &conversation.id))
+        .flatten()
+}
+
+fn external_runtime(conversation: &Conversation) -> (&str, &str) {
+    let runtime = &conversation.agent_runtime;
+    (
+        runtime
+            .external_agent_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or(""),
+        runtime
+            .external_model
+            .as_deref()
+            .filter(|model| !model.trim().is_empty())
+            .unwrap_or("default"),
+    )
+}
+
+fn has_settled_context(conversation: &Conversation, compact_usage: Option<&ModelUsage>) -> bool {
+    let stored = &conversation.context_state;
+    compact_usage.is_none()
+        && stored.context_source.as_deref() == Some(CONTEXT_SOURCE_EXTERNAL)
+        && stored.measurement_seq > 0
 }
 
 #[cfg(test)]
@@ -524,6 +787,7 @@ mod tests {
         Conversation {
             builtin_history: None,
             external_history: None,
+            agent_handoffs: Vec::new(),
             external_cwd: None,
             worktree: None,
             runtime_locked: false,
@@ -569,6 +833,7 @@ mod tests {
 
     fn message(id: &str, role: &str, content: &str, usage: Option<ModelUsage>) -> ChatMessage {
         ChatMessage {
+            turn_model: None,
             irc_message: None,
             id: id.to_string(),
             role: role.to_string(),
@@ -588,6 +853,7 @@ mod tests {
             anchor_usage: None,
             cache_pair_input: None,
             cache_pair_read: None,
+            run_duration_ms: None,
             group_id: None,
             provider_id: None,
             model: None,
@@ -775,6 +1041,285 @@ mod tests {
         assert_eq!(state.status, "unknown");
         // 分子仍然照常显示。
         assert_eq!(state.estimated_input_tokens, 5010);
+    }
+
+    #[test]
+    fn claude_compaction_updates_context_before_settlement_without_reviving_old_usage() {
+        for post in [Some(8_000u64), Some(0), None] {
+            let mut parser = crate::external_agents::stream::claude::ClaudeStreamState::default();
+            let mut state = ConversationContextState {
+                context_window_tokens: Some(200_000),
+                ..Default::default()
+            };
+            let mut reports = Vec::new();
+            let mut feed = |value: serde_json::Value| {
+                parser.handle_value(&value, &mut |event| {
+                    if let Some(report) =
+                        apply_external_context_event(&mut state, "claude", "default", &event)
+                    {
+                        reports.push(report);
+                    }
+                });
+            };
+            feed(serde_json::json!({"type":"stream_event","event":{
+                "type":"message_start","message":{"id":"before","usage":{"input_tokens":190000}}
+            }}));
+            feed(
+                serde_json::json!({"type":"system","subtype":"compact_boundary",
+                "compact_metadata":{"trigger":"auto","pre_tokens":190000,"post_tokens":post}}),
+            );
+            feed(serde_json::json!({"type":"assistant","message":{
+                "id":"before","usage":{"input_tokens":190000,"output_tokens":10}
+            }}));
+            feed(serde_json::json!({"type":"stream_event","event":{
+                "type":"message_delta","usage":{"output_tokens":12}
+            }}));
+            // Result still carries accumulated billing; it must not undo the compacted meter.
+            feed(
+                serde_json::json!({"type":"result","usage":{"input_tokens":190000},
+                "modelUsage":{"model":{"contextWindow":200000}}}),
+            );
+            assert_eq!(reports.len(), 2, "result must not republish stale context");
+            assert_eq!(reports[0].used_tokens, 190_000);
+            assert_eq!(reports[1].used_tokens, post.unwrap_or(0));
+            assert_eq!(
+                reports[1].token_count_source.as_deref(),
+                post.map(|_| TOKEN_COUNT_CLI)
+            );
+            assert!(reports[1].measurement_seq > reports[0].measurement_seq);
+            assert_eq!(state.lifecycle_id, 1);
+            assert_eq!(state.context_window_tokens, Some(200_000));
+            assert_eq!(
+                state.token_count_source.as_deref(),
+                post.map(|_| TOKEN_COUNT_CLI)
+            );
+            assert!(apply_external_context_event(
+                &mut state,
+                "claude",
+                "default",
+                &crate::external_agents::types::UnifiedAgentEvent::Usage {
+                    usage: ModelUsage {
+                        total_tokens: Some(999_999),
+                        ..Default::default()
+                    }
+                }
+            )
+            .is_none());
+            let next = apply_external_context_event(
+                &mut state,
+                "claude",
+                "default",
+                &crate::external_agents::types::UnifiedAgentEvent::Usage {
+                    usage: ModelUsage {
+                        context_tokens: Some(9_000),
+                        context_window_tokens: Some(100_000),
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+            assert_eq!(next.used_tokens, 9_000);
+            assert_eq!(state.usage_ratio, Some(0.09));
+        }
+    }
+
+    #[test]
+    fn switching_external_models_waits_for_the_new_models_measurement() {
+        let mut conversation = empty_conversation();
+        conversation.context_state = ConversationContextState {
+            context_source: Some(CONTEXT_SOURCE_EXTERNAL.into()),
+            external_agent_id: Some("codex".into()),
+            external_model: Some("previous".into()),
+            context_window_tokens: Some(200_000),
+            estimated_input_tokens: 190_000,
+            token_count_source: Some(TOKEN_COUNT_CLI.into()),
+            measurement_seq: 7,
+            ..Default::default()
+        };
+        let mut state =
+            compute_external_context_state(&conversation, "codex", "next", None, None, None);
+        assert_eq!(state.measurement_seq, 8);
+        assert_eq!(state.token_count_source, None);
+        assert_eq!(state.context_window_tokens, None);
+        assert!(!reset_changed_external_meter(&mut state, "codex", "next"));
+        let report = apply_external_context_event(
+            &mut state,
+            "codex",
+            "next",
+            &crate::external_agents::types::UnifiedAgentEvent::Usage {
+                usage: ModelUsage {
+                    context_window_tokens: Some(100_000),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(report.token_count_source, None);
+        assert_eq!(report.context_window_tokens, Some(100_000));
+        assert_eq!(report.measurement_seq, 9);
+    }
+
+    #[test]
+    fn legacy_refresh_uses_the_latest_compaction_even_when_its_count_is_missing() {
+        use crate::chat::types::CompactionBoundaryRecord;
+        let mut conversation = empty_conversation();
+        let usage = ModelUsage {
+            context_tokens: Some(190000),
+            context_window_tokens: Some(200000),
+            ..Default::default()
+        };
+        conversation
+            .messages
+            .push(message("a1", "assistant", "", Some(usage.clone())));
+        for (id, tokens) in [("older", 8000), ("latest", 0)] {
+            conversation
+                .context_state
+                .compaction_boundaries
+                .push(CompactionBoundaryRecord {
+                    id: id.into(),
+                    display_after_message_id: Some("a1".into()),
+                    source_until_message_id: String::new(),
+                    token_estimate_before: 190000,
+                    token_estimate_after: tokens,
+                    summary_content: String::new(),
+                    trigger: "auto".into(),
+                    created_at: 42,
+                });
+        }
+        let read =
+            |c: &Conversation| compute_external_context_state(c, "pi", "default", None, None, None);
+        let state = read(&conversation);
+        assert_eq!(state.token_count_source, None);
+        assert_eq!(state.context_window_tokens, Some(200000));
+        assert_eq!(state.usage_ratio, None);
+        conversation.messages.push(message(
+            "a2",
+            "assistant",
+            "",
+            Some(ModelUsage {
+                context_tokens: Some(7000),
+                ..usage
+            }),
+        ));
+        assert_eq!(read(&conversation).estimated_input_tokens, 7000);
+    }
+
+    #[test]
+    fn settled_context_keeps_newer_compaction_measurement_instead_of_old_billing() {
+        for tokens in [Some(8_000), Some(0), None] {
+            let mut conversation = empty_conversation();
+            conversation.messages.push(message(
+                "a1",
+                "assistant",
+                "done",
+                Some(ModelUsage {
+                    total_tokens: Some(190_000),
+                    context_tokens: Some(190_000),
+                    context_window_tokens: Some(200_000),
+                    ..Default::default()
+                }),
+            ));
+            conversation.context_state = ConversationContextState {
+                context_source: Some(CONTEXT_SOURCE_EXTERNAL.into()),
+                external_agent_id: conversation.agent_runtime.external_agent_id.clone(),
+                external_model: conversation.agent_runtime.external_model.clone(),
+                measurement_seq: 5,
+                lifecycle_id: 1,
+                estimated_input_tokens: tokens.unwrap_or(0),
+                token_count_source: tokens.map(|_| TOKEN_COUNT_CLI.into()),
+                context_window_tokens: Some(200_000),
+                ..Default::default()
+            };
+            // Reopening and refreshing must retain the compacted report, including unknown/zero.
+            let restored: Conversation =
+                serde_json::from_value(serde_json::to_value(&conversation).unwrap()).unwrap();
+            let state = compute_external_context_state(
+                &restored,
+                "pi",
+                "anthropic/claude-sonnet-4-5",
+                None,
+                None,
+                None,
+            );
+            assert_eq!(state.estimated_input_tokens, tokens.unwrap_or(0));
+            assert_eq!(
+                state.token_count_source.as_deref(),
+                tokens.map(|_| TOKEN_COUNT_CLI)
+            );
+            assert_eq!(state.context_window_tokens, Some(200_000));
+            assert_eq!(state.measurement_seq, 5);
+            assert_eq!(state.lifecycle_id, 1);
+        }
+    }
+
+    #[test]
+    fn grok_refresh_preserves_session_capacity_and_never_substitutes_a_different_default() {
+        let mut conversation = empty_conversation();
+        conversation.agent_runtime.external_agent_id = Some("grok".into());
+        conversation.agent_runtime.external_model = None;
+        conversation.context_state = ConversationContextState {
+            context_source: Some(CONTEXT_SOURCE_EXTERNAL.into()),
+            external_agent_id: Some("grok".into()),
+            token_count_source: Some(TOKEN_COUNT_CLI.into()),
+            estimated_input_tokens: 25_000,
+            measurement_seq: 7,
+            ..Default::default()
+        };
+        let mut catalog = [RuntimeModelOption {
+            id: "default".into(),
+            label: "Default (new model)".into(),
+            context_window_tokens: Some(500_000),
+            capabilities: None,
+        }];
+        let refresh = |conversation: &Conversation, model: &str, catalog: &[RuntimeModelOption]| {
+            compute_external_context_state(conversation, "grok", model, Some(catalog), None, None)
+        };
+        // A legacy default snapshot has no native model id or capacity.
+        assert_eq!(
+            refresh(&conversation, "default", &catalog).usage_ratio,
+            None
+        );
+        let usage = ModelUsage {
+            context_tokens: Some(25_000),
+            context_window_tokens: Some(100_000),
+            ..Default::default()
+        };
+        apply_external_context_event(
+            &mut conversation.context_state,
+            "grok",
+            "default",
+            &crate::external_agents::types::UnifiedAgentEvent::Usage { usage },
+        );
+        let reopened: Conversation =
+            serde_json::from_value(serde_json::to_value(&conversation).unwrap()).unwrap();
+        assert_eq!(
+            refresh(&reopened, "default", &catalog).usage_ratio,
+            Some(0.25)
+        );
+
+        apply_external_context_event(
+            &mut conversation.context_state,
+            "grok",
+            "default",
+            &crate::external_agents::types::UnifiedAgentEvent::Usage {
+                usage: ModelUsage {
+                    context_tokens: Some(25_000),
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(
+            refresh(&conversation, "default", &catalog).usage_ratio,
+            None
+        );
+
+        catalog[0].id = "pinned".into();
+        conversation.context_state.external_model = Some("pinned".into());
+        conversation.context_state.context_window_tokens = None;
+        assert_eq!(
+            refresh(&conversation, "pinned", &catalog).usage_ratio,
+            Some(0.05)
+        );
     }
 
     #[test]
@@ -1025,7 +1570,11 @@ mod tests {
             .messages
             .push(message("a1", "assistant", "好的", None));
 
-        let usage = collect_external_session_usage(&conversation, "kimi", Some(&work_dir));
+        let usage = collect_external_session_usage(
+            &conversation,
+            "kimi",
+            Some((&work_dir, Some("session-a"))),
+        );
         // wire.jsonl 的 input 已含 cache（565 + 23040），再加 output 228 = 上下文占用。
         assert_eq!(usage.input_tokens, 23_833);
         assert_eq!(usage.output_tokens, 228);
@@ -1037,10 +1586,14 @@ mod tests {
             "kimi-code/k3-256k",
             None,
             None,
-            Some(&work_dir),
+            Some((&work_dir, Some("session-a"))),
         );
         assert_eq!(state.estimated_input_tokens, 23_833);
         assert_eq!(state.context_window_tokens, Some(262_144));
+
+        let unbound =
+            collect_external_session_usage(&conversation, "kimi", Some((&work_dir, None)));
+        assert_eq!(unbound.token_count_source, TOKEN_COUNT_ESTIMATED);
 
         // 不给 work_dir 时退回字符估算（几个字，绝不会是万级）。
         let fallback = collect_external_session_usage(&conversation, "kimi", None);
@@ -1048,7 +1601,11 @@ mod tests {
         assert!(fallback.input_tokens < 100);
 
         // 其它 agent 即便给了同一个 work_dir 也不该走 kimi 日志。
-        let other = collect_external_session_usage(&conversation, "cursor", Some(&work_dir));
+        let other = collect_external_session_usage(
+            &conversation,
+            "cursor",
+            Some((&work_dir, Some("session-a"))),
+        );
         assert_eq!(other.token_count_source, TOKEN_COUNT_ESTIMATED);
 
         match original {
@@ -1221,7 +1778,7 @@ mod tests {
         let usage = collect_external_session_usage(
             &conversation,
             "kimi",
-            Some(Path::new("/nonexistent/workdir")),
+            Some((Path::new("/nonexistent/workdir"), None)),
         );
         assert_eq!(usage.input_tokens, 780);
         assert_eq!(usage.token_count_source, TOKEN_COUNT_CLI);
