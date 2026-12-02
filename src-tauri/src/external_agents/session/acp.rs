@@ -435,6 +435,21 @@ fn reported_model_window(model: &Value) -> Option<u32> {
     u32::try_from(tokens).ok().filter(|tokens| *tokens > 0)
 }
 
+fn flatten_config_select_options(option: &Value) -> Vec<&Value> {
+    let mut out = Vec::new();
+    let Some(options) = option.get("options").and_then(Value::as_array) else {
+        return out;
+    };
+    for entry in options {
+        if entry.get("value").is_some() || entry.get("id").is_some() {
+            out.push(entry);
+        } else if let Some(nested) = entry.get("options").and_then(Value::as_array) {
+            out.extend(nested.iter());
+        }
+    }
+    out
+}
+
 /// A session may send picker names, its selected id, and model metadata in separate frames.
 #[derive(Default)]
 struct AcpModelCatalog {
@@ -447,7 +462,7 @@ impl AcpModelCatalog {
     fn from_initialize(initialize: &Value, resumed: bool) -> Self {
         let mut catalog = Self::default();
         if let Some(models) = initialize.pointer("/_meta/modelState") {
-            catalog.merge_model_state(models);
+            catalog.merge_model_state(models, true, true);
             // Initialize describes the launch default. A loaded conversation may use another model.
             if resumed {
                 catalog.current_model = None;
@@ -457,58 +472,86 @@ impl AcpModelCatalog {
     }
 
     fn merge(&mut self, value: &serde_json::Map<String, Value>) {
+        let mut selector_had_current = false;
+        let mut selector_had_options = false;
         if let Some(options) = value.get("configOptions").and_then(Value::as_array) {
             for selector in options.iter().filter(|option| {
                 option.get("id").and_then(Value::as_str) == Some("model")
                     || option.get("category").and_then(Value::as_str) == Some("model")
             }) {
-                if let Some(id) = selector.get("currentValue").and_then(Value::as_str) {
-                    self.current_model = normalize_opt(Some(id));
+                if let Some(id) = selector
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .and_then(|id| normalize_opt(Some(id)))
+                {
+                    self.current_model = Some(id);
+                    selector_had_current = true;
                 }
-                if let Some(options) = selector.get("options").and_then(Value::as_array) {
-                    for option in options {
-                        let id = option.get("value").or_else(|| option.get("id"));
-                        self.merge_option(id, option, true);
+                for option in flatten_config_select_options(selector) {
+                    let id = option.get("value").or_else(|| option.get("id"));
+                    if self.merge_option(id, option, true, true) {
+                        selector_had_options = true;
                     }
                 }
             }
         }
         if let Some(models) = value.get("models") {
-            self.merge_model_state(models);
+            // `configOptions` is the authoritative model selector when present (e.g. Antigravity
+            // exposes separated base models in `configOptions` alongside legacy effort-suffixed
+            // entries in `models.availableModels`). Only enrich matching entries in that case.
+            self.merge_model_state(models, !selector_had_current, !selector_had_options);
         }
     }
 
-    fn merge_model_state(&mut self, models: &Value) {
-        if let Some(id) = models.get("currentModelId").and_then(Value::as_str) {
-            self.current_model = normalize_opt(Some(id));
+    fn merge_model_state(&mut self, models: &Value, allow_current: bool, allow_insert: bool) {
+        if allow_current {
+            if let Some(id) = models.get("currentModelId").and_then(Value::as_str) {
+                self.current_model = normalize_opt(Some(id));
+            }
         }
-        self.merge_available_models(models);
+        self.merge_available_models_mode(models, allow_insert);
     }
 
     fn merge_available_models(&mut self, models: &Value) {
+        self.merge_available_models_mode(models, true);
+    }
+
+    fn merge_available_models_mode(&mut self, models: &Value, allow_insert: bool) {
         if let Some(available) = models.get("availableModels").and_then(Value::as_array) {
             for model in available {
-                self.merge_option(model.get("modelId"), model, false);
+                self.merge_option(model.get("modelId"), model, false, allow_insert);
             }
         }
     }
 
-    fn merge_option(&mut self, id: Option<&Value>, option: &Value, picker: bool) {
+    fn merge_option(
+        &mut self,
+        id: Option<&Value>,
+        option: &Value,
+        picker: bool,
+        allow_insert: bool,
+    ) -> bool {
         let Some(id) = id
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty() && *id != "default")
         else {
-            return;
+            return false;
         };
-        let index = *self.indices.entry(id.to_owned()).or_insert_with(|| {
-            self.models.push(RuntimeModelOption {
-                id: id.to_owned(),
-                label: id.to_owned(),
-                capabilities: None,
-                context_window_tokens: context_window_from_model_id_params(id),
-            });
-            self.models.len() - 1
-        });
+        let index = match self.indices.get(id).copied() {
+            Some(index) => index,
+            None if allow_insert => {
+                let index = self.models.len();
+                self.models.push(RuntimeModelOption {
+                    id: id.to_owned(),
+                    label: id.to_owned(),
+                    capabilities: None,
+                    context_window_tokens: context_window_from_model_id_params(id),
+                });
+                self.indices.insert(id.to_owned(), index);
+                index
+            }
+            None => return false,
+        };
         let model = &mut self.models[index];
         if let Some(name) = option.get("name").and_then(Value::as_str) {
             if picker || model.label == id {
@@ -518,6 +561,7 @@ impl AcpModelCatalog {
         if let Some(window) = reported_model_window(option) {
             model.context_window_tokens = Some(window);
         }
+        true
     }
 
     fn handshake<'a>(
@@ -561,6 +605,38 @@ impl AcpModelCatalog {
             }
             model
         }));
+        Some(out)
+    }
+
+    /// Keep clean display names (e.g. `"Gemini 4 Neon"`, `"Orchestrator (Neon)"`) and only append
+    /// ` (id)` when multiple distinct model IDs share the same display name.
+    fn into_disambiguated_options(self) -> Option<Vec<RuntimeModelOption>> {
+        if self.models.is_empty() {
+            return None;
+        }
+        let mut default = default_model_option();
+        if let Some(current) = self.current_model.as_deref().and_then(|id| self.model(id)) {
+            default.label = format!("Default ({})", current.label);
+            default.context_window_tokens = current.context_window_tokens;
+        }
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut out = Vec::with_capacity(self.models.len() + 1);
+        out.push(default);
+        for mut model in self.models {
+            let trimmed = model.label.trim();
+            let base = if trimmed.is_empty() {
+                model.id.clone()
+            } else {
+                trimmed.to_string()
+            };
+            if seen_names.contains(&base) && base != model.id {
+                model.label = format!("{base} ({})", model.id);
+            } else {
+                model.label = base.clone();
+            }
+            seen_names.insert(base);
+            out.push(model);
+        }
         Some(out)
     }
 }
@@ -739,12 +815,7 @@ fn extract_acp_reasoning(value: &Value) -> (Vec<RuntimeModelOption>, Option<Stri
         }
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for raw_value in option
-            .get("options")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-        {
+        for raw_value in flatten_config_select_options(raw) {
             let Some(entry) = raw_value.as_object() else {
                 continue;
             };
@@ -1044,6 +1115,357 @@ pub async fn detect_acp_models(
         reasoning_options,
         reasoning_by_model,
     })
+}
+
+fn is_safe_antigravity_session_id(session_id: &str) -> bool {
+    let bytes = session_id.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(idx, &b)| match idx {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+fn cleanup_antigravity_probe_session_in(config_dir: &Path, session_id: &str) {
+    if !is_safe_antigravity_session_id(session_id) {
+        return;
+    }
+    let conversations = config_dir.join("conversations");
+    for suffix in [".db", ".db-wal", ".db-shm", ".db-journal", ".meta"] {
+        let _ = std::fs::remove_file(conversations.join(format!("{session_id}{suffix}")));
+    }
+    let _ = std::fs::remove_dir_all(config_dir.join("brain").join(session_id));
+    let _ = std::fs::remove_file(
+        config_dir
+            .join("annotations")
+            .join(format!("{session_id}.pbtxt")),
+    );
+}
+
+fn cleanup_antigravity_probe_session(
+    def: &crate::external_agents::types::RuntimeAgentDef,
+    session_id: &str,
+) {
+    let Some(rel) = def.install.config_dir else {
+        return;
+    };
+    let Some(base) = directories::BaseDirs::new() else {
+        return;
+    };
+    cleanup_antigravity_probe_session_in(&base.home_dir().join(rel), session_id);
+}
+
+async fn read_rpc_response_for_id<R>(
+    reader: &mut tokio::io::Lines<BufReader<R>>,
+    expected_id: u64,
+    started: std::time::Instant,
+    deadline: Duration,
+    catalog: &mut AcpModelCatalog,
+    reasoning_by_model: &mut HashMap<String, Vec<RuntimeModelOption>>,
+) -> Option<Result<Value, String>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    loop {
+        if started.elapsed() > deadline {
+            return None;
+        }
+        let line = match timeout(Duration::from_millis(200), reader.next_line()).await {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) | Ok(Err(_)) => return None,
+            Err(_) => continue,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: Value = match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if value.get("method").and_then(Value::as_str) == Some("session/update") {
+            if let Some(update) = value.get("params").and_then(|p| p.get("update")) {
+                if let Some(obj) = update.as_object() {
+                    catalog.merge(obj);
+                }
+                extract_acp_reasoning_by_model(update, reasoning_by_model);
+            }
+            continue;
+        }
+        if value.get("id").and_then(Value::as_u64) != Some(expected_id) {
+            continue;
+        }
+        if let Some(err) = rpc_error_message(&value) {
+            return Some(Err(err));
+        }
+        if let Some(result) = value.get("result") {
+            return Some(Ok(result.clone()));
+        }
+    }
+}
+
+async fn probe_antigravity_acp_stream<R, W>(
+    mut reader: tokio::io::Lines<BufReader<R>>,
+    mut stdin: W,
+    protocol_cwd: &Path,
+    deadline: Duration,
+) -> (Option<AcpModelsProbe>, Option<String>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let started = std::time::Instant::now();
+    let mut catalog = AcpModelCatalog::default();
+    let mut reasoning_by_model: HashMap<String, Vec<RuntimeModelOption>> = HashMap::new();
+
+    if write_rpc(
+        &mut stdin,
+        1,
+        "initialize",
+        acp_initialize_params(AcpClientMode::Probe),
+    )
+    .await
+    .is_err()
+    {
+        return (None, None);
+    }
+    let Some(Ok(_init_result)) = read_rpc_response_for_id(
+        &mut reader,
+        1,
+        started,
+        deadline,
+        &mut catalog,
+        &mut reasoning_by_model,
+    )
+    .await
+    else {
+        return (None, None);
+    };
+
+    if write_rpc(
+        &mut stdin,
+        2,
+        "session/new",
+        build_session_new_params(protocol_cwd, &[], None),
+    )
+    .await
+    .is_err()
+    {
+        return (None, None);
+    }
+    let Some(Ok(session_new)) = read_rpc_response_for_id(
+        &mut reader,
+        2,
+        started,
+        deadline,
+        &mut catalog,
+        &mut reasoning_by_model,
+    )
+    .await
+    else {
+        return (None, None);
+    };
+
+    let session_id = session_new
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(obj) = session_new.as_object() {
+        catalog.merge(obj);
+    }
+    extract_acp_reasoning_by_model(&session_new, &mut reasoning_by_model);
+    let (_, fallback_reasoning) = extract_acp_current(&session_new);
+    let (initial_reasoning_options, initial_current_reasoning) = extract_acp_reasoning(&session_new);
+    let current_model = catalog.current_model.clone();
+    let current_reasoning = initial_current_reasoning.or(fallback_reasoning);
+    let mut reasoning_options = initial_reasoning_options.clone();
+
+    // Antigravity reports `thought_level` only for the currently selected model in
+    // `configOptions`. When `configOptions` exposes a model selector, walk each model once so
+    // every model gets its exact effort choices (or an explicit empty list for models without
+    // thinking levels, such as Orchestrator).
+    let (model_config_id, _) = find_config_ids(&session_new);
+    if let (Some(sid), Some(model_cfg)) = (session_id.as_deref(), model_config_id.as_deref()) {
+        if let Some(cur) = current_model.as_deref() {
+            reasoning_by_model.insert(cur.to_string(), initial_reasoning_options);
+        }
+        let other_models: Vec<String> = catalog
+            .models
+            .iter()
+            .map(|m| m.id.clone())
+            .filter(|id| current_model.as_deref() != Some(id.as_str()))
+            .collect();
+        let mut next_id: u64 = 3;
+        for model_id in &other_models {
+            if started.elapsed() > deadline {
+                break;
+            }
+            if write_rpc(
+                &mut stdin,
+                next_id,
+                "session/set_config_option",
+                json!({ "sessionId": sid, "configId": model_cfg, "value": model_id }),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            let reply = read_rpc_response_for_id(
+                &mut reader,
+                next_id,
+                started,
+                deadline,
+                &mut catalog,
+                &mut reasoning_by_model,
+            )
+            .await;
+            next_id += 1;
+            match reply {
+                Some(Ok(selected)) => {
+                    let (opts, _) = extract_acp_reasoning(&selected);
+                    reasoning_by_model.insert(model_id.clone(), opts);
+                }
+                Some(Err(_)) => {}
+                None => break,
+            }
+        }
+        // Restore the session's initial model before closing so the probe does not leave a
+        // side effect if the runtime persists the last selected model.
+        if let Some(cur) = current_model.as_deref() {
+            if !other_models.is_empty() && started.elapsed() <= deadline {
+                let restore_id = next_id;
+                next_id += 1;
+                if write_rpc(
+                    &mut stdin,
+                    restore_id,
+                    "session/set_config_option",
+                    json!({ "sessionId": sid, "configId": model_cfg, "value": cur }),
+                )
+                .await
+                .is_ok()
+                {
+                    let _ = read_rpc_response_for_id(
+                        &mut reader,
+                        restore_id,
+                        started,
+                        deadline,
+                        &mut catalog,
+                        &mut reasoning_by_model,
+                    )
+                    .await;
+                }
+            }
+        }
+        if started.elapsed() <= deadline {
+            let close_id = next_id;
+            if write_rpc(
+                &mut stdin,
+                close_id,
+                "session/close",
+                json!({ "sessionId": sid }),
+            )
+            .await
+            .is_ok()
+            {
+                let close_deadline = (started.elapsed() + Duration::from_millis(500)).min(deadline);
+                let _ = read_rpc_response_for_id(
+                    &mut reader,
+                    close_id,
+                    started,
+                    close_deadline,
+                    &mut catalog,
+                    &mut reasoning_by_model,
+                )
+                .await;
+            }
+        }
+    } else if let Some(sid) = session_id.as_deref() {
+        if started.elapsed() <= deadline
+            && write_rpc(&mut stdin, 3, "session/close", json!({ "sessionId": sid }))
+                .await
+                .is_ok()
+        {
+            let close_deadline = (started.elapsed() + Duration::from_millis(500)).min(deadline);
+            let _ = read_rpc_response_for_id(
+                &mut reader,
+                3,
+                started,
+                close_deadline,
+                &mut catalog,
+                &mut reasoning_by_model,
+            )
+            .await;
+        }
+    }
+
+    if let Some(cur) = current_model.as_deref() {
+        if let Some(opts) = reasoning_by_model.get(cur) {
+            reasoning_options = opts.clone();
+        }
+    }
+    catalog.current_model = current_model.clone();
+
+    let Some(models) = catalog.into_disambiguated_options() else {
+        return (None, session_id);
+    };
+    (
+        Some(AcpModelsProbe {
+            models,
+            current_model,
+            current_reasoning,
+            reasoning_options,
+            reasoning_by_model,
+        }),
+        session_id,
+    )
+}
+
+/// Probe Antigravity models and per-model thinking levels via `agy acp` in a disposable
+/// temporary directory, then close the session and remove the temporary native session files.
+pub async fn detect_antigravity_acp_models(
+    def: &crate::external_agents::types::RuntimeAgentDef,
+    bin: &Path,
+    args: &[&str],
+    timeout_secs: u64,
+) -> Option<AcpModelsProbe> {
+    let probe_dir = tempfile::Builder::new()
+        .prefix("kivio-antigravity-probe-")
+        .tempdir()
+        .ok()?;
+    let mut cmd = crate::external_agents::spawn::agent_probe_command(def, bin);
+    cmd.args(args)
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .current_dir(probe_dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .no_console_window()
+        .kill_on_drop(true);
+    let mut child = crate::external_agents::spawn::AgentChild::spawn(&mut cmd).ok()?;
+
+    let stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let _stderr = crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take());
+    let reader = BufReader::new(stdout).lines();
+    let protocol_cwd = cli_protocol_cwd(bin, probe_dir.path());
+
+    let (probe, session_id) = probe_antigravity_acp_stream(
+        reader,
+        stdin,
+        &protocol_cwd,
+        Duration::from_secs(timeout_secs),
+    )
+    .await;
+
+    let _ = child.start_kill();
+    let _ = timeout(Duration::from_secs(2), child.wait()).await;
+    if let Some(sid) = session_id.as_deref() {
+        cleanup_antigravity_probe_session(def, sid);
+    }
+    probe
 }
 
 fn parse_available_commands(
@@ -2108,6 +2530,10 @@ pub struct AcpSession {
     /// CLIs like Grok 1.0.92 and Antigravity only list concrete effort levels and reject
     /// `value: "default"` with `-32602 Invalid params`.
     reasoning_supports_default: bool,
+    /// Agents whose reasoning is exclusively controlled via ACP `configOptions` (never via CLI
+    /// launch flags, e.g. Antigravity). When the selected model does not advertise a reasoning
+    /// selector (such as Orchestrator), omit the option rather than reconnecting in a loop.
+    reasoning_via_config_only: bool,
     /// Normalized model/reasoning the live session currently reflects, for mid-turn change
     /// detection (N3). `None` = agent default.
     current_model: Option<String>,
@@ -2157,11 +2583,8 @@ fn find_config_ids(result: &Value) -> (Option<String>, Option<String>) {
                     || category == "thought"
                     || category == "thought_level")
             {
-                let choices: Vec<RuntimeModelOption> = option
-                    .get("options")
-                    .and_then(|v| v.as_array())
+                let choices: Vec<RuntimeModelOption> = flatten_config_select_options(raw)
                     .into_iter()
-                    .flatten()
                     .filter_map(|entry| {
                         let value = entry
                             .get("value")
@@ -2287,6 +2710,7 @@ fn reasoning_action(
     config_id: &Option<String>,
     supports_default: bool,
     default_reasoning: &Option<String>,
+    via_config_only: bool,
 ) -> ReasoningAction {
     if current == desired {
         return ReasoningAction::NoChange;
@@ -2310,6 +2734,7 @@ fn reasoning_action(
             },
             _ => ReasoningAction::NoChange,
         },
+        (None, _) if via_config_only => ReasoningAction::NoChange,
         (None, _) => ReasoningAction::Reconnect,
     }
 }
@@ -2670,6 +3095,8 @@ impl AcpSession {
                 };
                 let current_reasoning = if reasoning_config_id.is_some() {
                     current_reasoning
+                } else if antigravity {
+                    None
                 } else {
                     normalize_opt(reasoning)
                 };
@@ -2695,6 +3122,7 @@ impl AcpSession {
                     model_config_id,
                     reasoning_config_id,
                     reasoning_supports_default,
+                    reasoning_via_config_only: antigravity,
                     current_model,
                     current_reasoning,
                     default_reasoning,
@@ -2785,6 +3213,7 @@ impl AcpSession {
             &self.reasoning_config_id,
             self.reasoning_supports_default,
             &self.default_reasoning,
+            self.reasoning_via_config_only,
         ) {
             ReasoningAction::NoChange => {}
             ReasoningAction::SetConfig { config_id, value } => {
@@ -7713,7 +8142,7 @@ mod tests {
         let cur = Some("high".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning".to_string()), false, &None),
+            reasoning_action(&cur, &want, &Some("reasoning".to_string()), false, &None, false),
             ReasoningAction::NoChange
         );
     }
@@ -7729,6 +8158,7 @@ mod tests {
                 &Some("reasoning_effort".to_string()),
                 false,
                 &None,
+                false,
             ),
             ReasoningAction::SetConfig {
                 config_id: "reasoning_effort".to_string(),
@@ -7749,6 +8179,7 @@ mod tests {
                 &Some("reasoning_effort".to_string()),
                 false,
                 &Some("high".to_string()),
+                false,
             ),
             ReasoningAction::NoChange
         );
@@ -7760,6 +8191,7 @@ mod tests {
                 &Some("reasoning_effort".to_string()),
                 false,
                 &Some("high".to_string()),
+                false,
             ),
             ReasoningAction::SetConfig {
                 config_id: "reasoning_effort".to_string(),
@@ -7774,11 +8206,12 @@ mod tests {
                 &Some("reasoning_effort".to_string()),
                 false,
                 &None,
+                false,
             ),
             ReasoningAction::NoChange
         );
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning".to_string()), true, &None),
+            reasoning_action(&cur, &want, &Some("reasoning".to_string()), true, &None, false),
             ReasoningAction::SetConfig {
                 config_id: "reasoning".to_string(),
                 value: "default".to_string(),
@@ -7792,8 +8225,14 @@ mod tests {
         let cur = Some("low".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &None, false, &None),
+            reasoning_action(&cur, &want, &None, false, &None, false),
             ReasoningAction::Reconnect
+        );
+        // Config-only CLI (Antigravity) whose selected model exposes no thought_level selector
+        // must ignore unsupported effort instead of reconnecting in a loop.
+        assert_eq!(
+            reasoning_action(&None, &want, &None, false, &None, true),
+            ReasoningAction::NoChange
         );
     }
 
@@ -8011,6 +8450,451 @@ rl.on('line', (line) => {
             .expect("unsetting reasoning when default is unsupported must not fail");
 
         session.close().await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_acp_probe_separates_models_and_per_model_thought_levels() {
+        let node = which_bin("node").expect("node must be available in test environment");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("mock-antigravity-acp.mjs");
+        let log_path = dir.path().join("rpc-log.jsonl");
+        let script = r#"
+import fs from 'node:fs'
+import readline from 'node:readline'
+
+const logPath = process.env.MOCK_RPC_LOG
+const initialModel = process.env.MOCK_INITIAL_MODEL || 'gemini-4-neon'
+let currentModel = initialModel
+const THOUGHTS = {
+  'gemini-4-neon': {
+    id: 'thought_level',
+    name: 'Thinking Level',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: 'high',
+    options: [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+      { value: 'xhigh', name: 'Extra' },
+    ],
+  },
+  'gemini-4-carbon': {
+    id: 'thought_level',
+    name: 'Thinking Level',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: 'high',
+    options: [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+    ],
+  },
+  'claude-opus-5-5': {
+    id: 'thought_level',
+    name: 'Thinking Level',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: 'medium',
+    options: [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+    ],
+  },
+}
+
+function configOptionsFor(model) {
+  const opts = [
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: model,
+      options: [
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+        { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+      ],
+    },
+  ]
+  if (THOUGHTS[model]) opts.push(THOUGHTS[model])
+  return opts
+}
+
+function send(obj) {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n')
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const req = JSON.parse(line)
+  if (logPath) fs.appendFileSync(logPath, JSON.stringify({ method: req.method, params: req.params }) + '\n')
+  if (req.method === 'initialize') {
+    send({ id: req.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  } else if (req.method === 'session/new') {
+    send({
+      id: req.id,
+      result: {
+        sessionId: '11111111-2222-4333-8444-555555555555',
+        models: {
+          currentModelId: 'gemini-4-neon-high',
+          availableModels: [
+            { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+            { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+            { modelId: 'gemini-4-carbon-low', name: 'Gemini 4 Carbon (Low)' },
+          ],
+        },
+        configOptions: configOptionsFor(currentModel),
+      },
+    })
+  } else if (req.method === 'session/set_config_option') {
+    if (req.params?.configId === 'model') {
+      currentModel = req.params.value
+    }
+    send({ id: req.id, result: { configOptions: configOptionsFor(currentModel) } })
+  } else if (req.method === 'session/close') {
+    send({ id: req.id, result: {} })
+  }
+})
+"#;
+        std::fs::write(&script_path, script).expect("write mock antigravity acp");
+
+        // Case 1: initial model is gemini-4-neon (has thought_level).
+        let mut cmd = tokio::process::Command::new(&node);
+        cmd.arg(&script_path)
+            .env("MOCK_RPC_LOG", &log_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("spawn mock");
+        let (probe, sid) = probe_antigravity_acp_stream(
+            BufReader::new(child.stdout.take().unwrap()).lines(),
+            child.stdin.take().unwrap(),
+            dir.path(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let _ = child.kill().await;
+        let probe = probe.expect("probe result");
+        assert_eq!(sid.as_deref(), Some("11111111-2222-4333-8444-555555555555"));
+        assert_eq!(probe.current_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(probe.current_reasoning.as_deref(), Some("high"));
+
+        let ids: Vec<&str> = probe.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "default",
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-pro-orchestrator-neon",
+                "claude-opus-5-5",
+            ]
+        );
+        let labels: Vec<&str> = probe.models.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Default (Gemini 4 Neon)",
+                "Gemini 4 Neon",
+                "Gemini 4 Carbon",
+                "Orchestrator (Neon)",
+                "Claude Opus 5.5",
+            ]
+        );
+        let effort_ids = |model: &str| -> Vec<&str> {
+            probe.reasoning_by_model[model]
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect()
+        };
+        assert_eq!(
+            effort_ids("gemini-4-neon"),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            probe.reasoning_by_model["gemini-4-neon"][3].label,
+            "Extra"
+        );
+        assert_eq!(effort_ids("gemini-4-carbon"), vec!["low", "medium", "high"]);
+        assert!(effort_ids("gemini-pro-orchestrator-neon").is_empty());
+        assert_eq!(effort_ids("claude-opus-5-5"), vec!["low", "medium", "high"]);
+
+        let log = std::fs::read_to_string(&log_path).expect("rpc log");
+        assert!(log.contains("\"method\":\"session/close\""));
+
+        // Case 2: initial model is Orchestrator (no thought_level) — must still probe other models.
+        let mut cmd2 = tokio::process::Command::new(&node);
+        cmd2.arg(&script_path)
+            .env("MOCK_INITIAL_MODEL", "gemini-pro-orchestrator-neon")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child2 = cmd2.spawn().expect("spawn mock 2");
+        let (probe2, _) = probe_antigravity_acp_stream(
+            BufReader::new(child2.stdout.take().unwrap()).lines(),
+            child2.stdin.take().unwrap(),
+            dir.path(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let _ = child2.kill().await;
+        let probe2 = probe2.expect("probe 2 result");
+        assert_eq!(
+            probe2.current_model.as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        assert!(probe2.current_reasoning.is_none());
+        assert!(probe2.reasoning_options.is_empty());
+        assert!(probe2.reasoning_by_model["gemini-pro-orchestrator-neon"].is_empty());
+        assert_eq!(
+            probe2.reasoning_by_model["gemini-4-neon"]
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_acp_session_switches_to_no_effort_model_without_reconnect() {
+        let node = which_bin("node").expect("node must be available in test environment");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("mock-antigravity-live.mjs");
+        let script = r#"
+import readline from 'node:readline'
+
+let currentModel = 'gemini-4-neon'
+let currentThought = 'high'
+
+function configOptionsFor(model) {
+  const opts = [
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: model,
+      options: [
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+      ],
+    },
+  ]
+  if (model === 'gemini-4-neon') {
+    opts.push({
+      id: 'thought_level',
+      name: 'Thinking Level',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: currentThought,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Extra' },
+      ],
+    })
+  } else if (model === 'gemini-4-carbon') {
+    opts.push({
+      id: 'thought_level',
+      name: 'Thinking Level',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: currentThought === 'xhigh' ? 'high' : currentThought,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    })
+  }
+  return opts
+}
+
+function send(obj) {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n')
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const req = JSON.parse(line)
+  if (req.method === 'initialize') {
+    send({ id: req.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  } else if (req.method === 'session/new') {
+    send({ id: req.id, result: { sessionId: 'agy-live-1', configOptions: configOptionsFor(currentModel) } })
+  } else if (req.method === 'session/set_config_option') {
+    if (req.params?.configId === 'model') {
+      currentModel = req.params.value
+      currentThought = 'high'
+    } else if (req.params?.configId === 'thought_level') {
+      currentThought = req.params.value
+    }
+    send({ id: req.id, result: { configOptions: configOptionsFor(currentModel) } })
+  } else if (req.method === 'session/prompt') {
+    const label = currentModel === 'gemini-pro-orchestrator-neon'
+      ? `${currentModel}:none`
+      : `${currentModel}:${currentThought}`
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: 'agy-live-1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: label } },
+      },
+    })
+    send({ id: req.id, result: { stopReason: 'end_turn' } })
+  } else if (req.id !== undefined) {
+    send({ id: req.id, result: {} })
+  }
+})
+"#;
+        std::fs::write(&script_path, script).expect("write live mock");
+        let args = vec![script_path.to_string_lossy().into_owned()];
+        let mut session = AcpSession::connect(
+            "antigravity",
+            &node,
+            &args,
+            dir.path(),
+            Some("gemini-4-neon"),
+            Some("xhigh"),
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("connect mock antigravity ACP");
+
+        let (_tx, mut control) = mpsc::channel(4);
+        let mut approvals = None;
+
+        async fn run(
+            session: &mut AcpSession,
+            control: &mut mpsc::Receiver<SessionCommand>,
+            approvals: &mut Option<ApprovalBridge>,
+            model: &str,
+            effort: Option<&str>,
+        ) -> String {
+            let (etx, mut erx) = mpsc::channel(16);
+            session
+                .run_turn(
+                    "hi",
+                    Some(model),
+                    effort,
+                    &[],
+                    &[],
+                    &etx,
+                    control,
+                    approvals,
+                    None,
+                    &TurnDelivery::default(),
+                )
+                .await
+                .expect("turn must succeed");
+            drop(etx);
+            let mut text = String::new();
+            while let Some(ev) = erx.recv().await {
+                if let UnifiedAgentEvent::TextDelta { delta } = ev {
+                    text.push_str(&delta);
+                }
+            }
+            text
+        }
+
+        assert_eq!(
+            run(&mut session, &mut control, &mut approvals, "gemini-4-neon", Some("xhigh")).await,
+            "gemini-4-neon:xhigh"
+        );
+        assert_eq!(
+            run(&mut session, &mut control, &mut approvals, "gemini-4-carbon", Some("medium")).await,
+            "gemini-4-carbon:medium"
+        );
+        // Switching to Orchestrator (no thought_level selector) even with a stale effort must not
+        // return NEEDS_RECONNECT or fail the turn.
+        assert_eq!(
+            run(
+                &mut session,
+                &mut control,
+                &mut approvals,
+                "gemini-pro-orchestrator-neon",
+                Some("high")
+            )
+            .await,
+            "gemini-pro-orchestrator-neon:none"
+        );
+        session.close().await;
+    }
+
+    #[test]
+    fn acp_model_catalog_flattens_groups_and_disambiguates_duplicate_names() {
+        let mut catalog = AcpModelCatalog::default();
+        let payload = json!({
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    {
+                        "groupId": "gemini",
+                        "name": "Gemini",
+                        "options": [
+                            { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                            { "value": "gemini-4-neon-preview", "name": "Gemini 4 Neon" },
+                        ]
+                    },
+                    { "value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                ]
+            }],
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" }
+                ]
+            }
+        });
+        catalog.merge(payload.as_object().unwrap());
+        assert_eq!(catalog.current_model.as_deref(), Some("gemini-4-neon"));
+        let opts = catalog.into_disambiguated_options().unwrap();
+        assert_eq!(opts.len(), 4);
+        assert_eq!(opts[0].label, "Default (Gemini 4 Neon)");
+        assert_eq!(opts[1].label, "Gemini 4 Neon");
+        assert_eq!(opts[2].label, "Gemini 4 Neon (gemini-4-neon-preview)");
+        assert_eq!(opts[3].label, "Orchestrator (Neon)");
+    }
+
+    #[test]
+    fn cleanup_antigravity_probe_session_removes_only_valid_uuid_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        let conv = dir.path().join("conversations");
+        let brain = dir.path().join("brain").join(uuid);
+        let ann = dir.path().join("annotations");
+        std::fs::create_dir_all(&conv).unwrap();
+        std::fs::create_dir_all(&brain).unwrap();
+        std::fs::create_dir_all(&ann).unwrap();
+        let db = conv.join(format!("{uuid}.db"));
+        let keep = conv.join("other.db");
+        let pb = ann.join(format!("{uuid}.pbtxt"));
+        std::fs::write(&db, b"db").unwrap();
+        std::fs::write(&keep, b"keep").unwrap();
+        std::fs::write(&pb, b"pb").unwrap();
+
+        cleanup_antigravity_probe_session_in(dir.path(), "../escape");
+        assert!(db.exists());
+
+        cleanup_antigravity_probe_session_in(dir.path(), uuid);
+        assert!(!db.exists());
+        assert!(!brain.exists());
+        assert!(!pb.exists());
+        assert!(keep.exists());
     }
 
     #[test]

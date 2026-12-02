@@ -99,8 +99,8 @@ pub const ANTIGRAVITY_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     // Fetches the remote catalog; the desktop's first probe can exceed 30s.
     list_models_timeout_secs: Some(60),
     models_from_stderr: false,
-    model_probe: None,
-    model_probe_args: None,
+    model_probe: Some(super::super::types::ModelProbeStrategy::AntigravityAcp),
+    model_probe_args: Some(&["acp"]),
     current_config: super::super::types::CurrentConfigStrategy::None,
     provider_profile: super::super::types::ProviderProfileStrategy::Environment,
     native_providers: super::super::types::NativeProviderStrategy::None,

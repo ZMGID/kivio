@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::external_agents::providers::dsh::{DEFAULT_MODEL as DSH_DEFAULT_MODEL, OFFICIAL_MODELS};
-use crate::external_agents::session::acp::detect_acp_models;
+use crate::external_agents::session::acp::{detect_acp_models, detect_antigravity_acp_models};
 use crate::external_agents::session::claude_init::detect_claude_models;
 use crate::external_agents::session::codex_app_server::{
     codex_static_fallback_probe, detect_codex_models, merge_codex_model_catalog,
@@ -1241,6 +1241,28 @@ async fn probe_models(
         ));
     }
 
+    if matches!(def.model_probe, Some(ModelProbeStrategy::AntigravityAcp)) {
+        let args: Vec<&str> = def
+            .model_probe_args
+            .ok_or_else(|| "缺少 ACP 模型探测参数".to_string())?
+            .iter()
+            .copied()
+            .collect();
+        let timeout_secs = def.list_models_timeout_secs.unwrap_or(60);
+        return detect_antigravity_acp_models(def, bin, &args, timeout_secs)
+            .await
+            .map(|probe| {
+                probe_ok(
+                    probe.models,
+                    probe.current_model,
+                    probe.current_reasoning,
+                    probe.reasoning_options,
+                    probe.reasoning_by_model,
+                )
+            })
+            .ok_or_else(|| "ACP 模型探测未返回模型（可能未登录或握手失败）".to_string());
+    }
+
     if matches!(
         def.model_probe,
         Some(ModelProbeStrategy::Acp | ModelProbeStrategy::OpenCodeThenAcp)
@@ -1798,6 +1820,31 @@ mod tests {
         assert_eq!(models[1].id, "my-model");
         assert_eq!(models[1].label, "My Model");
         assert!(parse_models_list("Authentication required").is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live agy CLI on PATH"]
+    async fn live_antigravity_models_separate_base_models_and_efforts() {
+        use crate::external_agents::registry::get_agent_def;
+        let def = get_agent_def("antigravity").expect("antigravity def");
+        let result = detect_agent_models(def, &std::env::temp_dir()).await;
+        assert_eq!(result.source, ModelSource::Probed, "probe error: {:?}", result.probe_error);
+        for m in &result.models {
+            let efforts: Vec<&str> = result
+                .reasoning_by_model
+                .get(&m.id)
+                .map(|opts| opts.iter().map(|o| o.id.as_str()).collect())
+                .unwrap_or_default();
+            eprintln!("  {} -> {} (efforts: {:?})", m.id, m.label, efforts);
+        }
+        assert!(
+            result.models.iter().any(|m| m.id != "default"),
+            "expected probed Antigravity models"
+        );
+        assert!(
+            !result.reasoning_by_model.is_empty(),
+            "expected per-model thinking levels"
+        );
     }
 
     #[tokio::test]

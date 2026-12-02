@@ -113,6 +113,81 @@ describe('AgentModelPicker · external CLI models and effort', () => {
     expect(screen.queryByRole('menuitemradio')).not.toBeInTheDocument()
   })
 
+  it('Antigravity separates base models from per-model effort levels and migrates legacy suffixed selections', async () => {
+    const onExternalModelChange = vi.fn()
+    const antigravityCatalog: ExternalAgentModels = {
+      models: [
+        { id: 'gemini-4-neon', label: 'Gemini 4 Neon' },
+        { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
+        { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
+      ],
+      source: 'probed',
+      currentModel: 'gemini-4-neon',
+      currentReasoning: 'high',
+      reasoningOptions: [
+        { id: 'low', label: 'Low' },
+        { id: 'medium', label: 'Medium' },
+        { id: 'high', label: 'High' },
+        { id: 'xhigh', label: 'Extra' },
+      ],
+      reasoningByModel: {
+        'gemini-4-neon': [
+          { id: 'low', label: 'Low' },
+          { id: 'medium', label: 'Medium' },
+          { id: 'high', label: 'High' },
+          { id: 'xhigh', label: 'Extra' },
+        ],
+        'gemini-4-carbon': [
+          { id: 'low', label: 'Low' },
+          { id: 'medium', label: 'Medium' },
+          { id: 'high', label: 'High' },
+        ],
+        'gemini-pro-orchestrator-neon': [],
+      },
+    }
+    detectModels.mockResolvedValue(antigravityCatalog)
+    const legacyRuntime: AgentRuntimeConfig = {
+      kind: 'external',
+      externalAgentId: 'antigravity',
+      externalModel: 'gemini-4-neon-high',
+      externalReasoning: null,
+    }
+    const view = renderPicker({ agentRuntime: legacyRuntime, onExternalModelChange })
+    await waitFor(() => {
+      expect(trigger()).toHaveTextContent('Gemini 4 Neon')
+      expect(trigger()).toHaveTextContent('High')
+    })
+    expect(onExternalModelChange).not.toHaveBeenCalled()
+
+    openPicker()
+    // Adjusting effort on a legacy suffixed selection migrates to base model + effort.
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Extra' }))
+    expect(onExternalModelChange).toHaveBeenLastCalledWith('gemini-4-neon', 'xhigh')
+
+    // Switching from xhigh to Gemini 4 Carbon (max High) clamps to high.
+    view.rerenderWith({
+      agentRuntime: { ...legacyRuntime, externalModel: 'gemini-4-neon', externalReasoning: 'xhigh' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Gemini 4 Carbon' }))
+    expect(onExternalModelChange).toHaveBeenLastCalledWith('gemini-4-carbon', 'high')
+
+    // Switching to Orchestrator clears effort and hides the slider.
+    view.rerenderWith({
+      agentRuntime: { ...legacyRuntime, externalModel: 'gemini-4-carbon', externalReasoning: 'high' },
+    })
+    openPicker()
+    expect(screen.queryByRole('menuitemradio', { name: 'Extra' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Orchestrator (Neon)' }))
+    expect(onExternalModelChange).toHaveBeenLastCalledWith('gemini-pro-orchestrator-neon', null)
+    view.rerenderWith({
+      agentRuntime: { ...legacyRuntime, externalModel: 'gemini-pro-orchestrator-neon', externalReasoning: null },
+    })
+    expect(trigger()).toHaveTextContent('Orchestrator (Neon)')
+    expect(trigger().querySelector('.chat-thinking-level-label')).toBeNull()
+    openPicker()
+    expect(screen.queryByRole('menuitemradio')).not.toBeInTheDocument()
+  })
+
   it('换到还在探测的 CLI：弹层定高、底栏先占位，探测提示稍等才出现，不一闪而过', async () => {
     detectModels.mockImplementation(() => new Promise(() => {}))
     renderPicker({ agentRuntime: runtime })

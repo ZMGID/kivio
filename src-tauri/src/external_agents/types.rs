@@ -32,6 +32,7 @@ pub enum PromptInputFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelProbeStrategy {
     Acp,
+    AntigravityAcp,
     OpenCodeThenAcp,
     ClaudeInit,
     CodexAppServer,
