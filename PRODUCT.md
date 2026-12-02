@@ -56,7 +56,7 @@ web
 - `README.md`、`README.en.md`：产品介绍、功能、系统要求、安装与使用说明。
 - `CONTEXT.md`：领域术语及会话、项目、定时任务与自动化的语义。
 - `docs/screenshots/chat-client.png`、`docs/screenshots/settings.png`、`docs/screenshots/screenshot-translation.png`、`docs/screenshots/lens-formula-extraction.gif`：现有产品展示素材；不假定这些素材与当前界面逐像素一致。
-- `docs/releases/v3.1.1.md`：已有版本记录。
+- `docs/releases/`（当前至 `v4.0.5`）：已有版本记录。
 - `LICENSE`：现有 GPL-3.0-or-later 许可依据。
 - 本次未确认客户评价、量化效率提升、竞争排名或性能基准；后续设计不得将其编造成证明材料。
 

@@ -350,6 +350,7 @@
       <h2 id="chat-context">上下文管理</h2>
       <p>点击上下文指示器可查看最近请求的 Token 用量和各类内容的估算占比，也可以手动压缩。自动与手动压缩共用压缩模型设置，按预算保留最近的完整消息和工具轮次。较早内容整理为摘要，用于后续请求。原始聊天记录仍可查看。</p>
       <p>点击 Stop 会立即中断当前生成 —— 已经产出的文本、工具调用结果会被保留在对话记录里，不会丢失这一轮已完成的工作；派生出的子智能体也会随之一起停止。</p>
+      <p>轮次结束后若本轮修改了工作区文件，聊天底部会展示文件更改摘要卡片，可直接展开审查各文件差异并跳转对应位置。</p>
       <h2 id="chat-projects">对话与项目</h2>
       <p>把一次对话绑定到某个本地文件夹（项目）后，文件工具里的相对路径会默认相对项目根目录解析，减少每次都要写绝对路径的麻烦；显式的绝对路径或 <code>~/</code> 路径依然可以访问项目之外的任意位置（见 <a href="#/tools">内置工具</a> 的安全边界说明）。</p>
     </article>
@@ -428,7 +429,8 @@
         <li>外部 Agent 必须先独立安装并完成自己的登录或 API 配置。</li>
         <li>检测结果按项目目录隔离；切换项目后会重新发现可用运行时与模型。</li>
         <li>OpenCode 会同时读取全局配置和项目目录中的 <code>opencode.jsonc</code>，因此项目级自定义服务商模型也会出现在选择器中。</li>
-        <li>在项目中可导入 Claude、Codex、Grok、Kimi 或 OpenCode 的原生会话，随后由原 CLI 在原工作目录续聊。</li>
+        <li>在项目中可导入 Claude Code、Codex、Grok、Kimi、OpenCode、Pi、DeepSeek Harness（dsh）与 Antigravity 的原生会话，随后由原 CLI 在原工作目录续聊。</li>
+        <li>本机外部 CLI 会话通过统一的 <code>Kivio-server</code> 本机 MCP 服务接入 Kivio 能力：支持跨 CLI 互相委派任务（<code>delegate_task</code> / <code>orchestrator_capabilities</code> / <code>task_status</code>），并可通过 <code>tool_search</code> 按需发现与调用 Kivio 联网搜索、网页抓取、知识库检索、图像生成、HTML 页面回复与定时任务等工具。</li>
       </ul>
       <h2 id="local-choose">怎么选择</h2>
       <table>
@@ -860,18 +862,18 @@
           <tr><td>OpenAI Responses</td><td>Responses / Codex 系模型</td><td>这类模型只在 Responses 协议的流式事件里输出工具调用参数，走 Chat Completions 会拿到空参数，工具调用直接失效</td></tr>
         </tbody>
       </table>
-      <p>内置了几个预设，仅预填名称和接口地址，模型列表仍需自己拉取并勾选启用：DeepSeek、OpenRouter、SiliconFlow、智谱 GLM、Ollama。也可以完全自定义任意服务商。</p>
+      <p>内置多种服务商预设（覆盖 OAuth 账号授权、Coding / Token 套餐、主流实验室、聚合网关与本地 Ollama），仅预填名称和接口地址，模型列表仍需自行拉取并勾选启用；也可以完全自定义任意服务商。</p>
       <h2 id="pv-auth">供应商账号授权</h2>
-      <p>可添加 ChatGPT、Codex OAuth、Kimi OAuth 或 Antigravity OAuth 预设，按提示在浏览器完成授权，然后获取并启用该账号可用的模型。ChatGPT 登录和 Codex OAuth 单独管理。对于允许匿名访问的兼容端点，API Key 可留空。</p>
-      <h2 id="pv-keys">密钥池与容灾</h2>
-      <p>每个服务商可以配置一组 API Key（数组），第一个是主 Key，其余是备用。触发规则：</p>
+      <p>可添加 ChatGPT、Codex OAuth、Kimi OAuth 或 Antigravity OAuth 预设，按提示在浏览器完成授权，然后获取并启用该账号可用的模型。ChatGPT 登录和 Codex OAuth 单独管理。对于允许匿名访问的兼容端点，API Key 可留空。支持的供应商还会在设置页展示账号状态、套餐额度或账户余额。</p>
+      <h2 id="pv-keys">密钥池、代理与容灾</h2>
+      <p>每个服务商可以配置一组 API Key，支持单把 Key 独立启停与优先级排序，按顺序自动故障转移。触发规则：</p>
       <ul>
-        <li><b>401 / 402 / 403</b>（密钥失效、欠费、无权限）—— 立即切换到下一把可用的 Key。</li>
+        <li><b>401 / 402 / 403</b>（密钥失效、欠费、无权限）—— 立即切换到下一把已启用且可用的 Key。</li>
         <li><b>429</b>（限流）—— 先原地重试；同一把 Key 连续遇到两次 429，且存在其他没在冷却中的 Key 时才切换；如果没有备用 Key，就耐心重试而不是报错。</li>
         <li>失效的 Key 会冷却 <b>60 秒</b>后才重新参与轮换；用成功了会立刻清除冷却状态。</li>
         <li>5xx、超时、连接错误按普通网络问题重试，不会当成密钥问题去轮换。</li>
       </ul>
-      <p>「测试连接」按钮<b>只测试第一把 Key</b> —— 这是刻意设计：保证你能清楚知道主配置本身是否正确，而不会因为某个备用 Key 恰好能用而掩盖真正的配置问题。</p>
+      <p>「测试连接」按钮<b>只测试第一把启用的 Key</b> —— 这是刻意设计：保证你能清楚知道主配置本身是否正确，而不会因为某个备用 Key 恰好能用而掩盖真正的配置问题。网络代理支持在通用设置中配置全局代理，也可在单个服务商内单独覆盖代理设置。</p>
       <h2 id="pv-permodel">按功能分配模型</h2>
       <p>划词翻译、截图翻译、Lens、聊天可以各自配置独立的服务商与模型：</p>
       <ul>
@@ -930,7 +932,7 @@
           <tr><td><code>translatorProviderId</code> / <code>translatorModel</code></td><td>划词翻译专用的服务商与模型，以及自定义提示词</td></tr>
           <tr><td><code>defaultModels</code></td><td>聊天、视觉、标题摘要、上下文压缩、图像生成各自的默认模型覆盖</td></tr>
           <tr><td><code>screenshotTranslation</code></td><td>截图翻译三个热键、OCR 引擎、提示词模板、流式与直译开关</td></tr>
-          <tr><td><code>lens</code></td><td>Lens 热键、服务商模型、联网搜索子配置（Tavily/Exa/Grok 等）</td></tr>
+          <tr><td><code>lens</code></td><td>Lens 热键、服务商模型、联网搜索子配置（Tavily / Exa / Sofya / Grok 等）</td></tr>
           <tr><td><code>chat</code></td><td>聊天窗口行为：流式/思考开关、最大输出长度、自定义系统提示词</td></tr>
           <tr><td><code>chatTools</code></td><td>MCP 服务器列表、Skills 扫描路径与开关、工具开关、超时与审批策略</td></tr>
           <tr><td><code>chatMemory</code></td><td>长期记忆功能开关</td></tr>
@@ -938,9 +940,10 @@
           <tr><td><code>knowledgeBase</code></td><td>混合检索权重、重排服务商配置</td></tr>
           <tr><td><code>hotkey</code> 及各功能自己的热键字段</td><td>全局快捷键</td></tr>
           <tr><td><code>theme</code> / <code>themeColor</code></td><td>外观主题与配色</td></tr>
-          <tr><td><code>autoCheckUpdate</code> / <code>launchAtStartup</code></td><td>更新检查与开机自启</td></tr>
+          <tr><td><code>autoCheckUpdate</code> / <code>launchAtStartup</code></td><td>更新检查、开机自启与全局网络代理配置</td></tr>
         </tbody>
       </table>
+      <p>在「设置 → 备份与同步」可导出配置 ZIP 备份或聊天全量 ZIP 备份（含对话、附件、笔记正文、L1/L2 记忆与知识库，支持超 4 GiB ZIP64 归档），也可手动上传与恢复到自己的 WebDAV 服务。</p>
     </article>
 
     <article data-page="faq" class="hidden">
@@ -961,6 +964,35 @@
       <div class="crumb">更多</div>
       <h1>更新日志</h1>
       <p class="lead">每个版本的变化。完整发布记录见 <a href="https://github.com/ZMGID/kivio/releases" target="_blank" rel="noopener" style="border-bottom:1px solid var(--fg)">GitHub Releases ↗</a>。</p>
+      <h2 id="changelog-405">v4.0.5</h2>
+      <ul>
+        <li><b>跨 CLI 编排与共享 MCP 工具</b> —— 为本机 ACP 会话接入 stdio MCP，支持本地 CLI 互相委派任务、选择思考强度并在父对话下分组展示与回收；向本地 CLI 提供 Kivio 联网搜索、知识库检索、图像生成、HTML 页面回复与定时任务能力。</li>
+        <li><b>变更审查、待办与工作记录</b> —— 新增轮次结束后的文件更改摘要卡片与差异审查；适配 Antigravity、OpenCode 与 Grok 的 ACP Todo 列表，支持多档速度模式与按模型推理档位协商；统一工具记录展开样式与定制图标体系。</li>
+        <li><b>自动化画布与工作区体验</b> —— 重构自动化画布、悬浮工具栏与节点工作台，打磨任务、扩展、媒体站与插件中心；侧栏显示待处理状态和工作树信息，取消设置页进出动画，标题栏新增图片预览控制并保持对话切换时工作区稳定。</li>
+        <li><b>供应商多密钥、搜索与全量备份</b> —— 支持供应商多 API Key 独立启停、优先级排序与自动故障转移，恢复供应商独立网络代理，新增六组供应商预设、Grok 4.7 预设与 Sofya 搜索供应商；支持可选获取 Antigravity CLI 额度，聊天全量备份包含知识库并支持超 4 GiB 归档与 L1 到 L2 记忆压缩。</li>
+      </ul>
+      <p><a href="https://github.com/ZMGID/kivio/releases/tag/v4.0.5" target="_blank" rel="noopener">查看 v4.0.5 Release notes ↗</a></p>
+      <h2 id="changelog-404">v4.0.4</h2>
+      <ul>
+        <li><b>在聊天里回答外部 CLI 的提问</b> —— 提问卡片支持单选、多选和自填，答案回传给 CLI，重开对话保留已回答卡片；Antigravity 支持恢复原生会话。</li>
+        <li><b>供应商额度、余额与全局网络代理</b> —— 供应商设置展示套餐额度与账户余额，通用设置新增全局网络代理；聊天全量备份包含笔记与记忆正文，恢复截图替换翻译离线包下载。</li>
+      </ul>
+      <p><a href="https://github.com/ZMGID/kivio/releases/tag/v4.0.4" target="_blank" rel="noopener">查看 v4.0.4 Release notes ↗</a></p>
+      <h2 id="changelog-403">v4.0.3</h2>
+      <ul>
+        <li><b>配色、排版与工作过程</b> —— 更新中性主题明暗配色与 Markdown 排版；轮次结束自动收起工作过程并保存显示整轮耗时（<code>Worked for</code>），支持多图编号标签、本地图片链接缩略图预览及失败原题重试。</li>
+      </ul>
+      <p><a href="https://github.com/ZMGID/kivio/releases/tag/v4.0.3" target="_blank" rel="noopener">查看 v4.0.3 Release notes ↗</a></p>
+      <h2 id="changelog-402">v4.0.2</h2>
+      <ul>
+        <li><b>CLI 导入与 Windows 摘要校验</b> —— 新增 DeepSeek Harness、Antigravity CLI 与 Pi 对话导入；侧栏显示对话运行状态，跨对话记住工作区面板开关，点击本地文本引用可在右侧预览并定位行号；Windows 安装包随发 SHA-256 摘要校验。</li>
+      </ul>
+      <p><a href="https://github.com/ZMGID/kivio/releases/tag/v4.0.2" target="_blank" rel="noopener">查看 v4.0.2 Release notes ↗</a></p>
+      <h2 id="changelog-401">v4.0.1</h2>
+      <ul>
+        <li><b>代理选择、内置专家与长对话加载</b> —— 统一代理、模型与推理强度菜单并支持会话内交接上下文；新增 20 个内置专家，支持克隆 Git 仓库建项目、ChatGPT 登录与 Codex OAuth 独立授权、DeepSeek 以图搜索及按窗口加载长对话历史。</li>
+      </ul>
+      <p><a href="https://github.com/ZMGID/kivio/releases/tag/v4.0.1" target="_blank" rel="noopener">查看 v4.0.1 Release notes ↗</a></p>
       <h2 id="changelog-400">v4.0.0</h2>
       <p>本版更新了聊天加载、外部 CLI 集成和桌面打包。<a href="https://github.com/ZMGID/kivio/releases/tag/v4.0.0">查看完整说明和安装包</a>。其余版本可在上方完整发布记录中按标签查找。</p>
       <h2 id="changelog-292">v2.9.2 · 2026-08-19</h2>
