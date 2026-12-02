@@ -1140,7 +1140,11 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         });
         let turn_diff_baseline = (!runtime_prompts.is_chat_runtime && arm.is_none())
             .then(|| {
-                crate::chat::turn_diff::spawn_baseline(workbench_dir.as_deref().map(PathBuf::from))
+                crate::chat::turn_diff::spawn_baseline(
+                    &conversation.id,
+                    workbench_dir.as_deref().map(PathBuf::from),
+                    conversation.worktree.is_some(),
+                )
             })
             .flatten();
         Ok(PreparedReply::Session(Box::new(PreparedReplySession {
@@ -1410,7 +1414,7 @@ fn finish_prepared_reply<'a, 'state: 'a>(
             app,
             &conversation.id,
             turn_diff_baseline,
-            crate::chat::turn_diff::has_file_mutation_tool_calls(&tool_records),
+            &tool_records,
         )
         .await;
         push_assistant_message(

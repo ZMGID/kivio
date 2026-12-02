@@ -24,6 +24,7 @@ export type DockDiffPayload = {
   truncated?: boolean
   focusPath?: string
   conversationId?: string | null
+  turnMessageId?: string
 }
 type DiffListener = (payload: DockDiffPayload) => void
 

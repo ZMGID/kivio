@@ -22,10 +22,11 @@ import {
 } from './fileTreeModel'
 import { useFileTree } from './useFileTree'
 import { FileViewer } from './FileViewer'
-import { DiffView } from './DiffView'
+import { DiffReviewPane } from './DiffView'
 import { ChatMarkdown } from '../ChatMarkdown'
 import { FileIcon } from '../../components/FileIcon'
 import type { DockFsEntry } from '../../api/dockContracts'
+import type { ChatMessage } from '../types'
 import type { DockPreviewRequest } from './RightDock'
 
 const ROW_HEIGHT = FILE_TREE_DENSITY_PRESETS.compact.itemHeight
@@ -49,6 +50,8 @@ type FileTreePanelProps = {
   workdir: string
   active: boolean
   lang: Lang
+  conversationId?: string | null
+  conversationMessages?: readonly ChatMessage[]
   expandedPaths: string[]
   onExpandedChange: (paths: string[]) => void
   /** 外部「定位到此文件」请求；nonce 变化才触发（同一路径可重复 reveal）。 */
@@ -63,6 +66,8 @@ export function FileTreePanel({
   workdir,
   active,
   lang,
+  conversationId,
+  conversationMessages,
   expandedPaths,
   onExpandedChange,
   revealPath = null,
@@ -84,7 +89,7 @@ export function FileTreePanel({
    *  计划预览。 */
   const [viewer, setViewer] = useState<
     | { kind: 'file'; workdir: string; path: string; line?: number; readOnly?: boolean; nonce?: number }
-    | { kind: 'diff'; title: string; patch: string; truncated?: boolean; focusPath?: string; nonce?: number }
+    | { kind: 'diff'; title: string; patch: string; truncated?: boolean; focusPath?: string; turnMessageId?: string; nonce?: number }
     | { kind: 'markdown'; title: string; text: string }
     | null
   >(null)
@@ -817,26 +822,19 @@ export function FileTreePanel({
         />
       )}
       {viewer?.kind === 'diff' && (
-        <div className="absolute inset-0 z-10 flex flex-col bg-[var(--theme-surface-soft)]">
-          <div className="flex shrink-0 items-center gap-1.5 border-b border-neutral-200/70 px-2 py-1.5">
-            <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-neutral-800">
-              {viewer.title}
-            </span>
-            <IconButton label={t.dockViewerClose} size="sm" variant="ghost" onClick={() => setViewer(null)}>
-              <X size={13} />
-            </IconButton>
-          </div>
-          <div className="custom-scrollbar min-h-0 flex-1 overflow-auto p-2">
-            <DiffView
-              patch={viewer.patch}
-              truncated={viewer.truncated}
-              focusPath={viewer.focusPath}
-              focusNonce={viewer.nonce}
-              emptyText={t.dockDiffEmpty}
-              lang={lang}
-            />
-          </div>
-        </div>
+        <DiffReviewPane
+          title={viewer.title}
+          patch={viewer.patch}
+          truncated={viewer.truncated}
+          focusPath={viewer.focusPath}
+          focusNonce={viewer.nonce}
+          turnMessageId={viewer.turnMessageId}
+          conversationId={conversationId}
+          conversationMessages={conversationMessages}
+          lang={lang}
+          onOpenFile={workdir ? (path) => setViewer({ kind: 'file', workdir, path }) : undefined}
+          onClose={() => setViewer(null)}
+        />
       )}
       {viewer?.kind === 'markdown' && (
         <div className="absolute inset-0 z-10 flex flex-col bg-[var(--theme-surface-soft)]">

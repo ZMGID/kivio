@@ -2396,6 +2396,7 @@ fn upsert_segment(
 /// debug 构建额外广播到全局事件总线,喂 chat probe(probe.rs 靠 `app.listen` 收实时载荷)。
 fn emit_protocol<R: tauri::Runtime>(app: &AppHandle<R>, event: ChatProtocolEvent) {
     crate::desktop_pet::observe_protocol(app, &event);
+    crate::chat::turn_diff::observe_protocol(&event);
     #[cfg(debug_assertions)]
     notify_protocol_debug_sink(&event);
     let conversation_id = event.conversation_id().to_string();

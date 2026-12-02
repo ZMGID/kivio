@@ -891,7 +891,13 @@ async fn run_external_cli_reply_owned(
     }
     launch_identity.owner().ensure_current(def, &resolved_bin)?;
     let turn_diff_baseline = (!is_slash)
-        .then(|| crate::chat::turn_diff::spawn_baseline(Some(cwd.clone())))
+        .then(|| {
+            crate::chat::turn_diff::spawn_baseline(
+                &conversation.id,
+                Some(cwd.clone()),
+                conversation.worktree.is_some(),
+            )
+        })
         .flatten();
     let mut spawned_opt = if persistent {
         None
@@ -1400,7 +1406,7 @@ async fn run_external_cli_reply_owned(
         app,
         &conversation.id,
         turn_diff_baseline,
-        crate::chat::turn_diff::has_file_mutation_tool_calls(&tool_calls),
+        &tool_calls,
     )
     .await;
     push_assistant_message(
