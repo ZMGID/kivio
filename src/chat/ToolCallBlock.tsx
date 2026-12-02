@@ -141,7 +141,13 @@ interface ResolvedToolGlyph {
   iconId?: string
 }
 
+function onDemandToolUri(toolCall: ToolCallRecord): string | null {
+  const path = toolPathArgument(parsedArguments(toolCall)).trim()
+  return path.startsWith('tool://') ? path.slice('tool://'.length).trim() : null
+}
+
 function isDirectoryReadToolCall(toolCall: ToolCallRecord): boolean {
+  if (onDemandToolUri(toolCall) !== null) return false
   const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
   if (Array.isArray(structured?.entries)) return true
   const rawResult = toolCall.result_preview ?? toolCall.resultPreview ?? toolCall.result ?? toolCall.output
@@ -160,6 +166,7 @@ function toolGlyph(toolCall: ToolCallRecord): ResolvedToolGlyph | undefined {
   switch (raw) {
     case 'read':
     case 'read_file':
+      if (onDemandToolUri(toolCall) !== null) return { Icon: SearchNavIcon, iconId: 'search' }
       return isDirectoryReadToolCall(toolCall) ? { Icon: ToolFolderIcon } : { Icon: ToolReadIcon }
     case 'image_view':
       return { Icon: LensIcon, iconId: 'lens' }
@@ -173,6 +180,7 @@ function toolGlyph(toolCall: ToolCallRecord): ResolvedToolGlyph | undefined {
       return { Icon: ToolEditIcon }
     case 'write':
     case 'write_file':
+      if (onDemandToolUri(toolCall) !== null) return { Icon: ToolRouteIcon }
       return { Icon: ToolWriteIcon }
     case 'bash':
     case 'run_command':
@@ -1039,12 +1047,16 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
   // 目标（文件名 + 行号 / 命令 / pattern）由 getToolTarget 追加。
   switch (raw) {
     case 'read':
-    case 'read_file':
+    case 'read_file': {
+      const toolUri = onDemandToolUri(toolCall)
+      if (toolUri !== null) return toolUri ? 'Inspect Kivio tool' : 'Find Kivio tools'
       return 'Read'
+    }
     case 'image_view':
       return 'View image'
     case 'write':
     case 'write_file':
+      if (onDemandToolUri(toolCall) !== null) return 'Call Kivio tool'
       return 'Write'
     case 'edit':
     case 'edit_file':
@@ -1326,6 +1338,10 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
   const kivio = kivioMcpInvocation(toolCall)
   if (kivio && !['web_search', 'web_fetch', 'knowledge_search', 'mixer_generate_image'].includes(raw)) {
     return compactText(kivioMcpWorkTarget(kivio.name, kivio.args), 140)
+  }
+  if (raw === 'read' || raw === 'read_file' || raw === 'write' || raw === 'write_file') {
+    const toolUri = onDemandToolUri(toolCall)
+    if (toolUri !== null) return compactText(toolUri, 140)
   }
   const args = parsedArguments(toolCall)
   const path = toolPathArgument(args)
@@ -1927,7 +1943,7 @@ function DefaultToolCallBlock({
   // 后端没给 diff（外部 CLI）时才用参数拼伪 diff，二者取其一。
   const edits = useMemo(() => {
     const name = toolRawName(toolCall)
-    return !fileMutation && isFileMutationTool(name) ? argEditPairs(name, args) : []
+    return !fileMutation && isFileMutationTool(name) && onDemandToolUri(toolCall) === null ? argEditPairs(name, args) : []
   }, [toolCall, fileMutation, args])
   const knowledgeHits = useMemo(() => knowledgeSearchHits(toolCall), [toolCall])
   const partialOutput = externalPartialOutput(toolCall)
@@ -1941,6 +1957,7 @@ function DefaultToolCallBlock({
   const previewPath = useMemo(() => {
     const raw = toolRawName(toolCall)
     if (!['read', 'read_file', 'write', 'write_file', 'edit', 'edit_file'].includes(raw)) return ''
+    if (onDemandToolUri(toolCall) !== null) return ''
     return toolPathArgument(args)
   }, [toolCall, args])
   // +N -N 徽标点击用的完整 diff：真 diff 优先，外部 CLI 的伪 diff 包一层最小 patch 头。

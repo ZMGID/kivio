@@ -270,3 +270,45 @@ it('anchors subagents dispatched inside a wrapper tool after that tool instead o
   expect(firstProse.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(group.compareDocumentPosition(secondProse) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 })
+
+it('reconciles native Kivio Agent delegate_task calls into the shared delegation card without a duplicate tool row', async () => {
+  const openConversation = vi.fn()
+  projection(() => [{ ...task, status: 'completed', activity: null, result: 'Formatting verified.' }])
+  const nativeCall: ToolCallRecord = {
+    id: 'call',
+    name: 'delegate_task',
+    source: 'native',
+    server_name: 'Kivio',
+    status: 'success',
+    arguments: JSON.stringify({ agent: 'pi', title: 'Check formatting', task: 'Review formatting' }),
+    structured_content: { kivioMcpResult: { id: 'job', thread_id: 'conv-child', status: 'queued' } },
+  }
+  render(
+    <LangContext.Provider value="en">
+      <MessageList conversationId="conv-parent" messages={savedHistory(nativeCall)} onOpenConversation={openConversation} />
+    </LangContext.Provider>,
+  )
+  expect(await screen.findByText('Formatting verified.')).toBeVisible()
+  expect(screen.queryByText('Delegate task', { exact: true })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Check formatting' }))
+  expect(openConversation).toHaveBeenCalledWith('conv-child')
+})
+
+it('reconciles a live running delegate_task call when title is omitted', () => {
+  const defaultTitledChild: typeof task = {
+    ...task,
+    title: 'Delegated task',
+    parentMessageId: 'live-reply',
+    runtime: 'codex',
+    status: 'running',
+  }
+  const runningCall: ToolCallRecord = {
+    id: 'call-live',
+    name: 'delegate_task',
+    source: 'native',
+    status: 'running',
+    arguments: JSON.stringify({ agent: 'codex', task: 'Inspect test failures' }),
+  }
+  const resolved = delegationForMessage([defaultTitledChild], 'live-reply', [runningCall], true)
+  expect(resolved.represented.has(runningCall)).toBe(true)
+})

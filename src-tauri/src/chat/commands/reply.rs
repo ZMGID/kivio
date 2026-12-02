@@ -1,6 +1,6 @@
 use std::{path::PathBuf, time::Instant};
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use crate::chat::agent::execute::truncate_chars;
@@ -762,6 +762,28 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             builder_mode,
             arm.is_some(),
         );
+        if effective_chat_tools.native_tools.run_command
+            && !chat_mode
+            && !plan_mode
+            && !builder_mode
+            && !is_brain
+            && arm.is_none()
+        {
+            crate::chat::orchestration::append_native_tools(
+                Some(app),
+                Some(&conversation.id),
+                &mut tools,
+            );
+        } else if !chat_mode && !plan_mode && !builder_mode && !is_brain && arm.is_none() {
+            // Even when shell execution is disabled, a delegated child turn must still be able
+            // to submit its requested structured output.
+            if app
+                .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+                .is_some_and(|queue| queue.has_active_output_schema(&conversation.id))
+            {
+                tools.push(crate::chat::orchestration::native_submit_output_definition());
+            }
+        }
         if settings.chat_tools.native_tools.scheduled_tasks
             && !plan_mode
             && !builder_mode

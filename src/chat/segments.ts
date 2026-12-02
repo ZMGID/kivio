@@ -577,7 +577,7 @@ export interface DiffStats {
  *  行数估算。非文件写入工具、未完成的调用返回 null。
  *  ponytail: replace_all 的多处命中会被低估成一处，参数即所见，够用。 */
 export function toolCallDiffStats(toolCall: ToolCallRecord): DiffStats | null {
-  if (!isFileWriteToolName(toolCall)) return null
+  if (!isFileWriteToolName(toolCall) || isOnDemandToolUriCall(toolCall)) return null
   if (normalizeToolCallStatus(toolCall.status) !== 'completed') return null
 
   const structured = recordObject(toolCall.structured_content ?? toolCall.structuredContent)
@@ -806,6 +806,16 @@ export function isNativeIrcToolCall(toolCall: ToolCallRecord): boolean {
 
 const IMAGE_READ_EXT = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif)$/i
 
+function isOnDemandToolPath(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().startsWith('tool://')
+}
+
+function isOnDemandToolUriCall(toolCall: ToolCallRecord): boolean {
+  const input = toolDisplayArguments(toolCall)
+  const args = recordObject(input?.rawInput) ?? input
+  return isOnDemandToolPath(args?.path ?? args?.file_path ?? args?.filePath)
+}
+
 function toolCallPathList(toolCall: ToolCallRecord): string[] {
   const input = toolDisplayArguments(toolCall)
   const args = recordObject(input?.rawInput) ?? input
@@ -813,11 +823,11 @@ function toolCallPathList(toolCall: ToolCallRecord): string[] {
   const extra = args?.paths
   if (Array.isArray(extra)) {
     for (const item of extra) {
-      if (typeof item === 'string' && item.trim()) paths.push(item.trim())
+      if (typeof item === 'string' && item.trim() && !isOnDemandToolPath(item)) paths.push(item.trim())
     }
   }
   const path = args?.path ?? args?.file_path ?? args?.filePath
-  if (typeof path === 'string' && path.trim() && !paths.includes(path.trim())) {
+  if (typeof path === 'string' && path.trim() && !isOnDemandToolPath(path) && !paths.includes(path.trim())) {
     paths.unshift(path.trim())
   }
   return paths
@@ -1165,7 +1175,26 @@ export type ToolGroupCategory =
 /** 分组头图标用的代表类别：工具类别全集 + 纯思考组的 `'reasoning'`。 */
 export type ToolGroupIcon = ToolGroupCategory | 'reasoning'
 
+const KIVIO_SUBAGENT_ORCHESTRATION_TOOLS = new Set([
+  'orchestrator_capabilities',
+  'delegate_task',
+  'create_threads',
+  'task_status',
+  'task_cancel',
+  'kivio_thread_list',
+  'kivio_thread_read',
+  'kivio_thread_wait',
+  'kivio_thread_launch',
+  'kivio_thread_send',
+  'kivio_thread_interrupt',
+  'kivio_submit_output',
+])
+
 function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
+  const kivioName = kivioMcpInvocation(toolCall)?.name
+  if (kivioName && KIVIO_SUBAGENT_ORCHESTRATION_TOOLS.has(kivioName)) {
+    return 'subAgent'
+  }
   const raw = canonicalToolName(toolCall)
   if (isNativeTaskToolCall(toolCall) || (toolCall.source === 'external_cli' && (raw === 'agent' || raw === 'task' || raw === 'invoke_subagent' || raw === 'start_subagent' || raw === 'define_subagent' || raw === 'manage_subagents' || raw === 'send_message' || raw === 'swarm' || raw === 'list_subagent_models'))) {
     return 'subAgent'
@@ -1173,6 +1202,8 @@ function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
   switch (raw) {
     case 'read':
     case 'read_file':
+      if (isOnDemandToolUriCall(toolCall)) return 'other'
+      return 'read'
     case 'view_file_outline':
     case 'view_code_item':
       return 'read'
@@ -1187,6 +1218,8 @@ function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
       return 'globFiles'
     case 'write':
     case 'write_file':
+      if (isOnDemandToolUriCall(toolCall)) return 'other'
+      return 'fileWrite'
     case 'edit':
     case 'edit_file':
       return 'fileWrite'

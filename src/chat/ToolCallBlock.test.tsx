@@ -66,6 +66,12 @@ it.each([
   ['kivio_workflow_stop', {}, 'Stop workflow', ''],
   ['pull_request_review', { url: 'https://example.com/pull/1' }, 'Review pull request', 'https://example.com/pull/1'],
   ['device_screenshot', {}, 'Screenshot device', ''],
+  ['orchestrator_capabilities', { search: 'codex' }, 'List available agents', 'codex'],
+  ['delegate_task', { agent: 'codex', task: 'Audit auth flow' }, 'Delegate task', 'codex · Audit auth flow'],
+  ['create_threads', { tasks: [{ agent: 'codex', task: 'One' }, { agent: 'claude', task: 'Two' }] }, 'Create threads', '2 threads'],
+  ['task_status', { task_id: 'job-1' }, 'Check task status', 'job-1'],
+  ['kivio_thread_send', { thread_id: 'conv-1', text: 'Continue with tests' }, 'Send thread', 'Continue with tests'],
+  ['kivio_thread_wait', { thread_ids: ['conv-1', 'conv-2'] }, 'Wait thread', '2 threads'],
 ])('shows a readable work record for the Kivio tool %s', (name, args, label, target) => {
   render(<ToolCallBlock toolCall={buildToolCall({
     toolName: 'mcp__Kivio-server__tool_call', source: 'external_cli',
@@ -76,6 +82,23 @@ it.each([
   expect(disclosure).toBeVisible()
   fireEvent.click(disclosure)
   expect(screen.getByText('Result details')).toBeVisible()
+})
+
+it('renders on-demand tool:// discovery reads as tool search instead of folder or file reads', () => {
+  const { container, unmount } = render(
+    <ToolCallBlock toolCall={buildToolCall({ toolName: 'read', source: 'native', arguments: { path: 'tool://' } })} />,
+  )
+  expect(screen.getByRole('button', { name: 'Find Kivio tools' })).toBeVisible()
+  expect(container.querySelector('svg[data-tool-icon="search"]')).toBeVisible()
+  expect(container.querySelector('svg[data-tool-icon="folder"]')).toBeNull()
+  unmount()
+
+  const detail = render(
+    <ToolCallBlock toolCall={buildToolCall({ toolName: 'read', source: 'native', arguments: { path: 'tool://delegate_task' } })} />,
+  )
+  expect(screen.getByRole('button', { name: 'Inspect Kivio tool delegate_task' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: /打开文件/ })).toBeNull()
+  expect(detail.container.querySelector('svg[data-tool-icon="search"]')).toBeVisible()
 })
 
 describe('file tool icons', () => {

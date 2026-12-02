@@ -2246,6 +2246,25 @@ impl OrchestrationQueue {
         Ok(workspace_only)
     }
 
+    pub(crate) fn has_active_output_schema(&self, thread: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        let parent = state
+            .snapshot
+            .threads
+            .values()
+            .flat_map(|q| &q.messages)
+            .find(|m| m.owner == thread && m.delivering_notice && m.wake_grant.is_some())
+            .and_then(|m| m.parent_task_id.as_deref());
+        state.snapshot.threads.get(thread).is_some_and(|q| {
+            q.messages.iter().any(|m| {
+                m.inputs.output_schema.is_some()
+                    && m.output.is_none()
+                    && (m.status == QueueStatus::Running
+                        || (Some(m.id.as_str()) == parent && m.status == QueueStatus::Completed))
+            })
+        })
+    }
+
     pub(crate) fn submit_output(
         &self,
         thread: &str,

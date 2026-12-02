@@ -527,6 +527,20 @@ describe('summarizeToolGroup', () => {
       text: '配置 Kivio',
       icon: 'config',
     })
+    expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'orchestrator_capabilities', source: 'native' })])).toMatchObject({
+      text: '调度 Subagent',
+      icon: 'subAgent',
+    })
+    expect(summarizeToolGroup(
+      [toolSegment('t1', 1, 'c1'), toolSegment('t2', 2, 'c2')],
+      [
+        tool({ id: 'c1', name: 'read', source: 'native', arguments: { path: 'tool://' } }),
+        tool({ id: 'c2', name: 'read', source: 'native', arguments: { path: 'src/App.tsx' } }),
+      ],
+    )).toMatchObject({
+      text: '读取 1 个文件和其他 1 项操作',
+      icon: 'read',
+    })
   })
 
   it('summarizes a pure thinking group (no tool segments)', () => {

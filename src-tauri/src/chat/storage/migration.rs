@@ -270,6 +270,14 @@ pub fn resolve_conversation_working_directory(
             })?;
         return Ok(PathBuf::from(root));
     }
+    if let Some(cwd) = conversation
+        .external_cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        return Ok(PathBuf::from(cwd));
+    }
     crate::native_tools::ordinary_workspace_directory(ordinary_working_root, &conversation.id)
 }
 

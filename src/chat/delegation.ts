@@ -342,8 +342,9 @@ export function delegationForMessage(children: readonly DelegationChild[], messa
     // pending dispatch in this reply. Completed calls reconcile by task ID above.
     const titles = tools.flatMap(tool => {
       const call = kivioMcpInvocation(tool)
-      const title = text(call?.args.title).trim()
-      return call?.name === 'delegate_task' && title ? [{ tool, title, args: call.args }] : []
+      if (call?.name !== 'delegate_task') return []
+      const title = text(call.args.title).trim() || 'Delegated task'
+      return [{ tool, title, args: call.args }]
     })
     for (const { tool, title, args } of titles) {
       if (tool.requires_confirmation || tool.requiresConfirmation) continue

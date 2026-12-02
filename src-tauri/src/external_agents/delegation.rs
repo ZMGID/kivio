@@ -1,7 +1,7 @@
 use super::types::RuntimeAgentDef;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Authority {
+pub(crate) enum Authority {
     Workspace,
     WorkspaceAutomatic,
     Prompted,
@@ -10,7 +10,15 @@ enum Authority {
 }
 
 impl Authority {
-    fn permits(self, target: Self) -> bool {
+    pub(crate) fn builtin(approval_policy: &str) -> Self {
+        if approval_policy.trim() == "auto" {
+            Self::Unrestricted
+        } else {
+            Self::Prompted
+        }
+    }
+
+    pub(crate) fn permits(self, target: Self) -> bool {
         use Authority::*;
         match self {
             Unrestricted => true,
@@ -117,7 +125,7 @@ impl DelegationPolicy {
         self.authority(mode) == Unrestricted
     }
 
-    fn authority(&self, mode: Option<&str>) -> Authority {
+    pub(crate) fn authority(&self, mode: Option<&str>) -> Authority {
         match mode.map(str::trim) {
             None | Some("") => self.default,
             Some(mode) => self
@@ -131,17 +139,12 @@ impl DelegationPolicy {
 }
 
 impl RuntimeAgentDef {
-    pub(crate) fn delegate_to<'a>(
-        &self,
-        sandbox: Option<&'a str>,
+    pub(crate) fn delegate_from(
+        authority: Authority,
         target: &'static Self,
-    ) -> DelegatedAgent<'a> {
-        let inherit = self.id == target.id;
-        let authority = self.delegation.authority(sandbox);
+    ) -> DelegatedAgent<'static> {
         let target_policy = target.delegation;
-        let target_sandbox = if inherit {
-            sandbox
-        } else if authority == Unrestricted {
+        let target_sandbox = if authority == Unrestricted {
             target_policy
                 .selected
                 .iter()
@@ -154,12 +157,28 @@ impl RuntimeAgentDef {
         DelegatedAgent {
             def: target,
             sandbox: target_sandbox,
-            inherit,
-            requires_confirmation: !inherit
-                && !authority.permits(target_policy.authority(target_sandbox)),
+            inherit: false,
+            requires_confirmation: !authority.permits(target_policy.authority(target_sandbox)),
         }
     }
 
+    pub(crate) fn delegate_to<'a>(
+        &self,
+        sandbox: Option<&'a str>,
+        target: &'static Self,
+    ) -> DelegatedAgent<'a> {
+        if self.id == target.id {
+            return DelegatedAgent {
+                def: target,
+                sandbox,
+                inherit: true,
+                requires_confirmation: false,
+            };
+        }
+        Self::delegate_from(self.delegation.authority(sandbox), target)
+    }
+
+    #[cfg(test)]
     pub(crate) fn permits_target(&self, sandbox: Option<&str>, target: DelegatedAgent<'_>) -> bool {
         self.delegation
             .authority(sandbox)
