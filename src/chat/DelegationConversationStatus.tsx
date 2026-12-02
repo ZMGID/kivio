@@ -1,11 +1,35 @@
+import { useContext } from 'react'
+import { Users } from 'lucide-react'
 import { AgentIcon } from '../components/AgentIcon'
-import type { Lang } from '../components/i18n'
-import { useDelegationProjection } from './delegation'
+import { useLang, type Lang } from '../components/i18n'
+import { asSubagentMember, delegationStatusLabel, DelegationProjectionContext, isDelegationPending, OpenDelegatedConversation, useDelegationProjection } from './delegation'
+import { SharedSubagentGroup } from './SharedSubagentGroup'
 import { TimelineDivider } from './TimelineDivider'
 
 type DelegationStatusProps = {
   conversationId: string | null
   lang: Lang
+}
+
+export function DelegationCompletion({ taskId, timestamp }: { taskId: string; timestamp: number }) {
+  const zh = useLang() === 'zh'
+  const child = useContext(DelegationProjectionContext).children.find(child => child.taskId === taskId)
+  const open = useContext(OpenDelegatedConversation)
+  const fallback = zh ? '委派任务已结束' : 'Delegated task ended'
+  if (!child) return <div className="kv-subagent-line text-[var(--text-muted)]">
+    <Users size={14} aria-hidden="true" />{fallback}
+  </div>
+  const member = asSubagentMember(child, open, zh)
+  const pending = isDelegationPending(child.status)
+  const label = pending ? fallback : delegationStatusLabel(child.status, zh, false, false)
+  const summary = `${child.title} · ${label}`
+  return <SharedSubagentGroup members={[{
+    ...member,
+    state: pending ? 'unknown' : member.state,
+    statusLabel: label,
+    reportedAt: timestamp * 1000,
+    openLabel: zh ? `打开子对话 · ${summary}` : `Open child conversation · ${summary}`,
+  }]} />
 }
 
 export function DelegationOrigin({ conversationId, lang, onOpenConversation }: DelegationStatusProps & {

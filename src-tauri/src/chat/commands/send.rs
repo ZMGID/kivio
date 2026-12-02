@@ -111,6 +111,7 @@ pub(crate) async fn chat_send_message(
         active_skill_id,
         plan_message_id,
         user_message_id,
+        None,
         send_reservation.interruption_epoch(),
         None,
         None,
@@ -193,6 +194,7 @@ pub(crate) async fn send_user_message_when_idle(
         conversation_id,
         content,
         &user_message_id,
+        None,
         Vec::new(),
         &send_reservation,
         on_user_message_saved,
@@ -205,6 +207,7 @@ pub(crate) async fn send_user_message_when_idle(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn send_automation_message_when_idle(
     app: &AppHandle,
     conversation_id: &str,
@@ -224,7 +227,13 @@ pub(crate) async fn send_automation_with_inputs(
     check_target: &(dyn Fn(&str, &Conversation) -> Result<(), String> + Send + Sync),
     load_inputs: impl FnOnce(
         &str,
-    ) -> Result<super::super::orchestration::inputs::DeliveryInputs, String>,
+    ) -> Result<
+        (
+            super::super::orchestration::inputs::DeliveryInputs,
+            Option<String>,
+        ),
+        String,
+    >,
 ) -> Result<Option<(String, AutomationTurnOutcome)>, String> {
     let state = app.state::<AppState>();
     let Some((reservation, id, content)) =
@@ -234,7 +243,7 @@ pub(crate) async fn send_automation_with_inputs(
     };
     let outcome = async {
         validate_automation_prompt(&content)?;
-        let inputs = load_inputs(&id)?;
+        let (inputs, delegation_task_id) = load_inputs(&id)?;
         let directory = if inputs.attachments.is_empty() {
             None
         } else {
@@ -251,6 +260,7 @@ pub(crate) async fn send_automation_with_inputs(
             conversation_id,
             content,
             &id,
+            delegation_task_id,
             paths,
             &reservation,
             &|| {},
@@ -281,6 +291,7 @@ async fn send_backend_user_message(
     conversation_id: &str,
     content: String,
     user_message_id: &str,
+    delegation_task_id: Option<String>,
     attachments: Vec<String>,
     reservation: &ChatSendReservation<'_>,
     on_user_message_saved: &(dyn Fn() + Send + Sync),
@@ -296,6 +307,7 @@ async fn send_backend_user_message(
         None,
         None,
         Some(user_message_id.to_string()),
+        delegation_task_id,
         reservation.interruption_epoch(),
         Some(on_user_message_saved),
         check_target,
@@ -887,6 +899,7 @@ async fn send_reserved(
     active_skill_id: Option<String>,
     plan_message_id: Option<String>,
     user_message_id: Option<String>,
+    delegation_task_id: Option<String>,
     interruption_epoch: u64,
     on_user_message_saved: Option<&(dyn Fn() + Send + Sync)>,
     check_target: Option<SendTargetCheck<'_>>,
@@ -1129,6 +1142,7 @@ async fn send_reserved(
     let user_message = ChatMessage {
         turn_model: None,
         turn_diff: None,
+        delegation_task_id,
         irc_message: None,
         id: user_message_id,
         role: "user".to_string(),

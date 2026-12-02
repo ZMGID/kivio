@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use super::commands::send::{
-    send_automation_message_when_idle, validate_automation_prompt, AutomationTurnOutcome,
+    send_automation_with_inputs, validate_automation_prompt, AutomationTurnOutcome,
 };
 use super::orchestration::inputs::DeliveryInputs;
 use super::orchestration::VOICE_OWNER;
@@ -116,6 +116,17 @@ impl SubmittedOutput {
 }
 
 impl QueuedMessage {
+    fn peer_completion_task_id(&self) -> Option<String> {
+        if self.owner != super::orchestration::WORKSPACE_EVENT_OWNER {
+            return None;
+        }
+        let task = self
+            .text
+            .strip_prefix("Delegated task ")?
+            .strip_suffix(COMPLETION_SUFFIX)?;
+        task.starts_with("peer:").then(|| task.to_owned())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         snapshot: &Snapshot,
@@ -2033,25 +2044,42 @@ impl OrchestrationQueue {
         // The stable notice id closes the crash window between saving the parent
         // turn and acknowledging the child. A restarted app sees the saved notice.
         let mut recovered = None;
-        let result = match send_automation_message_when_idle(app,parent,|reservation| {
-            let target = super::storage::load_conversation(app,parent)?;
-            if target.messages.iter().any(|m| m.id == wake_id) {
-                let reply = serde_json::json!({"conversation":target});
-                recovered = Some(super::commands::send::automation_turn_outcome(&reply,&wake_id).unwrap_or(AutomationTurnOutcome::Interrupted));
-                return Ok(None);
-            }
-            if check(&target).is_err() {
-                return Ok(None);
-            }
-            if !self.begin_notice(parent,id,reservation)? {return Ok(None);}
-            let mut prompt = format!("Kivio task completion notification. Delegated task {id} has ended. Read task_status for the result.");
-            let state = self.state.lock().unwrap();
-            if let Some(parent_task) = state.snapshot.active_task(parent).and_then(|task|
-                state.snapshot.threads.get(parent)?.messages.iter().find(|m|m.id==task && m.output.is_none())) {
-                prompt=parent_task.inputs.prompt(prompt);
-            }
-            Ok(Some((wake_id.clone(),prompt)))
-        }, &|_,target| check(target)).await {
+        let send = send_automation_with_inputs(
+            app,
+            parent,
+            |reservation| {
+                let target = super::storage::load_conversation(app, parent)?;
+                if target.messages.iter().any(|m| m.id == wake_id) {
+                    let reply = serde_json::json!({"conversation":target});
+                    recovered = Some(
+                        super::commands::send::automation_turn_outcome(&reply, &wake_id)
+                            .unwrap_or(AutomationTurnOutcome::Interrupted),
+                    );
+                    return Ok(None);
+                }
+                if check(&target).is_err() || !self.begin_notice(parent, id, reservation)? {
+                    return Ok(None);
+                }
+                let mut prompt = format!("{LOCAL_COMPLETION_PREFIX}{id}{COMPLETION_SUFFIX}");
+                let state = self.state.lock().unwrap();
+                if let Some(parent_task) = state.snapshot.active_task(parent).and_then(|task| {
+                    state
+                        .snapshot
+                        .threads
+                        .get(parent)?
+                        .messages
+                        .iter()
+                        .find(|m| m.id == task && m.output.is_none())
+                }) {
+                    prompt = parent_task.inputs.prompt(prompt);
+                }
+                Ok(Some((wake_id.clone(), prompt)))
+            },
+            &|_, target| check(target),
+            |_| Ok((DeliveryInputs::default(), Some(id.to_owned()))),
+        )
+        .await;
+        let result = match send {
             Ok(outcome) => outcome,
             Err(error) => {
                 let _ = self.abort_notice(parent, id);
@@ -2162,7 +2190,7 @@ impl OrchestrationQueue {
                     return Ok(());
                 }
             }
-            let sent = super::commands::send::send_automation_with_inputs(
+            let sent = send_automation_with_inputs(
                 app,
                 thread,
                 |reservation| {
@@ -2198,7 +2226,7 @@ impl OrchestrationQueue {
                                 .iter()
                                 .find(|m| m.id == id && m.status == QueueStatus::Running)
                         })
-                        .map(|m| m.inputs.clone())
+                        .map(|m| (m.inputs.clone(), m.peer_completion_task_id()))
                         .ok_or_else(|| "Message is no longer running".into())
                 },
             )
@@ -2475,6 +2503,19 @@ pub(crate) fn completion_message_id(task_id: &str) -> String {
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     format!("msg_{}", Uuid::from_bytes(bytes))
+}
+
+const LOCAL_COMPLETION_PREFIX: &str = "Kivio task completion notification. Delegated task ";
+const COMPLETION_SUFFIX: &str = " has ended. Read task_status for the result.";
+
+/// Older wakes have no source field, but their persisted message ID is derived from the task.
+pub(super) fn local_completion_task_id<'a>(id: &str, content: &'a str) -> Option<&'a str> {
+    let task = content
+        .strip_prefix(LOCAL_COMPLETION_PREFIX)?
+        .lines()
+        .next()?
+        .strip_suffix(COMPLETION_SUFFIX)?;
+    (completion_message_id(task) == id).then_some(task)
 }
 
 fn validate_text(text: &str) -> Result<(), String> {

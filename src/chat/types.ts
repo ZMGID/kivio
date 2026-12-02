@@ -205,6 +205,7 @@ export type TurnDiffFile = import('../generated/chatProtocol').TurnDiffFile
 export type TurnDiffSummary = import('../generated/chatProtocol').TurnDiffSummary
 
 export interface ChatMessage {
+  delegation_task_id?: string | null
   turn_model?: TurnModel | null
   turn_diff?: TurnDiffSummary | null
   turnDiff?: TurnDiffSummary | null

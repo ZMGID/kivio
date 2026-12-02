@@ -1158,7 +1158,7 @@ function MessageListBase({
         map.set(item.key, cached)
         continue
       }
-      let messages = item.kind === 'message'
+      let messages = item.kind === 'message' && !item.message.delegation_task_id
         ? [item.message]
         : item.kind === 'group' ? item.messages : []
       if (item.kind === 'group' && multiAnswerViewMode === 'tabs') {
@@ -2643,7 +2643,8 @@ function MessageListBase({
       // 事件发生时再读：列表不订阅逐帧正文。
       messageText = getSnapshot().content.trim() || null
     } else if (id) {
-      messageText = messages.find((m) => m.id === id)?.content?.trim() || null
+      const message = messages.find((m) => m.id === id)
+      if (message && !message.delegation_task_id) messageText = message.content.trim() || null
     }
     if (!selectionText && !messageText) return
     e.preventDefault()

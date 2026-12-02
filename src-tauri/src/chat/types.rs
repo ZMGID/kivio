@@ -488,6 +488,9 @@ pub struct ChatMessage {
     pub id: String,
     pub role: String, // "user" | "assistant"
     pub content: String,
+    /// Task that woke this turn. The original content remains the provider's input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub irc_message: Option<crate::chat::sub_agent::view::SubagentIrcMessage>,
     #[serde(default)]

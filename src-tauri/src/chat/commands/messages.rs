@@ -218,6 +218,7 @@ pub(super) fn build_assistant_message(
     ChatMessage {
         turn_model: None,
         turn_diff: None,
+        delegation_task_id: None,
         irc_message: None,
         id: message_id,
         role: "assistant".to_string(),
@@ -567,6 +568,7 @@ pub(super) fn build_partial_assistant_snapshot(
     let draft = ChatMessage {
         turn_model: None,
         turn_diff: None,
+        delegation_task_id: None,
         irc_message: None,
         id: message_id.to_string(),
         role: "assistant".to_string(),

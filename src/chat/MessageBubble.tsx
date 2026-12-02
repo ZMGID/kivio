@@ -44,6 +44,7 @@ import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { SubagentLifecycleEvent, ExternalSubagentEvents } from './SubagentTimelineEvents'
 import { asRemoteSubagentMember, asSubagentMember, delegationForMessage, DelegationProjectionContext, OpenDelegatedConversation } from './delegation'
 import { SharedSubagentGroup } from './SharedSubagentGroup'
+import { DelegationCompletion } from './DelegationConversationStatus'
 import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
 import { ModelIcon } from '../components/ModelIcon'
 import { ToolCallBlock, ToolCallCluster, ImageReadCluster } from './ToolCallBlock'
@@ -1974,7 +1975,9 @@ function MessageBubbleComponent({
 // memo：流式生成时历史消息 props 不变 → 跳过重渲染，避免每个 token 重新解析 Markdown
 export const MessageBubble = memo(function MessageBubble(props: MessageBubbleProps) {
   const irc = props.message.irc_message ?? props.message.ircMessage
-  const bubble = irc ? null : <MessageBubbleComponent {...props} />
+  const bubble = irc ? null : props.message.delegation_task_id
+    ? <DelegationCompletion taskId={props.message.delegation_task_id} timestamp={props.message.timestamp} />
+    : <MessageBubbleComponent {...props} />
   if (!irc && props.message.role !== 'user') return bubble
   const events = props.message.segments?.filter(isSubagentTimelineSegment)
   if (!events?.length) return bubble

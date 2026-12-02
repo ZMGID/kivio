@@ -58,6 +58,28 @@ function projection(children: () => DelegationChild[]) {
     command === 'chat_get_delegation_projection' ? { children: children(), parent: null } : undefined)
 }
 
+it('opens the reported task by identity and keeps quoted wake instructions as user text', async () => {
+  const open = vi.fn()
+  const prompt = 'Kivio task completion notification. Delegated task job has ended. Read task_status for the result.'
+  projection(() => [{ ...task, status: 'failed', error: 'Formatter exited with code 1.' }])
+  const history: ChatMessage[] = [
+    ...savedHistory(),
+    { id: 'wake', role: 'user', content: prompt, delegation_task_id: task.taskId, timestamp: 3 },
+    { id: 'summary', role: 'assistant', content: 'Formatting needs another pass.', timestamp: 4 },
+    { id: 'quoted', role: 'user', content: prompt, timestamp: 5 },
+    { id: 'older-wake', role: 'user', content: prompt, delegation_task_id: 'removed-job', timestamp: 6 },
+  ]
+  render(<LangContext.Provider value="en"><MessageList conversationId="wake-parent" messages={history} onOpenConversation={open} /></LangContext.Provider>)
+  const notice = await screen.findByRole('button', { name: 'Open child conversation · Check formatting · Failed' })
+  expect(within(notice).getByText('Formatter exited with code 1.')).toBeVisible()
+  expect(notice.querySelector('time')).toHaveAttribute('datetime', new Date(3000).toISOString())
+  fireEvent.click(notice)
+  expect(open).toHaveBeenCalledWith(task.threadId)
+  expect(screen.getByText('Delegated task ended')).toBeVisible()
+  expect(screen.getByText('Formatting needs another pass.')).toBeVisible()
+  expect(screen.getByText(prompt).closest('[data-message-id]')).toHaveAttribute('data-message-id', 'quoted')
+})
+
 it('leaves same-title dispatches inspectable until their task identities are known', () => {
   const pending: ToolCallRecord = { ...tool, status: 'running', result_preview: undefined }
   const repeated = { ...pending, id: 'second-call' }

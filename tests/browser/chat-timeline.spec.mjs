@@ -659,6 +659,7 @@ test('groups parallel Kivio subagents before any CLI tool receipt arrives', asyn
     messages: [
       { id: 'question', role: 'user', content: 'Review and verify in parallel', timestamp: 1 },
       { id: 'dispatch', role: 'assistant', content: 'Both checks have started.', timestamp: 2 },
+      { id: 'wake', role: 'user', delegation_task_id: 'review', content: 'Kivio task completion notification. Delegated task review has ended. Read task_status for the result.', timestamp: 3 },
       { id: 'next-reply', role: 'assistant', content: 'I can continue here.', timestamp: 3 },
     ],
   }))
@@ -692,6 +693,21 @@ test('groups parallel Kivio subagents before any CLI tool receipt arrives', asyn
     })
   })
   await expect(origin.getByText('Pi verified the sources.')).toBeVisible()
+  const notice = page.locator('[data-message-id="wake"]')
+  await expect(notice.getByText(/task_status/)).toHaveCount(0)
+  await expect(notice).toContainText('Review with Pi')
+  await expect(notice.getByText('Pi verified the sources.')).toBeVisible()
+  await expect(notice.locator('time')).toHaveAttribute('datetime', new Date(3000).toISOString())
+  const status = await notice.getByText(/^(Completed|已完成)$/i).boundingBox()
+  const titleEnd = await notice.getByText('Review with Pi', { exact: true }).evaluate(element => {
+    const range = document.createRange()
+    range.selectNodeContents(element)
+    return range.getBoundingClientRect().right
+  })
+  expect(status.x - titleEnd).toBeGreaterThanOrEqual(0)
+  expect(status.x - titleEnd).toBeLessThan(16)
+  expect((await notice.boundingBox()).height).toBeLessThan(56)
+  await expect(page.getByText('I can continue here.', { exact: true })).toBeVisible()
 })
 
 test('keeps a batch delegation expanded after its message is recycled', async ({ page }) => {

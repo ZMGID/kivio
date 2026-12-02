@@ -112,6 +112,7 @@ impl Pending {
             message: ChatMessage {
                 turn_model: None,
                 turn_diff: None,
+                delegation_task_id: None,
                 irc_message: None,
                 id: Uuid::new_v4().to_string(),
                 role: self.role,

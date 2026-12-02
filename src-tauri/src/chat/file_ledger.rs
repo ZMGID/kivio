@@ -252,6 +252,7 @@ mod tests {
         ChatMessage {
             turn_model: None,
             turn_diff: None,
+            delegation_task_id: None,
             irc_message: None,
             id: "m1".to_string(),
             role: "assistant".to_string(),

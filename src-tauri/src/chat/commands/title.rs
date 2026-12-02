@@ -1007,6 +1007,7 @@ mod tests {
         ChatMessage {
             turn_model: None,
             turn_diff: None,
+            delegation_task_id: None,
             irc_message: None,
             id: format!("msg_{role}"),
             role: role.to_string(),

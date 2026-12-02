@@ -127,10 +127,12 @@ fn open_database(path: &Path) -> Result<Connection> {
 }
 
 fn schema(db: &Connection) -> Result<()> {
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? == 4 {
+    let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 5 {
         return Ok(());
     }
-    db.execute_batch("BEGIN IMMEDIATE;
+    if version < 4 {
+        db.execute_batch("BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS snapshot (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), source TEXT NOT NULL,
             revision INTEGER NOT NULL, total INTEGER NOT NULL, turns INTEGER NOT NULL, metadata TEXT NOT NULL
@@ -169,6 +171,13 @@ fn schema(db: &Connection) -> Result<()> {
                 json_extract(payload,'$.usage.output_tokens')
             FROM messages WHERE json_type(payload,'$.usage')='object';
         PRAGMA user_version=4;
+        COMMIT;")?;
+    }
+    // Reproject candidate v4 rows from the source so their stable IDs can be verified.
+    db.execute_batch("BEGIN IMMEDIATE;
+        UPDATE items SET digest=X'' WHERE role='user' AND title LIKE 'Kivio task completion notification.%';
+        DELETE FROM snapshot WHERE EXISTS (SELECT 1 FROM items WHERE digest=X'');
+        PRAGMA user_version=5;
         COMMIT;")?;
     Ok(())
 }
@@ -503,13 +512,17 @@ fn write_message(
         tx.prepare_cached("INSERT INTO results VALUES (?1,?2,?3,?4)")?
             .execute(params![ordinal, tool, hash, preview])?;
     }
-    let title =
-        (message.role == "user").then(|| message.content.chars().take(120).collect::<String>());
+    let role = if message.delegation_task_id.is_some() {
+        "notification"
+    } else {
+        &message.role
+    };
+    let title = (role == "user").then(|| message.content.chars().take(120).collect::<String>());
     tx.prepare_cached("INSERT OR REPLACE INTO items VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?
         .execute(params![
             ordinal,
             message.id,
-            message.role,
+            role,
             message.group_id,
             title,
             payload.len() as i64,
@@ -902,6 +915,45 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         open_database(&path).unwrap();
         assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn old_delegation_wakes_stay_in_history_but_do_not_become_user_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conv_fixture.json");
+        let task = "msg_cff061df-088f-4f30-8b17-159579d0d319";
+        let prompt = format!("Kivio task completion notification. Delegated task {task} has ended. Read task_status for the result.");
+        let mut quoted = message(0, "user");
+        quoted["content"] = json!(prompt);
+        let mut wake = quoted.clone();
+        wake["id"] = json!(super::super::orchestration_queue::completion_message_id(
+            task
+        ));
+        wake["content"] = json!(format!(
+            "{prompt}\n\nSubmit a value matching this JSON Schema"
+        ));
+        std::fs::write(
+            &path,
+            source(vec![quoted, wake, message(2, "assistant")]).to_string(),
+        )
+        .unwrap();
+        reopen(&path, |_| Ok(()));
+        // Simulate an existing v4 display cache with both inputs indexed as user turns.
+        Connection::open(database_path(&path)).unwrap().execute_batch("
+            UPDATE items SET role='user', title=(SELECT title FROM items WHERE ordinal=0) WHERE ordinal=1;
+            UPDATE messages SET payload=json_remove(payload,'$.delegation_task_id') WHERE ordinal=1;
+            UPDATE snapshot SET turns=2;
+            PRAGMA user_version=4;
+        ").unwrap();
+        reopen(&path, |view| {
+            assert_eq!(view.turn_count, 1);
+            assert_eq!(view.directory(&[0..3])?.len(), 1);
+            let page = view.load_rows(&[0..3], false)?;
+            assert!(page.messages[0].delegation_task_id.is_none());
+            assert_eq!(page.messages[1].delegation_task_id.as_deref(), Some(task));
+            assert_eq!(page.messages[2].role, "assistant");
+            Ok(())
+        });
     }
 
     #[test]

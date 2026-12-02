@@ -1151,7 +1151,9 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     let parent = repository(app).get(app, OWNER).await.unwrap();
-                    if parent.messages.iter().any(|m| m.id == notice_id) {
+                    if let Some(notice) = parent.messages.iter().find(|m| m.id == notice_id) {
+                        assert_eq!(notice.delegation_task_id.as_deref(), Some(waking_id));
+                        assert!(notice.content.contains("Read task_status"));
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(30)).await;

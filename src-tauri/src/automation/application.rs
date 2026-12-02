@@ -722,6 +722,7 @@ fn workflow_user_message(content: String) -> ChatMessage {
     ChatMessage {
         turn_model: None,
         turn_diff: None,
+        delegation_task_id: None,
         irc_message: None,
         id: format!("msg_{}", uuid::Uuid::new_v4()),
         role: "user".to_string(),

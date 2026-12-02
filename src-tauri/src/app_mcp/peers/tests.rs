@@ -503,11 +503,15 @@ fn chat_mcp_delegates_across_two_listeners_with_target_approval() {
             );
             loop {
                 let parent = repository(app).get(app, source).await.unwrap();
-                if parent
+                if let Some(notice) = parent
                     .messages
                     .iter()
-                    .any(|msg| msg.role == "user" && msg.content.contains(&expected))
+                    .find(|msg| msg.role == "user" && msg.content.contains(&expected))
                 {
+                    assert_eq!(
+                        notice.delegation_task_id.as_deref(),
+                        automatic["id"].as_str()
+                    );
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
