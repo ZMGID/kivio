@@ -1688,9 +1688,9 @@ export const Sidebar = memo(function Sidebar({
 
       <div className="flex min-h-0 flex-1 flex-col" data-tauri-drag-region="false">
         {loading ? (
-          <div className="space-y-2 px-2 py-3" aria-label={t.chatLoading} aria-busy="true">
+          <div className="space-y-1.5 px-1 py-3" aria-label={t.chatLoading} aria-busy="true">
             {[0, 1, 2, 3, 4, 5].map((i) => (
-              <div key={i} className="kv-skeleton h-7 rounded-lg" />
+              <div key={i} className="kv-skeleton h-8 rounded-lg" />
             ))}
           </div>
         ) : (
@@ -1858,7 +1858,7 @@ export const Sidebar = memo(function Sidebar({
                 document.body,
               )}
             {!flatView && activeTab === 'projects' && (
-            <section key="projects" className="chat-motion-tab-in group/projects px-2 pb-2 pt-1">
+            <section key="projects" className="chat-motion-tab-in group/projects px-1 pb-2 pt-1">
                 <div className="mt-1.5 space-y-1">
                   {visibleProjects.map((project) => {
                     const active = selectedProject?.id === project.id
@@ -1984,7 +1984,7 @@ export const Sidebar = memo(function Sidebar({
                               return next
                             })
                           }}
-                          className="ml-8 rounded-md px-2.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
+                          className="ml-5 rounded-md px-1.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
                         >
                           {expanded ? t.chatShowLess : t.chatShowMore}
                         </button>
@@ -1997,7 +1997,7 @@ export const Sidebar = memo(function Sidebar({
             )}
 
             {!flatView && activeTab === 'sets' && (
-            <section key="sets" className="chat-motion-tab-in group/sets px-2 pb-2 pt-1">
+            <section key="sets" className="chat-motion-tab-in group/sets px-1 pb-2 pt-1">
                 <div className="mt-1.5 space-y-1">
                   {sets.length === 0 ? (
                     <button
@@ -2138,7 +2138,7 @@ export const Sidebar = memo(function Sidebar({
                                   return next
                                 })
                               }}
-                              className="ml-8 rounded-md px-2.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
+                              className="ml-5 rounded-md px-1.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
                             >
                               {expanded ? t.chatShowLess : t.chatShowMore}
                             </button>
@@ -2152,7 +2152,7 @@ export const Sidebar = memo(function Sidebar({
             )}
 
             {(flatView || activeTab === 'conversations') && (
-            <section key="conversations" className="chat-motion-tab-in group/conversations px-2 pb-5 pt-1">
+            <section key="conversations" className="chat-motion-tab-in group/conversations px-1 pb-5 pt-1">
               {sectionMenuAnchor && (
                 <ChatSectionMenu
                   anchor={sectionMenuAnchor}
