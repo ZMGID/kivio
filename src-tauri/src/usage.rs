@@ -522,16 +522,23 @@ pub async fn usage_sync_cli(
     force_prices: Option<bool>,
 ) -> Result<native::ScanReport, String> {
     let dir = app.state::<AppState>().usage_dir.clone();
-    let price_error = pricing::refresh(&dir, force_prices.unwrap_or(false))
-        .await
-        .err();
+    let (prices, account, muse_home) = tokio::join!(
+        pricing::refresh(&dir, force_prices.unwrap_or(false)),
+        native::cursor::read_configured(),
+        native::muse::discover_home()
+    );
     tauri::async_runtime::spawn_blocking(move || {
-        let mut report = native::scan(&dir)?;
+        let mut report = native::scan(&dir, muse_home)?;
+        if let Some(account) = account {
+            report
+                .sources
+                .push(native::cursor::save(&mut store::open(&dir)?, account));
+        }
         let state = app.state::<AppState>();
         let providers = state.settings_read().providers.clone();
         pricing::reprice(&mut store::open(&dir)?, &providers, false)?;
         report.revision = state.usage_ledger.stats_revision(&dir)?;
-        if let Some(error) = price_error {
+        if let Err(error) = prices {
             report.sources.push(native::SourceReport {
                 id: "prices".into(),
                 label: "LiteLLM".into(),

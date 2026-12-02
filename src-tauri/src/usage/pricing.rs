@@ -114,7 +114,7 @@ fn token_rates(v: &Value, suffix: &str, base: Option<[f64; 5]>) -> Option<[f64; 
         cache("cache_creation_input_token_cost_above_1hr", 4, write),
     ])
 }
-fn antigravity_rate_model(model: &str) -> &str {
+pub(super) fn antigravity_rate_model(model: &str) -> &str {
     match model {
         "gemini-3-flash-agent"
         | "gemini-3-flash-agent-a"
@@ -122,6 +122,9 @@ fn antigravity_rate_model(model: &str) -> &str {
         | "gemini-3-flash-a"
         | "gemini-3-flash-b" => "gemini-3.5-flash",
         "gemini-3.7-flash-safety-le" => "gemini-3.7-flash",
+        "gemini-pro-orchestrator-neon" => "gemini-4-neon",
+        "gemini-pro-orchestrator-argon" | "gemini-pro-orchestrator-g1-pro" => "gemini-4-argon",
+        "gemini-pro-orchestrator" => "gemini-4-carbon",
         _ => {
             let base = [
                 "-extra-low",
@@ -132,6 +135,10 @@ fn antigravity_rate_model(model: &str) -> &str {
                 "-control",
                 "-thinking",
                 "-agent",
+                "-orchestrator",
+                "-trial",
+                "-n",
+                "-r",
             ]
             .iter()
             .find_map(|suffix| model.strip_suffix(suffix))
@@ -166,6 +173,23 @@ fn estimate_with(
     let key = model.trim().split('[').next()?.to_lowercase();
     let v = table
         .get(&key)
+        .or_else(|| {
+            if format != "cli_cursor" {
+                return None;
+            }
+            static VARIANT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(
+                    r"(?:-thinking)?(?:-(?:none|minimal|low|medium|high|xhigh|max))?(?:-fast)?$",
+                )
+                .unwrap()
+            });
+            let base = VARIANT.replace(key.strip_prefix("cursor-").unwrap_or(&key), "");
+            if base.starts_with("grok-") {
+                table.get(&format!("xai/{base}"))
+            } else {
+                table.get(base.as_ref())
+            }
+        })
         .or_else(|| {
             (format == "cli_antigravity")
                 .then(|| table.get(antigravity_rate_model(&key)))

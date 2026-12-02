@@ -19,6 +19,7 @@ use crate::external_agents::types::{
 mod antigravity;
 mod dsh;
 mod pi;
+pub(crate) use pi::configured_session_dir as pi_configured_session_dir;
 
 /// 一条可导入的原生会话。
 #[derive(Debug, Clone, Serialize, PartialEq)]

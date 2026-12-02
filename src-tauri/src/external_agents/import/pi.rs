@@ -45,7 +45,7 @@ fn resolve_config_path(value: &str, project_root: &Path, home: &Path) -> Option<
     Some(project_root.join(path))
 }
 
-fn configured_session_dir(settings_path: &Path) -> Option<String> {
+pub(crate) fn configured_session_dir(settings_path: &Path) -> Option<String> {
     let raw = fs::read_to_string(settings_path).ok()?;
     let settings = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok()?;
     settings.get("sessionDir")?.as_str().map(str::to_owned)

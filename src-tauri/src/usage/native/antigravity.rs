@@ -34,7 +34,7 @@ fn millis(timestamp: Option<Timestamp>) -> Option<i64> {
         .checked_add(i64::from(t.nanos) / 1_000_000)
 }
 
-fn read(path: &Path) -> Result<History, Box<dyn std::error::Error>> {
+fn read(path: &Path) -> Result<Option<History>, Box<dyn std::error::Error>> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = db.transaction()?;
     let tables = tx
@@ -42,7 +42,7 @@ fn read(path: &Path) -> Result<History, Box<dyn std::error::Error>> {
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<HashSet<String>>>()?;
     if !tables.contains("steps") && !tables.contains("gen_metadata") {
-        return Err("Unsupported Antigravity conversation database".into());
+        return Ok(None);
     }
 
     let mut entries = Vec::new();
@@ -115,7 +115,7 @@ fn read(path: &Path) -> Result<History, Box<dyn std::error::Error>> {
                 .timestamp_millis(),
         ),
     };
-    Ok(History {
+    Ok(Some(History {
         session: path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -123,7 +123,7 @@ fn read(path: &Path) -> Result<History, Box<dyn std::error::Error>> {
             .into(),
         fallback_time,
         entries,
-    })
+    }))
 }
 
 struct Request {
@@ -161,7 +161,9 @@ fn aggregate<'a>(
             let name = learned
                 .entry(e.model_id)
                 .or_insert_with(|| Some(e.model.clone()));
-            if name.as_deref() != Some(&e.model) {
+            if name.as_deref().map(pricing::antigravity_rate_model)
+                != Some(pricing::antigravity_rate_model(&e.model))
+            {
                 *name = None;
             }
         }
@@ -268,7 +270,7 @@ pub(super) fn sync(
 ) -> Result<(), String> {
     // Names and request aliases can be completed by a different profile or backup.
     // Cache only decoded accounting metadata, and commit the combined view in one transaction.
-    static CACHE: LazyLock<Mutex<BTreeMap<PathBuf, (String, History)>>> =
+    static CACHE: LazyLock<Mutex<BTreeMap<PathBuf, (String, Option<History>)>>> =
         LazyLock::new(Default::default);
     const KEY: &str = "antigravity:conversations";
     let mut cache = CACHE.lock().map_err(|_| "Antigravity scan lock poisoned")?;
@@ -283,7 +285,7 @@ pub(super) fn sync(
         hash.update(stamp.as_bytes());
         hash.update([0]);
     }
-    let stamp = format!("v1:{:x}", hash.finalize());
+    let stamp = format!("v2:{:x}", hash.finalize());
     if store::cli_file_unchanged(db, KEY, &stamp)? {
         return Ok(());
     }
@@ -301,7 +303,7 @@ pub(super) fn sync(
             }
         }
     }
-    let records = aggregate(cache.values().map(|(_, h)| h));
+    let records = aggregate(cache.values().filter_map(|(_, h)| h.as_ref()));
     report.records += records.len();
     // A locked or malformed database is retried even if its timestamp does not change.
     let stamp = if report.errors.is_empty() {
@@ -375,6 +377,10 @@ mod tests {
         )
         .unwrap();
         fs::write(temp.path().join("damaged.db"), b"unfinished").unwrap();
+        Connection::open(temp.path().join("index.db"))
+            .unwrap()
+            .execute_batch("CREATE TABLE conversation_names(id TEXT)")
+            .unwrap();
         let mut ledger = store::open(&temp.path().join("ledger")).unwrap();
         let mut report = SourceReport::default();
         scan_source(

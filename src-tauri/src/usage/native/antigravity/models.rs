@@ -35,6 +35,13 @@ fn known_model(id: u32) -> Option<&'static str> {
         1322 => "gemini-3.8-flash-tiered",
         1402 => "claude-opus-5-5",
         1417 | 1418 | 1419 => "gemini-4-argon",
+        1427 | 1437 => "gemini-4-carbon",
+        1525..=1527 => "gemini-4-hydrogen",
+        1532 | 1533 => "gemini-4-neon",
+        1537 => "gemini-pro-orchestrator-neon",
+        1667 => "gemini-pro-orchestrator",
+        1669 => "gemini-4-hydrogen-orchestrator",
+        1681 => "gemini-pro-orchestrator-argon",
         _ => return None,
     })
 }

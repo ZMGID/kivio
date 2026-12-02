@@ -1,4 +1,8 @@
 mod antigravity;
+pub(super) mod cursor;
+pub(super) mod muse;
+mod opencode;
+mod t3_profiles;
 
 use super::*;
 use serde_json::Value;
@@ -28,6 +32,7 @@ const SOURCES: &[(&str, &str, &str, &str)] = &[
     ("claude", "Claude Code", "CLAUDE_CONFIG_DIR", ".claude"),
     ("grok", "Grok Build", "GROK_HOME", ".grok"),
     ("pi", "Pi", "PI_CODING_AGENT_DIR", ".pi/agent"),
+    ("muse", "Muse Code", "MUSE_HOME", ".local/share/muse"),
     (
         "antigravity",
         "Antigravity",
@@ -89,15 +94,28 @@ fn roots(id: &str, variable: &str, fallback: &str, home: &Path) -> Vec<PathBuf> 
                 paths.push(dir.join("antigravity-acp/conversations"));
             }
         }
+        paths.extend(t3_profiles::roots(id, home, configured("T3CODE_HOME")));
         return paths;
     }
-    let mut homes = vec![std::env::var(variable)
+    let process_home = std::env::var(variable)
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| expand(&s, home))
-        .unwrap_or_else(|| home.join(fallback))];
-    if let Some(value) = configured(variable).filter(|s| !s.trim().is_empty()) {
-        homes.push(expand(&value, home));
+        .filter(|s| !s.trim().is_empty());
+    let mut homes = Vec::new();
+    if process_home.is_none() {
+        homes.push(home.join(fallback));
+    }
+    for value in [process_home, configured(variable)].into_iter().flatten() {
+        if id == "opencode" {
+            homes.extend(
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| expand(s, home)),
+            );
+        } else if !value.trim().is_empty() {
+            homes.push(expand(&value, home));
+        }
     }
     let mut result = Vec::new();
     for base in homes {
@@ -106,7 +124,18 @@ fn roots(id: &str, variable: &str, fallback: &str, home: &Path) -> Vec<PathBuf> 
         }
         match id {
             "claude" => result.push(base.join("projects")),
-            "opencode" => result.push(base.join("opencode.db")),
+            "opencode" => result.push(base),
+            "pi" => {
+                if let Some(dir) = crate::external_agents::import::pi_configured_session_dir(
+                    &base.join("settings.json"),
+                ) {
+                    let path = expand(&dir, home);
+                    if path.is_absolute() {
+                        result.push(path);
+                    }
+                }
+                result.push(base.join("sessions"));
+            }
             "codex" => {
                 result.push(base.join("sessions"));
                 result.push(base.join("archived_sessions"));
@@ -115,6 +144,7 @@ fn roots(id: &str, variable: &str, fallback: &str, home: &Path) -> Vec<PathBuf> 
         }
     }
     if id == "pi" {
+        result.extend(t3_profiles::roots(id, home, configured("T3CODE_HOME")));
         if let Some(path) = configured("PI_CODING_AGENT_SESSION_DIR") {
             let p = expand(&path, home);
             if p.is_absolute() {
@@ -122,18 +152,25 @@ fn roots(id: &str, variable: &str, fallback: &str, home: &Path) -> Vec<PathBuf> 
             }
         }
     }
-    if id == "opencode" {
+    if matches!(id, "opencode" | "muse") {
         if let Some(path) = configured("XDG_DATA_HOME") {
             let p = expand(&path, home);
             if p.is_absolute() {
-                result.push(p.join("opencode/opencode.db"));
+                result.push(if id == "opencode" {
+                    p.join(id)
+                } else {
+                    p.join("muse/sessions")
+                });
             }
         }
     }
     result
 }
 
-pub(super) fn scan(dir: &Path) -> Result<ScanReport, String> {
+pub(super) fn scan(
+    dir: &Path,
+    muse_home: Result<Option<PathBuf>, String>,
+) -> Result<ScanReport, String> {
     // Refreshes from multiple windows share one scan; model-call writes use separate connections.
     static SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = SCAN.lock().map_err(|_| "CLI usage scan lock poisoned")?;
@@ -149,12 +186,15 @@ pub(super) fn scan(dir: &Path) -> Result<ScanReport, String> {
             label: label.into(),
             ..Default::default()
         };
-        scan_source(
-            &mut db,
-            id,
-            roots(id, variable, fallback, &home),
-            &mut source,
-        );
+        let mut directories = roots(id, variable, fallback, &home);
+        if id == "muse" {
+            match &muse_home {
+                Ok(Some(p)) => directories.push(p.join("sessions")),
+                Err(e) => source.errors.push(e.clone()),
+                Ok(None) => {}
+            }
+        }
+        scan_source(&mut db, id, directories, &mut source);
         report.sources.push(source);
     }
     Ok(report)
@@ -168,6 +208,11 @@ fn scan_source(
 ) {
     let mut visited = HashSet::new();
     let mut databases = BTreeMap::new();
+    let roots = if id == "opencode" {
+        opencode::history_files(roots, report)
+    } else {
+        roots
+    };
     for root in roots {
         if let Err(error) = visit_files(
             &root,
@@ -175,7 +220,11 @@ fn scan_source(
             report,
             &mut |path, canonical, metadata, report| {
                 if id == "antigravity" {
-                    if path.extension().is_some_and(|e| e == "db") {
+                    if path.extension().is_some_and(|e| e == "db")
+                        && path
+                            .file_name()
+                            .is_some_and(|n| n != "conversation_summaries.db")
+                    {
                         report.files += 1;
                         databases.insert(canonical.to_owned(), file_stamp(path, metadata, true)?);
                     }
@@ -236,7 +285,8 @@ fn scan_file(
     report: &mut SourceReport,
 ) -> Result<(), String> {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if id == "opencode" && name != "opencode.db" {
+    let sqlite = id == "opencode" && opencode::database_name(name);
+    if id == "opencode" && !sqlite && !name.ends_with(".json") {
         return Ok(());
     }
     if id != "opencode"
@@ -245,18 +295,27 @@ fn scan_file(
     {
         return Ok(());
     }
-    if id == "grok" && name != "updates.jsonl" || id == "kimi" && name != "wire.jsonl" {
+    if id == "grok" && name != "updates.jsonl"
+        || id == "kimi" && name != "wire.jsonl"
+        || id == "muse" && name != "session.jsonl"
+    {
         return Ok(());
     }
     report.files += 1;
-    let stamp = file_stamp(path, metadata, id == "opencode")?;
+    let stamp = file_stamp(path, metadata, sqlite)?;
+    let stamp = if matches!(id, "pi" | "claude" | "opencode") {
+        format!("v5:{stamp}")
+    } else {
+        stamp
+    };
     let key = format!("{id}:{}", canonical.display());
     if store::cli_file_unchanged(db, &key, &stamp)? {
         return Ok(());
     }
-    let (records, skipped, superseded) = if id == "opencode" {
-        let (records, skipped) = read_opencode(path)?;
-        (records, skipped, Vec::new())
+    let (records, skipped, superseded) = if sqlite {
+        opencode::read_database(path).map_err(|e| format!("Unsupported OpenCode history: {e}"))?
+    } else if id == "opencode" {
+        opencode::read_legacy(path)?
     } else {
         read_transcript(id, path)?
     };
@@ -323,11 +382,15 @@ fn record(
     if model.is_empty() || model == "<synthetic>" || !(1..=253_402_300_799_999).contains(&at) {
         return None;
     }
-    let provider: ModelProvider = serde_json::from_value(serde_json::json!({"id":format!("cli:{id}"),"name":SOURCES.iter().find(|s|s.0==id)?.1,"baseUrl":"","apiFormat":"openai_chat"})).ok()?;
-    let format = if id == "antigravity" {
-        "cli_antigravity"
+    let label = if id == "cursor" {
+        cursor::LABEL
     } else {
-        "cli_inclusive"
+        SOURCES.iter().find(|s| s.0 == id)?.1
+    };
+    let format = match id {
+        "antigravity" => "cli_antigravity",
+        "cursor" => "cli_cursor",
+        _ => "cli_inclusive",
     };
     let price = pricing::estimate(model, &usage, format, None);
     let reported = reported.filter(|v| v.is_finite() && *v >= 0.0);
@@ -355,8 +418,8 @@ fn record(
         first_token_ms: None,
         source: "cli".into(),
         operation: id.into(),
-        provider_id: provider.id,
-        provider_name: provider.name,
+        provider_id: format!("cli:{id}"),
+        provider_name: label.into(),
         model: model.into(),
         api_format: format.into(),
         status: "success".into(),
@@ -438,7 +501,7 @@ pub(super) fn merge_records(previous: &mut UsageRecord, next: &UsageRecord) {
                 ..Default::default()
             },
             &previous.api_format,
-            None,
+            previous.service_tier.as_deref(),
         );
         previous.cost_source = if previous.cost_usd.is_some() {
             "api_estimate"
@@ -517,6 +580,7 @@ fn pending_record(session: &str, pending: CodexPending) -> Option<UsageRecord> {
 
 #[derive(Default)]
 struct ParseState {
+    anonymous_claude: BTreeMap<String, usize>,
     session: String,
     file: String,
     model: String,
@@ -542,9 +606,25 @@ fn parse(id: &str, v: &Value, state: &mut ParseState, line: usize) -> Vec<UsageR
             if !u.is_object() {
                 return out;
             }
-            let key = format!("{}:{}", string(m, "id"), string(v, "requestId"));
+            let session = v["sessionId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&state.session);
+            let mut key = format!("{}:{}", string(m, "id"), string(v, "requestId"));
             if key == ":" {
-                return out;
+                key = match v["uuid"].as_str().filter(|uuid| !uuid.is_empty()) {
+                    Some(uuid) => format!("entry:{session}:{uuid}"),
+                    None => {
+                        let entry = identity(&[
+                            session,
+                            &at.unwrap_or_default().to_string(),
+                            string(m, "model"),
+                        ]);
+                        let occurrence = state.anonymous_claude.entry(entry.clone()).or_default();
+                        *occurrence += 1;
+                        format!("entry:{entry}:{occurrence}")
+                    }
+                };
             }
             let mut usage = tokens(
                 count(u, "input_tokens"),
@@ -558,7 +638,7 @@ fn parse(id: &str, v: &Value, state: &mut ParseState, line: usize) -> Vec<UsageR
             if let Some(r) = at.and_then(|at| {
                 record(
                     id,
-                    string(v, "sessionId"),
+                    session,
                     &key,
                     string(m, "model"),
                     at,
@@ -584,7 +664,7 @@ fn parse(id: &str, v: &Value, state: &mut ParseState, line: usize) -> Vec<UsageR
                 if let Some(r) = at.and_then(|at| {
                     record(
                         id,
-                        string(v, "sessionId"),
+                        session,
                         &format!("{key}:advisor:{index}"),
                         string(advisor, "model"),
                         at,
@@ -595,7 +675,13 @@ fn parse(id: &str, v: &Value, state: &mut ParseState, line: usize) -> Vec<UsageR
                     out.push(r);
                 }
             }
+            if u["speed"] == "fast" {
+                for row in &mut out {
+                    row.service_tier = Some("fast".into());
+                }
+            }
         }
+        "muse" => out.extend(muse::parse(v)),
         "pi" => {
             if string(v, "type") == "session" {
                 state.session = string(v, "id").into();
@@ -623,13 +709,14 @@ fn parse(id: &str, v: &Value, state: &mut ParseState, line: usize) -> Vec<UsageR
                     .unwrap_or(string(m, "model"))
             };
             let key = format!("{}:{}:{model}", string(v, "id"), string(v, "timestamp"));
-            let usage = tokens(
+            let mut usage = tokens(
                 count(u, "input"),
                 count(u, "output"),
                 count(u, "cacheRead"),
                 count(u, "cacheWrite"),
                 false,
             );
+            usage.reasoning_tokens = u["reasoning"].as_u64().map(|n| n.min(count(u, "output")));
             if let Some(r) = at.and_then(|at| {
                 record(
                     id,
@@ -965,7 +1052,12 @@ fn read_transcript(
     let mut reader = BufReader::new(input);
     let mut state = ParseState {
         file: path.to_string_lossy().into_owned(),
-        session: if id == "kimi" {
+        session: if id == "claude" {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        } else if id == "kimi" {
             path.ancestors()
                 .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("agents"))
                 .and_then(Path::parent)
@@ -1037,73 +1129,123 @@ fn read_transcript(
     Ok((records.into_values().collect(), skipped, state.superseded))
 }
 
-fn read_opencode(path: &Path) -> Result<(Vec<UsageRecord>, usize), String> {
-    let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| e.to_string())?;
-    let modern: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='session_message')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    let table = if modern { "session_message" } else { "message" };
-    let predicate = if modern {
-        "type='assistant'"
-    } else {
-        "json_extract(data,'$.role')='assistant'"
-    };
-    let mut stmt = db.prepare(&format!("SELECT id,session_id,json_object('tokens',json_extract(data,'$.tokens'),'cost',json_extract(data,'$.cost'),'time',json_extract(data,'$.time'),'model',json_extract(data,'$.model'),'modelID',json_extract(data,'$.modelID'),'providerID',json_extract(data,'$.providerID')) FROM {table} WHERE json_valid(data) AND {predicate} ORDER BY rowid")).map_err(|e|format!("Unsupported OpenCode history: {e}"))?;
-    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
-    let mut records = Vec::new();
-    let mut skipped = 0;
-    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        let key: String = row.get(0).map_err(|e| e.to_string())?;
-        let session: String = row.get(1).map_err(|e| e.to_string())?;
-        let raw: String = row.get(2).map_err(|e| e.to_string())?;
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-            skipped += 1;
-            continue;
-        };
-        let u = &v["tokens"];
-        let usage = tokens(
-            count(u, "input"),
-            count(u, "output").saturating_add(count(u, "reasoning")),
-            count(&u["cache"], "read"),
-            count(&u["cache"], "write"),
-            false,
-        );
-        let model = v["model"]["id"]
-            .as_str()
-            .or(v["model"]["modelID"].as_str())
-            .unwrap_or(string(&v, "modelID"));
-        let provider = v["model"]["providerID"]
-            .as_str()
-            .unwrap_or(string(&v, "providerID"));
-        let free = matches!(provider, "opencode" | "opencode-go") && model.ends_with("-free");
-        if let Some(r) = v["time"]["created"].as_i64().and_then(|at| {
-            record(
-                "opencode",
-                &session,
-                &key,
-                model,
-                at,
-                usage,
-                v["cost"]
-                    .as_f64()
-                    .filter(|n| *n > 0.0 || (free && *n == 0.0)),
-            )
-        }) {
-            records.push(r);
-        }
-    }
-    Ok((records, skipped))
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn mixed_opencode_history_counts_compaction_and_excludes_copied_fork_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history = tmp.path().join("history");
+        let legacy = history.join("storage/message/s");
+        fs::create_dir_all(&legacy).unwrap();
+        let db = rusqlite::Connection::open(history.join("opencode-preview.db")).unwrap();
+        db.execute_batch("CREATE TABLE message(id TEXT,session_id TEXT,data TEXT,time_created INTEGER);
+            CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,data TEXT,time_created INTEGER,seq INTEGER);
+            CREATE TABLE session_v2(id TEXT,fork_session_id TEXT,fork_boundary TEXT,time_created INTEGER);
+            INSERT INTO session_v2 VALUES('child','parent','{\"type\":\"through\",\"messageID\":\"original\"}',20000);").unwrap();
+        let v = json!({"modelID":"model","tokens":{"input":4,"output":5,"reasoning":2}});
+        for (id, s, kind, at, seq) in [
+            ("replay", "child", "assistant", 10000, 1),
+            ("original", "parent", "assistant", 10000, 1),
+            ("compact", "child", "compaction", 21000, 2),
+        ] {
+            db.execute(
+                "INSERT INTO session_message VALUES(?1,?2,?3,?4,?5,?6)",
+                rusqlite::params![id, s, kind, v.to_string(), at, seq],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO message VALUES('legacy','s',?1,22000)",
+            [v.to_string()],
+        )
+        .unwrap();
+        for id in ["legacy", "json-only", "replay"] {
+            let mut row = v.clone();
+            row["id"] = json!(id);
+            row["time"] = json!({"created":22000});
+            row["sessionID"] = json!("s");
+            fs::write(legacy.join(format!("{id}.json")), row.to_string()).unwrap();
+        }
+        let mut ledger = store::open(&tmp.path().join("ledger")).unwrap();
+        for _ in 0..2 {
+            let mut report = SourceReport::default();
+            scan_source(&mut ledger, "opencode", vec![history.clone()], &mut report);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            let totals = ledger
+                .query_row(
+                    "SELECT count(*),sum(total_tokens),sum(reasoning_tokens) FROM records",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(totals, (4, 44, 8));
+        }
+    }
+
+    #[test]
+    fn muse_replayed_review_keeps_one_inference_and_clamps_subsets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = json!({"schema_version":1,"record_type":"event","payload_type":"runtime.session","payload_schema_version":3,
+            "id":"first","recorded_at":1700000000000000i64,"stream":{"kind":"session","id":"session"},
+            "payload":{"source_run_record_id":"shared","event":{"kind":"automated_review_completed","model":{"model_id":"muse-test"},
+            "usage":{"input_tokens":12,"output_tokens":5,"cached_tokens":10,"cache_write_tokens":8,"reasoning_tokens":8}}}});
+        let first = v.to_string();
+        v["id"] = json!("copy");
+        v["stream"]["id"] = json!("fork");
+        let path = tmp.path().join("session.jsonl");
+        fs::write(&path, format!("{first}\n{v}\n")).unwrap();
+        let (rows, _, _) = read_transcript("muse", &path).unwrap();
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(
+            (
+                r.total_tokens,
+                r.cached_input_tokens,
+                r.cache_creation_input_tokens,
+                r.reasoning_tokens
+            ),
+            (Some(17), Some(10), Some(2), Some(5))
+        );
+        assert_eq!(r.created_at, 1700000000);
+        v["payload_schema_version"] = json!(2);
+        assert!(muse::parse(&v).is_none());
+    }
+
+    #[test]
+    fn t3_profile_discovery_reads_managed_antigravity_and_quoted_pi_launch_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join(".t3/userdata");
+        let profile = state.join("providers/antigravity/profile/antigravity-acp/conversations");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(state.join("settings.json"),json!({"providerInstances":{"custom":{"driver":"pi","config":{"launchArgs":"--model any --session-dir=\"~/Pi History\""}}}}).to_string()).unwrap();
+        assert!(t3_profiles::roots("antigravity", tmp.path(), None).contains(&profile));
+        assert!(t3_profiles::roots("pi", tmp.path(), None).contains(&tmp.path().join("Pi History")));
+    }
+
+    #[test]
+    fn anonymous_claude_entries_retain_identity_and_both_fast_model_tiers() {
+        let mut state = ParseState::default();
+        let v = json!({"type":"assistant","timestamp":"2026-11-14T00:00:00Z","sessionId":"s","message":{"model":"executor",
+            "usage":{"speed":"fast","input_tokens":10,"iterations":[{"type":"advisor_message","model":"advisor","output_tokens":3}]}}});
+        let rows = parse("claude", &v, &mut state, 1);
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|r| r.service_tier.as_deref() == Some("fast")));
+        assert_eq!(
+            rows[0].id,
+            parse("claude", &v, &mut ParseState::default(), 10)[0].id
+        );
+        assert_ne!(rows[0].id, parse("claude", &v, &mut state, 2)[0].id);
+    }
     #[test]
     #[ignore = "compares local Antigravity accounting metadata in a temporary ledger"]
     fn audit_real_antigravity_history() {
@@ -1217,7 +1359,7 @@ mod tests {
     async fn audit_real_cli_history() {
         let temp = tempfile::tempdir().unwrap();
         pricing::refresh(temp.path(), true).await.unwrap();
-        let report = scan(temp.path()).unwrap();
+        let report = scan(temp.path(), Ok(None)).unwrap();
         for source in report.sources {
             println!(
                 "SOURCE {} files={} records={} skipped={} errors={:?}",
@@ -1358,7 +1500,7 @@ mod tests {
             [v.to_string()],
         )
         .unwrap();
-        let (rows, _) = read_opencode(&path).unwrap();
+        let (rows, _, _) = opencode::read_database(&path).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].total_tokens, Some(108));
         assert_eq!(rows[0].cost_usd, Some(0.0));
@@ -1472,8 +1614,9 @@ mod tests {
             session: "s".into(),
             ..Default::default()
         };
-        let pi = json!({"type":"message","id":"m","timestamp":"2026-11-14T00:00:00Z","message":{"role":"assistant","model":"custom","usage":{"input":10,"output":5,"cacheRead":80,"cacheWrite":10,"cost":{"total":0.25}}}});
+        let pi = json!({"type":"message","id":"m","timestamp":"2026-11-14T00:00:00Z","message":{"role":"assistant","model":"custom","usage":{"input":10,"output":5,"reasoning":4,"cacheRead":80,"cacheWrite":10,"cost":{"total":0.25}}}});
         let rows = parse("pi", &pi, &mut state, 1);
+        assert_eq!(rows[0].reasoning_tokens, Some(4));
         assert_eq!(rows[0].total_tokens, Some(105));
         assert_eq!(rows[0].cost_usd, Some(0.25));
         let grok = json!({"params":{"sessionId":"s","_meta":{"agentTimestampMs":1794614400000i64},"update":{"sessionUpdate":"turn_completed","prompt_id":"p","usage":{"inputTokens":100,"outputTokens":5,"cachedReadTokens":80,"costUsdTicks":2500000000i64}}}});
@@ -1552,7 +1695,7 @@ mod tests {
             [value.to_string()],
         )
         .unwrap();
-        let (rows, skipped) = read_opencode(&path).unwrap();
+        let (rows, skipped, _) = opencode::read_database(&path).unwrap();
         assert_eq!(skipped, 0);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].total_tokens, Some(105));
