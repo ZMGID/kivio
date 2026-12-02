@@ -7,6 +7,8 @@ import { chatApi } from './api'
 import { api, type UpdateInfo } from '../api/tauri'
 import * as dialogs from '../components/dialogQueue'
 import * as nativeDialog from '@tauri-apps/plugin-dialog'
+import { emit } from '@tauri-apps/api/event'
+import { mockIPC } from '@tauri-apps/api/mocks'
 import { AppNoticeHost } from '../components/AppNotice'
 import { dismissNotice, getNotices } from '../components/appNoticeStore'
 import { Sidebar, type SidebarProps } from './Sidebar'
@@ -49,6 +51,7 @@ function conversation(id: string, title: string, project: ChatProject): Conversa
 
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   window.localStorage.removeItem('kivio-chat-sidebar-tab')
   act(() => getNotices().forEach(notice => dismissNotice(notice.id)))
 })
@@ -254,6 +257,9 @@ describe('Sidebar delegated conversations', () => {
     const child = conversation('worker', '正在打开的子对话', project1)
     const running = conversation('running-worker', '后台运行的子对话', project1)
     const ordinary = conversation('ordinary', '普通对话', project1)
+    vi.stubGlobal('__TAURI_INTERNALS__', {})
+    vi.stubGlobal('__TAURI_EVENT_PLUGIN_INTERNALS__', {})
+    mockIPC(cmd => cmd === 'chat_get_pending_delegation_parents' ? [parent.id] : undefined, { shouldMockEvents: true })
     vi.spyOn(chatApi, 'getSidebarConversations').mockResolvedValue({
       conversations: [ordinary],
       delegatedParents: { [child.id]: parent, [running.id]: parent },
@@ -263,13 +269,14 @@ describe('Sidebar delegated conversations', () => {
     vi.spyOn(chatApi, 'getAssistants').mockResolvedValue([])
     vi.spyOn(chatApi, 'getConversationPins').mockResolvedValue({})
 
-    render(
+    const sidebar = (generating: Set<string>, waits?: SidebarProps['waitingConversations']) => (
       <Sidebar
         lang="zh"
         currentConversationId={child.id}
         openConversation={child}
         optimisticConversations={[running]}
-        generatingConversationIds={new Set([running.id])}
+        generatingConversationIds={generating}
+        waitingConversations={waits}
         onSelectProject={vi.fn()}
         onSelectSet={vi.fn()}
         onSelectConversation={vi.fn()}
@@ -283,14 +290,26 @@ describe('Sidebar delegated conversations', () => {
         refreshKey={0}
         searchOpen={false}
         onSearchOpenChange={vi.fn()}
-      />,
+      />
     )
-
+    const pane = render(sidebar(new Set([running.id])))
     const row = await screen.findByRole('button', { name: parent.title })
     expect(row.closest('.kv-conv-row')).toHaveClass('is-active')
     expect(screen.getByRole('button', { name: ordinary.title })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: child.title })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: running.title })).not.toBeInTheDocument()
+    expect(await screen.findByRole('status', { name: '等待子任务' })).toBeVisible()
+    expect(row).toHaveAccessibleDescription('等待子任务')
+    expect(screen.getByRole('button', { name: ordinary.title })).not.toHaveAccessibleDescription('等待子任务')
+    await act(() => emit('chat-delegation-changed', []))
+    expect(screen.queryByRole('status', { name: '等待子任务' })).toBeNull()
+    await act(() => emit('chat-delegation-changed', [child.id]))
+    expect(row).toHaveAccessibleDescription('等待子任务')
+    pane.rerender(sidebar(new Set([parent.id])))
+    expect(screen.getByRole('status', { name: '正在生成' })).toBeVisible()
+    pane.rerender(sidebar(new Set([parent.id]), new Map([[parent.id, 'approval']])))
+    expect(row).toHaveAccessibleDescription('待审批')
+    pane.unmount()
   })
 
   it('drops and clears an open or running delegated child when its parent is archived', async () => {

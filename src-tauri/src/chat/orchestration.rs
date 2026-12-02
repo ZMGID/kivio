@@ -1366,6 +1366,13 @@ fn runtime_agent_id(runtime: &AgentRuntimeConfig) -> Option<&str> {
 }
 
 #[tauri::command]
+pub(crate) fn chat_get_pending_delegation_parents(
+    queue: tauri::State<'_, OrchestrationQueue>,
+) -> std::collections::BTreeSet<String> {
+    queue.pending_delegation_parents()
+}
+
+#[tauri::command]
 pub(crate) fn chat_get_delegation_projection(
     app: AppHandle,
     conversation_id: String,
@@ -2928,7 +2935,7 @@ mod kivio_agent_delegation_tests {
         use crate::settings::{ExternalCliAgentConfig, ModelProvider, Settings};
         use tauri::utils::config::AppDirectoriesOverride;
 
-        struct EnvRestore(std::collections::BTreeMap<String, ExternalCliAgentConfig>);
+        struct EnvRestore(std::collections::HashMap<String, ExternalCliAgentConfig>);
         impl Drop for EnvRestore {
             fn drop(&mut self) {
                 let mut reset = Settings::default();
@@ -2987,8 +2994,8 @@ mod kivio_agent_delegation_tests {
             settings.chat.external_cli_agents.insert(
                 def.id.to_string(),
                 ExternalCliAgentConfig {
-                    enabled: def.id == "codex" || def.id == "antigravity",
-                    binary_path: (def.id == "codex" || def.id == "antigravity")
+                    disabled: def.id != "codex" && def.id != "antigravity",
+                    path: (def.id == "codex" || def.id == "antigravity")
                         .then(|| cli_bin.to_string_lossy().into_owned())
                         .unwrap_or_default(),
                     ..Default::default()

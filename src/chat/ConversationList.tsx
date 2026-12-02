@@ -74,7 +74,10 @@ function prStateLabel(state: PullRequestState, t: I18n): string {
   }[state]
 }
 
-function waitingKindLabel(kind: ConversationWaitKind, t: I18n): string {
+export type SidebarWaitKind = ConversationWaitKind | 'delegation'
+
+function waitingKindLabel(kind: SidebarWaitKind, t: I18n): string {
+  if (kind === 'delegation') return t.chatWaitingSubtasks
   return kind === 'approval'
     ? t.chatWaitingApproval
     : kind === 'consent'
@@ -140,7 +143,7 @@ interface ConversationListProps {
   conversations: ConversationListItem[]
   currentConversationId?: string
   generatingConversationIds?: ReadonlySet<string>
-  waitingConversations?: ReadonlyMap<string, ConversationWaitKind>
+  waitingConversations?: ReadonlyMap<string, SidebarWaitKind>
   titleGeneratingConversationIds?: ReadonlySet<string>
   conversationRunMarks?: ReadonlyMap<string, ConversationRunMark>
   scheduledTaskNamesByConversation?: ReadonlyMap<string, string[]>

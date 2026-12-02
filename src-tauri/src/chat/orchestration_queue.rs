@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -1354,6 +1354,22 @@ impl OrchestrationQueue {
         })
     }
 
+    pub(super) fn pending_delegation_parents(&self) -> BTreeSet<String> {
+        let state = self.state.lock().unwrap();
+        let snapshot = &state.snapshot;
+        snapshot
+            .threads
+            .values()
+            .filter(|thread| {
+                thread.owner != VOICE_OWNER
+                    && thread.delegation().is_some_and(|task| {
+                        task.status.is_pending() || snapshot.waiting_for_children(task)
+                    })
+            })
+            .map(|thread| thread.owner.clone())
+            .collect()
+    }
+
     pub(super) fn delegation_projection(
         &self,
         conversation: &str,
@@ -1925,7 +1941,10 @@ impl OrchestrationQueue {
         let app_for_projection = app.clone();
         tauri::async_runtime::spawn(async move {
             while projection_changed.changed().await.is_ok() {
-                let _ = app_for_projection.emit("chat-delegation-changed", ());
+                let parents = app_for_projection
+                    .state::<Self>()
+                    .pending_delegation_parents();
+                let _ = app_for_projection.emit("chat-delegation-changed", parents);
             }
         });
         let threads: Vec<String> = self
@@ -2549,6 +2568,10 @@ mod tests {
         assert_eq!(queue.delegation_owners()[&first.id], "parent");
         assert_eq!(queue.children("parent"), vec![first.id]);
         assert_eq!(
+            queue.pending_delegation_parents(),
+            BTreeSet::from(["parent".into()])
+        );
+        assert_eq!(
             queue.lookup_request("parent", "delegate:once").unwrap().id,
             receipt.id
         );
@@ -2571,6 +2594,7 @@ mod tests {
                 AutomationTurnOutcome::Completed("result".into()),
             )
             .unwrap();
+        assert!(queue.pending_delegation_parents().is_empty());
         for index in 0..MAX_HISTORY_PER_THREAD {
             let work = queue
                 .save_enqueued("parent", &resumed.id, &format!("later {index}"), None)
@@ -3026,7 +3050,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let queue = queue_at(dir.path());
         queue.register_thread("child", "nested").unwrap();
-        let outer = enqueue(&queue, "outer");
+        let outer = queue
+            .save_enqueued("parent", "child", "outer", Some("delegate:outer"))
+            .unwrap();
         queue.claim_next("child", None, Ok(())).unwrap();
         let (inner, _) = queue
             .save_submission(
@@ -3052,6 +3078,10 @@ mod tests {
             QueueStatus::WaitingForChildren
         );
         assert!(queue.get("parent", &outer.id).unwrap().response.is_none());
+        assert_eq!(
+            queue.pending_delegation_parents(),
+            BTreeSet::from(["parent".into(), "child".into()])
+        );
         queue.claim_next("nested", None, Ok(())).unwrap();
         queue
             .finish_turn(
@@ -3066,6 +3096,10 @@ mod tests {
             QueueStatus::WaitingForChildren
         );
         assert!(queue.begin_notice("child", &inner.id, "wake-run").unwrap());
+        assert_eq!(
+            queue.pending_delegation_parents(),
+            BTreeSet::from(["parent".into()])
+        );
         queue.acknowledge("child", &inner.id).unwrap();
         assert_eq!(
             queue.get("parent", &outer.id).unwrap().status,
@@ -3082,6 +3116,7 @@ mod tests {
             queue.get("parent", &outer.id).unwrap().response.as_deref(),
             Some("combined answer")
         );
+        assert!(queue.pending_delegation_parents().is_empty());
     }
 
     #[test]

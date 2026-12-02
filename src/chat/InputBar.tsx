@@ -288,7 +288,6 @@ export interface InputBarProps {
   agentPlanState?: AgentPlanState | null
   agentTodoState?: AgentTodoState | null
   goalSlot?: ReactNode
-  backgroundTaskSlot?: ReactNode
   onAgentPlanModeChange?: (mode: AgentPlanMode) => void | Promise<void>
   enabledSkills?: SlashSkill[]
   onOpenSkillSettings?: () => void
@@ -374,7 +373,6 @@ export const InputBar = memo(function InputBar({
   agentPlanState = null,
   agentTodoState = null,
   goalSlot,
-  backgroundTaskSlot,
   onAgentPlanModeChange,
   enabledSkills = [],
   onOpenSkillSettings,
@@ -1758,7 +1756,7 @@ export const InputBar = memo(function InputBar({
           </div>
         )}
         {/* 状态条：集、目标及任务。 */}
-        {(statusBarVisible || todoBarVisible || goalSlot || backgroundTaskSlot) && (
+        {(statusBarVisible || todoBarVisible || goalSlot) && (
           <div className="chat-composer-status" data-tauri-drag-region="false">
             {statusBarVisible && (
               <div className="chat-composer-environment">
@@ -1783,7 +1781,6 @@ export const InputBar = memo(function InputBar({
             {!goalSlot && todoBarVisible && (
               <AgentTodoIndicator todoState={agentTodoState} placement="status" />
             )}
-            {backgroundTaskSlot}
           </div>
         )}
 

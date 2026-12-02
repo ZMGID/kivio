@@ -147,7 +147,7 @@ describe('StreamStatusLine', () => {
     const waiting = vi.spyOn(subagentsApi, 'waiting').mockResolvedValue(true)
     function Status({ active }: { active: boolean }) {
       const stop = useBackgroundTaskWait(active ? null : 'first', 'zh')
-      return <StreamStatusLine active={active} waitingInBackground={Boolean(stop)} lang="zh" />
+      return <StreamStatusLine active={active} backgroundWait={stop ? 'subagent' : undefined} lang="zh" />
     }
     const { rerender } = render(<Status active={false} />)
     await act(async () => {})

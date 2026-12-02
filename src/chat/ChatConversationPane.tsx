@@ -2,7 +2,7 @@ import { lazy, memo, Profiler, Suspense, useRef, useState, type ProfilerOnRender
 import { TriangleAlert, X } from 'lucide-react'
 import { ChatImageViewer } from './ChatImageViewer'
 import { ConversationLoadingState } from './ConversationLoadingState'
-import { DelegationComposerStatus, DelegationOrigin } from './DelegationConversationStatus'
+import { DelegationOrigin } from './DelegationConversationStatus'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { useConversationTransition } from './conversationTransitionStore'
 import { useStreamCoarse } from './streamingStore'
@@ -276,9 +276,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
             {pendingSlot}
 
             <VoiceComposerOrb lang={lang} conversationId={currentConversationId} />
-            <InputBar {...inputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait}
-              backgroundTaskSlot={!streaming && !streamFrozen && !awaitingConversation && currentConversationId
-                ? <DelegationComposerStatus conversationId={currentConversationId} lang={lang} /> : undefined} />
+            <InputBar {...inputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
           </>
         )}
         {awaitingConversation && <ConversationLoadingState />}

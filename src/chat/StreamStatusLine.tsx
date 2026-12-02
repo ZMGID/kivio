@@ -75,7 +75,7 @@ interface StreamStatusLineProps {
   /** 生成中（按检索/干活/说话/思考切脸 + 实时信息）；false = 闲置或出错脸 */
   active: boolean
   conversationId?: string | null
-  waitingInBackground?: boolean
+  backgroundWait?: 'subagent' | 'delegation'
   lang?: Lang
 }
 
@@ -115,7 +115,7 @@ function readLiveStats(now: number): LiveStats {
  * 读一次，token 从已流出的正文 + 思维链估算 —— 任何运行时（内置 / 外部 CLI）都有数，
  * 且和 Claude 一样随输出平滑上涨；后端的 live 用量事件太稀（每 planning 轮一次）不用。
  */
-export const StreamStatusLine = memo(function StreamStatusLine({ active, conversationId, waitingInBackground = false, lang = 'en' }: StreamStatusLineProps) {
+export const StreamStatusLine = memo(function StreamStatusLine({ active, conversationId, backgroundWait, lang = 'en' }: StreamStatusLineProps) {
   const { loading } = useConversationTransition()
   const [stats, setStats] = useState<LiveStats | null>(() => active ? readLiveStats(Date.now()) : null)
   const doneUntilRef = useRef(0)
@@ -166,7 +166,7 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
     else if (liveStats.waitingForWake) parts.push(i18n[lang].chatWaitingForScheduledWake)
   }
   // 后端的状态一行字优先，墨团别抢话。
-  const showQuip = quip && !waitingInBackground && !liveStats?.statusNote && !liveStats?.retryStatus && !liveStats?.waitingForJobs && !liveStats?.waitingForWake
+  const showQuip = quip && !backgroundWait && !liveStats?.statusNote && !liveStats?.retryStatus && !liveStats?.waitingForJobs && !liveStats?.waitingForWake
 
   return (
     // 常驻行切入生成态时不叠 chat-motion-fade-up：已可见节点置 0 透明度再上移 8px 会每次闪烁。
@@ -175,12 +175,12 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
     >
       {/* 贴行底：状态说明换成多行时墨墨不随行高居中而上下移动（生成中它固定在底部槽位）。 */}
       <span className="flex self-end">
-        <StreamStatusLogo mood={waitingInBackground || (active && liveStats?.waitingForWake && liveStats.running === 0) ? 'wait' : mood} paused={loading} />
+        <StreamStatusLogo mood={backgroundWait || (active && liveStats?.waitingForWake && liveStats.running === 0) ? 'wait' : mood} paused={loading} />
       </span>
-      {(waitingInBackground || (active && liveStats?.waitingForJobs)) && (
+      {(backgroundWait || (active && liveStats?.waitingForJobs)) && (
         <span className="sr-only" role="status">
           {lang === 'zh' ? '等待任务结果' : 'Waiting for task results'}
-          {waitingInBackground && (lang === 'zh' ? ' · Esc 停止等待' : ' · Esc to stop waiting')}
+          {backgroundWait === 'subagent' && (lang === 'zh' ? ' · Esc 停止等待' : ' · Esc to stop waiting')}
         </span>
       )}
       {(parts.length > 0 || showQuip) && (

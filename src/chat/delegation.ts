@@ -2,6 +2,7 @@ import { createContext, useCallback, useSyncExternalStore } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { record, text } from '../api/subagents'
+import { isTauriRuntime } from '../api/tauri'
 import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
 import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
 import { normalizeToolCallStatus } from './toolStatus'
@@ -100,6 +101,20 @@ type Subscription = {
 const subscriptions = new Map<string, Subscription>()
 const pendingStops = new Map<string, Promise<void>>()
 let projectionEvents: Promise<UnlistenFn | undefined> | undefined
+
+export async function watchPendingDelegationParents(notify: (parents: string[]) => void) {
+  if (!isTauriRuntime()) return () => {}
+  let receivedEvent = false
+  const unlisten = await listen<string[]>('chat-delegation-changed', ({ payload }) => {
+    if (!Array.isArray(payload)) return
+    receivedEvent = true
+    notify(payload)
+  })
+  void invoke<string[]>('chat_get_pending_delegation_parents').then(parents => {
+    if (!receivedEvent && Array.isArray(parents)) notify(parents)
+  }).catch(() => {})
+  return unlisten
+}
 
 function listenForProjectionChanges() {
   if (projectionEvents) return projectionEvents

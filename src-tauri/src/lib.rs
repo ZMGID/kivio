@@ -668,6 +668,7 @@ pub fn run() {
             chat::commands::catalog::chat_get_conversation,
             chat::orchestration::chat_get_delegated_task,
             chat::orchestration::chat_get_delegation_projection,
+            chat::orchestration::chat_get_pending_delegation_parents,
             chat::orchestration::chat_cancel_delegated_task,
             chat::commands::catalog::chat_get_conversation_window,
             chat::commands::catalog::chat_get_conversation_directory,

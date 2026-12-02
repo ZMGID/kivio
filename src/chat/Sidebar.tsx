@@ -8,7 +8,9 @@ import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus
 import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
 import { HighlightText } from './searchHighlight'
 import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, PluginIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
-import { ConversationList } from './ConversationList'
+import { ConversationList, type SidebarWaitKind } from './ConversationList'
+import { watchPendingDelegationParents } from './delegation'
+import { useTauriEvent } from './hooks/useTauriEvent'
 import type { ConversationRunMark } from './hooks/useConversationRunMarks'
 import type { ConversationWaitKind } from './runInteractionInbox'
 import { useScheduledTasks } from './scheduledTasks/useScheduledTasks'
@@ -649,7 +651,7 @@ export const Sidebar = memo(function Sidebar({
   lang,
   currentConversationId,
   generatingConversationIds = new Set(),
-  waitingConversations,
+  waitingConversations: interactionWaits,
   conversationRunMarks,
   optimisticConversations = [],
   openConversation = null,
@@ -747,6 +749,20 @@ export const Sidebar = memo(function Sidebar({
   )
   const [conversations, setConversations] = useState<ConversationListItem[]>([])
   const [delegatedParents, setDelegatedParents] = useState<SidebarConversations['delegatedParents']>({})
+  const [pendingParents, setPendingParents] = useState<string[]>([])
+  useTauriEvent(watchPendingDelegationParents, parents => {
+    setPendingParents(previous => previous.length === parents.length && previous.every((id, i) => id === parents[i])
+      ? previous : parents)
+  }, [])
+  const waitingConversations = useMemo(() => {
+    if (!pendingParents.length) return interactionWaits
+    const waits = new Map<string, SidebarWaitKind>(interactionWaits)
+    for (const id of pendingParents) {
+      const rowId = delegatedParents[id]?.id ?? id
+      if (!waits.has(rowId) && !generatingConversationIds.has(rowId)) waits.set(rowId, 'delegation')
+    }
+    return waits
+  }, [pendingParents, delegatedParents, generatingConversationIds, interactionWaits])
   const { tasks: scheduledTasks } = useScheduledTasks()
   const scheduledTaskNamesByConversation = useMemo(() => {
     const names = new Map<string, string[]>()

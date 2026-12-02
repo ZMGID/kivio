@@ -74,11 +74,12 @@ it('displays and opens a child before the parent CLI reports a tool result, then
   let child = task
   projection(() => [child])
   const mount = (toolCall?: ToolCallRecord) => render(<LangContext.Provider value="en">
-    <MessageList conversationId="conv-parent" messages={savedHistory(toolCall)} onOpenConversation={openConversation} />
+    <MessageList lang="en" conversationId="conv-parent" messages={savedHistory(toolCall)} onOpenConversation={openConversation} />
   </LangContext.Provider>)
   const first = mount()
   await act(async () => {})
   expect(screen.getByText('Reading source files', { exact: true })).toBeVisible()
+  expect(screen.getByRole('status')).toHaveTextContent(/^Waiting for task results$/)
   expect(invoke).toHaveBeenCalledWith('chat_get_delegation_projection', { conversationId: 'conv-parent' })
   fireEvent.click(screen.getByRole('button', { name: 'Check formatting' }))
   expect(openConversation).toHaveBeenCalledWith('conv-child')
@@ -89,6 +90,7 @@ it('displays and opens a child before the parent CLI reports a tool result, then
   child = { ...child, status: 'completed', waitingForInput: false, activity: null, result: 'Formatting verified.' }
   await act(async () => { await vi.advanceTimersByTimeAsync(500) })
   expect(screen.getByText('Formatting verified.')).toBeVisible()
+  expect(screen.queryByText('Waiting for task results')).toBeNull()
   first.unmount()
   mount(tool)
   await act(async () => {})

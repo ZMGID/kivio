@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { api, type BackgroundTaskInfo } from '../api/tauri'
 import { LangContext } from '../components/i18n'
-import { DelegationComposerStatus, DelegationOrigin } from './DelegationConversationStatus'
+import { DelegationOrigin } from './DelegationConversationStatus'
 import type { DelegationChild } from './delegation'
 import { stopBackgroundTask, useBackgroundTasks } from './useBackgroundTasks'
 import { BackgroundTasksPanel } from './dock/BackgroundTasksPanel'
@@ -93,12 +93,10 @@ describe('background task consumers', () => {
     const openConversation = vi.fn()
     render(<LangContext.Provider value="en">
       <BackgroundTasksPanel active lang="en" conversationId="parent" onOpenConversation={openConversation} />
-      <DelegationComposerStatus conversationId="parent" lang="en" />
       <DelegationOrigin conversationId="child" lang="en" onOpenConversation={openConversation} />
     </LangContext.Provider>)
     await act(async () => { await Promise.resolve() })
     expect(screen.getByText('Needs approval')).toBeVisible()
-    expect(screen.getByRole('status')).toHaveTextContent('1 delegated task in progress · 1 awaiting input')
     fireEvent.click(screen.getByRole('button', { name: /Review tests.*Awaiting input/ }))
     expect(openConversation).toHaveBeenLastCalledWith('child')
     const parentLink = screen.getByRole('button', { name: 'Open parent conversation Parent task' })
@@ -108,7 +106,6 @@ describe('background task consumers', () => {
     expect(openConversation).toHaveBeenLastCalledWith('parent')
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Stop Review tests' })) })
     expect(invoke).toHaveBeenCalledWith('chat_cancel_delegated_task', { conversationId: 'parent', taskId: 'job-1' })
-    expect(screen.queryByRole('status')).not.toBeInTheDocument()
     expect(screen.getByText('Review tests')).not.toBeVisible()
     fireEvent.click(screen.getByText('Finished · 1'))
     expect(screen.getByText('Cancelled')).toBeVisible()

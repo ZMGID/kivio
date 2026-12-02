@@ -21,7 +21,7 @@ import type { QueuedMessage } from './hooks/useMessageQueue'
 import { QueuedMessages } from './QueuedMessages'
 import { isNativeTaskToolCall, isSubagentTimelineSegment, userSteerId, userFollowUpId } from './segments'
 import { MessageBubble, type TurnWorkDisclosure } from './MessageBubble'
-import { DelegationProjectionContext, OpenDelegatedConversation, useDelegationProjection } from './delegation'
+import { DelegationProjectionContext, isDelegationPending, OpenDelegatedConversation, useDelegationProjection } from './delegation'
 import { DegradedAnswerCard } from './DegradedAnswerCard'
 import { MessageGroup } from './MessageGroup'
 import { useMultiAnswerViewMode } from './multiAnswerViewMode'
@@ -495,6 +495,9 @@ function MessageListBase({
   const streaming = coarse.streaming
   const streamFrozen = coarse.streamFrozen
   const liveRowActive = streaming || streamFrozen
+  const backgroundWait = liveRowActive ? undefined
+    : waitingForBackgroundTasks ? 'subagent'
+      : delegationProjection.children.some(child => isDelegationPending(child.status)) ? 'delegation' : undefined
 
   const error = coarse.streamError
 
@@ -3146,7 +3149,7 @@ function MessageListBase({
         {(messages.length > 0 || streaming) && (
           <div className="chat-reading-content">
             <StreamStatusLine conversationId={conversationId} active={streaming && !streamFrozen && !liveGroup}
-              waitingInBackground={!streaming && !streamFrozen && waitingForBackgroundTasks} lang={lang} />
+              backgroundWait={backgroundWait} lang={lang} />
           </div>
         )}
         <div className="chat-reading-content">
