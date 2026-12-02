@@ -10,6 +10,7 @@ import {
   isUserFollowUpToolCall,
   isUserSteerToolCall,
   positionSubagentTimeline,
+  resolveToolBrand,
   segmentToolCallId,
   summarizeToolGroup,
   userFollowUpId,
@@ -511,6 +512,31 @@ describe('summarizeToolGroup', () => {
     const summary = summarizeToolGroup(segments, toolCalls)
     expect(summary.text).toBe('检索 Notion')
     expect(summary.icon).toBe('notion')
+  })
+
+  it('summarizes single-server and mixed-server MCP clusters cleanly and resolves wrapped brands', () => {
+    const gh1 = tool({ id: 'g1', name: 'mcp__codex_apps__github.search_branches', source: 'external_cli' })
+    const gh2 = tool({ id: 'g2', name: 'mcp__codex_apps__github.get_file_contents', source: 'external_cli' })
+    const ctx = tool({ id: 'c1', name: 'mcp__context7__query-docs', source: 'external_cli' })
+
+    expect(resolveToolBrand(gh1)).toBe('github')
+    expect(resolveToolBrand(ctx)).toBeNull()
+
+    expect(summarizeToolGroup(
+      [toolSegment('t1', 1, 'g1'), toolSegment('t2', 2, 'g2')],
+      [gh1, gh2],
+    )).toMatchObject({
+      text: '使用 GitHub 集成',
+      icon: 'mcp',
+    })
+
+    expect(summarizeToolGroup(
+      [toolSegment('t1', 1, 'g1'), toolSegment('t2', 2, 'c1')],
+      [gh1, ctx],
+    )).toMatchObject({
+      text: '调用 MCP 工具',
+      icon: 'mcp',
+    })
   })
 
   it('categorizes Kivio native goal, automation, advisor, and config tools cleanly', () => {

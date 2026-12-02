@@ -6,6 +6,7 @@ import { foldToolName } from './askUserTools'
 import { normalizeToolCallStatus } from './toolStatus'
 import { isImageArtifact } from './artifacts'
 import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
+import { parseMcpToolCall } from './mcpToolDisplay'
 
 export function segmentToolCallId(segment: ChatMessageSegment): string {
   return segment.tool_call_id ?? segment.toolCallId ?? ''
@@ -307,6 +308,12 @@ const BRAND_TOKEN_MAP: Record<string, ToolBrandId> = {
   cloudflare: 'cloudflare',
   huggingface: 'huggingface',
   hf: 'huggingface',
+  aws: 'aws',
+  azure: 'azure',
+  gcp: 'google',
+  obsidian: 'obsidian',
+  snowflake: 'snowflake',
+  zapier: 'zapier',
 }
 
 function matchBrandToken(value: string): ToolBrandId | null {
@@ -342,6 +349,12 @@ export function resolveToolBrand(toolCall: ToolCallRecord): ToolBrandId | null {
       : recordObject(toolCall.structured_content ?? toolCall.structuredContent)
     const provider = recordString(structured?.provider)
     return provider ? matchBrandToken(provider) : null
+  }
+  const mcp = parseMcpToolCall(toolCall)
+  if (mcp) {
+    const mcpBrand = matchBrandToken(mcp.serverKey) ?? matchBrandToken(mcp.serverDisplayName)
+    if (mcpBrand) return mcpBrand
+    return null
   }
   const server = recordString(toolCall.server_name || toolCall.serverName || toolCall.server_id || toolCall.serverId)
   if (/^(?:kivio-server|kivio)$/i.test(server)) return null
@@ -1195,6 +1208,13 @@ function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
   if (kivioName && KIVIO_SUBAGENT_ORCHESTRATION_TOOLS.has(kivioName)) {
     return 'subAgent'
   }
+  const mcp = parseMcpToolCall(toolCall)
+  if (mcp) {
+    if (mcp.serverKey.includes('notion') || mcp.serverDisplayName.toLowerCase().includes('notion')) {
+      return 'notion'
+    }
+    return 'mcp'
+  }
   const raw = canonicalToolName(toolCall)
   if (isNativeTaskToolCall(toolCall) || (toolCall.source === 'external_cli' && (raw === 'agent' || raw === 'task' || raw === 'invoke_subagent' || raw === 'start_subagent' || raw === 'define_subagent' || raw === 'manage_subagents' || raw === 'send_message' || raw === 'swarm' || raw === 'list_subagent_models'))) {
     return 'subAgent'
@@ -1409,7 +1429,7 @@ function categoryFragment(category: ToolGroupCategory, count: number, fileCountK
     case 'notion':
       return '检索 Notion'
     case 'mcp':
-      return '调用外部工具'
+      return '调用 MCP 工具'
     case 'other':
     default:
       return '工具调用'
@@ -1519,6 +1539,18 @@ function buildGroupFragments(
         for (const path of toolPaths) paths.add(path)
       }
       return categoryFragment(category, allKnown ? paths.size : categoryTools.length, allKnown)
+    }
+    if (category === 'mcp') {
+      const serverNames = new Set(
+        categoryTools
+          .map((tool) => parseMcpToolCall(tool)?.serverDisplayName ?? '')
+          .filter(Boolean),
+      )
+      if (serverNames.size === 1) {
+        const [only] = serverNames
+        return `使用 ${only} 集成`
+      }
+      return categoryFragment(category, categoryTools.length)
     }
     return categoryFragment(category, categoryTools.length)
   })

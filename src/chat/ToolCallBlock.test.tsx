@@ -1588,9 +1588,9 @@ describe('ToolCallBlock', () => {
     expect(within(button).getByText('1/2')).toBeInTheDocument()
   })
 
-  it('keeps MCP tool names verbatim (normalization must not lowercase the display name)', () => {
-    // 归一化只用于 switch 匹配。MCP 工具名的大小写有意义，把它小写化会改坏显示。
-    render(
+  it('formats MCP tool names with integration prefix while preserving tool case', () => {
+    // 归一化只用于 switch 匹配。MCP 工具名的大小写有意义，去前缀后仍需保留原大小写。
+    const { container } = render(
       <ToolCallBlock
         toolCall={buildToolCall({
           toolName: 'mcp__notion__searchPages',
@@ -1599,7 +1599,74 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    expect(screen.getByText('mcp__notion__searchPages')).toBeInTheDocument()
+    const button = screen.getByRole('button')
+    expect(within(button).getByText('Notion · searchPages')).toBeInTheDocument()
+    expect(within(button).getByText('kivio')).toBeInTheDocument()
+    expect(container.querySelector('svg[data-tool-icon="notion-brand"]')).toBeVisible()
+  })
+
+  it('renders Codex wrapped MCP calls with brand icon, semantic parameter summary, and structured expanded args', async () => {
+    const user = userEvent.setup()
+    const { container } = render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'mcp__codex_apps__github.search_branches',
+          source: 'external_cli',
+          arguments: JSON.stringify({
+            owner: 'ZMGID',
+            page_size: 3,
+            query: 'main',
+            repo_name: 'eastforce-web',
+          }),
+          result_preview: JSON.stringify({
+            content: [{ type: 'text', text: 'main (default)' }],
+          }),
+        })}
+      />,
+    )
+    const button = screen.getByRole('button')
+    expect(within(button).getByText('GitHub · search_branches')).toBeInTheDocument()
+    expect(within(button).getByText('ZMGID/eastforce-web · main')).toBeInTheDocument()
+    expect(button).toHaveAttribute('title', 'MCP · GitHub · search_branches')
+    expect(container.querySelector('svg[data-tool-icon="github-brand"]')).toBeVisible()
+    expect(within(button).queryByText(/mcp__codex_apps__/)).not.toBeInTheDocument()
+    expect(within(button).queryByText(/page_size/)).not.toBeInTheDocument()
+
+    await user.click(button)
+    expect(screen.getByText('MCP · GitHub · search_branches')).toBeVisible()
+    expect(screen.getByText('repo_name')).toBeVisible()
+    expect(screen.getByText('eastforce-web')).toBeVisible()
+    expect(screen.getByText('main (default)')).toBeVisible()
+  })
+
+  it('uses the dedicated MCP icon for non-brand external CLI and ACP MCP calls, even when tool name collides with a builtin', () => {
+    const { container: c1 } = render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'mcp__context7__query-docs',
+          source: 'external_cli',
+          arguments: { libraryId: '/vercel/next.js', query: 'app router' },
+        })}
+      />,
+    )
+    expect(screen.getByText('Context7 · query-docs')).toBeVisible()
+    expect(screen.getByText('app router · /vercel/next.js')).toBeVisible()
+    expect(c1.querySelector('svg[data-tool-icon="mcp"]')).toBeVisible()
+
+    const { container: c2 } = render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'mcp__acme-docs__read_file',
+          source: 'external_cli',
+          arguments: { path: 'guide/intro.md' },
+        })}
+      />,
+    )
+    expect(screen.getByText('Acme Docs · read_file')).toBeVisible()
+    expect(screen.getByText('guide/intro.md')).toBeVisible()
+    expect(c2.querySelector('svg[data-tool-icon="mcp"]')).toBeVisible()
+    expect(c2.querySelector('svg[data-tool-icon="read"]')).toBeNull()
+    expect(screen.queryByRole('button', { name: /打开文件|Open file/i })).toBeNull()
   })
 
   it('still renders Kivio native snake_case tools unchanged', () => {

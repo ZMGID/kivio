@@ -115,4 +115,15 @@ describe('buildToolApprovalActions', () => {
     const actions = buildToolApprovalActions({ ...payload('create_pull_request'), sensitivity: 'once' }, false, ports())
     expect(actions.map(({ label }) => label)).toEqual(['拒绝', '允许一次'])
   })
+
+  it('formats MCP tool approval titles with the integration name instead of raw mcp prefixes', () => {
+    expect(toolApprovalTitle(payload('mcp__codex_apps__github.search_branches'))).toBe(
+      '允许使用 GitHub 集成调用 search_branches？',
+    )
+    expect(toolApprovalTitle({
+      ...payload('query_docs'),
+      source: 'mcp',
+      serverId: 'context7',
+    })).toBe('允许使用 Context7 集成调用 query_docs？')
+  })
 })
