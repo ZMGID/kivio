@@ -84,7 +84,7 @@ pub(crate) struct DeliveryInputs {
 impl DeliveryInputs {
     pub(crate) fn prompt(&self, text: String) -> String {
         if let Some(schema) = &self.output_schema {
-            return format!("{text}\n\nSubmit a value matching this JSON Schema using kivio_submit_output when available. Otherwise return only the matching JSON value in your final reply:\n{schema}");
+            return format!("{text}\n\nSubmit a value matching this JSON Schema using kivio_submit_output (via Kivio-server tool_call({{\"name\":\"kivio_submit_output\",\"arguments\":{{\"value\":...}}}}) or the on-demand kivio_submit_output tool) when available; if validation rejects it, fix the value and call again. Otherwise return only the matching JSON value in your final reply:\n{schema}");
         }
         text
     }

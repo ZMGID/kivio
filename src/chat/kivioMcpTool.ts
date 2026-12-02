@@ -199,12 +199,15 @@ export function kivioMcpWorkTarget(name: string, args: Record<string, unknown>):
     const subject = text(args.title) || text(args.task)
     return [agent, subject].filter(Boolean).join(' · ')
   }
-  if (name === 'create_threads' && Array.isArray(args.tasks) && args.tasks.length > 0) {
-    if (args.tasks.length === 1) {
-      const single = record(args.tasks[0])
-      return [text(single.agent), text(single.title) || text(single.task)].filter(Boolean).join(' · ') || '1 thread'
+  if (name === 'create_threads') {
+    const entries = Array.isArray(args.threads) ? args.threads : Array.isArray(args.tasks) ? args.tasks : null
+    if (entries && entries.length > 0) {
+      if (entries.length === 1) {
+        const single = record(entries[0])
+        return [text(single.agent), text(single.title) || text(single.prompt) || text(single.task)].filter(Boolean).join(' · ') || '1 thread'
+      }
+      return `${entries.length} threads`
     }
-    return `${args.tasks.length} threads`
   }
   if (name === 'kivio_thread_wait' && Array.isArray(args.thread_ids) && args.thread_ids.length > 1) {
     return `${args.thread_ids.length} threads`

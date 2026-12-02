@@ -397,14 +397,29 @@ async fn run_external_cli_reply_owned(
             .as_ref(),
         &conversation.additional_directories,
     );
-    let schedule_mcp = settings.chat_tools.native_tools.scheduled_tasks
-        && !crate::external_agents::wsl::is_wsl_target(&resolved_bin)
+    let kivio_mcp = matches!(
+        def.stream_format,
+        StreamFormat::ClaudeStreamJson
+            | StreamFormat::CodexAppServer
+            | StreamFormat::AcpJsonRpc
+            | StreamFormat::AntigravityAcp
+            | StreamFormat::PiRpc
+            | StreamFormat::DshJsonRpc
+    ) && !crate::external_agents::wsl::is_wsl_target(&resolved_bin)
         && app
             .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
             .is_some();
-    if !is_slash && schedule_mcp {
+    let schedule_mcp = kivio_mcp && settings.chat_tools.native_tools.scheduled_tasks;
+    if !is_slash && kivio_mcp {
         daemon_instructions.push_str("\n\n");
-        daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
+        daemon_instructions.push_str(crate::chat::orchestration::cli_runtime_instructions(
+            app,
+            conversation,
+        ));
+        if schedule_mcp {
+            daemon_instructions.push_str("\n\n");
+            daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
+        }
     }
 
     // A1：部分 CLI（目前只有 claude）的系统指令走**启动 flag** 而不是 prompt 正文。

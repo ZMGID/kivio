@@ -68,7 +68,7 @@ it.each([
   ['device_screenshot', {}, 'Screenshot device', ''],
   ['orchestrator_capabilities', { search: 'codex' }, 'List available agents', 'codex'],
   ['delegate_task', { agent: 'codex', task: 'Audit auth flow' }, 'Delegate task', 'codex · Audit auth flow'],
-  ['create_threads', { tasks: [{ agent: 'codex', task: 'One' }, { agent: 'claude', task: 'Two' }] }, 'Create threads', '2 threads'],
+  ['create_threads', { threads: [{ agent: 'codex', title: 'One' }, { agent: 'claude', title: 'Two' }] }, 'Create threads', '2 threads'],
   ['task_status', { task_id: 'job-1' }, 'Check task status', 'job-1'],
   ['kivio_thread_send', { thread_id: 'conv-1', text: 'Continue with tests' }, 'Send thread', 'Continue with tests'],
   ['kivio_thread_wait', { thread_ids: ['conv-1', 'conv-2'] }, 'Wait thread', '2 threads'],

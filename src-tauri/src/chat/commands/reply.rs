@@ -860,6 +860,23 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         );
         crate::chat::tool_on_demand::update_prompt(&mut prepared_prompt.context, &tools);
         let mut conversation_context = String::new();
+        let has_delegate_task = tools
+            .iter()
+            .any(|tool| tool.source == "native" && tool.name == "delegate_task");
+        let has_submit_output = tools.iter().any(|tool| {
+            tool.source == "native"
+                && tool.name == crate::chat::orchestration::SUBMIT_OUTPUT_TOOL_NAME
+        });
+        if let Some(orchestration_prompt) =
+            crate::chat::orchestration::builtin_runtime_instructions(
+                app,
+                &conversation.id,
+                has_delegate_task,
+                has_submit_output,
+            )
+        {
+            conversation_context.push_str(&format!("\n\n{orchestration_prompt}"));
+        }
         if !settings.chat.default_language.trim().is_empty() {
             conversation_context.push_str(&format!(
             "\n\nResponse language: answer in {} unless the user explicitly asks for another language; this setting overrides matching the user's language.",

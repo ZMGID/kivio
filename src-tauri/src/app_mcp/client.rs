@@ -178,13 +178,13 @@ impl ClientTool {
             Self::Stage => return json!({"name":self.name(),"description":"Stage file bytes in the current CLI session for sending as a message attachment.","inputSchema":UploadedFile::schema()}),
             Self::Discard => ("Discard a file staged in the current CLI session.",json!({"id":{"type":"string"}}),json!(["id"])),
             Self::SendFiles => ("Queue a durable message with staged attachments. Supply the same request_id to retry. Discard staged files when finished.",json!({"thread_id":{"type":"string"},"text":{"type":"string"},"request_id":{"type":"string"},"attachment_ids":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"type":"string"}}}),json!(["thread_id","text","attachment_ids"])),
-            Self::Output => ("Submit this running task's requested JSON value. The parent can read the validated output using task_status.",json!({"value":{}}),json!(["value"])),
+            Self::Output => (crate::chat::orchestration::SUBMIT_OUTPUT_DESCRIPTION,json!({"value":{}}),json!(["value"])),
             Self::Feedback => ("Prepare product feedback for Kivio. After approval, open the issue draft in the user's browser for review and submission. Include only the report text the user approved.",json!({"title":{"type":"string","minLength":1,"maxLength":120},"body":{"type":"string","minLength":1,"maxLength":1600}}),json!(["title","body"])),
             Self::Ask => {
                 let ask = ask_user::ask_user_tool();
                 return json!({"name":self.name(),"description":ask.description,"inputSchema":ask.input_schema});
             }
-            Self::Secret => ("Request one secret in a masked user card. Returns a single-use reference for kivio_secret_file, or a temporary file with delivery=file. Read only in the command that needs it. Expires after five minutes or on disconnection.", json!({"prompt":{"type":"string","minLength":1,"maxLength":320},"delivery":{"enum":["reference","file"]}}), json!(["prompt"])),
+            Self::Secret => ("Request a secret, password, token, API key, or PIN from the user in a masked card instead of asking in chat. Returns a single-use secret_ref for kivio_secret_file, or a temporary file path with delivery=\"file\" (for sudo: sudo -S -p '' <cmd> < \"$file\"). Read only in the command that needs it. Expires after five minutes or on disconnection.", json!({"prompt":{"type":"string","minLength":1,"maxLength":320},"delivery":{"enum":["reference","file"]}}), json!(["prompt"])),
             Self::Redeem => ("Exchange your session's one-use secret reference for its temporary file.", json!({"secret_ref":{"type":"string"}}),json!(["secret_ref"])),
             Self::Pending => ("List, read, or answer pending questions in an accessible thread. Private inputs and permission requests can only be answered by the user.",json!({"action":{"enum":["list","read","respond"]},"thread_id":{"type":"string"},"id":{"type":"string"},"answers":{"type":"object"}}),json!([])),
             Self::Message => ("Show the user a Markdown message in the current turn.",json!({"message":{"type":"string","minLength":1,"maxLength":16000}}),json!(["message"])),
