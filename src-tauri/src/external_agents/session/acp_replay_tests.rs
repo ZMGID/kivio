@@ -30,6 +30,7 @@ async fn offline_replay_grok_subagent_finishes_in_the_launching_turns_card() {
         default_reasoning: None,
         model_catalog: AcpModelCatalog::default(),
         terminals: None,
+        pending_fallback_instructions: None,
     };
     let (late, mut late_output) = mpsc::unbounded_channel();
     session.set_late_subagent_sink(std::sync::Arc::new(move |event| {

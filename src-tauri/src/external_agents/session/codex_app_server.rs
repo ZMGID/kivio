@@ -124,6 +124,7 @@ fn runtime_workspace_roots(cwd: &str, extra: &[String]) -> Vec<String> {
 /// path, or a capsule that did not exist when the thread was created). Model / sandbox for this
 /// turn go on `turn/start`. `excludeTurns` (0.148+) skips full-history hydration — deprecated for
 /// paginated threads since 0.155 — and we only read `thread.id` back anyway.
+#[cfg(test)]
 fn build_codex_thread_params(
     cwd: &str,
     sandbox_mode: &str,
@@ -132,11 +133,39 @@ fn build_codex_thread_params(
     resume_thread: Option<&str>,
     mcp: Option<(&str, &str)>,
 ) -> (&'static str, Value) {
+    build_codex_thread_params_with_instructions(
+        cwd,
+        sandbox_mode,
+        approval_policy,
+        model,
+        resume_thread,
+        mcp,
+        None,
+    )
+}
+
+fn build_codex_thread_params_with_instructions(
+    cwd: &str,
+    sandbox_mode: &str,
+    approval_policy: &str,
+    model: Option<&str>,
+    resume_thread: Option<&str>,
+    mcp: Option<(&str, &str)>,
+    developer_instructions: Option<&str>,
+) -> (&'static str, Value) {
+    let developer_instructions = developer_instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if let Some(tid) = resume_thread.filter(|tid| !tid.is_empty()) {
-        return (
-            "thread/resume",
-            json!({ "threadId": tid, "excludeTurns": true, "config": codex_thread_config(mcp) }),
-        );
+        let mut params = json!({
+            "threadId": tid,
+            "excludeTurns": true,
+            "config": codex_thread_config(mcp),
+        });
+        if let Some(instructions) = developer_instructions {
+            params["developerInstructions"] = json!(instructions);
+        }
+        return ("thread/resume", params);
     }
     let cwd_abs = absolute_workspace_path(cwd);
     let mut params = json!({});
@@ -149,6 +178,9 @@ fn build_codex_thread_params(
     params["approvalPolicy"] = json!(approval_policy);
     if let Some(model) = model {
         params["model"] = json!(model);
+    }
+    if let Some(instructions) = developer_instructions {
+        params["developerInstructions"] = json!(instructions);
     }
     ("thread/start", params)
 }
@@ -2163,6 +2195,30 @@ impl CodexAppServerSession {
         resume_thread: Option<&str>,
         mcp: Option<(&str, &str)>,
     ) -> Result<Self, String> {
+        Self::connect_with_instructions(
+            resolved_bin,
+            args,
+            cwd,
+            model,
+            sandbox,
+            resume_thread,
+            mcp,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_with_instructions(
+        resolved_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        model: Option<&str>,
+        sandbox: Option<&str>,
+        resume_thread: Option<&str>,
+        mcp: Option<(&str, &str)>,
+        developer_instructions: Option<&str>,
+    ) -> Result<Self, String> {
         let tier = normalize_codex_sandbox(sandbox);
         let sandbox_mode = codex_thread_sandbox(tier);
         let approval_policy = codex_approval_policy(Some(sandbox_mode));
@@ -2222,13 +2278,14 @@ impl CodexAppServerSession {
                 ensure_windows_sandbox(&mut reader, &mut stdin, &cwd_str, &mut next_id).await;
             }
 
-            let (method, params) = build_codex_thread_params(
+            let (method, params) = build_codex_thread_params_with_instructions(
                 &cwd_str,
                 sandbox_mode,
                 approval_policy,
                 chosen_model,
                 resume_thread.filter(|t| !t.is_empty()),
                 mcp,
+                developer_instructions,
             );
             let thread_rpc_id = next_id;
             next_id += 1;
@@ -6305,6 +6362,50 @@ mod tests {
                 "tool_timeout_sec": 630
             })
         );
+    }
+
+    #[test]
+    fn build_codex_thread_params_attaches_developer_instructions_on_start_and_resume() {
+        let (start_method, start_params) = build_codex_thread_params_with_instructions(
+            "/work",
+            "workspace-write",
+            "on-request",
+            Some("gpt-5.6-sol"),
+            None,
+            None,
+            Some("  kivio standing rules  "),
+        );
+        assert_eq!(start_method, "thread/start");
+        assert_eq!(
+            start_params["developerInstructions"],
+            json!("kivio standing rules")
+        );
+
+        let (resume_method, resume_params) = build_codex_thread_params_with_instructions(
+            "/work",
+            "workspace-write",
+            "on-request",
+            Some("gpt-5.6-sol"),
+            Some("thr_1"),
+            None,
+            Some("updated standing rules"),
+        );
+        assert_eq!(resume_method, "thread/resume");
+        assert_eq!(
+            resume_params["developerInstructions"],
+            json!("updated standing rules")
+        );
+
+        let (_, blank_params) = build_codex_thread_params_with_instructions(
+            "/work",
+            "workspace-write",
+            "on-request",
+            None,
+            Some("thr_1"),
+            None,
+            Some("   "),
+        );
+        assert!(blank_params.get("developerInstructions").is_none());
     }
 
     #[test]

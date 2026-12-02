@@ -524,13 +524,19 @@ async fn run_external_cli_reply_owned(
         }
     }
 
+    let native_protocol_instructions = !is_slash
+        && (def.stream_format == StreamFormat::CodexAppServer
+            || agent_id == "grok"
+            || (agent_id == "antigravity" && !resume_ctx.is_resuming));
+    let omit_daemon_from_prompt = system_prompt_file.is_some() || native_protocol_instructions;
     let composed = if is_slash {
         compose_external_prompt_passthrough(latest_user_message)
     } else {
         compose_external_prompt(
-            // 走启动 flag 的 CLI 不再把 instructions 拼进正文（否则同一份内容发两遍）。
-            // 其余 8 个 CLI 仍是正文注入 + `skip_instructions` 去重（spec 第 1 条）。
-            if system_prompt_file.is_some() {
+            // 走启动 flag（claude / pi）或协议原生通道（codex developerInstructions、
+            // grok _meta.rules、antigravity 首连 _meta.antigravity.systemPrompt.append）的轮次
+            // 不再把会话级指令拼进用户消息正文；其余 CLI 走 `<kivio_instructions>` 正文包裹。
+            if omit_daemon_from_prompt {
                 ""
             } else {
                 &daemon_instructions
@@ -579,14 +585,18 @@ async fn run_external_cli_reply_owned(
     }
     // Pi's native `fork` excludes the selected user message. When regenerating (or sending after
     // a rewind to) the very first turn, that leaves a blank native session, so the resubmitted
-    // prompt must carry the session instructions again. Non-root forks already retain the
-    // original first-turn instruction wrapper and use the ordinary resume prompt.
+    // prompt must carry the session instructions again unless `--append-system-prompt` already
+    // supplies them at launch.
     let mut pi_regenerate_root_prompt = pi_realign.then(|| {
         if is_slash {
             compose_external_prompt_passthrough(latest_user_message)
         } else {
             compose_external_prompt(
-                &daemon_instructions,
+                if system_prompt_file.is_some() {
+                    ""
+                } else {
+                    &daemon_instructions
+                },
                 skill_body.as_deref(),
                 skill_dir.as_deref(),
                 skill_folder.as_deref(),
@@ -655,15 +665,15 @@ async fn run_external_cli_reply_owned(
         );
         attachment_note.push_str(&image_note);
         attachment_note.push_str(&file_note);
-        composed.full_prompt.push_str(&image_note);
-        composed.full_prompt.push_str(&file_note);
+        composed.append_user_suffix(&image_note);
+        composed.append_user_suffix(&file_note);
         for prompt in pi_regenerate_root_prompt
             .iter_mut()
             .chain(rewind_first_prompt.iter_mut())
             .chain(return_prompt.iter_mut())
         {
-            prompt.full_prompt.push_str(&image_note);
-            prompt.full_prompt.push_str(&file_note);
+            prompt.append_user_suffix(&image_note);
+            prompt.append_user_suffix(&file_note);
         }
     }
 
@@ -786,21 +796,29 @@ async fn run_external_cli_reply_owned(
             ),
         );
     }
-    // A1：系统指令以 flag 追加（不改 `build_args` 的形状，也不动 `RuntimeContext` ——
-    // 那两处是所有 CLI 共用的，为一个 claude 专属 flag 加字段要牵动全部 def 与其单测）。
+    // A1：系统指令以启动 flag 追加（claude `--append-system-prompt-file` / pi `--append-system-prompt`）。
     let args = match system_prompt_file.as_deref() {
         Some(path) => {
             let mut args = args;
             let cli_path = crate::external_agents::wsl::path_for_cli(&resolved_bin, path);
-            args.extend(append_system_prompt_file_args(&cli_path));
-            // 续接的会话录下的系统提示与当前指令不同：关掉快照，否则新文件不生效。按「创建时
-            // 录的那份」判断而不是「上一轮」：快照只录首个请求，改过一次之后的每次重连都得关。
-            if resume_ctx.is_resuming && resume_ctx.recorded_prompt_stale {
+            if agent_id == "pi" {
                 args.extend(
-                    crate::external_agents::providers::claude::system_prompt_snapshot_off_args(
-                        crate::external_agents::spawn::cached_cli_version(&resolved_bin).as_deref(),
+                    crate::external_agents::providers::pi::append_pi_system_prompt_file_args(
+                        &cli_path,
                     ),
                 );
+            } else {
+                args.extend(append_system_prompt_file_args(&cli_path));
+                // 续接的会话录下的系统提示与当前指令不同：关掉快照，否则新文件不生效。按「创建时
+                // 录的那份」判断而不是「上一轮」：快照只录首个请求，改过一次之后的每次重连都得关。
+                if resume_ctx.is_resuming && resume_ctx.recorded_prompt_stale {
+                    args.extend(
+                        crate::external_agents::providers::claude::system_prompt_snapshot_off_args(
+                            crate::external_agents::spawn::cached_cli_version(&resolved_bin)
+                                .as_deref(),
+                        ),
+                    );
+                }
             }
             args
         }
@@ -1023,18 +1041,24 @@ async fn run_external_cli_reply_owned(
                 }
             }
             if persistent {
-                // 本轮的启动配置指纹：变了就换进程（spec 第 8 条）。指令哈希只在**真的注入了**
-                // `--append-system-prompt-file` 时才有值——斜杠命令那一轮不注入，不参与判定。
+                // 本轮的启动配置指纹：变了就换进程（spec 第 8 条）。指令哈希在通过启动文件
+                // （claude / pi）或线程握手 `developerInstructions`（codex）注入时参与判定；
+                // 斜杠命令那一轮不注入，传 `None` 保持复用。
+                let launch_instructions_hash = (!is_slash
+                    && (system_prompt_file.is_some()
+                        || def.stream_format == StreamFormat::CodexAppServer))
+                    .then(|| stable_prompt_hash(daemon_instructions.trim()));
+                let session_instructions = (!is_slash
+                    && (def.stream_format == StreamFormat::CodexAppServer
+                        || matches!(agent_id.as_str(), "grok" | "antigravity")))
+                    .then_some(daemon_instructions.trim());
                 let mut launch_config = launch_config_for_turn(
                     def.stream_format,
                     conversation.agent_runtime.external_model.as_deref(),
                     wire_reasoning,
                     conversation.agent_runtime.external_sandbox.as_deref(),
                     conversation.agent_runtime.external_agent_preset.as_deref(),
-                    system_prompt_file
-                        .as_ref()
-                        .map(|_| stable_prompt_hash(daemon_instructions.trim()))
-                        .as_deref(),
+                    launch_instructions_hash.as_deref(),
                     &additional_dirs_key,
                 );
                 launch_config.identity = Some(launch_identity.clone());
@@ -1052,8 +1076,11 @@ async fn run_external_cli_reply_owned(
                     && def.stream_format == StreamFormat::AntigravityAcp)
                     .then_some(|recovery: &Conversation| {
                         let request = format!("{latest_user_message}{attachment_note}");
+                        // Replacement `session/new` injects `daemon_instructions` via ACP `_meta`
+                        // (or `pending_fallback_instructions` on older binaries), so keep the
+                        // handoff prompt free of duplicate standing instructions.
                         let first_prompt = compose_external_prompt(
-                            &daemon_instructions,
+                            "",
                             skill_body.as_deref(),
                             skill_dir.as_deref(),
                             skill_folder.as_deref(),
@@ -1085,6 +1112,7 @@ async fn run_external_cli_reply_owned(
                     build_options.reasoning.clone(),
                     conversation.agent_runtime.external_sandbox.clone(),
                     conversation.agent_runtime.external_agent_preset.clone(),
+                    session_instructions,
                     &launch_config,
                     resume_ctx.is_resuming,
                     rewind_first_prompt
@@ -1804,6 +1832,7 @@ async fn run_persistent_turn<E, C>(
     reasoning: Option<String>,
     sandbox: Option<String>,
     preset: Option<String>,
+    session_instructions: Option<&str>,
     launch_config: &LaunchConfig,
     argv_resumes: bool,
     first_prompt: &str,
@@ -2018,6 +2047,7 @@ where
                     reasoning.as_deref(),
                     sandbox.as_deref(),
                     preset.as_deref(),
+                    session_instructions,
                     resume_native.clone(),
                     additional_directories,
                     rewind.codex_visible_users.as_deref(),
@@ -2078,6 +2108,7 @@ where
                             reasoning.as_deref(),
                             sandbox.as_deref(),
                             preset.as_deref(),
+                            session_instructions,
                             None,
                             additional_directories,
                             None,
@@ -2103,6 +2134,7 @@ where
                             reasoning.as_deref(),
                             sandbox.as_deref(),
                             preset.as_deref(),
+                            session_instructions,
                             None,
                             additional_directories,
                             None,
@@ -2139,6 +2171,7 @@ where
                         reasoning.as_deref(),
                         sandbox.as_deref(),
                         preset.as_deref(),
+                        session_instructions,
                         None,
                         additional_directories,
                         None,
@@ -2353,6 +2386,7 @@ where
             reasoning.as_deref(),
             sandbox.as_deref(),
             preset.as_deref(),
+            session_instructions,
             launch_config,
             resumable_native.clone(),
             additional_directories,
@@ -2458,6 +2492,7 @@ async fn reconnect_fresh(
     reasoning: Option<&str>,
     sandbox: Option<&str>,
     preset: Option<&str>,
+    session_instructions: Option<&str>,
     launch_config: &LaunchConfig,
     resume_native: Option<String>,
     additional_directories: &[String],
@@ -2491,6 +2526,7 @@ async fn reconnect_fresh(
         reasoning,
         sandbox,
         preset,
+        session_instructions,
         resume_native,
         additional_directories,
         None,
@@ -2568,10 +2604,15 @@ fn launch_config_for_turn(
         };
     }
     if matches!(protocol, StreamFormat::PiRpc) {
-        return LaunchConfig::default();
+        return LaunchConfig {
+            instructions: instructions_hash.map(str::to_string),
+            ..LaunchConfig::default()
+        };
     }
     if matches!(protocol, StreamFormat::CodexAppServer) {
-        return crate::external_agents::providers::codex::launch_config(sandbox);
+        let mut cfg = crate::external_agents::providers::codex::launch_config(sandbox);
+        cfg.instructions = instructions_hash.map(str::to_string);
+        return cfg;
     }
     if matches!(protocol, StreamFormat::AcpJsonRpc) {
         return LaunchConfig {
@@ -2635,15 +2676,8 @@ fn persistent_turn_prompt<'a>(
     attachment_note: &'a str,
 ) -> std::borrow::Cow<'a, str> {
     match protocol {
-        StreamFormat::CodexAppServer
-            if crate::external_agents::session::codex_app_server::codex_skill_command(
-                latest_user_message,
-            )
-            .is_some() =>
-        {
-            composed_prompt.into()
-        }
         StreamFormat::ClaudeStreamJson
+        | StreamFormat::CodexAppServer
         | StreamFormat::DshJsonRpc
         | StreamFormat::PiRpc
         | StreamFormat::AntigravityAcp => composed_prompt.into(),
@@ -4319,6 +4353,7 @@ async fn connect_persistent_session(
     reasoning: Option<&str>,
     sandbox: Option<&str>,
     preset: Option<&str>,
+    session_instructions: Option<&str>,
     resume_native: Option<String>,
     additional_directories: &[String],
     // Codex only: after resuming, revert the thread to these visible prompts (see
@@ -4456,7 +4491,7 @@ async fn connect_persistent_session(
                         // time the user opened this conversation, we resumed the empty one.
                         // Missing-thread is classified one layer up (`is_missing_codex_thread_error`)
                         // and only then do we drop the binding and start fresh.
-                        let session = CodexAppServerSession::connect(
+                        let session = CodexAppServerSession::connect_with_instructions(
                             resolved_bin,
                             args,
                             cwd,
@@ -4464,6 +4499,7 @@ async fn connect_persistent_session(
                             sandbox,
                             Some(tid),
                             mcp,
+                            session_instructions,
                         )
                         .await
                         .map_err(|err| {
@@ -4489,7 +4525,7 @@ async fn connect_persistent_session(
                         }
                         .identified(&identity));
                     }
-                    let session = CodexAppServerSession::connect(
+                    let session = CodexAppServerSession::connect_with_instructions(
                         resolved_bin,
                         args,
                         cwd,
@@ -4497,6 +4533,7 @@ async fn connect_persistent_session(
                         sandbox,
                         None,
                         mcp,
+                        session_instructions,
                     )
                     .await?;
                     let id = session.thread_id().to_string();
@@ -4516,7 +4553,7 @@ async fn connect_persistent_session(
                         .as_deref()
                         .map(str::trim)
                         .filter(|id| !id.is_empty());
-                    let mut session = AcpSession::connect(
+                    let mut session = AcpSession::connect_with_instructions(
                         agent_id,
                         resolved_bin,
                         args,
@@ -4527,6 +4564,7 @@ async fn connect_persistent_session(
                         chat_credential.as_ref(),
                         sid,
                         additional_directories,
+                        session_instructions,
                     )
                     .await?;
                     if agent_id == "grok" {
@@ -8792,17 +8830,17 @@ mod tests {
             LaunchConfig::default(),
             "ACP 附加目录变化必须换进程，session/new 才能重发 additionalDirectories"
         );
-        let pi = |model, reasoning| {
-            launch_config_for_turn(StreamFormat::PiRpc, model, reasoning, None, None, None, "")
+        let pi = |model, reasoning, hash| {
+            launch_config_for_turn(StreamFormat::PiRpc, model, reasoning, None, None, hash, "")
         };
         assert_eq!(
-            pi(Some("opus"), Some("high")),
-            pi(Some("opus"), Some("high"))
+            pi(Some("opus"), Some("high"), Some("h1")),
+            pi(Some("sonnet"), Some("low"), Some("h1"))
         );
-        assert_eq!(
-            pi(Some("opus"), Some("high")),
-            pi(Some("sonnet"), Some("low"))
-        );
+        assert!(!pi(Some("opus"), Some("high"), Some("h1"))
+            .accepts(&pi(Some("opus"), Some("high"), Some("h2"))));
+        assert!(pi(Some("opus"), Some("high"), Some("h1"))
+            .accepts(&pi(Some("opus"), Some("high"), None)));
     }
 
     /// 真正的启动 flag 任一变化都要触发重连（`accepts` 为 false）；全都没变则复用。
@@ -8854,58 +8892,61 @@ mod tests {
         assert!(with(Some("sonnet")).accepts(&with(None)));
     }
 
-    /// Codex sandbox 切档需重连以重新解析策略：未选与「完全」是同一档。
-    /// model / effort 每轮都能带，换它们不该重连。
+    /// Codex sandbox 或系统指令切档需重连以重新解析策略 / 续传新的 `developerInstructions`：
+    /// 未选与「完全」是同一档；model / effort 每轮都能带，换它们不该重连。
     #[test]
     fn codex_sandbox_change_forces_a_reconnect() {
-        let with = |model, reasoning, sandbox| {
+        let with = |model, reasoning, sandbox, hash| {
             launch_config_for_turn(
                 StreamFormat::CodexAppServer,
                 model,
                 reasoning,
                 sandbox,
                 None,
-                Some("ignored"),
+                hash,
                 "",
             )
         };
-        let workspace = with(None, None, Some("workspace-write"));
+        let workspace = with(None, None, Some("workspace-write"), Some("h1"));
         assert_eq!(workspace.flags, "workspace-write");
-        assert!(workspace.instructions.is_none());
-        assert!(workspace.accepts(&with(None, None, Some("workspace-write"))));
-        assert!(!workspace.accepts(&with(Some("gpt-5.6-sol"), Some("high"), None)));
-        assert!(!workspace.accepts(&with(None, None, Some("danger-full-access"))));
-        assert!(!workspace.accepts(&with(None, None, Some("read-only"))));
-        let full = with(None, None, Some("danger-full-access"));
+        assert_eq!(workspace.instructions.as_deref(), Some("h1"));
+        assert!(workspace.accepts(&with(None, None, Some("workspace-write"), Some("h1"))));
+        assert!(workspace.accepts(&with(None, None, Some("workspace-write"), None)));
+        assert!(!workspace.accepts(&with(None, None, Some("workspace-write"), Some("h2"))));
+        assert!(!workspace.accepts(&with(Some("gpt-5.6-sol"), Some("high"), None, Some("h1"))));
+        assert!(!workspace.accepts(&with(None, None, Some("danger-full-access"), Some("h1"))));
+        assert!(!workspace.accepts(&with(None, None, Some("read-only"), Some("h1"))));
+        let full = with(None, None, Some("danger-full-access"), Some("h1"));
         assert_eq!(full.flags, "danger-full-access");
-        assert!(full.accepts(&with(None, None, None)));
+        assert!(full.accepts(&with(None, None, None, Some("h1"))));
         assert!(full.accepts(&with(
             Some("gpt-5.5"),
             Some("low"),
-            Some("danger-full-access")
+            Some("danger-full-access"),
+            Some("h1")
         )));
         assert!(!full.accepts(&workspace));
     }
 
-    /// claude / dsh 每轮都发整份 composed prompt：会话级指令不在正文里，剩下的
-    /// skill 正文 + 附件路径说明是 per-turn 的，只发最新用户消息会让它们从第 2 轮起静默消失。
+    /// claude / codex / pi / dsh 每轮都发整份 composed prompt：会话级指令走启动参数或
+    /// 线程握手，正文里只剩 active skill 正文 + 附件路径说明 + 用户消息。
     #[test]
     fn claude_and_dsh_send_the_full_composed_prompt_every_turn() {
         let composed = "## Skill: pdf\n<body>\n\n# 附带文件\nPath: C:\\\\tmp\\\\a.pdf\n\n用户消息";
         let latest = "用户消息";
-        assert_eq!(
-            persistent_turn_prompt(StreamFormat::ClaudeStreamJson, composed, latest, ""),
-            composed
-        );
-        assert_eq!(
-            persistent_turn_prompt(StreamFormat::DshJsonRpc, composed, latest, ""),
-            composed
-        );
-        // codex / ACP 的 full_prompt 首轮含指令，复用轮只发最新消息（保持原行为）。
-        assert_eq!(
-            persistent_turn_prompt(StreamFormat::CodexAppServer, composed, latest, ""),
-            latest
-        );
+        for protocol in [
+            StreamFormat::ClaudeStreamJson,
+            StreamFormat::CodexAppServer,
+            StreamFormat::PiRpc,
+            StreamFormat::DshJsonRpc,
+            StreamFormat::AntigravityAcp,
+        ] {
+            assert_eq!(
+                persistent_turn_prompt(protocol, composed, latest, ""),
+                composed
+            );
+        }
+        // 通用 ACP（opencode / gemini / kimi / hermes）的 full_prompt 首轮含指令，复用轮只发最新消息。
         assert_eq!(
             persistent_turn_prompt(StreamFormat::AcpJsonRpc, composed, latest, ""),
             latest
@@ -8914,17 +8955,15 @@ mod tests {
 
     #[test]
     fn reused_native_turn_preserves_attachment_paths_without_repeating_instructions() {
-        for protocol in [StreamFormat::CodexAppServer, StreamFormat::AcpJsonRpc] {
-            assert_eq!(
-                persistent_turn_prompt(
-                    protocol,
-                    "SESSION INSTRUCTIONS\nlook\nImage: /work/picture.png",
-                    "look",
-                    "\nImage: /work/picture.png",
-                ),
-                "look\nImage: /work/picture.png"
-            );
-        }
+        assert_eq!(
+            persistent_turn_prompt(
+                StreamFormat::AcpJsonRpc,
+                "SESSION INSTRUCTIONS\nlook\nImage: /work/picture.png",
+                "look",
+                "\nImage: /work/picture.png",
+            ),
+            "look\nImage: /work/picture.png"
+        );
     }
 
     #[test]

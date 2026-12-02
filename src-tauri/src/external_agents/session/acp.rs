@@ -92,6 +92,15 @@ fn build_session_new_params(
     mcp_servers: &[Value],
     additional_directories: Option<&[String]>,
 ) -> Value {
+    build_session_new_params_with_meta(cwd, mcp_servers, additional_directories, None)
+}
+
+fn build_session_new_params_with_meta(
+    cwd: &Path,
+    mcp_servers: &[Value],
+    additional_directories: Option<&[String]>,
+    meta: Option<Value>,
+) -> Value {
     let mut params = json!({
         "cwd": cwd.to_string_lossy(),
         "mcpServers": mcp_servers,
@@ -99,7 +108,44 @@ fn build_session_new_params(
     if let Some(dirs) = additional_directories {
         params["additionalDirectories"] = json!(dirs);
     }
+    if let Some(meta) = meta {
+        params["_meta"] = meta;
+    }
     params
+}
+
+/// Resolve native ACP `session/new` `_meta` system instructions vs. first-turn prompt fallback.
+///
+/// - `grok` accepts `_meta.rules` on `session/new` (persisted with the session across `session/load`).
+/// - `antigravity` advertises `agentCapabilities._meta.antigravity.systemPrompt.append: true` at
+///   `initialize` and accepts `_meta.antigravity.systemPrompt.append` on `session/new`; older
+///   binaries without that capability fall back to prepending `<kivio_instructions>` on turn 1.
+fn acp_session_new_instructions_meta(
+    agent_id: &str,
+    init_result: &Value,
+    session_instructions: Option<&str>,
+) -> (Option<Value>, Option<String>) {
+    let Some(text) = session_instructions.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    match agent_id {
+        "grok" => (Some(json!({ "rules": text })), None),
+        "antigravity" => {
+            if init_result
+                .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                (
+                    Some(json!({ "antigravity": { "systemPrompt": { "append": text } } })),
+                    None,
+                )
+            } else {
+                (None, Some(text.to_string()))
+            }
+        }
+        _ => (None, None),
+    }
 }
 
 fn build_session_load_params(
@@ -2058,6 +2104,7 @@ pub struct AcpSession {
     default_reasoning: Option<String>,
     model_catalog: AcpModelCatalog,
     terminals: Option<AcpTerminalHost>,
+    pending_fallback_instructions: Option<String>,
 }
 
 /// Sentinel returned by `run_turn` when a config change (reasoning without a config option) can
@@ -2269,6 +2316,37 @@ impl AcpSession {
         resume_session: Option<&str>,
         additional_directories: &[String],
     ) -> Result<Self, String> {
+        Self::connect_with_instructions(
+            agent_id,
+            resolved_bin,
+            args,
+            cwd,
+            model,
+            reasoning,
+            mode,
+            mcp,
+            resume_session,
+            additional_directories,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn connect_with_instructions(
+        agent_id: &str,
+        resolved_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        model: Option<&str>,
+        reasoning: Option<&str>,
+        // 会话模式（OpenCode build / plan），取自权限胶囊；CLI 没自报该值时忽略。
+        mode: Option<&str>,
+        mcp: Option<&crate::app_mcp::McpCredential>,
+        resume_session: Option<&str>,
+        additional_directories: &[String],
+        session_instructions: Option<&str>,
+    ) -> Result<Self, String> {
         let mut command = crate::external_agents::spawn::cli_command(resolved_bin);
         let antigravity = agent_id == "antigravity";
         let kivio_tools = ManagedAcpTools {
@@ -2357,7 +2435,7 @@ impl AcpSession {
             let mut model_catalog =
                 AcpModelCatalog::from_initialize(&init_result, resume_session.is_some());
             let mut next_id: u64 = 2;
-            let (result, session_id) = match resume_session {
+            let (result, session_id, pending_fallback_instructions) = match resume_session {
                 Some(sid) => {
                     let mut attempts = Vec::new();
                     if antigravity
@@ -2427,17 +2505,23 @@ impl AcpSession {
                     let result = loaded.ok_or_else(|| {
                         last_err.unwrap_or_else(|| format!("session/load: session {sid} not found"))
                     })?;
-                    (result, sid.to_string())
+                    (result, sid.to_string(), None)
                 }
                 None => {
+                    let (meta, fallback_instructions) = acp_session_new_instructions_meta(
+                        agent_id,
+                        &init_result,
+                        session_instructions,
+                    );
                     write_rpc(
                         &mut stdin,
                         next_id,
                         "session/new",
-                        build_session_new_params(
+                        build_session_new_params_with_meta(
                             &cli_protocol_cwd(resolved_bin, cwd),
                             &mcp_servers,
                             additional_directories,
+                            meta,
                         ),
                     )
                     .await
@@ -2460,7 +2544,7 @@ impl AcpSession {
                         .filter(|id| !id.is_empty())
                         .map(str::to_string)
                         .ok_or_else(|| "session-new: invalid session/new response".to_string())?;
-                    (result, session_id)
+                    (result, session_id, fallback_instructions)
                 }
             };
 
@@ -2546,6 +2630,7 @@ impl AcpSession {
                 chosen_model,
                 current_reasoning,
                 model_catalog,
+                pending_fallback_instructions,
             ))
         }
         .await;
@@ -2562,6 +2647,7 @@ impl AcpSession {
                 current_model,
                 current_reasoning,
                 model_catalog,
+                pending_fallback_instructions,
             )) => {
                 // Config options report the applied level; launch-flag effort is already in argv.
                 let default_reasoning = if reasoning_config_id.is_some() {
@@ -2601,6 +2687,7 @@ impl AcpSession {
                     default_reasoning,
                     model_catalog,
                     terminals,
+                    pending_fallback_instructions,
                 })
             }
             Err(msg) => {
@@ -2720,11 +2807,17 @@ impl AcpSession {
         if turn_cancelled.is_some_and(|token| token.is_cancelled()) {
             return Err("cancelled".into());
         }
+        let effective_prompt = match self.pending_fallback_instructions.take() {
+            Some(instructions) => std::borrow::Cow::Owned(
+                crate::external_agents::prompt::prepend_fallback_instructions(&instructions, prompt),
+            ),
+            None => std::borrow::Cow::Borrowed(prompt),
+        };
         let prompt_id = self.next_id;
         self.next_id += 1;
         let params = json!({
             "sessionId": self.session_id,
-            "prompt": acp_prompt_blocks(prompt, images),
+            "prompt": acp_prompt_blocks(&effective_prompt, images),
         });
         delivery.mark_possibly_sent();
         write_rpc(&mut self.stdin, prompt_id, "session/prompt", params).await?;
@@ -5967,6 +6060,47 @@ mod tests {
             }
         }
         assert!(kivio_mcp_servers(&capable, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_new_attaches_native_meta_instructions_for_grok_and_antigravity() {
+        let (grok_meta, grok_fallback) =
+            acp_session_new_instructions_meta("grok", &json!({}), Some("  grok rules  "));
+        assert_eq!(grok_meta, Some(json!({ "rules": "grok rules" })));
+        assert!(grok_fallback.is_none());
+        let params = build_session_new_params_with_meta(Path::new("/tmp"), &[], None, grok_meta);
+        assert_eq!(params["_meta"]["rules"], json!("grok rules"));
+
+        let agy_capable = json!({
+            "agentCapabilities": {
+                "_meta": {
+                    "antigravity": { "systemPrompt": { "append": true } }
+                }
+            }
+        });
+        let (agy_meta, agy_fallback) = acp_session_new_instructions_meta(
+            "antigravity",
+            &agy_capable,
+            Some("agy standing rules"),
+        );
+        assert_eq!(
+            agy_meta,
+            Some(json!({ "antigravity": { "systemPrompt": { "append": "agy standing rules" } } }))
+        );
+        assert!(agy_fallback.is_none());
+
+        let (legacy_meta, legacy_fallback) = acp_session_new_instructions_meta(
+            "antigravity",
+            &json!({ "agentCapabilities": {} }),
+            Some("agy standing rules"),
+        );
+        assert!(legacy_meta.is_none());
+        assert_eq!(legacy_fallback.as_deref(), Some("agy standing rules"));
+
+        let (other_meta, other_fallback) =
+            acp_session_new_instructions_meta("opencode", &agy_capable, Some("rules"));
+        assert!(other_meta.is_none());
+        assert!(other_fallback.is_none());
     }
 
     #[test]
