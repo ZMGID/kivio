@@ -144,6 +144,8 @@
    和导航跳转的 paint 前钉住打架，表现为落地后上下抽一下。 */
 .chat-scroll-viewport {
   overflow-anchor: none;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
   /* Same as T3code's timeline: a scrollbar appearing must not narrow the rows,
      or row heights feed back into scrollHeight and never settle. */
   scrollbar-gutter: stable;

@@ -22,9 +22,9 @@ vi.mock('streamdown', async (importOriginal) => {
   const actual = await importOriginal<typeof import('streamdown')>()
   return {
     ...actual,
-    Streamdown: (props: React.ComponentProps<typeof actual.Streamdown>) => {
-      markdownRender(props.children)
-      return <actual.Streamdown {...props} />
+    Block: (props: React.ComponentProps<typeof actual.Block>) => {
+      markdownRender(props.content)
+      return <actual.Block {...props} />
     },
   }
 })

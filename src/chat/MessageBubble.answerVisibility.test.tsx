@@ -136,3 +136,22 @@ it.each(['error', 'cancelled', 'interrupted'])('shows every partial Codex answer
   expect(screen.getByText('First finding.')).toBeVisible()
   expect(screen.getByText('Second finding.')).toBeVisible()
 })
+
+it('replaces the pre-token Working placeholder when a direct answer starts so completion does not drop a header above text', () => {
+  const base: ChatMessage = { id: 'direct-reply', role: 'assistant', timestamp: 1, content: '', segments: [] }
+  const { rerender } = render(<MessageBubble message={base} messageStreaming />)
+  expect(screen.getByText('Working')).toBeVisible()
+
+  const streamingAnswer: ChatMessage = {
+    ...base,
+    content: '直接回答第一段。',
+    segments: [{ id: 'ans', kind: 'text', phase: 'plain', order: 0, text: '直接回答第一段。' }],
+  }
+  rerender(<MessageBubble message={streamingAnswer} messageStreaming />)
+  expect(screen.getByText('直接回答第一段。')).toBeVisible()
+  expect(screen.queryByText('Working')).toBeNull()
+
+  rerender(<MessageBubble message={{ ...streamingAnswer, stream_outcome: 'completed' }} />)
+  expect(screen.getByText('直接回答第一段。')).toBeVisible()
+  expect(screen.queryByRole('button', { name: /^(Working|Worked)/ })).toBeNull()
+})

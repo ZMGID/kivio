@@ -1048,6 +1048,7 @@ function TimelineSegments({
   conversationId,
   messageStreaming,
   workTitle = workingGroupTitle(messageStreaming),
+  hasActiveWorkTitle = false,
   completed,
   cancelled,
   reasoningStreaming,
@@ -1070,6 +1071,7 @@ function TimelineSegments({
   conversationId?: string | null
   messageStreaming: boolean
   workTitle?: string
+  hasActiveWorkTitle?: boolean
   completed: boolean
   cancelled: boolean
   reasoningStreaming: boolean
@@ -1212,8 +1214,17 @@ function TimelineSegments({
   const lastWork = processGroups.at(-1)
   const lastWorkIndex = lastWork ? groupItems.lastIndexOf(lastWork) : -1
   // The turn owns the heading. Only adjacent leading work shares its row.
+  // Direct replies with no process/tool_loop activity drop the pre-token Working
+  // placeholder as soon as the first answer token arrives so completion never
+  // unmounts a header above already-read paragraphs and jumps the answer up.
   const leadingGroup = groupItems[0]?.type === 'group' ? groupItems[0] : undefined
-  const showWorkHeader = !turnWork && (messageStreaming || processGroups.length > 0)
+  const hasVisibleBodyItem = groupItems.some(item => item.type === 'presentation'
+    || (item.type === 'text' && Boolean(segmentText(item.segment).trim())))
+  const hasLiveWork = processGroups.length > 0
+    || Boolean(delegationRow)
+    || hasActiveWorkTitle
+    || segments.some(segment => segment.kind !== 'text' || segment.phase === 'tool_loop' || segment.phase === 'auxiliary')
+  const showWorkHeader = !turnWork && (processGroups.length > 0 || (messageStreaming && (!hasVisibleBodyItem || hasLiveWork)))
   function renderWorkGroup(segments: ChatMessageSegment[], key: string, showHeader: boolean) {
     return (
       <TimelineGroupBlock
@@ -1766,7 +1777,8 @@ function MessageBubbleComponent({
     >
       <div className="w-full min-w-0">
         <TurnWorkHeader work={turnWork} title={activeWorkTitle} />
-        {!turnWork && messageStreaming && !hasTimelineSegments && (
+        {!turnWork && messageStreaming && !hasTimelineSegments
+          && (!hasAnswerContent || Boolean(activeWorkTitle) || toolCalls.length > 0 || Boolean(message.reasoning?.trim()) || hasDelegations) && (
           <TimelineWorkHeader generating open title={activeWorkTitle ?? workingGroupTitle(true)} />
         )}
         {!hasTimelineSegments && delegationRow}
@@ -1838,6 +1850,7 @@ function MessageBubbleComponent({
               conversationId={conversationId}
               messageStreaming={messageStreaming}
               workTitle={activeWorkTitle ?? workingGroupTitle(messageStreaming, message.run_duration_ms, estimatedWorkDurationMs)}
+              hasActiveWorkTitle={Boolean(activeWorkTitle)}
               completed={completed}
               cancelled={cancelled}
               reasoningStreaming={reasoningStreaming}

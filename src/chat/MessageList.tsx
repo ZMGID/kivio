@@ -2380,6 +2380,7 @@ function MessageListBase({
     contentEl,
     endNavigatorSession,
     followHandle,
+    historySize,
     rowHasPendingMedia,
     setNavigationLock,
     virtualItems,
@@ -2652,6 +2653,7 @@ function MessageListBase({
 
   // 尾部：virtualizer 下方的文档流块。
   // 流式气泡 / 错误 / 状态线 / 发送预留都在这里，历史行不因 token 重测。
+  const historySizerRef = useRef<HTMLDivElement | null>(null)
   const tailWrapRef = useRef<HTMLDivElement | null>(null)
   const tailSpacerRef = useRef<HTMLDivElement | null>(null)
 
@@ -2824,16 +2826,28 @@ function MessageListBase({
       // window. DOM presence must not change the document's total height.
       const index = historyItems.findIndex((item) => item.kind === 'message' && item.message.id === lastUser?.id)
       const totalSize = virtualizer.getTotalSize()
+      // Settling ref callbacks update virtualizer before React re-renders historySize.
+      // Sync the history sizer box now so scrollHeight matches totalSize in this layout pass.
+      if (historySizerRef.current) {
+        historySizerRef.current.style.height = `${totalSize}px`
+      }
       const anchor = index >= 0 ? virtualizer.measurementsCache[index] : undefined
       const reserve = sendReserveHeight(viewportEl.clientHeight, anchor?.size ?? 0, LIST_EDGE_PADDING_PX)
       // Clear minHeight in the handoff commit; retaining it would count the reserve twice.
       if (streaming || streamFrozen) {
-        wrap.style.minHeight = `${Math.round(reserve)}px`
+        const previousMinHeight = wrap.style.minHeight
+        const nextMinHeight = `${Math.round(reserve)}px`
+        wrap.style.minHeight = nextMinHeight
         // 留白交还给 minHeight：不还的话上一轮量出来的高度会和 minHeight 叠成两段预留。
         spacer.style.height = `${LIST_EDGE_PADDING_PX}px`
+        if (!previousMinHeight && nextMinHeight !== previousMinHeight && followHandle.isFollowing()) {
+          followHandle.markLayoutCompensation()
+          followHandle.pinIfFollowing()
+        }
         return
       }
       const hadStreamingMinHeight = Boolean(wrap.style.minHeight)
+      const previousSpacerHeight = spacer.style.height
       wrap.style.minHeight = ''
       if (!reserveTurnRef.current || !anchor) {
         spacer.style.height = `${LIST_EDGE_PADDING_PX}px`
@@ -2845,9 +2859,11 @@ function MessageListBase({
       }
       // minHeight → spacer transfer changes scrollHeight. Re-pin so we don't
       // freeze on the old (too large) bottom and leave a blank band under the answer.
-      if (hadStreamingMinHeight && (streamFollowIntentRef.current || followHandle.isFollowing())) {
+      const settlingBottom = bottomHoldRef.current !== null && spacer.style.height !== previousSpacerHeight
+      if ((hadStreamingMinHeight || settlingBottom) && (streamFollowIntentRef.current || followHandle.isFollowing())) {
         followHandle.markLayoutCompensation()
-        followHandle.stickToBottom()
+        if (hadStreamingMinHeight) followHandle.stickToBottom()
+        else followHandle.pinIfFollowing()
       }
     }
 
@@ -3191,7 +3207,7 @@ function MessageListBase({
         <DelegationProjectionContext.Provider value={delegationProjection}>
         <div ref={setContentEl} className={`chat-message-list-inner mx-auto w-full px-6 ${hasWideGroups ? 'chat-message-list-inner--wide' : 'max-w-4xl'}`}>
           <div data-chat-rows-root className="relative w-full">
-            <div aria-hidden="true" style={{ height: historySize }} />
+            <div ref={historySizerRef} aria-hidden="true" style={{ height: historySize }} />
             <div data-chat-message-list-item="tail" className="w-full" style={{ paddingBottom: TAIL_BOTTOM_PADDING_PX }}>
               {renderTail()}
             </div>

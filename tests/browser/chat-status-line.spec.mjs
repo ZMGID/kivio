@@ -38,26 +38,77 @@ const now = page => page.evaluate(() => performance.now() - window.statusLine.t0
 const samplesSince = (page, from) => page.evaluate(start => window.statusLine.samples.filter(s => s.t >= start), from)
 const overlaps = samples => samples.filter(s => s.textBottom != null && s.y < s.height && s.textBottom > s.y + 1)
 
-test('a short answer keeps the same spacing above the mascot while streaming and after saving', async ({ page }) => {
-  await page.emulateMedia({ reducedMotion: 'reduce' })
-  await open(page)
-  await page.evaluate(() => {
-    window.statusLine.begin()
-    window.statusLine.append('这是一个只有一行的回答。')
+for (const segmented of [false, true]) {
+  test(`a short ${segmented ? 'segmented ' : ''}answer keeps the same position and mascot spacing while streaming and after saving`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await open(page)
+    const segment = segmented ? { id: 'ans-1', kind: 'text', phase: 'answer', order: 0 } : null
+    await page.evaluate(seg => {
+      window.statusLine.begin()
+      window.statusLine.append('这是一个只有一行的回答。', seg)
+    }, segment)
+    const measure = async kind => {
+      const paragraph = page.locator(`[data-chat-message-list-item="${kind}"] p`).last()
+      await expect(paragraph).toHaveText('这是一个只有一行的回答。')
+      return paragraph.evaluate(p => {
+        const viewTop = document.querySelector('.chat-scroll-viewport').getBoundingClientRect().top
+        const range = document.createRange()
+        range.selectNodeContents(p)
+        const rect = range.getBoundingClientRect()
+        return {
+          top: rect.top - viewTop,
+          gap: document.querySelector('.kv-stream-logo').getBoundingClientRect().top - rect.bottom,
+        }
+      })
+    }
+    const active = await measure('streaming')
+    await page.evaluate(seg => window.statusLine.persist(seg ? [{ ...seg, text: '这是一个只有一行的回答。' }] : undefined), segment)
+    // Neither the answer line nor the mascot below it should jump when persisted.
+    await expect.poll(async () => {
+      const settled = await measure('message')
+      return Math.max(Math.abs(active.top - settled.top), Math.abs(active.gap - settled.gap))
+    }).toBeLessThanOrEqual(1)
   })
-  const measureGap = async kind => {
-    const paragraph = page.locator(`[data-chat-message-list-item="${kind}"] p`).last()
-    await expect(paragraph).toHaveText('这是一个只有一行的回答。')
-    return paragraph.evaluate(p => {
-      const range = document.createRange()
-      range.selectNodeContents(p)
-      return document.querySelector('.kv-stream-logo').getBoundingClientRect().top - range.getBoundingClientRect().bottom
-    })
+}
+
+test('keeps streaming code blocks mounted without remount flashes or scroll bounce through persistence', async ({ page }) => {
+  await open(page)
+  await page.evaluate(() => window.statusLine.startSampling())
+  const remounted = await page.evaluate(async () => {
+    const seg = { id: 'code-ans', kind: 'text', phase: 'answer', order: 0 }
+    const text = [
+      '先说明修复思路，并给出 **关键代码** 与验证步骤：',
+      '',
+      '```ts',
+      ...Array.from({ length: 24 }, (_, index) => `export const line${index} = computeLayoutMetric(${index}, "stable-stream");`),
+      '```',
+      '',
+      '以上代码块在流式生成与落库切换期间不应重挂。',
+    ].join('\n')
+    window.statusLine.begin()
+    let codeNode = null
+    let changed = false
+    for (let i = 0; i < text.length; i += 14) {
+      window.statusLine.append(text.slice(i, i + 14), seg)
+      await new Promise(resolve => setTimeout(resolve, 25))
+      const current = document.querySelector('figure pre code')
+      if (current) {
+        if (!codeNode) codeNode = current
+        else if (current !== codeNode) changed = true
+      }
+    }
+    await new Promise(resolve => setTimeout(resolve, 350))
+    window.statusLine.persist([{ ...seg, text }])
+    await new Promise(resolve => setTimeout(resolve, 250))
+    if (!codeNode || document.querySelector('figure pre code') !== codeNode) changed = true
+    return changed
+  })
+  const samples = await page.evaluate(() => window.statusLine.stopSampling())
+  expect(remounted).toBe(false)
+  expect(overlaps(samples)).toEqual([])
+  for (let i = 1; i < samples.length; i++) {
+    expect(samples[i].scrollTop).toBeGreaterThanOrEqual(samples[i - 1].scrollTop - 0.5)
   }
-  const activeGap = await measureGap('streaming')
-  await page.evaluate(() => window.statusLine.persist())
-  // The persisted answer enters virtual history and is measured after it mounts.
-  await expect.poll(async () => Math.abs(activeGap - await measureGap('message'))).toBeLessThanOrEqual(1)
 })
 
 for (const [pace, chunk] of [['steady', 12], ['bursty', 160]]) test(`stays fixed at the bottom while a ${pace} answer scrolls up, without covering text`, async ({ page }) => {

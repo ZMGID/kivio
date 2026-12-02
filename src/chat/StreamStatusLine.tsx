@@ -90,6 +90,22 @@ interface LiveStats {
   now: number
 }
 
+function readLiveStats(now: number): LiveStats {
+  const snapshot = getSnapshot()
+  const runningTools = snapshot.toolCalls.filter(tool => tool.status === 'running')
+  const scheduledWakes = runningTools.filter(antigravitySchedule).length
+  return {
+    elapsedMs: snapshot.startedAt != null ? now - snapshot.startedAt : 0,
+    tokens: estimateTokens(snapshot.content) + estimateTokens(snapshot.reasoning),
+    running: runningTools.filter(tool => !isNativeWaitToolCall(tool)).length - scheduledWakes,
+    waitingForJobs: runningTools.some(isNativeWaitToolCall),
+    waitingForWake: scheduledWakes > 0,
+    statusNote: snapshot.statusNote,
+    retryStatus: snapshot.retryStatus,
+    now,
+  }
+}
+
 /**
  * 消息流末尾常驻的存在标记（对标 Claude Code 的小星号）：闲置时蓝色墨团眨眼，
  * 生成中按状态切脸（思考 / 检索 / 干活 / 说话 / 等你）+ 「耗时 · N tokens · K running」，
@@ -101,7 +117,7 @@ interface LiveStats {
  */
 export const StreamStatusLine = memo(function StreamStatusLine({ active, conversationId, waitingInBackground = false, lang = 'en' }: StreamStatusLineProps) {
   const { loading } = useConversationTransition()
-  const [stats, setStats] = useState<LiveStats | null>(null)
+  const [stats, setStats] = useState<LiveStats | null>(() => active ? readLiveStats(Date.now()) : null)
   const doneUntilRef = useRef(0)
   const prevActiveRef = useRef(active)
   const [mood, setMood] = useState<BlobMood>(() => moodFromRun(active, 0, Date.now()))
@@ -121,19 +137,7 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
         setStats(null)
         return
       }
-      const snapshot = getSnapshot()
-      const runningTools = snapshot.toolCalls.filter(tool => tool.status === 'running')
-      const scheduledWakes = runningTools.filter(antigravitySchedule).length
-      setStats({
-        elapsedMs: snapshot.startedAt != null ? now - snapshot.startedAt : 0,
-        tokens: estimateTokens(snapshot.content) + estimateTokens(snapshot.reasoning),
-        running: runningTools.filter(tool => !isNativeWaitToolCall(tool)).length - scheduledWakes,
-        waitingForJobs: runningTools.some(isNativeWaitToolCall),
-        waitingForWake: scheduledWakes > 0,
-        statusNote: snapshot.statusNote,
-        retryStatus: snapshot.retryStatus,
-        now,
-      })
+      setStats(readLiveStats(now))
     }
     update()
     const id = setInterval(update, active ? 250 : 800)
@@ -147,31 +151,33 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
   }, [active])
 
   const quip = useStatusQuip(mood, lang)
+  const liveStats = active ? (stats ?? readLiveStats(Date.now())) : null
 
   const parts: string[] = []
-  if (active && stats) {
-    parts.push(formatElapsed(stats.elapsedMs))
-    if (stats.tokens > 0) parts.push(`${formatTokens(stats.tokens)} tokens`)
-    if (stats.running > 0) parts.push(`${stats.running} running`)
-    if (stats.retryStatus) {
-      const retry = stats.retryStatus
-      const seconds = Math.max(0, Math.ceil((retry.retryAtMs - stats.now) / 1000))
+  if (liveStats) {
+    parts.push(formatElapsed(liveStats.elapsedMs))
+    if (liveStats.tokens > 0) parts.push(`${formatTokens(liveStats.tokens)} tokens`)
+    if (liveStats.running > 0) parts.push(`${liveStats.running} running`)
+    if (liveStats.retryStatus) {
+      const retry = liveStats.retryStatus
+      const seconds = Math.max(0, Math.ceil((retry.retryAtMs - liveStats.now) / 1000))
       parts.push(`${retry.reason} · retry ${retry.attempt}/${retry.maxRetries} · ${seconds > 0 ? `in ${seconds}s` : 'Retrying…'}`)
-    } else if (stats.statusNote) parts.push(stats.statusNote)
-    else if (stats.waitingForWake) parts.push(i18n[lang].chatWaitingForScheduledWake)
+    } else if (liveStats.statusNote) parts.push(liveStats.statusNote)
+    else if (liveStats.waitingForWake) parts.push(i18n[lang].chatWaitingForScheduledWake)
   }
   // 后端的状态一行字优先，墨团别抢话。
-  const showQuip = quip && !waitingInBackground && !stats?.statusNote && !stats?.retryStatus && !stats?.waitingForJobs && !stats?.waitingForWake
+  const showQuip = quip && !waitingInBackground && !liveStats?.statusNote && !liveStats?.retryStatus && !liveStats?.waitingForJobs && !liveStats?.waitingForWake
 
   return (
+    // 常驻行切入生成态时不叠 chat-motion-fade-up：已可见节点置 0 透明度再上移 8px 会每次闪烁。
     <div
-      className={`flex items-center gap-2.5 py-2${active ? ' chat-motion-fade-up' : ' kv-stream-status-idle'}`}
+      className={`flex items-center gap-2.5 py-2${active ? '' : ' kv-stream-status-idle'}`}
     >
       {/* 贴行底：状态说明换成多行时墨墨不随行高居中而上下移动（生成中它固定在底部槽位）。 */}
       <span className="flex self-end">
-        <StreamStatusLogo mood={waitingInBackground || (active && stats?.waitingForWake && stats.running === 0) ? 'wait' : mood} paused={loading} />
+        <StreamStatusLogo mood={waitingInBackground || (active && liveStats?.waitingForWake && liveStats.running === 0) ? 'wait' : mood} paused={loading} />
       </span>
-      {(waitingInBackground || (active && stats?.waitingForJobs)) && (
+      {(waitingInBackground || (active && liveStats?.waitingForJobs)) && (
         <span className="sr-only" role="status">
           {lang === 'zh' ? '等待任务结果' : 'Waiting for task results'}
           {waitingInBackground && (lang === 'zh' ? ' · Esc 停止等待' : ' · Esc to stop waiting')}

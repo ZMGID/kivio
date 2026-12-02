@@ -117,8 +117,8 @@ window.statusLine = {
   pause() { stop = true; },
   cancel() { stop = true; owner.complete(conv, { kind: 'cancelled' }); },
   /** Returns the sample-clock time of the handoff commit. */
-  persist() {
-    const committed = [...history, question, { id: 'live-answer', role: 'assistant', content: answer, timestamp: 101 }];
+  persist(segments) {
+    const committed = [...history, question, { id: 'live-answer', role: 'assistant', content: answer, ...(segments ? { segments } : {}), timestamp: 101 }];
     flushSync(() => { setMessages(committed); owner.complete(conv, { kind: 'persisted', committedMessages: committed }); });
     return performance.now() - this.t0;
   },
