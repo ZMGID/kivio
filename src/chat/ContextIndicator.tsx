@@ -523,7 +523,7 @@ export function ContextIndicator({
         {/* SVG 描边环，不用 conic-gradient + 白心盖中间：圆心天然透空，底色直接透上来。 */}
         <svg
           viewBox="0 0 20 20"
-          className={`size-[19px] -rotate-90 ${compressing ? 'animate-spin' : loading ? 'chat-motion-soft-pulse' : ''}`}
+          className={`size-[19px] -rotate-90 ${compressing ? 'animate-spin' : loading ? 'kv-ring-loading' : ''}`}
           aria-hidden="true"
         >
           <circle

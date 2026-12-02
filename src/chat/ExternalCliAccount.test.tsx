@@ -256,3 +256,28 @@ it('treats epoch-zero reset timestamps as unknown and renders plan badges, count
   expect(screen.getByText('59,877.35')).toBeVisible()
   expect(screen.getByText('2 张可用')).toBeVisible()
 })
+
+it('uses opacity ring loading instead of box-shadow pulse on the quota svg during refresh', async () => {
+  const agent = { id: 'pulse-cli', name: 'Pulse CLI', capabilities }
+  get.mockResolvedValueOnce({
+    agentId: agent.id, account: null, credits: null, unavailable: null, checkedAt: 1,
+    windows: [{ name: 'five_hour', usedPercent: 10, resetsAt: null, windowDurationMins: 300 }],
+  })
+  render(<ExternalCliAccount agent={agent} />)
+  const trigger = await screen.findByRole('button', { name: 'CLI 账号与额度' })
+  let finishRefresh!: (value: Account) => void
+  get.mockReturnValueOnce(new Promise<Account>(resolve => { finishRefresh = resolve }))
+  let pending!: Promise<void>
+  act(() => { pending = refreshCliAccount(agent.id) })
+  const svg = trigger.querySelector('svg')
+  expect(svg).toHaveClass('kv-ring-loading')
+  expect(svg).not.toHaveClass('chat-motion-soft-pulse')
+  await act(async () => {
+    finishRefresh({
+      agentId: agent.id, account: null, credits: null, unavailable: null, checkedAt: 2,
+      windows: [{ name: 'five_hour', usedPercent: 10, resetsAt: null, windowDurationMins: 300 }],
+    })
+    await pending
+  })
+  expect(svg).not.toHaveClass('kv-ring-loading')
+})

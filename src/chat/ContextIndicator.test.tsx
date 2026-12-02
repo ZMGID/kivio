@@ -316,3 +316,10 @@ it('renders an auto-compact threshold indicator for builtin runtimes', () => {
   expect(marker?.style.left).toBe('85%')
   expect(screen.getByText('Auto-compress 85%')).toBeVisible()
 })
+
+it('uses opacity ring loading instead of box-shadow pulse on the rectangular svg', () => {
+  render(<ContextIndicator lang="en" loading />)
+  const svg = screen.getByRole('button', { name: 'Context' }).querySelector('svg')
+  expect(svg).toHaveClass('kv-ring-loading')
+  expect(svg).not.toHaveClass('chat-motion-soft-pulse')
+})

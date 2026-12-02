@@ -2306,6 +2306,11 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
   animation: chat-motion-soft-pulse 1.8s var(--kv-ease-inout) infinite;
 }
 
+/* SVG 描边圆环加载态只做透明度呼吸，绝不能挂带 box-shadow 的脉冲（<svg> 矩形盒会画出直角方框光晕）。 */
+.kv-ring-loading {
+  animation: kv-ring-loading 1.6s var(--kv-ease-inout) infinite;
+}
+
 /* 多模型头像堆叠：新模型加入时从小弹入 */
 .chat-model-stack-item {
   animation: chat-model-stack-in var(--kv-dur-normal) var(--kv-ease-spring) both;
@@ -2673,6 +2678,15 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
   }
 }
 
+@keyframes kv-ring-loading {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+
 @keyframes chat-motion-search-reveal {
   from {
     opacity: 0;
@@ -2994,6 +3008,7 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
   .chat-motion-popover,
   .chat-motion-row,
   .chat-motion-soft-pulse,
+  .kv-ring-loading,
   .chat-motion-search-reveal,
   .chat-timeline-divider--animate,
   .chat-timeline-divider--animate .chat-timeline-divider-line,

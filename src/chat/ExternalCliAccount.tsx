@@ -94,7 +94,7 @@ export function ExternalCliAccount({ agent, conversation, draftProjectId }: {
       >
         <svg
           viewBox="0 0 20 20"
-          className={`size-[19px] -rotate-90 ${loading ? 'chat-motion-soft-pulse' : ''}`}
+          className={`size-[19px] -rotate-90 ${loading ? 'kv-ring-loading' : ''}`}
           aria-hidden="true"
         >
           <circle
