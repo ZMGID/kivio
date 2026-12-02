@@ -465,7 +465,7 @@ pub(crate) async fn push_assistant_message(
     );
     *conversation = persisted;
     if let Some(first_user) = background_title_user {
-        super::title::schedule_auto_title_summary(
+        super::title::maybe_schedule_turn_end_auto_title(
             app.clone(),
             settings.clone(),
             conversation.clone(),

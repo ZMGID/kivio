@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest'
+import type { Conversation } from './types'
 import {
   displayConversationTitle,
   isPlaceholderTitle,
   isProvisionalTitle,
+  keepNewerConversationTitle,
   optimisticConversationTitle,
+  patchConversationTitle,
 } from './conversationTitle'
 
 describe('optimisticConversationTitle', () => {
@@ -25,6 +28,12 @@ describe('optimisticConversationTitle', () => {
   it('uses attachment names when content is empty', () => {
     expect(optimisticConversationTitle('', ['notes.pdf'])).toBe('附件: notes.pdf')
     expect(optimisticConversationTitle('hello', ['notes.pdf'])).toBe('hello')
+  })
+
+  it('strips inline image reference placeholders before truncating', () => {
+    expect(optimisticConversationTitle('[图片 #1]我想就是调用mcp', ['paste.png'])).toBe('我想就是调用mcp')
+    expect(optimisticConversationTitle('对比 [Image #1] 和 [Image #2] 样式', ['a.png', 'b.png'])).toBe('对比 和 样式')
+    expect(optimisticConversationTitle('[图片 #1]', ['paste.png'])).toBe('附件: paste.png')
   })
 })
 
@@ -78,5 +87,42 @@ describe('displayConversationTitle', () => {
 describe('displayConversationTitle first line', () => {
   it('keeps only the first non-empty line', () => {
     expect(displayConversationTitle('\n## 概览\n第二行')).toBe('概览')
+  })
+})
+
+describe('patchConversationTitle & keepNewerConversationTitle', () => {
+  const makeConversation = (revision: number, title: string): Conversation => ({
+    id: 'c1',
+    revision,
+    title,
+    provider_id: 'p',
+    model: 'm',
+    messages: [{ id: 'm1', role: 'user', content: 'hi', timestamp: 1 }],
+    created_at: 1,
+    updated_at: 1,
+  })
+
+  it('patches title in place without changing messages reference or conversation.revision', () => {
+    const base = makeConversation(1, '旧标题')
+    const patched = patchConversationTitle(base, 'MCP 调用排查', 3)
+    expect(patched.title).toBe('MCP 调用排查')
+    expect(patched.revision).toBe(1)
+    expect(patched.messages).toBe(base.messages)
+
+    // Older title event is ignored.
+    expect(patchConversationTitle(patched, '过时标题', 2)).toBe(patched)
+
+    // Stale refetch preserves the newer live title, while a newer refetch overrides it.
+    const stale = makeConversation(2, '旧标题')
+    expect(keepNewerConversationTitle(stale, patched).title).toBe('MCP 调用排查')
+    const fresh = makeConversation(4, '手动重命名')
+    expect(keepNewerConversationTitle(fresh, patched).title).toBe('手动重命名')
+  })
+
+  it('recognizes both cleaned and legacy image-prefixed provisional titles', () => {
+    const preview = '[图片 #1]我想就是调用mcp工具'
+    expect(isProvisionalTitle('我想就是调用mcp工具', preview)).toBe(true)
+    expect(isProvisionalTitle('[图片 #1]我想就是调用mcp工具', preview)).toBe(true)
+    expect(isProvisionalTitle('MCP 工具调用', preview)).toBe(false)
   })
 })

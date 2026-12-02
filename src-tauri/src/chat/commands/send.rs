@@ -1288,6 +1288,13 @@ async fn send_reserved(
             serde_json::json!({ "success": true, "conversation": conversation, "warning": warning }),
         );
     }
+    // 首条用户消息落盘后立即并行生成标题（内置运行时与外部 CLI 共用），不等待首轮回复结束。
+    super::title::maybe_schedule_initial_auto_title(
+        app.clone(),
+        state.settings_read().clone(),
+        conversation.clone(),
+        title_source.clone(),
+    );
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("message saved; computing context");
     // Usage is a cache. A concurrent refresh/rename must not abort an

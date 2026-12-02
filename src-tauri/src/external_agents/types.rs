@@ -785,6 +785,11 @@ pub enum UnifiedAgentEvent {
         preview: String,
         steps: Vec<String>,
     },
+    /// 外部 CLI 在运行期间或轮间实时推送的会话标题（如 ACP `session_info_update.title`、
+    /// Codex `thread/name/updated`）。
+    SessionTitle {
+        title: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

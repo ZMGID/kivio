@@ -605,6 +605,20 @@ fn map_codex_notification(
                 });
             }
         }
+        "thread/name/updated" => {
+            if let Some(title) = params
+                .get("threadName")
+                .or_else(|| params.get("name"))
+                .or_else(|| params.get("sessionName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+            {
+                sink(UnifiedAgentEvent::SessionTitle {
+                    title: title.to_string(),
+                });
+            }
+        }
         "thread/tokenUsage/updated" => {
             // `tokenUsage` 有 `last` 与 `total` 两份：
             //   last  = 最近一次请求的快照 → **上下文占用**口径（`context_tokens`）
@@ -5583,6 +5597,18 @@ mod tests {
             .any(|event| matches!(event, UnifiedAgentEvent::Usage { .. })));
     }
 
+    #[test]
+    fn thread_name_updated_emits_session_title() {
+        let (events, _) = collect(
+            "thread/name/updated",
+            r#"{"threadId":"t","threadName":"  Fix auth redirect  "}"#,
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::SessionTitle { title } if title == "Fix auth redirect"
+        )));
+    }
+
     fn only_usage(events: &[UnifiedAgentEvent]) -> crate::chat::model::ModelUsage {
         events
             .iter()
@@ -5947,6 +5973,7 @@ mod tests {
             UnifiedAgentEvent::BackgroundTask { .. } => "BackgroundTask",
             UnifiedAgentEvent::TodoWrite { .. } => "TodoWrite",
             UnifiedAgentEvent::SubagentProgress { .. } => "SubagentProgress",
+            UnifiedAgentEvent::SessionTitle { .. } => "SessionTitle",
         }
     }
 

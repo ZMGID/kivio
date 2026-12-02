@@ -100,6 +100,7 @@ export function MixerTab({
         </SettingRow>
         <SettingRow
           label={t.defaultTitleSummaryModel}
+          description={t.defaultTitleSummaryModelHint}
         >
           <ModelPairSelect
             providerId={settings.defaultModels.titleSummary.providerId || ''}

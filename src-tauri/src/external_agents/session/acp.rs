@@ -1996,6 +1996,19 @@ fn acp_apply_session_update_ex(
                 sink(UnifiedAgentEvent::Usage { usage });
             }
         }
+        "session_info_update" => {
+            // 与 `usage_update` 一样必须放在 `_` 之前：会话元数据通知不是正文/思考边界。
+            if let Some(title) = update
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+            {
+                sink(UnifiedAgentEvent::SessionTitle {
+                    title: title.to_string(),
+                });
+            }
+        }
         _ => {
             // tool_call / tool_call_update 是消息边界:发出工具事件后,重置正文与思考游标,
             // 使其后到来的累积快照被识别为新消息起点。
@@ -3246,8 +3259,10 @@ async fn acp_read_prompt(
                         "session/update" => {
                             if let Some(update) = acp_session_update(&params, session_id) {
                                 if usage_deadline.is_some()
-                                    && update.get("sessionUpdate").and_then(Value::as_str)
-                                        != Some("usage_update")
+                                    && !matches!(
+                                        update.get("sessionUpdate").and_then(Value::as_str),
+                                        Some("usage_update" | "session_info_update")
+                                    )
                                 {
                                     continue;
                                 }
@@ -5711,6 +5726,32 @@ mod tests {
     }
 
     #[test]
+    fn acp_session_info_update_emits_title_without_breaking_text_stream() {
+        let chunk1 = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Hello" }
+        });
+        let info = json!({
+            "sessionUpdate": "session_info_update",
+            "title": "  MCP Debugging  "
+        });
+        // Cumulative snapshot after session_info_update must not duplicate "Hello".
+        let chunk2 = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Hello world" }
+        });
+        let (_, events) = run_updates(&[
+            chunk1.as_object().unwrap().clone(),
+            info.as_object().unwrap().clone(),
+            chunk2.as_object().unwrap().clone(),
+        ]);
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(matches!(&events[0], UnifiedAgentEvent::TextDelta { delta } if delta == "Hello"));
+        assert!(matches!(&events[1], UnifiedAgentEvent::SessionTitle { title } if title == "MCP Debugging"));
+        assert!(matches!(&events[2], UnifiedAgentEvent::TextDelta { delta } if delta == " world"));
+    }
+
+    #[test]
     fn antigravity_update_steps_tool_maps_to_todo_state() {
         let frame = json!({
             "sessionUpdate": "tool_call",
@@ -8036,6 +8077,7 @@ rl.on('line', (line) => {
             UnifiedAgentEvent::BackgroundTask { .. } => "BackgroundTask",
             UnifiedAgentEvent::TodoWrite { .. } => "TodoWrite",
             UnifiedAgentEvent::SubagentProgress { .. } => "SubagentProgress",
+            UnifiedAgentEvent::SessionTitle { .. } => "SessionTitle",
         }
     }
 

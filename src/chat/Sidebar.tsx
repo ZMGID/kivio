@@ -163,15 +163,30 @@ function conversationProjectLabel(
 }
 
 /**
- * 生成中乐观行会盖住真实行。置顶是用户手势，必须以真实列表为准，
- * 否则要点到 run 结束、乐观行卸掉才看得见。
+ * 生成中乐观行会盖住真实行。置顶和后台已生成的真实标题必须以真实列表为准，
+ * 否则要等到 run 结束、乐观行卸掉才看得见。
  */
 function overlayOptimisticConversation(
   optimistic: ConversationListItem,
   real: ConversationListItem | undefined,
 ): ConversationListItem {
-  if (!real || Boolean(real.pinned) === Boolean(optimistic.pinned)) return optimistic
-  return { ...optimistic, pinned: Boolean(real.pinned) }
+  if (!real) return optimistic
+  const nextPinned = Boolean(real.pinned)
+  const pinChanged = nextPinned !== Boolean(optimistic.pinned)
+  const optimisticStillAuto =
+    isPlaceholderTitle(optimistic.title)
+    || isProvisionalTitle(optimistic.title, optimistic.preview)
+  const realHasGeneratedTitle =
+    Boolean(real.title?.trim())
+    && !isPlaceholderTitle(real.title)
+    && !isProvisionalTitle(real.title, real.preview)
+  const titleChanged = optimisticStillAuto && realHasGeneratedTitle && real.title !== optimistic.title
+  if (!pinChanged && !titleChanged) return optimistic
+  return {
+    ...optimistic,
+    pinned: nextPinned,
+    ...(titleChanged ? { title: real.title } : {}),
+  }
 }
 
 function applyPinOverrides(

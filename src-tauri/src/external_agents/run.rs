@@ -4002,6 +4002,13 @@ fn apply_idle_external_event(
                 .external_discovery()
                 .set_cached_external_slash_commands(key, commands);
         }
+        UnifiedAgentEvent::SessionTitle { title } => {
+            crate::chat::commands::title::schedule_external_live_title(
+                app.clone(),
+                conversation_id.to_string(),
+                title,
+            );
+        }
         _ => {}
     }
 }
@@ -5380,6 +5387,13 @@ fn apply_unified_event(
                 );
             }
             persist_todo_snapshot(app, conversation_id, state);
+        }
+        UnifiedAgentEvent::SessionTitle { title } => {
+            crate::chat::commands::title::schedule_external_live_title(
+                app.clone(),
+                conversation_id.to_string(),
+                title,
+            );
         }
         _ => {}
     }

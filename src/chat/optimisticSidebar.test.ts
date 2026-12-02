@@ -3,6 +3,7 @@ import type { Conversation, ConversationListItem } from './types'
 import {
   conversationLastMessageContent,
   optimisticConversationListItem,
+  patchOptimisticConversationTitle,
   pruneSettledOptimisticItems,
   settleOptimisticConversationListItems,
 } from './optimisticSidebar'
@@ -90,5 +91,23 @@ describe('pruneSettledOptimisticItems', () => {
 
   it('returns the same array reference when nothing is pruned (no spurious re-render)', () => {
     expect(pruneSettledOptimisticItems(items, new Set(['running', 'done']))).toBe(items)
+  })
+})
+
+describe('patchOptimisticConversationTitle', () => {
+  const items: ConversationListItem[] = [
+    { id: 'c1', title: '草稿标题' } as ConversationListItem,
+    { id: 'other', title: 'other' } as ConversationListItem,
+  ]
+
+  it('updates the matching conversation title in place while running', () => {
+    const next = patchOptimisticConversationTitle(items, 'c1', 'MCP 调用排查')
+    expect(next[0].title).toBe('MCP 调用排查')
+    expect(next[1]).toBe(items[1])
+  })
+
+  it('returns the same array reference when id does not match or title is unchanged', () => {
+    expect(patchOptimisticConversationTitle(items, 'missing', '新标题')).toBe(items)
+    expect(patchOptimisticConversationTitle(items, 'c1', '草稿标题')).toBe(items)
   })
 })

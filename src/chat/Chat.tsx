@@ -18,6 +18,7 @@ import { createConversationWarmCache } from './conversationWarmCache'
 import { EMPTY_HISTORY_DIRECTORY, isPartialConversation, mergeConversationMetadata } from './conversationHistoryWindow'
 import { keepNewerTodoState, patchTodoState } from './agentTodoState'
 import { keepNewerContextMeasurement } from './contextPanel'
+import { keepNewerConversationTitle, patchConversationTitle } from './conversationTitle'
 import { forgetChatReadingPosition, readingWindowAnchor } from './chatReadingPosition'
 import { useTurnModelUpdates } from './hooks/useTurnModelUpdates'
 import { createChatExecutionOwner } from './chatExecutionOwner'
@@ -96,6 +97,7 @@ import {
 import {
   conversationLastMessageContent,
   optimisticConversationListItem,
+  patchOptimisticConversationTitle,
   pruneSettledOptimisticItems,
   settleOptimisticConversationListItems,
 } from './optimisticSidebar'
@@ -675,7 +677,10 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       if (conversation && previous?.id === conversation.id
         && (conversation.revision < previous.revision || (conversation.revision === previous.revision
           && isPartialConversation(conversation) && !isPartialConversation(previous)))) return previous
-      return conversation && keepNewerContextMeasurement(keepNewerTodoState(conversation, previous), previous)
+      return conversation && keepNewerConversationTitle(
+        keepNewerContextMeasurement(keepNewerTodoState(conversation, previous), previous),
+        previous,
+      )
     })
   }, [])
 
@@ -1485,14 +1490,18 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     patchGoalState(payload.goalState)
   }, [patchGoalState])
 
-  useTauriEvent(api.onChatTitle, ({ conversationId }) => {
+  useTauriEvent(api.onChatTitle, ({ conversationId, revision, title }) => {
     if (currentConversationIdRef.current === conversationId && resumingIdRef.current !== conversationId) {
-      void readDisplayWindow(conversationId).then((updated) => {
-        applyConversationIfCurrent(conversationId, updated)
-      }).catch((error) => console.error('Failed to refresh generated title:', error))
+      setCurrentConversation((previous) => (
+        previous && previous.id === conversationId
+          ? patchConversationTitle(previous, title, revision)
+          : previous
+      ))
     }
+    setOptimisticSidebarConversations((items) =>
+      patchOptimisticConversationTitle(items, conversationId, title))
     refreshSidebar()
-  }, [applyConversationIfCurrent, readDisplayWindow, refreshSidebar])
+  }, [refreshSidebar])
 
   const refreshAgentMessages = useCallback((id: string) => {
     if (id !== currentConversationIdRef.current || popoutOwner.owns(id)) return
