@@ -1,3 +1,5 @@
+mod antigravity;
+
 use super::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -26,6 +28,12 @@ const SOURCES: &[(&str, &str, &str, &str)] = &[
     ("claude", "Claude Code", "CLAUDE_CONFIG_DIR", ".claude"),
     ("grok", "Grok Build", "GROK_HOME", ".grok"),
     ("pi", "Pi", "PI_CODING_AGENT_DIR", ".pi/agent"),
+    (
+        "antigravity",
+        "Antigravity",
+        "ANTIGRAVITY_DATA_DIR",
+        ".gemini/antigravity-cli",
+    ),
     ("kimi", "Kimi Code", "KIMI_CODE_HOME", ".kimi-code"),
     (
         "opencode",
@@ -50,6 +58,39 @@ fn roots(id: &str, variable: &str, fallback: &str, home: &Path) -> Vec<PathBuf> 
             .map(|(_, v)| v.clone())
             .or_else(|| std::env::var(key).ok())
     };
+    if id == "antigravity" {
+        let mut paths: Vec<_> = [
+            fallback,
+            ".gemini/antigravity",
+            ".gemini/antigravity-ide",
+            ".gemini/antigravity-backup",
+            ".config/antigravity",
+        ]
+        .iter()
+        .map(|dir| home.join(dir).join("conversations"))
+        .collect();
+        if let Some(value) = configured(variable) {
+            for dir in value
+                .split(',')
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+            {
+                let dir = expand(dir, home);
+                if dir.is_absolute() {
+                    let nested = dir.join("conversations");
+                    paths.push(if nested.is_dir() { nested } else { dir });
+                }
+            }
+        }
+        if let Some(dir) = configured("GEMINI_HOME") {
+            let dir = expand(&dir, home);
+            if dir.is_absolute() {
+                paths.push(dir.join("antigravity-cli/conversations"));
+                paths.push(dir.join("antigravity-acp/conversations"));
+            }
+        }
+        return paths;
+    }
     let mut homes = vec![std::env::var(variable)
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -108,23 +149,57 @@ pub(super) fn scan(dir: &Path) -> Result<ScanReport, String> {
             label: label.into(),
             ..Default::default()
         };
-        let mut visited = HashSet::new();
-        for root in roots(id, variable, fallback, &home) {
-            if let Err(error) = scan_path(&mut db, id, &root, &mut visited, &mut source) {
-                source.errors.push(error);
-            }
-        }
+        scan_source(
+            &mut db,
+            id,
+            roots(id, variable, fallback, &home),
+            &mut source,
+        );
         report.sources.push(source);
     }
     Ok(report)
 }
 
-fn scan_path(
+fn scan_source(
     db: &mut rusqlite::Connection,
     id: &str,
+    roots: Vec<PathBuf>,
+    report: &mut SourceReport,
+) {
+    let mut visited = HashSet::new();
+    let mut databases = BTreeMap::new();
+    for root in roots {
+        if let Err(error) = visit_files(
+            &root,
+            &mut visited,
+            report,
+            &mut |path, canonical, metadata, report| {
+                if id == "antigravity" {
+                    if path.extension().is_some_and(|e| e == "db") {
+                        report.files += 1;
+                        databases.insert(canonical.to_owned(), file_stamp(path, metadata, true)?);
+                    }
+                    Ok(())
+                } else {
+                    scan_file(db, id, path, canonical, metadata, report)
+                }
+            },
+        ) {
+            report.errors.push(error);
+        }
+    }
+    if id == "antigravity" {
+        if let Err(error) = antigravity::sync(db, databases, report) {
+            report.errors.push(error);
+        }
+    }
+}
+
+fn visit_files(
     path: &Path,
     visited: &mut HashSet<PathBuf>,
     report: &mut SourceReport,
+    visit: &mut impl FnMut(&Path, &Path, &fs::Metadata, &mut SourceReport) -> Result<(), String>,
 ) -> Result<(), String> {
     let metadata = match fs::metadata(path) {
         Ok(m) => m,
@@ -141,12 +216,25 @@ fn scan_path(
             if entry.file_type().map_err(|e| e.to_string())?.is_symlink() {
                 continue;
             }
-            if let Err(error) = scan_path(db, id, &entry.path(), visited, report) {
+            if let Err(error) = visit_files(&entry.path(), visited, report, visit) {
                 report.errors.push(error);
             }
         }
-        return Ok(());
+    } else if metadata.is_file() {
+        visit(path, &canonical, &metadata, report)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
     }
+    Ok(())
+}
+
+fn scan_file(
+    db: &mut rusqlite::Connection,
+    id: &str,
+    path: &Path,
+    canonical: &Path,
+    metadata: &fs::Metadata,
+    report: &mut SourceReport,
+) -> Result<(), String> {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if id == "opencode" && name != "opencode.db" {
         return Ok(());
@@ -161,24 +249,8 @@ fn scan_path(
         return Ok(());
     }
     report.files += 1;
-    let mut stamp = format!(
-        "v4:{}:{:?}",
-        metadata.len(),
-        metadata.modified().map_err(|e| e.to_string())?
-    );
+    let stamp = file_stamp(path, metadata, id == "opencode")?;
     let key = format!("{id}:{}", canonical.display());
-    if id == "opencode" {
-        // A committed OpenCode write can still live in the WAL, without touching the main file.
-        match fs::metadata(canonical.with_extension("db-wal")) {
-            Ok(wal) => stamp.push_str(&format!(
-                ";wal:{}:{:?}",
-                wal.len(),
-                wal.modified().map_err(|e| e.to_string())?
-            )),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => stamp.push_str(";no-wal"),
-            Err(error) => return Err(error.to_string()),
-        }
-    }
     if store::cli_file_unchanged(db, &key, &stamp)? {
         return Ok(());
     }
@@ -192,6 +264,27 @@ fn scan_path(
     report.records += records.len();
     store::save_cli_file(db, &key, &stamp, &records, &superseded)?;
     Ok(())
+}
+
+fn file_stamp(path: &Path, metadata: &fs::Metadata, sqlite: bool) -> Result<String, String> {
+    let mut stamp = format!(
+        "v4:{}:{:?}",
+        metadata.len(),
+        metadata.modified().map_err(|e| e.to_string())?
+    );
+    if sqlite {
+        // A committed write can still live in the WAL, without touching the main file.
+        match fs::metadata(path.with_extension("db-wal")) {
+            Ok(wal) => stamp.push_str(&format!(
+                ";wal:{}:{:?}",
+                wal.len(),
+                wal.modified().map_err(|e| e.to_string())?
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => stamp.push_str(";no-wal"),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(stamp)
 }
 
 fn count(v: &Value, key: &str) -> u64 {
@@ -231,7 +324,12 @@ fn record(
         return None;
     }
     let provider: ModelProvider = serde_json::from_value(serde_json::json!({"id":format!("cli:{id}"),"name":SOURCES.iter().find(|s|s.0==id)?.1,"baseUrl":"","apiFormat":"openai_chat"})).ok()?;
-    let price = estimated_price(model, &usage);
+    let format = if id == "antigravity" {
+        "cli_antigravity"
+    } else {
+        "cli_inclusive"
+    };
+    let price = pricing::estimate(model, &usage, format, None);
     let reported = reported.filter(|v| v.is_finite() && *v >= 0.0);
     let (cost_usd, cost_source) = match reported {
         Some(v) => (Some(v), "cli_reported".into()),
@@ -260,7 +358,7 @@ fn record(
         provider_id: provider.id,
         provider_name: provider.name,
         model: model.into(),
-        api_format: "cli_inclusive".into(),
+        api_format: format.into(),
         status: "success".into(),
         status_code: None,
         usage_source: "provider_reported".into(),
@@ -280,14 +378,15 @@ fn record(
         error_kind: None,
     })
 }
-fn estimated_price(model: &str, usage: &ModelUsage) -> Option<f64> {
-    pricing::estimate(model, usage, "cli_inclusive", None)
-}
-
 pub(super) fn merge_records(previous: &mut UsageRecord, next: &UsageRecord) {
     if previous.operation == "grok" {
         *previous = next.clone();
         return;
+    }
+    if previous.operation == "antigravity" {
+        previous.model.clone_from(&next.model);
+        previous.created_at = next.created_at;
+        previous.completed_at = next.completed_at;
     }
     previous.service_tier = next.service_tier.clone().or(previous.service_tier.clone());
     let ordinary = |r: &UsageRecord| {
@@ -328,7 +427,7 @@ pub(super) fn merge_records(previous: &mut UsageRecord, next: &UsageRecord) {
         };
         previous.cost_source = "cli_reported".into();
     } else {
-        previous.cost_usd = estimated_price(
+        previous.cost_usd = pricing::estimate(
             &previous.model,
             &ModelUsage {
                 input_tokens: previous.input_tokens,
@@ -338,6 +437,8 @@ pub(super) fn merge_records(previous: &mut UsageRecord, next: &UsageRecord) {
                 cache_creation_input_tokens_long: previous.cache_creation_input_tokens_long,
                 ..Default::default()
             },
+            &previous.api_format,
+            None,
         );
         previous.cost_source = if previous.cost_usd.is_some() {
             "api_estimate"
@@ -1003,6 +1104,106 @@ fn read_opencode(path: &Path) -> Result<(Vec<UsageRecord>, usize), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    #[ignore = "compares local Antigravity accounting metadata in a temporary ledger"]
+    fn audit_real_antigravity_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ledger = store::open(temp.path()).unwrap();
+        let home = directories::BaseDirs::new().unwrap();
+        let (_, _, variable, fallback) = SOURCES.iter().find(|s| s.0 == "antigravity").unwrap();
+        let mut report = SourceReport::default();
+        scan_source(
+            &mut ledger,
+            "antigravity",
+            roots("antigravity", variable, fallback, home.home_dir()),
+            &mut report,
+        );
+        println!("files={} errors={:?}", report.files, report.errors);
+        assert!(report.errors.is_empty());
+        let stats = UsageLedger::default()
+            .stats(
+                temp.path(),
+                UsageStatsQuery {
+                    range: "all".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for model in stats.model_stats {
+            println!(
+                "{} requests={} tokens={}",
+                model.label, model.request_count, model.total_tokens
+            );
+        }
+    }
+    #[test]
+    fn antigravity_history_reaches_the_ledger_and_observes_wal_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.db");
+        let history = rusqlite::Connection::open(&path).unwrap();
+        history
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB);
+            CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);
+            INSERT INTO steps VALUES(1,x'4a1208f601100a182820032805480650025a0172');
+            INSERT INTO gen_metadata VALUES(1,x'0a072205100a5a0172');",
+            )
+            .unwrap();
+        let ledger_dir = temp.path().join("ledger");
+        let mut ledger = store::open(&ledger_dir).unwrap();
+        let scan = |db: &mut rusqlite::Connection| {
+            let mut report = SourceReport::default();
+            scan_source(db, "antigravity", vec![path.clone()], &mut report);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            report
+        };
+        assert_eq!(scan(&mut ledger).files, 1);
+        let row = ledger
+            .query_row("SELECT * FROM records", [], store::read_record)
+            .unwrap();
+        assert_eq!(row.provider_id, "cli:antigravity");
+        assert_eq!(row.model, "gemini-2.5-pro");
+        assert_eq!(
+            (row.input_tokens, row.output_tokens, row.total_tokens),
+            (Some(18), Some(40), Some(58))
+        );
+        assert_eq!(row.reasoning_tokens, Some(6));
+        assert_eq!(scan(&mut ledger).records, 0);
+        history
+            .execute_batch("INSERT INTO steps VALUES(2,x'4a0510075a0173');")
+            .unwrap();
+        scan(&mut ledger);
+        let totals: (i64, i64) = ledger
+            .query_row("SELECT count(*),sum(total_tokens) FROM records", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(totals, (2, 65));
+
+        // A copied history may have a newer mtime for the same undated requests.
+        UsageLedger::default().clear(&ledger_dir).unwrap();
+        let copy = temp.path().join("backup/session.db");
+        fs::create_dir(copy.parent().unwrap()).unwrap();
+        drop(history);
+        fs::copy(&path, &copy).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut report = SourceReport::default();
+        scan_source(&mut ledger, "antigravity", vec![copy], &mut report);
+        assert!(report.errors.is_empty());
+        assert_eq!(
+            ledger
+                .query_row("SELECT count(*) FROM records", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
     fn write_lines(path: &Path, values: &[Value]) {
         fs::write(
             path,
@@ -1388,14 +1589,9 @@ mod tests {
                 .unwrap()
         };
         let mut scan = || {
-            scan_path(
-                &mut ledger_db,
-                "opencode",
-                &path,
-                &mut HashSet::new(),
-                &mut SourceReport::default(),
-            )
-            .unwrap();
+            let mut report = SourceReport::default();
+            scan_source(&mut ledger_db, "opencode", vec![path.clone()], &mut report);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
         };
         add("m1");
         scan();

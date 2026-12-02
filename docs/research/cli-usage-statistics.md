@@ -16,6 +16,7 @@ T3 Code [使用说明](https://github.com/pingdotgg/t3code/blob/main/docs/user/u
 - Grok：仅读取 updates.jsonl 的 turn_completed，优先每个模型的 usage，costUsdTicks 按 10^10 换算美元；同一 prompt/model 保留首条完成记录，避免重复的放大记录覆盖原始费用。
 - Kimi：读取 wire.jsonl 中 usageScope=turn 的 usage.record；不拿上下文快照当历史消耗。去重使用会话目录 ID、agent 名和事件内容，不依赖绝对路径或行号。
 - OpenCode：读取 message 表的 assistant data，保留已上报费用。不支持的数据库结构显示错误，不伪装成零用量。
+- Antigravity：扫描 CLI、桌面端和已配置数据目录下的会话 SQLite 库，读取 `steps.metadata`、`gen_metadata.data` 及其中的重试。按请求标识合并两个表和备份的重复记录；输入包含普通输入、缓存读写，输出包含推理。模型名优先取实报，数字型号用无冲突的历史元数据或已知映射解析。按请求时间归档，缺失时依次回退到会话时间、文件修改时间。字段与口径对照 [T3 Code 的 Antigravity 读取器](https://github.com/pingdotgg/t3code/blob/e9a1e8699e0b8530a27372de4a22e57cf1ebbe70/apps/server/src/provider/Drivers/antigravityUsageReader.ts)。
 
 原生文件不修改，提示词、回复和工具正文不写入统计库。已同步的历史在源文件移除后仍留在账本；相同请求再次扫描或从复制文件出现时更新，不重复累计。清空账本同时保存截止时间，刷新不重新导入已清空的旧记录。JSONL 迁移备份和 CLI 原生历史保留。
 
@@ -23,7 +24,7 @@ T3 Code [使用说明](https://github.com/pingdotgg/t3code/blob/main/docs/user/u
 
 有有效 CLI 上报费用时优先使用；否则使用 LiteLLM 的自动价格表（输入、输出、缓存读写、长上下文档位和原生 Codex 记录的服务档位）。价格与更新时间保存在统计 SQLite 数据库，24 小时过期；提前刷新至少间隔 60 秒，失败也遵守这个间隔。下载失败保留缓存并记录诊断，没有缓存的未知模型保持未计价。后台刷新只在事务中补算未计价记录；用量页刷新还会重算历史自动估算，二者都保留 CLI 上报费用和已经记录的显式用户价格。没有完整输入/输出单价或缺少 Token 实报时不算作免费。API 估算不代表订阅账单或实际扣费。现有配置覆盖与默认目录都参与发现；不枚举任意未配置账号目录、远程机器或 WSL 私有目录。
 
-尚不扫描 Cursor / Antigravity 等来源，不新接订阅额度 API。OpenCode 支持 message 和 session_message 表，读入模型引用并将独立 reasoning 计入输出，网关明确标记的免费模型保留零价。历史缺失不代表免费或零消耗。LiteLLM 来源：https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json 。现有模型库仍负责能力和上下文信息，用量自动计价不再依赖其人工维护价格。
+Cursor 历史尚未接入。OpenCode 支持 message 和 session_message 表，读入模型引用并将独立 reasoning 计入输出，网关明确标记的免费模型保留零价。历史缺失不代表免费或零消耗。LiteLLM 来源：https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json 。现有模型库仍负责能力和上下文信息，用量自动计价不再依赖其人工维护价格。
 
 ## 页面
 
@@ -32,6 +33,8 @@ T3 Code [使用说明](https://github.com/pingdotgg/t3code/blob/main/docs/user/u
 ## 验证
 
 临时文件/数据库用例覆盖 Claude 重复及部分字段、Codex 账本与快照去重、Pi/Grok 费用单位、OpenCode 只读解析、损坏/未完成行、同步幂等、补全用量和清空后的防重新导入。前端用例覆盖过期查询、自动同步、费用说明、未计价提示、指标切换、来源过滤以及筛选不重复扫描。
+
+2026-12-02 在本机直接运行上述 T3 Code 读取器，并运行 `usage::native::tests::audit_real_antigravity_history`，将同一批历史同步到临时 SQLite 账本。118 个库中，9 个模型分组各自的请求数和 Token 总数相同，合计 2,160 个请求、377,158,890 个 Token。此次差分核对本地用量，费用沿用 Kivio 的 API 估价。
 
 本机核验纠正：此前发现的 259 个 Codex 原路径不存在条目，256 个有对应 .zst 文件，并非历史丢失。不得将文件数直接当成丢失会话数。
 

@@ -137,6 +137,7 @@ lopdf = { version = "0.42.0", default-features = false }
 calamine = "0.38.0"
 # 知识库存储：SQLite 单文件（bundled 自带 FTS5）+ sqlite-vec 向量扩展（编译期静态链接，无 native 库分发）。
 rusqlite = { version = "0.41", features = ["bundled"] }
+prost = "0.14"
 sqlite-vec = "0.1"
 
 # RapidOCR 离线识别：用 oar-ocr 封装好的 PaddleOCR pipeline。

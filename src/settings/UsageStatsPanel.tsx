@@ -2309,8 +2309,8 @@ export function UsageStatsPanel({ lang, view, providers, providerIcons }: UsageS
           )}
           <p className="mb-0 mt-1.5">
             {zh
-              ? '读取本机原生历史，刷新时同步。未找到记录不表示零用量。Cursor、Antigravity 等尚未接入此历史扫描。'
-              : 'Reads local native history on refresh. Missing history does not mean zero usage. Cursor, Antigravity and other sources are not scanned yet.'}
+              ? '读取本机原生历史，刷新时同步。未找到记录不表示零用量。支持 Antigravity CLI 和桌面端的用量记录。'
+              : 'Reads local native history on refresh. Missing history does not mean zero usage. Includes usage from Antigravity CLI and desktop.'}
           </p>
         </details>
       </div>

@@ -528,6 +528,10 @@ impl UsageLedger {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
+        // Antigravity can timestamp an undated request with the database mtime.
+        // Appending a later turn must not bring that cleared request back.
+        tx.execute("INSERT OR IGNORE INTO cli_superseded SELECT id FROM records WHERE provider_id='cli:antigravity'", [])
+            .map_err(db_error)?;
         tx.execute("DELETE FROM records", []).map_err(db_error)?;
         tx.execute(
             "UPDATE cli_state SET cleared_at=?1 WHERE id=1",
@@ -662,6 +666,75 @@ pub(super) fn save_cli_file(
     records: &[UsageRecord],
     superseded: &[String],
 ) -> Result<(), String> {
+    write_cli_file(db, path, stamp, |tx, cleared| {
+        save_cli_records(tx, cleared, records, superseded)
+    })
+}
+
+pub(super) fn save_antigravity(
+    db: &mut Connection,
+    path: &str,
+    stamp: &str,
+    requests: Vec<(UsageRecord, Vec<String>)>,
+) -> Result<(), String> {
+    write_cli_file(db, path, stamp, |tx, cleared| {
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS antigravity_aliases(alias TEXT PRIMARY KEY, record_id TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS antigravity_by_record ON antigravity_aliases(record_id);").map_err(db_error)?;
+        for (mut record, aliases) in requests {
+            // The preferred response id may only exist in a backup which is later removed.
+            // Resolve all known identities before committing records and the scan fingerprint.
+            let mut previous = std::collections::BTreeSet::<String>::new();
+            for alias in &aliases {
+                if let Some(id) = tx
+                    .prepare_cached("SELECT record_id FROM antigravity_aliases WHERE alias=?1")
+                    .map_err(db_error)?
+                    .query_row([alias], |row| row.get(0))
+                    .optional()
+                    .map_err(db_error)?
+                {
+                    previous.insert(id);
+                }
+            }
+            if let Some(id) = previous.pop_first() {
+                record.id = id;
+            }
+            for id in previous {
+                let old = tx
+                    .query_row("SELECT * FROM records WHERE id=?1", [&id], read_record)
+                    .optional()
+                    .map_err(db_error)?;
+                if let Some(mut old) = old {
+                    native::merge_records(&mut old, &record);
+                    old.id.clone_from(&record.id);
+                    record = old;
+                }
+                tx.execute(
+                    "UPDATE antigravity_aliases SET record_id=?1 WHERE record_id=?2",
+                    params![record.id, id],
+                )
+                .map_err(db_error)?;
+                tx.execute("INSERT OR IGNORE INTO cli_superseded SELECT ?1 FROM cli_superseded WHERE id=?2",params![record.id,id]).map_err(db_error)?;
+                tx.execute("DELETE FROM records WHERE id=?1", [id])
+                    .map_err(db_error)?;
+            }
+            for alias in aliases {
+                tx.prepare_cached("INSERT OR IGNORE INTO antigravity_aliases VALUES (?1,?2)")
+                    .map_err(db_error)?
+                    .execute(params![alias, record.id])
+                    .map_err(db_error)?;
+            }
+            save_cli_records(tx, cleared, std::slice::from_ref(&record), &[])?;
+        }
+        Ok(())
+    })
+}
+
+fn write_cli_file(
+    db: &mut Connection,
+    path: &str,
+    stamp: &str,
+    save: impl FnOnce(&Connection, i64) -> Result<(), String>,
+) -> Result<(), String> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error)?;
@@ -670,6 +743,21 @@ pub(super) fn save_cli_file(
             r.get(0)
         })
         .map_err(db_error)?;
+    save(&tx, cleared)?;
+    tx.execute(
+        "INSERT INTO cli_files VALUES (?1,?2) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp",
+        params![path, stamp],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)
+}
+
+fn save_cli_records(
+    tx: &Connection,
+    cleared: i64,
+    records: &[UsageRecord],
+    superseded: &[String],
+) -> Result<(), String> {
     for id in superseded {
         tx.execute("INSERT OR IGNORE INTO cli_superseded VALUES (?1)", [id])
             .map_err(db_error)?;
@@ -685,6 +773,11 @@ pub(super) fn save_cli_file(
             )
             .map_err(db_error)?;
         if obsolete {
+            tx.execute(
+                "DELETE FROM records WHERE id=?1 AND source='cli'",
+                [&record.id],
+            )
+            .map_err(db_error)?;
             continue;
         }
         let mut merged = tx
@@ -703,14 +796,9 @@ pub(super) fn save_cli_file(
             [&record.id],
         )
         .map_err(db_error)?;
-        insert(&tx, merged.as_ref().unwrap_or(record))?;
+        insert(tx, merged.as_ref().unwrap_or(record))?;
     }
-    tx.execute(
-        "INSERT INTO cli_files VALUES (?1,?2) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp",
-        params![path, stamp],
-    )
-    .map_err(db_error)?;
-    tx.commit().map_err(db_error)
+    Ok(())
 }
 
 #[cfg(test)]
