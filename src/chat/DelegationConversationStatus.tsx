@@ -19,9 +19,12 @@ export function DelegationCompletion({ taskId, timestamp }: { taskId: string; ti
   if (!child) return <div className="kv-subagent-line text-[var(--text-muted)]">
     <Users size={14} aria-hidden="true" />{fallback}
   </div>
-  const member = asSubagentMember(child, open, zh)
-  const pending = isDelegationPending(child.status)
-  const label = pending ? fallback : delegationStatusLabel(child.status, zh, false, false)
+  const original = child.originalTurn
+    ? { ...child, ...child.originalTurn, activity: null, waitingForInput: false }
+    : child
+  const member = asSubagentMember(original, open, zh)
+  const pending = isDelegationPending(original.status)
+  const label = pending ? fallback : delegationStatusLabel(original.status, zh, false, false)
   const summary = `${child.title} · ${label}`
   return <SharedSubagentGroup members={[{
     ...member,

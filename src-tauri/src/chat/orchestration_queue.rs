@@ -197,6 +197,14 @@ impl QueuedMessage {
         self.wake_grant.is_some()
     }
 
+    fn projected_status(&self, waiting: &HashSet<&str>) -> QueueStatus {
+        if self.status == QueueStatus::Completed && waiting.contains(self.id.as_str()) {
+            QueueStatus::WaitingForChildren
+        } else {
+            self.status
+        }
+    }
+
     pub(crate) fn matches_original_text(&self, text: &str) -> bool {
         self.request
             .as_ref()
@@ -269,6 +277,36 @@ impl ThreadQueue {
             .find(|message| message.owner == self.owner && message.is_delegation())
     }
 
+    // Keep the first receipt as the dispatch identity, even when a later send runs in its thread.
+    fn delegation_turns(
+        &self,
+        waiting: &HashSet<&str>,
+    ) -> Option<(&QueuedMessage, &QueuedMessage)> {
+        let original = self.delegation()?;
+        let owned = self.messages.iter().filter(|m| m.owner == self.owner);
+        let current = owned
+            .clone()
+            .find(|m| m.status == QueueStatus::Running)
+            .or_else(|| owned.clone().find(|m| m.status.is_pending()))
+            .or_else(|| {
+                owned
+                    .clone()
+                    .find(|m| m.projected_status(waiting) == QueueStatus::WaitingForChildren)
+            })
+            // A successful mid-turn steer is only a delivery receipt. It never started a turn.
+            .or_else(|| {
+                owned
+                    .filter(|m| {
+                        m.status != QueueStatus::Completed
+                            || m.started_at.is_some()
+                            || m.id == original.id
+                    })
+                    .max_by_key(|m| m.started_at.unwrap_or(m.created_at))
+            })
+            .unwrap_or(original);
+        Some((original, current))
+    }
+
     fn oldest_finished(&self, snapshot: &Snapshot) -> Option<(usize, Option<i64>)> {
         // The first delegation is the thread's receipt. The thread quota bounds these receipts.
         let retained = (self.owner != VOICE_OWNER)
@@ -326,15 +364,50 @@ pub(super) struct DelegationOrigin {
 
 pub(super) struct DelegationSummary {
     pub task_id: String,
+    pub current_task_id: String,
     pub thread_id: String,
     pub parent_message_id: Option<String>,
     pub title: String,
+    pub created_at: i64,
+    pub turn: DelegationTurn,
+    pub original_turn: Option<DelegationTurn>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DelegationTurn {
     pub status: QueueStatus,
     pub result: Option<String>,
     pub error: Option<String>,
-    pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+}
+
+impl DelegationTurn {
+    fn from_message(message: &QueuedMessage, waiting: &HashSet<&str>) -> Self {
+        let status = message.projected_status(waiting);
+        let waiting = status == QueueStatus::WaitingForChildren;
+        Self {
+            status,
+            result: if waiting {
+                None
+            } else {
+                message
+                    .output
+                    .as_ref()
+                    .map(|output| bounded_text(output.value.to_string(), 2048).0)
+                    .or_else(|| {
+                        message
+                            .response
+                            .as_ref()
+                            .map(|text| bounded_text(text.clone(), 2048).0)
+                    })
+            },
+            error: message.error.clone(),
+            started_at: message.started_at,
+            finished_at: if waiting { None } else { message.finished_at },
+        }
+    }
 }
 
 pub(super) struct ChildTask {
@@ -415,10 +488,15 @@ impl Snapshot {
     }
 
     fn pending_children(&self, id: &str) -> bool {
+        self.pending_child_parents().any(|parent| parent == id)
+    }
+
+    fn pending_child_parents(&self) -> impl Iterator<Item = &str> {
         self.threads
             .values()
             .flat_map(|q| &q.messages)
-            .any(|child| child.parent_task_id.as_deref() == Some(id) && child.wake_grant.is_some())
+            .filter(|child| child.wake_grant.is_some())
+            .filter_map(|child| child.parent_task_id.as_deref())
     }
 
     fn reported(&self, job: &QueuedMessage) -> QueuedMessage {
@@ -1368,14 +1446,15 @@ impl OrchestrationQueue {
     pub(super) fn pending_delegation_parents(&self) -> BTreeSet<String> {
         let state = self.state.lock().unwrap();
         let snapshot = &state.snapshot;
+        let waiting = snapshot.pending_child_parents().collect::<HashSet<_>>();
         snapshot
             .threads
             .values()
             .filter(|thread| {
                 thread.owner != VOICE_OWNER
-                    && thread.delegation().is_some_and(|task| {
-                        task.status.is_pending() || snapshot.waiting_for_children(task)
-                    })
+                    && thread
+                        .delegation_turns(&waiting)
+                        .is_some_and(|(_, task)| task.projected_status(&waiting).is_pending())
             })
             .map(|thread| thread.owner.clone())
             .collect()
@@ -1397,46 +1476,25 @@ impl OrchestrationQueue {
                     .delegation()
                     .and_then(|message| message.dispatch.as_ref()?.source_agent_id.clone()),
             });
+        let waiting = snapshot.pending_child_parents().collect::<HashSet<_>>();
         let mut children: Vec<_> = snapshot
             .threads
             .values()
             .filter(|thread| thread.owner == conversation)
-            .filter_map(ThreadQueue::delegation)
-            .map(|message| {
-                let waiting = snapshot.waiting_for_children(message);
-                let result = if waiting {
-                    None
-                } else {
-                    message
-                        .output
-                        .as_ref()
-                        .map(|output| bounded_text(output.value.to_string(), 2048).0)
-                        .or_else(|| {
-                            message
-                                .response
-                                .as_ref()
-                                .map(|text| bounded_text(text.clone(), 2048).0)
-                        })
-                };
-                DelegationSummary {
-                    task_id: message.id.clone(),
-                    thread_id: message.thread_id.clone(),
-                    parent_message_id: message
-                        .dispatch
-                        .as_ref()
-                        .map(|origin| origin.message_id.clone()),
-                    title: message.text.chars().take(120).collect(),
-                    status: if waiting {
-                        QueueStatus::WaitingForChildren
-                    } else {
-                        message.status
-                    },
-                    result,
-                    error: message.error.clone(),
-                    created_at: message.created_at,
-                    started_at: message.started_at,
-                    finished_at: if waiting { None } else { message.finished_at },
-                }
+            .filter_map(|thread| thread.delegation_turns(&waiting))
+            .map(|(message, current)| DelegationSummary {
+                task_id: message.id.clone(),
+                current_task_id: current.id.clone(),
+                thread_id: message.thread_id.clone(),
+                parent_message_id: message
+                    .dispatch
+                    .as_ref()
+                    .map(|origin| origin.message_id.clone()),
+                title: message.text.chars().take(120).collect(),
+                created_at: message.created_at,
+                turn: DelegationTurn::from_message(current, &waiting),
+                original_turn: (message.id != current.id)
+                    .then(|| DelegationTurn::from_message(message, &waiting)),
             })
             .collect();
         children.sort_by(|a, b| (a.created_at, &a.task_id).cmp(&(b.created_at, &b.task_id)));
@@ -2659,8 +2717,17 @@ mod tests {
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].task_id, receipt.id);
         assert_eq!(children[0].parent_message_id.as_deref(), Some("original"));
-        assert_eq!(children[0].status, QueueStatus::Completed);
-        assert_eq!(children[0].result.as_deref(), Some("result"));
+        assert_eq!(children[0].turn.status, QueueStatus::Completed);
+        assert_eq!(children[0].turn.result.as_deref(), Some("later result"));
+        assert_eq!(
+            children[0]
+                .original_turn
+                .as_ref()
+                .unwrap()
+                .result
+                .as_deref(),
+            Some("result")
+        );
         let origin = queue.delegation_projection(&resumed.id).0.unwrap();
         assert_eq!(origin.thread_id, "parent");
         assert_eq!(origin.agent_id.as_deref(), Some("codex"));
@@ -2884,6 +2951,50 @@ mod tests {
                 if explicit { json!(2) } else { json!(3) }
             );
         }
+    }
+
+    #[test]
+    fn parent_projection_tracks_the_followup_after_a_delegated_turn_is_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = queue_at(dir.path());
+        let original = queue
+            .save_enqueued("parent", "child", "Design", Some("delegate:design"))
+            .unwrap();
+        queue.claim_next("child", None, Ok(())).unwrap();
+        queue
+            .finish_turn("child", &original.id, AutomationTurnOutcome::Interrupted)
+            .unwrap();
+        let next = enqueue(&queue, "Change direction");
+        let projection = || queue.delegation_projection("parent").1.remove(0);
+        assert_eq!(projection().turn.status, QueueStatus::Queued);
+        queue.claim_next("child", Some(&next.id), Ok(())).unwrap();
+        let steer = enqueue(&queue, "One more detail");
+        queue.reserve_steer("parent", &steer.id).unwrap();
+        queue
+            .settle_steer("parent", &steer.id, QueueStatus::Completed, None)
+            .unwrap();
+        assert_eq!(projection().turn.status, QueueStatus::Running);
+        assert_eq!(projection().task_id, original.id);
+        assert_eq!(projection().current_task_id, next.id);
+        assert!(projection().turn.error.is_none());
+        assert!(projection().turn.finished_at.is_none());
+        assert!(queue.pending_delegation_parents().contains("parent"));
+        queue
+            .finish_turn(
+                "child",
+                &next.id,
+                AutomationTurnOutcome::Completed("New design".into()),
+            )
+            .unwrap();
+        assert_eq!(projection().turn.result.as_deref(), Some("New design"));
+        assert!(queue.pending_delegation_parents().is_empty());
+        let queued = enqueue(&queue, "Another change");
+        queue.cancel("parent", &queued.id).unwrap();
+        assert_eq!(projection().turn.status, QueueStatus::Cancelled);
+        assert_eq!(
+            queue.get("parent", &original.id).unwrap().status,
+            QueueStatus::Interrupted
+        );
     }
 
     #[test]

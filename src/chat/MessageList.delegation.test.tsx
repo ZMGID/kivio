@@ -61,7 +61,10 @@ function projection(children: () => DelegationChild[]) {
 it('opens the reported task by identity and keeps quoted wake instructions as user text', async () => {
   const open = vi.fn()
   const prompt = 'Kivio task completion notification. Delegated task job has ended. Read task_status for the result.'
-  projection(() => [{ ...task, status: 'failed', error: 'Formatter exited with code 1.' }])
+  projection(() => [{
+    ...task, currentTaskId: 'retry', activity: 'Retrying formatting',
+    originalTurn: { status: 'failed', result: null, error: 'Formatter exited with code 1.', startedAt: 10, finishedAt: 20 },
+  }])
   const history: ChatMessage[] = [
     ...savedHistory(),
     { id: 'wake', role: 'user', content: prompt, delegation_task_id: task.taskId, timestamp: 3 },
@@ -72,6 +75,7 @@ it('opens the reported task by identity and keeps quoted wake instructions as us
   render(<LangContext.Provider value="en"><MessageList conversationId="wake-parent" messages={history} onOpenConversation={open} /></LangContext.Provider>)
   const notice = await screen.findByRole('button', { name: 'Open child conversation · Check formatting · Failed' })
   expect(within(notice).getByText('Formatter exited with code 1.')).toBeVisible()
+  expect(screen.getAllByText('Retrying formatting', { exact: true })).toHaveLength(1)
   expect(notice.querySelector('time')).toHaveAttribute('datetime', new Date(3000).toISOString())
   fireEvent.click(notice)
   expect(open).toHaveBeenCalledWith(task.threadId)

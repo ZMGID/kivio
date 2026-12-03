@@ -46,7 +46,7 @@ export function DelegationTaskListRow({ child, conversationId, onOpenConversatio
   const status = child.waitingForInput ? 'waiting_for_input' : child.status
   const stop = async () => {
     setStopping(true)
-    try { await cancelDelegatedTask(conversationId, child.taskId) }
+    try { await cancelDelegatedTask(conversationId, child.currentTaskId ?? child.taskId) }
     catch (error) { notifyError(errorText(error)) }
     finally { setStopping(false) }
   }

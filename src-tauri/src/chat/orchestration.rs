@@ -17,7 +17,7 @@ use crate::state::AppState;
 use super::commands::catalog::{create_chat_conversation_configured, ConversationLaunch};
 use super::commands::interaction::{request_scoped_tool_approval, withdraw_tool_confirm};
 use super::orchestration_queue::{
-    ChildTask, DelegationDispatch, OrchestrationQueue, QueueStatus, QueuedMessage,
+    ChildTask, DelegationDispatch, DelegationTurn, OrchestrationQueue, QueueStatus, QueuedMessage,
 };
 use super::repository::{repository, repository_error};
 use super::storage::{load_conversation, resolve_conversation_project};
@@ -1333,19 +1333,19 @@ pub(crate) struct DelegationProjection {
 #[serde(rename_all = "camelCase")]
 struct DelegationChildView {
     task_id: String,
+    current_task_id: String,
     thread_id: String,
     parent_message_id: Option<String>,
     title: String,
     runtime: Option<String>,
     model: Option<String>,
-    status: QueueStatus,
+    #[serde(flatten)]
+    turn: DelegationTurn,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_turn: Option<DelegationTurn>,
     waiting_for_input: bool,
     activity: Option<String>,
-    result: Option<String>,
-    error: Option<String>,
     created_at: i64,
-    started_at: Option<i64>,
-    finished_at: Option<i64>,
 }
 
 #[derive(serde::Serialize)]
@@ -1392,7 +1392,7 @@ pub(crate) fn chat_get_delegation_projection(
         .into_iter()
         .map(|child| {
             let header = lookup(&child.thread_id);
-            let (waiting_for_input, activity) = if child.status == QueueStatus::Running {
+            let (waiting_for_input, activity) = if child.turn.status == QueueStatus::Running {
                 state
                     .chat_protocol()
                     .single_running(&child.thread_id, |run| {
@@ -1411,6 +1411,7 @@ pub(crate) fn chat_get_delegation_projection(
             };
             DelegationChildView {
                 task_id: child.task_id,
+                current_task_id: child.current_task_id,
                 thread_id: child.thread_id,
                 parent_message_id: child.parent_message_id,
                 title: header.map(|row| row.title.clone()).unwrap_or(child.title),
@@ -1423,14 +1424,11 @@ pub(crate) fn chat_get_delegation_projection(
                         Some(row.model.clone())
                     }
                 }),
-                status: child.status,
+                turn: child.turn,
+                original_turn: child.original_turn,
                 waiting_for_input,
                 activity,
-                result: child.result,
-                error: child.error,
                 created_at: child.created_at,
-                started_at: child.started_at,
-                finished_at: child.finished_at,
             }
         })
         .collect();
@@ -1500,7 +1498,13 @@ async fn cancel_task(
     let entry = queue.get(owner, task_id)?;
     if let Some(caller) = tool_caller {
         caller.target(app, queue, &entry.thread_id)?;
-    } else if !entry.is_delegation() {
+    } else if !entry.is_delegation()
+        && queue
+            .delegation_owners()
+            .get(&entry.thread_id)
+            .map(String::as_str)
+            != Some(owner)
+    {
         return Err("The task is not a delegation".into());
     }
     if !entry.status.is_pending() {
@@ -2726,6 +2730,39 @@ mod tests {
                 );
                 assert_eq!(
                     queue.get(&child.id, &nested_task.id).unwrap().status,
+                    QueueStatus::Cancelled
+                );
+                let (followup, _) = queue
+                    .save_submission(
+                        &parent.id,
+                        &child.id,
+                        "Continue",
+                        None,
+                        None,
+                        QueueStatus::Running,
+                        false,
+                        None,
+                    )
+                    .unwrap();
+                let projection =
+                    chat_get_delegation_projection(app.clone(), parent.id.clone()).unwrap();
+                let row = &projection.children[0];
+                assert_eq!(row.task_id, task.id);
+                assert_eq!(row.current_task_id, followup.id);
+                assert_eq!(row.turn.status, QueueStatus::Running);
+                assert_eq!(
+                    row.original_turn.as_ref().unwrap().status,
+                    QueueStatus::Cancelled
+                );
+                chat_cancel_delegated_task(
+                    app.clone(),
+                    parent.id.clone(),
+                    row.current_task_id.clone(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    queue.get(&parent.id, &followup.id).unwrap().status,
                     QueueStatus::Cancelled
                 );
             });

@@ -70,19 +70,24 @@ export function delegationReceipt(tool: ToolCallRecord): Receipt | null {
   return isStatus(status) ? { ...receipt, remote: false, status } : null
 }
 
-export type DelegationChild = TaskIdentity & {
+type DelegationTurn = {
+  status: Status
+  result: string | null
+  error: string | null
+  startedAt: number | null
+  finishedAt: number | null
+}
+
+export type DelegationChild = TaskIdentity & DelegationTurn & {
+  currentTaskId?: string
+  originalTurn?: DelegationTurn
   parentMessageId: string | null
   title: string
   runtime: string | null
   model: string | null
-  status: Status
   waitingForInput: boolean
   activity: string | null
-  result: string | null
-  error: string | null
   createdAt: number
-  startedAt: number | null
-  finishedAt: number | null
 }
 
 type DelegationProjection = {

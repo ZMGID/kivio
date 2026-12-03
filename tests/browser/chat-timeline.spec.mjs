@@ -646,7 +646,7 @@ test('groups parallel Kivio subagents before any CLI tool receipt arrives', asyn
       { ...child, taskId: 'verify', threadId: 'verify-chat', title: 'Verify with Codex', runtime: 'codex', waitingForInput: true },
     ]
     window.__TAURI_INTERNALS__ = {
-      transformCallback: () => 1,
+      transformCallback: callback => { window.delegationChanged = callback; return 1 },
       invoke: async (command, { conversationId } = {}) =>
         command === 'chat_get_delegation_projection' && conversationId === 'alpha'
           ? { children: structuredClone(window.delegatedChildren), parent: null } : null,
@@ -691,6 +691,9 @@ test('groups parallel Kivio subagents before any CLI tool receipt arrives', asyn
     Object.assign(window.delegatedChildren[0], {
       status: 'completed', activity: null, result: 'Pi verified the sources.', finishedAt: Date.now(),
     })
+    Object.assign(window.delegatedChildren[1], {
+      status: 'interrupted', waitingForInput: false, error: 'The chat turn stopped', finishedAt: Date.now(),
+    })
   })
   await expect(origin.getByText('Pi verified the sources.')).toBeVisible()
   const notice = page.locator('[data-message-id="wake"]')
@@ -708,6 +711,20 @@ test('groups parallel Kivio subagents before any CLI tool receipt arrives', asyn
   expect(status.x - titleEnd).toBeLessThan(16)
   expect((await notice.boundingBox()).height).toBeLessThan(56)
   await expect(page.getByText('I can continue here.', { exact: true })).toBeVisible()
+
+  await page.evaluate(() => {
+    const review = window.delegatedChildren[0]
+    const { status, result, error, startedAt, finishedAt } = review
+    Object.assign(review, {
+      currentTaskId: 'review-followup', status: 'running', activity: 'Checking updated sources',
+      result: null, startedAt: Date.now(), finishedAt: null,
+      originalTurn: { status, result, error, startedAt, finishedAt },
+    })
+    window.delegationChanged({ event: 'chat-delegation-changed', id: 1, payload: ['alpha'] })
+  })
+  await expect(origin.getByText('Checking updated sources')).toBeVisible()
+  await expect(origin.getByText('Pi verified the sources.')).toHaveCount(0)
+  await expect(notice.getByText('Pi verified the sources.')).toBeVisible()
 })
 
 test('keeps a batch delegation expanded after its message is recycled', async ({ page }) => {
