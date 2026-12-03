@@ -35,14 +35,17 @@ function thumbnail(id: string, key: string, persist: boolean): { promise: Promis
         if (!request.users) return undefined
       }
       const task = loadReadingPdf(await readingApi.pdf(id))
+      const canvas = document.createElement('canvas')
+      let page: Awaited<ReturnType<Awaited<typeof task.promise>['getPage']>> | undefined
       try {
+        if (!request.users) return undefined
         const pdf = await task.promise
-        const page = await pdf.getPage(1)
+        if (!request.users) return undefined
+        page = await pdf.getPage(1)
         const base = page.getViewport({ scale: 1 })
         const viewport = page.getViewport({
           scale: 160 / Math.max(base.width, base.height),
         })
-        const canvas = document.createElement('canvas')
         canvas.width = Math.ceil(viewport.width)
         canvas.height = Math.ceil(viewport.height)
         await page.render({ canvas, viewport, background: '#ffffff' }).promise
@@ -50,6 +53,9 @@ function thumbnail(id: string, key: string, persist: boolean): { promise: Promis
         if (persist) void storeThumbnail(key, result)
         return remember(key, result)
       } finally {
+        canvas.width = 0
+        canvas.height = 0
+        page?.cleanup?.()
         await task.destroy()
       }
     })

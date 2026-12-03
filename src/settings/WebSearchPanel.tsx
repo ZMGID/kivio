@@ -30,8 +30,8 @@ const DEFAULT_WEB_SEARCH: WebSearchConfig = {
   grokApiKey: '',
   grokModel: 'grok-4-1-fast-non-reasoning',
   grokBaseUrl: 'https://api.x.ai/v1',
-  grokSystemPrompt:
-    "You are a helpful search assistant. Search the web to find accurate and up-to-date information for the user's query. Provide a comprehensive answer with citations.",
+  // 留空表示使用后端内置默认提示词，避免 PromptField 在后端缺省时误判为「已自定义」。
+  grokSystemPrompt: '',
   deepseekApiKey: '',
   deepseekBaseUrl: 'https://api.deepseek.com',
   braveApiKey: '',

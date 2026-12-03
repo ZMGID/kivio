@@ -184,6 +184,15 @@ export function createSettingsEditorState(
   return { canonical, acknowledgedDraft: draft, draft, conflicts: [] }
 }
 
+/** 轻量三路合并：用于引导页等非主设置编辑器草稿在后端版本推进时保留用户已有修改。 */
+export function rebaseSettingsDraft(
+  base: Settings,
+  draft: Settings,
+  fresh: Settings,
+): Settings {
+  return receiveSettingsSnapshot(createSettingsEditorState(base, draft), fresh).draft
+}
+
 function valueAtConflictPath(settings: Settings, path: string): unknown {
   let current: unknown = settings
   for (const segment of path.split('.').filter(Boolean)) {

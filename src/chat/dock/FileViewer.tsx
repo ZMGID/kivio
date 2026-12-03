@@ -1,13 +1,16 @@
-// 文件查看器：文件树点击文件后就地预览（行号 + 轻量语法高亮，virtua 虚拟化），
+// 文件查看器：文件树点击文件后就地预览（行号 + 轻量语法高亮，@tanstack/react-virtual 虚拟化），
 // 可切换编辑（纯文本 textarea）保存。读取/保存走 dock_fs_read / dock_fs_write。
-import { memo, useEffect, useRef, useState } from 'react'
-import { VList, type VListHandle } from 'virtua'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { ExternalLink, Loader2, Pencil, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { Button, IconButton } from '../../components/Button'
+import { notifyError } from '../../components/appNoticeStore'
 import { highlightCode } from '../ChatMarkdown'
 import { dockApi } from './api'
 import { basenameOf } from './fileTreeModel'
+import { FixedVirtualList, type FixedVirtualListHandle } from './FixedVirtualList'
+
+const CODE_LINE_HEIGHT = 20
 
 /** 扩展名直接当语言 id 用：highlightCode 的规则表本来就按 ts/js/py/rs/css… 分支，
  *  未知扩展名落到通用规则（注释/字符串/数字），不会出错。 */
@@ -62,7 +65,7 @@ export function FileViewer({ workdir, path, line, requestNonce, readOnly, lang, 
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
-  const list = useRef<VListHandle>(null)
+  const list = useRef<FixedVirtualListHandle>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -108,7 +111,7 @@ export function FileViewer({ workdir, path, line, requestNonce, readOnly, lang, 
   }
 
   const language = languageForFile(path)
-  const lines = content !== null ? content.split('\n') : []
+  const lines = useMemo(() => (content !== null ? content.split('\n') : []), [content])
   const gutterCh = String(Math.max(lines.length, 1)).length
   useEffect(() => {
     if (line && lines.length) list.current?.scrollToIndex(Math.min(line, lines.length) - 1, { align: 'center' })
@@ -137,7 +140,9 @@ export function FileViewer({ workdir, path, line, requestNonce, readOnly, lang, 
           label={t.dockOpen}
           size="sm"
           variant="ghost"
-          onClick={() => void dockApi.fsOpenPath(workdir, path, 'open').catch(() => {})}
+          onClick={() => void dockApi.fsOpenPath(workdir, path, 'open').catch((err) => {
+            notifyError(err instanceof Error ? err.message : String(err))
+          })}
         >
           <ExternalLink size={13} />
         </IconButton>
@@ -180,13 +185,16 @@ export function FileViewer({ workdir, path, line, requestNonce, readOnly, lang, 
           </div>
         </div>
       ) : (
-        <div className="custom-scrollbar min-h-0 flex-1 overflow-x-auto py-1">
-          <VList ref={list} className="custom-scrollbar h-full">
-            {lines.map((line, index) => (
-              <CodeLine key={index} line={line} language={language} lineNo={index + 1} gutterCh={gutterCh} />
-            ))}
-          </VList>
-        </div>
+        <FixedVirtualList
+          ref={list}
+          count={lines.length}
+          rowHeight={CODE_LINE_HEIGHT}
+          horizontalScroll
+          className="custom-scrollbar min-h-0 flex-1 py-1"
+          renderRow={(index) => (
+            <CodeLine line={lines[index]} language={language} lineNo={index + 1} gutterCh={gutterCh} />
+          )}
+        />
       )}
     </div>
   )

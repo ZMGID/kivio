@@ -123,7 +123,7 @@ export function SkillStoreBrowser() {
 
       <ErrorNotice message={banner} />
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto">
         {loading ? (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {Array.from({ length: 6 }, (_, i) => (

@@ -4,7 +4,6 @@ import { Code2, ExternalLink, Maximize2, X } from 'lucide-react'
 import { api } from '../api/tauri'
 import { IconButton } from '../components/Button'
 import { notifyError } from '../components/appNoticeStore'
-import { ChatHeavyIsland } from './ChatHeavyIsland'
 import { readThemeToken, useThemeKey } from './chatTheme'
 
 const MESSAGE = 'kivioHtmlPreview'
@@ -158,7 +157,7 @@ export function HtmlFrame({
   )
 
   return (
-    <ChatHeavyIsland minHeight={height} fallback={<div className="my-3" style={{ height }} />} eager>
+    <>
       <div className="group/html not-prose relative my-3" data-chat-async-pending={measured ? undefined : 'true'}>
         {inlineSrc ? frame(frameRef, inlineSrc, 'block w-full border-0 bg-transparent', false, height) : <div style={{ height }} />}
         <div className="absolute right-0 top-0 flex gap-0.5 rounded-md bg-[var(--theme-surface)] opacity-0 shadow-sm transition-opacity focus-within:opacity-100 group-hover/html:opacity-100">
@@ -188,6 +187,6 @@ export function HtmlFrame({
             : <div role="status" className="p-4 text-[13px] text-[var(--text-muted)]">{t.chatMsgPageLoading}</div>}
         </dialog>
       ) : null}
-    </ChatHeavyIsland>
+    </>
   )
 }

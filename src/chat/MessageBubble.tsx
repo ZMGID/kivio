@@ -1442,6 +1442,7 @@ function MessageBubbleComponent({
   // 停止出字不一定是成功完成；取消、错误和中断后保留已有正文。
   const completed = !messageStreaming && !cancelled && (!streamOutcome || streamOutcome === 'completed')
   const bodyText = useMemo(() => messageBodyText(message), [message])
+  const prevRenderArtifactsRef = useRef<ChatToolArtifact[]>([])
   // 历史消息会被虚拟列表反复卸载/挂载；只让真正的流式预览播放进入动画，
   // 否则滚动时每个重新进入 DOM 的旧气泡都会淡入并上移，看起来像刷新且阻滞滚动。
   const playEntranceAnimation = messageStreaming && animateEntrance
@@ -1547,7 +1548,13 @@ function MessageBubbleComponent({
       })
     // A later reply may cite an artifact produced by an earlier turn. Only add
     // the cited or explicitly presented IDs so unrelated files cannot affect relative image matching.
-    const renderArtifacts = [...earlierReferencedArtifacts, ...localArtifacts]
+    const nextRenderArtifacts = [...earlierReferencedArtifacts, ...localArtifacts]
+    const prevRenderArtifacts = prevRenderArtifactsRef.current
+    const renderArtifacts =
+      prevRenderArtifacts.length === nextRenderArtifacts.length
+      && prevRenderArtifacts.every((item, index) => item === nextRenderArtifacts[index])
+        ? prevRenderArtifacts
+        : (prevRenderArtifactsRef.current = nextRenderArtifacts)
     const legacyMessageArtifacts = messageArtifacts.filter((artifact) => !artifactId(artifact))
     const legacyToolCalls = toolCalls.map((toolCall) => ({
       ...toolCall,

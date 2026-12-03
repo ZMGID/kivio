@@ -169,9 +169,11 @@ export function useExternalModelCatalog({
   const t = useT()
   const agentId = agentRuntime.kind === 'external' ? agentRuntime.externalAgentId ?? null : null
   const scope = agentId ? JSON.stringify([agentId, conversationId ?? null, projectId ?? null, agentRuntime.externalAgentPreset ?? null]) : null
+  const catalogCacheRef = useRef<Map<string, ExternalAgentModels>>(new Map())
   const [probe, setProbe] = useState<CatalogProbe | null>(null)
   const activeProbe = probe?.scope === scope ? probe : null
-  const result = activeProbe?.result
+  const cachedResult = scope ? catalogCacheRef.current.get(scope) ?? null : null
+  const result = activeProbe?.result ?? cachedResult
   const models = result?.models ?? EMPTY_MODELS
   const reasoningOptions = result?.reasoningOptions ?? EMPTY_REASONING_OPTIONS
   const reasoningByModel = result?.reasoningByModel ?? EMPTY_REASONING_BY_MODEL
@@ -192,9 +194,13 @@ export function useExternalModelCatalog({
       if (!agentId || !scope || readOnly) return
       const reqId = ++modelsReqIdRef.current
       const selection = modelSelectionRef.current
-      setProbe((prev) => ({ scope, result: prev?.scope === scope ? prev.result : null, loading: true, error: null }))
+      const remembered = catalogCacheRef.current.get(scope) ?? null
+      setProbe((prev) => ({ scope, result: prev?.scope === scope ? prev.result : remembered, loading: true, error: null }))
       const applyResult = (result: ExternalAgentModels) => {
         if (modelsReqIdRef.current !== reqId) return
+        if (result.models.length > 0 && result.source === 'probed') {
+          catalogCacheRef.current.set(scope, result)
+        }
         setProbe({ scope, result, loading: !!result.refreshing, error: null })
         // A saved catalog may be displayed, but cannot change the conversation's configuration.
         if (result.refreshing || result.source === 'fallback' || selection !== modelSelectionRef.current) return

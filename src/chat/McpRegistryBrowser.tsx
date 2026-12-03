@@ -177,7 +177,7 @@ export function McpRegistryBrowser({ existingServers, onInstall }: Props) {
 
       <ErrorNotice message={error} />
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto">
         {loading ? (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {Array.from({ length: 6 }, (_, i) => (

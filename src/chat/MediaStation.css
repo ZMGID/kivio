@@ -173,6 +173,21 @@ html.macos .kv-media-top { padding-top: 22px; }
 .kv-media-status.is-completed i { background: var(--success); }
 .kv-media-status.is-running i { background: var(--accent); animation: kv-media-live 1.6s var(--kv-ease-out) infinite; }
 .kv-media-status.is-failed i, .kv-media-status.is-interrupted i { background: var(--danger); }
+
+@media (prefers-reduced-motion: reduce) {
+  .kv-media-crosshair,
+  .kv-media-timeline-track::after,
+  .kv-media-develop-light,
+  .kv-media-develop-sweep,
+  .kv-media-develop-arc,
+  .kv-media-status.is-running i {
+    animation: none !important;
+  }
+  .kv-media-output-media {
+    filter: none;
+    transform: none;
+  }
+}
 .kv-media-status.is-cancelled i { background: var(--warn); }
 .kv-media-waiting { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 12px 14px; border-radius: 12px; background: color-mix(in srgb, var(--accent) 7%, transparent); }
 .kv-media-waiting p { margin: 0; color: var(--text); font-size: 13px; font-weight: 500; }

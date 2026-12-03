@@ -8,6 +8,7 @@ import {
 } from '../api/externalCliSettings'
 import { Button, IconButton } from '../components/Button'
 import { Checkbox } from './components'
+import { useModalEscape } from './useModalEscape'
 import { i18n, type Lang } from '../components/i18n'
 
 /**
@@ -33,6 +34,8 @@ export function CcSwitchImportModal({
   const [items, setItems] = useState<CcSwitchProvider[] | null>(null)
   const [skipped, setSkipped] = useState(0)
   const [selected, setSelected] = useState<Set<string>>(new Set())
+
+  useModalEscape(onClose)
   const [error, setError] = useState('')
   const [importing, setImporting] = useState(false)
   const request = useRef({ version: 0 })
@@ -89,6 +92,7 @@ export function CcSwitchImportModal({
   return createPortal(
     <div
       className="kv-modal-backdrop kv-modal-backdrop--portal"
+      data-own-escape
       data-tauri-drag-region="false"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()

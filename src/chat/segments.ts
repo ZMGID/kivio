@@ -391,14 +391,24 @@ function recordString(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
+const parsedArgsCache = new WeakMap<ToolCallRecord, { raw: unknown; parsed: Record<string, unknown> | null }>()
+
 function parsedToolArguments(toolCall: ToolCallRecord): Record<string, unknown> | null {
   const value = toolCall.arguments ?? toolCall.args ?? toolCall.input
-  if (typeof value !== 'string') return recordObject(value)
-  try {
-    return recordObject(JSON.parse(value))
-  } catch {
-    return null
+  const cached = parsedArgsCache.get(toolCall)
+  if (cached && cached.raw === value) return cached.parsed
+  let parsed: Record<string, unknown> | null
+  if (typeof value !== 'string') {
+    parsed = recordObject(value)
+  } else {
+    try {
+      parsed = recordObject(JSON.parse(value))
+    } catch {
+      parsed = null
+    }
   }
+  parsedArgsCache.set(toolCall, { raw: value, parsed })
+  return parsed
 }
 
 function acpToolFrame(toolCall: ToolCallRecord, parsed?: ReturnType<typeof parsedToolArguments>): Record<string, unknown> | null {
@@ -589,7 +599,21 @@ export interface DiffStats {
  *  外部 CLI 的记录没有统计时，按参数新旧文本（old_string/new_string/edits[]/content）的
  *  行数估算。非文件写入工具、未完成的调用返回 null。
  *  ponytail: replace_all 的多处命中会被低估成一处，参数即所见，够用。 */
+const diffStatsCache = new WeakMap<ToolCallRecord, { status: unknown; args: unknown; structured: unknown; stats: DiffStats | null }>()
+
 export function toolCallDiffStats(toolCall: ToolCallRecord): DiffStats | null {
+  const rawArgs = toolCall.arguments ?? toolCall.args ?? toolCall.input
+  const rawStructured = toolCall.structured_content ?? toolCall.structuredContent
+  const cached = diffStatsCache.get(toolCall)
+  if (cached && cached.status === toolCall.status && cached.args === rawArgs && cached.structured === rawStructured) {
+    return cached.stats
+  }
+  const stats = computeToolCallDiffStats(toolCall)
+  diffStatsCache.set(toolCall, { status: toolCall.status, args: rawArgs, structured: rawStructured, stats })
+  return stats
+}
+
+function computeToolCallDiffStats(toolCall: ToolCallRecord): DiffStats | null {
   if (!isFileWriteToolName(toolCall) || isOnDemandToolUriCall(toolCall)) return null
   if (normalizeToolCallStatus(toolCall.status) !== 'completed') return null
 

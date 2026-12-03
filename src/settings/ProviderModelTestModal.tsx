@@ -6,6 +6,7 @@ import type { ProviderRequestConfig } from '../api/tauri'
 import { ModelIcon } from '../components/ModelIcon'
 import { Button, IconButton } from '../components/Button'
 import { Checkbox } from './components'
+import { useModalEscape } from './useModalEscape'
 import { MODEL_TEST_CONCURRENCY, runPool } from '../components/providerModelTestPool'
 
 type Lang = 'zh' | 'en'
@@ -46,6 +47,8 @@ export function ProviderModelTestModal({
   useEffect(() => () => {
     runIdRef.current += 1
   }, [])
+
+  useModalEscape(onClose)
 
   const t = {
     title: lang === 'zh' ? '测试模型' : 'Test Models',
@@ -121,6 +124,7 @@ export function ProviderModelTestModal({
   return createPortal(
     <div
       className="kv-modal-backdrop kv-modal-backdrop--portal"
+      data-own-escape
       data-tauri-drag-region="false"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}
     >

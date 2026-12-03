@@ -192,10 +192,10 @@ function DiffFileCard({
   return (
     <div
       ref={cardRef}
-      className="overflow-hidden rounded-lg border border-neutral-200/80 bg-[var(--theme-surface)] dark:border-neutral-800"
+      className="overflow-hidden rounded-lg border border-neutral-200/80 bg-[var(--theme-surface)]"
       data-diff-file={file.newPath || file.oldPath}
     >
-      <div className="group flex items-center gap-1 bg-neutral-100/70 px-2 py-1.5 dark:bg-neutral-800/50">
+      <div className="group flex items-center gap-1 bg-neutral-100/70 px-2 py-1.5">
         <button
           type="button"
           aria-expanded={open}
@@ -208,7 +208,7 @@ function DiffFileCard({
             <ChevronRight size={13} strokeWidth={2} className="shrink-0 text-neutral-400" />
           )}
           <FileIcon name={primaryPath} size={14} className="shrink-0" />
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-neutral-700 dark:text-neutral-200" title={displayPath}>
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-neutral-700" title={displayPath}>
             {displayPath}
           </span>
         </button>
@@ -286,7 +286,7 @@ function DiffFileCard({
                             pair.left?.line.type === 'del'
                               ? 'flex min-w-0 bg-red-500/10 text-red-900 dark:text-red-100'
                               : pair.left
-                                ? 'flex min-w-0 text-neutral-600 dark:text-neutral-300'
+                                ? 'flex min-w-0 text-neutral-600'
                                 : 'flex min-w-0 bg-neutral-500/[0.04]'
                           }
                         >
@@ -309,7 +309,7 @@ function DiffFileCard({
                             pair.right?.line.type === 'add'
                               ? 'flex min-w-0 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100'
                               : pair.right
-                                ? 'flex min-w-0 text-neutral-600 dark:text-neutral-300'
+                                ? 'flex min-w-0 text-neutral-600'
                                 : 'flex min-w-0 bg-neutral-500/[0.04]'
                           }
                         >
@@ -340,7 +340,7 @@ function DiffFileCard({
                           ? 'flex bg-emerald-500/10 text-emerald-900 dark:text-emerald-100'
                           : line.type === 'del'
                             ? 'flex bg-red-500/10 text-red-900 dark:text-red-100'
-                            : 'flex text-neutral-600 dark:text-neutral-300'
+                            : 'flex text-neutral-600'
                       }
                     >
                       <span
@@ -512,7 +512,7 @@ function QuickJumpTreeRows({
             className={`flex h-6 w-full items-center gap-1.5 rounded pr-2 text-left text-[11px] transition-colors ${
               active
                 ? 'bg-accent-soft font-medium text-foreground'
-                : 'text-neutral-700 hover:bg-neutral-500/8 dark:text-neutral-300'
+                : 'text-neutral-700 hover:bg-neutral-500/8'
             }`}
           >
             <FileIcon name={node.path} size={13} className="shrink-0" />
@@ -681,7 +681,7 @@ export function DiffReviewPane({
   return (
     <div className="absolute inset-0 z-10 flex flex-col bg-[var(--theme-surface-soft)]">
       {/* Header Toolbar */}
-      <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-neutral-200/70 px-2 py-1.5 dark:border-neutral-800">
+      <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-neutral-200/70 px-2 py-1.5">
         <div className="relative flex min-w-0 flex-1 items-center gap-1.5">
           {selectedTurn && orderedTurns.length > 0 ? (
             <div className="relative min-w-0" data-popover-menu>
@@ -695,7 +695,7 @@ export function DiffReviewPane({
                 <ChevronDown size={12} className="shrink-0 opacity-70" />
               </button>
               {turnMenuOpen && (
-                <div className="custom-scrollbar absolute left-0 top-full z-30 mt-1 max-h-64 w-56 overflow-y-auto rounded-lg border border-neutral-200/80 bg-[var(--theme-surface)] p-1 shadow-lg dark:border-neutral-700">
+                <div className="custom-scrollbar absolute left-0 top-full z-30 mt-1 max-h-64 w-56 overflow-y-auto rounded-lg border border-neutral-200/80 bg-[var(--theme-surface)] p-1 shadow-lg">
                   {orderedTurns.map((item) => {
                     const isCurrent = item.messageId === selectedTurn.messageId
                     return (
@@ -706,7 +706,7 @@ export function DiffReviewPane({
                         className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors ${
                           isCurrent
                             ? 'bg-accent-soft font-medium text-foreground'
-                            : 'text-neutral-700 hover:bg-neutral-500/8 dark:text-neutral-200'
+                            : 'text-neutral-700 hover:bg-neutral-500/8'
                         }`}
                       >
                         <span className="truncate">{turnLabel(item)}</span>
@@ -727,7 +727,7 @@ export function DiffReviewPane({
               )}
             </div>
           ) : (
-            <span className="min-w-0 truncate px-1 text-[12px] font-medium text-neutral-800 dark:text-neutral-100">
+            <span className="min-w-0 truncate px-1 text-[12px] font-medium text-neutral-800">
               {title}
             </span>
           )}
@@ -789,7 +789,7 @@ export function DiffReviewPane({
 
       {/* Optional Collapsible Changed Files Quick-Jump Tree */}
       {treeOpen && parsedFiles.length > 1 && (
-        <div className="custom-scrollbar max-h-44 shrink-0 overflow-y-auto border-b border-neutral-200/70 bg-[var(--theme-surface)] px-1.5 py-1 dark:border-neutral-800">
+        <div className="custom-scrollbar max-h-44 shrink-0 overflow-y-auto border-b border-neutral-200/70 bg-[var(--theme-surface)] px-1.5 py-1">
           <QuickJumpTreeRows
             nodes={jumpTreeNodes}
             selectedPath={activeState.focusPath}

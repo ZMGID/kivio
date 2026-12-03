@@ -51,7 +51,7 @@ import {
 import { getSnapshot, useLiveStreamSnapshot, useStreamCoarse, useStreamSelector } from './streamingStore'
 import type { ConversationStreamSnapshot } from './conversationRuns'
 import { StreamStatusLine } from './StreamStatusLine'
-import { getActiveGroup, useGroupVersion } from './groupStreamingStore'
+import { getActiveGroup, useLiveGroupStructureKey } from './groupStreamingStore'
 import { isNestedColumnInput, ScrollFollowingContext, useScrollFollow } from './scroll/useScrollFollow'
 import { usePresence } from './dock/workspacePanelMotion'
 import {
@@ -467,9 +467,9 @@ function MessageListBase({
   const coarse = useStreamCoarse()
   const liveEdges = useStreamSelector(selectLiveStreamEdges, sameLiveStreamEdges)
   const liveMessageId = liveEdges.messageId
-  // 多答组实时流：订阅 group store 版本号，活跃组列内容更新时驱动重渲（仅需订阅，值本身不用）。
-  useGroupVersion(conversationId)
-  const liveGroup = conversationId ? getActiveGroup(conversationId) : undefined
+  // 多答组实时流：列表本体仅订阅结构边界（组 ID 与列身份变化），逐帧正文 delta 留在活跃 MessageGroup 内。
+  const liveGroupStructureKey = useLiveGroupStructureKey(conversationId)
+  const liveGroup = conversationId && liveGroupStructureKey ? getActiveGroup(conversationId) : undefined
   // Group column objects are mutated in place for every stream delta. Only model
   // identity changes should rebuild historical rows; content deltas stay in the
   // dedicated live-group row.
@@ -2523,6 +2523,17 @@ function MessageListBase({
       }, NAVIGATOR_SYNC_INTERVAL_MS)
     })
   }, [syncNavigatorFromDom])
+
+  useEffect(() => () => {
+    if (navigatorSyncRafRef.current !== null) {
+      cancelAnimationFrame(navigatorSyncRafRef.current)
+      navigatorSyncRafRef.current = null
+    }
+    if (navigatorSyncTrailingRef.current !== null) {
+      clearTimeout(navigatorSyncTrailingRef.current)
+      navigatorSyncTrailingRef.current = null
+    }
+  }, [conversationId])
 
   useEffect(() => {
     if (outlineSources.size === 0) return

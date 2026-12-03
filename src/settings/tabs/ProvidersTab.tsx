@@ -3,6 +3,7 @@ import { ArrowDownAZ, ArrowLeft, Heart, Plus, RefreshCw, Trash2, X } from 'lucid
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Toggle, Input, SearchInput } from '../components'
+import { useModalEscape } from '../useModalEscape'
 import { Button, IconButton } from '../../components/Button'
 import { ProviderSortableList } from '../ProviderSortableList'
 import { ProviderIcon, PROVIDER_PICKER_KEYS } from '../../components/ModelIcon'
@@ -104,6 +105,8 @@ export function ProvidersTab({
     setPresetQuery('')
     setPresetSortAz(false)
   }
+
+  useModalEscape(closeAdd, addOpen)
 
   // 添加后直接进详情填密钥：记下现有 id，等外壳选中新建的那一条（见上面的 effect）。
   const addThenOpen = (add: () => void) => {
@@ -221,6 +224,7 @@ export function ProvidersTab({
                     type="button"
                     role="option"
                     aria-selected={iconKey === key}
+                    aria-label={key}
                     title={key}
                     onClick={() => {
                       onSetProviderIcon(opened.id, key)
@@ -305,15 +309,10 @@ export function ProvidersTab({
       {addOpen && createPortal(
         <div
           className="kv-modal-backdrop kv-modal-backdrop--portal"
+          data-own-escape
           data-tauri-drag-region="false"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) closeAdd()
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.stopPropagation()
-              closeAdd()
-            }
           }}
         >
           <div

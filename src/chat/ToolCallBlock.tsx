@@ -1838,6 +1838,15 @@ function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: 
   )
 }
 
+function sameArrayItems<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
 export function ToolCallCluster({
   segments,
   toolCalls,
@@ -1868,9 +1877,15 @@ export function ToolCallCluster({
     appliedReveal.current = revealReasoning
     if (!open) setOpen(true)
   }, [open, revealReasoning, setOpen])
+  const stableSegmentsRef = useRef(segments)
+  if (!sameArrayItems(stableSegmentsRef.current, segments)) stableSegmentsRef.current = segments
+  const stableSegments = stableSegmentsRef.current
+  const stableToolCallsRef = useRef(toolCalls)
+  if (!sameArrayItems(stableToolCallsRef.current, toolCalls)) stableToolCallsRef.current = toolCalls
+  const stableToolCalls = stableToolCallsRef.current
   const summary = useMemo(
-    () => summarizeToolGroup(segments, toolCalls, toolCallById, messageStreaming),
-    [segments, toolCalls, toolCallById, messageStreaming],
+    () => summarizeToolGroup(stableSegments, stableToolCalls, toolCallById, messageStreaming),
+    [stableSegments, stableToolCalls, toolCallById, messageStreaming],
   )
   let activeTool: ToolCallRecord | undefined
   if (messageStreaming) {
@@ -1948,7 +1963,7 @@ function McpArgumentList({ entries }: { entries: McpArgumentEntry[] }) {
           <dt className="shrink-0 font-mono text-[11px] text-neutral-400 dark:text-neutral-500">
             {entry.key}
           </dt>
-          <dd className="min-w-0 whitespace-pre-wrap break-words text-neutral-600 dark:text-neutral-300">
+          <dd className="min-w-0 whitespace-pre-wrap break-words text-neutral-600">
             {entry.value}
           </dd>
         </div>

@@ -87,4 +87,20 @@ describe('SettingsShell session center language slot', () => {
     expect(container.querySelector('.settings-section-enter')).toBeNull()
     expect(container.querySelector('.settings-section-title-enter')).toBeNull()
   })
+
+  it('closes only an open Select menu on Escape without closing the settings shell', async () => {
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    render(
+      <SettingsShell variant="embedded" onClose={onClose} onSettingsChange={vi.fn()} renderReleaseNotes={() => null} />,
+    )
+
+    const langButton = await screen.findByRole('button', { name: '中文' })
+    await user.click(langButton)
+    expect(screen.getByRole('listbox')).toBeInTheDocument()
+
+    await user.keyboard('{Escape}')
+    expect(onClose).not.toHaveBeenCalled()
+    expect(screen.queryByRole('option', { name: 'English' })).toBeNull()
+  })
 })

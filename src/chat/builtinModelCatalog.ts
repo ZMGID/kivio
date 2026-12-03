@@ -120,7 +120,7 @@ export function modelRowClass(enterTarget = false, selected = false): string {
 }
 
 export function modelRowButtonClass(selected: boolean): string {
-  return `kv-menu-row kv-menu-row--lg min-w-0 flex-1 outline-none ${selected ? 'font-medium text-[var(--text)]' : 'text-neutral-700 dark:text-neutral-300'}`
+  return `kv-menu-row kv-menu-row--lg min-w-0 flex-1 outline-none ${selected ? 'font-medium text-[var(--text)]' : 'text-neutral-700'}`
 }
 
 /** 打开时（鼠标触发）把焦点放进搜索框；键盘打开由 usePopoverMenu 落到当前项。 */

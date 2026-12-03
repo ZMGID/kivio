@@ -1,11 +1,8 @@
 import { FolderIcon as Folder, FolderIcon as FolderOpen } from '../components/FileIcon'
 import { ErrorNotice } from '../components/AppNotice'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useWindowStore } from '../utils/windowStore'
 import { ArrowLeft, Check, ChevronLeft, FolderInput, FolderPlus, NotebookPen, Pencil, Plus, Trash2 } from 'lucide-react'
-import { Crepe } from '@milkdown/crepe'
-import '@milkdown/crepe/theme/common/style.css'
-import '@milkdown/crepe/theme/frame.css'
 import { api, isTauriRuntime, type NoteMeta } from '../api/tauri'
 import { Button, IconButton } from '../components/Button'
 import { SearchInput } from '../settings/public/controls'
@@ -34,62 +31,9 @@ function noteNavigationCurrent(request: number) {
   return request === noteNavigation
 }
 
-/**
- * Obsidian 风格的一体化写作面：Milkdown Crepe 提供 markdown 原生 live-preview
- * （输入 `# ` 直接成标题、**粗体** 内联渲染，光标行才露语法）。Crepe 是非受控编辑器，
- * defaultValue 只设一次，靠 markdownUpdated 回传变更；切笔记时用 key 重挂即可。
- */
-function MilkdownNoteEditor({
-  initialMarkdown,
-  onChange,
-  flushMarkdownRef,
-}: {
-  initialMarkdown: string
-  onChange: (markdown: string) => void
-  flushMarkdownRef: { current: (() => void) | null }
-}) {
-  const rootRef = useRef<HTMLDivElement>(null)
-  const onChangeRef = useRef(onChange)
-  onChangeRef.current = onChange
-
-  useEffect(() => {
-    const el = rootRef.current
-    if (!el) return
-    const crepe = new Crepe({ root: el, defaultValue: initialMarkdown })
-    let active = true
-    let created = false
-    let publishedMarkdown = initialMarkdown
-    const flush = () => {
-      if (!active || !created) return
-      const markdown = crepe.getMarkdown()
-      if (markdown === publishedMarkdown) return
-      publishedMarkdown = markdown
-      onChangeRef.current(markdown)
-    }
-    flushMarkdownRef.current = flush
-    crepe.on((listener) => {
-      listener.markdownUpdated((_ctx, markdown) => {
-        if (!active) return
-        publishedMarkdown = markdown
-        onChangeRef.current(markdown)
-      })
-    })
-    const ready = crepe.create().then(() => {
-      if (!active) return
-      created = true
-      publishedMarkdown = crepe.getMarkdown()
-    })
-    return () => {
-      active = false
-      if (flushMarkdownRef.current === flush) flushMarkdownRef.current = null
-      void ready.then(() => crepe.destroy())
-    }
-    // 挂载一次；切笔记由外层 key 触发重挂
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  return <div ref={rootRef} className="kv-note-editor min-h-full" />
-}
+const MilkdownNoteEditor = lazy(() =>
+  import('./NotesMilkdownEditor').then((module) => ({ default: module.MilkdownNoteEditor })),
+)
 
 function displayTitle(title: string | undefined, untitled: string): string {
   return title?.trim() || untitled
@@ -451,12 +395,14 @@ export function NotesCenter() {
             className="mt-5 w-full shrink-0 bg-transparent text-[26px] font-semibold tracking-normal text-[var(--text)] placeholder:text-[var(--text-faint)] focus:outline-none"
           />
           <div className="custom-scrollbar mt-3 min-h-0 flex-1 overflow-y-auto">
-            <MilkdownNoteEditor
-              key={`${editing.id}:${draft.session}`}
-              initialMarkdown={draft.content}
-              onChange={onEditorChange}
-              flushMarkdownRef={flushMarkdownRef}
-            />
+            <Suspense fallback={null}>
+              <MilkdownNoteEditor
+                key={`${editing.id}:${draft.session}`}
+                initialMarkdown={draft.content}
+                onChange={onEditorChange}
+                flushMarkdownRef={flushMarkdownRef}
+              />
+            </Suspense>
           </div>
 
           <ErrorNotice
@@ -783,9 +729,19 @@ export function NotesCenter() {
       {folderDialog && (
         <div
           className="kv-modal-backdrop kv-modal-backdrop--portal"
+          data-own-escape
           onMouseDown={() => setFolderDialog(null)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.stopPropagation()
+              setFolderDialog(null)
+            }
+          }}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={folderDialog.mode === 'create' ? t.dockNewFolder : t.chatRename}
             className="kv kv-modal"
             onMouseDown={(e) => e.stopPropagation()}
           >

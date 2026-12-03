@@ -15,10 +15,10 @@ export default [
     files: ['**/*.{ts,tsx}'],
     languageOptions: {
       parser: tsParser,
-      ecmaVersion: 2020,
+      ecmaVersion: 2022,
       sourceType: 'module',
       parserOptions: { ecmaFeatures: { jsx: true } },
-      globals: { ...globals.browser, ...globals.es2020 },
+      globals: { ...globals.browser, ...globals.es2022 },
     },
     plugins: {
       '@typescript-eslint': tsPlugin,

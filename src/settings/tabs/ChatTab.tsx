@@ -6,6 +6,7 @@ import { Select, Input } from '../public/controls'
 import { SettingRow, SettingsGroup } from '../components'
 import { ModelPairSelect } from '../ModelPairSelect'
 import { Button } from '../../components/Button'
+import { notifyError } from '../../components/appNoticeStore'
 import { PromptField } from '../ScreenshotTranslationSettings'
 import type { I18n, Lang } from '../../components/i18n'
 import { AvatarField } from './AvatarField'
@@ -144,9 +145,13 @@ export function ChatTab({
               <Button
                 className="shrink-0"
                 onClick={async () => {
-                  const selected = await open({ directory: true, multiple: false })
-                  if (!selected || typeof selected !== 'string') return
-                  onUpdateNativeTools({ workingDirectory: selected })
+                  try {
+                    const selected = await open({ directory: true, multiple: false })
+                    if (!selected || typeof selected !== 'string') return
+                    onUpdateNativeTools({ workingDirectory: selected })
+                  } catch (err) {
+                    notifyError(err instanceof Error ? err.message : String(err))
+                  }
                 }}
                 data-tauri-drag-region="false"
               >
@@ -156,8 +161,12 @@ export function ChatTab({
               <Button
                 className="shrink-0"
                 onClick={async () => {
-                  const defaultPath = await join(await homeDir(), 'Kivio', 'workspace')
-                  onUpdateNativeTools({ workingDirectory: defaultPath })
+                  try {
+                    const defaultPath = await join(await homeDir(), 'Kivio', 'workspace')
+                    onUpdateNativeTools({ workingDirectory: defaultPath })
+                  } catch (err) {
+                    notifyError(err instanceof Error ? err.message : String(err))
+                  }
                 }}
                 data-tauri-drag-region="false"
               >

@@ -4,6 +4,7 @@ import { X } from 'lucide-react'
 import { HOOK_EVENTS, type HookDef, type HookEvent } from '../api/tauri'
 import { i18n, type Lang } from '../components/i18n'
 import { Input, Label, Select, TextArea } from './components'
+import { useModalEscape } from './useModalEscape'
 import { Button, IconButton } from '../components/Button'
 import { getPlatform } from './utils'
 
@@ -62,6 +63,8 @@ export function HookModal({ lang, event, eventLabel, eventOptions, initial, onSa
   const [timeoutText, setTimeoutText] = useState(String(initial?.timeoutMs ?? TIMEOUT_DEFAULT_MS))
   const [error, setError] = useState('')
 
+  useModalEscape(onClose)
+
   const handleSave = () => {
     const trimmedName = name.trim()
     if (!trimmedName) {
@@ -99,6 +102,7 @@ export function HookModal({ lang, event, eventLabel, eventOptions, initial, onSa
   return createPortal(
     <div
       className="kv-modal-backdrop kv-modal-backdrop--portal"
+      data-own-escape
       data-tauri-drag-region="false"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()

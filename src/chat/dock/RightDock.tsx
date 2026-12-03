@@ -103,14 +103,14 @@ function loadTerminalPanel(): Promise<TerminalPanelComponent> {
  * Dock 挂载后空闲时预取终端代码，预取完成后首次点开终端同步渲染；
  * 预取前就点开则加载完成后显示。返回 null 表示代码尚未就绪。
  */
-function useTerminalPanel(active: boolean, lang: Lang): TerminalPanelComponent | null {
+function useTerminalPanel(dockOpen: boolean, active: boolean, lang: Lang): TerminalPanelComponent | null {
   const [loaded, setLoaded] = useState(() => terminalPanel)
   // 预取只会把模块缓存从空变为已加载；渲染时直接读取，点开终端的那次渲染就能用上。
   const component = loaded ?? terminalPanel
   useEffect(() => {
-    if (terminalPanel) return
+    if (terminalPanel || !dockOpen) return
     return scheduleIdleTask(() => { loadTerminalPanel().catch(() => {}) })
-  }, [])
+  }, [dockOpen])
   useEffect(() => {
     if (component || !active) return
     let current = true
@@ -229,7 +229,7 @@ export const RightDock = memo(function RightDock({
   useEffect(() => {
     if (terminalActive) setTerminalMounted(true)
   }, [terminalActive])
-  const TerminalPanel = useTerminalPanel(terminalActive, lang)
+  const TerminalPanel = useTerminalPanel(open, terminalActive, lang)
   // 折叠后仍挂载（用于滑出动画），卡片被负 margin 推到窗口外；不设 inert 的话 Tab 会聚焦到
   // 屏外按钮，浏览器为了露出焦点把 .chat-window-shell 横向滚走一个面板宽度。同 Sidebar 的做法。
   useLayoutEffect(() => {

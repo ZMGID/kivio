@@ -15,7 +15,7 @@ export function OAuthDeviceDialog({ prompt, onCancel, lang }: { prompt: OAuthDev
     return () => window.removeEventListener('keydown', onKey, true)
   }, [prompt, onCancel])
   if (!prompt) return null
-  return <div className="kv-modal-backdrop" style={{ zIndex: 10000 }}>
+  return <div className="kv-modal-backdrop" data-own-escape style={{ zIndex: 10000 }}>
     <section className="kv-modal max-w-md space-y-4 p-6" role="dialog" aria-modal="true" aria-label={t.connectorsDeviceTitle}>
       <h2 className="text-lg font-semibold">{t.connectorsDeviceTitle}</h2>
       <p className="text-sm">{t.connectorsDeviceHint}</p>

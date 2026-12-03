@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, type UpdateInfo } from '../api/tauri'
+import { notifyError } from '../components/appNoticeStore'
 
 /** Update discovery and installer lifetime are independent of the settings editor. */
 export type SettingsUpdatePort = Pick<typeof api,
@@ -88,13 +89,19 @@ export function useSettingsUpdateController(autoCheckUpdate: boolean | null | un
 
   const openGithubReleases = useCallback(async () => {
     try { await port.openExternal('https://github.com/ZMGID/kivio/releases') }
-    catch (error) { console.error('Open GitHub releases failed:', error) }
+    catch (error) {
+      console.error('Open GitHub releases failed:', error)
+      notifyError(error instanceof Error ? error.message : String(error))
+    }
   }, [port])
 
   const openReleasePage = useCallback(async () => {
     if (!info?.htmlUrl) return
     try { await port.openExternal(info.htmlUrl) }
-    catch (error) { console.error('Open release page failed:', error) }
+    catch (error) {
+      console.error('Open release page failed:', error)
+      notifyError(error instanceof Error ? error.message : String(error))
+    }
   }, [info, port])
 
   const downloadAndInstall = useCallback(async () => {
@@ -112,10 +119,9 @@ export function useSettingsUpdateController(autoCheckUpdate: boolean | null | un
         }
       })
       const path = await port.downloadUpdate(info.version)
-      if (live.current && sequence === downloadSequence.current) {
-        setDownloadedPath(path)
-        setDownloadState('downloaded')
-      }
+      if (!live.current || sequence !== downloadSequence.current) return
+      setDownloadedPath(path)
+      setDownloadState('downloaded')
       await port.installUpdate(path)
     } catch (error) {
       console.error('Download or install update failed:', error)

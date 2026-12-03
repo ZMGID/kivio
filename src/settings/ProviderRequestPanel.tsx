@@ -222,7 +222,7 @@ export function ProviderRequestPanel({
             value={config.cliIdentityVersion}
             onChange={(cliIdentityVersion) => patch({ cliIdentityVersion })}
             placeholder={CLI_IDENTITY_BUILTIN_VERSIONS[config.cliIdentity] ?? ''}
-            className={versionIssue ? '!border-red-500' : ''}
+            aria-invalid={versionIssue ? true : undefined}
             title={versionIssue ? t.headerIssueInvalidValue : undefined}
             mono
           />
@@ -353,7 +353,7 @@ export function ProviderRequestPanel({
                         }
                       }}
                       placeholder={t.customHeaderKeyPlaceholder}
-                      className={issue && issue !== 'invalid-value' ? '!border-red-500' : ''}
+                      aria-invalid={issue && issue !== 'invalid-value' ? true : undefined}
                       title={issue ? issueMessage(issue, t) : undefined}
                       role="combobox"
                       aria-expanded={suggestions.length > 0}
@@ -401,7 +401,8 @@ export function ProviderRequestPanel({
                       setHeaders(next)
                     }}
                     placeholder={t.customHeaderValuePlaceholder}
-                    className={`min-w-0 flex-1 ${issue === 'invalid-value' ? '!border-red-500' : ''}`}
+                    className="min-w-0 flex-1"
+                    aria-invalid={issue === 'invalid-value' ? true : undefined}
                     title={issue ? issueMessage(issue, t) : undefined}
                     spellCheck={false}
                     mono

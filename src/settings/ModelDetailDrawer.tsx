@@ -4,6 +4,7 @@ import { ArrowLeft, RotateCcw } from 'lucide-react'
 import type { ModelInfo, ModelProvider } from '../api/tauri'
 import { resolveModelInfo, matchModel, providerModelDatabaseId } from '../data/modelMatching'
 import { Toggle, Input } from './components'
+import { useModalEscape } from './useModalEscape'
 import { Button, IconButton } from '../components/Button'
 
 type Lang = 'zh' | 'en'
@@ -247,13 +248,16 @@ export function ModelDetailDrawer({
     noDatabase: lang === 'zh' ? '未在数据库中找到此模型，可手动填写参数。' : 'Model not found in database. You can fill in parameters manually.',
   }
 
+  useModalEscape(onClose)
+
   return (
     <div
       className="kv-modal-backdrop"
+      data-own-escape
       data-tauri-drag-region="false"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}
     >
-      <div className="kv-drawer" data-tauri-drag-region="false" onMouseDown={(e) => e.stopPropagation()}>
+      <div className="kv-drawer" role="dialog" aria-modal="true" aria-label={modelName} data-tauri-drag-region="false" onMouseDown={(e) => e.stopPropagation()}>
         <div className="kv-drawer-header">
           <IconButton
             size="xs"

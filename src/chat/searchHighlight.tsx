@@ -48,7 +48,7 @@ export function HighlightText({
           ? (
             <mark
               key={index}
-              className="rounded-[2px] bg-amber-300/90 px-0.5 text-neutral-900 dark:bg-amber-400/85 dark:text-neutral-950"
+              className="rounded-[2px] bg-amber-300/90 px-0.5 text-[#1d1d1f] dark:bg-amber-400/85 dark:text-[#1d1d1f]"
             >
               {part.text}
             </mark>

@@ -65,6 +65,23 @@ describe('useSettingsUpdateController', () => {
     expect(result.current.status).toBe('idle')
   })
 
+  it('does not install or quit when dismissed while an update is downloading', async () => {
+    const pending = deferred<string>()
+    const updatePort = port({
+      checkUpdate: vi.fn(async () => ({ available: true, version: '2.0' })),
+      downloadUpdate: vi.fn(() => pending.promise),
+    })
+    const { result } = renderHook(() => useSettingsUpdateController(false, updatePort))
+    await act(async () => { await result.current.check() })
+    let flight!: Promise<void>
+    act(() => { flight = result.current.downloadAndInstall() })
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    act(() => { result.current.dismiss() })
+    await act(async () => { pending.resolve('/tmp/update.dmg'); await flight })
+    expect(updatePort.installUpdate).not.toHaveBeenCalled()
+    expect(result.current.downloadState).toBe('idle')
+  })
+
   it('releases an update listener even if subscription finishes after unmount', async () => {
     const subscription = deferred<() => void>()
     const unlisten = vi.fn()

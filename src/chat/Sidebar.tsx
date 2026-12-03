@@ -1056,7 +1056,7 @@ export const Sidebar = memo(function Sidebar({
     return ids
   }
 
-  /** 归档：侧栏「最近」不再显示；只在对话库「归档」书架可见。 */
+  /** 归档：侧栏「最近」不再显示；只在对话库「归档」书架可见。立即乐观隐藏防并发刷新回闪，失败则报错并恢复列表。 */
   const handleArchiveConversation = async (id: string) => {
     const affectedIds = delegatedScopeIds(id)
     const affectedSet = new Set(affectedIds)
@@ -1066,22 +1066,18 @@ export const Sidebar = memo(function Sidebar({
       for (const targetId of affectedIds) next.add(targetId)
       return next
     })
-    // 1) 立刻从侧栏真实列表摘掉
     setConversations((items) => items.filter((item) => !affectedSet.has(item.id)))
-    // 2) 清父组件乐观条目 / in-flight，否则 visibleConversations 会因「真实列表没有」又把乐观项并回来
     for (const targetId of affectedIds) {
       onForceDropConversation?.(targetId)
     }
-    // 3) 当前打开的就是这条或其委派子对话 → 主区清空（与删除一致）
     if (currentConversationId && affectedSet.has(currentConversationId)) {
       onConversationDeleted?.(currentConversationId)
     }
     try {
       await chatApi.updateConversation(id, { archived: true })
-      await loadSidebarData({ silent: true })
     } catch (err) {
       console.error('Failed to archive conversation:', err)
-      await loadSidebarData({ silent: true })
+      notifyError(err instanceof Error ? err.message : String(err))
     } finally {
       setSuppressedConversationIds((prev) => {
         if (!affectedIds.some((targetId) => prev.has(targetId))) return prev
@@ -1089,6 +1085,7 @@ export const Sidebar = memo(function Sidebar({
         for (const targetId of affectedIds) next.delete(targetId)
         return next
       })
+      await loadSidebarData({ silent: true })
     }
   }
 

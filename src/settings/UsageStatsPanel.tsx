@@ -777,7 +777,7 @@ function TrendChart({
                           d={barSegmentPath(bx, drawTop, colWidth, drawH, topR, 0)}
                           fill={seg.layer.color}
                           fillOpacity={layerDim ? 0.16 : 0.92}
-                          className="transition-[fill-opacity] duration-150"
+                          className="transition-[fill-opacity]"
                         />
                       )
                     })}
@@ -792,7 +792,7 @@ function TrendChart({
                   d={layer.area}
                   fill={`url(#${gradientPrefix}-grad-${index})`}
                   fillOpacity={stacked ? (dimmedLayer(layer.key) ? 0.12 : highlightId === layer.key ? 1 : 0.9) : 1}
-                  className="transition-[fill-opacity] duration-150"
+                  className="transition-[fill-opacity]"
                 />
               ))}
 
@@ -808,7 +808,7 @@ function TrendChart({
                       strokeOpacity={dimmedLayer(layer.key) ? 0.2 : 0.95}
                       strokeLinecap="round"
                       strokeLinejoin="round"
-                      className="transition-[stroke-opacity] duration-150"
+                      className="transition-[stroke-opacity]"
                     />
                   ))}
                 </g>
@@ -825,7 +825,7 @@ function TrendChart({
 
               {/* 均值参考线与反色峰值胶囊 */}
               {showMarks && (
-                <g className={hoverPoint ? 'opacity-20 transition-opacity duration-150' : 'transition-opacity duration-150'}>
+                <g className={hoverPoint ? 'opacity-20 transition-opacity' : 'transition-opacity'}>
                   <line
                     x1={padLeft}
                     x2={padLeft + plotWidth}

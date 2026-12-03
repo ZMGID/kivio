@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom'
 import { Code2, ExternalLink, Eye, Loader2 } from 'lucide-react'
 import type { BlockProps, Components, UrlTransform } from 'streamdown'
 import { Block, defaultRehypePlugins, defaultRemarkPlugins, normalizeHtmlIndentation, parseMarkdownIntoBlocks } from 'streamdown'
+import 'streamdown/styles.css'
 import remend, { type RemendOptions } from 'remend'
 import type { PluggableList, Plugin } from 'unified'
 import type { Root } from 'hast'
@@ -527,11 +528,16 @@ function cacheMermaidSvg(key: string, svg: string) {
   }
 }
 
-function MermaidBlock({ code }: { code: string }) {
+function MermaidDiagramInner({
+  normalizedCode,
+  themeKey,
+  cacheKey,
+}: {
+  normalizedCode: string
+  themeKey: string
+  cacheKey: string
+}) {
   const t = useT()
-  const normalizedCode = useMemo(() => normalizeCodeBlockText(code), [code])
-  const themeKey = useThemeKey()
-  const cacheKey = `${themeKey}\n${normalizedCode}`
   const renderBaseId = useRef('')
   const renderSeq = useRef(0)
   const themeKeyRef = useRef(themeKey)
@@ -541,8 +547,6 @@ function MermaidBlock({ code }: { code: string }) {
   const [paintedKey, setPaintedKey] = useState(() => (mermaidSvgCache.has(cacheKey) ? themeKey : ''))
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(() => !mermaidSvgCache.has(cacheKey))
-  // hooks 必须在 early return 之前：源码/错误分支也会走到下面的 eager 语义。
-  const { loading: conversationOpening } = useConversationTransition()
 
   if (!renderBaseId.current) {
     mermaidRenderCounter += 1
@@ -655,16 +659,10 @@ function MermaidBlock({ code }: { code: string }) {
   const diagramReady = !loading && paintedKey === themeKey && svg !== ''
 
   return (
-
-    <ChatHeavyIsland
-      minHeight={112}
-      eager={conversationOpening}
-      fallback={<CodeBlock code={normalizedCode} language="mermaid" actions={toggle} />}
+    <figure
+      data-chat-async-pending={diagramReady ? undefined : 'true'}
+      className="not-prose relative my-3 overflow-hidden rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] text-neutral-950 shadow-sm"
     >
-      <figure
-        data-chat-async-pending={diagramReady ? undefined : 'true'}
-        className="not-prose relative my-3 overflow-hidden rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] text-neutral-950 shadow-sm"
-      >
       <div className="absolute right-1.5 top-1.5 z-10 flex items-center gap-1 rounded-md bg-[var(--bg-input)] pl-2">
         <span className="text-[12px] leading-none text-neutral-400 dark:text-neutral-500">Mermaid</span>
         {toggle}
@@ -680,7 +678,34 @@ function MermaidBlock({ code }: { code: string }) {
           {t.chatMdRenderingDiagram}
         </div>
       )}
-      </figure>
+    </figure>
+  )
+}
+
+function MermaidBlock({ code }: { code: string }) {
+  const normalizedCode = useMemo(() => normalizeCodeBlockText(code), [code])
+  const themeKey = useThemeKey()
+  const cacheKey = `${themeKey}\n${normalizedCode}`
+  const hasCached = mermaidSvgCache.has(cacheKey)
+  const { loading: conversationOpening } = useConversationTransition()
+
+  // 将 import('mermaid') 与 mermaid.render() 放在 ChatHeavyIsland 内部，
+  // 真正把非命中缓存的图表推迟到空闲帧；已缓存图和切会话首屏保持 eager 同步挂载。
+  return (
+    <ChatHeavyIsland
+      minHeight={112}
+      eager={conversationOpening || hasCached}
+      fallback={
+        <pre className="not-prose my-3 overflow-x-auto rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] px-4 py-3 font-mono text-[12px] leading-relaxed text-[var(--text-muted)]">
+          {normalizedCode}
+        </pre>
+      }
+    >
+      <MermaidDiagramInner
+        normalizedCode={normalizedCode}
+        themeKey={themeKey}
+        cacheKey={cacheKey}
+      />
     </ChatHeavyIsland>
   )
 }
@@ -1291,7 +1316,7 @@ function CitationChip({ n, hit }: { n: number; hit?: CitationView }) {
           ref={popoverRef}
           role="dialog"
           aria-label={t.chatMdSource.replace('{n}', String(n))}
-          className="fixed z-[200] block max-h-[calc(100vh-1rem)] w-80 max-w-[calc(100vw-1rem)] overflow-auto rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] p-2.5 text-left text-xs shadow-lg"
+          className="custom-scrollbar fixed z-[200] block max-h-[calc(100vh-1rem)] w-80 max-w-[calc(100vw-1rem)] overflow-auto rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] p-2.5 text-left text-xs shadow-lg"
           style={{
             left: popoverPosition?.left ?? 0,
             top: popoverPosition?.top ?? 0,

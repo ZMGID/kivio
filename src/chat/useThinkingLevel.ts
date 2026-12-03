@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, type ThinkingCapabilities } from '../api/tauri'
 import { useModelDatabase } from '../data/useModelDatabase'
 import type { ThinkingLevel } from './types'
@@ -55,23 +55,30 @@ export function useThinkingLevel({
 }): ThinkingLevelState {
   const { revision } = useModelDatabase()
   const capabilityKey = JSON.stringify([currentProviderId, currentModel, revision])
+  const cacheRef = useRef<Map<string, ThinkingCapabilities>>(new Map())
   const [snapshot, setSnapshot] = useState<{ key: string; capabilities: ThinkingCapabilities } | null>(null)
-  const loaded = snapshot?.key === capabilityKey
-  const { levels, offMode } = loaded
+  const cachedCapabilities = snapshot?.key === capabilityKey
     ? snapshot.capabilities
-    : { levels: FALLBACK_LEVELS, offMode: 'unknown' as const }
+    : cacheRef.current.get(capabilityKey)
+  const loaded = cachedCapabilities !== undefined
+  const { levels, offMode } = cachedCapabilities ?? { levels: FALLBACK_LEVELS, offMode: 'unknown' as const }
 
   useEffect(() => {
     if (!enabled) return
     let alive = true
     void (async () => {
       if (!currentModel) {
-        setSnapshot({ key: capabilityKey, capabilities: { levels: FALLBACK_LEVELS, offMode: 'unknown' } })
+        const fallback: ThinkingCapabilities = { levels: FALLBACK_LEVELS, offMode: 'unknown' }
+        cacheRef.current.set(capabilityKey, fallback)
+        setSnapshot({ key: capabilityKey, capabilities: fallback })
         return
       }
       try {
         const capabilities = await api.thinkingCapabilitiesForModel(currentModel, currentProviderId)
-        if (alive) setSnapshot({ key: capabilityKey, capabilities })
+        if (alive) {
+          cacheRef.current.set(capabilityKey, capabilities)
+          setSnapshot({ key: capabilityKey, capabilities })
+        }
       } catch {
         // Failed/stale capability lookups must never rewrite the saved choice.
       }

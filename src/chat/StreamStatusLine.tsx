@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import { KivioBlob, type BlobMood } from './KivioBlob'
-import { getCoarse, getSnapshot } from './streamingStore'
+import { getCoarse, getSnapshot, useStreamCoarse } from './streamingStore'
 import { resolveBlobMood } from './kivioBlobSim'
 import { isAskUserToolName } from './askUserTools'
 import { antigravitySchedule, isNativeWaitToolCall } from './segments'
@@ -62,13 +62,29 @@ function formatTokens(n: number): string {
   return `${n}`
 }
 
-/** CJK 按 1 字 1 token、其余 4 字符 1 token（与 Rust chunking 的口径一致的粗估）。 */
-function estimateTokens(text: string): number {
+type TokenEstimateCache = { text: string; cjk: number; tokens: number }
+const contentTokenCache: TokenEstimateCache = { text: '', cjk: 0, tokens: 0 }
+const reasoningTokenCache: TokenEstimateCache = { text: '', cjk: 0, tokens: 0 }
+
+/** CJK 按 1 字 1 token、其余 4 字符 1 token（与 Rust chunking 的口径一致的粗估）。流式追加时增量扫尾部。 */
+function estimateTokensIncremental(text: string, cache: TokenEstimateCache): number {
+  if (text === cache.text) return cache.tokens
   let cjk = 0
-  for (const ch of text) {
-    if (ch.codePointAt(0)! > 0x2e7f) cjk++
+  let start = 0
+  if (cache.text.length > 0 && text.length > cache.text.length && text.startsWith(cache.text)) {
+    cjk = cache.cjk
+    start = cache.text.length
   }
-  return Math.round(cjk + (text.length - cjk) / 4)
+  for (let i = start; i < text.length; ) {
+    const cp = text.codePointAt(i)!
+    if (cp > 0x2e7f) cjk++
+    i += cp > 0xffff ? 2 : 1
+  }
+  const tokens = Math.round(cjk + (text.length - cjk) / 4)
+  cache.text = text
+  cache.cjk = cjk
+  cache.tokens = tokens
+  return tokens
 }
 
 interface StreamStatusLineProps {
@@ -96,7 +112,8 @@ function readLiveStats(now: number): LiveStats {
   const scheduledWakes = runningTools.filter(antigravitySchedule).length
   return {
     elapsedMs: snapshot.startedAt != null ? now - snapshot.startedAt : 0,
-    tokens: estimateTokens(snapshot.content) + estimateTokens(snapshot.reasoning),
+    tokens: estimateTokensIncremental(snapshot.content, contentTokenCache)
+      + estimateTokensIncremental(snapshot.reasoning, reasoningTokenCache),
     running: runningTools.filter(tool => !isNativeWaitToolCall(tool)).length - scheduledWakes,
     waitingForJobs: runningTools.some(isNativeWaitToolCall),
     waitingForWake: scheduledWakes > 0,
@@ -117,6 +134,7 @@ function readLiveStats(now: number): LiveStats {
  */
 export const StreamStatusLine = memo(function StreamStatusLine({ active, conversationId, backgroundWait, lang = 'en' }: StreamStatusLineProps) {
   const { loading } = useConversationTransition()
+  const hasStreamError = Boolean(useStreamCoarse().streamError)
   const [stats, setStats] = useState<LiveStats | null>(() => active ? readLiveStats(Date.now()) : null)
   const doneUntilRef = useRef(0)
   const prevActiveRef = useRef(active)
@@ -140,15 +158,15 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
       setStats(readLiveStats(now))
     }
     update()
-    const id = setInterval(update, active ? 250 : 800)
-    // 「搞定」窗口到点要准时回闲置，不等 800ms 的下一拍。
+    // 闲置态不再起 800ms 常驻轮询：streamError 由 useStreamCoarse 边沿驱动，「搞定」窗口由 doneTimer 准时收尾。
+    const id = active ? setInterval(update, 250) : null
     const doneLeft = doneUntilRef.current - Date.now()
     const doneTimer = doneLeft > 0 ? window.setTimeout(update, doneLeft + 20) : 0
     return () => {
-      clearInterval(id)
+      if (id !== null) clearInterval(id)
       window.clearTimeout(doneTimer)
     }
-  }, [active])
+  }, [active, hasStreamError])
 
   const quip = useStatusQuip(mood, lang)
   const liveStats = active ? (stats ?? readLiveStats(Date.now())) : null

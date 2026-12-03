@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, type PermissionStatus } from '../api/tauri'
+import { notifyError } from '../components/appNoticeStore'
 
 /** System permission status has its own refresh lifetime, separate from draft editing. */
 export function useSettingsPermissions() {
@@ -20,7 +21,10 @@ export function useSettingsPermissions() {
   }, [])
   const open = useCallback(async (kind: 'accessibility' | 'screen-recording') => {
     try { await api.openPermissionSettings(kind) }
-    catch (error) { console.error('Failed to open permission settings:', error) }
+    catch (error) {
+      console.error('Failed to open permission settings:', error)
+      notifyError(error instanceof Error ? error.message : String(error))
+    }
   }, [])
   useEffect(() => {
     void refresh()

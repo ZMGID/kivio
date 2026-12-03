@@ -8,7 +8,7 @@ import { Button, IconButton } from '../components/Button'
 import { Input, Label, Select } from '../settings/public/controls'
 import type { I18n, Lang } from '../components/i18n'
 import { PROVIDER_PRESETS, type ProviderPreset } from '../settings/public/modelSelection'
-import { isProviderEnabled, ProviderOAuthPanel } from '../settings/public/providers'
+import { applyProviderDraftIntent, ProviderOAuthPanel } from '../settings/public/providers'
 import { ProviderIcon } from '../components/ModelIcon'
 import { createProviderRequestDraft } from '../settings/public/providerDraft'
 import { OnboardingBlock } from './OnboardingStepFrame'
@@ -17,7 +17,7 @@ type ProviderSetupPanelProps = {
   t: I18n
   lang: Lang
   settings: Settings
-  onChange: (settings: Settings) => void
+  onChange: (settings: Settings | ((prev: Settings) => Settings)) => void
 }
 
 function newProviderId(): string {
@@ -57,18 +57,6 @@ function resolveActiveProviderId(settings: Settings): string {
   if (configured) return configured.id
 
   return settings.providers[0]?.id ?? ''
-}
-
-function resolveProvider(providers: ModelProvider[], providerId: string): ModelProvider | undefined {
-  const matched = providers.find((item) => item.id === providerId)
-  if (matched && isProviderEnabled(matched)) return matched
-  return providers.find((item) => isProviderEnabled(item))
-}
-
-function resolveModel(provider: ModelProvider | undefined, currentModel: string): string {
-  if (!provider) return currentModel
-  if (provider.enabledModels.includes(currentModel)) return currentModel
-  return provider.enabledModels[0] || currentModel
 }
 
 function freshCustomProvider(id: string, lang: Lang, index: number): ModelProvider {
@@ -173,49 +161,20 @@ function addCustomProvider(settings: Settings, lang: Lang): { settings: Settings
 }
 
 function deleteProviderFromSettings(settings: Settings, id: string): Settings {
-  const nextProviders = settings.providers.filter((item) => item.id !== id)
-  const screenshotProvider = resolveProvider(nextProviders, settings.screenshotTranslation?.providerId || '')
-  const lensProvider = resolveProvider(nextProviders, settings.lens?.providerId || '')
-  const deletedProviderWasChatModel =
-    settings.defaultModels.chat.providerId === id || settings.chatProviderId === id
-  const deletedProviderWasLensModel = settings.lens?.providerId === id
-
-  const next: Settings = {
-    ...settings,
-    providers: nextProviders,
-    defaultModels: {
-      ...settings.defaultModels,
-      chat: settings.defaultModels.chat.providerId === id
-        ? { providerId: '', model: '' }
-        : settings.defaultModels.chat,
-    },
-    screenshotTranslation: {
-      ...settings.screenshotTranslation,
-      providerId: screenshotProvider?.id ?? '',
-      model: resolveModel(screenshotProvider, settings.screenshotTranslation?.model || ''),
-    },
-    lens: {
-      ...settings.lens,
-      providerId: deletedProviderWasLensModel ? '' : (settings.lens?.providerId ?? ''),
-      model: deletedProviderWasLensModel
-        ? ''
-        : resolveModel(lensProvider, settings.lens?.model || ''),
-    },
-    chatProviderId: deletedProviderWasChatModel ? '' : settings.chatProviderId,
-    chatModel: deletedProviderWasChatModel ? '' : settings.chatModel,
-  }
-
-  return next
+  // 统一委托 settings 领域的权威删除逻辑，避免漏清 translatorProviderId、providerIcons 与其余 defaultModels 槽位。
+  return applyProviderDraftIntent(settings, { type: 'delete', id })
 }
 
 export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetupPanelProps) {
   const initializedRef = useRef(false)
+  const settingsRef = useRef(settings)
+  settingsRef.current = settings
   const [activeProviderId, setActiveProviderId] = useState(() => resolveActiveProviderId(settings))
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const catalog = useProviderCatalogController({
     fetch: api.fetchModelCatalog,
-    getProvider: id => settings.providers.find(item => item.id === id),
-    apply: (id, patch) => onChange(updateProviderInSettings(settings, id, patch)),
+    getProvider: id => settingsRef.current.providers.find(item => item.id === id),
+    apply: (id, patch) => onChange((prev) => updateProviderInSettings(prev, id, patch)),
   })
   const [testing, setTesting] = useState(false)
   const [testFeedback, setTestFeedback] = useState<{ provider: ModelProvider; ok: boolean; message: string } | null>(null)
@@ -380,7 +339,7 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
             onFetchModels={catalog.fetchModels}
             settings={settings}
             authorizedNotice={t.onboardingProviderAuthorized}
-            onUpdateProvider={(id, patch) => onChange(updateProviderInSettings(settings, id, patch))}
+            onUpdateProvider={(id, patch) => onChange((prev) => updateProviderInSettings(prev, id, patch))}
           />
           <div className="onboarding-provider-grid">
             <div className="onboarding-field">

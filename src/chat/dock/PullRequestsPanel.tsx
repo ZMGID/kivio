@@ -12,6 +12,7 @@ import { SearchInput, Select } from '../../settings/public/controls'
 import { api } from '../../api/tauri'
 import { dockApi } from './api'
 import { usePresence } from './workspacePanelMotion'
+import '../../styles/chat-04-dock-pr.css'
 import {
   DEFAULT_FILTERS,
   activeFilterCount,

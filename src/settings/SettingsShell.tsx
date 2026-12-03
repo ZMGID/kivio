@@ -478,8 +478,12 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (recordingTarget) return
-      // 应用内确认框（原生 <dialog>）和自带 Esc 处理的弹窗自己处理 Esc；捕获阶段在这里先接住会把整个设置页关掉。
-      if (e.target instanceof Element && e.target.closest('dialog[open], [data-own-escape]')) return
+      // 应用内确认框（原生 <dialog>）和自带 Esc 处理的弹窗/下拉菜单自己处理 Esc；
+      // 捕获阶段在这里先接住会把整个设置页关掉（即便焦点落在弹窗外或 body 上）。
+      if (
+        (e.target instanceof Element && e.target.closest('dialog[open], [data-own-escape]')) ||
+        (e.key === 'Escape' && document.querySelector('dialog[open], [data-own-escape]'))
+      ) return
 
       if (modelPickerProviderId) {
         if (e.key === 'Escape') {
@@ -723,10 +727,15 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     })
   }, [setSettings])
 
-  const updateChat = useCallback((updates: Partial<NonNullable<SettingsData['chat']>>) => {
+  const updateChat = useCallback((
+    updates: Partial<NonNullable<SettingsData['chat']>>
+      | ((current: NonNullable<SettingsData['chat']>) => Partial<NonNullable<SettingsData['chat']>>),
+  ) => {
     setSettings((prev) => {
       if (!prev) return prev
-      return { ...prev, chat: { ...prev.chat, ...updates } }
+      const current = prev.chat ?? ({} as NonNullable<SettingsData['chat']>)
+      const patch = typeof updates === 'function' ? updates(current) : updates
+      return { ...prev, chat: { ...prev.chat, ...patch } }
     })
   }, [setSettings])
 

@@ -16,17 +16,25 @@ const MAX_SCOPES = 64
 const entries = new Map<string, ReturnType<typeof createEntry>>()
 let connection: Promise<unknown> | undefined
 
+let listenersBound = false
+
 function connect() {
-  if (!connection) {
+  if (!listenersBound) {
+    listenersBound = true
     subscribeSettings(settings => {
       for (const entry of entries.values()) entry.updateConfiguration(settings)
     })
     window.addEventListener('focus', () => {
       for (const entry of entries.values()) entry.onFocus()
     })
+  }
+  if (!connection) {
     connection = onExternalCliAccountUpdated(id => {
       for (const entry of entries.values()) if (entry.agentId === id) entry.accountUpdated()
-    }).catch(() => {})
+    }).catch(() => {
+      // 首次监听失败时清空引用，后续可重试连接。
+      connection = undefined
+    })
   }
   return connection
 }

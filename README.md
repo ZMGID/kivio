@@ -179,6 +179,7 @@ cargo test --manifest-path src-tauri/Cargo.toml   # Windows 用 powershell -File
 <summary><strong>开发隔离、架构文档与常见问题</strong></summary>
 
 - **开发环境隔离**：`Kivio Dev` 使用 `com.zmair.kivio.dev` 独立数据目录、技能目录与端口，不会覆盖正式版 `com.zmair.kivio` 数据（请勿在两个版本同时续聊同一条外部 CLI 原生会话）。修改 `chat-protocol` 后请执行 `npm run protocol:generate && npm run protocol:check`；模型资料库由 [`kivio-models`](https://github.com/ZMGID/kivio-models) 维护。
+- **多 Worktree 共享 Rust 构建缓存（可选）**：频繁开多个 Git Worktree 并行开发导致 `src-tauri/target` 体积膨胀或重复编译时，可按需在本机选用第三方 Cargo 分支 [`huacnlee/cargo`](https://huacnlee.github.io/cargo/)（自动跨 worktree 共享依赖并按配额回收，非必需；CI 与正式发包仍使用官方 Cargo）。
 - **深入阅读**：[架构总览](docs/ARCHITECTURE.md) · [领域术语](CONTEXT.md) · [统一工程规范](docs/engineering-standards.md) · [Kivio Agent SDK](crates/kivio-agent-sdk/README.md) · [备份与恢复](docs/backup.md) · [无头测试探针](docs/chat-probe.md)
 - **数据存储路径**：无需注册账号，数据保存在本机 `~/Library/Application Support/com.zmair.kivio`（macOS）或 `%APPDATA%\com.zmair.kivio`（Windows）。
 - **导入的原生会话为何固定原 CLI 续聊**：导入仅生成本地展示快照并建立会话绑定，历史真身仍由原 CLI 维护（见 [ADR-0001](docs/adr/0001-imported-cli-conversations-stay-on-their-cli.md)、[ADR-0002](docs/adr/0002-imported-history-is-a-snapshot.md)）。

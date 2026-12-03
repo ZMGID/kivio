@@ -270,7 +270,12 @@ export async function importReadingDocuments(paths: string[]) {
 export async function flushReadingLibrary() {
   if (!initialization) return
   await initialization
-  for (const wait of delayed.values()) wait.release()
-  await Promise.all([...attaching.values(), ...pending.values(), collectionWrite])
+  // 先等待 attaching 完成，再释放并排空由 attaching 派生的延迟/在飞写入，避免关闭扩展提前放行。
+  while (attaching.size > 0 || delayed.size > 0 || pending.size > 0) {
+    if (attaching.size > 0) await Promise.all([...attaching.values()])
+    for (const wait of delayed.values()) wait.release()
+    await Promise.all([...pending.values(), collectionWrite])
+  }
+  await collectionWrite
   if (dirty.size || dirtyCollections) throw new Error('请回到文献库重试保存')
 }

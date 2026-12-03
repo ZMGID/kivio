@@ -1,6 +1,9 @@
+import { lazy } from 'react'
 import { defineExtension } from '../sdk'
-import ReadingCenter from './ui/ReadingCenter'
 import { flushReadingLibrary } from './ui/readingLibrary'
+
+// 延迟加载 ReadingCenter（含 pdfjs-dist）：仅打开 Study 页面时再下载，避免普通聊天启动即加载 500+ KiB。
+const ReadingCenter = lazy(() => import('./ui/ReadingCenter'))
 
 const study = defineExtension({
   Page: ReadingCenter,

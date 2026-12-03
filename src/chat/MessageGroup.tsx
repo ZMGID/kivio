@@ -6,7 +6,7 @@ import { MessageBubble } from './MessageBubble'
 import { ReasoningPreviewContext } from './reasoningPreview'
 import type { MarkdownOutlineSourceUpdate } from './ChatMarkdown'
 import { ModelIcon } from '../components/ModelIcon'
-import { getActiveGroup, useGroupVersion, type GroupColumnSnapshot } from './groupStreamingStore'
+import { getActiveGroup, useLiveGroupVersion, type GroupColumnSnapshot } from './groupStreamingStore'
 import { useMultiAnswerViewMode } from './multiAnswerViewMode'
 import { useScrollFollow } from './scroll/useScrollFollow'
 import { IconButton } from '../components/Button'
@@ -353,11 +353,9 @@ function MessageGroupBase({
   outlineEligible = false,
   onOutlineSourceChange,
 }: MessageGroupProps) {
-  // 订阅 group store 版本号：流式列内容更新时驱动重渲。
-  // 版本号还必须进下面 columns 的 memo deps —— store 是原地 mutate 列对象，
-  // liveGroup 引用永不变，只靠 [live, liveGroup, messages] 会让 memo 冻结在首帧。
-  const groupsVersion = useGroupVersion(conversationId)
-  const liveGroup = conversationId ? getActiveGroup(conversationId) : undefined
+  // 仅当前活跃流式组订阅逐帧版本号；同会话里的历史多答组恒返回 0，零额外重渲。
+  const groupsVersion = useLiveGroupVersion(conversationId, groupId)
+  const liveGroup = conversationId && groupsVersion > 0 ? getActiveGroup(conversationId) : undefined
   const live = Boolean(liveGroup && liveGroup.groupId === groupId)
 
   // 全局展示模式偏好（默认 tabs）。

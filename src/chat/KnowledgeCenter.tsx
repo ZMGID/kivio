@@ -28,6 +28,7 @@ import {
 } from '../api/tauri'
 import { getSettingsCached, updateSettingsCached } from '../api/settingsCache'
 import { Button, IconButton } from '../components/Button'
+import { confirmDialog } from '../components/dialogQueue'
 import { Input, Select } from '../settings/public/controls'
 import { resolveModelInfo } from '../data/modelMatching'
 import { KnowledgeRagPanel } from '../settings/public/knowledge'
@@ -533,7 +534,7 @@ export function KnowledgeCenter() {
   }
 
   const handleDeleteLibrary = async (kbId: string) => {
-    if (!confirm(t.chatKnowledgeDeleteLibraryConfirm)) return
+    if (!(await confirmDialog({ message: t.chatKnowledgeDeleteLibraryConfirm, confirmLabel: t.dialogDelete, danger: true }))) return
     try {
       await kbDeleteLibrary(kbId)
       if (selectedId === kbId) setSelectedId(null)
@@ -573,7 +574,7 @@ export function KnowledgeCenter() {
   const handleChangeEmbedding = async (providerId: string, model: string) => {
     if (!selected || !providerId || !model) return
     if (providerId === selected.embeddingProviderId && model === selected.embeddingModel) return
-    if (!confirm(t.chatKnowledgeChangeEmbeddingConfirm)) return
+    if (!(await confirmDialog({ message: t.chatKnowledgeChangeEmbeddingConfirm, confirmLabel: t.dialogConfirm, danger: true }))) return
     setBusy(true)
     try {
       await kbUpdateEmbedding(selected.id, providerId, model)
@@ -588,7 +589,7 @@ export function KnowledgeCenter() {
 
   const handleReindex = async (docId?: string) => {
     if (!selected) return
-    if (!docId && !confirm(t.chatKnowledgeReindexConfirm)) return
+    if (!docId && !(await confirmDialog({ message: t.chatKnowledgeReindexConfirm, confirmLabel: t.dialogConfirm, danger: true }))) return
     setBusy(true)
     try {
       await kbReindexLibrary(selected.id, docId)

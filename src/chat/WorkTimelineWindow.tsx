@@ -24,7 +24,8 @@ function WorkBlock({ rows, estimatedHeight, liveTail }: {
     }
     const observer = new IntersectionObserver(([entry]) => {
       if (!entry.isIntersecting && element.firstElementChild) {
-        measured.current = element.getBoundingClientRect().height
+        const height = element.getBoundingClientRect().height
+        if (height > 0) measured.current = height
       }
       if (entry.isIntersecting && !element.firstElementChild
         && entry.boundingClientRect.bottom <= viewport.getBoundingClientRect().top) {
@@ -51,7 +52,10 @@ function WorkBlock({ rows, estimatedHeight, liveTail }: {
     onFocusCapture={() => setFocused(true)}
     onBlurCapture={event => {
       if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
-      if (!visible) measured.current = event.currentTarget.getBoundingClientRect().height
+      if (!visible) {
+        const height = event.currentTarget.getBoundingClientRect().height
+        if (height > 0) measured.current = height
+      }
       setFocused(false)
     }}
     style={mounted ? undefined : { height: measured.current ?? estimatedHeight }}>

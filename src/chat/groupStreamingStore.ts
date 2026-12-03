@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react'
+import { useCallback, useSyncExternalStore } from 'react'
 import { createEmptyStreamSnapshot, type ConversationStreamSnapshot } from './conversationRuns'
 
 // 多模型一问多答（任务 06-30）：单会话的「单条流」预览仍走 streamingStore（零回归）；
@@ -292,9 +292,35 @@ export function getGroupVersion(conversationId: string): number {
 
 export function useGroupVersion(conversationId: string | null | undefined): number {
   const key = conversationId ?? ''
-  return useSyncExternalStore(
-    (cb) => subscribeGroup(key, cb),
-    () => getGroupVersion(key),
-    () => getGroupVersion(key),
-  )
+  const subscribe = useCallback((cb: () => void) => subscribeGroup(key, cb), [key])
+  const getSnap = useCallback(() => getGroupVersion(key), [key])
+  return useSyncExternalStore(subscribe, getSnap, getSnap)
+}
+
+/** 仅当本组正处于活跃流式态时返回递增版本号；历史多答组恒返回 0，避免随新轮次每帧重渲染。 */
+export function useLiveGroupVersion(
+  conversationId: string | null | undefined,
+  groupId: string,
+): number {
+  const key = conversationId ?? ''
+  const subscribe = useCallback((cb: () => void) => subscribeGroup(key, cb), [key])
+  const getSnap = useCallback(() => {
+    const active = key ? activeGroups.get(key) : undefined
+    return active?.groupId === groupId ? getGroupVersion(key) : 0
+  }, [key, groupId])
+  return useSyncExternalStore(subscribe, getSnap, getSnap)
+}
+
+/** 仅订阅多答组结构边界（groupId 与列身份），屏蔽流式正文逐帧 delta 对整棵 MessageList 的触发。 */
+export function useLiveGroupStructureKey(conversationId: string | null | undefined): string {
+  const key = conversationId ?? ''
+  const subscribe = useCallback((cb: () => void) => subscribeGroup(key, cb), [key])
+  const getSnap = useCallback(() => {
+    const active = key ? activeGroups.get(key) : undefined
+    if (!active) return ''
+    return `${active.groupId}\0${active.columns
+      .map((column) => `${column.messageId}:${column.providerId ?? ''}:${column.model ?? ''}`)
+      .join('\0')}`
+  }, [key])
+  return useSyncExternalStore(subscribe, getSnap, getSnap)
 }

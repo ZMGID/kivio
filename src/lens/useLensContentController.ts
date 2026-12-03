@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { api, type ExplainMessage, type LensStreamPayload, type LensWebSearchPayload } from '../api/tauri'
+import { notifyError } from '../components/appNoticeStore'
 import { composeAnnotatedImage } from './annotation'
 import { useImageObjectUrl } from './useImageObjectUrl'
 import { useLensAnnotationController } from './useLensAnnotationController'
@@ -37,7 +38,6 @@ export function useLensContentController(options: LensSessionCoordinatorOptions 
   const current = useRef(identity)
   const deliveredHandoffOpening = useRef<number | null>(null)
   const retryingHandoffClose = useRef(false)
-  const lastChatStreamEvent = useRef('')
   const owners = useRef({ conversation, selection, annotation, translation, session })
   owners.current = { conversation, selection, annotation, translation, session }
   const publish = useCallback((update: (previous: ContentIdentity) => ContentIdentity) => {
@@ -148,13 +148,9 @@ export function useLensContentController(options: LensSessionCoordinatorOptions 
     if (!owner.session.acceptsRequestEvent('chat', payload.imageId)) return false
     if (payload.done) {
       owner.session.finishRequestEvent('chat', payload.imageId)
-      lastChatStreamEvent.current = ''
       finishAnswer()
       return true
     }
-    const eventKey = [payload.imageId, payload.kind, payload.delta ?? '', payload.reasoningDelta ?? ''].join('\u0000')
-    if (eventKey === lastChatStreamEvent.current) return false
-    lastChatStreamEvent.current = eventKey
     if (payload.reasoningDelta || payload.delta) owner.conversation.applyStream(payload)
     return true
   }, [finishAnswer])
@@ -186,7 +182,6 @@ export function useLensContentController(options: LensSessionCoordinatorOptions 
     // The backend may synchronously publish its first chunk from the invoke boundary.
     // Commit the assistant placeholder before crossing that boundary.
     flushSync(() => beginAnswer([...sendMessages, { role: 'assistant', content: '' }]))
-    lastChatStreamEvent.current = ''
     let token = prepareSend('chat')
     try {
       let effectiveImageId = image
@@ -235,26 +230,30 @@ export function useLensContentController(options: LensSessionCoordinatorOptions 
     | { history: Pick<ExplainMessage, 'role' | 'content'>[]; question?: never }
   ) & { close: () => Promise<boolean | void> }) => {
     const owner = owners.current
-    if (current.current.preparing || owner.conversation.view.streaming) return
+    if (current.current.preparing || owner.conversation.view.streaming) return false
     const opening = owner.session.currentOpening()
     if (deliveredHandoffOpening.current === opening) {
       // The backend accepted this handoff, but native hide failed. A second click
       // retries only the close; sending again would enqueue duplicate content.
-      if (retryingHandoffClose.current) return
+      if (retryingHandoffClose.current) return false
       retryingHandoffClose.current = true
       owner.conversation.setBusy(true)
       try {
         const closed = await intent.close()
-        if (closed === false && owner.session.isOpeningCurrent(opening)) owner.conversation.handoffFailed()
+        if (closed === false && owner.session.isOpeningCurrent(opening)) {
+          owner.conversation.handoffFailed()
+          return false
+        }
+        return true
       } catch (error) {
         if (owner.session.isOpeningCurrent(opening)) {
           console.error('[lens-chat] close after accepted handoff failed:', error)
           owner.conversation.handoffFailed()
         }
+        return false
       } finally {
         retryingHandoffClose.current = false
       }
-      return
     }
     const image = current.current.imageId
     const preview = imagePreview
@@ -268,7 +267,7 @@ export function useLensContentController(options: LensSessionCoordinatorOptions 
         try {
           const base64 = await composeAnnotatedImage(preview, arrows, frame.width, frame.height)
           const registered = await api.lensRegisterAnnotatedImage(base64)
-          if (!owner.session.isRequestCurrent(token)) return
+          if (!owner.session.isRequestCurrent(token)) return false
           if (registered.success && registered.imageId) {
             effectiveImageId = registered.imageId
             adoptAnnotatedImage(registered.imageId, `data:image/png;base64,${base64}`)
@@ -282,26 +281,33 @@ export function useLensContentController(options: LensSessionCoordinatorOptions 
           console.warn('[lens-arrow] compose failed, fallback to original:', error)
         }
       }
-      if (!owner.session.isRequestCurrent(token)) return
+      if (!owner.session.isRequestCurrent(token)) return false
       const reply = intent.question !== undefined
         ? await api.lensSendToChat(effectiveImageId || '', intent.question)
         : await api.lensSendHistoryToChat(effectiveImageId || '', intent.history)
-      if (!owner.session.isRequestCurrent(token)) return
+      if (!owner.session.isRequestCurrent(token)) return false
       if (!reply.success) {
         console.error('[lens-chat] send failed:', reply.error)
+        notifyError(reply.error || 'Failed to send to chat')
         owner.session.finishRequest(token)
         owner.conversation.handoffFailed()
-        return
+        return false
       }
       owner.session.finishRequest(token)
       deliveredHandoffOpening.current = token.open
       const closed = await intent.close()
-      if (closed === false && owner.session.isRequestLatest(token)) owner.conversation.handoffFailed()
+      if (closed === false && owner.session.isRequestLatest(token)) {
+        owner.conversation.handoffFailed()
+        return false
+      }
+      return true
     } catch (error) {
-      if (!owner.session.isRequestLatest(token)) return
+      if (!owner.session.isRequestLatest(token)) return false
       console.error('[lens-chat] handoff failed:', error)
+      notifyError(error instanceof Error ? error.message : String(error))
       owner.session.finishRequest(token)
       owner.conversation.handoffFailed()
+      return false
     } finally {
       releaseSendPreparation(token)
     }

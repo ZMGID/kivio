@@ -56,7 +56,7 @@ describe('Lens content transitions', () => {
       result.current.open({ mode: 'chat', opening, freezeFrameImageId: '' })
       result.current.captureImage('image-1')
     })
-    let pending!: Promise<void>
+    let pending!: Promise<boolean>
     act(() => { pending = result.current.handoff({ question: 'Send me', close }) })
     expect(sendToChat).toHaveBeenCalledWith('image-1', 'Send me')
     expect(close).not.toHaveBeenCalled()
@@ -125,7 +125,7 @@ describe('Lens content transitions', () => {
       const opening = result.current.beginOpening()
       result.current.open({ mode: 'chat', opening, freezeFrameImageId: '' })
     })
-    let pending!: Promise<void>
+    let pending!: Promise<boolean>
     act(() => { pending = result.current.handoff({ question: 'Send me', close }) })
     await act(async () => { await Promise.resolve() })
     expect(close).toHaveBeenCalledOnce()
@@ -157,7 +157,7 @@ describe('Lens content transitions', () => {
       result.current.annotation.move(30, 0)
       result.current.annotation.finish()
     })
-    let pending!: Promise<void>
+    let pending!: Promise<boolean>
     act(() => { pending = result.current.handoff({ question: 'Send annotated', close }) })
     await act(async () => { await Promise.resolve() })
     expect(registerAnnotatedImage).toHaveBeenCalledWith('annotated-base64')
@@ -209,7 +209,7 @@ describe('Lens content transitions', () => {
       result.current.open({ mode: 'chat', opening, freezeFrameImageId: '' })
       result.current.captureImage('image-1')
     })
-    let pending!: Promise<void>
+    let pending!: Promise<boolean>
     act(() => { pending = result.current.handoff({ question: 'Send me', close }) })
     expect(sendToChat).toHaveBeenCalledOnce()
     await act(async () => { await result.current.session.closeOpening({
@@ -414,5 +414,30 @@ describe('Lens content transitions', () => {
     expect(result.current.currentImageId()).toBe('')
     expect(result.current.session.freezeFrameImageId).toBe('new-freeze')
     expect(result.current.session.isTokenCurrent(old)).toBe(false)
+  })
+
+  it('preserves consecutive identical streaming deltas such as newlines and repeated digits', async () => {
+    const reply = deferred<{ success: boolean }>()
+    ask.mockReturnValue(reply.promise)
+    const { result } = renderHook(() => useLensContentController({ initialMode: 'chat' }))
+    act(() => {
+      const opening = result.current.beginOpening()
+      result.current.open({ mode: 'chat', opening, freezeFrameImageId: '' })
+      result.current.captureImage('image-1')
+    })
+    let flight!: Promise<void>
+    act(() => { flight = result.current.ask({ question: 'count', errorLabel: 'Error', webSearch: false }) })
+    act(() => {
+      result.current.receiveChatStream({ imageId: 'image-1', kind: 'answer', delta: '1', done: false })
+      result.current.receiveChatStream({ imageId: 'image-1', kind: 'answer', delta: '0', done: false })
+      result.current.receiveChatStream({ imageId: 'image-1', kind: 'answer', delta: '0', done: false })
+      result.current.receiveChatStream({ imageId: 'image-1', kind: 'answer', delta: '\n', done: false })
+      result.current.receiveChatStream({ imageId: 'image-1', kind: 'answer', delta: '\n', done: false })
+      result.current.receiveChatStream({ imageId: 'image-1', kind: 'answer', delta: 'ok', done: false })
+      result.current.receiveChatStream({ imageId: 'image-1', kind: 'answer', delta: '', done: true })
+    })
+    await act(async () => { reply.resolve({ success: true }); await flight })
+    const assistant = result.current.conversation.view.messages.at(-1)
+    expect(assistant?.content).toBe('100\n\nok')
   })
 })

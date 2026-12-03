@@ -699,6 +699,53 @@ describe('AgentModelPicker · 切换代理', () => {
     act(() => { fireEvent.click(screen.getByRole('radio', { name: 'Kivio Agent' })) })
     expect(onRuntimeChange).toHaveBeenCalledWith(expect.objectContaining({ kind: 'builtin' }))
   })
+
+  it('keeps visited agent catalogs and avoids flashing a blank pane or placeholder on repeat switches', async () => {
+    detectModels.mockImplementation((agentId: string) => {
+      if (agentId === 'antigravity') {
+        return Promise.resolve({
+          models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon' }],
+          currentModel: 'gemini-4-neon',
+          currentReasoning: 'high',
+          reasoningOptions: [{ id: 'low', label: 'Low' }, { id: 'high', label: 'High' }],
+          reasoningByModel: { 'gemini-4-neon': [{ id: 'low', label: 'Low' }, { id: 'high', label: 'High' }] },
+          source: 'probed',
+        })
+      }
+      return Promise.resolve({
+        models: [{ id: 'claude-opus-5-5', label: 'Claude Opus 5.5' }],
+        currentModel: 'claude-opus-5-5',
+        currentReasoning: 'high',
+        reasoningOptions: [{ id: 'high', label: 'High' }],
+        reasoningByModel: { 'claude-opus-5-5': [{ id: 'high', label: 'High' }] },
+        source: 'probed',
+      })
+    })
+    const view = renderPicker({
+      agentRuntime: { kind: 'external', externalAgentId: 'antigravity', externalModel: 'gemini-4-neon', externalReasoning: 'high' },
+      conversationId: 'c1',
+    })
+    await waitFor(() => expect(trigger()).toHaveTextContent('Gemini 4 Neon'))
+    openPicker()
+    expect(within(panel()).getByRole('button', { name: 'Gemini 4 Neon' })).toBeInTheDocument()
+
+    // Switch to Claude and let it resolve.
+    view.rerenderWith({
+      agentRuntime: { kind: 'external', externalAgentId: 'claude', externalModel: 'claude-opus-5-5', externalReasoning: 'high' },
+      conversationId: 'c1',
+    })
+    await waitFor(() => expect(within(panel()).getByRole('button', { name: 'Claude Opus 5.5' })).toBeInTheDocument())
+
+    // Switch back to Antigravity while its background refresh is still pending:
+    // models and effort slider must stay visible immediately with no blank/placeholder flash.
+    detectModels.mockImplementationOnce(() => new Promise(() => {}))
+    view.rerenderWith({
+      agentRuntime: { kind: 'external', externalAgentId: 'antigravity', externalModel: 'gemini-4-neon', externalReasoning: 'high' },
+      conversationId: 'c1',
+    })
+    expect(within(panel()).getByRole('button', { name: 'Gemini 4 Neon' })).toBeInTheDocument()
+    expect(panel().querySelector('.kv-effort__track.is-placeholder')).toBeNull()
+  })
 })
 
 describe('AgentModelPicker · built-in models and thinking level', () => {

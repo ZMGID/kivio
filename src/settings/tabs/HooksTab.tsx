@@ -4,6 +4,7 @@ import { Bot, Globe, MessageSquare, Pencil, Plus, RefreshCw, Terminal, Trash2, W
 import { HOOK_EVENTS, type HookDef, type HookEvent } from '../../api/tauri'
 import { i18n, type I18n, type Lang } from '../../components/i18n'
 import { SettingsGroup, Toggle } from '../components'
+import { useModalEscape } from '../useModalEscape'
 import { Button, IconButton } from '../../components/Button'
 import { HookModal } from '../HookModal'
 
@@ -76,6 +77,9 @@ export function HooksTab({ lang, hooks, onChange }: {
   const [modal, setModal] = useState<{ editing: HookDef | null; event: HookEvent } | null>(null)
   const [picking, setPicking] = useState(false)
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+
+  useModalEscape(() => setPicking(false), picking && !modal && !confirmDeleteId)
+  useModalEscape(() => setConfirmDeleteId(null), Boolean(confirmDeleteId))
 
   // 按生命周期顺序排，而不是按创建顺序——读列表时「什么时候触发」比「什么时候加的」重要。
   const ordered = useMemo(() => {
@@ -164,6 +168,7 @@ export function HooksTab({ lang, hooks, onChange }: {
       {picking && createPortal(
         <div
           className="kv-modal-backdrop kv-modal-backdrop--portal"
+          data-own-escape
           data-tauri-drag-region="false"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setPicking(false)
@@ -235,12 +240,13 @@ export function HooksTab({ lang, hooks, onChange }: {
       {confirmDeleteId && createPortal(
         <div
           className="kv-modal-backdrop kv-modal-backdrop--portal"
+          data-own-escape
           data-tauri-drag-region="false"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setConfirmDeleteId(null)
           }}
         >
-          <div className="kv kv-modal space-y-3">
+          <div className="kv kv-modal space-y-3" role="alertdialog" aria-modal="true" aria-label={t.hooksDeleteConfirm}>
             <h3 className="text-[14px] font-semibold">{t.hooksDeleteConfirm}</h3>
             <div className="flex justify-end gap-2 pt-1">
               <Button onClick={() => setConfirmDeleteId(null)} data-tauri-drag-region="false">{t.cancel}</Button>

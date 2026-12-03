@@ -404,7 +404,7 @@ function ToolBlock({ td, lang }: { td: unknown; lang: string }) {
 function JsonBody({ value }: { value: unknown }) {
   const text = typeof value === 'string' ? value : prettyJson(value)
   return (
-    <pre className="max-h-[360px] overflow-auto px-3 py-2 text-[11px] leading-relaxed text-neutral-700 whitespace-pre-wrap break-all font-mono">
+    <pre className="custom-scrollbar max-h-[360px] overflow-auto px-3 py-2 text-[11px] leading-relaxed text-neutral-700 whitespace-pre-wrap break-all font-mono">
       {text}
     </pre>
   )
@@ -494,7 +494,7 @@ const MSG_ROLE_STYLE: Record<string, { badge: string; card: string }> = {
 
 function InlinePre({ text }: { text: string }) {
   return (
-    <pre className="mt-1 max-h-[280px] overflow-auto rounded-md border border-neutral-200 bg-[var(--theme-surface)]/70 px-3 py-2 text-[11px] leading-relaxed whitespace-pre-wrap break-all font-mono text-neutral-700">
+    <pre className="custom-scrollbar mt-1 max-h-[280px] overflow-auto rounded-md border border-neutral-200 bg-[var(--theme-surface)]/70 px-3 py-2 text-[11px] leading-relaxed whitespace-pre-wrap break-all font-mono text-neutral-700">
       {text}
     </pre>
   )
@@ -569,7 +569,7 @@ function MessageCard({ msg }: { msg: unknown }) {
 
 function MessagesView({ messages }: { messages: unknown[] }) {
   return (
-    <div className="flex max-h-[520px] flex-col gap-2 overflow-auto px-3 py-2">
+    <div className="custom-scrollbar flex max-h-[520px] flex-col gap-2 overflow-auto px-3 py-2">
       {messages.map((m, i) => (
         <MessageCard key={i} msg={m} />
       ))}
@@ -753,7 +753,7 @@ export function RequestDebugPanel({ lang, enabled, onToggleEnabled }: RequestDeb
               spellCheck={false}
             />
           </div>
-          <div className="flex-1 overflow-auto">
+          <div className="custom-scrollbar flex-1 overflow-auto">
             {filtered.length === 0 ? (
               <div role={loadError ? 'alert' : undefined} className="break-words px-3 py-6 text-center text-[11px] text-neutral-400">
                 {loadError && records.length === 0
@@ -947,7 +947,7 @@ function DetailView({ selected, lang }: { selected: RequestDebugRecord; lang: st
           )}
           {system && (
             <Section title={zh ? '系统提示词' : 'System prompt'} copyText={system} lang={lang}>
-              <pre className="max-h-[360px] overflow-auto px-3 py-2 text-[11px] leading-relaxed text-neutral-700 whitespace-pre-wrap break-words font-mono">
+              <pre className="custom-scrollbar max-h-[360px] overflow-auto px-3 py-2 text-[11px] leading-relaxed text-neutral-700 whitespace-pre-wrap break-words font-mono">
                 {system}
               </pre>
             </Section>
@@ -1004,7 +1004,7 @@ function TraceBlock({
         </div>
         <CopyButton text={text} lang={lang} />
       </div>
-      <pre className="max-h-[420px] overflow-auto px-3 py-2 text-[11px] leading-relaxed text-neutral-700 whitespace-pre-wrap break-all font-mono">
+      <pre className="custom-scrollbar max-h-[420px] overflow-auto px-3 py-2 text-[11px] leading-relaxed text-neutral-700 whitespace-pre-wrap break-all font-mono">
         {text}
       </pre>
     </div>

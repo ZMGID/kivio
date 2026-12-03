@@ -255,7 +255,7 @@ export const TurnChangesCard = memo(function TurnChangesCard({
     <section
       aria-label={summaryTitle}
       data-turn-changes-card
-      className="not-prose mt-3 overflow-hidden rounded-xl border border-neutral-200/70 bg-[var(--theme-surface-soft)] dark:border-neutral-800/80"
+      className="not-prose mt-3 overflow-hidden rounded-xl border border-neutral-200/70 bg-[var(--theme-surface-soft)]"
     >
       <div className="flex items-center justify-between gap-2 px-3 py-1.5">
         <button
@@ -305,7 +305,7 @@ export const TurnChangesCard = memo(function TurnChangesCard({
 
       <ChatDisclosureBody open={open}>
         {() => (
-          <div className="custom-scrollbar max-h-72 overflow-y-auto border-t border-neutral-200/60 px-1.5 py-1.5 dark:border-neutral-800/70">
+          <div className="custom-scrollbar max-h-72 overflow-y-auto border-t border-neutral-200/60 px-1.5 py-1.5">
             <div className="flex flex-col">
               {rows.map(({ node, depth }) => {
                 const leftPadding = 8 + depth * 14
@@ -370,7 +370,7 @@ export const TurnChangesCard = memo(function TurnChangesCard({
                       <span aria-hidden="true" className="w-[13px] shrink-0" />
                     )}
                     <FileIcon name={file.path} size={14} className="shrink-0" />
-                    <span className="min-w-0 truncate font-mono text-[12px] text-neutral-800 group-hover:text-foreground dark:text-neutral-200">
+                    <span className="min-w-0 truncate font-mono text-[12px] text-neutral-800 group-hover:text-foreground">
                       {node.name}
                     </span>
                     {renameOrigin && (

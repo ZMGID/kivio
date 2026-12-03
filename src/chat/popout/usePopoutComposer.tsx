@@ -11,6 +11,7 @@ import {
 import { getSettingsCached, refreshSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
 import { isPluginManagedServer, preservePluginManagedServers } from '../../settings/public/connectors'
 import { i18n, type Lang } from '../../components/i18n'
+import { notifyError } from '../../components/appNoticeStore'
 import { hasEnabledNativeBuiltinTool, hasEnabledSkillRuntime } from '../../api/chatTools'
 import { chatApi, type AgentRuntimeConfig } from '../api'
 import { keepNewerContextMeasurement, mergeContextMeasurement, type ContextMeasurementIncoming } from '../contextPanel'
@@ -63,6 +64,9 @@ function saveLastWebSearchMode(mode: WebSearchMode): void {
 function additionalDirectoriesOf(conversation: Conversation | null | undefined): AdditionalDirectory[] {
   return conversation?.additional_directories ?? conversation?.additionalDirectories ?? []
 }
+
+const EMPTY_STRINGS: string[] = []
+const EMPTY_REPLY_MODELS: ModelRef[] = []
 
 function applyConversationMeta(
   setConversation: Dispatch<SetStateAction<Conversation | null>>,
@@ -399,46 +403,74 @@ export function usePopoutComposer({
   }, [])
 
   const handleSelectSet = useCallback(async (set: ChatSet | null) => {
-    const next = await chatApi.updateConversation(conversationId, {
-      setId: set?.id ?? null,
-    })
-    applyConversationMeta(setConversation, next)
-    setBoundSet(set)
+    try {
+      const next = await chatApi.updateConversation(conversationId, {
+        setId: set?.id ?? null,
+      })
+      applyConversationMeta(setConversation, next)
+      setBoundSet(set)
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
+    }
   }, [conversationId, setConversation])
 
   const handleSelectAssistant = useCallback(async (assistant: ChatAssistant | null) => {
-    const next = await chatApi.updateConversation(conversationId, {
-      assistantId: assistant?.id ?? '',
-    })
-    applyConversationMeta(setConversation, next)
-    if (assistant) void refreshContextStats()
+    try {
+      const next = await chatApi.updateConversation(conversationId, {
+        assistantId: assistant?.id ?? '',
+      })
+      applyConversationMeta(setConversation, next)
+      if (assistant) void refreshContextStats()
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
+    }
   }, [conversationId, refreshContextStats, setConversation])
 
   const handleChangeKnowledgeBaseIds = useCallback(async (ids: string[]) => {
-    const next = await chatApi.updateConversation(conversationId, { knowledgeBaseIds: ids })
-    applyConversationMeta(setConversation, next)
+    try {
+      const next = await chatApi.updateConversation(conversationId, { knowledgeBaseIds: ids })
+      applyConversationMeta(setConversation, next)
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
+    }
   }, [conversationId, setConversation])
 
   const handleToggleForceKnowledgeSearch = useCallback(async () => {
-    const current = conversation?.force_knowledge_search ?? conversation?.forceKnowledgeSearch ?? false
-    const next = await chatApi.updateConversation(conversationId, { forceKnowledgeSearch: !current })
-    applyConversationMeta(setConversation, next)
+    try {
+      const current = conversation?.force_knowledge_search ?? conversation?.forceKnowledgeSearch ?? false
+      const next = await chatApi.updateConversation(conversationId, { forceKnowledgeSearch: !current })
+      applyConversationMeta(setConversation, next)
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
+    }
   }, [conversation, conversationId, setConversation])
 
   const handleChangeAdditionalDirectories = useCallback(async (directories: AdditionalDirectory[]) => {
-    const next = await chatApi.updateConversation(conversationId, { additionalDirectories: directories })
-    applyConversationMeta(setConversation, next)
+    try {
+      const next = await chatApi.updateConversation(conversationId, { additionalDirectories: directories })
+      applyConversationMeta(setConversation, next)
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
+    }
   }, [conversationId, setConversation])
 
   const handleSetWebSearchMode = useCallback(async (mode: WebSearchMode) => {
-    saveLastWebSearchMode(mode)
-    const next = await chatApi.updateConversation(conversationId, { webSearchMode: mode })
-    applyConversationMeta(setConversation, next)
+    try {
+      const next = await chatApi.updateConversation(conversationId, { webSearchMode: mode })
+      saveLastWebSearchMode(mode)
+      applyConversationMeta(setConversation, next)
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
+    }
   }, [conversationId, setConversation])
 
   const handleChangeReplyModels = useCallback(async (models: ModelRef[]) => {
-    const next = await chatApi.updateConversation(conversationId, { replyModels: models })
-    applyConversationMeta(setConversation, next)
+    try {
+      const next = await chatApi.updateConversation(conversationId, { replyModels: models })
+      applyConversationMeta(setConversation, next)
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
+    }
   }, [conversationId, setConversation])
 
   const handleToggleMcpServer = useCallback(async (serverId: string) => {
@@ -470,34 +502,47 @@ export function usePopoutComposer({
       await refreshToolIndicator()
     } catch (err) {
       console.error('Failed to toggle MCP server:', err)
+      notifyError(err instanceof Error ? err.message : String(err))
       void refreshToolIndicator()
     }
   }, [refreshToolIndicator])
 
   const handleAgentPlanModeChange = useCallback(async (mode: AgentPlanMode) => {
-    const next = await chatApi.setAgentPlanMode(conversationId, mode)
-    applyConversationMeta(setConversation, next)
-    void refreshContextStats()
+    try {
+      const next = await chatApi.setAgentPlanMode(conversationId, mode)
+      applyConversationMeta(setConversation, next)
+      void refreshContextStats()
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
+    }
   }, [conversationId, refreshContextStats, setConversation])
 
   const handleComposerModeChange = useCallback(async (value: string) => {
     if (usesExternalRuntime) {
-      const next = await chatApi.setAgentRuntime(conversationId, {
-        ...runtime,
-        kind: 'external',
-        externalSandbox: value,
-      })
-      applyConversationMeta(setConversation, next)
+      try {
+        const next = await chatApi.setAgentRuntime(conversationId, {
+          ...runtime,
+          kind: 'external',
+          externalSandbox: value,
+        })
+        applyConversationMeta(setConversation, next)
+      } catch (err) {
+        notifyError(err instanceof Error ? err.message : String(err))
+      }
     }
   }, [conversationId, runtime, setConversation, usesExternalRuntime])
 
   const handleExternalPresetChange = useCallback(async (preset: string) => {
-    const next = await chatApi.setAgentRuntime(conversationId, {
-      ...runtime,
-      kind: 'external',
-      externalAgentPreset: preset,
-    })
-    applyConversationMeta(setConversation, next)
+    try {
+      const next = await chatApi.setAgentRuntime(conversationId, {
+        ...runtime,
+        kind: 'external',
+        externalAgentPreset: preset,
+      })
+      applyConversationMeta(setConversation, next)
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
+    }
   }, [conversationId, runtime, setConversation])
 
   const assistantSnapshot = conversation?.assistant_snapshot ?? conversation?.assistantSnapshot ?? null
@@ -600,6 +645,19 @@ export function usePopoutComposer({
   )
 
 
+  const knowledgeBaseIds = useMemo(
+    () => conversation?.knowledge_base_ids ?? conversation?.knowledgeBaseIds ?? EMPTY_STRINGS,
+    [conversation?.knowledge_base_ids, conversation?.knowledgeBaseIds],
+  )
+  const inputHistory = useMemo(
+    () => conversation?.messages.filter((message) => message.role === 'user').map((message) => message.content),
+    [conversation?.messages],
+  )
+  const replyModels = useMemo(
+    () => conversation?.reply_models ?? conversation?.replyModels ?? EMPTY_REPLY_MODELS,
+    [conversation?.reply_models, conversation?.replyModels],
+  )
+
   return {
     contextCompressing,
     projectName: projectId ? conversation?.folder ?? boundProject?.name ?? null : null,
@@ -631,8 +689,8 @@ export function usePopoutComposer({
     usesExternalRuntime,
     externalAgentName: runtime.externalAgentId ?? null,
     conversationId,
-    knowledgeBaseIds: conversation?.knowledge_base_ids ?? conversation?.knowledgeBaseIds ?? [],
-    inputHistory: conversation?.messages.filter((message) => message.role === 'user').map((message) => message.content),
+    knowledgeBaseIds,
+    inputHistory,
     onLoadInputHistory: isPartialConversation(conversation) ? async () => {
       const targetId = conversationIdRef.current
       const complete = await chatApi.getConversation(targetId)
@@ -654,7 +712,7 @@ export function usePopoutComposer({
       providerApiFormats[conversation?.provider_id ?? ''],
       providerBaseUrls[conversation?.provider_id ?? ''],
     ),
-    replyModels: conversation?.reply_models ?? conversation?.replyModels ?? [],
+    replyModels,
     onChangeReplyModels: handleChangeReplyModels,
     contextSlot,
     modeOptions: composerModes.options,

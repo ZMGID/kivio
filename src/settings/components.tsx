@@ -96,6 +96,7 @@ function useSelectMenuOpen(
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
+        event.stopPropagation()
         setOpen(false)
         returnFocusRef.current?.focus()
       }
@@ -200,6 +201,7 @@ function SelectMenuPortal({
       ref={menuRef as React.RefObject<HTMLDivElement>}
       role="listbox"
       aria-hidden={closing || undefined}
+      data-own-escape={open ? '' : undefined}
       className={`kv-select-menu ${compact ? 'sm' : ''} ${closing ? 'chat-motion-popover-out pointer-events-none' : 'chat-motion-popover'} fixed z-[1000] overflow-y-auto custom-scrollbar`}
       style={{
         left: menuRect.left,
