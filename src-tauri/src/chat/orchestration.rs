@@ -2494,6 +2494,8 @@ async fn launch(
         let dir = crate::external_agents::workspace::resolve_loaded_cwd(app, &parent)?;
         std::fs::create_dir_all(&dir)
             .map_err(|error| format!("Prepare conversation workspace: {error}"))?;
+        let dir =
+            crate::utils::strip_windows_verbatim_prefix(std::fs::canonicalize(&dir).unwrap_or(dir));
         Some(dir.to_string_lossy().into_owned())
     } else {
         parent.external_cwd.clone()

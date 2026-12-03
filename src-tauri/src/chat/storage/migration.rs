@@ -279,6 +279,7 @@ pub fn resolve_conversation_working_directory(
         return Ok(PathBuf::from(cwd));
     }
     crate::native_tools::ordinary_workspace_directory(ordinary_working_root, &conversation.id)
+        .map(crate::utils::strip_windows_verbatim_prefix)
 }
 
 pub fn resolve_conversation_project(

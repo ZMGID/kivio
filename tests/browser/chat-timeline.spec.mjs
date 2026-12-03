@@ -379,7 +379,9 @@ for (const provider of ['Codex', 'Antigravity']) {
       await expect(page.getByText('已创建定时任务', { exact: true })).toHaveCount(0)
     }
     await page.getByRole('button', { name: '查看定时任务' }).click()
-    await expect(page).toHaveURL(/#chat\/schedules$/)
+    await expect(page).toHaveURL(
+      provider === 'Codex' ? /#chat\/schedules\/daily-news$/ : /#chat\/schedules$/,
+    )
   })
 }
 
@@ -1009,14 +1011,15 @@ test('keeps an expanded group row in bounds with a long MCP tool name', async ({
   await page.setViewportSize({ width: 320, height: 640 })
   await open(page)
   const name = 'mcp__browser_automation__take_accessibility_snapshot'
-  const argumentsPreview = JSON.stringify({ url: 'https://example.test/report' })
+  const url = 'https://example.test/report'
+  const argumentsPreview = JSON.stringify({ url })
   await page.evaluate(tool => chatTimeline.beginTool(tool), { name, argumentsPreview })
   await page.locator('[data-tool-call-cluster] > button').click()
   const group = page.locator('[data-work-scroll]')
-  const row = group.getByRole('button', { name: new RegExp(`^${name}`) })
+  const row = group.getByRole('button', { name: /^Browser Automation · take_accessibility_snapshot/ })
   await expect(row).toBeInViewport()
   expect(await row.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
-  await expect(group.getByText(argumentsPreview, { exact: true }).last()).toBeVisible()
+  await expect(group.getByText(url, { exact: true }).last()).toBeVisible()
 })
 
 async function readingPosition(page) {
