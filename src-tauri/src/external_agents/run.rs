@@ -312,33 +312,18 @@ async fn run_external_cli_reply_owned(
         );
     }
 
-    // Use the picker's discovery directory: projectless conversations discover
-    // global skills there but execute in their own per-conversation directory.
-    let slash_cwd =
-        crate::external_agents::workspace::resolve_detection_cwd(app, Some(&conversation.id))?;
-    let slash_catalog = state
-        .external_discovery()
-        .get_cached_external_slash_commands(
-            &slash::cache_key(&agent_id, slash_cwd.to_string_lossy().as_ref()),
-            slash::SLASH_COMMANDS_CACHE_TTL,
-            slash::SLASH_COMMANDS_EMPTY_CACHE_TTL,
-        );
-    let slash_catalog = match slash_catalog {
-        Some(commands) if !commands.is_empty() => commands,
-        _ if !crate::chat::slash_commands::command_ranges(latest_user_message).is_empty() => {
-            let (supported, commands, reason) = slash::list_external_cli_slash_commands(
-                app,
-                state,
-                &agent_id,
-                Some(&conversation.id),
-            )
-            .await?;
-            if supported && commands.is_empty() {
-                return Err(reason.unwrap_or_else(|| "斜杠命令列表尚未加载，请刷新后重试。".into()));
-            }
-            commands
+    let slash_catalog = if crate::chat::slash_commands::command_ranges(latest_user_message)
+        .is_empty()
+    {
+        Vec::new()
+    } else {
+        let (supported, commands, reason) =
+            slash::list_external_cli_slash_commands(app, state, &agent_id, Some(&conversation.id))
+                .await?;
+        if supported && commands.is_empty() {
+            return Err(reason.unwrap_or_else(|| "斜杠命令列表尚未加载，请刷新后重试。".into()));
         }
-        _ => Vec::new(),
+        commands
     };
     let inline_prompt = slash::inline_command_prompt(latest_user_message, &slash_catalog)?;
     let latest_user_message = inline_prompt.as_deref().unwrap_or(latest_user_message);
@@ -640,7 +625,8 @@ async fn run_external_cli_reply_owned(
         def.image_input == CapabilitySupport::Native
     };
     let mut attachment_note = String::new();
-    let include_attachments = accepts_prompt_attachments(def.stream_format, latest_user_message);
+    let include_attachments =
+        accepts_prompt_attachments(def.stream_format, latest_user_message, &slash_catalog);
     let (image_blocks, degraded_image_paths): (
         Vec<crate::external_agents::attachments::ImageBlock>,
         Vec<std::path::PathBuf>,
@@ -940,13 +926,13 @@ async fn run_external_cli_reply_owned(
     let mut todo_state = conversation.agent_todo_state.clone();
     let conversation_id = conversation.id.clone();
     let started_at = Instant::now();
-    // 缓存 key 用探测 cwd（resolve_detection_cwd，非项目会话 = __global__），与斜杠探测的
-    // 读取 key 一致——运行时从 CLI init 学到的真实命令列表才能覆盖探测缓存（含空负缓存）。
-    // 执行 cwd（上面的 `cwd`）保持每会话独立，仅缓存 key 用全局 scope。
-    let slash_cache_key =
+    let slash_cache_key = if def.slash_strategy == super::types::SlashStrategy::Antigravity {
+        slash::antigravity_session_key(&conversation_id, &cwd.to_string_lossy())
+    } else {
         crate::external_agents::workspace::resolve_detection_cwd(app, Some(&conversation.id))
-            .map(|detection_cwd| slash::cache_key(&agent_id, &detection_cwd.to_string_lossy()))
-            .unwrap_or_else(|_| slash::cache_key(&agent_id, &cwd.to_string_lossy()));
+            .map(|dir| slash::cache_key(&agent_id, &dir.to_string_lossy()))
+            .unwrap_or_else(|_| slash::cache_key(&agent_id, &cwd.to_string_lossy()))
+    };
     let mut context_state = conversation.context_state.clone();
     let context_model = conversation
         .agent_runtime
@@ -973,12 +959,10 @@ async fn run_external_cli_reply_owned(
             );
         }
         if let Some(commands) = slash::slash_commands_from_event(&event) {
-            if def.slash_strategy == super::types::SlashStrategy::Antigravity {
-                return;
-            }
             state
                 .external_discovery()
                 .set_cached_external_slash_commands(slash_cache_key.clone(), commands);
+            return;
         }
         apply_unified_event(
             app,
@@ -1040,7 +1024,7 @@ async fn run_external_cli_reply_owned(
         async {
             if is_slash && def.id == "antigravity" {
                 if let Some(delta) = super::antigravity_slash::local_reply(
-                    &resolved_bin, &cwd, &runtime_ctx, &build_options, latest_user_message,
+                    &resolved_bin, &cwd, &runtime_ctx, &build_options, latest_user_message, &slash_catalog,
                 ).await {
                     emit_event(UnifiedAgentEvent::TextDelta { delta }, None);
                     return Ok(());
@@ -2694,11 +2678,19 @@ fn persistent_turn_prompt<'a>(
     }
 }
 
-fn accepts_prompt_attachments(protocol: StreamFormat, prompt: &str) -> bool {
+fn accepts_prompt_attachments(
+    protocol: StreamFormat,
+    prompt: &str,
+    commands: &[super::types::ExternalCliSlashCommand],
+) -> bool {
     if !is_cli_slash_input(prompt) {
         return true;
     }
     match protocol {
+        StreamFormat::AntigravityAcp => {
+            super::antigravity_slash::command_name(prompt) != Some("compact")
+                && super::antigravity_slash::local_command(prompt, commands).is_none()
+        }
         StreamFormat::CodexAppServer => {
             crate::external_agents::session::codex_app_server::codex_skill_command(prompt).is_some()
         }
@@ -8989,23 +8981,47 @@ mod tests {
     #[test]
     fn skill_slash_preserves_attachments_on_fresh_and_reused_turns() {
         assert!(accepts_prompt_attachments(
+            StreamFormat::AntigravityAcp,
+            "/swarm inspect",
+            &[]
+        ));
+        for command in ["/swarm board", "/plugin list", "/help", "/compact"] {
+            assert!(!accepts_prompt_attachments(
+                StreamFormat::AntigravityAcp,
+                command,
+                &[]
+            ));
+        }
+        assert!(accepts_prompt_attachments(
             StreamFormat::CodexAppServer,
-            "/wizard task"
+            "/wizard task",
+            &[]
         ));
         assert!(accepts_prompt_attachments(
             StreamFormat::PiRpc,
-            "/skill:wizard task"
+            "/skill:wizard task",
+            &[]
         ));
         assert!(!accepts_prompt_attachments(
             StreamFormat::CodexAppServer,
-            "/compact"
+            "/compact",
+            &[]
         ));
-        assert!(!accepts_prompt_attachments(StreamFormat::PiRpc, "/compact"));
         assert!(!accepts_prompt_attachments(
             StreamFormat::PiRpc,
-            "/skill:wizard/file"
+            "/compact",
+            &[]
         ));
-        assert!(!accepts_prompt_attachments(StreamFormat::PiRpc, "/skill:"));
+        assert!(!accepts_prompt_attachments(
+            StreamFormat::PiRpc,
+            "/skill:wizard/file",
+            &[]
+        ));
+        assert!(!accepts_prompt_attachments(
+            StreamFormat::PiRpc,
+            "/skill:",
+            &[]
+        ));
         let composed = "/wizard task\n\n# 附带文件\nPath: /work/example.pdf";
         assert_eq!(
             persistent_turn_prompt(StreamFormat::CodexAppServer, composed, "/wizard task", ""),

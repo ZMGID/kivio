@@ -206,6 +206,7 @@ export function useRightDock({
     width,
     tab,
     openTabRequest,
+    showTab,
     onOpenTabRequestHandled,
     workdir,
     workspaceWorkdir: workdir || retainedWorkdir,

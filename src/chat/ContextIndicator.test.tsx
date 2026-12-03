@@ -190,15 +190,14 @@ describe('ContextIndicator usage panel', () => {
 })
 
 describe('ContextIndicator stop action', () => {
-  it('explains Antigravity automatic management without offering unsupported manual compaction', () => {
+  it('runs native Antigravity compaction from the context panel', () => {
     const onCompress = vi.fn()
     openPanel({ compressing: false, usesExternalRuntime: true,
       contextState: { external_agent_id: 'antigravity' }, onCompress })
-    const action = screen.getByRole('button', { name: 'CLI manages context' })
-    expect(action).toBeDisabled()
+    const action = screen.getByRole('button', { name: 'Compress context' })
+    expect(action).toBeEnabled()
     fireEvent.click(action)
-    expect(onCompress).not.toHaveBeenCalled()
-    expect(action.title).toContain('manual compaction')
+    expect(onCompress).toHaveBeenCalledOnce()
   })
 
   it('offers to stop a manual compaction', () => {

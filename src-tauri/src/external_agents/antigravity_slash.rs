@@ -2,7 +2,7 @@ use super::spawn::CliProcessOutput;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::external_agents::spawn::{cli_command, fold_stderr};
+use crate::external_agents::spawn::fold_stderr;
 use crate::external_agents::types::ExternalCliSlashCommand;
 use crate::external_agents::types::{RuntimeBuildOptions, RuntimeContext};
 use crate::proc::NoConsoleWindow;
@@ -57,60 +57,88 @@ pub(crate) fn fold_error(base: String, stderr: &str) -> String {
     }
 }
 
-pub fn is_report(name: &str) -> bool {
-    matches!(
-        name,
-        "help"
-            | "agents"
-            | "changelog"
-            | "config"
-            | "settings"
-            | "credits"
-            | "effort"
-            | "hooks"
-            | "model"
-            | "permissions"
-            | "skills"
-            | "usage"
-            | "quota"
-    )
-}
+const REPORTS: &[(&str, &str)] = &[
+    ("help", "查看当前 Antigravity 命令"),
+    ("agents", "列出自定义代理；在任务面板查看当前对话的子代理"),
+    ("changelog", "查看 Antigravity CLI 更新记录"),
+    ("config", "查看 CLI 配置（只读）"),
+    ("settings", "查看 CLI 配置（/config 别名）"),
+    ("credits", "查看剩余 AI credits"),
+    ("effort", "查看当前推理强度；切换请使用顶部强度菜单"),
+    ("hooks", "查看 CLI hooks 配置（只读）"),
+    ("model", "查看当前模型；切换请使用顶部模型菜单"),
+    ("permissions", "查看 CLI 权限配置（只读）"),
+    ("plugin", "列出已安装插件；管理操作在 agy 终端中执行"),
+    ("plugins", "列出已安装插件（/plugin 别名）"),
+    ("skills", "列出原生技能"),
+    ("usage", "查看模型配额"),
+    ("quota", "查看模型配额（/usage 别名）"),
+];
 
-pub fn is_terminal_only(name: &str) -> bool {
-    matches!(
-        name,
-        "add-dir"
-            | "artifact"
-            | "btw"
-            | "clear"
-            | "new"
-            | "context"
-            | "copy"
-            | "diff"
-            | "exit"
-            | "quit"
-            | "fast"
-            | "feedback"
-            | "fork"
-            | "branch"
-            | "keybindings"
-            | "logout"
-            | "mcp"
-            | "open"
-            | "planning"
-            | "rename"
-            | "resume"
-            | "switch"
-            | "conversation"
-            | "rewind"
-            | "undo"
-            | "statusline"
-            | "tasks"
-            | "title"
-            | "voice"
-            | "record"
-            | "remote-control"
-    )
+const TERMINAL_COMMANDS: &[&str] = &[
+    "add-dir",
+    "artifact",
+    "btw",
+    "clear",
+    "new",
+    "context",
+    "copy",
+    "diff",
+    "exit",
+    "quit",
+    "fast",
+    "feedback",
+    "fork",
+    "branch",
+    "keybindings",
+    "logout",
+    "mcp",
+    "open",
+    "planning",
+    "rename",
+    "resume",
+    "switch",
+    "conversation",
+    "rewind",
+    "undo",
+    "statusline",
+    "tasks",
+    "title",
+    "voice",
+    "record",
+    "remote-control",
+    "codesearch",
+    "cs",
+    "search",
+];
+
+fn terminal_report(bin: &Path, ctx: &RuntimeContext, name: &str, prompt: &str) -> String {
+    #[cfg(windows)]
+    let mut launch = {
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        match super::wsl::parse_wsl_target(bin) {
+            Some(target) => format!(
+                "wsl.exe -d {} --exec {}",
+                quote(&target.distro),
+                quote(&target.linux_path)
+            ),
+            None => format!("& {}", quote(&bin.to_string_lossy())),
+        }
+    };
+    #[cfg(not(windows))]
+    let mut launch = format!("'{}'", bin.to_string_lossy().replace('\'', "'\\''"));
+    if let Some(id) = ctx
+        .resume_session_id
+        .as_deref()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+    {
+        launch.push_str(&format!(" --conversation {id}"));
+    }
+    let payload = serde_json::json!({
+        "version": 1, "agent": "antigravity", "command": name,
+        "output": format!("{}\n{}", launch, prompt.trim()), "terminal": true,
+    });
+    report_fence(payload)
 }
 
 pub fn command_name(prompt: &str) -> Option<&str> {
@@ -121,31 +149,57 @@ pub fn command_name(prompt: &str) -> Option<&str> {
         .next()
 }
 
+pub(super) enum LocalCommand<'a> {
+    Help,
+    Report(&'a str),
+    Terminal,
+}
+
+/// Native task commands keep their prompt and attachments in the ACP conversation.
+pub(super) fn local_command<'a>(
+    prompt: &'a str,
+    commands: &[ExternalCliSlashCommand],
+) -> Option<LocalCommand<'a>> {
+    let name = command_name(prompt)?;
+    let mut args = prompt.split_whitespace().skip(1);
+    let first = args.next();
+    let only_arg = args.next().is_none();
+    if TERMINAL_COMMANDS.contains(&name)
+        || (name == "swarm" && first == Some("board") && only_arg)
+        || (name == "compact" && !commands.iter().any(|command| command.name == "compact"))
+    {
+        return Some(LocalCommand::Terminal);
+    }
+    if !REPORTS.iter().any(|(report, _)| *report == name) {
+        return None;
+    }
+    Some(match (name, first) {
+        ("plugin" | "plugins", None | Some("list")) if only_arg => {
+            LocalCommand::Report("/plugin list")
+        }
+        (_, Some(_)) => LocalCommand::Terminal,
+        ("help", None) => LocalCommand::Help,
+        _ => LocalCommand::Report(prompt.trim()),
+    })
+}
+
 pub(super) async fn local_reply(
     bin: &Path,
     cwd: &Path,
     ctx: &RuntimeContext,
     options: &RuntimeBuildOptions,
     prompt: &str,
+    commands: &[ExternalCliSlashCommand],
 ) -> Option<String> {
     let name = command_name(prompt)?;
-    if is_terminal_only(name) {
-        return Some(format!(
-            "/{name} 需要 Antigravity 交互式终端。输入 /help 可查看已适配命令。"
-        ));
-    }
-    if !is_report(name) {
-        return None;
-    }
-    if prompt.split_whitespace().nth(1).is_some() {
-        return Some(format!("/{name} 当前适配为只读查询，请不带参数执行。模型、推理强度和权限可在会话菜单中修改；其他配置请在 agy 原生终端中修改。"));
-    }
-    if name == "help" {
-        return Some(render_report(name, &help_text()));
-    }
+    let query = match local_command(prompt, commands)? {
+        LocalCommand::Help => return Some(render_report(name, &help_text(commands))),
+        LocalCommand::Terminal => return Some(terminal_report(bin, ctx, name, prompt)),
+        LocalCommand::Report(query) => query,
+    };
     let settings = super::providers::antigravity::antigravity_report_settings(ctx, options);
-    Some(match report(bin, cwd, &settings, prompt).await {
-        Ok(text) if text.is_empty() => "命令已完成，没有返回内容。".into(),
+    Some(match report(bin, cwd, &settings, query).await {
+        Ok(text) if text.is_empty() => render_report(name, "命令已完成，没有返回内容。"),
         Ok(text) => render_report(name, &text),
         Err(error) => format!("命令执行失败：{error}"),
     })
@@ -159,14 +213,17 @@ async fn report(
 ) -> Result<String, String> {
     let output = tokio::time::timeout(
         Duration::from_secs(60),
-        cli_command(bin)
-            .args(settings)
-            .args(["--print-timeout", "55s", "-p", prompt.trim()])
-            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-            .current_dir(cwd)
-            .no_console_window()
-            .kill_on_drop(true)
-            .group_output(),
+        crate::external_agents::spawn::agent_cli_command(
+            &super::providers::antigravity::ANTIGRAVITY_AGENT_DEF,
+            bin,
+        )
+        .args(settings)
+        .args(["--print-timeout", "55s", "-p", prompt.trim()])
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .current_dir(cwd)
+        .no_console_window()
+        .kill_on_drop(true)
+        .group_output(),
     )
     .await
     .map_err(|_| "Antigravity 命令超时（60s）".to_string())?
@@ -189,56 +246,61 @@ async fn report(
     })
 }
 
-/// This catalog ships with Kivio. Opening `/` never starts agy or fetches a catalog.
-pub fn builtin_commands() -> Vec<ExternalCliSlashCommand> {
-    [
-        ("help", "查看 Kivio 已适配的 Antigravity 命令"),
-        ("agents", "列出可用的自定义 Agent"),
-        ("changelog", "查看 Antigravity CLI 更新记录"),
-        ("config", "查看 CLI 配置（只读）"),
-        ("credits", "查看剩余 AI credits"),
-        ("effort", "查看当前推理强度；切换请使用顶部强度菜单"),
-        ("hooks", "查看 CLI hooks 配置（只读）"),
-        ("model", "查看当前模型；切换请使用顶部模型菜单"),
-        ("permissions", "查看 CLI 权限配置（只读）"),
-        ("skills", "列出原生技能；使用 /技能名 任务 执行"),
-        ("usage", "查看模型配额（别名 /quota）"),
-    ]
-    .into_iter()
-    .map(|(name, description)| ExternalCliSlashCommand {
-        is_skill: false,
-        name: name.into(),
-        slash: format!("/{name}"),
-        description: Some(description.into()),
-        argument_hint: None,
-    })
-    .collect()
+pub fn command_catalog(native: Vec<ExternalCliSlashCommand>) -> Vec<ExternalCliSlashCommand> {
+    let mut commands = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (name, description) in REPORTS {
+        seen.insert((*name).to_owned());
+        commands.push(ExternalCliSlashCommand {
+            name: (*name).into(),
+            slash: format!("/{name}"),
+            description: Some((*description).into()),
+            argument_hint: None,
+            is_skill: false,
+        });
+    }
+    for command in native {
+        if !TERMINAL_COMMANDS.contains(&command.name.as_str()) && seen.insert(command.name.clone())
+        {
+            commands.push(command);
+        }
+    }
+    for &name in TERMINAL_COMMANDS {
+        commands.push(ExternalCliSlashCommand {
+            name: name.into(),
+            slash: format!("/{name}"),
+            description: Some("在 Antigravity 交互式终端中使用".into()),
+            argument_hint: None,
+            is_skill: false,
+        });
+    }
+    commands
 }
 
-pub fn help_text() -> String {
-    let mut text = builtin_commands()
-        .into_iter()
+fn help_text(commands: &[ExternalCliSlashCommand]) -> String {
+    commands
+        .iter()
         .map(|command| {
             format!(
                 "{} — {}",
                 command.slash,
-                command.description.unwrap_or_default()
+                command.description.as_deref().unwrap_or_default()
             )
         })
         .collect::<Vec<_>>()
-        .join("\n\n");
-    text.push_str("\n\n技能：先用 /skills 查看 CLI 已加载的技能，再输入 /技能名 任务。配置查询不修改当前会话设置；终端专属命令请在 agy 中使用。");
-    text
+        .join("\n\n")
 }
 
 /// A versioned, inert payload rendered as a command panel by Kivio. Keep the raw
 /// output for copying and for unknown future CLI formats; never embed executable HTML.
 pub fn render_report(command: &str, output: &str) -> String {
-    let payload = serde_json::json!({
+    report_fence(serde_json::json!({
         "version": 1, "agent": "antigravity", "command": command, "output": output,
-    })
-    .to_string()
-    .replace('`', "\\u0060");
+    }))
+}
+
+fn report_fence(payload: serde_json::Value) -> String {
+    let payload = payload.to_string().replace('`', "\\u0060");
     format!("```kivio-cli-report\n{payload}\n```")
 }
 
@@ -262,16 +324,70 @@ mod tests {
     }
 
     #[test]
-    fn shipped_catalog_only_advertises_implemented_reports() {
-        let commands = builtin_commands();
+    fn antigravity_catalog_combines_native_commands_reports_and_terminal_actions() {
+        let native = super::super::slash::parse_slash_commands_from_init(
+            &serde_json::json!({"slash_commands":["swarm", "plan", "model", "swarm", "teamwork", "custom-skill"]}),
+        );
+        let commands = command_catalog(native);
         let names: std::collections::HashSet<_> =
             commands.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names.len(), commands.len());
-        assert!(commands
-            .iter()
-            .all(|c| is_report(&c.name) && !is_terminal_only(&c.name)));
+        for name in [
+            "plugin",
+            "plugins",
+            "quota",
+            "settings",
+            "swarm",
+            "teamwork",
+            "custom-skill",
+            "plan",
+            "codesearch",
+        ] {
+            assert!(names.contains(name), "missing /{name} in the picker");
+        }
+        assert!(help_text(&commands).contains("/custom-skill"));
         assert_eq!(command_name("  /usage  "), Some("usage"));
         assert_eq!(command_name("hello /usage"), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a signed-in local Antigravity CLI"]
+    async fn antigravity_installed_cli_picker_and_dispatch() {
+        let def = super::super::registry::get_agent_def("antigravity").unwrap();
+        let bin = super::super::spawn::resolve_binary(def).await.unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let native =
+            super::super::session::acp::detect_acp_commands(def, &bin, &["acp"], cwd.path(), 20)
+                .await
+                .unwrap();
+        let commands = command_catalog(native);
+        let ctx = RuntimeContext {
+            resume_session_id: None,
+            new_session_id: None,
+            extra_allowed_dirs: vec![],
+            include_partial_messages: false,
+        };
+        let opts = RuntimeBuildOptions {
+            model: None,
+            reasoning: None,
+            sandbox: Some("sandbox".into()),
+        };
+        for name in ["swarm", "teamwork", "boost", "plan", "compact"] {
+            let prompt = format!("/{name} inspect");
+            assert!(commands.iter().any(|c| c.name == name), "{name}");
+            assert_eq!(
+                local_reply(&bin, cwd.path(), &ctx, &opts, &prompt, &commands).await,
+                None
+            );
+        }
+        let plugins = local_reply(&bin, cwd.path(), &ctx, &opts, "/plugins list", &commands)
+            .await
+            .unwrap();
+        assert!(plugins.starts_with("```kivio-cli-report"), "{plugins}");
+        let terminal = local_reply(&bin, cwd.path(), &ctx, &opts, "/swarm board", &commands)
+            .await
+            .unwrap();
+        assert!(terminal.contains("\"terminal\":true") && terminal.contains("/swarm board"));
     }
 
     #[test]

@@ -143,7 +143,7 @@ import { RightDock } from './dock/RightDock'
 import { useRightDock } from './hooks/useRightDock'
 import { insertTextIntoComposer } from './composerInsert'
 import { draftKey, updateComposerDraft } from './composerDraft'
-import { requestDockMarkdownPreview } from './dock/dockPreview'
+import { ChatDockTabContext, requestDockMarkdownPreview } from './dock/dockPreview'
 import { isTauriRuntime } from './utils'
 import { onChatImageViewerOpen, type ChatImageViewerItem } from './imageViewer'
 import {
@@ -2991,6 +2991,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     <LangContext.Provider value={uiLang}>
     <AsyncQuestionsContext.Provider value={asyncQuestionsValue}>
     <Profiler id="ChatShell" onRender={onChatPerfProfiler}>
+    <ChatDockTabContext.Provider value={dock.showTab}>
     <VoiceCallContext.Provider value={voiceCall}>
       <div
         className={`chat-window-shell${usesNativeTitlebar ? ' chat-window-shell--native-titlebar' : ''}`}
@@ -3305,6 +3306,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       )}
       </div>
     </VoiceCallContext.Provider>
+    </ChatDockTabContext.Provider>
     </Profiler>
     </AsyncQuestionsContext.Provider>
     <AppDialogHost />

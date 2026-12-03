@@ -186,7 +186,7 @@ export function ExternalAgentsSettings({ lang, settings, updateChat }: ExternalA
               lang={lang}
               config={overrides[selected.id] ?? EMPTY_CONFIG}
               quotaControl={selected.id === 'antigravity' ? {
-                enabled: settings.chat?.antigravityQuotaEnabled === true,
+                enabled: settings.chat?.antigravityQuotaEnabled !== false,
                 onChange: (antigravityQuotaEnabled) => updateChat({ antigravityQuotaEnabled }),
               } : undefined}
               onPatch={(patch) => patchOverride(selected.id, patch)}

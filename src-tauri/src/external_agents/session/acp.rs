@@ -453,6 +453,7 @@ fn flatten_config_select_options(option: &Value) -> Vec<&Value> {
 /// A session may send picker names, its selected id, and model metadata in separate frames.
 #[derive(Default)]
 struct AcpModelCatalog {
+    pending_commands: Option<Vec<ExternalCliSlashCommand>>,
     models: Vec<RuntimeModelOption>,
     indices: HashMap<String, usize>,
     current_model: Option<String>,
@@ -648,6 +649,7 @@ struct AcpModelHandshake<'a> {
 }
 
 enum AcpModelNotice<'a> {
+    Commands(&'a str, &'a serde_json::Map<String, Value>),
     Available(&'a Value),
     Config(&'a str, &'a serde_json::Map<String, Value>),
     Selected(&'a str, &'a str),
@@ -668,6 +670,13 @@ impl<'a> AcpModelNotice<'a> {
         }
         match method {
             "session/update"
+                if update.get("sessionUpdate").and_then(Value::as_str)
+                    == Some("available_commands_update")
+                    && update.get("availableCommands").is_some_and(Value::is_array) =>
+            {
+                Some(Self::Commands(session, update))
+            }
+            "session/update"
                 if update.contains_key("models") || update.contains_key("configOptions") =>
             {
                 Some(Self::Config(session, update))
@@ -684,6 +693,9 @@ impl<'a> AcpModelNotice<'a> {
     fn apply(self, catalog: &mut AcpModelCatalog, session_id: Option<&str>) {
         match self {
             // The unscoped catalog includes a launch default, distinct from a loaded session.
+            Self::Commands(id, update) if Some(id) == session_id => {
+                catalog.pending_commands = parse_available_commands(update);
+            }
             Self::Available(models) => catalog.merge_available_models(models),
             Self::Config(id, config) if Some(id) == session_id => catalog.merge(config),
             Self::Selected(id, model) if Some(id) == session_id => {
@@ -1470,56 +1482,54 @@ pub async fn detect_antigravity_acp_models(
 
 fn parse_available_commands(
     update: &serde_json::Map<String, Value>,
-) -> Vec<ExternalCliSlashCommand> {
+) -> Option<Vec<ExternalCliSlashCommand>> {
     let list = update
         .get("availableCommands")
-        .or_else(|| update.get("available_commands"))
-        .and_then(|v| v.as_array());
-    let Some(list) = list else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
+        .or_else(|| update.get("available_commands"))?
+        .as_array()?;
+    let mut commands = Vec::new();
     for raw in list {
-        let Some(obj) = raw.as_object() else {
-            continue;
-        };
-        let name = obj
+        let Some(name) = raw
             .get("name")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let Some(name) = name else {
+            .map(|name| name.trim_start_matches('/'))
+            .filter(|name| !name.is_empty() && !name.contains(char::is_whitespace))
+        else {
             continue;
         };
-        let description = obj
-            .get("description")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        out.push(ExternalCliSlashCommand {
-            is_skill: false,
+        commands.push(ExternalCliSlashCommand {
+            name: name.into(),
             slash: format!("/{name}"),
-            name: name.to_string(),
-            description,
-            argument_hint: None,
+            description: raw
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            argument_hint: raw
+                .pointer("/input/hint")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            is_skill: false,
         });
     }
-    out
+    commands.sort_by(|a, b| a.name.cmp(&b.name));
+    commands.dedup_by(|a, b| a.name == b.name);
+    Some(commands)
 }
 
-/// Discover an ACP agent's slash commands. Mirrors `detect_acp_models`: run `initialize`
-/// → `session/new`, then keep reading `session/update` *notifications* and capture the one
-/// whose `sessionUpdate == "available_commands_update"` (cursor pushes this asynchronously,
-/// up to ~10s after the session is created). Returns the deduped, sorted command list.
+/// Read the workspace catalog without sending a prompt. An agent can announce it
+/// before the session/new response, so match early notifications once its ID is known.
 pub async fn detect_acp_commands(
+    def: &crate::external_agents::types::RuntimeAgentDef,
     bin: &Path,
     args: &[&str],
     cwd: &Path,
     timeout_secs: u64,
 ) -> Option<Vec<ExternalCliSlashCommand>> {
     let mut child = crate::external_agents::spawn::AgentChild::spawn(
-        crate::external_agents::spawn::cli_command(bin)
+        crate::external_agents::spawn::agent_probe_command(def, bin)
             .args(args)
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
@@ -1529,118 +1539,80 @@ pub async fn detect_acp_commands(
             .kill_on_drop(true),
     )
     .ok()?;
-
     let mut stdin = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
-    let mut reader = BufReader::new(stdout).lines();
-
-    let mut expected_id: u64 = 1;
-    let mut next_id: u64 = 2;
-    let mut commands: Option<Vec<ExternalCliSlashCommand>> = None;
-    let deadline = Duration::from_secs(timeout_secs);
-
-    write_rpc(
-        &mut stdin,
-        1,
-        "initialize",
-        acp_initialize_params(AcpClientMode::Probe),
-    )
-    .await
-    .ok()?;
-
-    let started = std::time::Instant::now();
-    loop {
-        if started.elapsed() > deadline {
-            let _ = child.start_kill();
-            break;
-        }
-        let line = match timeout(Duration::from_millis(200), reader.next_line()).await {
-            Ok(Ok(Some(line))) => line,
-            Ok(Ok(None)) => break,
-            Ok(Err(_)) => break,
-            Err(_) => continue,
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let value: Value = match serde_json::from_str(line.trim()) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        // Capture the asynchronously-pushed available_commands_update notification.
-        if value.get("method").and_then(|v| v.as_str()) == Some("session/update") {
-            if let Some(update) = value
-                .get("params")
-                .and_then(|p| p.get("update"))
-                .and_then(|v| v.as_object())
-            {
-                let session_update = update
-                    .get("sessionUpdate")
-                    .or_else(|| update.get("availableCommandsUpdate"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if session_update == "available_commands_update"
-                    || session_update == "availableCommandsUpdate"
-                    || update.contains_key("availableCommands")
-                    || update.contains_key("available_commands")
-                {
-                    let parsed = parse_available_commands(update);
-                    if !parsed.is_empty() {
-                        commands = Some(parsed);
-                        let _ = child.start_kill();
-                        break;
+    let mut reader = BufReader::new(child.stdout.take()?).lines();
+    let _stderr = crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take());
+    let mut session_id = None;
+    let commands = timeout(Duration::from_secs(timeout_secs), async {
+        write_rpc(
+            &mut stdin,
+            1,
+            "initialize",
+            acp_initialize_params(AcpClientMode::Probe),
+        )
+        .await
+        .ok()?;
+        let mut expected_id = 1;
+        let mut early = HashMap::new();
+        while let Some(line) = reader.next_line().await.ok()? {
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if frame.get("method").and_then(Value::as_str) == Some("session/update") {
+                let params = &frame["params"];
+                let Some(update) = params["update"].as_object() else {
+                    continue;
+                };
+                if is_acp_child_update(update) {
+                    continue;
+                }
+                if let Some(commands) = parse_available_commands(update) {
+                    let source = params["sessionId"].as_str().unwrap_or_default();
+                    if let Some(id) = session_id.as_deref() {
+                        if source == id || source.is_empty() {
+                            return Some(commands);
+                        }
+                    } else {
+                        early.insert(source.to_owned(), commands);
+                    }
+                }
+            } else if frame["id"].as_u64() == Some(expected_id) {
+                let result = frame.get("result")?.as_object()?;
+                if expected_id == 1 {
+                    write_rpc(
+                        &mut stdin,
+                        2,
+                        "session/new",
+                        build_session_new_params(&cli_protocol_cwd(bin, cwd), &[], None),
+                    )
+                    .await
+                    .ok()?;
+                    expected_id = 2;
+                } else {
+                    let id = result.get("sessionId")?.as_str()?;
+                    session_id = Some(id.to_owned());
+                    if let Some(commands) = parse_available_commands(result)
+                        .or_else(|| early.remove(id))
+                        .or_else(|| early.remove(""))
+                    {
+                        return Some(commands);
                     }
                 }
             }
-            continue;
         }
-
-        if rpc_error_message(&value).is_some() {
-            if value.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
-                continue;
-            }
-            let _ = child.start_kill();
-            return None;
-        }
-        if value.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
-            continue;
-        }
-        let result = value.get("result")?;
-        if expected_id == 1 {
-            expected_id = next_id;
-            write_rpc(
-                &mut stdin,
-                next_id,
-                "session/new",
-                build_session_new_params(&cli_protocol_cwd(bin, cwd), &[], None),
-            )
-            .await
-            .ok()?;
-            next_id += 1;
-            continue;
-        }
-        if expected_id == 2 {
-            // session/new acknowledged; some agents include commands inline in the result.
-            if let Some(update) = result.as_object() {
-                let parsed = parse_available_commands(update);
-                if !parsed.is_empty() {
-                    commands = Some(parsed);
-                    let _ = child.start_kill();
-                    break;
-                }
-            }
-            // Otherwise keep reading notifications until the agent pushes them or we time out.
-            expected_id = 0; // no further responses expected
-            continue;
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let _ = child.start_kill();
+    let _ = timeout(Duration::from_secs(2), child.wait()).await;
+    if def.id == "antigravity" {
+        if let Some(id) = session_id {
+            cleanup_antigravity_probe_session(def, &id);
         }
     }
-
-    commands.map(|mut cmds| {
-        cmds.sort_by(|a, b| a.name.cmp(&b.name));
-        cmds.dedup_by(|a, b| a.name == b.name);
-        cmds
-    })
+    commands
 }
 
 /// 选一个「批准」选项回给 ACP agent。
@@ -3537,6 +3509,11 @@ async fn acp_read_prompt(
     control: &mut mpsc::Receiver<SessionCommand>,
     mut approvals: Option<&mut ApprovalBridge>,
 ) -> Result<(), String> {
+    if let Some(commands) = model_catalog.pending_commands.take() {
+        let _ = events
+            .send(UnifiedAgentEvent::SlashCommands { commands })
+            .await;
+    }
     let mut update_state = AcpUpdateState::default();
     let mut managed_calls = HashSet::new();
     let mut hermes_questions = matches!(permission_fallback, Some(PermissionFallback::Hermes))
@@ -3661,6 +3638,11 @@ async fn acp_read_prompt(
                 AcpNext::Frame(AcpFrame::Notification { method, params }) => {
                     if let Some(notice) = AcpModelNotice::parse(&method, &params) {
                         notice.apply(model_catalog, Some(session_id));
+                    }
+                    if let Some(commands) = model_catalog.pending_commands.take() {
+                        let _ = events
+                            .send(UnifiedAgentEvent::SlashCommands { commands })
+                            .await;
                     }
                     if let Some(subagents) = grok_subagents.as_deref_mut() {
                         let mut buffer = Vec::new();
@@ -4801,6 +4783,44 @@ mod tests {
                 "respond exactly once"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn antigravity_command_snapshot_during_handshake_belongs_to_its_session() {
+        let (host, mut peer) = tokio::io::duplex(4096);
+        let (read, mut write) = tokio::io::split(host);
+        let mut reader = BufReader::new(read).lines();
+        let mut catalog = AcpModelCatalog::default();
+        for (id, items) in [
+            ("ours", json!([{"name":"old"}])),
+            (
+                "ours",
+                json!([{"name":"swarm", "input":{"hint":"<task>"}},{"name":"swarm"}]),
+            ),
+            ("other", json!([{"name":"foreign"}])),
+        ] {
+            write_rpc_line(&mut peer, json!({"jsonrpc":"2.0","method":"session/update",
+                "params":{"sessionId":id,"update":{"sessionUpdate":"available_commands_update","availableCommands":items}}})).await.unwrap();
+        }
+        write_rpc_result(&mut peer, &json!(2), json!({"sessionId":"ours"}))
+            .await
+            .unwrap();
+        acp_read_until_id(
+            &mut reader,
+            &mut write,
+            None,
+            catalog.handshake(None, None),
+            2,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .into_result()
+        .unwrap();
+        let commands = catalog.pending_commands.take().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].slash, "/swarm");
+        assert_eq!(commands[0].argument_hint.as_deref(), Some("<task>"));
     }
 
     #[tokio::test]

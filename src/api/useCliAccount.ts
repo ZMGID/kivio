@@ -44,7 +44,7 @@ function createEntry(agentId: string, target: CliAccountScope) {
   const scope = (settings: Settings | null) => ({
     agent: settings?.chat?.externalCliAgents?.[agentId],
     cwd: settings?.chatTools?.nativeTools?.workingDirectory?.trim() || null,
-    quotaEnabled: agentId !== 'antigravity' || settings === null || settings.chat?.antigravityQuotaEnabled === true,
+    quotaEnabled: agentId !== 'antigravity' || settings?.chat?.antigravityQuotaEnabled !== false,
   })
   let configuration = scope(peekSettings())
   let view: View = EMPTY

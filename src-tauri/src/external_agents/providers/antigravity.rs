@@ -109,7 +109,7 @@ pub const ANTIGRAVITY_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     error_policy: super::super::types::AgentErrorPolicy::login("agy"),
     launch: super::super::types::AgentLaunchPolicy::DEFAULT,
     instructions_via_launch_flag: false,
-    compact_prompt: None,
+    compact_prompt: Some("/compact"),
     install: super::super::types::AgentInstallSpec {
         npm_package: None,
         npm_install_args: &[],
@@ -145,14 +145,8 @@ pub const ANTIGRAVITY_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     follow_up: CapabilitySupport::Fallback,
     rewind: RewindStrategy::Replay,
     account: Some(AccountProbe {
-        args: &[
-            "-p",
-            "/usage",
-            "--output-format",
-            "json",
-            "--print-timeout",
-            "20s",
-        ],
+        // Print-mode /usage can open browser sign-in when the CLI is signed out.
+        args: &["usage", "--json"],
         protocol: AccountProtocol::AntigravityUsage,
     }),
     image_mime_whitelist: &[],

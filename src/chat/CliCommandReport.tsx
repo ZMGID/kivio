@@ -1,6 +1,8 @@
-import { useMemo, useState } from 'react'
+import { useContext, useMemo, useState } from 'react'
 import { useT, type I18n } from '../components/i18n'
 import { Check, Copy, Search, Terminal } from 'lucide-react'
+import { Button } from '../components/Button'
+import { ChatDockTabContext } from './dock/dockPreview'
 import { copyToClipboard } from '../utils/clipboard'
 
 import { parseQuotas, type CliReport } from './cliCommandReportData'
@@ -47,10 +49,15 @@ function reportRows(output: string): { name: string; value: string }[] {
 
 export function CliCommandReport({ report }: { report: CliReport }) {
   const t = useT()
+  const openTab = useContext(ChatDockTabContext)
+  const newline = report.output.indexOf('\n')
+  const terminal = report.terminal === true && newline >= 0
+    ? { launch: report.output.slice(0, newline), prompt: report.output.slice(newline + 1) }
+    : null
   const [query, setQuery] = useState('')
   const quota = useMemo(() => ['usage', 'quota'].includes(report.command) ? parseQuotas(report.output) : [], [report])
   const rows = useMemo(() => reportRows(report.output), [report.output])
-  const searchable = ['help', 'skills', 'agents'].includes(report.command)
+  const searchable = !terminal && ['help', 'skills', 'agents', 'plugin', 'plugins'].includes(report.command)
   const visible = rows.filter(row => `${row.name} ${row.value}`.toLowerCase().includes(query.toLowerCase()))
   const groups = [...new Set(quota.map(row => row.group))]
   return <section aria-label={reportTitle(report.command, t) ?? `/${report.command}`} className="not-prose my-3 w-full max-w-[600px] overflow-hidden rounded-xl border border-neutral-900/[0.07] bg-[var(--bg-primary)] text-sm text-neutral-800">
@@ -60,7 +67,13 @@ export function CliCommandReport({ report }: { report: CliReport }) {
       <span className="font-mono text-[11px] text-neutral-400">/{report.command}</span>
       <CopyButton value={report.output} />
     </header>
-    {quota.length > 0 ? <div className="space-y-5 px-4 py-4">
+    {terminal ? <div className="space-y-2 px-4 py-3">
+      <p className="m-0 text-xs">{t.chatCliTerminalSteps}</p>
+      {[terminal.launch, terminal.prompt].map((step, index) => <div key={index} className="flex items-center gap-2">
+        <pre className="custom-scrollbar m-0 overflow-auto">{step}</pre><CopyButton value={step} />
+      </div>)}
+      {openTab && <Button size="sm" onClick={() => openTab('terminal')}>{t.dockTabTerminal}</Button>}
+    </div> : quota.length > 0 ? <div className="space-y-5 px-4 py-4">
       {groups.map(group => <div key={group}>
         <h4 className="mb-3 text-xs font-semibold text-neutral-500">{group}</h4>
         <div className="grid grid-cols-1 gap-4 min-[460px]:grid-cols-2">
@@ -79,6 +92,7 @@ export function CliCommandReport({ report }: { report: CliReport }) {
       </div>)}
       <p className="m-0 text-[10px] text-neutral-400">{t.chatCliQuotaNote}</p>
     </div> : <>
+      {openTab && report.command === 'agents' && <div className="px-4 py-2"><Button size="sm" onClick={() => openTab('tasks')}>{t.chatCliShowSubagents}</Button></div>}
       {searchable && <div className="flex items-center gap-2 border-b border-neutral-900/5 px-4 py-2">
         <Search size={14} className="text-neutral-400" />
         <input aria-label={t.chatCliFilterLabel} placeholder={t.chatCliFilterPlaceholder} value={query} onChange={event => setQuery(event.target.value)} className="min-w-0 flex-1 bg-transparent py-1 text-xs outline-none placeholder:text-neutral-400" />

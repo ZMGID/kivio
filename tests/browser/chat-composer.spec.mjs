@@ -1,5 +1,33 @@
 import { expect, test } from '@playwright/test'
 
+test('selects an advertised Antigravity command and opens the subagent roster from /agents', async ({ page }) => {
+  await page.addInitScript(() => {
+    const report = { version: 1, agent: 'antigravity', command: 'agents', output: 'reviewer' }
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([{
+      id: 'conv_agy', title: 'Antigravity workspace', created_at: 1, updated_at: 1, revision: 1,
+      provider_id: '', model: '', agent_runtime: { kind: 'external', externalAgentId: 'antigravity' },
+      messages: [
+        { id: 'query', role: 'user', content: '/agents', timestamp: 1 },
+        { id: 'report', role: 'assistant', timestamp: 2, stream_outcome: 'completed',
+          content: '```kivio-cli-report\n' + JSON.stringify(report) + '\n```' },
+      ],
+    }]))
+  })
+  await page.goto('/#chat')
+  await page.evaluate(async () => {
+    const { chatApi } = await import('/src/chat/api.ts')
+    chatApi.listExternalCliSlashCommands = async () => ({ supportsSlashCommands: true,
+      commands: [{ name: 'swarm', slash: '/swarm', description: 'Parallel workers' }] })
+  })
+  await page.getByRole('button', { name: 'Antigravity workspace', exact: true }).click()
+  await page.getByRole('button', { name: /View subagents in this conversation|查看此对话的子代理/ }).click()
+  await expect(page.locator('[data-task-scroll]')).toBeVisible()
+  const editor = page.locator('[contenteditable="true"][role="textbox"]').first()
+  await editor.fill('/swa')
+  await page.getByRole('option', { name: /swarm/i }).click()
+  await expect(editor).toContainText('/swarm')
+})
+
 test('keeps the effort fill and knob on the previewed step while dragging in either direction', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('kivio.chat.lastAgentRuntime', JSON.stringify({ kind: 'external', externalAgentId: 'codex' }))
