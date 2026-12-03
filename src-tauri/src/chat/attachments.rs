@@ -2062,7 +2062,10 @@ mod tests {
             "我想就是调用mcp"
         );
         assert_eq!(
-            title_source_for_user_message("对比 [Image #1] 和 [Image #2] 样式", std::slice::from_ref(&image)),
+            title_source_for_user_message(
+                "对比 [Image #1] 和 [Image #2] 样式",
+                std::slice::from_ref(&image)
+            ),
             "对比 和 样式"
         );
         assert_eq!(

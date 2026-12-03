@@ -504,7 +504,10 @@ mod tests {
         assert!(native_prompt_matches(xml_trailing, "fix the bug"));
         let legacy_wrapped = "# Instructions (read first)\n\nBe brief\n\n---\n\n# User request\n\nfix  the bug\n\n[attached: a.png]";
         assert!(native_prompt_matches(legacy_wrapped, "fix the bug"));
-        assert!(native_prompt_matches("fix  the bug\n\n[attached: a.png]", "fix the bug"));
+        assert!(native_prompt_matches(
+            "fix  the bug\n\n[attached: a.png]",
+            "fix the bug"
+        ));
         // A trailing note may follow the prompt, but not the rest of a word.
         assert!(!native_prompt_matches(xml_wrapped, "fix the bu"));
         assert!(!native_prompt_matches(xml_wrapped, "fix a bug"));

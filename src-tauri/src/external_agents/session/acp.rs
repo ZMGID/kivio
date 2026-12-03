@@ -125,7 +125,10 @@ fn acp_session_new_instructions_meta(
     init_result: &Value,
     session_instructions: Option<&str>,
 ) -> (Option<Value>, Option<String>) {
-    let Some(text) = session_instructions.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(text) = session_instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return (None, None);
     };
     match agent_id {
@@ -1289,7 +1292,8 @@ where
     }
     extract_acp_reasoning_by_model(&session_new, &mut reasoning_by_model);
     let (_, fallback_reasoning) = extract_acp_current(&session_new);
-    let (initial_reasoning_options, initial_current_reasoning) = extract_acp_reasoning(&session_new);
+    let (initial_reasoning_options, initial_current_reasoning) =
+        extract_acp_reasoning(&session_new);
     let current_model = catalog.current_model.clone();
     let current_reasoning = initial_current_reasoning.or(fallback_reasoning);
     let mut reasoning_options = initial_reasoning_options.clone();
@@ -3223,7 +3227,10 @@ impl AcpSession {
         }
         let effective_prompt = match self.pending_fallback_instructions.take() {
             Some(instructions) => std::borrow::Cow::Owned(
-                crate::external_agents::prompt::prepend_fallback_instructions(&instructions, prompt),
+                crate::external_agents::prompt::prepend_fallback_instructions(
+                    &instructions,
+                    prompt,
+                ),
             ),
             None => std::borrow::Cow::Borrowed(prompt),
         };
@@ -6196,7 +6203,9 @@ mod tests {
         ]);
         assert_eq!(events.len(), 3, "{events:?}");
         assert!(matches!(&events[0], UnifiedAgentEvent::TextDelta { delta } if delta == "Hello"));
-        assert!(matches!(&events[1], UnifiedAgentEvent::SessionTitle { title } if title == "MCP Debugging"));
+        assert!(
+            matches!(&events[1], UnifiedAgentEvent::SessionTitle { title } if title == "MCP Debugging")
+        );
         assert!(matches!(&events[2], UnifiedAgentEvent::TextDelta { delta } if delta == " world"));
     }
 
@@ -8162,7 +8171,14 @@ mod tests {
         let cur = Some("high".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning".to_string()), false, &None, false),
+            reasoning_action(
+                &cur,
+                &want,
+                &Some("reasoning".to_string()),
+                false,
+                &None,
+                false
+            ),
             ReasoningAction::NoChange
         );
     }
@@ -8231,7 +8247,14 @@ mod tests {
             ReasoningAction::NoChange
         );
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning".to_string()), true, &None, false),
+            reasoning_action(
+                &cur,
+                &want,
+                &Some("reasoning".to_string()),
+                true,
+                &None,
+                false
+            ),
             ReasoningAction::SetConfig {
                 config_id: "reasoning".to_string(),
                 value: "default".to_string(),
@@ -8637,10 +8660,7 @@ rl.on('line', (line) => {
             effort_ids("gemini-4-neon"),
             vec!["low", "medium", "high", "xhigh"]
         );
-        assert_eq!(
-            probe.reasoning_by_model["gemini-4-neon"][3].label,
-            "Extra"
-        );
+        assert_eq!(probe.reasoning_by_model["gemini-4-neon"][3].label, "Extra");
         assert_eq!(effort_ids("gemini-4-carbon"), vec!["low", "medium", "high"]);
         assert!(effort_ids("gemini-pro-orchestrator-neon").is_empty());
         assert_eq!(effort_ids("claude-opus-5-5"), vec!["low", "medium", "high"]);
@@ -8829,11 +8849,25 @@ rl.on('line', (line) => {
         }
 
         assert_eq!(
-            run(&mut session, &mut control, &mut approvals, "gemini-4-neon", Some("xhigh")).await,
+            run(
+                &mut session,
+                &mut control,
+                &mut approvals,
+                "gemini-4-neon",
+                Some("xhigh")
+            )
+            .await,
             "gemini-4-neon:xhigh"
         );
         assert_eq!(
-            run(&mut session, &mut control, &mut approvals, "gemini-4-carbon", Some("medium")).await,
+            run(
+                &mut session,
+                &mut control,
+                &mut approvals,
+                "gemini-4-carbon",
+                Some("medium")
+            )
+            .await,
             "gemini-4-carbon:medium"
         );
         // Switching to Orchestrator (no thought_level selector) even with a stale effort must not

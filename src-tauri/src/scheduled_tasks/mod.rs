@@ -810,7 +810,10 @@ fn summarize_runs_usage(runs: &[TaskRun]) -> TaskUsageSummary {
         } else if usage.cost_usd.is_some() {
             summary.known_runs += 1;
         }
-        if let Some(cost) = usage.cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0) {
+        if let Some(cost) = usage
+            .cost_usd
+            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+        {
             summary.priced_runs += 1;
             summary.cost_usd += cost;
         }
@@ -850,24 +853,21 @@ fn validate_input(input: &ScheduledTaskInput, now: i64) -> Result<ValidInput, St
             return Err(format!("漏跑宽限期不能超过 {MAX_GRACE_MINUTES} 分钟"));
         }
     }
-    let precheck = input
-        .precheck
-        .as_ref()
-        .and_then(|spec| {
-            let command = spec.command.trim().to_string();
-            if command.is_empty() {
-                None
-            } else {
-                Some(TaskPrecheck {
-                    command,
-                    timeout_seconds: if spec.timeout_seconds == 0 {
-                        DEFAULT_PRECHECK_TIMEOUT_SECS
-                    } else {
-                        spec.timeout_seconds.clamp(1, MAX_PRECHECK_TIMEOUT_SECS)
-                    },
-                })
-            }
-        });
+    let precheck = input.precheck.as_ref().and_then(|spec| {
+        let command = spec.command.trim().to_string();
+        if command.is_empty() {
+            None
+        } else {
+            Some(TaskPrecheck {
+                command,
+                timeout_seconds: if spec.timeout_seconds == 0 {
+                    DEFAULT_PRECHECK_TIMEOUT_SECS
+                } else {
+                    spec.timeout_seconds.clamp(1, MAX_PRECHECK_TIMEOUT_SECS)
+                },
+            })
+        }
+    });
     Ok(ValidInput {
         name,
         prompt,
@@ -1198,7 +1198,10 @@ enum ExecuteOutcome {
 
 enum PrecheckStep {
     Passed(PrecheckResult),
-    Skipped { result: PrecheckResult, reason: String },
+    Skipped {
+        result: PrecheckResult,
+        reason: String,
+    },
     Cancelled,
 }
 
@@ -1230,9 +1233,7 @@ fn resolve_precheck_cwd(app: &AppHandle, conversation_id: &str) -> PathBuf {
                 return path;
             }
         }
-        if let Ok(Some(project)) =
-            crate::chat::storage::resolve_conversation_project(app, &conv)
-        {
+        if let Ok(Some(project)) = crate::chat::storage::resolve_conversation_project(app, &conv) {
             if let Some(root) = project.root_path.as_deref() {
                 let path = PathBuf::from(root);
                 if path.is_dir() {
@@ -1306,7 +1307,10 @@ async fn run_precheck(
             if captured.exit_code == 0 {
                 PrecheckStep::Passed(result)
             } else {
-                let reason = format!("前置预检未通过（退出码 {}），本次已跳过", captured.exit_code);
+                let reason = format!(
+                    "前置预检未通过（退出码 {}），本次已跳过",
+                    captured.exit_code
+                );
                 PrecheckStep::Skipped { result, reason }
             }
         }
@@ -2087,7 +2091,10 @@ mod tests {
             .unwrap();
         assert!(svc.begin_send(&task, &running.id));
         svc.mark_running(&running.id, 1_021).unwrap();
-        match svc.prepare_cancel_run(&task.id, &running.id, 1_022).unwrap() {
+        match svc
+            .prepare_cancel_run(&task.id, &running.id, 1_022)
+            .unwrap()
+        {
             CancelRunAction::InterruptConversation(conv_id) => assert_eq!(conv_id, "conv_1"),
             CancelRunAction::Cancelled(_) => panic!("expected interrupt action"),
         }

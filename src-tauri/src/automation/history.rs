@@ -71,10 +71,7 @@ pub(crate) fn list(
 }
 
 /// Read-only peek at the newest run summary without creating an empty `runs/<id>` directory.
-pub(crate) fn latest_summary(
-    app: &AppHandle,
-    automation_id: &str,
-) -> Option<AutomationRunSummary> {
+pub(crate) fn latest_summary(app: &AppHandle, automation_id: &str) -> Option<AutomationRunSummary> {
     if validate_id(automation_id).is_err() {
         return None;
     }

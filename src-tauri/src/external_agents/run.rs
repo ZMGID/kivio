@@ -8849,10 +8849,16 @@ mod tests {
             pi(Some("opus"), Some("high"), Some("h1")),
             pi(Some("sonnet"), Some("low"), Some("h1"))
         );
-        assert!(!pi(Some("opus"), Some("high"), Some("h1"))
-            .accepts(&pi(Some("opus"), Some("high"), Some("h2"))));
-        assert!(pi(Some("opus"), Some("high"), Some("h1"))
-            .accepts(&pi(Some("opus"), Some("high"), None)));
+        assert!(!pi(Some("opus"), Some("high"), Some("h1")).accepts(&pi(
+            Some("opus"),
+            Some("high"),
+            Some("h2")
+        )));
+        assert!(pi(Some("opus"), Some("high"), Some("h1")).accepts(&pi(
+            Some("opus"),
+            Some("high"),
+            None
+        )));
     }
 
     /// 真正的启动 flag 任一变化都要触发重连（`accepts` 为 false）；全都没变则复用。

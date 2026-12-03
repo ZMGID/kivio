@@ -300,7 +300,10 @@ fn dispatch<R: Runtime>(
                     },
                     enabled: Some(enabled),
                     missed_run_grace_minutes: args.missed_run_grace_minutes,
-                    precheck: args.precheck.map(Into::into).or_else(|| task.precheck.clone()),
+                    precheck: args
+                        .precheck
+                        .map(Into::into)
+                        .or_else(|| task.precheck.clone()),
                 },
                 task.source,
                 now,

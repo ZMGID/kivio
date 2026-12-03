@@ -289,9 +289,14 @@ pub struct TaskRun {
 
 impl TaskRun {
     pub fn listed_at(&self) -> i64 {
-        let base = self.started_at.or(self.scheduled_at).unwrap_or(self.created_at);
+        let base = self
+            .started_at
+            .or(self.scheduled_at)
+            .unwrap_or(self.created_at);
         if self.occurrence_count > 1 {
-            self.last_occurrence_at.filter(|ts| *ts > base).unwrap_or(base)
+            self.last_occurrence_at
+                .filter(|ts| *ts > base)
+                .unwrap_or(base)
         } else {
             base
         }

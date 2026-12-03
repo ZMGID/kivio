@@ -379,11 +379,7 @@ fn schedule_auto_title_summary_inner(
             })
             .await;
         if let Some(user_id) = tracked_user_id.as_deref() {
-            finish_auto_title_attempt(
-                &conversation_id,
-                user_id,
-                AutoTitleAttemptState::Completed,
-            );
+            finish_auto_title_attempt(&conversation_id, user_id, AutoTitleAttemptState::Completed);
         }
         match updated {
             Ok(updated) => {
@@ -431,11 +427,10 @@ fn apply_auto_title(
     let answer_unchanged = if assistant_content.is_empty() {
         true
     } else {
-        let source_answer = source
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == "assistant" && message.content == assistant_content);
+        let source_answer =
+            source.messages.iter().rev().find(|message| {
+                message.role == "assistant" && message.content == assistant_content
+            });
         source_answer.is_some_and(|answer| {
             latest.messages.iter().any(|message| {
                 message.id == answer.id
@@ -1171,7 +1166,10 @@ mod tests {
         file_only.attachments = vec![file];
         assert!(!should_defer_initial_title(&file_only));
 
-        assert!(!should_defer_initial_title(&test_chat_message("user", "普通问题")));
+        assert!(!should_defer_initial_title(&test_chat_message(
+            "user",
+            "普通问题"
+        )));
     }
 
     #[test]
@@ -1202,7 +1200,8 @@ mod tests {
             "messages": [test_chat_message("user", "[图片 #1]我想就是调用mcp")]
         }))
         .unwrap();
-        let next = apply_external_live_title(&mut ext, "MCP 调用排查").expect("applies to external");
+        let next =
+            apply_external_live_title(&mut ext, "MCP 调用排查").expect("applies to external");
         assert_eq!(next, "MCP 调用排查");
         assert_eq!(ext.title, "MCP 调用排查");
 

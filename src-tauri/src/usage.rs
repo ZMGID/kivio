@@ -239,15 +239,24 @@ pub(crate) fn summarize_conversation_turn(
     }
     fn accumulate(acc: &mut Acc, row: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
         acc.matched = true;
-        if let Some(v) = row.get::<_, Option<i64>>(0)?.and_then(|n| u64::try_from(n).ok()) {
+        if let Some(v) = row
+            .get::<_, Option<i64>>(0)?
+            .and_then(|n| u64::try_from(n).ok())
+        {
             acc.has_input = true;
             acc.input_sum = acc.input_sum.saturating_add(v);
         }
-        if let Some(v) = row.get::<_, Option<i64>>(1)?.and_then(|n| u64::try_from(n).ok()) {
+        if let Some(v) = row
+            .get::<_, Option<i64>>(1)?
+            .and_then(|n| u64::try_from(n).ok())
+        {
             acc.has_output = true;
             acc.output_sum = acc.output_sum.saturating_add(v);
         }
-        if let Some(v) = row.get::<_, Option<i64>>(2)?.and_then(|n| u64::try_from(n).ok()) {
+        if let Some(v) = row
+            .get::<_, Option<i64>>(2)?
+            .and_then(|n| u64::try_from(n).ok())
+        {
             acc.has_total = true;
             acc.total_sum = acc.total_sum.saturating_add(v);
         }

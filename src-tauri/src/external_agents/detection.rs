@@ -1828,7 +1828,12 @@ mod tests {
         use crate::external_agents::registry::get_agent_def;
         let def = get_agent_def("antigravity").expect("antigravity def");
         let result = detect_agent_models(def, &std::env::temp_dir()).await;
-        assert_eq!(result.source, ModelSource::Probed, "probe error: {:?}", result.probe_error);
+        assert_eq!(
+            result.source,
+            ModelSource::Probed,
+            "probe error: {:?}",
+            result.probe_error
+        );
         for m in &result.models {
             let efforts: Vec<&str> = result
                 .reasoning_by_model

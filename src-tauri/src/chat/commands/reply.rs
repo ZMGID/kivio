@@ -867,14 +867,12 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             tool.source == "native"
                 && tool.name == crate::chat::orchestration::SUBMIT_OUTPUT_TOOL_NAME
         });
-        if let Some(orchestration_prompt) =
-            crate::chat::orchestration::builtin_runtime_instructions(
-                app,
-                &conversation.id,
-                has_delegate_task,
-                has_submit_output,
-            )
-        {
+        if let Some(orchestration_prompt) = crate::chat::orchestration::builtin_runtime_instructions(
+            app,
+            &conversation.id,
+            has_delegate_task,
+            has_submit_output,
+        ) {
             conversation_context.push_str(&format!("\n\n{orchestration_prompt}"));
         }
         if !settings.chat.default_language.trim().is_empty() {

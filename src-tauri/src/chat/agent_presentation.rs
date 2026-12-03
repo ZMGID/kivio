@@ -231,17 +231,20 @@ pub(crate) fn project_tool(call: &AgentToolCall, run_id: Option<&str>) -> ToolCa
         } else if on_demand_tool.is_some() {
             record.arguments = serde_json::from_str::<Value>(&call.arguments)
                 .ok()
-                .and_then(|value| value.get("content").and_then(Value::as_str).map(str::to_owned))
-                .filter(|content| serde_json::from_str::<Value>(content).is_ok_and(|v| v.is_object()))
+                .and_then(|value| {
+                    value
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .filter(|content| {
+                    serde_json::from_str::<Value>(content).is_ok_and(|v| v.is_object())
+                })
                 .unwrap_or_else(|| tool_draft_arguments(draft_tool, phase, chars));
         }
         record.result_preview =
             (phase != "error").then(|| tool_draft_preview(draft_tool, phase, chars));
-        record.structured_content = Some(tool_draft_structured_content(
-            draft_tool,
-            phase,
-            chars,
-        ));
+        record.structured_content = Some(tool_draft_structured_content(draft_tool, phase, chars));
     }
     record
 }
@@ -566,10 +569,7 @@ mod tests {
         call.draft.as_mut().unwrap().complete = true;
         let ready = project_tool(&call, Some("run"));
         assert_eq!(ready.name, "delegate_task");
-        assert_eq!(
-            ready.arguments,
-            r#"{"agent":"codex","task":"Check CI"}"#
-        );
+        assert_eq!(ready.arguments, r#"{"agent":"codex","task":"Check CI"}"#);
     }
 
     #[test]

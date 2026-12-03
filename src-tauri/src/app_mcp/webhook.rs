@@ -566,7 +566,13 @@ fn neutralize_untrusted_text(text: &str) -> String {
     while i < chars.len() {
         let ch = chars[i];
         let at_word_start = i == 0 || chars[i - 1].is_whitespace();
-        if ch == '@' || (ch == '/' && at_word_start && chars.get(i + 1).is_some_and(|c| !c.is_whitespace() && *c != '/')) {
+        if ch == '@'
+            || (ch == '/'
+                && at_word_start
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|c| !c.is_whitespace() && *c != '/'))
+        {
             out.push(ch);
             out.push('\u{2060}');
             i += 1;
@@ -736,7 +742,10 @@ mod template_tests {
 
     #[test]
     fn prompt_without_placeholders_returns_none() {
-        assert_eq!(render_webhook_prompt("Respond with OK", &sample_ctx(), "deadbeef1234"), None);
+        assert_eq!(
+            render_webhook_prompt("Respond with OK", &sample_ctx(), "deadbeef1234"),
+            None
+        );
     }
 
     #[test]
@@ -747,7 +756,8 @@ mod template_tests {
             "deadbeef1234",
         )
         .unwrap();
-        assert!(rendered.contains("<webhook-data-deadbeef1234>pull_request</webhook-data-deadbeef1234>"));
+        assert!(rendered
+            .contains("<webhook-data-deadbeef1234>pull_request</webhook-data-deadbeef1234>"));
         assert!(rendered.contains("/\u{2060}clear"));
         assert!(rendered.contains("@\u{2060}all"));
         assert!(rendered.contains("webhook\u{2060}-data"));
