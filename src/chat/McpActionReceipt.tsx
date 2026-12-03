@@ -1,16 +1,18 @@
-import { useContext } from 'react'
-import { ArrowUpRight, Clock, GitFork, MessageSquarePlus } from 'lucide-react'
+import { useContext, useState } from 'react'
+import { ArrowUpRight, Clock, GitFork, MessageSquarePlus, Play } from 'lucide-react'
+import { api } from '../api/tauri'
+import { notifyError } from '../components/appNoticeStore'
 import { Button } from '../components/Button'
 import { useLang, useT } from '../components/i18n'
-import { hashPath, isChatPopoutRoute, setHash } from './chatRoutes'
+import { hashPath, isChatPopoutRoute, scheduleHash, setHash } from './chatRoutes'
 import { OpenDelegatedConversation } from './delegation'
 import type { McpActionReceiptData } from './mcpActionReceipts'
 import './AgentHub.css'
 
-export function ScheduledTasksLink() {
+export function ScheduledTasksLink({ taskId }: { taskId?: string } = {}) {
   const zh = useLang() === 'zh'
   if (isChatPopoutRoute(hashPath())) return null
-  return <Button size="sm" variant="ghost" onClick={() => setHash('#chat/schedules')}>
+  return <Button size="sm" variant="ghost" onClick={() => setHash(taskId ? scheduleHash(taskId) : '#chat/schedules')}>
     <ArrowUpRight size={14} aria-hidden />{zh ? '查看定时任务' : 'View scheduled tasks'}
   </Button>
 }
@@ -19,16 +21,33 @@ export function McpActionReceipt({ receipt }: { receipt: Exclude<McpActionReceip
   const zh = useLang() === 'zh'
   const t = useT()
   const openConversation = useContext(OpenDelegatedConversation)
+  const [running, setRunning] = useState(false)
   if (receipt.resource === 'schedule') {
     const action = receipt.action === 'create' ? (zh ? '已创建定时任务' : 'Scheduled task created')
       : receipt.action === 'update' ? (zh ? '已更新定时任务' : 'Scheduled task updated')
         : (zh ? '已请求运行定时任务' : 'Scheduled task run requested')
+    const canQuickRun = Boolean(receipt.taskId && receipt.action !== 'run_now' && !isChatPopoutRoute(hashPath()))
     return <div className="not-prose kv-agent-event flex-wrap">
       <Clock size={14} className="shrink-0" aria-hidden />
       {receipt.title && <span className="min-w-0 truncate text-sm text-[var(--text)]" title={receipt.title}>{receipt.title}</span>}
       <span className="text-xs text-[var(--text-muted)]">{action}</span>
       {receipt.nextRunAt && <span className="text-xs text-[var(--text-muted)]">{t.chatSchedulesNextRun} {receipt.nextRunAt}</span>}
-      <ScheduledTasksLink />
+      {canQuickRun && receipt.taskId && (
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={running}
+          onClick={() => {
+            setRunning(true)
+            void api.scheduledTaskRunNow(receipt.taskId!)
+              .catch(err => notifyError(err instanceof Error ? err.message : String(err)))
+              .finally(() => setRunning(false))
+          }}
+        >
+          <Play size={13} aria-hidden />{t.chatSchedulesRunNow}
+        </Button>
+      )}
+      <ScheduledTasksLink taskId={receipt.taskId} />
     </div>
   }
   return <div className="not-prose kv-agent-events">

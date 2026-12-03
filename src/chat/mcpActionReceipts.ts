@@ -22,7 +22,7 @@ export type ScheduleCall = {
 
 export type McpActionReceiptData =
   | { resource: 'conversation'; rows: ConversationReceiptRow[] }
-  | { resource: 'schedule'; action: 'create' | 'update' | 'run_now'; title?: string; nextRunAt?: string }
+  | { resource: 'schedule'; action: 'create' | 'update' | 'run_now'; taskId?: string; title?: string; nextRunAt?: string }
   | ScheduleCall
 
 const scheduleLabels = {
@@ -79,12 +79,14 @@ export function mcpActionReceipt(tool: ToolCallRecord): McpActionReceiptData | n
     for (const confirmed of ['create', 'update'] as const) {
       if (action !== confirmed && action !== 'manage') continue
       const task = record(confirmed === 'create' ? result.created : result.updated)
-      if (nonempty(task.id)) {
-        return { resource: 'schedule', action: confirmed, title: nonempty(task.name) ?? nonempty(args.name), nextRunAt: nonempty(task.nextRunAt) }
+      const taskId = nonempty(task.id)
+      if (taskId) {
+        return { resource: 'schedule', action: confirmed, taskId, title: nonempty(task.name) ?? nonempty(args.name), nextRunAt: nonempty(task.nextRunAt) }
       }
     }
-    if ((action === 'run_now' || action === 'manage') && nonempty(record(result.run).taskId)) {
-      return { resource: 'schedule', action: 'run_now' }
+    const runTaskId = nonempty(record(result.run).taskId)
+    if ((action === 'run_now' || action === 'manage') && runTaskId) {
+      return { resource: 'schedule', action: 'run_now', taskId: runTaskId }
     }
     return activity
   }

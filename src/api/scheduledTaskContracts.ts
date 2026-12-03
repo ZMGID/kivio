@@ -15,6 +15,47 @@ export type ScheduledTaskTarget =
   | { kind: 'newConversation'; agentRuntime?: AgentRuntimeConfig | null; providerId?: string | null; model?: string | null; projectId?: string | null; thinkingLevel?: 'off' | 'low' | 'medium' | 'high' | null }
   | { kind: 'conversation'; conversationId: string }
 
+export interface ScheduledTaskPrecheck {
+  command: string
+  timeoutSeconds: number
+}
+
+export interface ScheduledTaskUsageSummary {
+  totalTokens: number
+  costUsd: number
+  knownRuns: number
+  pricedRuns: number
+}
+
+export type ScheduledTaskRunStatus =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'skipped'
+  | 'interrupted'
+
+export type ScheduledTaskSkipKind = 'missed' | 'precheck' | 'duplicateQueued' | 'cancelled'
+
+export interface ScheduledTaskPrecheckResult {
+  command: string
+  exitCode: number | null
+  timedOut: boolean
+  durationMs: number
+  stdout: string
+  stderr: string
+  stdoutTruncated: boolean
+  stderrTruncated: boolean
+  error: string | null
+}
+
+export interface ScheduledTaskRunUsage {
+  inputTokens: number | null
+  outputTokens: number | null
+  totalTokens: number | null
+  costUsd: number | null
+}
+
 export interface ScheduledTask {
   id: string
   name: string
@@ -25,8 +66,12 @@ export interface ScheduledTask {
   status: 'active' | 'completed'
   nextRunAt: number | null
   lastRunAt: number | null
+  lastRunStatus?: ScheduledTaskRunStatus | null
   runCount: number
   lastError: string | null
+  missedRunGraceMinutes?: number
+  precheck?: ScheduledTaskPrecheck | null
+  usageSummary?: ScheduledTaskUsageSummary
   source: 'user' | 'chat'
   createdAt: number
   updatedAt: number
@@ -41,6 +86,8 @@ export interface ScheduledTaskInput {
   schedule: ScheduleRule
   target: ScheduledTaskTarget
   enabled?: boolean
+  missedRunGraceMinutes?: number | null
+  precheck?: ScheduledTaskPrecheck | null
 }
 
 export interface ScheduledTaskRun {
@@ -48,12 +95,46 @@ export interface ScheduledTaskRun {
   taskId: string
   trigger: 'schedule' | 'manual' | 'webhook'
   scheduledAt: number | null
-  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'interrupted'
+  status: ScheduledTaskRunStatus
+  skipKind?: ScheduledTaskSkipKind | null
   conversationId: string | null
+  userMessageId?: string | null
+  assistantMessageId?: string | null
+  outputSnapshot?: string | null
+  outputTruncated?: boolean
+  precheckResult?: ScheduledTaskPrecheckResult | null
+  usage?: ScheduledTaskRunUsage | null
+  occurrenceCount?: number
+  lastOccurrenceAt?: number | null
   error: string | null
   createdAt: number
   startedAt: number | null
   finishedAt: number | null
+}
+
+export interface ScheduledTaskDashboardRun extends ScheduledTaskRun {
+  taskName: string
+  taskEnabled: boolean
+}
+
+export interface ScheduledTasksRunsDashboardCounts {
+  successful24h: number
+  failed24h: number
+  skipped24h: number
+  successful7d: number
+  failed7d: number
+  skipped7d: number
+}
+
+export interface ScheduledTasksRunsDashboard {
+  counts: ScheduledTasksRunsDashboardCounts
+  runs: ScheduledTaskDashboardRun[]
+}
+
+export interface ScheduledTaskWebhookStatus {
+  active: boolean
+  url: string | null
+  method: 'POST'
 }
 
 export interface ScheduledTasksChangedEvent {

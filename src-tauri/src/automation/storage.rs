@@ -96,7 +96,14 @@ pub(crate) fn list_full(app: &AppHandle) -> Result<Vec<Automation>, String> {
 pub(crate) fn list(app: &AppHandle) -> Result<Vec<AutomationMeta>, String> {
     let mut metas: Vec<AutomationMeta> = list_full(app)?
         .into_iter()
-        .map(|automation| automation.meta())
+        .map(|automation| {
+            let mut meta = automation.meta();
+            if let Some(latest) = super::history::latest_summary(app, &automation.id) {
+                meta.last_run_status = Some(latest.status);
+                meta.last_run_at = Some(latest.started_at);
+            }
+            meta
+        })
         .collect();
     metas.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     Ok(metas)

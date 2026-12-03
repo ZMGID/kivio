@@ -5,11 +5,9 @@ import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getVersion } from '@tauri-apps/api/app'
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window'
-import {
-  subscribeChatProtocol,
-  subscribeChatProtocolIssues,
-  type ChatProtocolDelivery,
-  type ChatProtocolIssue,
+import type {
+  ChatProtocolDelivery,
+  ChatProtocolIssue,
 } from './chatProtocol'
 import type {
   ChatProtocolEvent,
@@ -19,7 +17,16 @@ import type {
   ChatSegmentPayload as GeneratedChatSegmentPayload,
 } from '../generated/chatProtocol'
 import type { Automation, AutomationChangedEvent, AutomationMeta, AutomationRun, AutomationRunEvent, AutomationRunStarted, AutomationRunSummary, NodeOutput, ValidationIssue } from './automationContracts'
-import type { ScheduleRule, ScheduledTask, ScheduledTaskInput, ScheduledTaskRun, ScheduledTasksChangedEvent, ScheduledTasksSnapshot } from './scheduledTaskContracts'
+import type {
+  ScheduleRule,
+  ScheduledTask,
+  ScheduledTaskInput,
+  ScheduledTaskRun,
+  ScheduledTaskWebhookStatus,
+  ScheduledTasksChangedEvent,
+  ScheduledTasksRunsDashboard,
+  ScheduledTasksSnapshot,
+} from './scheduledTaskContracts'
 import type { GoalState } from './goalContracts'
 import { normalizeGitDiffStat, normalizeGitRepoState, type GitSnapshot } from './dockContracts'
 import type { ThemeDefinition } from '../theme/types'
@@ -1880,6 +1887,7 @@ async function on<T>(event: string, handler: (payload: T) => void): Promise<Unli
 async function onChatProtocol(
   handler: (payload: ChatProtocolEvent, delivery: ChatProtocolDelivery) => void,
 ): Promise<Unlisten> {
+  const { subscribeChatProtocol } = await import('./chatProtocol')
   return subscribeChatProtocol(handler)
 }
 
@@ -2138,6 +2146,16 @@ export const api = {
   scheduledTaskRunNow: (id: string) => invoke<ScheduledTaskRun>('scheduled_task_run_now', { id }),
   scheduledTaskRuns: (id: string) => invoke<ScheduledTaskRun[]>('scheduled_task_runs', { id }),
   scheduledTaskRunDelete: (taskId: string, runId: string) => invoke<void>('scheduled_task_run_delete', { taskId, runId }),
+  scheduledTaskCancelRun: (taskId: string, runId: string) =>
+    invoke<ScheduledTaskRun | null>('scheduled_task_cancel_run', { taskId, runId }),
+  scheduledTasksRunsDashboard: (limit?: number) =>
+    invoke<ScheduledTasksRunsDashboard>('scheduled_tasks_runs_dashboard', { limit }),
+  scheduledTaskWebhookStatus: (id: string) =>
+    invoke<ScheduledTaskWebhookStatus>('scheduled_task_webhook_status', { id }),
+  scheduledTaskWebhookIssue: (id: string) =>
+    invoke<ScheduledTaskWebhookStatus>('scheduled_task_webhook_issue', { id }),
+  scheduledTaskWebhookRevoke: (id: string) =>
+    invoke<boolean>('scheduled_task_webhook_revoke', { id }),
   scheduledTaskPreview: (schedule: ScheduleRule) => invoke<number[]>('scheduled_task_preview', { schedule }),
   onScheduledTasksChanged: (handler: (payload: ScheduledTasksChangedEvent) => void) =>
     on<ScheduledTasksChangedEvent>('scheduled-tasks-changed', handler),
@@ -2454,9 +2472,11 @@ export const api = {
     listener: (notice: { issue: ChatProtocolIssue; conversationId?: string }) => void,
   ) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
-    return Promise.resolve(subscribeChatProtocolIssues((issue, conversationId) => {
-      listener({ issue, conversationId })
-    }))
+    return import('./chatProtocol').then(({ subscribeChatProtocolIssues }) =>
+      subscribeChatProtocolIssues((issue, conversationId) => {
+        listener({ issue, conversationId })
+      }),
+    )
   },
   onChatConversationsChanged: (listener: (payload: null) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
@@ -2628,6 +2648,18 @@ export const api = {
         listener(parseLensReplaceStreamPayload(payload))
       } catch (error) {
         console.error('Invalid lens-replace-stream payload', error)
+        const raw = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null
+        const imageId = typeof raw?.imageId === 'string' ? raw.imageId : ''
+        if (imageId) {
+          listener({
+            version: 2,
+            imageId,
+            phase: 'error',
+            groups: [],
+            slots: [],
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
       }
     }),
   onLensCloseRequest: (listener: () => void) =>

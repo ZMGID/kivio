@@ -158,6 +158,10 @@ pub struct AutomationMeta {
     pub enabled: bool,
     pub trigger_type: Option<String>,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +307,8 @@ impl Automation {
             enabled: self.enabled,
             trigger_type,
             updated_at: self.updated_at.clone(),
+            last_run_status: None,
+            last_run_at: None,
         }
     }
 }

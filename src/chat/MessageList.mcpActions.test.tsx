@@ -63,14 +63,15 @@ describe('Kivio action receipts in conversation history', () => {
     expect(open.mock.calls).toEqual([['review'], ['docs']])
   })
 
-  it('routes a schedule creation receipt to the existing scheduled tasks center', () => {
+  it('routes a schedule creation receipt to the scheduled task detail page', () => {
     window.history.replaceState(null, '', '#chat/parent')
     renderHistory([tool('schedule', { action: 'create' },
       { created: { id: 'scheduled-id', name: 'Weekly check', nextRunAt: '2026-12-01 09:00' } })])
     expect(screen.getByText('Weekly check')).toBeVisible()
     expect(screen.getByText('Next run 2026-12-01 09:00')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Run now' })).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'View scheduled tasks' }))
-    expect(window.location.hash).toBe('#chat/schedules')
+    expect(window.location.hash).toBe('#chat/schedules/scheduled-id')
   })
 
   it('shows the native schedule receipt on reopening a conversation', () => {

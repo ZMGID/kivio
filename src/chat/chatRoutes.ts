@@ -52,6 +52,19 @@ export function getRouteAutomationId(): string | null {
   return decodeChatRouteId('chat/automations/', path)
 }
 
+/** `#chat/schedules` 子路径解析：列表页 / 全局运行看板 / 某条任务详情。 */
+export type ScheduleRoute =
+  | { view: 'list' }
+  | { view: 'runs' }
+  | { view: 'detail'; taskId: string }
+
+export function getScheduleRoute(path = hashPath()): ScheduleRoute {
+  if (path === 'chat/schedules/runs') return { view: 'runs' }
+  const id = decodeChatRouteId('chat/schedules/', path)
+  if (id) return { view: 'detail', taskId: id }
+  return { view: 'list' }
+}
+
 export function isChatMcpCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'mcp'
 }
@@ -119,4 +132,12 @@ export function conversationHash(conversationId: string | null): string {
 
 export function automationHash(automationId: string): string {
   return `#${encodeChatRouteId('chat/automations/', automationId)}`
+}
+
+export function scheduleHash(taskId: string): string {
+  return `#${encodeChatRouteId('chat/schedules/', taskId)}`
+}
+
+export function scheduleRunsHash(): string {
+  return '#chat/schedules/runs'
 }

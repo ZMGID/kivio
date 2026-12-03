@@ -289,29 +289,37 @@ function EditorInner({
   const checksRef = useRef<HTMLDivElement>(null)
   const checksPopoverRef = useRef<HTMLDivElement>(null)
   const { running, setRunning, runError, setRunError, nodeStatus, nodeOutput, runs, liveStartedAt, runData } = useAutomationRunState(automation.id)
-  const localIssues = useMemo(() => workflowIssues(automation, english), [automation, english])
+  const latestAutomationRef = useRef(automation)
+  latestAutomationRef.current = automation
+  const localIssues = useMemo(
+    () => workflowIssues(latestAutomationRef.current, english),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [automation.id, automation.nodes, automation.edges, english],
+  )
   const [serverValidation, setServerValidation] = useState<{
     automationId: string
     issues: ValidationIssue[]
   }>({ automationId: automation.id, issues: [] })
 
+  // 仅在节点或连线变更时触发后端校验，避免平移/缩放画布 viewport 反复发 IPC。
   useEffect(() => {
     let disposed = false
     if (!isTauriRuntime()) return
+    const snapshot = latestAutomationRef.current
     const timer = window.setTimeout(() => {
-      void automationApi.validate(automation).then((found) => {
+      void automationApi.validate(snapshot).then((found) => {
         if (!disposed) {
           setServerValidation({
-            automationId: automation.id,
+            automationId: snapshot.id,
             issues: found
-              .filter((issue) => !automation.nodes.find((node) => node.id === issue.nodeId)?.data.disabled)
+              .filter((issue) => !snapshot.nodes.find((node) => node.id === issue.nodeId)?.data.disabled)
               .map((issue) => localizeValidationIssue(issue, english)),
           })
         }
       }).catch(() => {})
     }, 300)
     return () => { disposed = true; window.clearTimeout(timer) }
-  }, [automation, english])
+  }, [automation.id, automation.nodes, automation.edges, english])
 
   const issues = useMemo(() => {
     const serverIssues = serverValidation.automationId === automation.id

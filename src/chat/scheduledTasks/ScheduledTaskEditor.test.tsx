@@ -296,4 +296,38 @@ describe('ScheduledTaskEditor', () => {
       target: { kind: 'conversation', conversationId: 'picked' },
     })))
   })
+
+  it('applies a template from the header and saves custom grace window and precheck', async () => {
+    render(<ScheduledTaskEditor task={null} onClose={() => undefined} onSaved={() => undefined} />)
+    expect(screen.getByRole('button', { name: '漏跑宽限期' })).toHaveTextContent('30 分钟')
+    fireEvent.click(screen.getByRole('button', { name: '套用模板' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: /有改动时自动代码审查/ }))
+    expect(screen.getByRole('textbox', { name: '名称' })).toHaveValue('有改动时自动代码审查')
+    expect(screen.getByLabelText('前置预检命令（可选）')).toHaveValue('test -n "$(git status --porcelain)"')
+    fireEvent.click(screen.getByRole('button', { name: '漏跑宽限期' }))
+    fireEvent.click(await screen.findByRole('option', { name: '1 小时' }))
+    await ready()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(api.scheduledTaskSave).toHaveBeenCalledWith(expect.objectContaining({
+      missedRunGraceMinutes: 60,
+      precheck: { command: 'test -n "$(git status --porcelain)"', timeoutSeconds: 30 },
+    })))
+  })
+
+  it('supports webhook schedule selection and allows creating a replacement conversation when bound conversation was deleted', async () => {
+    vi.mocked(chatApi.getConversationSummaries).mockResolvedValueOnce([])
+    render(<ScheduledTaskEditor task={task} onClose={() => undefined} onSaved={() => undefined} />)
+    await screen.findByText('对话已删除')
+    expect(screen.getByRole('button', { name: '漏跑宽限期' })).toHaveTextContent('5 分钟')
+    fireEvent.click(screen.getByRole('button', { name: 'Webhook' }))
+    expect(screen.queryByLabelText('前置预检命令（可选）')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /新建对话 保存时/ }))
+    await ready()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(api.scheduledTaskSave).toHaveBeenCalledWith(expect.objectContaining({
+      schedule: { kind: 'webhook' },
+      precheck: null,
+      target: { kind: 'newConversation' },
+    })))
+  })
 })

@@ -120,7 +120,12 @@ pub(crate) async fn chat_send_message(
 }
 
 pub(crate) enum QueuedSendOutcome {
-    Sent { user_message_id: String },
+    Sent {
+        user_message_id: String,
+        assistant_message_id: Option<String>,
+        reply_text: String,
+        usage: Option<crate::chat::model::ModelUsage>,
+    },
     Cancelled,
     Interrupted,
 }
@@ -202,7 +207,12 @@ pub(crate) async fn send_user_message_when_idle(
     )
     .await?;
     match queued_turn_reply(&reply, &user_message_id)? {
-        QueuedReply::Completed(_) => Ok(QueuedSendOutcome::Sent { user_message_id }),
+        QueuedReply::Completed(completed) => Ok(QueuedSendOutcome::Sent {
+            user_message_id,
+            assistant_message_id: completed.message_id.map(str::to_owned),
+            reply_text: completed.text.to_owned(),
+            usage: completed.usage,
+        }),
         QueuedReply::Interrupted => Ok(QueuedSendOutcome::Interrupted),
     }
 }
@@ -332,15 +342,36 @@ pub(crate) fn automation_turn_outcome(
     user_id: &str,
 ) -> Result<AutomationTurnOutcome, String> {
     match queued_turn_reply(outcome, user_id)? {
-        QueuedReply::Completed("") => Err("The queued turn has no completed text reply".into()),
-        QueuedReply::Completed(text) => Ok(AutomationTurnOutcome::Completed(text.to_owned())),
+        QueuedReply::Completed(completed) if completed.text.is_empty() => {
+            Err("The queued turn has no completed text reply".into())
+        }
+        QueuedReply::Completed(completed) => {
+            Ok(AutomationTurnOutcome::Completed(completed.text.to_owned()))
+        }
         QueuedReply::Interrupted => Ok(AutomationTurnOutcome::Interrupted),
     }
 }
 
+struct QueuedCompletedMessage<'a> {
+    message_id: Option<&'a str>,
+    text: &'a str,
+    usage: Option<crate::chat::model::ModelUsage>,
+}
+
 enum QueuedReply<'a> {
-    Completed(&'a str),
+    Completed(QueuedCompletedMessage<'a>),
     Interrupted,
+}
+
+fn completed_message<'a>(
+    message: &'a serde_json::Value,
+    text: &'a str,
+) -> QueuedCompletedMessage<'a> {
+    QueuedCompletedMessage {
+        message_id: message["id"].as_str(),
+        text,
+        usage: serde_json::from_value(message["usage"].clone()).ok(),
+    }
 }
 
 fn queued_turn_reply<'a>(
@@ -365,9 +396,9 @@ fn queued_turn_reply<'a>(
     if interrupted(user) {
         return Ok(QueuedReply::Interrupted);
     }
-    let mut first = None;
+    let mut first: Option<QueuedCompletedMessage<'a>> = None;
     let mut was_interrupted = false;
-    let mut completed_without_text = false;
+    let mut completed_without_text: Option<&'a serde_json::Value> = None;
     for message in messages[user_index + 1..]
         .iter()
         .take_while(|message| message["role"] != "user")
@@ -392,21 +423,23 @@ fn queued_turn_reply<'a>(
             .as_str()
             .filter(|text| !text.trim().is_empty())
         else {
-            completed_without_text = true;
+            completed_without_text.get_or_insert(message);
             continue;
         };
         if message["group_id"]
             .as_str()
             .is_some_and(|group| conversation["group_selections"][group] == message["id"])
         {
-            return Ok(QueuedReply::Completed(text));
+            return Ok(QueuedReply::Completed(completed_message(message, text)));
         }
-        first.get_or_insert(text);
+        if first.is_none() {
+            first = Some(completed_message(message, text));
+        }
     }
-    if let Some(text) = first {
-        Ok(QueuedReply::Completed(text))
-    } else if completed_without_text {
-        Ok(QueuedReply::Completed(""))
+    if let Some(completed) = first {
+        Ok(QueuedReply::Completed(completed))
+    } else if let Some(message) = completed_without_text {
+        Ok(QueuedReply::Completed(completed_message(message, "")))
     } else if was_interrupted {
         Ok(QueuedReply::Interrupted)
     } else {

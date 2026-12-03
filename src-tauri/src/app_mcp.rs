@@ -799,6 +799,48 @@ impl KivioServer {
         self.running().await?.issue(backend)
     }
 
+    pub(crate) fn schedule_webhook_status(
+        &self,
+        app: &AppHandle,
+        task_id: &str,
+    ) -> Result<crate::scheduled_tasks::types::WebhookStatusInfo, String> {
+        let Some(server) = self.server.get() else {
+            // Still validate that the task exists.
+            let _ = crate::scheduled_tasks::service(app).get(task_id)?;
+            return Ok(crate::scheduled_tasks::types::WebhookStatusInfo {
+                active: false,
+                url: None,
+                method: "POST",
+            });
+        };
+        server.owner.state.webhooks.status_for_user(app, task_id)
+    }
+
+    pub(crate) async fn schedule_webhook_issue(
+        &self,
+        app: &AppHandle,
+        task_id: &str,
+    ) -> Result<crate::scheduled_tasks::types::WebhookStatusInfo, String> {
+        let server = self.running().await?;
+        server
+            .owner
+            .state
+            .webhooks
+            .issue_for_user(&server.owner.state.origin, app, task_id)
+    }
+
+    pub(crate) fn schedule_webhook_revoke(
+        &self,
+        app: &AppHandle,
+        task_id: &str,
+    ) -> Result<bool, String> {
+        let _ = crate::scheduled_tasks::service(app).get(task_id)?;
+        let Some(server) = self.server.get() else {
+            return Ok(false);
+        };
+        Ok(server.owner.state.webhooks.revoke_for_user(task_id))
+    }
+
     pub(crate) fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
         self.developer_worker

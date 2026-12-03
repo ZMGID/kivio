@@ -61,6 +61,24 @@
       "restorable": true
     },
     {
+      "name": "scheduled task detail",
+      "raw": "#chat/schedules/sched_1",
+      "path": "chat/schedules/sched_1",
+      "kind": "schedules",
+      "decodedConversationId": null,
+      "rememberable": true,
+      "restorable": true
+    },
+    {
+      "name": "scheduled tasks runs dashboard",
+      "raw": "#chat/schedules/runs",
+      "path": "chat/schedules/runs",
+      "kind": "schedules",
+      "decodedConversationId": null,
+      "rememberable": true,
+      "restorable": true
+    },
+    {
       "name": "removed works library",
       "raw": "#chat/artifacts",
       "path": "chat/artifacts",

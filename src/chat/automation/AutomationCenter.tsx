@@ -1,14 +1,19 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { api, isTauriRuntime } from '../../api/tauri'
 import { useT } from '../../components/i18n'
 import { automationHash, getRouteAutomationId, setHash } from '../chatRoutes'
 import { automationApi } from './api'
-import { AutomationEditor, type AutomationEditorSaveStatus } from './AutomationEditor'
+import type { AutomationEditorSaveStatus } from './AutomationEditor'
+
+const AutomationEditor = lazy(() =>
+  import('./AutomationEditor').then((module) => ({ default: module.AutomationEditor })),
+)
 import { AutomationList } from './AutomationList'
 import { createBlankAutomation } from './graph'
 import type { Automation, AutomationMeta } from '../../api/automationContracts'
 import { confirmDialog } from '../../components/dialogQueue'
+import { notifyError } from '../../components/appNoticeStore'
 import { useWindowStore } from '../../utils/windowStore'
 import {
   automationDraftStore,
@@ -63,6 +68,7 @@ export function AutomationCenter({ items, loading, listError, onReload, onCreate
   const t = useT()
   const [draftState] = useWindowStore(automationDraftStore)
   const [localError, setLocalError] = useState('')
+  const [runningId, setRunningId] = useState<string | null>(null)
   const [canvasEpoch, setCanvasEpoch] = useState(0)
   const [remoteHint, setRemoteHint] = useState('')
   const savedEpochSeen = useRef(draftState.savedEpoch)
@@ -275,15 +281,17 @@ export function AutomationCenter({ items, loading, listError, onReload, onCreate
     }
     return (
       <div className="flex h-full min-h-0 flex-1 flex-col">
-        <AutomationEditor
-          key={`${editing.id}:${canvasEpoch}`}
-          automation={editing}
-          onChange={persist}
-          onBack={backToList}
-          onFlushSave={flushAutomationDraft}
-          saveStatus={saveStatus}
-          titlebarHost={titlebarHost}
-        />
+        <Suspense fallback={null}>
+          <AutomationEditor
+            key={`${editing.id}:${canvasEpoch}`}
+            automation={editing}
+            onChange={persist}
+            onBack={backToList}
+            onFlushSave={flushAutomationDraft}
+            saveStatus={saveStatus}
+            titlebarHost={titlebarHost}
+          />
+        </Suspense>
       </div>
     )
   }
@@ -293,10 +301,22 @@ export function AutomationCenter({ items, loading, listError, onReload, onCreate
       items={items}
       loading={loading}
       error={localError || listError}
+      runningId={runningId}
       onCreate={() => void create()}
       onCreateTemplate={(draft) => void createWithAutomation(draft)}
       onCreateByChat={onCreateByChat}
       onOpen={(id) => void openId(id)}
+      onRunNow={(id) => {
+        setRunningId(id)
+        void automationApi.run(id)
+          .then(() => loadList())
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err)
+            setLocalError(msg)
+            notifyError(msg)
+          })
+          .finally(() => setRunningId((prev) => (prev === id ? null : prev)))
+      }}
       onToggle={(id, enabled) => {
         void automationApi.setEnabled(id, enabled).then(loadList).catch((err) => {
           setLocalError(err instanceof Error ? err.message : String(err))

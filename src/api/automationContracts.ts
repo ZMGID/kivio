@@ -168,6 +168,8 @@ export interface AutomationMeta {
   enabled: boolean
   triggerType: string | null
   updatedAt: string
+  lastRunStatus?: string | null
+  lastRunAt?: string | null
 }
 
 export type AutomationRunOrigin = 'manual' | 'schedule' | 'hotkey' | 'agent'

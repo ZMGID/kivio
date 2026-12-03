@@ -1337,6 +1337,8 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
                             conversation_id: OWNER.into(),
                         },
                         enabled: Some(true),
+                        missed_run_grace_minutes: None,
+                        precheck: None,
                     },
                     task.source,
                     now,
