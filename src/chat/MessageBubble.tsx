@@ -31,7 +31,7 @@ import { artifactId, artifactPresentationFromToolCall, htmlRenderReferenceFromTo
 import { referencedArtifactIds } from './artifactReferences'
 import { hasAgentPlanText } from './agentPlan'
 import { artifactDataUrl, isImageArtifact } from './artifacts'
-import { loadArtifactDataUrl } from './attachmentPreview'
+import { loadAttachmentDataUrl } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
 import { ChatInlineImage, CHAT_IMAGE_TILE_MAX_PX } from './ChatInlineImage'
 import { ReasoningBlock } from './ReasoningBlock'
@@ -170,11 +170,30 @@ function artifactIsReferenced(
   const basename = name.split('/').filter(Boolean).pop() ?? name
   for (const source of sources) {
     const normalizedSource = artifactDisplayKey(source)
-    if (normalizedSource === name || normalizedSource === basename) {
+    if (normalizedSource === name || normalizedSource === basename
+      || (artifact.path && normalizedSource === artifactDisplayKey(artifact.path))) {
       return true
     }
   }
   return false
+}
+
+// Codex and Cursor return the saved image path as the successful tool result.
+// Derive the gallery from that persisted result so older replies work on reopen.
+function cliGeneratedImages(toolCalls: ToolCallRecord[], stored: ChatToolArtifact[]): ChatToolArtifact[] {
+  const seen = new Set(stored.map(artifact => artifact.path))
+  const images: ChatToolArtifact[] = []
+  for (const tool of toolCalls) {
+    if (tool.source !== 'external_cli' || toolRecordRawName(tool) !== 'image_generation'
+      || normalizeToolCallStatus(tool.status) !== 'completed' || tool.sensitive) continue
+    const path = (tool.result_preview ?? tool.resultPreview)?.trim()
+    if (!path || !/^(?:[A-Za-z]:[\\/]|\/(?!\/))/.test(path) || /[\r\n\0]/.test(path) || seen.has(path)) continue
+    const image = { path, name: path.replace(/^.*[\\/]/, '') }
+    if (!isImageArtifact(image)) continue
+    images.push(image)
+    seen.add(path)
+  }
+  return images
 }
 
 /** MCP 默认名 mcp-image-*.png 是技术附件 id，不适合当用户可读标题。 */
@@ -216,7 +235,7 @@ function ArtifactImage({
       return
     }
     if (path) {
-      void loadArtifactDataUrl(artifact, conversationId).then((loaded) => {
+      void loadAttachmentDataUrl({ path, name: artifact.name, type: 'image' }, conversationId, true).then((loaded) => {
         if (!cancelled && loaded) setSrc(loaded)
       })
       return () => {
@@ -227,7 +246,7 @@ function ArtifactImage({
     return () => {
       cancelled = true
     }
-  }, [inline, path, artifact, conversationId])
+  }, [inline, path, artifact.name, conversationId])
 
   if (!src) return null
   const name = artifact.name || 'Generated image'
@@ -1534,7 +1553,9 @@ function MessageBubbleComponent({
       ...timelineSegments.map((segment) => segmentText(segment)),
     ]
     const artifactReferenceContent = artifactReferenceTexts.join('\n\n')
-    const localArtifacts = [...messageArtifacts, ...toolArtifacts]
+    const storedArtifacts = [...messageArtifacts, ...toolArtifacts]
+    const generatedImages = cliGeneratedImages(toolCalls, storedArtifacts)
+    const localArtifacts = [...storedArtifacts, ...generatedImages]
     const localIds = new Set(localArtifacts.map(artifactId))
     const selectedIds = new Set([
       ...referencedArtifactIds(artifactReferenceTexts),
@@ -1564,7 +1585,7 @@ function MessageBubbleComponent({
       !isUser && message.content.trim() === DIRECT_IMAGE_GENERATION_PENDING
     // 答案下方画廊：只挂「未引用 + 最后一轮截图」，避免 3 轮验收堆 9 张同名图
     const galleryImageArtifacts = selectGalleryImageArtifacts(
-      legacyMessageArtifacts,
+      [...legacyMessageArtifacts, ...generatedImages],
       legacyToolCalls,
       artifactReferenceContent,
     )

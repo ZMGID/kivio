@@ -26,6 +26,28 @@ function withAnswer(content: string, outcome = 'completed'): ChatMessage {
 }
 
 describe('selected final deliverables', () => {
+  it('shows saved CLI image results across rounds in order outside folded work', async () => {
+    const paths = ['C:\\Designs\\first.png', '/designs/second.png', '/designs/third.png']
+    const replies = [...paths, paths[0], '/designs/failed.png', 'completed']
+    const message: ChatMessage = { id: 'cli-concepts', role: 'assistant', timestamp: 1, content: 'Three concepts.',
+      tool_calls: replies.map((result_preview, round) => ({
+        id: String(round), name: 'image_generation', source: 'external_cli', round, result_preview,
+        status: round === 4 ? 'error' : 'success',
+      })),
+    }
+    const load = vi.spyOn(attachmentPreview, 'loadAttachmentDataUrl').mockResolvedValue('data:image/png;base64,AAAA')
+    try {
+      render(<MessageBubble message={message} conversationId="designs" />)
+      const images = await screen.findAllByRole('img')
+      expect(images.map(image => image.getAttribute('alt'))).toEqual(['first.png', 'second.png', 'third.png'])
+      expect(images.every(image => !image.closest('[aria-label="过程分组"]'))).toBe(true)
+      fireEvent.click(images[1])
+      expect(openChatImageViewer).toHaveBeenCalledWith(expect.objectContaining({ path: paths[1] }))
+    } finally {
+      load.mockRestore()
+    }
+  })
+
   it('loads a stored image read and opens its original in the owning conversation', async () => {
     const load = vi.spyOn(attachmentPreview, 'loadAttachmentDataUrl').mockResolvedValue('data:image/png;base64,AAAA')
     const message: ChatMessage = { id: 'stored-read', role: 'assistant', timestamp: 1, content: '',
