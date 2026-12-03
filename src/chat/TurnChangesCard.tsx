@@ -305,11 +305,12 @@ export const TurnChangesCard = memo(function TurnChangesCard({
 
       <ChatDisclosureBody open={open}>
         {() => (
-          <div className="custom-scrollbar max-h-72 overflow-y-auto border-t border-neutral-200/60 px-1.5 py-1.5">
+          <div className="custom-scrollbar max-h-72 overflow-x-hidden overflow-y-auto border-t border-neutral-200/60 px-1.5 py-1.5">
             <div className="flex flex-col">
               {rows.map(({ node, depth }) => {
-                const leftPadding = 8 + depth * 14
-                const indentGuides = Array.from({ length: depth }, (_, level) => (
+                const indentDepth = Math.min(depth, 5)
+                const leftPadding = 8 + indentDepth * 14
+                const indentGuides = Array.from({ length: indentDepth }, (_, level) => (
                   <span
                     key={level}
                     aria-hidden="true"

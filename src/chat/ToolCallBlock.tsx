@@ -499,7 +499,7 @@ function StreamingToolOutput({ output }: { output: string }) {
     if (ref.current) ref.current.scrollTop = ref.current.scrollHeight
   }, [output])
   return (
-    <pre ref={ref} tabIndex={0} className="custom-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.5] text-neutral-500">
+    <pre ref={ref} tabIndex={0} className="custom-scrollbar max-h-40 overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.5] text-neutral-500">
       {output}
     </pre>
   )
@@ -1946,7 +1946,7 @@ export function ToolCallCluster({
         <ChevronDown size={12} aria-hidden="true" className={`shrink-0 text-neutral-400 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
       <ChatDisclosureBody open={open}>
-        {() => <div data-work-scroll className="custom-scrollbar mt-1 max-h-80 space-y-1 overflow-y-auto">{children()}</div>}
+        {() => <div data-work-scroll className="custom-scrollbar mt-1 max-h-80 space-y-1 overflow-x-hidden overflow-y-auto">{children()}</div>}
       </ChatDisclosureBody>
     </div>
   )
