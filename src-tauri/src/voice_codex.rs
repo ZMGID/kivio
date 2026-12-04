@@ -22,7 +22,7 @@ use crate::{
     external_agents::{
         diagnostics::{AgentStdin, AgentStdout},
         registry::get_agent_def,
-        spawn::{agent_cli_command, resolve_binary, AgentChild},
+        spawn::{agent_cli_command, bypass_loopback_proxy, resolve_binary, AgentChild},
     },
     proc::NoConsoleWindow,
 };
@@ -818,25 +818,7 @@ impl Rpc {
     ) -> Result<Self, String> {
         let mut command = agent_cli_command(def, binary);
         // The session bearer must never be sent through a configured HTTP proxy.
-        let mut no_proxy = String::new();
-        for name in ["NO_PROXY", "no_proxy"] {
-            if let Ok(value) = std::env::var(name) {
-                no_proxy.push_str(&value);
-                no_proxy.push(',');
-            }
-        }
-        for (key, value) in command.as_std().get_envs() {
-            if key.to_string_lossy().eq_ignore_ascii_case("no_proxy") {
-                if let Some(value) = value {
-                    no_proxy.push_str(&value.to_string_lossy());
-                    no_proxy.push(',');
-                }
-            }
-        }
-        no_proxy.push_str("127.0.0.1,localhost,::1");
-        command
-            .env("NO_PROXY", &no_proxy)
-            .env("no_proxy", &no_proxy);
+        bypass_loopback_proxy(&mut command);
         let mut child = AgentChild::spawn(
             command
                 .arg("app-server")
