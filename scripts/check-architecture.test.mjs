@@ -335,9 +335,6 @@ test('detects the Chat ownership cycle through its type-only return edge', () =>
     'src/chat/delegation.ts': "import type { SharedSubagentMember } from './SharedSubagentGroup'; export type Member = SharedSubagentMember",
     'src/chat/loader.ts': "export const load = () => import('./page')",
     'src/chat/page.ts': "import './loader'",
-    'src/api/tauri.ts': "import type { Bot } from './botContracts'; export const isTauri = true; export type Payload = Bot",
-    'src/api/botContracts.ts': "import type { AgentRuntimeConfig } from './externalCliSettings'; export type Bot = AgentRuntimeConfig",
-    'src/api/externalCliSettings.ts': "import { isTauri } from './tauri'; export type AgentRuntimeConfig = { kind: string }; export const active = isTauri",
   })
   const violations = newViolations(root)
   assert.equal(violations.length, 1)
@@ -354,6 +351,20 @@ test('detects the Chat ownership cycle through its type-only return edge', () =>
     '    [type-only] src/chat/delegation.ts:1 -> src/chat/SharedSubagentGroup.tsx (./SharedSubagentGroup)',
   ].join('\n'))
 })
+
+test('keeps API transport contracts independent of the runtime detector', () => {
+  const root = fixture({
+    'src/api/tauri.ts': "import type { Bot } from './botContracts'; export const isTauri = true; export type Payload = Bot",
+    'src/api/botContracts.ts': "import type { AgentRuntimeConfig } from './externalCliSettings'; export type Bot = AgentRuntimeConfig",
+    'src/api/externalCliSettings.ts': "import { isTauri } from './tauri'; export type AgentRuntimeConfig = { kind: string }; export const active = isTauri",
+  })
+  const violations = newViolations(root)
+  assert.deepEqual(violations.map(({ kind, files }) => ({ kind, files })), [{
+    kind: 'static_type_import_cycle',
+    files: ['src/api/botContracts.ts', 'src/api/externalCliSettings.ts', 'src/api/tauri.ts'],
+  }])
+})
+
 
 test('reports native scrollbar declarations in production stylesheets only', () => {
   const root = fixture({

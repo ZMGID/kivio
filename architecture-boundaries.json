@@ -50,6 +50,7 @@
     },
     {
       "name": "api",
+      "checkStaticTypeCycles": true,
       "role": "adapter",
       "purpose": "Tauri transport and IPC adapters",
       "paths": [
