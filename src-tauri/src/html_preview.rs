@@ -305,7 +305,7 @@ fn sanitize_csp_domains(values: Option<&serde_json::Value>) -> Vec<String> {
 
 /// Builds a strict CSP for a SEP-1865 MCP App resource from its optional `_meta.ui.csp`.
 /// Always enforces `sandbox allow-scripts` without `allow-same-origin` or `ipc:`.
-pub(crate) fn build_mcp_app_csp(csp_meta: Option<&serde_json::Value>) -> String {
+fn build_mcp_app_csp(csp_meta: Option<&serde_json::Value>) -> String {
     let Some(meta) = csp_meta.and_then(serde_json::Value::as_object) else {
         return GENERATED_PAGE_CSP.to_string();
     };
@@ -349,10 +349,7 @@ fn previews() -> &'static Mutex<HashMap<String, Preview>> {
     static PREVIEWS: OnceLock<Mutex<HashMap<String, Preview>>> = OnceLock::new();
     PREVIEWS.get_or_init(Default::default)
 }
-pub(crate) fn create_html_preview_with_csp(
-    html: String,
-    csp: Option<String>,
-) -> Result<String, String> {
+fn create_html_preview_with_csp(html: String, csp: Option<String>) -> Result<String, String> {
     if html.len() > MAX_HTML_BYTES {
         return Err("HTML preview exceeds 2 MiB".into());
     }
@@ -376,6 +373,26 @@ pub(crate) fn create_html_preview_with_csp(
 pub(crate) fn create_html_preview(html: String) -> Result<String, String> {
     create_html_preview_with_csp(html, None)
 }
+/// Loads the owning server's MCP App resource into the isolated preview origin.
+#[tauri::command]
+pub(crate) async fn mcp_app_load_resource(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::state::AppState>,
+    server_id: String,
+    resource_uri: String,
+) -> Result<crate::mcp::registry::McpAppLoadedResource, String> {
+    let resource =
+        crate::mcp::registry::read_mcp_app_resource(&app, &state, &server_id, &resource_uri)
+            .await?;
+    let csp = build_mcp_app_csp(resource.csp_meta.as_ref());
+    let preview_id = create_html_preview_with_csp(resource.html, Some(csp))?;
+    Ok(crate::mcp::registry::McpAppLoadedResource {
+        preview_id,
+        mime_type: resource.mime_type,
+        prefers_border: resource.prefers_border,
+    })
+}
+
 #[tauri::command]
 pub(crate) fn release_html_preview(id: String) {
     if let Ok(mut previews) = previews().lock() {
@@ -639,19 +656,27 @@ mod tests {
         assert!(!csp.contains("insecure.example.com"));
         assert!(!csp.contains("unsafe-eval"));
         assert!(!csp.contains("ipc:"));
-        assert!(csp.contains("script-src 'unsafe-inline' https://cdn.example.com https://*.static.example.com;"));
+        assert!(csp.contains(
+            "script-src 'unsafe-inline' https://cdn.example.com https://*.static.example.com;"
+        ));
         assert!(csp.contains("frame-src 'none';"));
         assert!(csp.contains("sandbox allow-scripts"));
         assert!(!csp.contains("allow-same-origin"));
 
-        let id = super::create_html_preview_with_csp("<p>app</p>".into(), Some(csp.clone())).unwrap();
+        let id =
+            super::create_html_preview_with_csp("<p>app</p>".into(), Some(csp.clone())).unwrap();
         let req = tauri::http::Request::builder()
             .uri(format!("kivio-preview://localhost/{id}"))
             .body(Vec::new())
             .unwrap();
         let response = serve(req);
         assert_eq!(response.status(), 200);
-        assert_eq!(response.headers()["Content-Security-Policy"].to_str().unwrap(), csp);
+        assert_eq!(
+            response.headers()["Content-Security-Policy"]
+                .to_str()
+                .unwrap(),
+            csp
+        );
         super::release_html_preview(id);
     }
 }

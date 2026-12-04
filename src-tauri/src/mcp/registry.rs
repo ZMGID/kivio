@@ -853,9 +853,16 @@ fn is_mcp_app_html_mime(mime: Option<&str>) -> bool {
     }
 }
 
-pub(crate) fn extract_mcp_app_resource(
+pub(crate) struct McpAppResource {
+    pub html: String,
+    pub mime_type: String,
+    pub csp_meta: Option<Value>,
+    pub prefers_border: bool,
+}
+
+fn extract_mcp_app_resource(
     contents: &[kivio_agent_sdk::mcp::McpResourceContents],
-) -> Result<(String, String, Option<String>, bool), String> {
+) -> Result<McpAppResource, String> {
     use base64::Engine as _;
     use kivio_agent_sdk::mcp::McpResourceContents;
 
@@ -912,41 +919,36 @@ pub(crate) fn extract_mcp_app_resource(
         }
     };
     let ui_meta = meta.and_then(|value| value.get("ui"));
-    let csp = Some(crate::html_preview::build_mcp_app_csp(
-        ui_meta.and_then(|ui| ui.get("csp")),
-    ));
+    let csp_meta = ui_meta.and_then(|ui| ui.get("csp")).cloned();
     let prefers_border = ui_meta
         .and_then(|ui| ui.get("prefersBorder"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    Ok((html, mime_type, csp, prefers_border))
+    Ok(McpAppResource {
+        html,
+        mime_type,
+        csp_meta,
+        prefers_border,
+    })
 }
 
-/// SEP-1865 Host resource loader: fetches a `ui://` HTML resource from the owning MCP server
-/// and serves it through Kivio's isolated `kivio-preview` sandbox with strict per-resource CSP.
-#[tauri::command]
-pub async fn mcp_app_load_resource(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    server_id: String,
-    resource_uri: String,
-) -> Result<McpAppLoadedResource, String> {
+/// Fetches a UI resource from the enabled MCP server that owns it.
+pub(crate) async fn read_mcp_app_resource(
+    app: &AppHandle,
+    state: &AppState,
+    server_id: &str,
+    resource_uri: &str,
+) -> Result<McpAppResource, String> {
     let uri = resource_uri.trim();
     if !uri.starts_with("ui://") || uri.len() <= "ui://".len() {
         return Err("MCP App resource URI must start with ui://".to_string());
     }
-    let server = find_runtime_mcp_server(&state, &server_id)?;
+    let server = find_runtime_mcp_server(state, server_id)?;
     let connection = state
-        .mcp_resource_connection(Some(&app), &server, &[server.id.clone()])
+        .mcp_resource_connection(Some(app), &server, &[server.id.clone()])
         .await?;
     let contents = connection.read_resource_once(uri).await?;
-    let (html, mime_type, csp, prefers_border) = extract_mcp_app_resource(&contents)?;
-    let preview_id = crate::html_preview::create_html_preview_with_csp(html, csp)?;
-    Ok(McpAppLoadedResource {
-        preview_id,
-        mime_type,
-        prefers_border,
-    })
+    extract_mcp_app_resource(&contents)
 }
 
 /// SEP-1865 Host tool proxy: executes a tool call originating from an MCP App iframe strictly
@@ -2674,8 +2676,8 @@ FOO = "bar"
         assert_eq!(defs[0].mcp_app_resource_uri(), Some("ui://app/main"));
 
         let encoded = base64::engine::general_purpose::STANDARD.encode("<h1>Hello</h1>");
-        let (html, mime, csp, prefers_border) = extract_mcp_app_resource(&[
-            kivio_agent_sdk::mcp::McpResourceContents::Blob {
+        let resource =
+            extract_mcp_app_resource(&[kivio_agent_sdk::mcp::McpResourceContents::Blob {
                 uri: "ui://app/main".into(),
                 mime_type: Some("text/html;profile=mcp-app".into()),
                 blob: encoded,
@@ -2685,22 +2687,26 @@ FOO = "bar"
                         "csp": { "connectDomains": ["https://api.app.example"] }
                     }
                 })),
-            },
-        ])
-        .expect("decode valid MCP App blob");
-        assert_eq!(html, "<h1>Hello</h1>");
-        assert_eq!(mime, "text/html;profile=mcp-app");
-        assert!(prefers_border);
-        assert!(csp.unwrap().contains("connect-src https://api.app.example;"));
+            }])
+            .expect("decode valid MCP App blob");
+        assert_eq!(resource.html, "<h1>Hello</h1>");
+        assert_eq!(resource.mime_type, "text/html;profile=mcp-app");
+        assert!(resource.prefers_border);
+        assert_eq!(
+            resource.csp_meta,
+            Some(serde_json::json!({
+                "connectDomains": ["https://api.app.example"]
+            }))
+        );
 
-        assert!(extract_mcp_app_resource(&[
-            kivio_agent_sdk::mcp::McpResourceContents::Text {
+        assert!(
+            extract_mcp_app_resource(&[kivio_agent_sdk::mcp::McpResourceContents::Text {
                 uri: "ui://app/main".into(),
                 mime_type: Some("application/json".into()),
                 text: "{}".into(),
                 meta: None,
-            },
-        ])
-        .is_err());
+            },])
+            .is_err()
+        );
     }
 }
