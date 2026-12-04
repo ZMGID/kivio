@@ -405,7 +405,7 @@ pub(crate) fn export_settings(
     });
     redact_shared_backup(&mut backup);
     let json = serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?;
-    crate::chat::storage::atomic_write(std::path::Path::new(&path), &json, "backup")?;
+    crate::atomic_file::atomic_write(std::path::Path::new(&path), &json, "backup")?;
     Ok(())
 }
 

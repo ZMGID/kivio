@@ -15,8 +15,8 @@ function formatDuration(ms: number): string {
 }
 
 /** Historical snapshots stay separate from the live run used by execution controls. */
-export function RunDetails({ automation, runId, onClose, onLocate }: {
-  automation: Automation; runId: string; onClose: () => void; onLocate: (nodeId: string) => void
+export function RunDetails({ automation, runId, unsaved = false, onClose, onLocate }: {
+  automation: Automation; runId: string; unsaved?: boolean; onClose: () => void; onLocate: (nodeId: string) => void
 }) {
   const english = useLang() === 'en'
   const t = useT()
@@ -40,6 +40,7 @@ export function RunDetails({ automation, runId, onClose, onLocate }: {
     success: t.chatAutomationStatusSuccess,
     error: t.chatAutomationStatusError,
     running: t.chatAutomationStatusRunning,
+    incomplete: t.chatAutomationHistoryIncomplete,
     cancelled: t.chatAutomationCancelled,
     skipped: english ? 'Skipped' : '已跳过',
   })[value] ?? value
@@ -48,6 +49,8 @@ export function RunDetails({ automation, runId, onClose, onLocate }: {
     ? Date.parse(record.finishedAt) - Date.parse(record.startedAt)
     : null
   const durationLabel = durationMs !== null ? formatDuration(durationMs) : ''
+  const checkpoint = unsaved || record?.status === 'incomplete'
+  const snapshotStatus = (value: string) => checkpoint && value === 'running' ? 'incomplete' : value
 
   return (
     <section className="kv-workbench" aria-label={english ? 'Run details' : '运行详情'}>
@@ -71,6 +74,7 @@ export function RunDetails({ automation, runId, onClose, onLocate }: {
       <div className="kv-workbench-content kv-workbench-data custom-scrollbar">
         {error ? (
           <div className="kv-workbench-card">
+            <p className="kv-automation-inspector-note">{t.chatAutomationHistoryUnavailable}</p>
             <p className="kv-workbench-alert" role="alert">{error}</p>
             <Button size="sm" onClick={() => setAttempt((n) => n + 1)}>
               {english ? 'Retry' : '重试'}
@@ -82,12 +86,13 @@ export function RunDetails({ automation, runId, onClose, onLocate }: {
           <>
             <div className="kv-run-summary-card">
               <div className="kv-run-summary-row">
-                <span className={`kv-run-status-pill is-${record.status}`}>{status(record.status)}</span>
+                <span className={`kv-run-status-pill is-${snapshotStatus(record.status)}`}>{status(snapshotStatus(record.status))}</span>
                 <span>{new Date(record.startedAt).toLocaleString()}</span>
                 {durationLabel ? <span>· {durationLabel}</span> : null}
               </div>
               <p className="kv-automation-inspector-note">
-                {english ? 'Recorded data from this execution. Node names follow the current canvas.' : '以下是这次执行保存的数据，节点名称以当前画布为准。'}
+                {checkpoint ? t.chatAutomationHistoryCheckpoint
+                  : english ? 'Recorded data from this execution. Node names follow the current canvas.' : '以下是这次执行保存的数据，节点名称以当前画布为准。'}
               </p>
               {record.error && <p className="kv-workbench-alert" role="alert">{record.error}</p>}
             </div>
@@ -98,13 +103,14 @@ export function RunDetails({ automation, runId, onClose, onLocate }: {
 
             {record.nodes.map((node, index) => {
               const current = automation.nodes.find((item) => item.id === node.nodeId)
+              const stepStatus = snapshotStatus(node.status)
               return (
                 <details key={node.nodeId} className="kv-run-step-card" open={node.status === 'error'}>
                   <summary>
                     <span className="min-w-0 flex-1 truncate">
                       {index + 1}. {current?.data.label || node.nodeType}
                     </span>
-                    <span className={`kv-run-status-pill is-${node.status}`}>{status(node.status)}</span>
+                    <span className={`kv-run-status-pill is-${stepStatus}`}>{status(stepStatus)}</span>
                   </summary>
                   <div className="kv-run-step-body">
                     {current ? (

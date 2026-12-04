@@ -10,9 +10,12 @@ import {
   onDockDiffPreviewRequest,
   onDockMarkdownPreviewRequest,
   onDockPreviewRequest,
+  type DockOpenTabRequest,
+  type DockPreviewRequest,
+  type DockRevealRequest,
+  type DockTab,
 } from '../dock/dockPreview'
 import { resolveDockPreviewTarget } from '../dock/dockPreviewTarget'
-import type { DockOpenTabRequest, DockPreviewRequest, DockRevealRequest, DockTab } from '../dock/RightDock'
 import {
   getRememberedDockOpen,
   getRememberedDockTab,

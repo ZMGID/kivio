@@ -1,14 +1,15 @@
 //! Sandboxed generated HTML is served from an origin without the application's IPC access.
+use crate::html_render::GENERATED_PAGE_CSP;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::{
     collections::HashMap,
     sync::{LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PREVIEWS: usize = 32;
 const PREVIEW_TTL: Duration = Duration::from_secs(3600);
-pub(crate) const PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; connect-src https:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts";
 // Frame height follows the page, so the page never scrolls itself below the 2000px cap: a classic (WebView2) scrollbar would narrow the page and change its height mid-measure.
 const BOOTSTRAP: &str = r#"<style id="kivio-preview-theme" data-kivio-theme="">html,body{margin:0;background:transparent}body{color:var(--foreground,#1d1d1f);font:14px/1.6 var(--font-sans,system-ui,sans-serif);overflow-wrap:anywhere}a{color:var(--accent,#2f6ff0)}</style><script>(function(){var s=document.getElementById('kivio-preview-theme'),v=s&&s.getAttribute('data-kivio-theme'),h=location.hash;if(h.indexOf('#kivio-theme=')===0){v=h.slice(13);try{history.replaceState(null,'',location.href.split('#')[0])}catch(_){try{location.hash=''}catch(_){}}}if(s){s.removeAttribute('data-kivio-theme');if(v)try{var b=atob(v.replace(/-/g,'+').replace(/_/g,'/'));s.textContent=new TextDecoder().decode(Uint8Array.from(b,function(c){return c.charCodeAt(0)}))}catch(_){}}var K='kivioHtmlPreview',last=-1,lastVh=-1,lastD=0,frozen=false;function send(t,v){parent.postMessage({[K]:t,value:v},'*')}
 function sendPrompt(text){if(typeof text!=='string')return;var trimmed=text.trim();if(!trimmed)return;send('prompt',trimmed)}
@@ -304,9 +305,9 @@ fn sanitize_csp_domains(values: Option<&serde_json::Value>) -> Vec<String> {
 
 /// Builds a strict CSP for a SEP-1865 MCP App resource from its optional `_meta.ui.csp`.
 /// Always enforces `sandbox allow-scripts` without `allow-same-origin` or `ipc:`.
-pub(crate) fn build_mcp_app_csp(csp_meta: Option<&serde_json::Value>) -> String {
+fn build_mcp_app_csp(csp_meta: Option<&serde_json::Value>) -> String {
     let Some(meta) = csp_meta.and_then(serde_json::Value::as_object) else {
-        return PREVIEW_CSP.to_string();
+        return GENERATED_PAGE_CSP.to_string();
     };
     let connect = sanitize_csp_domains(meta.get("connectDomains"));
     let resources = sanitize_csp_domains(meta.get("resourceDomains"));
@@ -348,10 +349,7 @@ fn previews() -> &'static Mutex<HashMap<String, Preview>> {
     static PREVIEWS: OnceLock<Mutex<HashMap<String, Preview>>> = OnceLock::new();
     PREVIEWS.get_or_init(Default::default)
 }
-pub(crate) fn create_html_preview_with_csp(
-    html: String,
-    csp: Option<String>,
-) -> Result<String, String> {
+fn create_html_preview_with_csp(html: String, csp: Option<String>) -> Result<String, String> {
     if html.len() > MAX_HTML_BYTES {
         return Err("HTML preview exceeds 2 MiB".into());
     }
@@ -375,6 +373,26 @@ pub(crate) fn create_html_preview_with_csp(
 pub(crate) fn create_html_preview(html: String) -> Result<String, String> {
     create_html_preview_with_csp(html, None)
 }
+/// Loads the owning server's MCP App resource into the isolated preview origin.
+#[tauri::command]
+pub(crate) async fn mcp_app_load_resource(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::state::AppState>,
+    server_id: String,
+    resource_uri: String,
+) -> Result<crate::mcp::registry::McpAppLoadedResource, String> {
+    let resource =
+        crate::mcp::registry::read_mcp_app_resource(&app, &state, &server_id, &resource_uri)
+            .await?;
+    let csp = build_mcp_app_csp(resource.csp_meta.as_ref());
+    let preview_id = create_html_preview_with_csp(resource.html, Some(csp))?;
+    Ok(crate::mcp::registry::McpAppLoadedResource {
+        preview_id,
+        mime_type: resource.mime_type,
+        prefers_border: resource.prefers_border,
+    })
+}
+
 #[tauri::command]
 pub(crate) fn release_html_preview(id: String) {
     if let Ok(mut previews) = previews().lock() {
@@ -419,7 +437,7 @@ fn serve_with(
     };
     let status = if entry.is_some() { 200 } else { 404 };
     let (body, csp) = match entry {
-        Some((html, csp)) => (html, csp.unwrap_or_else(|| PREVIEW_CSP.to_string())),
+        Some((html, csp)) => (html, csp.unwrap_or_else(|| GENERATED_PAGE_CSP.to_string())),
         None => (
             if request.method() == tauri::http::Method::GET {
                 "<!doctype html><script>parent.postMessage({kivioHtmlPreview:'error'},'*')</script>"
@@ -427,7 +445,7 @@ fn serve_with(
             } else {
                 String::new()
             },
-            PREVIEW_CSP.to_string(),
+            GENERATED_PAGE_CSP.to_string(),
         ),
     };
     tauri::http::Response::builder()
@@ -638,19 +656,27 @@ mod tests {
         assert!(!csp.contains("insecure.example.com"));
         assert!(!csp.contains("unsafe-eval"));
         assert!(!csp.contains("ipc:"));
-        assert!(csp.contains("script-src 'unsafe-inline' https://cdn.example.com https://*.static.example.com;"));
+        assert!(csp.contains(
+            "script-src 'unsafe-inline' https://cdn.example.com https://*.static.example.com;"
+        ));
         assert!(csp.contains("frame-src 'none';"));
         assert!(csp.contains("sandbox allow-scripts"));
         assert!(!csp.contains("allow-same-origin"));
 
-        let id = super::create_html_preview_with_csp("<p>app</p>".into(), Some(csp.clone())).unwrap();
+        let id =
+            super::create_html_preview_with_csp("<p>app</p>".into(), Some(csp.clone())).unwrap();
         let req = tauri::http::Request::builder()
             .uri(format!("kivio-preview://localhost/{id}"))
             .body(Vec::new())
             .unwrap();
         let response = serve(req);
         assert_eq!(response.status(), 200);
-        assert_eq!(response.headers()["Content-Security-Policy"].to_str().unwrap(), csp);
+        assert_eq!(
+            response.headers()["Content-Security-Policy"]
+                .to_str()
+                .unwrap(),
+            csp
+        );
         super::release_html_preview(id);
     }
 }

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use tauri::{AppHandle, Manager};
 
 use super::history;
@@ -5,8 +7,8 @@ use super::mutations;
 use super::runner;
 use super::storage;
 use super::types::{
-    Automation, AutomationMeta, AutomationRun, AutomationRunStarted, AutomationRunSummary,
-    RunOrigin,
+    ActiveAutomationRun, Automation, AutomationMeta, AutomationRun, AutomationRunStarted,
+    AutomationRunSummary, RunOrigin,
 };
 
 #[tauri::command]
@@ -67,7 +69,7 @@ pub fn automation_run(
     id: String,
     until_node_id: Option<String>,
 ) -> Result<AutomationRunStarted, String> {
-    runner::enqueue(app, id, RunOrigin::Manual, until_node_id, None)
+    runner::enqueue(app, id, RunOrigin::Manual, until_node_id, None).map(|run| run.started)
 }
 
 #[tauri::command]
@@ -77,7 +79,7 @@ pub fn automation_test_node(
     node_id: String,
     input: super::types::NodeOutput,
 ) -> Result<AutomationRunStarted, String> {
-    runner::test_node(app, id, node_id, input)
+    runner::test_node(app, id, node_id, input).map(|run| run.started)
 }
 
 #[tauri::command]
@@ -94,15 +96,20 @@ pub fn automation_cancel(app: AppHandle, id: String) -> Result<(), String> {
 pub async fn automation_active_run(
     app: AppHandle,
     id: String,
-) -> Result<Option<AutomationRun>, String> {
+) -> Result<Option<ActiveAutomationRun>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let run_id = app
-            .state::<crate::state::AppState>()
-            .automation_runs
-            .active_run(&id);
-        run_id
-            .map(|run_id| history::get(&app, &id, &run_id))
-            .transpose()
+        let state = app.state::<crate::state::AppState>();
+        let Some((run_id, fallback)) = state.automation_runs.active_run(&id) else {
+            return Ok(None);
+        };
+        if let Some(fallback) = fallback {
+            return Ok(Some(Arc::unwrap_or_clone(fallback)));
+        }
+        let record = history::get(&app, &id, &run_id)?;
+        Ok(Some(ActiveAutomationRun {
+            record,
+            history_error: None,
+        }))
     })
     .await
     .map_err(|error| format!("automation_active_run failed: {error}"))?
@@ -135,7 +142,7 @@ pub async fn automation_run_get(
     id: String,
     run_id: String,
 ) -> Result<AutomationRun, String> {
-    tauri::async_runtime::spawn_blocking(move || history::get(&app, &id, &run_id))
+    tauri::async_runtime::spawn_blocking(move || history::get_for_display(&app, &id, &run_id))
         .await
         .map_err(|error| format!("automation_run_get failed: {error}"))?
 }

@@ -24,13 +24,12 @@ use crate::proc::NoConsoleWindow;
 #[cfg(windows)]
 #[path = "browser_windows.rs"]
 mod pipe_process;
-use super::{MAX_HEIGHT, MIN_HEIGHT};
+use super::{GENERATED_PAGE_CSP, MAX_HEIGHT, MIN_HEIGHT};
 #[cfg(windows)]
 use pipe_process::{spawn_browser, stop_browser};
 
 const MANIFEST: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 pub(super) const PAGE_URL: &str = "https://kivio-preview.invalid/render";
-use crate::html_preview::PREVIEW_CSP;
 const INSTALLING: &str = "The preview browser is installing; call again in a minute.";
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_UNPACKED_BYTES: u64 = 1536 * 1024 * 1024;
@@ -965,9 +964,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Cdp<R, W> {
                 if is_page && self.body.is_some() {
                     let body = self.body.take().expect("checked above");
                     let policy = if self.allow_dialogs {
-                        format!("{PREVIEW_CSP} allow-modals")
+                        format!("{GENERATED_PAGE_CSP} allow-modals")
                     } else {
-                        PREVIEW_CSP.to_owned()
+                        GENERATED_PAGE_CSP.to_owned()
                     };
                     self.fulfill_id = Some(
                         self.send(

@@ -107,7 +107,7 @@ fn root(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn persist(root: &Path, job: &MediaJob) -> Result<(), String> {
-    super::storage::atomic_write(
+    crate::atomic_file::atomic_write(
         &root.join(&job.id).join("job.json"),
         &serde_json::to_string(job).map_err(|e| e.to_string())?,
         "media job",

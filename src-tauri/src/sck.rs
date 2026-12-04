@@ -7,7 +7,7 @@
 //! Phase 1 (PoC): 只暴露 `capture_window`。区域截图 / prewarm 在后续 Phase 加。
 //!
 //! 接口契约：返回 `PathBuf` (写到 temp_dir 下的 PNG 文件)，与原 `lens::capture_window` 一致 →
-//! 上层 `images_lock` / `resolve_explain_image_path` 等图片管线零改动。
+//! 上层 `images_lock` / `resolve_image_path` 等图片管线零改动。
 
 #![cfg(target_os = "macos")]
 

@@ -39,6 +39,8 @@
 
 同一领域内部允许直接调用内部函数；跨领域使用声明的公开 Interface。目录归属和允许的依赖以 `architecture-boundaries.json` 及现有检查器为准，不能靠移动分组逃避检查。
 
+Chat 与 API 两个 Module 内的静态导入和再导出必须无环，包括构建时擦除的 `import type` 等类型依赖。类型环诊断列出具体类型边。视图和调用方共享的类型由共同领域持有，平台环境检测由无传输依赖的窗口平台模块提供。动态 `import()` 按延迟加载处理。其他 Module 默认按运行时静态导入和再导出检查内部环。
+
 ### Kivio-server 统一提供本机 MCP 工具
 
 Kivio 向外部 CLI 代理和 Codex 语音编排提供工具的 MCP 服务统一命名为 `Kivio-server`。实现统一归 `src-tauri/src/app_mcp.rs` 的 `KivioServer`，由应用持有。聊天和语音分别申请凭据，共用监听器与协议处理。

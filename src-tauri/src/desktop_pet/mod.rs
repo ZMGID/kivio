@@ -326,7 +326,7 @@ fn notify_enabled(app: &AppHandle, enabled: bool) {
 
 fn persist(state: &DesktopPet, preferences: &Preferences) -> Result<(), String> {
     let content = serde_json::to_string(preferences).map_err(|e| e.to_string())?;
-    crate::chat::storage::atomic_write(&state.path, &content, "desktop-pet")
+    crate::atomic_file::atomic_write(&state.path, &content, "desktop-pet")
 }
 
 /// Main UI thread only: tray actions and native callbacks share this entry.

@@ -16,7 +16,7 @@ use super::{
     types::{Automation, AutomationRun, AutomationRunNode, NodeOutput, SCHEMA_VERSION},
     validate,
 };
-use crate::{chat::storage::atomic_write_bytes, state::AppState};
+use crate::{atomic_file::atomic_write_bytes, state::AppState};
 
 pub(crate) const NAME: &str = "kivio_workflow";
 const MAX_RUNS: usize = 64;

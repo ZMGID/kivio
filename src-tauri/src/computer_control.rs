@@ -12,13 +12,6 @@ use crate::{proc::NoConsoleWindow, skills::SkillMeta};
 
 static INSTALL_LOCK: Mutex<()> = Mutex::const_new(());
 
-pub(crate) const CUA_MCP_SERVER_ID: &str = "computer-control-cua-driver";
-pub(crate) const LEGACY_CUA_MCP_SERVER_ID: &str = "plugin-cua-driver";
-
-pub(crate) fn is_cua_mcp_server_id(id: &str) -> bool {
-    id == CUA_MCP_SERVER_ID || id == LEGACY_CUA_MCP_SERVER_ID
-}
-
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ControlTool {

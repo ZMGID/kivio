@@ -2,6 +2,7 @@ import { useContext, useEffect, useRef, useState } from 'react'
 import { notifyError } from '../components/appNoticeStore'
 import { ImageOff, X } from 'lucide-react'
 import { ChatImageContextMenu, type ChatImageMenuAnchor } from './ChatImageContextMenu'
+import { useMenuOpening } from './usePopoverMenu'
 import { loadAttachmentDataUrl, openAttachment, type DisplayAttachment } from './attachmentPreview'
 import { FileChip } from './fileChip'
 import { fileLocationAction } from './fileLocation'
@@ -44,7 +45,7 @@ function ImagePreview({
   const [src, setSrc] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [failed, setFailed] = useState(false)
-  const [menuAnchor, setMenuAnchor] = useState<ChatImageMenuAnchor | null>(null)
+  const [menuAnchor, setMenuAnchor, closeMenu] = useMenuOpening<ChatImageMenuAnchor>()
   const generation = useRef(0)
 
   useEffect(() => {
@@ -108,13 +109,14 @@ function ImagePreview({
       )}
       {menuAnchor && src ? (
         <ChatImageContextMenu
+          key={menuAnchor.openSequence}
           anchor={menuAnchor}
           src={src}
           loadFullSrc={() => loadAttachmentDataUrl(attachment, conversationId)}
           name={attachment.name}
           onRevealLocation={fileLocationAction(attachment.path, conversationId)}
           onOpenViewer={() => void showOriginal()}
-          onClose={() => setMenuAnchor(null)}
+          onClose={closeMenu}
         />
       ) : null}
       {!loading && failed && (

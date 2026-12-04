@@ -59,7 +59,7 @@ fn context_reset_notice_event() -> UnifiedAgentEvent {
     }
 }
 
-/// 系统提示落盘文件的前缀。启动 GC 也认这个前缀（`screenshot::cleanup_orphan_temp_files`），
+/// 系统提示落盘文件的前缀。启动 GC 也认这个前缀（`app_data::temp_files`），
 /// 崩溃留下的残渣 24h 后被回收。
 const SYSTEM_PROMPT_FILE_PREFIX: &str = "kivio-extsys-";
 

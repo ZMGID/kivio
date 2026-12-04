@@ -29,11 +29,34 @@ use crate::state::AppState;
 use super::types::{AgentNodeRequest, NodeOutput};
 use super::workspace;
 
-pub(crate) fn begin_run(app: &AppHandle, automation_id: &str, run_id: &str) -> Result<(), String> {
+pub(crate) fn begin_run(
+    app: &AppHandle,
+    automation: &super::types::Automation,
+    run_id: &str,
+) -> Result<(), String> {
     app.state::<AppState>()
         .automation_runs
-        .begin(automation_id, run_id)
+        .begin(
+            &automation.id,
+            run_id,
+            automation
+                .nodes
+                .iter()
+                .filter(|n| n.node_type == "action.agent")
+                .map(|n| n.id.clone())
+                .collect(),
+        )
         .map_err(|error| error.to_string())
+}
+
+pub(super) fn update_run_history_fallback(
+    app: &AppHandle,
+    record: &super::types::AutomationRun,
+    error: Option<&str>,
+) {
+    app.state::<AppState>()
+        .automation_runs
+        .update_history_fallback(record, error);
 }
 
 pub(crate) fn finish_run_slot(app: &AppHandle, automation_id: &str, run_id: &str) {
@@ -52,13 +75,6 @@ pub(crate) fn automation_runs_empty(app: &AppHandle) -> bool {
     app.state::<AppState>().automation_runs.is_empty()
 }
 
-pub(crate) fn mark_run_cancelled(app: &AppHandle, automation_id: &str) -> bool {
-    app.state::<AppState>()
-        .automation_runs
-        .mark_cancelled(automation_id)
-        .is_some()
-}
-
 pub(crate) fn is_run_cancelled(app: &AppHandle, run_id: &str) -> bool {
     app.state::<AppState>().automation_runs.is_cancelled(run_id)
 }
@@ -69,17 +85,12 @@ trait ChatCancelPort {
 
 trait AutomationActivityPort {
     fn chat_generation_active(&self, conversation_id: &str, generation: u64) -> bool;
-    fn automation_run_active(&self, automation_id: &str, run_id: &str) -> bool;
 }
 
 impl AutomationActivityPort for AppState {
     fn chat_generation_active(&self, conversation_id: &str, generation: u64) -> bool {
         self.chat_runtime()
             .is_generation_active(conversation_id, generation)
-    }
-
-    fn automation_run_active(&self, automation_id: &str, run_id: &str) -> bool {
-        self.automation_runs.is_active(automation_id, run_id)
     }
 }
 
@@ -97,19 +108,6 @@ fn chat_owner_active_with(
 pub(crate) fn chat_owner_active(app: &AppHandle, chat_generation: Option<(&str, u64)>) -> bool {
     let state = app.state::<AppState>();
     chat_owner_active_with(&*state, chat_generation)
-}
-
-pub(crate) fn automation_run_active(app: &AppHandle, automation_id: &str, run_id: &str) -> bool {
-    let state = app.state::<AppState>();
-    automation_run_active_with(&*state, automation_id, run_id)
-}
-
-fn automation_run_active_with(
-    port: &dyn AutomationActivityPort,
-    automation_id: &str,
-    run_id: &str,
-) -> bool {
-    port.automation_run_active(automation_id, run_id)
 }
 
 impl ChatCancelPort for AppState {
@@ -133,13 +131,13 @@ fn cancel_agent_generations_with(
     }
 }
 
-pub(crate) fn cancel_agent_generations(
-    app: &AppHandle,
-    automation_id: &str,
-    agent_node_ids: impl IntoIterator<Item = String>,
-) {
+pub(crate) fn cancel_run(app: &AppHandle, automation_id: &str, expected_run: Option<&str>) {
     let state = app.state::<AppState>();
-    cancel_agent_generations_with(&*state, automation_id, agent_node_ids);
+    state
+        .automation_runs
+        .cancel(automation_id, expected_run, |agent_nodes| {
+            cancel_agent_generations_with(&*state, automation_id, agent_nodes.iter().cloned());
+        });
 }
 
 pub(crate) fn settings_language(app: &AppHandle) -> String {
@@ -915,16 +913,11 @@ mod tests {
 
     struct FakeActivityPort {
         chat_active: bool,
-        run_active: bool,
     }
 
     impl AutomationActivityPort for FakeActivityPort {
         fn chat_generation_active(&self, _conversation_id: &str, _generation: u64) -> bool {
             self.chat_active
-        }
-
-        fn automation_run_active(&self, _automation_id: &str, _run_id: &str) -> bool {
-            self.run_active
         }
     }
 
@@ -958,23 +951,15 @@ mod tests {
 
     #[test]
     fn tool_activity_checks_are_owned_by_the_application_port() {
-        let active = FakeActivityPort {
-            chat_active: true,
-            run_active: true,
-        };
+        let active = FakeActivityPort { chat_active: true };
         assert!(chat_owner_active_with(&active, None));
         assert!(chat_owner_active_with(&active, Some(("conversation", 7))));
-        assert!(automation_run_active_with(&active, "automation", "run"));
 
-        let cancelled = FakeActivityPort {
-            chat_active: false,
-            run_active: false,
-        };
+        let cancelled = FakeActivityPort { chat_active: false };
         assert!(!chat_owner_active_with(
             &cancelled,
             Some(("conversation", 7))
         ));
-        assert!(!automation_run_active_with(&cancelled, "automation", "run"));
     }
 
     #[test]

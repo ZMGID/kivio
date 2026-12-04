@@ -1,3 +1,5 @@
+import { escapeTomlKey, presetTableKey, presetTomlSections, readTomlField, tomlString } from './cliPresetToml'
+
 /**
  * Kimi Code CLI 第三方供应商：落盘到 `~/.kimi-code/config.toml`。
  *
@@ -61,13 +63,6 @@ export const DEFAULT_KIMI_FIELDS: KimiProviderFields = {
   apiKey: '',
   models: [{ model: '', displayName: '', contextWindow: DEFAULT_KIMI_CONTEXT_WINDOW }],
   defaultModel: '',
-}
-
-const tomlString = (value: string): string => JSON.stringify(value)
-
-function escapeTomlKey(key: string): string {
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return key
-  return tomlString(key)
 }
 
 /** 官方 id 规则：字母/数字开头，允许 - _ 空格。 */
@@ -154,67 +149,6 @@ export function buildKimiConfigToml(fields: KimiProviderFields): string {
   return lines.join('\n')
 }
 
-function unquoteToml(value: string): string {
-  const trimmed = value.trim()
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"'))
-    || (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    try {
-      if (trimmed.startsWith('"')) return JSON.parse(trimmed) as string
-      return trimmed.slice(1, -1)
-    } catch {
-      return trimmed.slice(1, -1)
-    }
-  }
-  return trimmed
-}
-
-type TomlSection = { header: string; body: string }
-
-function parseTomlSections(text: string): TomlSection[] {
-  const lines = text.split(/\r?\n/)
-  const sections: TomlSection[] = []
-  let header = ''
-  let body: string[] = []
-  const flush = () => {
-    if (!header && body.every((line) => !line.trim())) {
-      body = []
-      return
-    }
-    sections.push({ header, body: body.join('\n') })
-    body = []
-  }
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (/^\[.+\]$/.test(trimmed)) {
-      flush()
-      header = trimmed.slice(1, -1)
-      continue
-    }
-    body.push(line)
-  }
-  flush()
-  return sections
-}
-
-function readTomlField(section: string, key: string): string {
-  const re = new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*$`, 'im')
-  const match = section.match(re)
-  if (!match) return ''
-  return unquoteToml(match[1] ?? '')
-}
-
-function parseSectionKey(header: string): { table: string; key: string } | null {
-  // providers.foo / providers."foo-bar" / models."a/b"
-  const m = header.match(/^(providers|models)\.(?:"([^"]+)"|'([^']+)'|(.+))$/)
-  if (!m) return null
-  return {
-    table: m[1]!,
-    key: m[2] || m[3] || (m[4] ?? '').trim(),
-  }
-}
-
 /**
  * 从 config.toml 片段抽出结构化字段。
  * 优先读 default_model 指向的 provider；否则取第一个 [providers.*]。
@@ -228,15 +162,14 @@ export function parseKimiConfigToml(configToml: string): KimiProviderFields {
     }
   }
 
-  const sections = parseTomlSections(configToml)
+  const { sections } = presetTomlSections(configToml)
   const top = sections.find((s) => !s.header)?.body ?? ''
   const defaultAlias = readTomlField(top, 'default_model')
     || readTomlField(configToml, 'default_model')
 
   const providerSections = sections.flatMap((s) => {
-    const parsed = parseSectionKey(s.header)
-    if (!parsed || parsed.table !== 'providers') return []
-    return [{ id: parsed.key, body: s.body }]
+    const id = presetTableKey(s.header, 'providers')
+    return id ? [{ id, body: s.body }] : []
   })
 
   let providerId = ''
@@ -254,8 +187,8 @@ export function parseKimiConfigToml(configToml: string): KimiProviderFields {
     : 'openai'
 
   const models: KimiModelFields[] = sections.flatMap((s) => {
-    const parsed = parseSectionKey(s.header)
-    if (!parsed || parsed.table !== 'models') return []
+    const alias = presetTableKey(s.header, 'models')
+    if (!alias) return []
     const body = s.body
     const provider = readTomlField(body, 'provider')
     if (providerId && provider && provider !== providerId) return []
@@ -263,13 +196,13 @@ export function parseKimiConfigToml(configToml: string): KimiProviderFields {
     if (
       providerId
       && !provider
-      && !parsed.key.startsWith(`${providerId}/`)
+      && !alias.startsWith(`${providerId}/`)
       && providerSections.length > 0
     ) {
       return []
     }
     const model = readTomlField(body, 'model')
-      || (parsed.key.includes('/') ? parsed.key.slice(parsed.key.indexOf('/') + 1) : parsed.key)
+      || (alias.includes('/') ? alias.slice(alias.indexOf('/') + 1) : alias)
     if (!model) return []
     return [{
       model,

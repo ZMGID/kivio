@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+pub(crate) mod temp_files;
+
 /// Effective Tauri identifier, including the CLI configuration overlay.
 pub const APP_IDENTIFIER: &str = env!("KIVIO_APP_IDENTIFIER");
 

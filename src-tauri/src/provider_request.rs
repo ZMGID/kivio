@@ -11,10 +11,12 @@ use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
-use crate::settings::{ModelProvider, ProviderApiFormat, ProviderCustomHeader};
+use crate::settings::{
+    ModelProvider, ProviderApiFormat, ProviderCustomHeader, ProviderRequestConfig,
+};
 
 /// 由 Kivio 自己管理、不允许用户覆盖的头。放开会让鉴权/路由错乱。
-const RESERVED_HEADER_KEYS: &[&str] = &[
+pub const RESERVED_HEADER_KEYS: &[&str] = &[
     "authorization",
     "x-api-key",
     "x-goog-api-key",
@@ -207,8 +209,8 @@ pub fn is_usable_header(header: &ProviderCustomHeader) -> bool {
 
 /// 版本号会被拼进 User-Agent，所以必须先过头值校验：含 CR/LF 会让 reqwest 构造请求
 /// 直接失败（该供应商所有请求报一个看不懂的错），非 ASCII 会被网关 400。非法就退回内置值。
-fn identity_version(provider: &ModelProvider, builtin: &str) -> String {
-    let configured = provider.request.cli_identity_version.trim();
+fn identity_version(request: &ProviderRequestConfig, builtin: &str) -> String {
+    let configured = request.cli_identity_version.trim();
     if configured.is_empty() || !is_valid_header_value(configured) {
         builtin.to_string()
     } else {
@@ -218,13 +220,13 @@ fn identity_version(provider: &ModelProvider, builtin: &str) -> String {
 
 /// CLI 身份预设头。命中的网关按 User-Agent 判断客户端类型，只放行特定 CLI。
 fn identity_pairs(
-    provider: &ModelProvider,
+    request: &ProviderRequestConfig,
     conversation_id: Option<&str>,
 ) -> Vec<(String, String)> {
     let p = |k: &str, v: String| (k.to_string(), v);
-    match provider.request.cli_identity.trim() {
+    match request.cli_identity.trim() {
         "claude_code" => {
-            let version = identity_version(provider, CLAUDE_CODE_BUILTIN_VERSION);
+            let version = identity_version(request, CLAUDE_CODE_BUILTIN_VERSION);
             // 整套一起发：按 UA 放行的网关往往同时校验这组 X-Stainless-* 指纹，
             // 少发几条等于没伪装。Content-Type / anthropic-version 由适配器自己带。
             vec![
@@ -255,7 +257,7 @@ fn identity_pairs(
             ]
         }
         "codex" => {
-            let version = identity_version(provider, CODEX_BUILTIN_VERSION);
+            let version = identity_version(request, CODEX_BUILTIN_VERSION);
             let mut pairs = vec![
                 p(
                     "User-Agent",
@@ -280,7 +282,7 @@ fn identity_pairs(
             pairs
         }
         "grok" => {
-            let version = identity_version(provider, GROK_BUILTIN_VERSION);
+            let version = identity_version(request, GROK_BUILTIN_VERSION);
             vec![p(
                 "User-Agent",
                 format!("grok-shell/{version} (linux; x86_64)"),
@@ -288,6 +290,22 @@ fn identity_pairs(
         }
         _ => Vec::new(),
     }
+}
+
+/// Preview only the configured CLI preset. No OAuth headers or device identity are resolved.
+#[tauri::command]
+pub(crate) fn provider_cli_identity_preview(
+    cli_identity: String,
+    cli_identity_version: String,
+) -> Option<String> {
+    let request = ProviderRequestConfig {
+        cli_identity,
+        cli_identity_version,
+        ..Default::default()
+    };
+    identity_pairs(&request, Some("provider-request-settings-preview"))
+        .into_iter()
+        .find_map(|(name, value)| name.eq_ignore_ascii_case("user-agent").then_some(value))
 }
 
 /// 该供应商本次请求要附加的全部头：先铺 CLI 身份预设，再叠用户自定义头（同名覆盖）。
@@ -299,7 +317,7 @@ pub fn header_pairs(
     if crate::provider_oauth::is_chatgpt(provider) {
         return Vec::new();
     }
-    let mut pairs = identity_pairs(provider, conversation_id);
+    let mut pairs = identity_pairs(&provider.request, conversation_id);
     for header in &provider.request.custom_headers {
         if !is_usable_header(header) {
             continue;

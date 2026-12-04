@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react'
 import { ImageOff } from 'lucide-react'
 import { ChatImageContextMenu, type ChatImageMenuAnchor } from './ChatImageContextMenu'
+import { useMenuOpening } from './usePopoverMenu'
 import { loadArtifactOriginalDataUrl } from './attachmentPreview'
 import { useConversationTransition } from './conversationTransitionStore'
 import { fileLocationAction } from './fileLocation'
@@ -75,7 +76,7 @@ function ChatInlineImageSource({
   className?: string
 }) {
   const { loading: conversationOpening } = useConversationTransition()
-  const [menuAnchor, setMenuAnchor] = useState<ChatImageMenuAnchor | null>(null)
+  const [menuAnchor, setMenuAnchor, closeMenu] = useMenuOpening<ChatImageMenuAnchor>()
   const [ratio, setRatio] = useState<number>(() => ratioCache.get(ratioKey(src)) ?? 1)
   const [failed, setFailed] = useState(false)
   const [retry, setRetry] = useState(0)
@@ -125,13 +126,14 @@ function ChatInlineImageSource({
       </button>
       {menuAnchor ? (
         <ChatImageContextMenu
+          key={menuAnchor.openSequence}
           anchor={menuAnchor}
           src={src}
           loadFullSrc={path && src.startsWith('data:') ? () => loadArtifactOriginalDataUrl({ path }, conversationId) : undefined}
           name={name}
           onRevealLocation={fileLocationAction(path, conversationId)}
           onOpenViewer={onOpenViewer}
-          onClose={() => setMenuAnchor(null)}
+          onClose={closeMenu}
         />
       ) : null}
     </>

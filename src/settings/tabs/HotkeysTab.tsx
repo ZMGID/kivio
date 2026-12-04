@@ -2,10 +2,9 @@ import { useMemo, useState } from 'react'
 import { SettingRow, HotkeyInput, SettingsGroup } from '../components'
 import { Button } from '../../components/Button'
 import type { I18n } from '../../components/i18n'
-import type { HotkeyScopeKey } from '../SettingsShell'
+import type { HotkeyScopeKey } from '../useSettingsHotkeyRecorder'
 import type { Settings as SettingsData } from '../../api/tauri'
-import { DEFAULT_HOTKEYS } from '../hotkeyDefaults'
-import { formatHotkey, getPlatform } from '../utils'
+import { formatHotkey, getPlatform, HOTKEY_PRESETS } from '../public/hotkeys'
 
 interface HotkeysTabProps {
   settings: SettingsData
@@ -92,17 +91,17 @@ export function HotkeysTab({
 
   const handleRestoreDefaults = () => {
     onUpdateSettings({
-      hotkey: DEFAULT_HOTKEYS.hotkey,
-      chatHotkey: DEFAULT_HOTKEYS.chatHotkey,
-      closeChatHotkey: DEFAULT_HOTKEYS.closeChatHotkey,
+      hotkey: HOTKEY_PRESETS.hotkey,
+      chatHotkey: HOTKEY_PRESETS.chatHotkey,
+      closeChatHotkey: HOTKEY_PRESETS.closeChatHotkey,
     })
     onUpdateScreenshotTranslation({
-      hotkey: DEFAULT_HOTKEYS.screenshotHotkey,
-      textHotkey: DEFAULT_HOTKEYS.screenshotTextHotkey,
-      replaceHotkey: DEFAULT_HOTKEYS.screenshotReplaceHotkey,
+      hotkey: HOTKEY_PRESETS.screenshotHotkey,
+      textHotkey: HOTKEY_PRESETS.screenshotTextHotkey,
+      replaceHotkey: HOTKEY_PRESETS.screenshotReplaceHotkey,
     })
-    onUpdateScreenshotAnnotate({ hotkey: DEFAULT_HOTKEYS.screenshotAnnotateHotkey })
-    onUpdateLens({ hotkey: DEFAULT_HOTKEYS.lensHotkey })
+    onUpdateScreenshotAnnotate({ hotkey: HOTKEY_PRESETS.screenshotAnnotateHotkey })
+    onUpdateLens({ hotkey: HOTKEY_PRESETS.lensHotkey })
     setCheckBanner({ ok: true, lines: [t.hotkeyRestoreDone] })
   }
 

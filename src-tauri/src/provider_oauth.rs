@@ -213,7 +213,7 @@ fn device_id() -> &'static str {
             .unwrap_or(id);
         if std::fs::create_dir_all(&root).is_ok() {
             if let Ok(json) = serde_json::to_string(&saved) {
-                let _ = crate::chat::storage::atomic_write(&path, &json, "OAuth device ID");
+                let _ = crate::atomic_file::atomic_write(&path, &json, "OAuth device ID");
             }
         }
         saved
@@ -960,13 +960,10 @@ pub fn header_pairs(provider: &ModelProvider) -> Vec<(String, String)> {
 }
 
 pub fn apply_headers(
-    mut request: reqwest::RequestBuilder,
+    request: reqwest::RequestBuilder,
     provider: &ModelProvider,
 ) -> reqwest::RequestBuilder {
-    for (name, value) in crate::provider_request::header_pairs(provider, None) {
-        request = request.header(name, value);
-    }
-    request
+    crate::provider_request::apply(request, provider, None)
 }
 
 #[derive(Default)]

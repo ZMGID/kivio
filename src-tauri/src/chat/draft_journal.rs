@@ -120,7 +120,7 @@ fn append_line(path: &Path, line: &str) -> Result<(), String> {
             compacted.push_str(&serde_json::to_string(&entry).map_err(|error| error.to_string())?);
             compacted.push('\n');
         }
-        storage::atomic_write(path, &compacted, "draft journal")
+        crate::atomic_file::atomic_write(path, &compacted, "draft journal")
     } else {
         let mut file = fs::OpenOptions::new()
             .create(true)

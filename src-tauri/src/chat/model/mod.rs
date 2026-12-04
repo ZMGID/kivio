@@ -3,16 +3,15 @@
 //! Runtime code should exchange `GenerateRequest`, `GenerateOutput`, and `StreamPart`.
 //! Provider-specific JSON belongs inside this module's adapters.
 
-pub(crate) mod context_usage;
+pub(crate) use kivio_agent_sdk::model::context_usage;
 
 pub(crate) mod agent_runtime;
 pub mod anthropic;
-mod error;
 pub mod gemini;
 mod legacy;
 pub mod openai;
 pub mod responses;
-pub mod types;
+pub use kivio_agent_sdk::model::types;
 
 use crate::chat::provider_runtime::ProviderRuntimeState;
 use crate::chat::request_debug::RequestDebugState;
@@ -21,10 +20,12 @@ use crate::state::AppState;
 use crate::usage::UsageRecordInput;
 
 use anthropic::AnthropicMessagesProvider;
-pub use error::extract_status_code;
-pub(crate) use error::is_permanent_provider_error;
-pub use error::{is_missing_stream_terminal_error, stream_read_error, ModelError, ModelErrorKind};
 use gemini::GeminiProvider;
+pub(crate) use kivio_agent_sdk::model::is_permanent_provider_error;
+pub use kivio_agent_sdk::model::{
+    extract_status_code, is_missing_stream_terminal_error, stream_read_error, ModelError,
+    ModelErrorKind,
+};
 pub use legacy::{
     generate_request_from_model_messages, generate_request_from_openai_messages,
     split_workbench_system_suffix, WORKBENCH_LOCATION_PROMPT_HEAD,
@@ -40,6 +41,91 @@ struct ModelTransport<'a> {
     retry_attempts: usize,
     request_debug: &'a (dyn Fn() -> Option<&'a RequestDebugState> + Sync),
     record_usage: &'a (dyn Fn(UsageRecordInput<'_>) + Sync),
+}
+
+fn request_label(request: &GenerateRequest, fallback: &str) -> String {
+    if request.metadata.label.trim().is_empty() {
+        fallback.to_owned()
+    } else {
+        request.metadata.label.clone()
+    }
+}
+
+impl ModelTransport<'_> {
+    fn start_call<'a>(
+        &'a self,
+        provider: &'a ModelProvider,
+        request: &'a GenerateRequest,
+        label: &'a str,
+    ) -> ModelCall<'a> {
+        ModelCall {
+            record_usage: self.record_usage,
+            provider,
+            request,
+            label,
+            started_at: chrono::Local::now().timestamp(),
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+/// Timing and ledger attribution for one buffered or streamed provider request.
+/// A provider continuation starts a separate call, including when it is hidden from the UI.
+struct ModelCall<'a> {
+    record_usage: &'a (dyn Fn(UsageRecordInput<'_>) + Sync),
+    provider: &'a ModelProvider,
+    request: &'a GenerateRequest,
+    label: &'a str,
+    started_at: i64,
+    started: std::time::Instant,
+}
+
+impl ModelCall<'_> {
+    fn failed(&self, error: &str) {
+        self.record(Err(error), None);
+    }
+
+    fn succeeded(&self, output: &GenerateOutput, first_token_ms: Option<u64>) {
+        self.record(Ok(output), first_token_ms);
+    }
+
+    fn record(&self, outcome: Result<&GenerateOutput, &str>, first_token_ms: Option<u64>) {
+        let duration_ms = self.started.elapsed().as_millis() as u64;
+        let metadata = &self.request.metadata;
+        let source = metadata
+            .usage_source
+            .clone()
+            .unwrap_or_else(|| crate::usage::chat_usage_source_for_label(self.label));
+        let operation = metadata
+            .usage_operation
+            .clone()
+            .unwrap_or_else(|| crate::usage::operation_from_label(self.label));
+        let error = outcome.err();
+        (self.record_usage)(UsageRecordInput {
+            provider: self.provider,
+            model: &self.request.model,
+            source: &source,
+            operation: &operation,
+            status: error.map_or("success", crate::usage::failure_status_from_message),
+            status_code: match error {
+                Some(error) => extract_status_code(error),
+                None => Some(200),
+            },
+            usage: outcome.ok().and_then(|output| output.usage.clone()),
+            usage_source: if outcome.is_ok() {
+                "provider_reported"
+            } else {
+                "missing"
+            },
+            started_at: self.started_at,
+            duration_ms,
+            first_token_ms,
+            reasoning_effort: crate::usage::reasoning_effort_for_request(self.request),
+            conversation_id: metadata.conversation_id.clone(),
+            message_id: metadata.message_id.clone(),
+            error_kind: error.map(crate::usage::error_kind_from_message),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1016,6 +1102,9 @@ mod anonymous_http_tests {
                 output.billing_usage.as_ref().unwrap().output_tokens,
                 Some(3)
             );
+            let ledger = crate::usage::today_usage(&state.usage_dir).unwrap().summary;
+            assert_eq!(ledger.successful_requests, 2);
+            assert_eq!((ledger.input_tokens, ledger.output_tokens), (8, 3));
             let requests = server.await.unwrap();
             assert_eq!(requests.len(), 2);
             let second: serde_json::Value =
@@ -1455,6 +1544,9 @@ mod anonymous_http_tests {
                     assert_eq!(error.provider_code.as_deref(), Some("auth_required"));
                     assert!(!error.is_retryable_stream_error());
                     assert!(error.message.contains("server requires authentication"));
+                    let ledger = crate::usage::today_usage(&state.usage_dir).unwrap().summary;
+                    assert_eq!(ledger.total_requests, 1);
+                    assert_eq!(ledger.failed_requests, 1);
                     let captured = server.await.unwrap();
                     assert_eq!(captured.len(), 1, "auth failure must not retry");
                     assert_anonymous(&captured[0]);

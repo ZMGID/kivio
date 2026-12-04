@@ -41,15 +41,7 @@ jobs:
         run: npm run build -- --bundles dmg
 
       - name: Verify signature and resources in macOS DMG
-        run: |
-          set -euo pipefail
-          mount_dir=$(mktemp -d)
-          dmg=$(find src-tauri/target/release/bundle/dmg -name '*.dmg' -print -quit)
-          test -n "$dmg"
-          hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$dmg"
-          trap 'hdiutil detach "$mount_dir"; rmdir "$mount_dir"' EXIT
-          resources="$mount_dir/Kivio Desktop.app/Contents/Resources"
-          node scripts/check-desktop-package.mjs --resources-dir "$resources" --macos-app "$mount_dir/Kivio Desktop.app"
+        run: bash scripts/check-macos-dmg.sh src-tauri/target/release/bundle/dmg
 
       - name: Upload macOS test installer
         uses: actions/upload-artifact@v4

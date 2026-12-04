@@ -97,7 +97,7 @@ pub(crate) fn delete_media_job_in(root: &Path, media_root: &Path, id: &str) -> R
     let previous_len = removed.len();
     removed.retain(|artifact| !artifact.starts_with(&prefix));
     if removed.len() != previous_len {
-        super::storage::atomic_write(
+        crate::atomic_file::atomic_write(
             &removed_path(root),
             &serde_json::to_string(&removed).map_err(|e| e.to_string())?,
             "artifact removed",
@@ -142,7 +142,7 @@ fn delete_media_directory(
     }
     if let Err(error) = fs::remove_dir(directory) {
         if let Some(saved) = saved {
-            super::storage::atomic_write(&metadata, &saved, "media job")
+            crate::atomic_file::atomic_write(&metadata, &saved, "media job")
                 .map_err(|restore| format!("删除目录失败：{error}；恢复任务记录失败：{restore}"))?;
         }
         return Err(format!(
@@ -192,7 +192,7 @@ fn load(root: &Path, id: &str) -> Result<ArtifactRecord, String> {
 }
 
 fn save(root: &Path, record: &ArtifactRecord) -> Result<(), String> {
-    super::storage::atomic_write(
+    crate::atomic_file::atomic_write(
         &record_path(root, &record.id)?,
         &serde_json::to_string(record).map_err(|e| e.to_string())?,
         "artifact",
@@ -213,7 +213,7 @@ fn load_removed(root: &Path) -> HashSet<String> {
 fn mark_removed(root: &Path, id: &str) -> Result<(), String> {
     let mut removed = load_removed(root);
     removed.insert(id.to_string());
-    super::storage::atomic_write(
+    crate::atomic_file::atomic_write(
         &removed_path(root),
         &serde_json::to_string(&removed).map_err(|e| e.to_string())?,
         "artifact removed",
@@ -417,7 +417,8 @@ fn forget_conversation_in(root: &Path, conversation_id: &str) {
         if let Ok(mut imported) = serde_json::from_slice::<HashMap<String, u64>>(&bytes) {
             if imported.remove(conversation_id).is_some() {
                 if let Ok(json) = serde_json::to_string(&imported) {
-                    let _ = super::storage::atomic_write(&cache, &json, "artifact import cache");
+                    let _ =
+                        crate::atomic_file::atomic_write(&cache, &json, "artifact import cache");
                 }
             }
         }
@@ -1135,7 +1136,7 @@ pub async fn chat_artifacts_list(
                 }
             }
             if cache_changed {
-                if super::storage::atomic_write(
+                if crate::atomic_file::atomic_write(
                     &import_cache,
                     &serde_json::to_string(&imported).map_err(|e| e.to_string())?,
                     "artifact import cache",

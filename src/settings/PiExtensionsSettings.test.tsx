@@ -3,7 +3,7 @@ import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { externalCliSettingsApi, type PiExtensionInventory } from '../api/externalCliSettings'
 import { PiExtensionsSettings } from './PiExtensionsSettings'
-import { resetPiExtensionsOperationState } from './piExtensionsOperation'
+import { resetPiExtensionsOperationState } from './piInventories'
 import { open } from '@tauri-apps/plugin-dialog'
 
 vi.mock('../api/externalCliSettings', () => ({
@@ -94,6 +94,15 @@ describe('PiExtensionsSettings', () => {
     vi.mocked(externalCliSettingsApi.piExtensionInstall).mockResolvedValue({ output: 'installed' })
     vi.mocked(externalCliSettingsApi.piExtensionUpdate).mockResolvedValue({ output: 'updated' })
     vi.mocked(externalCliSettingsApi.piExtensionRemove).mockResolvedValue({ output: 'removed' })
+  })
+
+  it('clears the previous package list when a manual rescan fails', async () => {
+    render(<PiExtensionsSettings lang="zh" onBack={vi.fn()} />)
+    await screen.findByText('pi-mcp-adapter')
+    vi.mocked(externalCliSettingsApi.piExtensionsInventory).mockRejectedValueOnce(new Error('inventory unavailable'))
+    fireEvent.click(screen.getByRole('button', { name: '重新扫描' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('inventory unavailable')
+    expect(screen.queryByText('pi-mcp-adapter')).not.toBeInTheDocument()
   })
 
   it('lists packages and local extensions with safe toggle states', async () => {

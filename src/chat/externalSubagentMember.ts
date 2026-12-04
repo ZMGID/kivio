@@ -3,8 +3,7 @@ import { parsedRecord, record, subagentProgress, text } from '../api/subagents'
 import { formatTokensK } from '../utils/tokens'
 import { externalSubagentInput, geminiSubagentTitle, lifecycleSubagentProvider, resumedSubagentName, toolRecordId, toolRecordRawName, type LifecycleSubagentProvider } from './segments'
 import { normalizeToolCallStatus } from './toolStatus'
-import type { SharedSubagentMember } from './SharedSubagentGroup'
-import type { ToolCallRecord } from './types'
+import type { SharedSubagentMember, ToolCallRecord } from './types'
 
 export const ExternalSubagentRuntimeContext = createContext<string | undefined>(undefined)
 

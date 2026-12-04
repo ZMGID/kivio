@@ -1434,14 +1434,10 @@ pub(crate) fn search_knowledge<'a>(
         if query.is_empty() {
             return Err("knowledge_search query is empty".to_string());
         }
-        let default_top_k = (settings.knowledge_base.top_k as usize).clamp(1, 20);
         let top_k = arguments
             .get("top_k")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
-            .filter(|n| *n > 0)
-            .unwrap_or(default_top_k)
-            .min(20);
+            .map(|n| n as usize);
 
         let Some(conversation_id) = conversation_id else {
             return Err("Knowledge search requires a conversation.".to_string());
@@ -1476,36 +1472,12 @@ pub(crate) fn search_knowledge<'a>(
             kb_ids
         };
 
-        // Build the retrieval request from settings; the orchestrator owns
-        // embed → recall → fuse → rerank → threshold → context select so the
-        // Retrieval Test command runs the exact same core.
-        let kbcfg = &settings.knowledge_base;
-        let (w_vec, w_kw) = if kbcfg.hybrid_enabled {
-            (kbcfg.weight_vector, kbcfg.weight_keyword)
-        } else {
-            (1.0, 0.0)
-        };
-        let rerank = (!kbcfg.rerank_provider_id.trim().is_empty()
-            && !kbcfg.rerank_model.trim().is_empty())
-        .then(|| kb::retrieval::RerankConfig {
-            provider_id: kbcfg.rerank_provider_id.clone(),
-            model: kbcfg.rerank_model.clone(),
-        });
-        // Over-fetch the candidate pool (independently configurable, D4) so
-        // fusion/rerank see beyond the final context size.
-        let candidate_k = kbcfg.candidate_k_clamped();
-        let req = kb::retrieval::RetrievalRequest {
-            query: query.clone(),
+        let req = kb::retrieval::RetrievalRequest::from_settings(
+            &settings.knowledge_base,
+            query,
             kb_ids,
-            candidate_k,
-            rerank_top_k: kbcfg.rerank_top_k_clamped(),
-            context_top_k: top_k,
-            weight_vector: w_vec,
-            weight_keyword: w_kw,
-            rerank,
-            min_score: kbcfg.min_score.clamp(0.0, 1.0),
-        };
-
+            top_k,
+        );
         let resp = kb::retrieval::retrieve(app, state, settings, &req).await?;
         let warning = resp.warning();
         let all_hits = resp.hits;

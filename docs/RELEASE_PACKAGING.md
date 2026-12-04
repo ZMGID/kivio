@@ -77,11 +77,10 @@ GitHub release packaging (this is the official path — do not build installers 
 
 `src-tauri/tauri.conf.json` controls app resources.
 
-After Tauri copies resources, `src-tauri/build.rs` prunes files no longer present
-in the source from the profile's `skills/`, `word/` and `licenses/` directories. Keep
-these directory mappings aligned with `bundle.resources`; this prevents retired
-skills from surviving incremental builds. Resource roots are watched for additions
-and removals. The cleanup does not touch user-installed skills or app data.
+After Tauri copies the configured resources, `src-tauri/build.rs` prunes retired
+files from the profile's `licenses/`, `plugins/`, `skills/`, and `word/` directories
+when the effective Tauri resource map gives a single source directory ownership
+of that output. Tauri watches the source directory roots for additions and removals.
 
 From the repository root, validate this behavior with `cargo test --manifest-path src-tauri/Cargo.toml --test bundled-resources` (on Windows,
 use `scripts/win-cargo-test.ps1 --test bundled-resources`).

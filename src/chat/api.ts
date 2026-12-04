@@ -104,6 +104,22 @@ export const CHAT_AGENT_RUNTIME: AgentRuntimeConfig = {
   externalAgentPreset: null,
 }
 
+type RuntimeField = string | null | undefined
+
+function normalizeExternalRuntimeFields(
+  runtime: AgentRuntimeConfig,
+  resolve: (camel: RuntimeField, snake: RuntimeField) => string | null,
+) {
+  return {
+    externalAgentId: resolve(runtime.externalAgentId, runtime.external_agent_id),
+    externalModel: resolve(runtime.externalModel, runtime.external_model),
+    externalReasoning: resolve(runtime.externalReasoning, runtime.external_reasoning),
+    externalServiceTier: resolve(runtime.externalServiceTier, runtime.external_service_tier),
+    externalSandbox: resolve(runtime.externalSandbox, runtime.external_sandbox),
+    externalAgentPreset: resolve(runtime.externalAgentPreset, runtime.external_agent_preset),
+  }
+}
+
 export function normalizeAgentRuntime(
   conversation?: Pick<Conversation, 'agent_runtime' | 'agentRuntime'> | Pick<ConversationListItem, 'agent_runtime' | 'agentRuntime'> | null,
 ): AgentRuntimeConfig {
@@ -114,14 +130,11 @@ export function normalizeAgentRuntime(
   if (raw.kind === 'chat') {
     return { ...CHAT_AGENT_RUNTIME }
   }
+  const fields = normalizeExternalRuntimeFields(raw, (camel, snake) => camel ?? snake ?? null)
   return {
     kind: 'external',
-    externalAgentId: raw.externalAgentId ?? raw.external_agent_id ?? null,
-    externalModel: raw.externalModel ?? raw.external_model ?? 'default',
-    externalReasoning: raw.externalReasoning ?? raw.external_reasoning ?? null,
-    externalServiceTier: raw.externalServiceTier ?? raw.external_service_tier ?? null,
-    externalSandbox: raw.externalSandbox ?? raw.external_sandbox ?? null,
-    externalAgentPreset: raw.externalAgentPreset ?? raw.external_agent_preset ?? null,
+    ...fields,
+    externalModel: fields.externalModel ?? 'default',
   }
 }
 
@@ -2272,12 +2285,10 @@ export const chatApi = {
     }
     const payload = {
       kind: agentRuntime.kind,
-      externalAgentId: agentRuntime.externalAgentId ?? null,
-      externalModel: agentRuntime.externalModel ?? null,
-      externalReasoning: agentRuntime.externalReasoning ?? null,
-      externalServiceTier: agentRuntime.externalServiceTier ?? null,
-      externalSandbox: agentRuntime.externalSandbox ?? null,
-      externalAgentPreset: agentRuntime.externalAgentPreset ?? null,
+      // An explicit camelCase null clears a saved selection.
+      ...normalizeExternalRuntimeFields(agentRuntime, (camel, snake) =>
+        agentRuntime.kind === 'external' && camel === undefined ? snake ?? null : camel ?? null,
+      ),
     }
     const result = await invoke<{ success: boolean; conversation: Conversation }>(
       'chat_set_agent_runtime',

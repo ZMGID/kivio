@@ -3,7 +3,7 @@ import type { ReactNode } from 'react'
 import type { Settings } from '../../api/tauri'
 import { HotkeyInput, Select, Toggle } from '../../settings/public/controls'
 import type { I18n } from '../../components/i18n'
-import { buildHotkey, formatHotkey, getPlatform } from '../../settings/public/hotkeys'
+import { buildHotkey, formatHotkey, getPlatform, HOTKEY_PRESETS } from '../../settings/public/hotkeys'
 import { OnboardingFormRow } from '../OnboardingFormRow'
 import { OnboardingBlock, OnboardingStepFrame } from '../OnboardingStepFrame'
 
@@ -113,7 +113,7 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
         label: t.chatHotkeyLabel,
         hint: t.onboardingHotkeyChatHint,
         value: settings.chatHotkey || '',
-        placeholder: 'CommandOrControl+Shift+K',
+        placeholder: HOTKEY_PRESETS.chatHotkey,
         onClear: () => onChange({ ...settings, chatHotkey: '' }),
       }],
     },
@@ -124,7 +124,7 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
         label: t.onboardingHotkeyLens,
         hint: t.onboardingHotkeyLensHint,
         value: settings.lens.hotkey,
-        placeholder: 'CommandOrControl+Shift+G',
+        placeholder: HOTKEY_PRESETS.lensHotkey,
         onClear: () => onChange({
           ...settings,
           lens: { ...settings.lens, hotkey: '' },
@@ -138,7 +138,7 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
         label: t.onboardingHotkeyTranslator,
         hint: t.onboardingHotkeyTranslatorHint,
         value: settings.hotkey || '',
-        placeholder: 'CommandOrControl+Alt+T',
+        placeholder: HOTKEY_PRESETS.hotkey,
         onClear: () => onChange({ ...settings, hotkey: '' }),
       }],
     },
@@ -170,7 +170,7 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
           label: t.onboardingHotkeyScreenshot,
           hint: t.onboardingHotkeyScreenshotHint,
           value: settings.screenshotTranslation.hotkey,
-          placeholder: 'CommandOrControl+Shift+A',
+          placeholder: HOTKEY_PRESETS.screenshotHotkey,
           onClear: () => onChange({
             ...settings,
             screenshotTranslation: { ...settings.screenshotTranslation, hotkey: '' },
@@ -181,7 +181,7 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
           label: t.onboardingHotkeySelectedText,
           hint: t.onboardingHotkeySelectedTextHint,
           value: settings.screenshotTranslation.textHotkey,
-          placeholder: 'CommandOrControl+Shift+T',
+          placeholder: HOTKEY_PRESETS.screenshotTextHotkey,
           onClear: () => onChange({
             ...settings,
             screenshotTranslation: { ...settings.screenshotTranslation, textHotkey: '' },
@@ -192,7 +192,7 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
           label: t.onboardingHotkeyReplace,
           hint: t.onboardingHotkeyReplaceHint,
           value: settings.screenshotTranslation?.replaceHotkey || '',
-          placeholder: 'CommandOrControl+Shift+R',
+          placeholder: HOTKEY_PRESETS.screenshotReplaceHotkey,
           onClear: () => onChange({
             ...settings,
             screenshotTranslation: { ...settings.screenshotTranslation, replaceHotkey: '' },

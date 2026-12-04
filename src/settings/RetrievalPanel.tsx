@@ -2,34 +2,21 @@
 // 折叠的「高级」（候选池 / 送重排数 / 相关性阈值）。统一用 SettingsGroup idiom。
 import { type ModelProvider, type KnowledgeBaseConfig } from '../api/tauri'
 import { type Lang } from '../components/i18n'
+import { DEFAULT_KNOWLEDGE_BASE_CONFIG } from '../generated/knowledgeBase'
 import { SettingsGroup, Input, Select, SettingRow, SliderField } from './components'
 
-const DEFAULT: KnowledgeBaseConfig = {
-  hybridEnabled: true,
-  weightVector: 1,
-  weightKeyword: 1,
-  rerankProviderId: '',
-  rerankModel: '',
-  chunkTokens: 480,
-  topK: 5,
-  candidateK: 60,
-  rerankTopK: 20,
-  minScore: 0,
-}
-
 export function RetrievalPanel({
-  config,
+  config: cfg,
   providers,
   lang,
   onChange,
 }: {
-  config?: KnowledgeBaseConfig
+  config: KnowledgeBaseConfig
   providers: ModelProvider[]
   lang: Lang
   onChange: (next: KnowledgeBaseConfig) => void
 }) {
   const t = (zh: string, en: string) => (lang === 'zh' ? zh : en)
-  const cfg = config ?? DEFAULT
   const patch = (u: Partial<KnowledgeBaseConfig>) => onChange({ ...cfg, ...u })
 
   const enabled = providers.filter((p) => p.enabled !== false)
@@ -60,8 +47,8 @@ export function RetrievalPanel({
                   if (m.id === 'vector') patch({ hybridEnabled: false })
                   else patch({
                     hybridEnabled: true,
-                    weightVector: m.id === 'keyword' ? 0 : cfg.weightVector > 0 ? cfg.weightVector : 1,
-                    weightKeyword: cfg.weightKeyword > 0 ? cfg.weightKeyword : 1,
+                    weightVector: m.id === 'keyword' ? 0 : cfg.weightVector > 0 ? cfg.weightVector : DEFAULT_KNOWLEDGE_BASE_CONFIG.weightVector,
+                    weightKeyword: cfg.weightKeyword > 0 ? cfg.weightKeyword : DEFAULT_KNOWLEDGE_BASE_CONFIG.weightKeyword,
                   })
                 }}
               >
@@ -160,8 +147,8 @@ export function RetrievalPanel({
             <Input
               type="number"
               className="w-28"
-              value={String(cfg.candidateK ?? 60)}
-              onChange={(v) => patch({ candidateK: Math.min(200, Math.max(20, Number(v) || 60)) })}
+              value={String(cfg.candidateK ?? DEFAULT_KNOWLEDGE_BASE_CONFIG.candidateK)}
+              onChange={(v) => patch({ candidateK: Math.min(200, Math.max(20, Number(v) || DEFAULT_KNOWLEDGE_BASE_CONFIG.candidateK)) })}
             />
           </SettingRow>
           <SettingRow
@@ -171,8 +158,8 @@ export function RetrievalPanel({
             <Input
               type="number"
               className="w-28"
-              value={String(cfg.rerankTopK ?? 20)}
-              onChange={(v) => patch({ rerankTopK: Math.min(50, Math.max(5, Number(v) || 20)) })}
+              value={String(cfg.rerankTopK ?? DEFAULT_KNOWLEDGE_BASE_CONFIG.rerankTopK)}
+              onChange={(v) => patch({ rerankTopK: Math.min(50, Math.max(5, Number(v) || DEFAULT_KNOWLEDGE_BASE_CONFIG.rerankTopK)) })}
             />
           </SettingRow>
           <SettingRow
@@ -185,8 +172,8 @@ export function RetrievalPanel({
             <Input
               type="number"
               className="w-28"
-              value={String(cfg.minScore ?? 0)}
-              onChange={(v) => patch({ minScore: Math.min(1, Math.max(0, Number(v) || 0)) })}
+              value={String(cfg.minScore ?? DEFAULT_KNOWLEDGE_BASE_CONFIG.minScore)}
+              onChange={(v) => patch({ minScore: Math.min(1, Math.max(0, Number(v) || DEFAULT_KNOWLEDGE_BASE_CONFIG.minScore)) })}
             />
           </SettingRow>
         </div>

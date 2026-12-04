@@ -32,9 +32,9 @@
 //! Both run once at the very start of app startup, before any window creation
 //! or CLI probing. Because every downstream subprocess (detection,
 //! `spawn_agent`, MCP stdio servers, skill scripts) inherits the process
-//! `PATH`, a single fix here covers all of them. Both are read-only,
-//! never panic, never block startup, and are harmless to re-run / no-ops in
-//! `dev` (where the process already has the full `PATH`; merge dedups it).
+//! `PATH`, a single fix here covers all of them. An unsuccessful shell probe
+//! falls back to the known paths. The merge deduplicates paths already present
+//! in a development launch.
 //!
 //! The same GUI-launch gap applies to **locale**. Finder/Dock (macOS) and
 //! explorer (Windows) often hand the process no `LANG` / `LC_*`, so libc
@@ -68,61 +68,10 @@ fn push_unique(
     }
 }
 
-/// Spawn `cmd` (already configured with stdio + `NoConsoleWindow` by the
-/// caller), wait for it to finish on a helper thread, and return its stdout as
-/// a lossy `String` if it exits successfully within `timeout`. Returns `None`
-/// on spawn error, non-zero exit, I/O error, or timeout — so callers fall back
-/// to their defaults. Never panics; timeout cleanup may add only the short
-/// kill/reap margin. Output
-/// post-processing (trim / empty / validity checks) is left to the caller.
-///
-/// Stdout is drained on a helper thread while the caller retains ownership of
-/// the child. On timeout we kill + reap the process and join the reader before
-/// returning, so startup never leaves a zombie process or detached thread.
-/// Shared by the macOS login-shell probe and the Windows profile probe so their
-/// timeout semantics can't drift apart.
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-fn capture_stdout_with_timeout(
-    mut cmd: std::process::Command,
-    timeout: std::time::Duration,
-) -> Option<String> {
-    use std::io::Read;
-
-    let mut child = cmd.spawn().ok()?;
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    };
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let deadline = std::time::Instant::now() + timeout;
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let bytes = reader.join().ok()?.ok()?;
-                return status
-                    .success()
-                    .then(|| String::from_utf8_lossy(&bytes).to_string());
-            }
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            // Timeout or an inability to poll the process: terminate it, reap
-            // it, and join the pipe reader before returning. This avoids both
-            // zombie children and detached helper threads during app startup.
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-        }
-    }
-}
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, test)))]
+mod probe;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use probe::capture_stdout_with_timeout;
 
 // ---------------------------------------------------------------------------
 // macOS
@@ -229,7 +178,6 @@ pub(crate) fn macos_account_shell(timeout: std::time::Duration) -> Option<String
     let mut cmd = Command::new("/usr/bin/dscl");
     cmd.args([".", "-read", &format!("/Users/{user}"), "UserShell"])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .no_console_window();
     let output = capture_stdout_with_timeout(cmd, timeout)?;
@@ -288,7 +236,6 @@ fn read_login_shell_path(shell: &str, timeout: std::time::Duration) -> Option<St
     let mut cmd = Command::new(shell);
     cmd.args(["-l", "-i", "-c", "echo \"$PATH\""])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .no_console_window();
 
@@ -359,7 +306,6 @@ fn profile_shell_path() -> Option<String> {
         "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; $env:PATH",
     ])
     .stdin(Stdio::null())
-    .stdout(Stdio::piped())
     .stderr(Stdio::null())
     .no_console_window();
 
@@ -898,46 +844,6 @@ fn read_registry_path(system: bool) -> Option<String> {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
-    #[test]
-    fn capture_stdout_timeout_terminates_and_reaps_child() {
-        use std::process::{Command, Stdio};
-
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "exec sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-
-        let started = std::time::Instant::now();
-        assert_eq!(
-            capture_stdout_with_timeout(command, std::time::Duration::from_millis(40)),
-            None
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "timeout cleanup should kill and reap promptly"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn capture_stdout_returns_successful_output() {
-        use std::process::{Command, Stdio};
-
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "printf 'probe-ok'"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-
-        assert_eq!(
-            capture_stdout_with_timeout(command, std::time::Duration::from_secs(1)),
-            Some("probe-ok".to_string())
-        );
-    }
     use std::path::PathBuf;
 
     #[test]

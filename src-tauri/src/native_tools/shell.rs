@@ -6,6 +6,7 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use super::{resolve_tool_existing_dir, NativeToolWorkspace};
+use crate::app_data::temp_files::BG_CMD_LOG_PREFIX;
 use crate::settings::{CHAT_TOOL_MAX_TIMEOUT_MS, CHAT_TOOL_MIN_TIMEOUT_MS};
 use crate::state::AppState;
 
@@ -680,10 +681,6 @@ fn is_long_running_dev_command(command: &str) -> bool {
         !matches!(subcommand, Some("build" | "preview" | "optimize"))
     })
 }
-
-/// Filename prefix for per-job background-command logs in temp_dir. App startup
-/// GC and the app-exit sweep both look for this prefix.
-pub const BG_CMD_LOG_PREFIX: &str = "kivio-bgcmd-";
 
 /// Lifecycle of a tracked background command. Mirrors the MCP Tasks status
 /// vocabulary (running/completed/failed/cancelled) in Kivio terms.

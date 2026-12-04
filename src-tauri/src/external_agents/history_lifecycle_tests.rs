@@ -201,17 +201,10 @@ fn external_history_publication_and_recovery_on_real_files() {
         },
     )
     .unwrap();
-    struct ResetFailures;
-    impl Drop for ResetFailures {
-        fn drop(&mut self) {
-            crate::chat::storage::fail_write_under_for_test(None);
-        }
-    }
-    let _reset = ResetFailures;
     tauri::async_runtime::block_on(async {
         let def = get_agent_def("claude").unwrap();
         for label in ["import record", "external agent session", "conversation"] {
-            crate::chat::storage::fail_write_under_for_test(Some((&data, label)));
+            let failure = crate::atomic_file::fail_write_under_for_test(&data, label);
             assert!(import_prepared(
                 app,
                 "proj_history",
@@ -222,7 +215,7 @@ fn external_history_publication_and_recovery_on_real_files() {
             )
             .await
             .is_err());
-            crate::chat::storage::fail_write_under_for_test(None);
+            drop(failure);
             assert!(bound_sessions(app).is_empty());
             assert!(
                 std::fs::read_dir(data.join("external-agent-sessions"))
@@ -286,7 +279,7 @@ fn external_history_publication_and_recovery_on_real_files() {
             Some(root.clone())
         );
 
-        crate::chat::storage::fail_write_under_for_test(Some((&data, "index")));
+        let failure = crate::atomic_file::fail_write_under_for_test(&data, "index");
         let error = import_prepared(
             app,
             "proj_history",
@@ -311,7 +304,7 @@ fn external_history_publication_and_recovery_on_real_files() {
                 .len(),
             2
         );
-        crate::chat::storage::fail_write_under_for_test(None);
+        drop(failure);
         assert_eq!(
             import_prepared(
                 app,
@@ -441,7 +434,7 @@ fn external_history_publication_and_recovery_on_real_files() {
                 .count()
         };
         let before_dirs = attachment_dirs();
-        crate::chat::storage::fail_write_under_for_test(Some((&data, "conversation")));
+        let failure = crate::atomic_file::fail_write_under_for_test(&data, "conversation");
         assert!(crate::chat::commands::mutations::chat_fork_conversation(
             app.clone(),
             app.state(),
@@ -451,7 +444,7 @@ fn external_history_publication_and_recovery_on_real_files() {
         )
         .await
         .is_err());
-        crate::chat::storage::fail_write_under_for_test(None);
+        drop(failure);
         assert_eq!(attachment_dirs(), before_dirs);
         let before = repository(app).get(app, &source_id).await.unwrap();
         let source_bytes =
@@ -557,7 +550,7 @@ fn external_history_publication_and_recovery_on_real_files() {
         )
         .await
         .is_err());
-        crate::chat::storage::fail_write_under_for_test(Some((&data, "conversation")));
+        let failure = crate::atomic_file::fail_write_under_for_test(&data, "conversation");
         assert!(save_answer(
             app,
             &mut conversation,
@@ -567,7 +560,7 @@ fn external_history_publication_and_recovery_on_real_files() {
         )
         .await
         .is_err());
-        crate::chat::storage::fail_write_under_for_test(None);
+        drop(failure);
         assert!(repository(app)
             .get(app, branch_id)
             .await
@@ -778,7 +771,7 @@ fn external_history_publication_and_recovery_on_real_files() {
             .unwrap();
         let mut legacy = repository(app).get(app, &empty_id).await.unwrap();
         let generation = state.chat_runtime().begin_generation(&empty_id);
-        crate::chat::storage::fail_write_under_for_test(Some((&data, "index")));
+        let failure = crate::atomic_file::fail_write_under_for_test(&data, "index");
         assert!(crate::external_agents::run::prepare_history_transition(
             app,
             &mut legacy,
@@ -787,7 +780,7 @@ fn external_history_publication_and_recovery_on_real_files() {
         )
         .await
         .is_err());
-        crate::chat::storage::fail_write_under_for_test(None);
+        drop(failure);
         legacy = repository(app).get(app, &empty_id).await.unwrap();
         assert!(legacy.external_history.is_some());
         crate::external_agents::run::prepare_history_transition(

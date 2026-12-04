@@ -1,11 +1,12 @@
 import { act, renderHook } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
-import { getSettingsCached, refreshSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
+import { getSettingsCached, peekSettings, refreshSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
 import { useChatToolIndicator } from './useChatToolIndicator'
 import { DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
 
-vi.mock('../../api/tauri', () => ({
+vi.mock('../../api/tauri', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/tauri')>(),
   isTauriRuntime: () => true,
   api: {
     chatMcpListTools: vi.fn(),
@@ -14,6 +15,7 @@ vi.mock('../../api/tauri', () => ({
 }))
 vi.mock('../../api/settingsCache', () => ({
   getSettingsCached: vi.fn(),
+  peekSettings: vi.fn(),
   refreshSettings: vi.fn(),
   subscribeSettings: vi.fn(),
   updateSettingsCached: vi.fn(),
@@ -22,6 +24,7 @@ vi.mock('../../api/settingsCache', () => ({
 const mockList = vi.mocked(api.chatMcpListTools)
 const mockServerState = vi.mocked(api.onMcpServerState)
 const mockGet = vi.mocked(getSettingsCached)
+const mockPeek = vi.mocked(peekSettings)
 const mockRefresh = vi.mocked(refreshSettings)
 const mockSubscribe = vi.mocked(subscribeSettings)
 const mockUpdate = vi.mocked(updateSettingsCached)
@@ -57,6 +60,8 @@ beforeEach(() => {
   settings = makeSettings()
   serverStateListener = null
   settingsListener = null
+  mockPeek.mockReset()
+  mockPeek.mockReturnValue(null)
   mockGet.mockReset()
   mockGet.mockImplementation(async () => settings)
   mockRefresh.mockReset()
@@ -93,6 +98,7 @@ describe('useChatToolIndicator: snapshot', () => {
     const onSettingsChange = vi.fn()
     const { result } = renderHook(() => useChatToolIndicator({ onSettingsChange }))
     expect(result.current.toolDiscoveryPending).toBe(true)
+    expect(mockGet).not.toHaveBeenCalled()
     expect(mockList).not.toHaveBeenCalled()
 
     await flush()
@@ -106,10 +112,10 @@ describe('useChatToolIndicator: snapshot', () => {
       disabledSkillIds: ['s1'],
       webSearchEnabled: false,
       providerApiFormats: { p1: 'openai_responses', p2: 'anthropic' },
-      providerBaseUrls: { p1: 'https://a', p2: 'https://b' },
       providerOAuthTypes: { p1: 'chatgpt', p2: '' },
     })
     expect(result.current.mcpServers.map((server) => server.id)).toEqual(['srv', 'plugin-office'])
+    expect(result.current.webSearchForProvider('p1', 'builtin')).toEqual({ mode: 'builtin', builtinSupported: true })
   })
 
   it('does not list tools when no tool source is enabled', async () => {
@@ -165,13 +171,48 @@ describe('useChatToolIndicator: reactions', () => {
     expect(mockList).toHaveBeenCalledTimes(2)
   })
 
-  it('mirrors server list changes from the settings subscription immediately', async () => {
+  it('projects settings changes immediately without triggering tool discovery', async () => {
     const { result } = renderHook(() => useChatToolIndicator({ onSettingsChange: vi.fn() }))
     await flush()
     act(() => {
-      settingsListener?.(makeSettings({ chatTools: { servers: [{ id: 'new-only', enabled: true }] } }))
+      settingsListener?.(makeSettings({
+        providers: [{ id: 'p1', apiFormat: 'gemini', request: { oauth: { provider: 'antigravity' } } }],
+        chatTools: { servers: [{ id: 'new-only', enabled: true }] },
+      }))
     })
     expect(result.current.mcpServers.map((server) => server.id)).toEqual(['new-only'])
+    expect(result.current.webSearchForProvider('p1', 'builtin')).toEqual({ mode: 'third_party', builtinSupported: false })
+    expect(mockList).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps newer provider settings when a prior cached read finishes late', async () => {
+    let finishOlderRead!: (previous: Settings) => void
+    mockGet.mockImplementationOnce(() => new Promise(resolve => { finishOlderRead = resolve }))
+    const { result } = renderHook(() => useChatToolIndicator({ onSettingsChange: vi.fn() }))
+    await flush()
+
+    const newer = makeSettings({
+      providers: [{ id: 'p1', apiFormat: 'gemini', request: { oauth: { provider: 'antigravity' } } }],
+    })
+    mockPeek.mockReturnValue(newer)
+    act(() => { settingsListener?.(newer) })
+    await act(async () => { finishOlderRead(settings) })
+
+    expect(result.current.webSearchForProvider('p1', 'builtin')).toEqual({ mode: 'third_party', builtinSupported: false })
+  })
+
+  it('ignores a failed cached catalog read after a newer refresh succeeded', async () => {
+    let rejectObsolete!: (error: Error) => void
+    mockList.mockImplementationOnce(() => new Promise((_, reject) => { rejectObsolete = reject }))
+    const { result } = renderHook(() => useChatToolIndicator({ onSettingsChange: vi.fn() }))
+    await flush()
+
+    await act(async () => { await result.current.refresh() })
+    expect(result.current.enabledToolCount).toBe(2)
+    await act(async () => { rejectObsolete(new Error('obsolete failure')) })
+
+    expect(result.current.enabledToolCount).toBe(2)
+    expect(result.current.toolsDisabledReason).toBe('')
   })
 })
 

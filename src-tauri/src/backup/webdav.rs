@@ -1,5 +1,4 @@
 //! Manual configuration and chat backups. WebDAV credentials and transfer files are excluded.
-use crate::state::AppState;
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -8,7 +7,7 @@ use std::{
     sync::{Mutex, OnceLock},
     time::Duration,
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 use tokio::io::AsyncWriteExt;
 use ts_rs::TS;
 
@@ -523,7 +522,7 @@ pub(crate) async fn webdav_save(
         .map_err(|_| "WebDAV operation in progress")?;
     let path = config_path(&app)?;
     let config = resolve(input, load(&path)?)?;
-    crate::chat::storage::atomic_write(
+    crate::atomic_file::atomic_write(
         &path,
         &serde_json::to_string(&config).map_err(err)?,
         "WebDAV configuration",
@@ -568,7 +567,6 @@ pub(crate) async fn webdav_list(app: AppHandle) -> Result<Vec<WebDavBackup>, Str
 #[tauri::command]
 pub(crate) async fn webdav_upload(
     app: AppHandle,
-    state: State<'_, AppState>,
     kind: Option<WebDavBackupKind>,
 ) -> Result<(), String> {
     let _guard = TRANSFER
@@ -589,7 +587,8 @@ pub(crate) async fn webdav_upload(
     let path = temporary.path().join(&name);
     match kind {
         WebDavBackupKind::Configuration => {
-            crate::commands::export_settings(app, state, path.to_string_lossy().into(), None)?
+            let root = app.path().app_data_dir().map_err(err)?;
+            super::export_configuration(&root, &path)?;
         }
         WebDavBackupKind::Chat => {
             super::export_chat_backup(app, path.to_string_lossy().into()).await?

@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { api, type Settings } from '../api/tauri'
 import { getSettingsCached, getSettingsSnapshotCached, saveSettingsSnapshotCached } from '../api/settingsCache'
 import { makeProvider, makeSettings } from '../settings/tabs/testFixtures'
@@ -15,6 +15,11 @@ vi.mock('../api/settingsCache', async original => ({
   getSettingsSnapshotCached: vi.fn(),
   saveSettingsSnapshotCached: vi.fn(),
 }))
+
+beforeAll(async () => {
+  // Resolve the real wizard module before testing the handoff to the chat draft.
+  await import('../onboarding/public/shell')
+})
 
 afterEach(() => { vi.restoreAllMocks(); window.localStorage.clear() })
 
@@ -49,7 +54,8 @@ it('refreshes the chat draft from the saved setup before the first conversation'
   })
   window.history.replaceState(null, '', '#chat/onboarding')
   render(<Chat onSettingsChange={() => {}} />)
-  fireEvent.click(await screen.findByRole('button', { name: '开始配置' }))
+  await act(() => vi.dynamicImportSettled())
+  fireEvent.click(screen.getByRole('button', { name: '开始配置' }))
   // 引导页铺满整窗：不渲染聊天标题栏带，窗口三键挂在引导自己的顶栏上。
   expect(document.querySelector('.chat-titlebar-strip')).toBeNull()
   expect(screen.getByRole('button', { name: '最小化' }).closest('.ob-top')).not.toBeNull()

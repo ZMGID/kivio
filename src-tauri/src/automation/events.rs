@@ -22,11 +22,18 @@ pub fn run_started(app: &AppHandle, automation_id: &str, run_id: &str) {
             status: Some("running".into()),
             output: None,
             error: None,
+            history_error: None,
         },
     );
 }
 
-pub fn node_started(app: &AppHandle, automation_id: &str, run_id: &str, node_id: &str) {
+pub fn node_started(
+    app: &AppHandle,
+    automation_id: &str,
+    run_id: &str,
+    node_id: &str,
+    history_error: Option<String>,
+) {
     emit(
         app,
         AutomationRunEvent {
@@ -37,6 +44,7 @@ pub fn node_started(app: &AppHandle, automation_id: &str, run_id: &str, node_id:
             status: Some("running".into()),
             output: None,
             error: None,
+            history_error,
         },
     );
 }
@@ -49,6 +57,7 @@ pub fn node_finished(
     status: &str,
     output: Option<String>,
     error: Option<String>,
+    history_error: Option<String>,
 ) {
     emit(
         app,
@@ -60,6 +69,7 @@ pub fn node_finished(
             status: Some(status.into()),
             output,
             error,
+            history_error,
         },
     );
 }
@@ -70,6 +80,7 @@ pub fn run_finished(
     run_id: &str,
     status: &str,
     error: Option<String>,
+    history_error: Option<String>,
 ) {
     emit(
         app,
@@ -81,6 +92,7 @@ pub fn run_finished(
             status: Some(status.into()),
             output: None,
             error,
+            history_error,
         },
     );
 }

@@ -1,12 +1,8 @@
-import path from 'node:path'
 import { expect, test } from '@playwright/test'
-
-const SCREENSHOT_DIR =
-  '/Users/zmair/.gemini/antigravity-cli/brain/f09a0e3c-c774-4b1a-a231-a8a5a89096b0/scratch'
 
 test('full Bot lifecycle in real browser: create from template, kickoff folding, Needs You wakeup, Soul/Memory CAS & Undo, and Settings', async ({
   page,
-}) => {
+}, testInfo) => {
   await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' })
   await page.setViewportSize({ width: 1360, height: 880 })
 
@@ -468,13 +464,13 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await expect(tplDialog).toBeVisible()
   await tplDialog.getByRole('button', { name: '日常与效率' }).click()
   await expect(tplDialog.getByText('默认关闭', { exact: true })).toBeVisible()
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '01-bot-templates-modal.png') })
+  await page.screenshot({ path: testInfo.outputPath('01-bot-templates-modal.png') })
 
   await tplDialog.getByRole('button', { name: '使用此模板…' }).click()
   await expect(createDialog.getByLabel('Bot 名称')).toHaveValue('首席日常助理')
   await expect(createDialog.getByText('daily-briefing')).toBeVisible()
   await expect(createDialog.getByText('预置 1 项定时任务（默认关闭）')).toBeVisible()
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '02-new-bot-modal.png') })
+  await page.screenshot({ path: testInfo.outputPath('02-new-bot-modal.png') })
 
   // 3. 提交创建 -> 自动跳入主对话，验证首轮引导消息已折叠为「正在准备就绪…」，且不污染「最近」列表
   await createDialog.getByRole('button', { name: /创建/ }).click()
@@ -486,7 +482,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   const recentSection = page.locator('section.group\\/conversations')
   await expect(recentSection.getByText('今天查北京天气')).toBeVisible()
   await expect(recentSection.getByText('首席日常助理')).toHaveCount(0)
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '03-bot-home-kickoff.png') })
+  await page.screenshot({ path: testInfo.outputPath('03-bot-home-kickoff.png') })
 
   // 4. 推送 Needs You 事项 -> 验证侧栏与顶栏同时亮起琥珀色「1」徽标 -> 打开右侧「事项」工作台拍板唤醒
   await page.evaluate(() => window.__pushNeedsYouItem('bot_chief_1'))
@@ -500,7 +496,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await fullSyncOption.click()
   await expect(fullSyncOption).toHaveClass(/border-amber-500/)
   await page.getByPlaceholder('补充说明或直接输入指令…').fill('顺便附上上周对比曲线')
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '04-bot-items-needs-you.png') })
+  await page.screenshot({ path: testInfo.outputPath('04-bot-items-needs-you.png') })
 
   await page.getByRole('button', { name: '提交拍板并唤醒' }).click()
   // 拍板后状态流转为「进行中」，待拍板徽标清零
@@ -509,7 +505,9 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
 
   // 5. 切到「记忆」标签 -> CAS 保存 SOUL.md -> 查看变更历史并执行「一键撤销」
   const dock = page.locator('.chat-dock-shell')
-  await dock.getByRole('button', { name: '记忆', exact: true }).click()
+  // On non-macOS the Dock renders its toolbar in the window title bar.
+  const toolbarHost = dock.or(page.locator('.chat-titlebar-dock-tools'))
+  await toolbarHost.getByRole('button', { name: '记忆', exact: true }).click()
   const soulTextarea = dock.locator('textarea').first()
   await expect(soulTextarea).toHaveValue(/首席日常助理/)
   await soulTextarea.fill('# 首席日常助理\n\n统筹日常优先事项、周报与亮色看板交付。\n')
@@ -518,16 +516,16 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
 
   await dock.getByRole('button', { name: '变更历史' }).click()
   await expect(dock.getByText('夜间整理 (Tidy-Up)')).toBeVisible()
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '05-bot-memory-history.png') })
+  await page.screenshot({ path: testInfo.outputPath('05-bot-memory-history.png') })
   await dock.getByRole('button', { name: '一键撤销' }).click()
   await expect(dock.getByText('已撤销', { exact: true })).toBeVisible()
 
   // 6. 切到「Bot 设置」标签 -> 验证大脑选择器、L1 只读开关、Tidy-Up 开关与单槽位连接器预留卡
-  await dock.getByRole('button', { name: 'Bot 设置', exact: true }).click()
+  await toolbarHost.getByRole('button', { name: 'Bot 设置', exact: true }).click()
   await expect(dock.getByText('继承全局个人偏好（L1 只读）')).toBeVisible()
   await expect(dock.getByText('夜间无工具记忆整理（Tidy-Up）')).toBeVisible()
   await expect(dock.getByText('外部渠道连接器（单槽位）')).toBeVisible()
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '06-bot-settings.png') })
+  await page.screenshot({ path: testInfo.outputPath('06-bot-settings.png') })
 
   // 校验关键 IPC 载荷完整性
   const calls = await page.evaluate(() => window.__botTestCalls)

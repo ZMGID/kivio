@@ -1,6 +1,7 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { AutomationRunEvent } from '../api/automationContracts'
 
 beforeEach(() => {
   HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
@@ -8,6 +9,7 @@ beforeEach(() => {
 })
 
 const openExternal = vi.fn(() => Promise.resolve())
+const onAutomationRun = vi.fn<(receive: (event: AutomationRunEvent) => void) => Promise<() => void>>(async () => () => {})
 vi.mock('../api/tauri', () => ({
   api: {
     get openExternal() {
@@ -16,7 +18,7 @@ vi.mock('../api/tauri', () => ({
     get openLocalFile() {
       return vi.fn(() => Promise.resolve())
     },
-    onAutomationRun: () => Promise.resolve(() => {}),
+    get onAutomationRun() { return onAutomationRun },
   },
   isTauriRuntime: () => true,
 }))
@@ -800,6 +802,39 @@ describe('ToolCallBlock', () => {
     expect(screen.getByText('打开工作流')).toBeInTheDocument()
     await user.click(screen.getByText('打开工作流'))
     expect(window.location.hash).toBe('#chat/automations/auto-1')
+  })
+
+  it('shows a live automation history warning and clears it on the next saved checkpoint', () => {
+    let receive!: (event: AutomationRunEvent) => void
+    onAutomationRun.mockImplementationOnce(async (listener) => { receive = listener; return () => {} })
+    render(<ToolCallBlock toolCall={buildToolCall({
+      toolName: 'automation_run', source: 'native', status: 'running',
+      structured_content: { type: 'automation_run', automationId: 'auto-1', runId: 'run-1', name: '日报' },
+    })} />)
+    act(() => receive({
+      automationId: 'auto-1', runId: 'run-1', kind: 'node_started', nodeId: 'notify', historyError: 'disk full',
+    }))
+    expect(screen.getByRole('button', { name: /日报.*正在执行.*运行历史未保存/ })).toBeVisible()
+    expect(screen.getByText('disk full')).toBeVisible()
+    act(() => receive({ automationId: 'auto-1', runId: 'another', kind: 'run_finished', status: 'success' }))
+    expect(screen.getByText('disk full')).toBeVisible()
+    act(() => receive({ automationId: 'auto-1', runId: 'run-1', kind: 'node_finished', nodeId: 'notify', status: 'success' }))
+    expect(screen.queryByText('disk full')).not.toBeInTheDocument()
+    expect(screen.queryByText(/运行历史未保存/)).not.toBeInTheDocument()
+  })
+
+  it('reopens a completed automation tool result whose history could not be saved', () => {
+    render(<ToolCallBlock toolCall={buildToolCall({
+      toolName: 'automation', source: 'native', status: 'success', arguments: { action: 'run', id: 'auto-1' },
+      structured_content: {
+        type: 'automation_run', automationId: 'auto-1', runId: 'run-1', name: '日报', status: 'success',
+        historyError: 'permission denied', nodes: [{ nodeId: 'notify', nodeType: 'action.notify', status: 'success' }],
+      },
+    })} />)
+    expect(screen.getByRole('button', { name: /Run automation 日报.*运行历史未保存/ })).toBeVisible()
+    expect(screen.getByText('permission denied')).toBeVisible()
+    expect(screen.getByText('action.notify')).toBeVisible()
+    expect(screen.queryByText('失败')).not.toBeInTheDocument()
   })
 
   it.each([

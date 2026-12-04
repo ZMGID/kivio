@@ -312,7 +312,7 @@ impl ExternalDiscoveryState {
         snapshots.drain(..excess);
         let result = serde_json::to_string(&snapshots)
             .map_err(|e| e.to_string())
-            .and_then(|text| crate::chat::storage::atomic_write(path, &text, "外部 CLI 模型快照"));
+            .and_then(|text| crate::atomic_file::atomic_write(path, &text, "外部 CLI 模型快照"));
         if let Err(error) = result {
             eprintln!("[external-agent] 保存模型快照失败: {error}");
         }

@@ -84,9 +84,13 @@ beforeEach(() => {
   mocks.reload.mockResolvedValue(undefined)
 })
 
-function mount() {
-  return render(<AutomationCenter items={[]} loading={false} listError="" onReload={mocks.reload}
+async function mount() {
+  const view = render(<AutomationCenter items={[]} loading={false} listError="" onReload={mocks.reload}
     onCreateByChat={() => {}} renderList={(body) => <div data-testid="list">{body}</div>} />)
+  // Opening the draft starts the editor import after the initial route effect.
+  await act(async () => {})
+  await act(() => vi.dynamicImportSettled())
+  return view
 }
 
 const staleRemote = doc({
@@ -109,8 +113,8 @@ async function renameAndWaitForAck(name: string) {
 }
 
 it('saves the remotely refreshed graph when the only local edit is the name', async () => {
-  const view = mount()
-  await waitFor(() => expect(screen.getByTestId('canvas')).toHaveTextContent('kept-node'))
+  const view = await mount()
+  expect(screen.getByTestId('canvas')).toHaveTextContent('kept-node')
   expect(screen.getByTestId('canvas')).not.toHaveTextContent('fresh-node')
   view.unmount()
 
@@ -120,8 +124,8 @@ it('saves the remotely refreshed graph when the only local edit is the name', as
     viewport: { x: 180, y: 48, zoom: 1.2 },
     updatedAt: '2026-10-04T01:00:00Z',
   }))
-  mount()
-  await waitFor(() => expect(screen.getByTestId('canvas')).toHaveTextContent('fresh-node'))
+  await mount()
+  expect(screen.getByTestId('canvas')).toHaveTextContent('fresh-node')
   expect(screen.getByRole('textbox')).toHaveValue('Original')
   mocks.save.mockClear()
 
@@ -138,14 +142,13 @@ it('saves the remotely refreshed graph when the only local edit is the name', as
 })
 
 it('keeps the saved draft when a refresh started on the clean copy resolves later', async () => {
-  const view = mount()
-  await waitFor(() => expect(screen.getByTestId('canvas')).toHaveTextContent('kept-node'))
+  const view = await mount()
+  expect(screen.getByTestId('canvas')).toHaveTextContent('kept-node')
   view.unmount()
 
   let finish!: (value: Automation) => void
   mocks.get.mockImplementation(() => new Promise<Automation>((resolve) => { finish = resolve }))
-  mount()
-  await screen.findByRole('textbox')
+  await mount()
   const acknowledged = await renameAndWaitForAck('Local workflow')
 
   await act(async () => {
@@ -161,8 +164,8 @@ it('keeps the saved draft when a refresh started on the clean copy resolves late
 })
 
 it('keeps a saved edit when a remote read that started clean resolves later', async () => {
-  mount()
-  await waitFor(() => expect(screen.getByTestId('canvas')).toHaveTextContent('kept-node'))
+  await mount()
+  expect(screen.getByTestId('canvas')).toHaveTextContent('kept-node')
   let finish!: (value: Automation) => void
   mocks.get.mockImplementation(() => new Promise<Automation>((resolve) => { finish = resolve }))
   await act(async () => {

@@ -1,7 +1,6 @@
 //! 笔记中心：每篇笔记是 `<app_data>/notes` 下的一个 Markdown 文件。
 //! 应用创建的笔记按标题命名，稳定 ID 与标题、时间戳、文件夹、来源一同存于 frontmatter。
-//! 旧笔记与外部 Markdown 可用文件名作为 ID。frontmatter 解析复用
-//! skills 的 `split_frontmatter`，与 agents / skills 的文件格式约定保持一致。
+//! 旧笔记与外部 Markdown 可用文件名作为 ID。无法解析为 YAML 的旧标量字段仍按原格式读取。
 //!
 //! 组织方式：
 //! - `origin`：`user`（手动新建）| `chat`（对话存来）。缺省 = user，仅记录来源。
@@ -24,9 +23,8 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_shell::ShellExt;
 use uuid::Uuid;
 
-use crate::{
-    chat::storage::atomic_write, skills::parse::split_frontmatter, utils::rename_no_replace,
-};
+use crate::{atomic_file::atomic_write, utils::rename_no_replace};
+use kivio_agent_sdk::skills::parse::split_frontmatter;
 
 // Preserve serialized note/folder writes after moving IPC work off the UI thread.
 static NOTE_WRITES: Mutex<()> = Mutex::new(());
@@ -645,15 +643,11 @@ fn write_folders(app: &AppHandle, folders: &[String]) -> Result<(), String> {
 }
 
 fn list_notes(app: AppHandle) -> Result<Vec<NoteMeta>, String> {
-    app.state::<crate::state::AppState>()
-        .note_catalog
-        .list(&notes_dir(&app)?)
+    app.state::<NoteCatalog>().list(&notes_dir(&app)?)
 }
 
 fn read_note(app: &AppHandle, id: &str) -> Result<(PathBuf, NoteFile), String> {
-    app.state::<crate::state::AppState>()
-        .note_catalog
-        .read(&notes_dir(app)?, id)
+    app.state::<NoteCatalog>().read(&notes_dir(app)?, id)
 }
 
 /// 文件夹清单：folders.json 顺序在前，追加被笔记引用但清单里没有的（容错）。
@@ -1028,9 +1022,7 @@ pub async fn notes_restore(app: AppHandle, id: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn notes_search(app: AppHandle, query: String) -> Result<Vec<NoteMeta>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<crate::state::AppState>()
-            .note_catalog
-            .search(&notes_dir(&app)?, &query)
+        app.state::<NoteCatalog>().search(&notes_dir(&app)?, &query)
     })
     .await
     .map_err(|err| err.to_string())?

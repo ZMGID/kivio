@@ -2,18 +2,21 @@
 mod resources;
 
 fn main() {
-    // Match the effective Tauri identity for headless consumers as well as AppHandle paths.
-    println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
-    println!("cargo:rerun-if-changed=tauri.conf.json");
-    let base: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string("tauri.conf.json").expect("Tauri config"))
-            .expect("valid Tauri config");
-    let overlay: serde_json::Value = std::env::var("TAURI_CONFIG")
-        .map(|value| serde_json::from_str(&value).expect("valid Tauri config overlay"))
-        .unwrap_or(serde_json::Value::Null);
-    let identifier = overlay["identifier"]
-        .as_str()
-        .unwrap_or_else(|| base["identifier"].as_str().unwrap());
+    use tauri_utils::{
+        config::{parse::read_from, BundleResources, Config, WebviewInstallMode},
+        platform::Target,
+        resources::resource_relpath,
+    };
+
+    // Use the same platform config and CLI overlay as tauri-build.
+    let target = Target::from_triple(&std::env::var("TARGET").expect("Cargo target"));
+    let (mut config, _) = read_from(target, std::path::Path::new(".")).expect("Tauri config");
+    if let Ok(overlay) = std::env::var("TAURI_CONFIG") {
+        let overlay = serde_json::from_str(&overlay).expect("valid Tauri config overlay");
+        json_patch::merge(&mut config, &overlay);
+    }
+    let config: Config = serde_json::from_value(config).expect("valid Tauri config");
+    let identifier = config.identifier.as_str();
     assert!(
         matches!(
             identifier,
@@ -99,19 +102,32 @@ fn main() {
     };
     tauri_build::try_build(attributes).expect("Tauri build setup failed");
 
-    // These directory mappings match bundle.resources in tauri.conf.json.
-    // Watch the roots as well as Tauri's individual files so additions/removals
-    // trigger a rebuild. OUT_DIR is <profile>/build/<package-hash>/out.
-    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let target_dir = out_dir.ancestors().nth(3).expect("Cargo output directory");
-    for (source, target) in [
-        ("resources/skills", "skills"),
-        ("resources/word", "word"),
-        ("../docs/licenses", "licenses"),
-    ] {
-        println!("cargo:rerun-if-changed={source}");
-        resources::prune_stale(std::path::Path::new(source), &target_dir.join(target))
-            .unwrap_or_else(|err| panic!("prune bundled {target}: {err}"));
+    // A fixed Windows runtime adds resources outside the configured map.
+    let extra_runtime = target == Target::Windows
+        && matches!(
+            config.bundle.windows.webview_install_mode,
+            WebviewInstallMode::FixedRuntime { .. }
+        );
+    if let Some(BundleResources::Map(mappings)) = &config.bundle.resources {
+        if !extra_runtime {
+            let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let target_dir = out_dir
+                .ancestors()
+                .find(|path| path.file_name() == Some(std::ffi::OsStr::new("build")))
+                .and_then(std::path::Path::parent)
+                .expect("Cargo output directory");
+            let mappings: Vec<_> = mappings
+                .iter()
+                .map(|(source, target)| {
+                    (
+                        source.as_str(),
+                        resource_relpath(std::path::Path::new(target)),
+                    )
+                })
+                .collect();
+            resources::prune_mapped_directories(&mappings, std::path::Path::new("."), target_dir)
+                .expect("prune bundled resources");
+        }
     }
 
     // ScreenCaptureKit 桥接层依赖 Swift Concurrency runtime（libswift_Concurrency.dylib）。

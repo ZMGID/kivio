@@ -1,3 +1,4 @@
+import { conversationBotId } from './conversationFields'
 import type { ExternalModelChange } from './externalModelEffort'
 import { memo, useContext } from 'react'
 import { Brain, ExternalLink, ListTodo, Settings2 } from 'lucide-react'
@@ -95,7 +96,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
 }: ConversationTitlebarControlsProps) {
   // 工作区面板对所有 agent 对话可用；无项目对话里不含 Git。
   const conversationId = conversation?.id ?? null
-  const botId = conversation?.bot_id ?? conversation?.botId ?? null
+  const botId = conversationBotId(conversation)
   const showDockTab = useContext(ChatDockTabContext)
   const { bots } = useBotsSnapshot()
   const bot = findBotById(bots, botId)

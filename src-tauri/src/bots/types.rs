@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use ts_rs::TS;
 
 use crate::chat::types::AgentRuntimeConfig;
 use crate::scheduled_tasks::types::ScheduleRule;
@@ -10,7 +11,7 @@ pub fn is_bot_kickoff_message(content: &str) -> bool {
     content.trim_start().starts_with(BOT_KICKOFF_PREFIX)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum BotAvatar {
     Mascot {
@@ -61,7 +62,7 @@ impl Default for BotRuntimeSelection {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum TidyUpFrequency {
     Night,
@@ -114,7 +115,7 @@ fn default_stale_days() -> u32 {
 
 /// Single-connector slot per Bot (1 Bot <-> at most 1 external IM connector instance).
 /// Secrets are never stored here or in the Bot home folder; only `credential_ref` is kept.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum BotConnectorKind {
     Feishu,
@@ -125,7 +126,7 @@ pub enum BotConnectorKind {
     WebhookCustom,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum BotConnectorSessionRouting {
     HomeChat,
@@ -256,7 +257,7 @@ pub struct BotUpdateInput {
     pub connector: Option<Option<BotConnectorSlot>>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum BotTemplateCategory {
     Daily,
@@ -306,7 +307,7 @@ pub struct BotTemplate {
 
 // ===== Items (Board & State Machine) =====
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum BotItemStatus {
     Planned,
@@ -367,7 +368,7 @@ pub struct BotItemQuestion {
     pub asks: Vec<BotItemAsk>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum BotItemLinkKind {
     Delegation,

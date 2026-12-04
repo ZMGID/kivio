@@ -3,6 +3,7 @@ use super::migration::{
     conversation_has_project_binding, conversation_list_item_has_project_binding,
 };
 use super::*;
+use crate::atomic_file::atomic_write;
 use std::io::Seek;
 
 pub(crate) fn read_conversation_file(path: &Path, id: &str) -> Result<Conversation, String> {

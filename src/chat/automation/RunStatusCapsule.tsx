@@ -10,6 +10,7 @@ export function RunStatusCapsule({
   running,
   runs,
   error,
+  historyUnavailable = false,
   liveStartedAt,
   resetKey,
   onOpenRun,
@@ -17,6 +18,7 @@ export function RunStatusCapsule({
   running: boolean
   runs: AutomationRunSummary[]
   error: string
+  historyUnavailable?: boolean
   liveStartedAt: string | null
   resetKey: string
   onOpenRun?: (runId: string) => void
@@ -52,7 +54,7 @@ export function RunStatusCapsule({
     [error, liveStartedAt, running, runs],
   )
   const head = recent[0]
-  const status = running ? 'running' : error ? 'error' : head?.status ?? 'idle'
+  const status = running ? 'running' : error ? 'error' : head?.status ?? (historyUnavailable ? 'unavailable' : 'idle')
   const origin = running ? undefined : head?.origin
   const time = running ? liveStartedAt : head?.startedAt
   const detail = error || (status === 'cancelled' ? '' : head?.error)
@@ -161,6 +163,8 @@ function statusLabel(t: I18n, status: string) {
   if (status === 'success') return t.chatAutomationStatusSuccess
   if (status === 'error') return t.chatAutomationStatusError
   if (status === 'running') return t.chatAutomationStatusRunning
+  if (status === 'incomplete') return t.chatAutomationHistoryIncomplete
+  if (status === 'unavailable') return t.chatAutomationHistoryUnavailable
   if (status === 'cancelled') return t.chatAutomationCancelled
   if (status === 'idle') return t.chatAutomationNeverRun
   return status

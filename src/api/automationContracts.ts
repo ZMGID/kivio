@@ -188,6 +188,7 @@ export interface AutomationRunEvent {
   status?: string | null
   output?: string | null
   error?: string | null
+  historyError?: string | null
 }
 
 export interface AutomationRunSummary {
@@ -214,6 +215,10 @@ export interface AutomationRun extends AutomationRunSummary {
     output?: string | null
     error?: string | null
   }>
+}
+
+export interface ActiveAutomationRun extends AutomationRun {
+  historyError?: string | null
 }
 
 export interface NodeOutput {

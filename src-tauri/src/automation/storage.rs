@@ -5,6 +5,8 @@ use chrono::{SecondsFormat, Utc};
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
+use crate::atomic_file::atomic_write;
+
 use super::events;
 use super::types::{is_allowed_node_type, Automation, AutomationMeta, SCHEMA_VERSION};
 
@@ -65,14 +67,6 @@ fn validate_graph(automation: &Automation) -> Result<(), String> {
     Ok(())
 }
 
-fn write_atomic(path: &PathBuf, automation: &Automation) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(automation).map_err(|err| err.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|err| format!("write automation failed: {err}"))?;
-    fs::rename(&tmp, path).map_err(|err| format!("commit automation failed: {err}"))?;
-    Ok(())
-}
-
 /// 单次目录遍历读全量图。调度器用它避免「list 拿 meta、再逐条 get」的双倍读盘。
 pub(crate) fn list_full(app: &AppHandle) -> Result<Vec<Automation>, String> {
     let dir = automations_dir(app)?;
@@ -124,7 +118,9 @@ pub(crate) fn save(app: &AppHandle, mut automation: Automation) -> Result<Automa
     }
     automation.updated_at = now_iso();
     validate_graph(&automation)?;
-    write_atomic(&file_path(app, &automation.id)?, &automation)?;
+    let path = file_path(app, &automation.id)?;
+    let json = serde_json::to_string_pretty(&automation).map_err(|err| err.to_string())?;
+    atomic_write(&path, &json, "automation")?;
     events::changed(
         app,
         "saved",

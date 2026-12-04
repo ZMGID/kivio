@@ -12,6 +12,8 @@ use tauri::{
     window::Color, AppHandle, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
+mod chat_route;
+
 /// Every Kivio window starts here so all WebView2 instances share one proxy configuration
 /// (WebView2 rejects differing browser arguments within one process).
 fn new_window<'a>(
@@ -341,12 +343,6 @@ pub fn get_chat_window(app: &AppHandle) -> Option<WebviewWindow> {
 /// 相对 app_data 目录的路由持久化文件名。
 const CHAT_LAST_ROUTE_FILE: &str = "chat-last-route.json";
 
-/// Persisted route semantics come from the shared `src/chat/routeContract.json` declaration.
-/// `windows.rs` deliberately owns no route allowlist of its own.
-fn is_valid_chat_last_route(route: &str) -> bool {
-    crate::chat::route_contract::is_restorable_chat_route(route)
-}
-
 fn chat_last_route_path(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
@@ -359,7 +355,7 @@ fn load_stored_last_chat_route(app: &AppHandle) -> Option<String> {
     let content = fs::read_to_string(path).ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&content).ok()?;
     let route = parsed.get("route")?.as_str()?.trim().to_string();
-    if route.is_empty() || !is_valid_chat_last_route(&route) {
+    if route.is_empty() || !chat_route::is_restorable_chat_route(&route) {
         return None;
     }
     Some(route)
@@ -372,10 +368,10 @@ pub fn chat_remember_last_route(app: AppHandle, route: Option<String>) -> Result
     let path = chat_last_route_path(&app)?;
     let normalized = route.as_deref().map(str::trim).filter(|r| !r.is_empty());
     match normalized {
-        Some(route) if is_valid_chat_last_route(route) => {
+        Some(route) if chat_route::is_restorable_chat_route(route) => {
             let content = serde_json::to_string(&json!({ "route": route }))
                 .map_err(|e| format!("serialize last route: {e}"))?;
-            crate::chat::storage::atomic_write(&path, &content, "chat-last-route")
+            crate::atomic_file::atomic_write(&path, &content, "chat-last-route")
         }
         _ => match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -1151,26 +1147,32 @@ pub(crate) fn restore_previous_frontmost_app(
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_chat_last_route;
+    use super::chat_route;
 
     #[test]
     fn accepts_conversation_routes() {
-        assert!(is_valid_chat_last_route("chat/conv_abc123"));
-        assert!(is_valid_chat_last_route("#chat/conv_abc123"));
-        assert!(is_valid_chat_last_route("chat"));
+        assert!(chat_route::is_restorable_chat_route("chat/conv_abc123"));
+        assert!(chat_route::is_restorable_chat_route("#chat/conv_abc123"));
+        assert!(chat_route::is_restorable_chat_route("chat"));
     }
 
     #[test]
     fn rejects_settings_onboarding_and_non_chat() {
-        assert!(!is_valid_chat_last_route("chat/settings"));
-        assert!(!is_valid_chat_last_route("#chat/settings?tab=general"));
-        assert!(!is_valid_chat_last_route("chat/onboarding"));
-        assert!(!is_valid_chat_last_route("chat/popout/conv_abc"));
-        assert!(!is_valid_chat_last_route("#chat/popout/conv_abc"));
-        assert!(!is_valid_chat_last_route("lens"));
-        assert!(!is_valid_chat_last_route(""));
-        assert!(!is_valid_chat_last_route("chat/"));
-        assert!(!is_valid_chat_last_route("chat/a/b"));
-        assert!(!is_valid_chat_last_route("chat/%E0%A4%A"));
+        assert!(!chat_route::is_restorable_chat_route("chat/settings"));
+        assert!(!chat_route::is_restorable_chat_route(
+            "#chat/settings?tab=general"
+        ));
+        assert!(!chat_route::is_restorable_chat_route("chat/onboarding"));
+        assert!(!chat_route::is_restorable_chat_route(
+            "chat/popout/conv_abc"
+        ));
+        assert!(!chat_route::is_restorable_chat_route(
+            "#chat/popout/conv_abc"
+        ));
+        assert!(!chat_route::is_restorable_chat_route("lens"));
+        assert!(!chat_route::is_restorable_chat_route(""));
+        assert!(!chat_route::is_restorable_chat_route("chat/"));
+        assert!(!chat_route::is_restorable_chat_route("chat/a/b"));
+        assert!(!chat_route::is_restorable_chat_route("chat/%E0%A4%A"));
     }
 }

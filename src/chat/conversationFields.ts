@@ -2,6 +2,10 @@ import type { AdditionalDirectory, Conversation } from './types'
 
 /** 会话对象上 snake / camel 双写字段的读取口径，集中在这里以免页面各处各写一遍 `??`。 */
 
+export function conversationBotId(conversation: Pick<Conversation, 'bot_id' | 'botId'> | null | undefined): string | null {
+  return conversation?.bot_id ?? conversation?.botId ?? null
+}
+
 export function additionalDirectoriesOf(conversation: Conversation | null | undefined): AdditionalDirectory[] {
   return conversation?.additional_directories ?? conversation?.additionalDirectories ?? []
 }

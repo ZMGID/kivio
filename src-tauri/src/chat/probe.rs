@@ -26,6 +26,8 @@ use tauri::{AppHandle, Manager};
 use crate::chat::types::{AgentRuntimeConfig, ConversationContextState, ToolCallStatus};
 use crate::state::AppState;
 
+mod inbox;
+
 #[cfg(target_os = "windows")]
 #[inline(never)]
 pub(crate) fn log_stack(point: &str) {
@@ -58,6 +60,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(700);
 pub(crate) struct ProbeRequest {
     #[serde(default)]
     pub(crate) id: Option<String>,
+    #[serde(default)]
+    pub(crate) claim_before_ms: Option<u64>,
     /// Read-only model probe through the same command used by the model picker.
     /// Writes models-result.json instead of creating a chat turn.
     #[serde(default)]
@@ -257,37 +261,25 @@ pub async fn run_probe_watcher(app: AppHandle) {
         return;
     }
     let request_path = dir.join("request.json");
+    let claimed_path = dir.join(format!(".request-claimed-{}", uuid::Uuid::new_v4()));
     eprintln!(
         "[chat-probe] watching {} (debug-only test channel)",
         request_path.display()
     );
 
     let mut ticker = tokio::time::interval(POLL_INTERVAL);
-    let mut last_mtime: Option<std::time::SystemTime> = None;
     loop {
         ticker.tick().await;
 
-        // 去抖：仅在 request.json 存在且 mtime 变化时处理一次。
-        let Ok(meta) = std::fs::metadata(&request_path) else {
-            continue;
-        };
-        let mtime = meta.modified().ok();
-        if mtime.is_some() && mtime == last_mtime {
-            continue;
-        }
-        last_mtime = mtime;
-
-        let raw = match std::fs::read_to_string(&request_path) {
-            Ok(s) => s,
+        let claimed = match inbox::take_request(&request_path, &claimed_path) {
+            Ok(Some(request)) => request,
+            Ok(None) => continue,
             Err(err) => {
-                eprintln!("[chat-probe] read request failed: {err}");
+                eprintln!("[chat-probe] cannot claim or read request: {err}");
                 continue;
             }
         };
-        // 先重命名消费，避免重复执行（下次 mtime 也不再命中）。
-        let _ = std::fs::rename(&request_path, dir.join("request.consumed"));
-
-        let req: ProbeRequest = match serde_json::from_str(&raw) {
+        let req: ProbeRequest = match serde_json::from_str(&claimed.raw) {
             Ok(r) => r,
             Err(err) => {
                 write_result(
@@ -297,6 +289,11 @@ pub async fn run_probe_watcher(app: AppHandle) {
                 continue;
             }
         };
+
+        if inbox::claim_expired(req.claim_before_ms, claimed.read_at) {
+            eprintln!("[chat-probe] request claim expired: {:?}", req.id);
+            continue;
+        }
 
         if req.probe_models {
             let result = crate::external_agents::commands::chat_detect_external_agent_models(
@@ -313,7 +310,7 @@ pub async fn run_probe_watcher(app: AppHandle) {
                 Ok(payload) => serde_json::json!({"id":req.id,"payload":payload}),
                 Err(error) => serde_json::json!({"id":req.id,"error":error}),
             };
-            let _ = crate::chat::storage::atomic_write(
+            let _ = crate::atomic_file::atomic_write(
                 &dir.join("models-result.json"),
                 &value.to_string(),
                 "model probe",

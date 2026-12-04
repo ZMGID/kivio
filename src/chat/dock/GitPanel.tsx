@@ -118,7 +118,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
     if (!message || partitioned.staged.length === 0) return
     void review
       .runMutation(() => dockApi.gitCommit(workdir, message))
-      .then(() => setCommitMessage(''))
+      .then((committed) => { if (committed) setCommitMessage('') })
       .catch(() => {})
   }
 
@@ -208,8 +208,8 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
             const selected = selectedPath === entry.path
             // 行内行数徽标：numstat 按新路径键；rename 行（old => new）做兜底匹配。
             const stat =
-              review.fileStats[entry.path] ??
-              (entry.oldPath ? review.fileStats[`${entry.oldPath} => ${entry.path}`] : undefined)
+              review.fileStats.get(entry.path) ??
+              (entry.oldPath ? review.fileStats.get(`${entry.oldPath} => ${entry.path}`) : undefined)
             return (
               <div
                 key={`${entry.staged ? 's' : 'u'}:${entry.path}`}
@@ -295,7 +295,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
 
   // ---------- 空态 / 错误态 ----------
 
-  // ponytail: 没有 workdir 就永远不会发起 gitStatus，别转圈；只有真在请求时才是加载中。
+  // 没有工作目录时不会读取 Git 快照。
   if (workdir && !status && review.statusLoading) {
     return (
       <div className="flex flex-1 items-center justify-center gap-2 text-[12px] text-neutral-400">
@@ -509,8 +509,8 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
                 </div>
               ) : review.fileDiff ? (
                 <DiffView
-                  patch={review.fileDiff.result.patch}
-                  truncated={review.fileDiff.result.truncated}
+                  patch={review.fileDiff.patch}
+                  truncated={review.fileDiff.truncated}
                   lang={lang}
                   emptyText={t.dockDiffEmpty}
                 />

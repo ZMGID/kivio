@@ -299,7 +299,7 @@ fn write_stop_fence(app: &AppHandle, id: &str, path: &std::path::Path) -> Result
         .find(|message| message.role == "user");
     user.map_or(Ok(()), |message| {
         let path = crate::chat::draft_journal::stop_fence_path(app, id)?;
-        storage::atomic_write(&path, &message.id, "conversation stop marker")
+        crate::atomic_file::atomic_write(&path, &message.id, "conversation stop marker")
     })
 }
 

@@ -6,6 +6,7 @@ pub mod app_data;
 mod app_mcp;
 #[doc(hidden)]
 pub use app_mcp::stdio::{run_stdio_mcp_bridge, STDIO_MCP_BRIDGE_ARG};
+mod atomic_file;
 pub mod automation;
 pub mod backup;
 pub mod bots;
@@ -77,7 +78,6 @@ use tauri_plugin_single_instance::init as init_single_instance;
 use api::shared_http_client;
 use commands::initialize_launch_at_startup;
 use native_tools::cleanup_stale_sandbox_exports;
-use screenshot::cleanup_orphan_temp_files;
 use settings::load_settings;
 #[cfg(target_os = "macos")]
 use shortcuts::set_macos_regular_activation_policy;
@@ -328,11 +328,11 @@ pub fn run() {
                 }
             }
 
-            // 清理上次崩溃 / 强杀 / 旧版本遗留的截图 PNG（24h 之前的，避免误删并发实例的活文件）
+            // 清理上次崩溃、强杀或旧版本遗留的文件，保留最近 24 小时的临时文件。
             // These legacy temp prefixes are shared with installed production builds.
             // A Dev startup must not clean up another installation's files.
             if !app_data::is_dev() {
-                cleanup_orphan_temp_files();
+                app_data::temp_files::cleanup_orphan_temp_files();
                 cleanup_stale_sandbox_exports();
             }
             // 会话副产物：空/孤儿工作区目录、已删会话残留的附件目录。只碰 Kivio 自己造的
@@ -393,6 +393,7 @@ pub fn run() {
                 offline_models.clone(),
                 rapidocr::RapidOcrClient::new(offline_models),
             ));
+            app.manage(notes::NoteCatalog::default());
             app.manage(chat::repository::ConversationRepository::default());
             usage::start_price_refresh(app.handle().clone());
             app.manage(scheduled_tasks::ScheduledTasks::load(
@@ -616,6 +617,7 @@ pub fn run() {
             lens_commands::lens_read_image,
             commands::fetch_models,
             commands::test_provider_connection,
+            provider_request::provider_cli_identity_preview,
             commands::test_web_search,
             commands::get_permission_status,
             commands::open_permission_settings,
@@ -827,7 +829,7 @@ pub fn run() {
             mcp::registry::chat_mcp_list_tool_defs,
             mcp::registry::chat_mcp_reload_server,
             mcp::registry::chat_mcp_warmup,
-            mcp::registry::mcp_app_load_resource,
+            html_preview::mcp_app_load_resource,
             mcp::registry::mcp_app_call_tool,
             connectors::connector_oauth_connect,
             connectors::connector_oauth_cancel,

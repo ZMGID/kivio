@@ -140,7 +140,7 @@ pub(crate) fn read_settings(agent_dir: &Path) -> Result<Map<String, Value>, Stri
 pub(crate) fn write_settings(agent_dir: &Path, root: &Map<String, Value>) -> Result<(), String> {
     let text = serde_json::to_string_pretty(root)
         .map_err(|err| format!("序列化 Pi settings.json 失败：{err}"))?;
-    crate::chat::storage::atomic_write(
+    crate::atomic_file::atomic_write(
         &settings_path(agent_dir),
         &format!("{text}\n"),
         "Pi settings.json",

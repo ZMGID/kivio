@@ -1,18 +1,16 @@
 import { act, render, screen } from '@testing-library/react'
 import { invoke } from '@tauri-apps/api/core'
-import { expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { ModelsSection } from './ModelsSection'
 
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
   ...await importOriginal<typeof import('@tauri-apps/api/core')>(),
   invoke: vi.fn(),
 }))
-vi.mock('../../api/tauri', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../../api/tauri')>(),
-  isTauriRuntime: () => true,
-}))
+afterEach(() => vi.unstubAllGlobals())
 
 it('shows the current CLI snapshot while a probe runs and ignores the previous CLI result', async () => {
+  vi.stubGlobal('__TAURI_INTERNALS__', {})
   let finish: (value: unknown) => void = () => {}
   vi.mocked(invoke).mockImplementation((_command, args) => {
     if (args && 'agentId' in args && args.agentId === 'codex') {

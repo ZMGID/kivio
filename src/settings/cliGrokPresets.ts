@@ -1,3 +1,5 @@
+import { escapeTomlKey, presetTableKey, presetTomlSections, readTomlField, tomlString } from './cliPresetToml'
+
 /**
  * Grok CLI 第三方供应商：落盘到 `~/.grok/config.toml`（与 cc-switch grokbuild 同通道）。
  *
@@ -32,14 +34,6 @@ export const DEFAULT_GROK_FIELDS: GrokProviderFields = {
   contextWindow: '500000',
 }
 
-const tomlString = (value: string): string => JSON.stringify(value)
-
-function escapeTomlKey(key: string): string {
-  // 简单 id 直接写；含点/横线等用引号键（与 grok 官方示例 `[model."grok-4.7"]` 一致）。
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return key
-  return tomlString(key)
-}
-
 /** 生成可落盘的 Grok config.toml 片段（只含 models / model）。 */
 export function buildGrokConfigToml(fields: GrokProviderFields): string {
   const model = fields.model.trim() || 'grok-4.7'
@@ -71,47 +65,6 @@ export function buildGrokConfigToml(fields: GrokProviderFields): string {
   return lines.join('\n')
 }
 
-function unquoteToml(value: string): string {
-  const trimmed = value.trim()
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"'))
-    || (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    try {
-      // JSON 双引号串可直接 parse；单引号简单去壳。
-      if (trimmed.startsWith('"')) return JSON.parse(trimmed) as string
-      return trimmed.slice(1, -1)
-    } catch {
-      return trimmed.slice(1, -1)
-    }
-  }
-  return trimmed
-}
-
-function parseSectionTable(text: string, header: RegExp): string {
-  const lines = text.split(/\r?\n/)
-  let capturing = false
-  const body: string[] = []
-  for (const line of lines) {
-    if (header.test(line.trim())) {
-      capturing = true
-      continue
-    }
-    if (capturing) {
-      if (/^\s*\[/.test(line)) break
-      body.push(line)
-    }
-  }
-  return body.join('\n')
-}
-
-function readTomlField(section: string, key: string): string {
-  const re = new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*$`, 'im')
-  const match = section.match(re)
-  if (!match) return ''
-  return unquoteToml(match[1] ?? '')
-}
-
 /**
  * 从 config.toml 抽出结构化字段。
  * 优先读 `[models].default` 指向的 `[model."…"]`；找不到就取第一个 model 表。
@@ -119,36 +72,16 @@ function readTomlField(section: string, key: string): string {
 export function parseGrokConfigToml(configToml: string): GrokProviderFields {
   if (!configToml.trim()) return { ...DEFAULT_GROK_FIELDS, baseUrl: '', model: '' }
 
-  const modelsSection = parseSectionTable(configToml, /^\[models\]$/)
-  let modelId = readTomlField(modelsSection, 'default')
-
-  if (!modelId) {
-    const first = configToml.match(/^\s*\[model\.(?:"([^"]+)"|'([^']+)'|([^\]]+))\]/m)
-    modelId = first?.[1] || first?.[2] || first?.[3]?.trim() || ''
-  }
-
-  const modelSection = (() => {
-    if (!modelId) {
-      return parseSectionTable(configToml, /^\[model\./)
-    }
-    const lines = configToml.split(/\r?\n/)
-    let capturing = false
-    const body: string[] = []
-    for (const line of lines) {
-      const trimmed = line.trim()
-      const m = trimmed.match(/^\[model\.(?:"([^"]+)"|'([^']+)'|([^\]]+))\]$/)
-      if (m) {
-        const id = m[1] || m[2] || m[3]?.trim() || ''
-        capturing = id === modelId
-        continue
-      }
-      if (capturing) {
-        if (/^\s*\[/.test(line)) break
-        body.push(line)
-      }
-    }
-    return body.join('\n')
-  })()
+  const { sections } = presetTomlSections(configToml)
+  const defaults = sections.find(({ header }) =>
+    header && !header.array && header.keys.length === 1 && header.keys[0] === 'models',
+  )?.body ?? ''
+  const models = sections.flatMap(({ header, body }) => {
+    const id = presetTableKey(header, 'model')
+    return id ? [{ id, body }] : []
+  })
+  const modelId = readTomlField(defaults, 'default') || models[0]?.id || ''
+  const modelSection = models.find((model) => model.id === modelId)?.body ?? ''
 
   const backendRaw = readTomlField(modelSection, 'api_backend')
   const apiBackend: GrokApiBackend = GROK_API_BACKENDS.includes(backendRaw as GrokApiBackend)
@@ -170,6 +103,8 @@ export function setGrokStructuredFields(
   currentToml: string,
   patch: Partial<GrokProviderFields>,
 ): string {
+  const { sections, complete } = presetTomlSections(currentToml)
+  if (!complete) return currentToml
   const current = parseGrokConfigToml(currentToml)
   const next: GrokProviderFields = {
     baseUrl: patch.baseUrl ?? current.baseUrl,
@@ -179,28 +114,19 @@ export function setGrokStructuredFields(
     apiBackend: patch.apiBackend ?? current.apiBackend,
     contextWindow: patch.contextWindow ?? current.contextWindow,
   }
-  // 若原文只有 models/model（或为空），直接重建；否则保留非 model 段再拼。
-  const hasExtra = /\[(?!models\b|model\b)[^\]]+\]/.test(currentToml)
-  if (!hasExtra) {
-    return buildGrokConfigToml(next)
-  }
-  // 去掉旧的 [models] 与所有 [model.*]，再追加新的。
-  const kept: string[] = []
-  let skip = false
-  for (const line of currentToml.split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (/^\[models\]$/.test(trimmed) || /^\[model\./.test(trimmed)) {
-      skip = true
-      continue
-    }
-    if (skip && /^\s*\[/.test(line)) {
-      skip = false
-    }
-    if (!skip) kept.push(line)
-  }
-  while (kept.length > 0 && kept[kept.length - 1]?.trim() === '') kept.pop()
-  const fragment = buildGrokConfigToml(next).trimEnd()
-  return `${kept.join('\n').replace(/\s+$/, '')}\n\n${fragment}\n`
+  const kept = sections
+    .filter(({ header }) => {
+      if (!header || header.array) return true
+      const [table] = header.keys
+      return !(table === 'models' && header.keys.length === 1)
+        && !(table === 'model' && header.keys.length > 1)
+    })
+    .map(({ rawHeader, body }) => rawHeader + body)
+    .join('')
+  const fragment = buildGrokConfigToml(next)
+  if (!kept.trim()) return fragment
+  const separator = /(?:\r?\n){2}$/.test(kept) ? '' : kept.endsWith('\n') ? '\n' : '\n\n'
+  return kept + separator + fragment
 }
 
 export function initialGrokToml(initial?: { configToml?: string } | null): string {
@@ -211,6 +137,7 @@ export function initialGrokToml(initial?: { configToml?: string } | null): strin
 /** 轻量校验：能 parse 出 model + base_url 即过。 */
 export function validateGrokConfigToml(configToml: string): string | null {
   if (!configToml.trim()) return 'empty'
+  if (!presetTomlSections(configToml).complete) return 'incomplete'
   const fields = parseGrokConfigToml(configToml)
   if (!fields.model.trim()) return 'missing-model'
   if (!fields.baseUrl.trim()) return 'missing-base-url'

@@ -37,3 +37,16 @@ it('retries failed reads and ignores late results from a previously selected run
   await act(async () => { finish(run) })
   expect(screen.queryByText('HTTP 503')).not.toBeInTheDocument()
 })
+
+it('labels a stale saved snapshot as incomplete while retaining its available details', async () => {
+  getRun.mockResolvedValue({
+    ...run, status: 'running',
+    nodes: [{ ...run.nodes[0], status: 'running', error: null }],
+  })
+  render(<RunDetails automation={createBlankAutomation()} runId="old" unsaved onClose={() => {}} onLocate={() => {}} />)
+  expect(await screen.findAllByText('运行历史不完整')).toHaveLength(2)
+  expect(screen.getByText(/最近一次保存的快照/)).toBeVisible()
+  expect(screen.getByText('response preview')).toBeInTheDocument()
+  expect(screen.queryByText('运行中')).not.toBeInTheDocument()
+  expect(screen.queryByText('失败')).not.toBeInTheDocument()
+})

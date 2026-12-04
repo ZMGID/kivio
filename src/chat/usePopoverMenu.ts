@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 
 const ITEM_SELECTOR = [
   'button:not([disabled])',
@@ -95,4 +95,35 @@ export function usePopoverMenu(
       window.removeEventListener('keydown', onKey)
     }
   }, [open, menuRef])
+}
+
+/** Dismiss a mounted menu when a mouse press lands outside it or Escape bubbles to the window. */
+export function useMenuDismissal(menuRef: RefObject<HTMLElement | null>, onClose: () => void): void {
+  useEffect(() => {
+    const onMouseDown = (event: MouseEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) onClose()
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+    }
+    window.addEventListener('mousedown', onMouseDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [menuRef, onClose])
+}
+
+/** Give each opening its own mount, and let its close callback dismiss only that opening. */
+export function useMenuOpening<T extends object>() {
+  const nextSequence = useRef(0)
+  const [opening, setOpening] = useState<(T & { openSequence: number }) | null>(null)
+  const setMenu = useCallback((target: T | null) => {
+    setOpening(target ? { ...target, openSequence: ++nextSequence.current } : null)
+  }, [])
+  const close = useCallback(() => {
+    setOpening(current => current === opening ? null : current)
+  }, [opening])
+  return [opening, setMenu, close] as const
 }

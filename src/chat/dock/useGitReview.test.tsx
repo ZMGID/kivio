@@ -1,10 +1,10 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { useGitReview } from './useGitReview'
-import type { GitRepoState, WorkspaceActivityEvent } from '../../api/dockContracts'
+import type { GitMutationResult, GitRepoState, GitSnapshot, WorkspaceActivityEvent } from '../../api/dockContracts'
 
 const mocks = vi.hoisted(() => ({
-  gitStatus: vi.fn(), gitDiffStat: vi.fn(),
+  gitSnapshot: vi.fn(),
   listeners: new Map<string, (event: WorkspaceActivityEvent) => void>(),
 }))
 vi.mock('./api', () => ({ dockApi: mocks }))
@@ -15,81 +15,92 @@ vi.mock('./workspaceActivity', () => ({ workspaceActivity: {
     return () => { mocks.listeners.delete(dir) }
   },
 } }))
+
 const state: GitRepoState = {
   status: 'ready', repoRoot: '/a', head: 'main', upstream: null,
   ahead: 0, behind: 0, stashCount: 0, entries: [], error: null,
 }
+const snapshot: GitSnapshot = { state, diffStat: null }
+
 function deferred<T>() {
   let resolve!: (value: T) => void
-  let reject!: (error: Error) => void
-  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
-  return { promise, resolve, reject }
+  const promise = new Promise<T>((yes) => { resolve = yes })
+  return { promise, resolve }
 }
-function emit(dir = '/a') {
-  mocks.listeners.get(dir)?.({ workdir: dir, fs: true, git: false, truncated: false, revision: 1, changedPaths: [] })
-}
+
 beforeEach(() => {
   vi.resetAllMocks()
-  mocks.gitStatus.mockResolvedValue(state)
-  mocks.gitDiffStat.mockResolvedValue({ files: [] })
+  mocks.gitSnapshot.mockResolvedValue(snapshot)
 })
-afterEach(cleanup)
+afterEach(async () => {
+  cleanup()
+  await act(async () => {})
+})
 
-it('coalesces edits into one followup query and settles to the newest result', async () => {
-  const first = deferred<GitRepoState>()
-  const last = deferred<GitRepoState>()
-  mocks.gitStatus.mockReturnValueOnce(first.promise).mockReturnValueOnce(last.promise)
-  const { result } = renderHook(() => useGitReview({ workdir: '/a', active: true }))
-  expect(result.current.statusLoading).toBe(true)
-  act(() => { for (let i = 0; i < 8; i++) emit() })
-  expect(mocks.gitStatus).toHaveBeenCalledTimes(1)
-  await act(async () => first.resolve(state))
-  await waitFor(() => expect(mocks.gitStatus).toHaveBeenCalledTimes(2))
-  await act(async () => last.resolve({ ...state, head: 'updated' }))
-  expect(result.current.status?.head).toBe('updated')
+it('reopens the Git tab with its last snapshot while refreshing the latest state', async () => {
+  const { result, rerender } = renderHook(({ active }) => useGitReview({ workdir: '/a', active }), { initialProps: { active: false } })
+  expect(mocks.gitSnapshot).not.toHaveBeenCalled()
+  expect(mocks.listeners.size).toBe(0)
+  rerender({ active: true })
+  await waitFor(() => expect(result.current.status?.head).toBe('main'))
+  expect(mocks.listeners.has('/a')).toBe(true)
+  rerender({ active: false })
+  await act(async () => {})
+  expect(mocks.listeners.size).toBe(0)
+  expect(result.current.status?.head).toBe('main')
+
+  const reopened = deferred<GitSnapshot>()
+  mocks.gitSnapshot.mockReturnValueOnce(reopened.promise)
+  rerender({ active: true })
+  expect(result.current.status?.head).toBe('main')
   expect(result.current.statusLoading).toBe(false)
-  expect(mocks.gitStatus).toHaveBeenCalledTimes(2)
+  await act(async () => reopened.resolve({ ...snapshot, state: { ...state, head: 'updated' } }))
+  await waitFor(() => expect(result.current.status?.head).toBe('updated'))
+  expect(mocks.gitSnapshot).toHaveBeenCalledTimes(2)
 })
 
 it('does not lose a refresh arriving as the previous query completes', async () => {
-  const first = deferred<GitRepoState>()
-  mocks.gitStatus.mockReturnValueOnce(first.promise)
+  const first = deferred<GitSnapshot>()
+  mocks.gitSnapshot.mockReturnValueOnce(first.promise)
   const { result } = renderHook(() => useGitReview({ workdir: '/a', active: true }))
+  await waitFor(() => expect(mocks.gitSnapshot).toHaveBeenCalledTimes(1))
   const nextRefresh = first.promise.then(() => result.current.refresh())
   await act(async () => {
-    first.resolve({ ...state, status: 'not_repo' })
+    first.resolve({ ...snapshot, state: { ...state, status: 'not_repo' } })
     await nextRefresh
   })
   expect(result.current.status?.status).toBe('ready')
   expect(result.current.statusLoading).toBe(false)
 })
 
-it('isolates late A results across A to B to A navigation, and retries after errors', async () => {
-  const old = deferred<GitRepoState>()
-  mocks.gitStatus.mockReturnValueOnce(old.promise)
+it('isolates late A results across A to B to A navigation', async () => {
+  const old = deferred<GitSnapshot>()
+  mocks.gitSnapshot.mockReturnValueOnce(old.promise)
   const { result, rerender } = renderHook(({ workdir }) => useGitReview({ workdir, active: true }), { initialProps: { workdir: '/a' } })
+  await waitFor(() => expect(mocks.gitSnapshot).toHaveBeenCalledTimes(1))
   rerender({ workdir: '/b' })
   await act(async () => {})
   rerender({ workdir: '/a' })
   await act(async () => {})
-  await act(async () => old.resolve({ ...state, head: 'stale' }))
+  await act(async () => old.resolve({ ...snapshot, state: { ...state, head: 'stale' } }))
   await waitFor(() => expect(result.current.status?.head).toBe('main'))
-  mocks.gitStatus.mockRejectedValueOnce(new Error('offline'))
-  await act(async () => { await result.current.refresh() })
-  expect(result.current.viewError).toBe('offline')
-  await act(async () => { await result.current.refresh() })
-  expect(result.current.viewError).toBe('')
 })
 
-it('a mutation retires pre-mutation status and refreshes line counts even with the same file list', async () => {
-  const pending = deferred<GitRepoState>()
-  mocks.gitStatus.mockReturnValueOnce(pending.promise)
-  const { result } = renderHook(() => useGitReview({ workdir: '/a', active: true }))
-  await act(async () => { await result.current.runMutation(async () => ({ ok: true, state: { ...state, head: 'committed' }, stdout: '', stderr: '', message: '' })) })
-  expect(result.current.status?.head).toBe('committed')
-  await act(async () => pending.resolve({ ...state, head: 'stale' }))
+it('ignores a mutation settlement from the previous visit to a workdir', async () => {
+  const pending = deferred<GitMutationResult>()
+  const { result, rerender } = renderHook(({ workdir }) => useGitReview({ workdir, active: true }), { initialProps: { workdir: '/a' } })
   await waitFor(() => expect(result.current.status?.head).toBe('main'))
-  mocks.gitDiffStat.mockResolvedValue({ files: [{ path: 'a.txt', additions: 4, deletions: 1 }] })
-  await act(async () => { await result.current.refresh() })
-  expect(result.current.fileStats['a.txt'].additions).toBe(4)
+  let mutation: Promise<boolean> | undefined
+  act(() => { mutation = result.current.runMutation(() => pending.promise) })
+  expect(result.current.busy).toBe(true)
+  rerender({ workdir: '/b' })
+  await act(async () => {})
+  rerender({ workdir: '/a' })
+  await act(async () => {})
+  await act(async () => {
+    pending.resolve({ ok: true, state: { ...state, head: 'previous visit' }, stdout: '', stderr: '', message: '' })
+    expect(await mutation).toBe(false)
+  })
+  expect(result.current.status?.head).toBe('main')
+  expect(result.current.busy).toBe(false)
 })

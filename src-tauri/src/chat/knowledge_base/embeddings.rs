@@ -155,7 +155,7 @@ pub async fn embed_batch(
         Err(e) => {
             record(
                 "error",
-                crate::api::extract_status_code(&e),
+                kivio_agent_sdk::model::extract_status_code(&e),
                 None,
                 Some(usage::error_kind_from_message(&e)),
             );

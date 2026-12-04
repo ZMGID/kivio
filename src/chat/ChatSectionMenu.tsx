@@ -36,7 +36,7 @@ export function ChatSectionMenu({
 }: ChatSectionMenuProps) {
   const t = useT()
   const menuRef = useRef<HTMLDivElement>(null)
-  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
+  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp, { cancelOnUnmount: true })
   const onClose = startClose
 
   useEffect(() => {

@@ -5,7 +5,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { createPortal } from 'react-dom'
 import { save } from '@tauri-apps/plugin-dialog'
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Search, Settings, SquarePen } from 'lucide-react'
-import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
+import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit, ConversationSelectionScope } from './types'
 import { HighlightText } from './searchHighlight'
 import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, PluginIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
 import { ConversationList, type SidebarWaitKind } from './ConversationList'
@@ -30,11 +30,13 @@ import { Select } from '../settings/public/controls'
 import { chatApi, type SidebarConversations } from './api'
 import { applyIdOrder, moveIdToIndex } from '../utils/pointerReorder'
 import { useInsertionReorder } from '../utils/insertionReorder'
-import { applyConversationPins, withPinAt, type ConversationPin } from './conversationPins'
+import { conversationBotId } from './conversationFields'
+import { orderSidebarConversations, withPinAt, type ConversationPin } from './conversationPins'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { chatTitlebarMacInsetClass, isMac, usesNativeTitlebar } from './platform'
 import { clampSidebarWidth, SIDEBAR_DEFAULT_WIDTH, getRememberedRecentHidesProjects, getRememberedRecentHidesSets, getRememberedSidebarView, getRememberedSidebarTab, rememberRecentHidesProjects, rememberRecentHidesSets, rememberSidebarView, rememberSidebarTab } from './persistence'
 import { useChatPerfRenderProbe } from './chatPerformanceProbe'
+import { useMenuOpening } from './usePopoverMenu'
 import type { ConversationMenuAnchor } from './ConversationContextMenu'
 import type { ChatUserProfile } from './types'
 import { UserAvatar } from './UserAvatar'
@@ -60,17 +62,6 @@ function resolveChatUserProfile(
 const modLabel = isMac ? '⌘' : 'Ctrl'
 
 export type ExtensionsNavItem = import('./chatRoutes').ChatExtensionsNavItem
-
-/**
- * 点击会话时要同步切换的侧栏导航上下文。
- *
- * 必须和会话选择合并成一次动作：若先调用 onSelectProject/onSelectSet，它们会先把路由
- * 写成空会话 #chat，hashchange 随后会取消正在加载的目标会话，最终停在新对话页。
- */
-export interface ConversationSelectionScope {
-  project: ChatProject | null
-  set: ChatSet | null
-}
 
 const extensionSubItems: Array<{
   id: ExtensionsNavItem
@@ -110,29 +101,12 @@ function conversationProjectId(conversation: ConversationListItem): string | nul
   return conversation.project_id ?? conversation.projectId ?? null
 }
 
-function conversationBotId(conversation: ConversationListItem): string | null {
-  return conversation.bot_id ?? conversation.botId ?? null
-}
-
 function conversationBelongsToProject(
   conversation: ConversationListItem,
   project: ChatProject,
 ): boolean {
   const projectId = conversationProjectId(conversation)
   return projectId ? projectId === project.id : conversation.folder === project.name
-}
-
-/** 置顶会话排前，同组内保持原有相对顺序（时间序 / 拖拽钉子）。 */
-function partitionPinnedFirst(
-  conversations: ConversationListItem[],
-): ConversationListItem[] {
-  const pinned: ConversationListItem[] = []
-  const rest: ConversationListItem[] = []
-  for (const item of conversations) {
-    if (item.pinned) pinned.push(item)
-    else rest.push(item)
-  }
-  return pinned.length === 0 ? conversations : [...pinned, ...rest]
 }
 
 function conversationMatchesSearch(conversation: ConversationListItem, query: string): boolean {
@@ -268,7 +242,7 @@ function SidebarUserFooter({
   onSelectLang: (lang: Lang) => void
   onOpenUsage: () => void
 }) {
-  const [menuRect, setMenuRect] = useState<{ left: number; top: number; width: number } | null>(null)
+  const [menuRect, setMenuRect, closeAccountMenu] = useMenuOpening<{ left: number; top: number; width: number }>()
   const rowRef = useRef<HTMLDivElement>(null)
   const t = i18n[lang]
 
@@ -364,11 +338,12 @@ function SidebarUserFooter({
 
       {menuRect && (
         <SidebarAccountMenu
+          key={menuRect.openSequence}
           triggerRect={menuRect}
           lang={lang}
           onSelectLang={onSelectLang}
           onOpenUsage={onOpenUsage}
-          onClose={() => setMenuRect(null)}
+          onClose={closeAccountMenu}
         />
       )}
     </div>
@@ -856,19 +831,19 @@ export const Sidebar = memo(function Sidebar({
     () => new Set(),
   )
   const [loading, setLoading] = useState(true)
-  const [sectionMenuAnchor, setSectionMenuAnchor] = useState<ConversationMenuAnchor | null>(null)
-  const [projectMenuState, setProjectMenuState] = useState<{
+  const [sectionMenuAnchor, setSectionMenuAnchor, closeSectionMenu] = useMenuOpening<ConversationMenuAnchor>()
+  const [projectMenuState, setProjectMenuState, closeProjectMenu] = useMenuOpening<{
     projectId: string
     anchor: ConversationMenuAnchor
-  } | null>(null)
+  }>()
   const [dialogProject, setDialogProject] = useState<ChatProject | null | undefined>(undefined)
   const [importProject, setImportProject] = useState<ChatProject | null>(null)
   const [projectSaving, setProjectSaving] = useState(false)
   const [projectError, setProjectError] = useState('')
-  const [setMenuState, setSetMenuState] = useState<{
+  const [setMenuState, setSetMenuState, closeSetMenu] = useMenuOpening<{
     setId: string
     anchor: ConversationMenuAnchor
-  } | null>(null)
+  }>()
   const [dialogSet, setDialogSet] = useState<ChatSet | null | undefined>(undefined)
   const [setDialogSaving, setSetDialogSaving] = useState(false)
   const [setDialogError, setSetDialogError] = useState('')
@@ -1262,10 +1237,7 @@ export const Sidebar = memo(function Sidebar({
 
   const openProjectMenu = (projectId: string, button: HTMLButtonElement) => {
     const rect = button.getBoundingClientRect()
-    setProjectMenuState({
-      projectId,
-      anchor: { left: rect.right - 180, top: rect.bottom + 4 },
-    })
+    setProjectMenuState({ projectId, anchor: { left: rect.right - 180, top: rect.bottom + 4 } })
   }
 
   const handleCreateProject = (request: ProjectCreateRequest) => saveProject(() => request.kind === 'clone'
@@ -1402,9 +1374,7 @@ export const Sidebar = memo(function Sidebar({
       // 手动拖拽顺序之上，置顶会话始终压在分组顶部。
       map.set(
         project.id,
-        partitionPinnedFirst(
-          applyConversationPins(inProject, conversationPins[project.id] ?? []),
-        ),
+        orderSidebarConversations(inProject, conversationPins[project.id]),
       )
     })
     return map
@@ -1498,13 +1468,9 @@ export const Sidebar = memo(function Sidebar({
     sets.forEach((set) => {
       map.set(
         set.id,
-        partitionPinnedFirst(
-          applyConversationPins(
-            visibleConversations.filter(
-              (conversation) => (conversation.set_id ?? conversation.setId) === set.id,
-            ),
-            conversationPins[set.id] ?? [],
-          ),
+        orderSidebarConversations(
+          visibleConversations.filter((conversation) => (conversation.set_id ?? conversation.setId) === set.id),
+          conversationPins[set.id],
         ),
       )
     })
@@ -1514,7 +1480,7 @@ export const Sidebar = memo(function Sidebar({
   // 「最近」标签：跨集/项目的全部普通对话（严格排除 Bot 对话），置顶在前、再按更新时间倒序。
   const recentConversations = useMemo(
     () =>
-      partitionPinnedFirst(
+      orderSidebarConversations(
         visibleConversations
           .filter((c) => !conversationBotId(c))
           .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)),
@@ -2231,6 +2197,7 @@ export const Sidebar = memo(function Sidebar({
             <section key="conversations" className="chat-motion-tab-in group/conversations px-1 pb-5 pt-1">
               {sectionMenuAnchor && (
                 <ChatSectionMenu
+                  key={sectionMenuAnchor.openSequence}
                   anchor={sectionMenuAnchor}
                   hasConversations={clearableConversationCount > 0}
                   flatView={flatView}
@@ -2240,7 +2207,7 @@ export const Sidebar = memo(function Sidebar({
                   recentHidesSets={recentHidesSets}
                   onToggleRecentHidesSets={toggleRecentHidesSets}
                   onClearAll={() => void handleClearAllConversations()}
-                  onClose={() => setSectionMenuAnchor(null)}
+                  onClose={closeSectionMenu}
                   triggerRef={sectionMenuButtonRef}
                 />
               )}
@@ -2302,6 +2269,7 @@ export const Sidebar = memo(function Sidebar({
 
       {projectMenuState && menuProject && (
         <ProjectContextMenu
+          key={projectMenuState.openSequence}
           anchor={projectMenuState.anchor}
           hasRootFolder={Boolean((menuProject.root_path ?? menuProject.rootPath ?? '').trim())}
           onRename={() => {
@@ -2311,7 +2279,7 @@ export const Sidebar = memo(function Sidebar({
           onOpenFolder={() => void handleOpenProjectFolder(menuProject)}
           onImportFromCli={() => setImportProject(menuProject)}
           onDelete={() => void handleDeleteProject(menuProject)}
-          onClose={() => setProjectMenuState(null)}
+          onClose={closeProjectMenu}
         />
       )}
 
@@ -2348,13 +2316,14 @@ export const Sidebar = memo(function Sidebar({
 
       {setMenuState && menuSet && (
         <SetContextMenu
+          key={setMenuState.openSequence}
           anchor={setMenuState.anchor}
           onRename={() => {
             setDialogSet(menuSet)
             setSetDialogError('')
           }}
           onDelete={() => void handleDeleteSet(menuSet)}
-          onClose={() => setSetMenuState(null)}
+          onClose={closeSetMenu}
         />
       )}
 

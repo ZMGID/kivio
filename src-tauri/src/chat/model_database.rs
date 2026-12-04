@@ -214,7 +214,7 @@ impl DatabaseStore {
             return Ok(current.clone());
         }
         let next = Arc::new(Snapshot::new(database, Some(dir), current.revision + 1));
-        super::storage::atomic_write(&dir.join(CACHE_FILE), text, "model database")?;
+        crate::atomic_file::atomic_write(&dir.join(CACHE_FILE), text, "model database")?;
         *current = next.clone();
         Ok(next)
     }

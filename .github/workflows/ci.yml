@@ -36,9 +36,9 @@ jobs:
       - id: dependencies
         run: npm ci
       - run: npm test
-      - name: Vite and CLI bridge tests
+      - name: Vite, CLI bridge and debug probe tests
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        run: node --test scripts/vite-watch.test.mjs scripts/pi-mcp.test.mjs scripts/dsh-bridge.test.mjs
+        run: node --test scripts/vite-watch.test.mjs scripts/pi-mcp.test.mjs scripts/dsh-bridge.test.mjs scripts/probe-request.test.mjs
 
   browser-tests:
     runs-on: ubuntu-latest
@@ -79,6 +79,8 @@ jobs:
       - run: npm run build:swift
       - run: npm run lint
       - run: npm run architecture:check
+      - name: Check native module boundaries
+        run: cargo test --locked --manifest-path scripts/native-module-graph/Cargo.toml
       - run: npm run typecheck
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 

@@ -4,7 +4,7 @@ import { Check, ChevronDown, ExternalLink, Search, X } from 'lucide-react'
 import { formatHotkey, getPlatform, type SelectOption } from './utils'
 import { Button, IconButton } from '../components/Button'
 import { copyToClipboard, readClipboardText } from '../utils/clipboard'
-import { TextEditContextMenu } from './TextEditContextMenu'
+import { TextEditContextMenu } from '../components/TextEditContextMenu'
 
 const MENU_GAP = 6
 const MENU_MARGIN = 8

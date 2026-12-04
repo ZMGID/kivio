@@ -41,8 +41,21 @@ export function TasksCenter({ tab, onOpenConversation, onCreateByChat, registerL
     }
   }, [])
   useEffect(() => {
-    void reloadAutomations()
-    return () => { loadGeneration.current += 1 }
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    const load = () => { if (!disposed) void reloadAutomations() }
+    void api.onAutomationRun((event) => {
+      if (event.kind === 'run_started' || event.kind === 'run_finished') load()
+    }).then((dispose) => {
+      if (disposed) { dispose(); return }
+      unlisten = dispose
+      load()
+    }).catch(load)
+    return () => {
+      disposed = true
+      loadGeneration.current += 1
+      unlisten?.()
+    }
   }, [reloadAutomations])
   useTauriEvent(api.onAutomationChanged, () => { void reloadAutomations() }, [])
 

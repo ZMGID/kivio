@@ -1,4 +1,43 @@
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+pub fn prune_mapped_directories(
+    mappings: &[(&str, PathBuf)],
+    sources: &Path,
+    output: &Path,
+) -> io::Result<()> {
+    for (source, target) in mappings {
+        // These profile directories are owned by the app bundle.
+        let Some(directory) = target
+            .to_str()
+            .filter(|name| matches!(*name, "licenses" | "plugins" | "skills" | "word"))
+        else {
+            continue;
+        };
+        let source_path = sources.join(source);
+        if source.contains('*')
+            || !source_path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+        {
+            continue;
+        }
+        if mappings.iter().any(|(other_source, other_target)| {
+            other_source != source
+                && other_target
+                    .iter()
+                    .next()
+                    .is_none_or(|root| root.eq_ignore_ascii_case(directory))
+        }) {
+            continue;
+        }
+        prune_stale(&source_path, &output.join(target))
+            .map_err(|error| io::Error::new(error.kind(), format!("{directory}: {error}")))?;
+    }
+    Ok(())
+}
 
 /// Tauri copies current resources but leaves deleted files behind. Only prune
 /// the app-owned resource directory, after its replacement files were copied.
@@ -95,6 +134,46 @@ mod tests {
         assert!(!output.join("retired").exists());
         assert!(fixture.path().join("output/kivio.exe").exists());
         prune_stale(&source, &output).unwrap();
+    }
+
+    #[test]
+    fn prunes_only_exclusively_mapped_kivio_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = root.path().join("source");
+        let output = root.path().join("output");
+        for directory in ["plugins", "skills", "cache"] {
+            fs::create_dir_all(sources.join("resources").join(directory)).unwrap();
+            let output_directory = output.join(directory);
+            fs::create_dir_all(&output_directory).unwrap();
+            fs::write(output_directory.join("retired.json"), "keep").unwrap();
+        }
+        fs::write(sources.join("resources/plugins/current.json"), "current").unwrap();
+        fs::write(output.join("plugins/current.json"), "current").unwrap();
+        fs::write(output.join("plugins/alias.json"), "current").unwrap();
+
+        let mut mappings = vec![
+            ("resources/plugins", "plugins".into()),
+            ("resources/skills", "skills".into()),
+            ("resources/cache", "cache".into()),
+            (
+                "resources/plugins/current.json",
+                "plugins/alias.json".into(),
+            ),
+        ];
+        prune_mapped_directories(&mappings, &sources, &output).unwrap();
+        assert!(output.join("plugins/retired.json").exists());
+        assert!(output.join("plugins/alias.json").exists());
+        assert!(!output.join("skills/retired.json").exists());
+        assert!(output.join("cache/retired.json").exists());
+
+        mappings.pop();
+        prune_mapped_directories(&mappings, &sources, &output).unwrap();
+        assert!(!output.join("plugins/retired.json").exists());
+        assert!(!output.join("plugins/alias.json").exists());
+        assert_eq!(
+            fs::read_to_string(output.join("plugins/current.json")).unwrap(),
+            "current"
+        );
     }
 
     #[test]

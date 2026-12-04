@@ -1,10 +1,9 @@
 import { useMemo } from 'react'
 import { externalSubagentMember, normalizeStoppedExternalSubagent } from './externalSubagentMember'
 import { lifecycleSubagentProvider } from './segments'
-import type { SharedSubagentMember } from './SharedSubagentGroup'
 import { messageToolCalls } from './streamApply'
 import { useStreamSelector } from './streamingStore'
-import type { ChatMessage, ToolCallRecord } from './types'
+import type { ChatMessage, SharedSubagentMember, ToolCallRecord } from './types'
 
 // These providers already register actionable background tasks in the sidebar.
 const backgroundTaskProviders = new Set(['codex', 'claude', 'dsh'])

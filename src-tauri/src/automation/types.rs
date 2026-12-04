@@ -241,6 +241,9 @@ pub struct AutomationRunEvent {
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Failure to persist the snapshot accompanying this event, independent of execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +276,16 @@ pub struct AutomationRun {
     pub error: Option<String>,
     #[serde(default)]
     pub nodes: Vec<AutomationRunNode>,
+}
+
+/// IPC view of an active run. Only the persisted record belongs on disk.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveAutomationRun {
+    #[serde(flatten)]
+    pub(super) record: AutomationRun,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) history_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

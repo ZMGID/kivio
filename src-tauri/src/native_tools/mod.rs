@@ -6,6 +6,7 @@ mod read_summary;
 mod sandbox_exports;
 mod shell;
 
+pub use crate::app_data::temp_files::BG_CMD_LOG_PREFIX;
 pub(crate) use fetch::html_to_text;
 pub use fetch::web_fetch;
 pub(crate) use files::read_text_content;
@@ -30,7 +31,7 @@ pub(crate) use shell::{
 pub use shell::{
     bash_foreground_timeout_ms, bash_output, kill_background, kill_process_group, list_background,
     run_captured_command, run_command_shell_hint, BackgroundCommand, BackgroundCommandStatus,
-    CapturedCommand, BG_CMD_LOG_PREFIX, DEFAULT_BASH_OUTPUT_WAIT_MS,
+    CapturedCommand, DEFAULT_BASH_OUTPUT_WAIT_MS,
 };
 
 use std::{

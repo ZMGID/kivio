@@ -3,6 +3,70 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-timeline.html'
 const viewport = '.chat-scroll-viewport'
 
+test('dismisses the message context menu without handling the native Escape default', async ({ page }) => {
+  await open(page)
+  await page.evaluate(() => chatTimeline.showConversation({ id: 'context-menu', messages: [
+    { id: 'message', role: 'assistant', content: 'Check message menu dismissal', timestamp: 2 },
+  ] }))
+  const message = page.getByText('Check message menu dismissal', { exact: true })
+  const menu = page.getByRole('menu').filter({ has: page.getByRole('menuitem', { name: '复制整条消息' }) })
+  await message.click({ button: 'right' })
+  await expect(menu).toBeVisible()
+
+  await page.evaluate(() => {
+    document.addEventListener('mousedown', event => event.stopPropagation(), { once: true })
+  })
+  await page.mouse.click(8, 8)
+  await expect(menu).toBeVisible()
+
+  await menu.getByRole('menuitem').focus()
+  await menu.evaluate(element => {
+    window.addEventListener('keydown', event => {
+      document.body.dataset.menuEscapePrevented = String(event.defaultPrevented)
+    }, { once: true })
+    element.addEventListener('animationstart', event => {
+      if (event.target === element && event.animationName === 'chat-motion-popover-out') {
+        document.body.dataset.menuExitStarted = 'yes'
+      }
+    })
+  })
+  await page.keyboard.press('Escape')
+  await expect(page.locator('body')).toHaveAttribute('data-menu-escape-prevented', 'false')
+  await expect(page.locator('body')).toHaveAttribute('data-menu-exit-started', 'yes')
+  await expect(menu).toHaveCount(0)
+
+  await message.click({ button: 'right' })
+  await expect(menu).toBeVisible()
+  await page.mouse.click(8, 8, { button: 'right' })
+  await expect(menu).toHaveCount(0)
+})
+
+test('keeps the second message menu open through the first menu’s exit and copies the new target', async ({ page }) => {
+  await page.clock.install()
+  await page.addInitScript(() => {
+    window.menuCopies = []
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async text => { window.menuCopies.push(text) } },
+    })
+  })
+  await open(page)
+  await page.evaluate(() => chatTimeline.showConversation({ id: 'successive-menus', messages: [
+    { id: 'first', role: 'assistant', content: 'First right-click target', timestamp: 1 },
+    { id: 'spacer', role: 'user', content: Array.from({ length: 6 }, (_, i) => `Spacer ${i}`).join('\n\n'), timestamp: 2 },
+    { id: 'second', role: 'assistant', content: 'Second right-click target', timestamp: 3 },
+  ] }))
+  const copy = page.getByRole('menuitem', { name: '复制整条消息' })
+  await page.getByText('First right-click target', { exact: true }).click({ button: 'right' })
+  await expect(copy).toBeVisible()
+  await page.getByText('Second right-click target', { exact: true }).click({ button: 'right' })
+  await page.clock.runFor(400)
+  await expect(copy).toBeVisible()
+  await copy.click()
+  expect(await page.evaluate(() => window.menuCopies)).toEqual(['Second right-click target'])
+  await expect(copy).toHaveCount(0)
+})
+
 test('shows Grok subagents during a live chat reply', async ({ page }) => {
   await page.clock.setFixedTime(new Date('2026-11-30T08:00:00Z'))
   await open(page)

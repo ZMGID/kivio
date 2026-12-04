@@ -5,12 +5,14 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
 
 use serde::Serialize;
 use wait_timeout::ChildExt;
+
+use crate::proc::{configure_process_group, kill_child_process_tree};
 
 const GIT_DIFF_MAX_BYTES: usize = 512 * 1024;
 const GIT_UNTRACKED_FILE_MAX_BYTES: u64 = 128 * 1024;
@@ -133,49 +135,6 @@ pub(super) struct GitOutput {
 
 // ---- 进程执行 ----
 
-/// 进程组处理复用 kivio `native_tools/shell.rs` 的做法：Unix setsid 让 git
-/// 自成进程组，超时杀整组；Windows 起新进程组 + 隐藏控制台。
-fn configure_git_command(command: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
-}
-
-fn kill_git_process_tree(pid: u32, child: &mut Child) {
-    #[cfg(unix)]
-    unsafe {
-        // setsid 后 -pid 命中整个进程组（git 可能再 fork 出 pager/editor 等子进程）。
-        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 fn run_git(workdir: &str, args: &[&str]) -> Result<Output, String> {
     #[cfg(test)]
     tests::record_git_command(args);
@@ -196,7 +155,7 @@ fn run_with_timeout(
     timeout_secs: u64,
     label: &str,
 ) -> Result<Output, String> {
-    configure_git_command(&mut command);
+    configure_process_group(&mut command);
     command
         .args(args)
         .current_dir(workdir)
@@ -227,12 +186,11 @@ fn run_with_timeout(
         let _ = std::io::copy(&mut stderr_pipe, &mut std::io::sink());
         buf
     });
-    let pid = child.id();
     let Some(status) = child
         .wait_timeout(Duration::from_secs(timeout_secs))
         .map_err(|e| format!("等待 {label} 命令失败：{e}"))?
     else {
-        kill_git_process_tree(pid, &mut child);
+        kill_child_process_tree(&mut child);
         let _ = stdout_reader.join();
         let _ = stderr_reader.join();
         return Err(format!(

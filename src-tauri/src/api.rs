@@ -27,7 +27,6 @@ use crate::chat::model::{
     StreamSink,
 };
 use crate::chat::provider_runtime::ProviderRuntimeState;
-use crate::lens_commands::resolve_explain_image_path;
 use crate::prompts::COMBINED_TRANSLATE_SEPARATOR;
 use crate::settings::{
     self, default_lens_system_prompt, no_think_instruction, ExplainMessage, Settings,
@@ -438,7 +437,7 @@ fn retry_delay_ms(attempt: usize, retry_after: Option<Duration>) -> u64 {
         .as_millis() as u64
 }
 
-pub use crate::chat::model::extract_status_code;
+pub use kivio_agent_sdk::model::extract_status_code;
 
 /// 判断错误信息是否触发 key failover（外层换 key 决策）
 /// 严格按 HTTP 状态码：401/402/403/429 才换 key —— 与 key 直接相关的错误：
@@ -989,7 +988,7 @@ pub async fn call_vision_api(
     };
     let mut api_messages: Vec<ModelMessage> = Vec::new();
     if has_image {
-        let image_path = resolve_explain_image_path(app, state, image_id)?;
+        let image_path = state.lens().resolve_image_path(app, image_id)?;
         if let Some(first) = messages.first() {
             api_messages.push(ocr_image_message(&image_path, &first.content)?);
             for message in messages.iter().skip(1) {

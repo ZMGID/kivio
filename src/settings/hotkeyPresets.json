@@ -1,0 +1,10 @@
+{
+  "hotkey": "CommandOrControl+Alt+T",
+  "chatHotkey": "CommandOrControl+Shift+K",
+  "closeChatHotkey": "CommandOrControl+Shift+W",
+  "screenshotHotkey": "CommandOrControl+Shift+A",
+  "screenshotTextHotkey": "CommandOrControl+Shift+T",
+  "screenshotReplaceHotkey": "CommandOrControl+Shift+R",
+  "screenshotAnnotateHotkey": "CommandOrControl+Shift+S",
+  "lensHotkey": "CommandOrControl+Shift+G"
+}

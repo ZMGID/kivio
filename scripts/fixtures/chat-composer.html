@@ -4,13 +4,16 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { InputBar } from '/src/chat/InputBar.tsx';
+import { draftKey, setComposerDraft } from '/src/chat/composerDraft.ts';
 import { LangContext } from '/src/components/i18n.ts';
 import '/src/styles/app.css';
 
 const previous = '这是上一条已经发出的提问。它和正在编辑的草稿一样长，会在输入框里自动折行。'.repeat(2);
+const restoredDraft = new URLSearchParams(location.search).get('draft');
+if (restoredDraft !== null) setComposerDraft(draftKey(null), { input: restoredDraft, quotes: [], attachments: [] });
 createRoot(document.getElementById('root')).render(
   React.createElement(LangContext.Provider, { value: 'zh' },
-    React.createElement(InputBar, { inputHistory: [previous], onSend(content, attachments) {
+    React.createElement(InputBar, { autoFocus: restoredDraft !== null, inputHistory: [previous], onSend(content, attachments) {
       window.chatComposerSent = { content, attachments };
     } })));
 </script></body></html>

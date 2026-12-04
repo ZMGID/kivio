@@ -37,7 +37,7 @@ fn read(app: &AppHandle) -> Result<Preferences, String> {
 fn save(app: &AppHandle, enabled: BTreeSet<String>) -> Result<(), String> {
     let content =
         serde_json::to_string_pretty(&Preferences { enabled }).map_err(|e| e.to_string())?;
-    crate::chat::storage::atomic_write(&path(app)?, &content, "extension preferences")
+    crate::atomic_file::atomic_write(&path(app)?, &content, "extension preferences")
 }
 /// A command that starts background work holds this lease until its task is registered.
 /// Disabling takes the write lock before stopping resources, excluding late starts.

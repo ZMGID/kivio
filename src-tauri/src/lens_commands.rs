@@ -182,7 +182,7 @@ pub(crate) fn explain_read_image(
     state: State<AppState>,
     image_id: String,
 ) -> Result<serde_json::Value, String> {
-    let image_path = resolve_explain_image_path(&app, &state, &image_id)?;
+    let image_path = state.lens().resolve_image_path(&app, &image_id)?;
     let bytes = fs::read(&image_path).map_err(|e| e.to_string())?;
     let base64 = general_purpose::STANDARD.encode(bytes);
     Ok(serde_json::json!({
@@ -207,7 +207,7 @@ pub(crate) async fn lens_read_freeze_frame(
                 return Err("Freeze frame is no longer active".to_string());
             }
         }
-        let path = resolve_explain_image_path(&app, &state, &image_id)?;
+        let path = state.lens().resolve_image_path(&app, &image_id)?;
         fs::read(path).map_err(|e| e.to_string())
     })
     .await
@@ -224,7 +224,7 @@ pub(crate) async fn lens_read_image(
 ) -> Result<tauri::ipc::Response, String> {
     let bytes = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let path = resolve_explain_image_path(&app, &state, &image_id)?;
+        let path = state.lens().resolve_image_path(&app, &image_id)?;
         fs::read(path).map_err(|e| e.to_string())
     })
     .await
@@ -1019,7 +1019,7 @@ pub(crate) async fn lens_ask(
                 None,
             );
             let search_image = if image_search {
-                Some(resolve_explain_image_path(&app, &state, &image_id)?)
+                Some(state.lens().resolve_image_path(&app, &image_id)?)
             } else {
                 None
             };
@@ -1180,7 +1180,7 @@ pub(crate) async fn lens_send_to_chat(
     let mut attachments = Vec::new();
     let mut handoff_temp_paths = Vec::new();
     if !image_id.trim().is_empty() {
-        let image_path = resolve_explain_image_path(&app, &state, &image_id)?;
+        let image_path = state.lens().resolve_image_path(&app, &image_id)?;
         let handoff_path = std::env::temp_dir().join(format!("lens-chat-{}.png", Uuid::new_v4()));
         fs::copy(&image_path, &handoff_path)
             .map_err(|e| format!("Prepare Lens image for Chat failed: {e}"))?;
@@ -1248,7 +1248,7 @@ pub(crate) async fn lens_send_history_to_chat(
     let mut attachments = Vec::new();
     let mut handoff_temp_paths = Vec::new();
     if !image_id.trim().is_empty() {
-        let image_path = resolve_explain_image_path(&app, &state, &image_id)?;
+        let image_path = state.lens().resolve_image_path(&app, &image_id)?;
         let handoff_path = std::env::temp_dir().join(format!("lens-chat-{}.png", Uuid::new_v4()));
         fs::copy(&image_path, &handoff_path)
             .map_err(|e| format!("Prepare Lens image for Chat failed: {e}"))?;
@@ -1550,7 +1550,7 @@ pub(crate) async fn lens_translate(
     state: State<'_, AppState>,
     image_id: String,
 ) -> Result<serde_json::Value, String> {
-    let temp_path = match resolve_explain_image_path(&app, &state, &image_id) {
+    let temp_path = match state.lens().resolve_image_path(&app, &image_id) {
         Ok(p) => p,
         Err(e) => return Ok(serde_json::json!({ "success": false, "error": e })),
     };
@@ -2128,7 +2128,7 @@ pub(crate) async fn lens_replace_translate(
         emit_replace_stream(&app, &image_id, "error", &[], &[], None, None, Some(msg));
         Ok(serde_json::json!({ "success": false, "error": msg }))
     };
-    let temp_path = match resolve_explain_image_path(&app, &state, &image_id) {
+    let temp_path = match state.lens().resolve_image_path(&app, &image_id) {
         Ok(p) => p,
         Err(e) => return Ok(serde_json::json!({ "success": false, "error": e })),
     };
@@ -2443,7 +2443,7 @@ fn capture_region_from_freeze_frame(
         return None;
     }
 
-    let path = match resolve_explain_image_path(app, &state, image_id) {
+    let path = match state.lens().resolve_image_path(app, image_id) {
         Ok(path) => path,
         Err(err) => return Some(Err(err)),
     };
@@ -3029,50 +3029,6 @@ fn cleanup_explain_image(app: &AppHandle, image_id: &str) {
     }
 }
 
-/// `{app_data_dir}/lens-history/` —— 历史记录引用的截图持久化目录。
-/// 区别于 temp_dir：temp_dir 系统会清，且 lens_close 会立即删；这里只在用户从历史里淘汰条目时才删。
-fn lens_history_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let base = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app_data_dir unavailable: {e}"))?;
-    let dir = base.join("lens-history");
-    if !dir.exists() {
-        fs::create_dir_all(&dir).map_err(|e| format!("create lens-history dir: {e}"))?;
-    }
-    Ok(dir)
-}
-
-/// 根据 image_id 解析图片实际路径。
-///
-/// 解析顺序：
-///   1. 内存 HashMap（当前活跃截图）→ 必须落在 temp_dir，文件存在
-///   2. `lens-history/{image_id}.png`（历史记录从 temp 拷贝过来的持久副本）
-///
-/// 1 失败时退到 2，使得用户重启后从历史里恢复对话仍能继续提问。
-pub(crate) fn resolve_explain_image_path(
-    app: &AppHandle,
-    state: &State<AppState>,
-    image_id: &str,
-) -> Result<PathBuf, String> {
-    // 1. 活跃截图
-    if let Some(path) = state.lens().image_path(image_id) {
-        let temp_dir = std::env::temp_dir();
-        if !path.starts_with(&temp_dir) {
-            return Err("Invalid image path".to_string());
-        }
-        if path.exists() {
-            return Ok(path);
-        }
-    }
-    // 2. 历史持久副本
-    let history_path = lens_history_dir(app)?.join(format!("{image_id}.png"));
-    if history_path.exists() {
-        return Ok(history_path);
-    }
-    Err("Image not found".to_string())
-}
-
 /// 把当前活跃图片复制到 `lens-history/{image_id}.png`，让它在 temp 文件被
 /// lens_close 清理后仍能被历史记录引用。前端在 history-add 完成后调一次。
 #[tauri::command]
@@ -3081,7 +3037,7 @@ pub(crate) fn lens_commit_image_to_history(
     state: State<AppState>,
     image_id: String,
 ) -> Result<(), String> {
-    let dst = lens_history_dir(&app)?.join(format!("{image_id}.png"));
+    let dst = crate::lens::history_image_path(&app, &image_id)?;
     if dst.exists() {
         return Ok(()); // 幂等
     }
@@ -3099,8 +3055,7 @@ pub(crate) fn lens_commit_image_to_history(
 /// 前端 history 淘汰一条记录时调用，避免目录无限增长。
 #[tauri::command]
 pub(crate) fn lens_delete_history_image(app: AppHandle, image_id: String) -> Result<(), String> {
-    let dir = lens_history_dir(&app)?;
-    let path = dir.join(format!("{image_id}.png"));
+    let path = crate::lens::history_image_path(&app, &image_id)?;
     if path.exists() {
         fs::remove_file(&path).map_err(|e| format!("remove history image: {e}"))?;
     }

@@ -26,7 +26,7 @@ use std::sync::MutexGuard;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-use super::storage::atomic_write;
+use crate::atomic_file::atomic_write;
 
 pub mod chunking;
 pub mod commands;

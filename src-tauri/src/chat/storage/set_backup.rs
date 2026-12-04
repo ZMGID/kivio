@@ -1,5 +1,6 @@
 //! Portable set snapshots. Called under the conversation repository's exclusive barrier.
 use super::*;
+use crate::atomic_file::atomic_write;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -990,9 +991,9 @@ mod tests {
         fixture(source.path());
         export_in(source.path(), "set_one", &backup).unwrap();
         let target = tempfile::tempdir().unwrap();
-        fail_atomic_replace_for_current_test(true);
+        let failure = crate::atomic_file::fail_write_under_for_test(target.path(), "set import");
         let result = import_in(target.path(), &backup);
-        fail_atomic_replace_for_current_test(false);
+        drop(failure);
         assert!(result.is_err());
         assert_eq!(
             fs::read_dir(target.path().join("conversations"))

@@ -35,22 +35,22 @@ describe('cliGrokPresets', () => {
   })
 
   it('round-trips parse ↔ build for cc-switch style snippets', () => {
-    const source = `[models]
-default = "grok-4.5"
+    const source = `[models] # selection
+default = "grok-4.5" # picked
 
-[model."grok-4.5"]
+[model."grok-4.5"] # settings
 model = "grok-4.5"
-base_url = "https://xb1520.com/v1"
-name = "小白"
+base_url = "https://xb1520.com/v1#chat" # endpoint
+name = '小白 #1' # title
 api_backend = "responses"
-context_window = 500_000
+context_window = 500_000 # tokens
 api_key = "sk-756a"
 `
     const fields = parseGrokConfigToml(source)
     expect(fields).toMatchObject({
       model: 'grok-4.5',
-      baseUrl: 'https://xb1520.com/v1',
-      displayName: '小白',
+      baseUrl: 'https://xb1520.com/v1#chat',
+      displayName: '小白 #1',
       apiBackend: 'responses',
       contextWindow: '500000',
       apiKey: 'sk-756a',
@@ -63,10 +63,10 @@ api_key = "sk-756a"
   })
 
   it('setGrokStructuredFields preserves non-model sections', () => {
-    const source = `[models]
+    const source = `[models] # removed with its model
 default = "old"
 
-[marketplace]
+[marketplace] # user settings
 official_marketplace_auto_installed = true
 
 [model."old"]
@@ -79,11 +79,62 @@ api_key = "old-key"
       apiKey: 'new-key',
       model: 'grok-4.5',
     })
-    expect(next).toContain('[marketplace]')
+    expect(next).toContain('[marketplace] # user settings')
+    expect(next).not.toContain('default = "old"')
     expect(next).toContain('official_marketplace_auto_installed = true')
     expect(next).toContain('default = "grok-4.5"')
     expect(next).toContain('https://new.example/v1')
     expect(next).not.toContain('old-key')
+  })
+
+  it('preserves non-model multiline values containing model examples when updating a provider', () => {
+    const marketplace = String.raw`[marketplace] # user preferences
+notes = """
+[models] # example routing
+default = "sample"
+[model."sample"]
+A quoted example: \""" and a # hash
+"""
+template = '''
+[model."literal-example"]
+api_key = 'illustration'
+'''
+groups = [
+  ["# embedded hash", '[models]'],
+]
+`.replace(/\n/g, '\r\n')
+    const source = `${marketplace}
+[ 'models' ]
+default = "real"
+
+[ "model" . real ]
+base_url = "https://real.example/v1"
+api_key = "real-key"
+name = """
+Release
+Preview"""
+`
+    expect(parseGrokConfigToml(source)).toMatchObject({
+      model: 'real',
+      baseUrl: 'https://real.example/v1',
+      apiKey: 'real-key',
+      displayName: 'Release\nPreview',
+    })
+    const next = setGrokStructuredFields(source, { apiKey: 'updated-key' })
+    expect(next).toContain(marketplace)
+    expect(parseGrokConfigToml(next)).toMatchObject({
+      model: 'real',
+      apiKey: 'updated-key',
+      displayName: 'Release\nPreview',
+    })
+    expect(setGrokStructuredFields(next, { apiKey: 'updated-key' })).toBe(next)
+    expect(next).not.toContain('[ "model" . real ]')
+  })
+
+  it('keeps an unfinished advanced configuration intact', () => {
+    const source = `${initialGrokToml()}\n[ui]\nmessage = """\n[model.example]`
+    expect(setGrokStructuredFields(source, { apiKey: 'updated-key' })).toBe(source)
+    expect(validateGrokConfigToml(source)).toBe('incomplete')
   })
 
   it('validateGrokConfigToml rejects empty / incomplete snippets', () => {

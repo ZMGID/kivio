@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import type { AnimationEvent } from 'react'
 
 /**
@@ -8,25 +8,37 @@ import type { AnimationEvent } from 'react'
  * 根元素在 `closing` 时挂退场 class（如 chat-motion-modal-out / chat-motion-popover-out）并绑定
  * `onAnimationEnd={onAnimationEnd}`。动画结束（或 `fallbackMs` 超时兜底，防 animationend 不触发时
  * 浮层关不掉）后调用真实 `onClose`，父级再卸载。
+ * 菜单可传 `cancelOnUnmount`，让退场回调只作用于本次挂载。
  *
  * reduced-motion 下退场动画被全局兜底压到 0.01ms，animationend 仍会触发，卸载不卡。
  */
-export function useCloseAnimation(onClose: () => void, fallbackMs = 320) {
+export function useCloseAnimation(onClose: () => void, { fallbackMs = 320, cancelOnUnmount = false } = {}) {
   const [closing, setClosing] = useState(false)
   const doneRef = useRef(false)
+  const timeoutRef = useRef<number>()
+
+  useLayoutEffect(() => {
+    if (!cancelOnUnmount) return
+    doneRef.current = false
+    return () => {
+      doneRef.current = true
+      window.clearTimeout(timeoutRef.current)
+      timeoutRef.current = undefined
+    }
+  }, [cancelOnUnmount])
 
   const finish = useCallback(() => {
     if (doneRef.current) return
     doneRef.current = true
+    window.clearTimeout(timeoutRef.current)
+    timeoutRef.current = undefined
     onClose()
   }, [onClose])
 
   const startClose = useCallback(() => {
-    setClosing((c) => {
-      if (c) return c
-      window.setTimeout(finish, fallbackMs)
-      return true
-    })
+    if (doneRef.current || timeoutRef.current !== undefined) return
+    timeoutRef.current = window.setTimeout(finish, fallbackMs)
+    setClosing(true)
   }, [finish, fallbackMs])
 
   const onAnimationEnd = useCallback(

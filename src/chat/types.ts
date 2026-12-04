@@ -10,6 +10,31 @@ export type ToolCallStatus =
   | 'skipped'
   | 'cancelled'
 
+export type SharedSubagentMemberState = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown'
+
+export type SharedSubagentMember = {
+  id: string
+  name: string
+  provider?: string
+  state: SharedSubagentMemberState
+  statusLabel?: string
+  activity?: string
+  startedAt?: number
+  completedAt?: number
+  /** Time the parent received this task's completion notice, in milliseconds. */
+  reportedAt?: number
+  durationMs?: number
+  task?: string
+  result?: string
+  error?: string
+  model?: string
+  progress?: unknown
+  usage?: string
+  note?: string
+  onOpen?: () => void
+  openLabel?: string
+}
+
 export interface SkillMeta {
   id: string
   name: string
@@ -330,6 +355,17 @@ export interface ChatSet {
   updated_at: number
   createdAt?: number
   updatedAt?: number
+}
+
+/**
+ * 点击会话时要同步切换的侧栏导航上下文。
+ *
+ * 必须和会话选择合并成一次动作：若先调用 onSelectProject/onSelectSet，它们会先把路由
+ * 写成空会话 #chat，hashchange 随后会取消正在加载的目标会话，最终停在新对话页。
+ */
+export interface ConversationSelectionScope {
+  project: ChatProject | null
+  set: ChatSet | null
 }
 
 export interface ChatAssistant {

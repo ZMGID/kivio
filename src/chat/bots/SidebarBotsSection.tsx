@@ -23,14 +23,14 @@ import { applyIdOrder, moveIdToIndex } from '../../utils/pointerReorder'
 import { useInsertionReorder } from '../../utils/insertionReorder'
 import { ConversationList, type SidebarWaitKind } from '../ConversationList'
 import type { ConversationMenuAnchor } from '../ConversationContextMenu'
-import type { ConversationSelectionScope } from '../Sidebar'
-import { applyConversationPins, withPinAt, type ConversationPin } from '../conversationPins'
-import { ChatDockTabContext } from '../dock/dockPreview'
-import type { DockTab } from '../dock/RightDock'
+import { conversationBotId } from '../conversationFields'
+import { orderSidebarConversations, withPinAt, type ConversationPin } from '../conversationPins'
+import { ChatDockTabContext, type DockTab } from '../dock/dockPreview'
 import type { ConversationRunMark } from '../hooks/useConversationRunMarks'
-import type { ConversationListItem } from '../types'
+import type { ConversationListItem, ConversationSelectionScope } from '../types'
 import { useClampedMenuPosition } from '../useClampedMenuPosition'
 import { useCloseAnimation } from '../useCloseAnimation'
+import { useMenuDismissal, useMenuOpening } from '../usePopoverMenu'
 import { BotAvatar } from './BotAvatar'
 import { NewBotModal } from './NewBotModal'
 import { botErrorMessage, refreshBotsSnapshot, setBotsSnapshotLocal, useBotsSnapshot } from './botsStore'
@@ -40,16 +40,6 @@ const EMPTY_SETS: never[] = []
 const NOOP_ASYNC = async () => {}
 const TOPIC_PREVIEW_LIMIT = 5
 const BOTS_COLLAPSED_STORAGE_KEY = 'kivio-chat-sidebar-bots-collapsed'
-
-function partitionPinnedFirst(conversations: ConversationListItem[]): ConversationListItem[] {
-  const pinned: ConversationListItem[] = []
-  const rest: ConversationListItem[] = []
-  for (const item of conversations) {
-    if (item.pinned) pinned.push(item)
-    else rest.push(item)
-  }
-  return pinned.length === 0 ? conversations : [...pinned, ...rest]
-}
 
 function getRememberedBotsCollapsed(): boolean {
   try {
@@ -93,25 +83,10 @@ function BotContextMenu({
   const zh = lang === 'zh'
   const menuRef = useRef<HTMLDivElement>(null)
   const pos = useClampedMenuPosition(menuRef, anchor)
-  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
+  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp, { cancelOnUnmount: true })
   const onClose = startClose
 
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node
-      if (menuRef.current?.contains(target)) return
-      onClose()
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [onClose])
+  useMenuDismissal(menuRef, onClose)
 
   return createPortal(
     <div
@@ -285,7 +260,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   const [expandedBotIds, setExpandedBotIds] = useState<Set<string>>(() => new Set())
   const [showAllTopicBotIds, setShowAllTopicBotIds] = useState<Set<string>>(() => new Set())
   const [newBotOpen, setNewBotOpen] = useState(false)
-  const [menuState, setMenuState] = useState<{ botId: string; anchor: ConversationMenuAnchor } | null>(null)
+  const [menuState, setMenuState, closeMenu] = useMenuOpening<{ botId: string; anchor: ConversationMenuAnchor }>()
   const listRef = useRef<HTMLDivElement>(null)
 
   const botIds = useMemo(() => bots.map((b) => b.id), [bots])
@@ -326,13 +301,13 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     const map = new Map<string, ConversationListItem[]>()
     for (const bot of bots) {
       const raw = conversations.filter((conv) => {
-        const bId = conv.bot_id ?? conv.botId ?? null
+        const bId = conversationBotId(conv)
         return bId === bot.id && conv.id !== bot.homeConversationId
       })
       const pinScope = `bot:${bot.id}`
       map.set(
         bot.id,
-        partitionPinnedFirst(applyConversationPins(raw, conversationPins[pinScope] ?? [])),
+        orderSidebarConversations(raw, conversationPins[pinScope]),
       )
     }
     return map
@@ -342,7 +317,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   useEffect(() => {
     if (!currentConversationId) return
     const activeConv = conversations.find((c) => c.id === currentConversationId)
-    const activeBotId = activeConv?.bot_id ?? activeConv?.botId ?? null
+    const activeBotId = conversationBotId(activeConv)
     if (!activeBotId) return
     const owner = bots.find((b) => b.id === activeBotId)
     if (owner && owner.homeConversationId !== currentConversationId) {
@@ -427,7 +402,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
       try {
         const activeConv = conversations.find((c) => c.id === currentConversationId)
         const activeBelongsToBot =
-          (activeConv?.bot_id ?? activeConv?.botId) === bot.id
+          conversationBotId(activeConv) === bot.id
           || currentConversationId === bot.homeConversationId
         await api.botsDelete(bot.id, false)
         if (activeBelongsToBot && currentConversationId) {
@@ -744,6 +719,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
 
       {menuState && menuBot && (
         <BotContextMenu
+          key={menuState.openSequence}
           bot={menuBot}
           anchor={menuState.anchor}
           lang={lang}
@@ -753,7 +729,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
           onTogglePause={() => void toggleBotPaused(menuBot)}
           onOpenFolder={() => void api.openLocalFile(menuBot.homePath).catch((err) => notifyError(botErrorMessage(err)))}
           onDelete={() => void deleteBot(menuBot)}
-          onClose={() => setMenuState(null)}
+          onClose={closeMenu}
         />
       )}
     </>

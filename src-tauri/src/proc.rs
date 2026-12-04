@@ -1,4 +1,4 @@
-//! Shared subprocess-spawn helpers.
+//! Shared subprocess lifecycle helpers.
 //!
 //! On Windows, spawning a console subprocess from a GUI (windows-subsystem)
 //! process flashes a console window unless the `CREATE_NO_WINDOW` creation flag
@@ -54,4 +54,43 @@ impl NoConsoleWindow for tokio::process::Command {
     fn no_console_window(&mut self) -> &mut Self {
         self
     }
+}
+
+/// Start a separate process group so a timed-out command and its descendants can be stopped.
+pub(crate) fn configure_process_group(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+/// Force-stop a child started in its own process group and reap the group leader.
+pub(crate) fn kill_child_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .no_console_window()
+            .output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { BarChart3, Globe, PawPrint } from 'lucide-react'
 import { useCloseAnimation } from './useCloseAnimation'
+import { useMenuDismissal } from './usePopoverMenu'
 import { i18n, type Lang } from '../components/i18n'
 import { api } from '../api/tauri'
 import { formatTokensCompact } from '../utils/tokens'
@@ -27,7 +28,7 @@ export function SidebarAccountMenu({
 }: SidebarAccountMenuProps) {
   const t = i18n[lang]
   const menuRef = useRef<HTMLDivElement>(null)
-  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
+  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp, { cancelOnUnmount: true })
   const onClose = startClose
   const [todayTokens, setTodayTokens] = useState<number | null>(null)
   const [petEnabled, setPetEnabled] = useState<boolean | null>(null)
@@ -101,21 +102,7 @@ export function SidebarAccountMenu({
     }
   }, [])
 
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current?.contains(e.target as Node)) return
-      onClose()
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [onClose])
+  useMenuDismissal(menuRef, onClose)
 
   const menu = (
     <div

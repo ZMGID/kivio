@@ -44,7 +44,7 @@ fn append_in(dir: &Path, progress: &TaskProgressRecord) -> Result<(), String> {
     let data = serde_json::to_string(progress)
         .map_err(|error| format!("serialize task progress: {error}"))?;
     let path = dir.join(format!("{}.json", uuid::Uuid::new_v4()));
-    crate::chat::storage::atomic_write(&path, &data, "task progress")
+    crate::atomic_file::atomic_write(&path, &data, "task progress")
 }
 
 pub(crate) fn pending(
@@ -493,7 +493,7 @@ mod tests {
         );
         applied.extend(apply(&mut saved, &background));
         assert_eq!(applied.len(), 2);
-        crate::chat::storage::atomic_write(
+        crate::atomic_file::atomic_write(
             &conversation_file,
             &serde_json::to_string(&saved).unwrap(),
             "test",

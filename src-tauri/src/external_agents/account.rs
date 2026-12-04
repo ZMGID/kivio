@@ -1049,6 +1049,34 @@ mod tests {
     async fn codex_retry_reuses_the_same_credit_and_key_after_an_unconfirmed_reset() {
         use std::{fs, os::unix::fs::PermissionsExt};
 
+        // Launch identity includes the process environment, which other tests change.
+        const CHILD: &str = "KIVIO_TEST_CODEX_RESET_RETRY";
+        if std::env::var_os(CHILD).is_none() {
+            let codex_home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("CODEX_HOME", codex_home.path())
+                .env_remove("CODEX_ACCESS_TOKEN")
+                .env_remove("CODEX_API_KEY")
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("OPENAI_IDENTITY_TOKEN_FILE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
         let fixture = tempfile::tempdir().unwrap();
         let cwd = fixture.path();
         let bin = cwd.join("codex-fixture");

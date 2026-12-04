@@ -9,21 +9,18 @@
 //!
 //! Conversation state is modelled as a flat `input` item list rather than chat messages:
 //! tool calls are `function_call` items and tool results are `function_call_output`
-//! items (see `responses_input_from_model_messages` in `types.rs`).
+//! items (see `responses_input_from_model_messages` in the SDK model types).
 
-use super::{ModelTransport, ProviderConfig};
+use super::{request_label, ModelTransport, ProviderConfig};
 use reqwest::header::ACCEPT_ENCODING;
 use serde_json::Value;
 
 use crate::api::{send_model_with_failover, with_chat_request_timeout};
 use crate::settings::{CacheRetention, ProviderApiFormat};
-use crate::usage::{
-    chat_usage_source_for_label, error_kind_from_message, operation_from_label, UsageRecordInput,
-};
 
 use super::{
     FirstTokenStreamSink, GenerateOutput, GenerateRequest, LanguageModelProvider, ModelError,
-    ModelFuture, ModelUsage, StreamSink,
+    ModelFuture, StreamSink,
 };
 pub use kivio_agent_sdk::model::responses::output_from_responses;
 use kivio_agent_sdk::model::responses::{self, OpenAiResponsesOptions, ResponsesFormat};
@@ -168,27 +165,22 @@ impl OpenAiResponsesProvider<'_> {
         }
         crate::chat::video::reject_unimplemented_transport(&request, "Responses")?;
         let label = request_label(&request, "Responses API");
-        let started_at = chrono::Local::now().timestamp();
-        let started = std::time::Instant::now();
+        let call = self
+            .transport
+            .start_call(self.config.source, &request, &label);
         let mut body = self.request_body(&request, false)?;
         let response = self
             .send_responses_body(&request, &mut body, false, &label)
             .await
             .map_err(|err| {
-                self.record_usage_failure(
-                    &request,
-                    &label,
-                    started_at,
-                    started.elapsed(),
-                    &err.message,
-                );
+                call.failed(&err.message);
                 self.record_debug_failure(
                     &request,
                     &label,
                     &body,
                     &err.message,
-                    started_at,
-                    started.elapsed(),
+                    call.started_at,
+                    call.started.elapsed(),
                 );
                 err
             })?;
@@ -196,14 +188,14 @@ impl OpenAiResponsesProvider<'_> {
         let response_endpoint = response.url().clone();
         let raw = response.text().await.map_err(|err| {
             let message = format!("{label} read body: {err}");
-            self.record_usage_failure(&request, &label, started_at, started.elapsed(), &message);
+            call.failed(&message);
             self.record_debug_failure(
                 &request,
                 &label,
                 &body,
                 &message,
-                started_at,
-                started.elapsed(),
+                call.started_at,
+                call.started.elapsed(),
             );
             ModelError::new(message)
         })?;
@@ -214,39 +206,26 @@ impl OpenAiResponsesProvider<'_> {
             Some(&response_endpoint),
         )
         .map_err(|err| {
-            self.record_usage_failure(
-                &request,
-                &label,
-                started_at,
-                started.elapsed(),
-                &err.message,
-            );
+            call.failed(&err.message);
             self.record_debug_failure(
                 &request,
                 &label,
                 &body,
                 &err.message,
-                started_at,
-                started.elapsed(),
+                call.started_at,
+                call.started.elapsed(),
             );
             err
         })?;
         self.bind_output_provenance(&mut output);
-        self.record_usage_success(
-            &request,
-            &label,
-            started_at,
-            started.elapsed(),
-            output.usage.clone(),
-            None,
-        );
+        call.succeeded(&output, None);
         self.record_debug_success(
             &request,
             &label,
             &body,
             &output,
-            started_at,
-            started.elapsed(),
+            call.started_at,
+            call.started.elapsed(),
         );
         Ok(output)
     }
@@ -258,9 +237,10 @@ impl OpenAiResponsesProvider<'_> {
     ) -> Result<GenerateOutput, ModelError> {
         let label = request_label(&request, "Responses stream");
         crate::chat::video::reject_unimplemented_transport(&request, "Responses")?;
-        let started_at = chrono::Local::now().timestamp();
-        let started = std::time::Instant::now();
-        let mut measured_sink = FirstTokenStreamSink::new(sink, started);
+        let call = self
+            .transport
+            .start_call(self.config.source, &request, &label);
+        let mut measured_sink = FirstTokenStreamSink::new(sink, call.started);
         let sink = &mut measured_sink;
         let stream = self.config.chatgpt_plan
             || self.config.codex_oauth
@@ -274,20 +254,14 @@ impl OpenAiResponsesProvider<'_> {
             .send_responses_body(&request, &mut body, stream, &label)
             .await
             .map_err(|err| {
-                self.record_usage_failure(
-                    &request,
-                    &label,
-                    started_at,
-                    started.elapsed(),
-                    &err.message,
-                );
+                call.failed(&err.message);
                 self.record_debug_failure(
                     &request,
                     &label,
                     &body,
                     &err.message,
-                    started_at,
-                    started.elapsed(),
+                    call.started_at,
+                    call.started.elapsed(),
                 );
                 err
             })?;
@@ -301,39 +275,26 @@ impl OpenAiResponsesProvider<'_> {
                 .await
         }
         .map_err(|err| {
-            self.record_usage_failure(
-                &request,
-                &label,
-                started_at,
-                started.elapsed(),
-                &err.message,
-            );
+            call.failed(&err.message);
             self.record_debug_failure(
                 &request,
                 &label,
                 &body,
                 &err.message,
-                started_at,
-                started.elapsed(),
+                call.started_at,
+                call.started.elapsed(),
             );
             err
         })?;
         self.bind_output_provenance(&mut output);
-        self.record_usage_success(
-            &request,
-            &label,
-            started_at,
-            started.elapsed(),
-            output.usage.clone(),
-            sink.first_token_ms(),
-        );
+        call.succeeded(&output, sink.first_token_ms());
         self.record_debug_success(
             &request,
             &label,
             &body,
             &output,
-            started_at,
-            started.elapsed(),
+            call.started_at,
+            call.started.elapsed(),
         );
         Ok(output)
     }
@@ -567,86 +528,11 @@ impl OpenAiResponsesProvider<'_> {
                 stream: body["stream"] == true,
                 response: crate::chat::request_debug::RequestDebugResponse::from_error(
                     error,
-                    crate::api::extract_status_code(error),
+                    super::extract_status_code(error),
                 ),
             },
         );
         debug.record(record);
-    }
-
-    fn record_usage_success(
-        &self,
-        request: &GenerateRequest,
-        label: &str,
-        started_at: i64,
-        duration: std::time::Duration,
-        usage: Option<ModelUsage>,
-        first_token_ms: Option<u64>,
-    ) {
-        let source = request
-            .metadata
-            .usage_source
-            .clone()
-            .unwrap_or_else(|| chat_usage_source_for_label(label));
-        let operation = request
-            .metadata
-            .usage_operation
-            .clone()
-            .unwrap_or_else(|| operation_from_label(label));
-        (self.transport.record_usage)(UsageRecordInput {
-            provider: self.config.source,
-            model: &request.model,
-            source: &source,
-            operation: &operation,
-            status: "success",
-            status_code: Some(200),
-            usage,
-            usage_source: "provider_reported",
-            started_at,
-            duration_ms: duration.as_millis() as u64,
-            first_token_ms,
-            reasoning_effort: crate::usage::reasoning_effort_for_request(request),
-            conversation_id: request.metadata.conversation_id.clone(),
-            message_id: request.metadata.message_id.clone(),
-            error_kind: None,
-        });
-    }
-
-    fn record_usage_failure(
-        &self,
-        request: &GenerateRequest,
-        label: &str,
-        started_at: i64,
-        duration: std::time::Duration,
-        error: &str,
-    ) {
-        let source = request
-            .metadata
-            .usage_source
-            .clone()
-            .unwrap_or_else(|| chat_usage_source_for_label(label));
-        let operation = request
-            .metadata
-            .usage_operation
-            .clone()
-            .unwrap_or_else(|| operation_from_label(label));
-        (self.transport.record_usage)(UsageRecordInput {
-            provider: self.config.source,
-            model: &request.model,
-            source: &source,
-            operation: &operation,
-            status: crate::usage::failure_status_from_message(error),
-            status_code: crate::api::extract_status_code(error),
-            usage: None,
-            usage_source: "missing",
-            started_at,
-            duration_ms: duration.as_millis() as u64,
-            first_token_ms: None,
-            reasoning_effort: crate::usage::reasoning_effort_for_request(request),
-            conversation_id: request.metadata.conversation_id.clone(),
-            message_id: request.metadata.message_id.clone(),
-            error_kind: Some(error_kind_from_message(error)),
-        });
     }
 }
 
@@ -662,7 +548,7 @@ fn body_replays_reasoning_items(body: &Value) -> bool {
 }
 
 fn error_maybe_rejects_reasoning_replay(err: &str) -> bool {
-    if !matches!(crate::api::extract_status_code(err), Some(400 | 404 | 422)) {
+    if !matches!(super::extract_status_code(err), Some(400 | 404 | 422)) {
         return false;
     }
     let err = err.to_ascii_lowercase();
@@ -676,16 +562,6 @@ fn error_maybe_rejects_reasoning_replay(err: &str) -> bool {
     ]
     .iter()
     .any(|marker| err.contains(marker))
-}
-
-fn request_label(request: &GenerateRequest, fallback: &str) -> String {
-    request
-        .metadata
-        .label
-        .trim()
-        .is_empty()
-        .then(|| fallback.to_string())
-        .unwrap_or_else(|| request.metadata.label.clone())
 }
 
 #[cfg(test)]

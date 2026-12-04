@@ -1,8 +1,9 @@
 // Dock 内共享的右键菜单：fixed 定位 + 视口夹取（面板贴窗口右缘，夹取后不会溢出面板）。
 // 样式沿用 kv-menu / kv-menu-item（与 ConversationContextMenu 一致）。
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useRef, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { useClampedMenuPosition } from '../useClampedMenuPosition'
+import { useMenuDismissal } from '../usePopoverMenu'
 
 export type DockMenuItem = {
   key: string
@@ -28,21 +29,7 @@ export function DockContextMenu({ anchor, items, onClose }: DockContextMenuProps
   const menuRef = useRef<HTMLDivElement>(null)
   const pos = useClampedMenuPosition(menuRef, anchor)
 
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current?.contains(e.target as Node)) return
-      onClose()
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [onClose])
+  useMenuDismissal(menuRef, onClose)
 
   return createPortal(
     <div
