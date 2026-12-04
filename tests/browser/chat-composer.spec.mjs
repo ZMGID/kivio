@@ -80,6 +80,44 @@ function expectTextCaret(editor, offset) {
   })).toBe(offset)
 }
 
+test('keeps the native line-start key at the start of a restored draft after autofocus', async ({ browserName, page }) => {
+  const home = browserName === 'webkit' && process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home'
+  let finishHome
+  const pressedHome = new Promise(resolve => { finishHome = resolve })
+  await page.exposeFunction('pressHomeOnComposerFocus', () => finishHome(page.keyboard.press(home)))
+  await page.addInitScript(() => {
+    document.addEventListener('focus', function onFocus(event) {
+      if (!(event.target instanceof HTMLElement) || !event.target.matches('.chat-composer-editor')) return
+      document.removeEventListener('focus', onFocus, true)
+      window.pressHomeOnComposerFocus()
+    }, true)
+  })
+  const draft = 'Restored draft'
+  await page.goto(`/scripts/fixtures/chat-composer.html?draft=${encodeURIComponent(draft)}`)
+  const composer = page.getByRole('textbox')
+  await expect(composer).toBeFocused()
+  await pressedHome
+  await expectTextCaret(composer, 0)
+  await page.keyboard.insertText('!')
+  await expect(composer).toHaveText(`!${draft}`)
+})
+
+test('uses native line-start and line-end keys on the current composer line', async ({ browserName, page }) => {
+  const macWebKit = browserName === 'webkit' && process.platform === 'darwin'
+  const home = macWebKit ? 'Meta+ArrowLeft' : 'Home'
+  const end = macWebKit ? 'Meta+ArrowRight' : 'End'
+  const firstLine = 'First line'
+  const secondLine = 'Second line'
+  const draft = `${firstLine}\n${secondLine}`
+  await page.goto(`/scripts/fixtures/chat-composer.html?draft=${encodeURIComponent(draft)}`)
+  const composer = page.getByRole('textbox')
+  await expectTextCaret(composer, draft.length)
+  await page.keyboard.press(home)
+  await expectTextCaret(composer, firstLine.length + 1)
+  await page.keyboard.press(end)
+  await expectTextCaret(composer, draft.length)
+})
+
 test('shows the local agent icon or the Kivio mascot beside the empty chat greeting', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('kivio.chat.lastAgentRuntime', JSON.stringify({ kind: 'external', externalAgentId: 'codex' }))

@@ -317,6 +317,18 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
     if (!mount.current) return
     let compositionJustEnded = false
     let compositionTimer: ReturnType<typeof setTimeout> | undefined
+    let lineBoundaryKey: string | null = null
+    function acceptNativeLineStart() {
+      if (!lineBoundaryKey || !view.hasFocus() || view.composing) return
+      const selection = view.dom.ownerDocument.getSelection()
+      if (!selection?.isCollapsed || !selection.focusNode || !view.dom.contains(selection.focusNode)
+        || view.posAtDOM(selection.focusNode, selection.focusOffset) !== 0) return
+      lineBoundaryKey = null
+      // An explicit keyboard move to the document start can look like a focus
+      // reset to ProseMirror. Accept the native caret before its observer runs.
+      const start = TextSelection.create(view.state.doc, 0)
+      if (!start.eq(view.state.selection)) view.dispatch(view.state.tr.setSelection(start))
+    }
     const normalize = new Plugin({
       appendTransaction(transactions, _old, state) {
         if (viewRef.current?.composing || !transactions.some(tr => tr.docChanged || tr.getMeta('normalize'))) return null
@@ -339,7 +351,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
         'Shift-Enter': (state, dispatch) => { dispatch?.(state.tr.insertText('\n').scrollIntoView()); return true },
       })],
     })
-    const view = new EditorView(mount.current, {
+    const view: EditorView = new EditorView(mount.current, {
       state: createState(current.current.value),
       editable: () => !current.current.readOnly,
       attributes: { role: 'textbox', 'aria-multiline': 'true', spellcheck: 'false' },
@@ -375,6 +387,11 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
       },
       handleDOMEvents: {
         keydown(view, event) {
+          const movingToLineBoundary = event.key === 'Home' || event.key === 'End'
+            || (event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight'))
+          lineBoundaryKey = movingToLineBoundary && !event.defaultPrevented && view.editable
+            && !view.composing && !event.isComposing && event.keyCode !== 229 && !compositionJustEnded
+            ? event.key : null
           // Handle send before ProseMirror's 500ms Safari composition heuristic.
           // Candidate confirmation must still stay with the native IME.
           if (event.key !== 'Enter' || event.shiftKey || current.current.readOnly
@@ -382,9 +399,19 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
           current.current.onKeyDown(event)
           return event.defaultPrevented
         },
-        keyup() { compositionJustEnded = false; return false },
+        keyup(_view, event) {
+          if (event.key === lineBoundaryKey) {
+            acceptNativeLineStart()
+            lineBoundaryKey = null
+          }
+          compositionJustEnded = false
+          return false
+        },
+        blur() { lineBoundaryKey = null; return false },
+        pointerdown() { lineBoundaryKey = null; return false },
         contextmenu(_view, event) { current.current.onContextMenu(event); return event.defaultPrevented },
         compositionstart(view) {
+          lineBoundaryKey = null
           // Preedit text is visible before the draft updates; hide the overlay now.
           view.dom.dataset.empty = 'false'
           return false
@@ -473,8 +500,16 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
       },
     })
     viewRef.current = view
+    const ownerDocument = view.dom.ownerDocument
+    ownerDocument.addEventListener('selectionchange', acceptNativeLineStart, true)
     const pending = pendingInsertions.current
-    return () => { clearTimeout(compositionTimer); pending.clear(); viewRef.current = null; view.destroy() }
+    return () => {
+      ownerDocument.removeEventListener('selectionchange', acceptNativeLineStart, true)
+      clearTimeout(compositionTimer)
+      pending.clear()
+      viewRef.current = null
+      view.destroy()
+    }
   }, [])
 
   useLayoutEffect(() => {
