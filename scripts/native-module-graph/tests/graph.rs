@@ -62,7 +62,7 @@ fn reports_test_only_edges_and_paths_with_source_lines() {
 }
 
 #[test]
-fn shared_file_and_process_modules_have_no_reverse_dependencies() {
+fn application_utilities_do_not_reintroduce_feature_cycles() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let graph = read_graph(&root);
     let violations: Vec<_> = graph["edges"]
@@ -83,4 +83,17 @@ fn shared_file_and_process_modules_have_no_reverse_dependencies() {
         "Shared native modules must not depend on Chat or Dock:\n{}",
         violations.join("\n")
     );
+    for component in graph["strongly_connected_without_test_only_references"]
+        .as_array()
+        .unwrap()
+    {
+        assert!(
+            !component
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|module| module == "screenshot"),
+            "Screenshot cleanup should remain independent of feature cycles: {component}",
+        );
+    }
 }

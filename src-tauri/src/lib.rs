@@ -78,7 +78,6 @@ use tauri_plugin_single_instance::init as init_single_instance;
 use api::shared_http_client;
 use commands::initialize_launch_at_startup;
 use native_tools::cleanup_stale_sandbox_exports;
-use screenshot::cleanup_orphan_temp_files;
 use settings::load_settings;
 #[cfg(target_os = "macos")]
 use shortcuts::set_macos_regular_activation_policy;
@@ -329,11 +328,11 @@ pub fn run() {
                 }
             }
 
-            // 清理上次崩溃 / 强杀 / 旧版本遗留的截图 PNG（24h 之前的，避免误删并发实例的活文件）
+            // 清理上次崩溃、强杀或旧版本遗留的文件，保留最近 24 小时的临时文件。
             // These legacy temp prefixes are shared with installed production builds.
             // A Dev startup must not clean up another installation's files.
             if !app_data::is_dev() {
-                cleanup_orphan_temp_files();
+                app_data::temp_files::cleanup_orphan_temp_files();
                 cleanup_stale_sandbox_exports();
             }
             // 会话副产物：空/孤儿工作区目录、已删会话残留的附件目录。只碰 Kivio 自己造的
