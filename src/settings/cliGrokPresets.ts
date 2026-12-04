@@ -1,3 +1,5 @@
+import { escapeTomlKey, readTomlField, tomlString } from './cliPresetToml'
+
 /**
  * Grok CLI 第三方供应商：落盘到 `~/.grok/config.toml`（与 cc-switch grokbuild 同通道）。
  *
@@ -32,14 +34,6 @@ export const DEFAULT_GROK_FIELDS: GrokProviderFields = {
   contextWindow: '500000',
 }
 
-const tomlString = (value: string): string => JSON.stringify(value)
-
-function escapeTomlKey(key: string): string {
-  // 简单 id 直接写；含点/横线等用引号键（与 grok 官方示例 `[model."grok-4.7"]` 一致）。
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return key
-  return tomlString(key)
-}
-
 /** 生成可落盘的 Grok config.toml 片段（只含 models / model）。 */
 export function buildGrokConfigToml(fields: GrokProviderFields): string {
   const model = fields.model.trim() || 'grok-4.7'
@@ -71,23 +65,6 @@ export function buildGrokConfigToml(fields: GrokProviderFields): string {
   return lines.join('\n')
 }
 
-function unquoteToml(value: string): string {
-  const trimmed = value.trim()
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"'))
-    || (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    try {
-      // JSON 双引号串可直接 parse；单引号简单去壳。
-      if (trimmed.startsWith('"')) return JSON.parse(trimmed) as string
-      return trimmed.slice(1, -1)
-    } catch {
-      return trimmed.slice(1, -1)
-    }
-  }
-  return trimmed
-}
-
 function parseSectionTable(text: string, header: RegExp): string {
   const lines = text.split(/\r?\n/)
   let capturing = false
@@ -103,13 +80,6 @@ function parseSectionTable(text: string, header: RegExp): string {
     }
   }
   return body.join('\n')
-}
-
-function readTomlField(section: string, key: string): string {
-  const re = new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*$`, 'im')
-  const match = section.match(re)
-  if (!match) return ''
-  return unquoteToml(match[1] ?? '')
 }
 
 /**

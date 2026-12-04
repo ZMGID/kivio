@@ -1,3 +1,5 @@
+import { escapeTomlKey, readTomlField, tomlString } from './cliPresetToml'
+
 /**
  * Kimi Code CLI 第三方供应商：落盘到 `~/.kimi-code/config.toml`。
  *
@@ -61,13 +63,6 @@ export const DEFAULT_KIMI_FIELDS: KimiProviderFields = {
   apiKey: '',
   models: [{ model: '', displayName: '', contextWindow: DEFAULT_KIMI_CONTEXT_WINDOW }],
   defaultModel: '',
-}
-
-const tomlString = (value: string): string => JSON.stringify(value)
-
-function escapeTomlKey(key: string): string {
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return key
-  return tomlString(key)
 }
 
 /** 官方 id 规则：字母/数字开头，允许 - _ 空格。 */
@@ -154,22 +149,6 @@ export function buildKimiConfigToml(fields: KimiProviderFields): string {
   return lines.join('\n')
 }
 
-function unquoteToml(value: string): string {
-  const trimmed = value.trim()
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"'))
-    || (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    try {
-      if (trimmed.startsWith('"')) return JSON.parse(trimmed) as string
-      return trimmed.slice(1, -1)
-    } catch {
-      return trimmed.slice(1, -1)
-    }
-  }
-  return trimmed
-}
-
 type TomlSection = { header: string; body: string }
 
 function parseTomlSections(text: string): TomlSection[] {
@@ -196,13 +175,6 @@ function parseTomlSections(text: string): TomlSection[] {
   }
   flush()
   return sections
-}
-
-function readTomlField(section: string, key: string): string {
-  const re = new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*$`, 'im')
-  const match = section.match(re)
-  if (!match) return ''
-  return unquoteToml(match[1] ?? '')
 }
 
 function parseSectionKey(header: string): { table: string; key: string } | null {
