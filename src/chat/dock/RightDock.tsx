@@ -20,20 +20,7 @@ import { findBotById, useBotsSnapshot } from '../bots/botsStore'
 import { SidebarToggleIcon } from '../SidebarToggleIcon'
 import { SubagentSidebar } from '../AgentHub'
 import type { ChatMessage } from '../types'
-import type { DockSubagent } from './dockPreview'
-
-export type DockTab =
-  | 'bot_items'
-  | 'bot_memory'
-  | 'bot_settings'
-  | 'files'
-  | 'git'
-  | 'pulls'
-  | 'terminal'
-  | 'tasks'
-  | 'devices'
-  | 'preview'
-export type DockOpenTabRequest = { tab: DockTab }
+import type { DockOpenTabRequest, DockPreviewRequest, DockRevealRequest, DockSubagent, DockTab } from './dockPreview'
 
 const BOT_DOCK_ENTRIES = [
   { tab: 'bot_items', key: 'i', icon: ListTodo, label: 'dockTabBotItems' },
@@ -55,19 +42,6 @@ const BASE_DOCK_ENTRIES = [
 export const DOCK_MIN_WIDTH = 320
 export const DOCK_MAX_WIDTH = 560
 export const DOCK_DEFAULT_WIDTH = 360
-
-export type DockRevealRequest = {
-  path: string
-  nonce: number
-} | null
-
-/** 工具卡片 → 右侧栏预览：点文件名预览文件（workdir 可以不同于文件树，如写到桌面的
- *  文件用其所在目录）；点 +N -N 徽标预览整份带色 diff；claude 提交计划时预览整份计划。 */
-export type DockPreviewRequest =
-  | { kind: 'file'; workdir: string; path: string; line?: number; readOnly?: boolean; nonce: number }
-  | { kind: 'diff'; title: string; patch: string; truncated?: boolean; focusPath?: string; turnMessageId?: string; nonce: number }
-  | { kind: 'markdown'; title: string; text: string; nonce: number }
-  | null
 
 type RightDockProps = {
   open: boolean

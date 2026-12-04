@@ -9,34 +9,10 @@ import { AgentOutput, AgentProgress, AgentStatus } from './AgentProgress'
 import { formatWorkDuration } from './segments'
 import { timeLabel } from './mediaFormat'
 import { useWorkDisclosure } from './workDisclosure'
+import type { SharedSubagentMember, SharedSubagentMemberState } from './types'
 import './AgentHub.css'
 
-type MemberState = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown'
-
-export type SharedSubagentMember = {
-  id: string
-  name: string
-  provider?: string
-  state: MemberState
-  statusLabel?: string
-  activity?: string
-  startedAt?: number
-  completedAt?: number
-  /** Time the parent received this task's completion notice, in milliseconds. */
-  reportedAt?: number
-  durationMs?: number
-  task?: string
-  result?: string
-  error?: string
-  model?: string
-  progress?: unknown
-  usage?: string
-  note?: string
-  onOpen?: () => void
-  openLabel?: string
-}
-
-const statusCounts: Record<MemberState, readonly [string, string]> = {
+const statusCounts: Record<SharedSubagentMemberState, readonly [string, string]> = {
   running: ['运行中', 'running'],
   queued: ['等待运行', 'queued'],
   completed: ['已完成', 'completed'],
@@ -45,7 +21,7 @@ const statusCounts: Record<MemberState, readonly [string, string]> = {
   unknown: ['状态未知', 'unknown'],
 }
 
-function SubagentProvider({ provider, state }: { provider?: string; state?: MemberState }) {
+function SubagentProvider({ provider, state }: { provider?: string; state?: SharedSubagentMemberState }) {
   if (!provider) return null
   return <span className="kv-subagent-provider" title={provider} aria-hidden="true">
     <AgentIcon id={provider} size={18} />

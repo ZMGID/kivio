@@ -10,6 +10,31 @@ export type ToolCallStatus =
   | 'skipped'
   | 'cancelled'
 
+export type SharedSubagentMemberState = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown'
+
+export type SharedSubagentMember = {
+  id: string
+  name: string
+  provider?: string
+  state: SharedSubagentMemberState
+  statusLabel?: string
+  activity?: string
+  startedAt?: number
+  completedAt?: number
+  /** Time the parent received this task's completion notice, in milliseconds. */
+  reportedAt?: number
+  durationMs?: number
+  task?: string
+  result?: string
+  error?: string
+  model?: string
+  progress?: unknown
+  usage?: string
+  note?: string
+  onOpen?: () => void
+  openLabel?: string
+}
+
 export interface SkillMeta {
   id: string
   name: string

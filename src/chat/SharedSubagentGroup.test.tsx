@@ -2,7 +2,8 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { LangContext } from '../components/i18n'
-import { SharedSubagentGroup, type SharedSubagentMember } from './SharedSubagentGroup'
+import { SharedSubagentGroup } from './SharedSubagentGroup'
+import type { SharedSubagentMember } from './types'
 
 beforeEach(() => {
   HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }

@@ -28,7 +28,7 @@ import { ChatMarkdown } from '../ChatMarkdown'
 import { FileIcon } from '../../components/FileIcon'
 import type { DockFsEntry } from '../../api/dockContracts'
 import type { ChatMessage } from '../types'
-import type { DockPreviewRequest } from './RightDock'
+import type { DockPreviewRequest } from './dockPreview'
 
 const ROW_HEIGHT = FILE_TREE_DENSITY_PRESETS.compact.itemHeight
 

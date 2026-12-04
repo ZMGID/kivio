@@ -6,8 +6,7 @@ import { isTauriRuntime } from '../api/tauri'
 import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
 import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
 import { normalizeToolCallStatus } from './toolStatus'
-import type { ToolCallRecord } from './types'
-import type { SharedSubagentMember } from './SharedSubagentGroup'
+import type { SharedSubagentMember, ToolCallRecord } from './types'
 
 export const OpenDelegatedConversation = createContext<((id: string) => void) | undefined>(undefined)
 
