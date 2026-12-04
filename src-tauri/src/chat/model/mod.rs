@@ -3,16 +3,15 @@
 //! Runtime code should exchange `GenerateRequest`, `GenerateOutput`, and `StreamPart`.
 //! Provider-specific JSON belongs inside this module's adapters.
 
-pub(crate) mod context_usage;
+pub(crate) use kivio_agent_sdk::model::context_usage;
 
 pub(crate) mod agent_runtime;
 pub mod anthropic;
-mod error;
 pub mod gemini;
 mod legacy;
 pub mod openai;
 pub mod responses;
-pub mod types;
+pub use kivio_agent_sdk::model::types;
 
 use crate::chat::provider_runtime::ProviderRuntimeState;
 use crate::chat::request_debug::RequestDebugState;
@@ -21,10 +20,12 @@ use crate::state::AppState;
 use crate::usage::UsageRecordInput;
 
 use anthropic::AnthropicMessagesProvider;
-pub use error::extract_status_code;
-pub(crate) use error::is_permanent_provider_error;
-pub use error::{is_missing_stream_terminal_error, stream_read_error, ModelError, ModelErrorKind};
 use gemini::GeminiProvider;
+pub(crate) use kivio_agent_sdk::model::is_permanent_provider_error;
+pub use kivio_agent_sdk::model::{
+    extract_status_code, is_missing_stream_terminal_error, stream_read_error, ModelError,
+    ModelErrorKind,
+};
 pub use legacy::{
     generate_request_from_model_messages, generate_request_from_openai_messages,
     split_workbench_system_suffix, WORKBENCH_LOCATION_PROMPT_HEAD,
@@ -107,7 +108,7 @@ impl ModelCall<'_> {
             operation: &operation,
             status: error.map_or("success", crate::usage::failure_status_from_message),
             status_code: match error {
-                Some(error) => crate::api::extract_status_code(error),
+                Some(error) => extract_status_code(error),
                 None => Some(200),
             },
             usage: outcome.ok().and_then(|output| output.usage.clone()),

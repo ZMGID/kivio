@@ -438,7 +438,7 @@ fn retry_delay_ms(attempt: usize, retry_after: Option<Duration>) -> u64 {
         .as_millis() as u64
 }
 
-pub use crate::chat::model::extract_status_code;
+pub use kivio_agent_sdk::model::extract_status_code;
 
 /// 判断错误信息是否触发 key failover（外层换 key 决策）
 /// 严格按 HTTP 状态码：401/402/403/429 才换 key —— 与 key 直接相关的错误：

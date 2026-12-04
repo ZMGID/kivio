@@ -589,7 +589,7 @@ impl AnthropicMessagesProvider<'_> {
                 stream,
                 response: crate::chat::request_debug::RequestDebugResponse::from_error(
                     error,
-                    crate::api::extract_status_code(error),
+                    super::extract_status_code(error),
                 ),
             },
         );

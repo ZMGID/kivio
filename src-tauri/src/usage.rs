@@ -1146,7 +1146,7 @@ pub fn operation_from_label(label: &str) -> String {
 }
 
 pub fn error_kind_from_message(message: &str) -> String {
-    if let Some(code) = crate::api::extract_status_code(message) {
+    if let Some(code) = kivio_agent_sdk::model::extract_status_code(message) {
         return format!("http_{code}");
     }
     let lower = message.to_ascii_lowercase();

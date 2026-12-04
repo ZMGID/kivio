@@ -10,7 +10,7 @@ pub mod attachments;
 pub mod commands;
 mod completion_notification;
 pub mod draft_journal;
-pub mod dsml_tools;
+pub use kivio_agent_sdk::dsml_tools;
 pub mod export;
 pub(crate) mod external_send;
 pub mod gc;

@@ -9,7 +9,7 @@
 //!
 //! Conversation state is modelled as a flat `input` item list rather than chat messages:
 //! tool calls are `function_call` items and tool results are `function_call_output`
-//! items (see `responses_input_from_model_messages` in `types.rs`).
+//! items (see `responses_input_from_model_messages` in the SDK model types).
 
 use super::{request_label, ModelTransport, ProviderConfig};
 use reqwest::header::ACCEPT_ENCODING;
@@ -528,7 +528,7 @@ impl OpenAiResponsesProvider<'_> {
                 stream: body["stream"] == true,
                 response: crate::chat::request_debug::RequestDebugResponse::from_error(
                     error,
-                    crate::api::extract_status_code(error),
+                    super::extract_status_code(error),
                 ),
             },
         );
@@ -548,7 +548,7 @@ fn body_replays_reasoning_items(body: &Value) -> bool {
 }
 
 fn error_maybe_rejects_reasoning_replay(err: &str) -> bool {
-    if !matches!(crate::api::extract_status_code(err), Some(400 | 404 | 422)) {
+    if !matches!(super::extract_status_code(err), Some(400 | 404 | 422)) {
         return false;
     }
     let err = err.to_ascii_lowercase();
