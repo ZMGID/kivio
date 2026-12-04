@@ -16,7 +16,7 @@ use std::time::Instant;
 use serde::Serialize;
 use tauri::AppHandle;
 
-use crate::settings::Settings;
+use crate::settings::{KnowledgeBaseConfig, Settings};
 use crate::state::AppState;
 
 use super::store::FusedCandidate;
@@ -42,6 +42,42 @@ pub struct RetrievalRequest {
     /// rerank on it gates the calibrated relevance score; with rerank off it is
     /// a cosine-similarity floor for vector-only hits (lexical hits always pass).
     pub min_score: f32,
+}
+
+impl RetrievalRequest {
+    pub(crate) fn from_settings(
+        config: &KnowledgeBaseConfig,
+        query: String,
+        kb_ids: Vec<String>,
+        top_k: Option<usize>,
+    ) -> Self {
+        let context_top_k = top_k
+            .filter(|n| *n > 0)
+            .unwrap_or(config.top_k as usize)
+            .clamp(1, 20);
+        let (weight_vector, weight_keyword) = if config.hybrid_enabled {
+            (config.weight_vector, config.weight_keyword)
+        } else {
+            (1.0, 0.0)
+        };
+        let rerank = (!config.rerank_provider_id.trim().is_empty()
+            && !config.rerank_model.trim().is_empty())
+        .then(|| RerankConfig {
+            provider_id: config.rerank_provider_id.clone(),
+            model: config.rerank_model.clone(),
+        });
+        Self {
+            query,
+            kb_ids,
+            candidate_k: config.candidate_k_clamped(),
+            rerank_top_k: config.rerank_top_k_clamped(),
+            context_top_k,
+            weight_vector,
+            weight_keyword,
+            rerank,
+            min_score: config.min_score.clamp(0.0, 1.0),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

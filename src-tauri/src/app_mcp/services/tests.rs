@@ -60,6 +60,8 @@ async fn configure_services(app: &AppHandle) -> tokio::task::JoinHandle<()> {
         settings.knowledge_base.weight_vector = 0.;
         settings.knowledge_base.weight_keyword = 1.;
         settings.knowledge_base.min_score = 0.;
+        settings.knowledge_base.rerank_provider_id = "fixture".into();
+        settings.knowledge_base.rerank_model = "rerank".into();
     });
     host
 }
@@ -77,7 +79,8 @@ fn configured_kivio_services_are_discovered_and_called_over_mcp() {
             let source = "conv_service_owner";
             let mut chat = conversation(source);
             chat.external_cwd = Some(dir.join("workspace").to_string_lossy().into_owned());
-            chat.knowledge_base_ids.push(indexed_library(app));
+            let library = indexed_library(app);
+            chat.knowledge_base_ids.push(library.clone());
             repository(app).create(app, chat).await.unwrap();
             register_run(app, source, "service_run", "image_message", 0);
             let runtime = state.chat_runtime();
@@ -143,6 +146,24 @@ fn configured_kivio_services_are_discovered_and_called_over_mcp() {
                 hits["structuredContent"]["hits"][0]["docName"], "manual.md",
                 "{hits}"
             );
+            assert!(hits["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Found 1 relevant passage"));
+            let diagnostics = kb::commands::kb_retrieval_test(
+                app.clone(),
+                vec![library],
+                "marigold".into(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(diagnostics.hits[0].chunk.doc_name, "manual.md");
+            assert!(diagnostics.warnings.is_empty());
+            assert!(matches!(
+                diagnostics.rerank_status,
+                kb::retrieval::RerankStatus::Off
+            ));
             assert!(
                 mcp_call(
                     &client,
