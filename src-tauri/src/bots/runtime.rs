@@ -215,7 +215,7 @@ impl BotTurnContextCache {
 pub fn build_bot_standing_instructions(
     store: &BotStore,
     bot: &Bot,
-    conversation_id: &str,
+    _conversation_id: &str,
     global_l1_block: Option<&str>,
 ) -> String {
     let home_dir = store.bot_home_dir(bot);
@@ -264,18 +264,15 @@ pub fn build_bot_standing_instructions(
             .to_string(),
     );
 
-    let is_home_first_run =
-        bot.first_run && bot.home_conversation_id.as_deref() == Some(conversation_id);
-    if is_home_first_run {
-        sections.push(
-            "## 首轮建档引导（仅本轮生效，主人首条回复处理完即自动关闭）\n\
-             - 当收到系统发来的 `[Kivio Bot: first-run setup]` 创建通知时：**不要调用任何工具，不要读取任何文件**。只回复**短短一句话**：简短打招呼并以第 1 个关键问题结尾（如果 `SOUL.md` 还是默认空白占位语，直接问主人想让你先负责哪块工作；如果已有模板或职责描述，不要复述自己的名字或职责，直接问开展工作所需的唯一具体目标，例如盯哪个项目目录或关注什么主题）。不要列能力清单、不要给导览介绍。\n\
-             - 当主人回复第 1 条消息后：若目标明确，立刻动手做一小步真实动作展示结果（若职责适合定期执行或有预置默认关闭的定时任务，顺带用一句话问主人是否开启）；若完全缺少目标定位，最多只追问这 1 个问题。随后根据已知信息将家目录 `SOUL.md` 写成标准结构（首段一句话定位 + `## 工作方式` + 保留 `## 边界与禁忌`），并用一句话告诉主人已记入 `SOUL.md`、随时可调整。"
-                .to_string(),
-        );
-    }
-
     sections.join("\n\n")
+}
+
+pub fn bot_first_run_onboarding_prompt(bot: &Bot, conversation_id: &str) -> Option<&'static str> {
+    (bot.first_run && bot.home_conversation_id.as_deref() == Some(conversation_id)).then_some(
+        "## 首轮建档引导（仅本轮生效，主人首条回复处理完即自动关闭）\n\
+         - 当收到系统发来的 `[Kivio Bot: first-run setup]` 创建通知时：**不要调用任何工具，不要读取任何文件**。只回复**短短一句话**：简短打招呼并以第 1 个关键问题结尾（如果 `SOUL.md` 还是默认空白占位语，直接问主人想让你先负责哪块工作；如果已有模板或职责描述，不要复述自己的名字或职责，直接问开展工作所需的唯一具体目标，例如盯哪个项目目录或关注什么主题）。不要列能力清单、不要给导览介绍。\n\
+         - 当主人回复第 1 条消息后：若目标明确，立刻动手做一小步真实动作展示结果（若职责适合定期执行或有预置默认关闭的定时任务，顺带用一句话问主人是否开启）；若完全缺少目标定位，最多只追问这 1 个问题。随后根据已知信息将家目录 `SOUL.md` 写成标准结构（首段一句话定位 + `## 工作方式` + 保留 `## 边界与禁忌`），并用一句话告诉主人已记入 `SOUL.md`、随时可调整。",
+    )
 }
 
 fn contains_mention_token(lower_input: &str, token_without_at: &str) -> bool {
@@ -454,5 +451,33 @@ mod tests {
         let hit = build_mentioned_bots_context(&store, &bot_a.id, "请 @Dev 帮忙看下接口")
             .expect("should match @Dev");
         assert!(hit.contains("Dev"));
+    }
+
+    #[test]
+    fn standing_instructions_stay_stable_when_first_run_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "小助理".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let bot = store
+            .set_home_conversation_id(&bot.id, "conv_home")
+            .unwrap();
+        assert!(bot.first_run);
+        assert!(bot_first_run_onboarding_prompt(&bot, "conv_home").is_some());
+        let before = build_bot_standing_instructions(&store, &bot, "conv_home", None);
+
+        assert!(store.end_first_run(&bot.id).unwrap());
+        let after_bot = store.get_bot(&bot.id).unwrap();
+        assert!(!after_bot.first_run);
+        assert!(bot_first_run_onboarding_prompt(&after_bot, "conv_home").is_none());
+        let after = build_bot_standing_instructions(&store, &after_bot, "conv_home", None);
+        assert_eq!(
+            before, after,
+            "ending first_run must not mutate standing_instructions or restart external CLIs"
+        );
     }
 }

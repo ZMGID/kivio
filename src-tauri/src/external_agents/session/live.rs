@@ -370,6 +370,12 @@ pub enum SessionCommand {
     /// 其余 CLI 的 actor 收到后直接忽略。无 ack —— 发起方已乐观置 stopped，
     /// 注册表由后续任务边沿帧修正。
     StopTask { task_id: String },
+    /// Stage updated Codex turn/thread options before `RunTurn` (in-process `thread/resume`
+    /// for `developer_instructions`, and per-turn `serviceTier` on `turn/start`).
+    StageCodexTurnOptions {
+        developer_instructions: Option<String>,
+        service_tier: Option<String>,
+    },
     /// Shut the session down (close stdin + kill the child) and end the actor.
     Close,
 }
@@ -1099,6 +1105,34 @@ impl LiveSessionRegistry {
             true
         } else {
             false
+        }
+    }
+
+    /// Absorb native configuration bookkeeping written by the CLI itself during its own turn
+    /// (such as Codex recording `[projects."<cwd>"]` or hook trust hashes in `config.toml`),
+    /// provided host settings and credentials (`LaunchOwner`) are unchanged.
+    pub(crate) fn refresh_identity_after_turn(
+        &self,
+        conversation_id: &str,
+        control: &SessionControl,
+        def: &crate::external_agents::types::RuntimeAgentDef,
+        resolved_bin: &std::path::Path,
+    ) {
+        let refreshed =
+            crate::external_agents::overrides::LaunchIdentity::capture(def, resolved_bin);
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = sessions
+            .get_mut(conversation_id)
+            .filter(|entry| entry.control.same_channel(control))
+        {
+            if session
+                .launch_config
+                .identity
+                .as_ref()
+                .is_some_and(|existing| existing.same_owner(&refreshed))
+            {
+                session.launch_config.identity = Some(refreshed);
+            }
         }
     }
 

@@ -91,17 +91,21 @@ pub fn prepare_bot_turn_prompts(
         &conversation.id,
         global_l1_block,
     );
+    let onboarding = runtime::bot_first_run_onboarding_prompt(&bot, &conversation.id);
 
     let is_kickoff_turn = latest_user_text.is_some_and(types::is_bot_kickoff_message);
     if is_kickoff_turn {
         return Some(PreparedBotTurnPrompts {
             standing_instructions,
-            dynamic_turn_context: None,
+            dynamic_turn_context: onboarding.map(str::to_string),
             is_kickoff_turn: true,
         });
     }
 
     let mut dynamic_parts = Vec::new();
+    if let Some(onboarding) = onboarding {
+        dynamic_parts.push(onboarding.to_string());
+    }
     let (live_digest, idle_working) =
         items::build_live_work_digest(app, &bots.store, &bot.id, &conversation.id);
     let (changed_digest, next_live_hash) = bots

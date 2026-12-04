@@ -436,11 +436,7 @@ async fn run_external_cli_reply_owned(
             daemon_instructions.push_str("\n\n");
             daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
         }
-        if conversation.bot_id.is_some()
-            && !prepared_bot_prompts
-                .as_ref()
-                .is_some_and(|p| p.is_kickoff_turn)
-        {
+        if conversation.bot_id.is_some() {
             daemon_instructions.push_str("\n\n");
             daemon_instructions.push_str(crate::bots::tools::CLI_BOT_TOOLS_HINT);
         }
@@ -716,26 +712,32 @@ async fn run_external_cli_reply_owned(
         }
     }
 
+    // All rich external protocols, including Pi RPC, use the live-session registry so one child
+    // process serves multiple turns for the same Kivio conversation.
+    let persistent = matches!(
+        def.stream_format,
+        StreamFormat::ClaudeStreamJson
+            | StreamFormat::CodexAppServer
+            | StreamFormat::AcpJsonRpc
+            | StreamFormat::DshJsonRpc
+            | StreamFormat::PiRpc
+            | StreamFormat::AntigravityAcp
+    );
     let mut extra_dirs = if workspace_only {
         Vec::new()
     } else {
         extra_allowed_dirs_for_agent(def, &settings.chat_tools.skill_scan_paths)
     };
-    // 降级图片 / 文件需要 CLI 自己从磁盘读 → 把本会话附件目录加进 allowed-dir。
-    // 一旦该会话历史中出现过需要从磁盘读取的附件，后续纯文本追问也保留同一附件目录授权，
-    // 既避免 `--add-dir` 指纹来回跳变触发重启，也保证沙箱会话在追问时仍能回读前序文件。
+    // 常驻会话在首轮即预授权本会话附件目录（`<conv_id>_attachments`），避免用户在中途上传首个
+    // PDF/文件或降级图片时改变 `--add-dir` / `additionalDirectories` 导致杀掉常驻进程重连；
+    // 受限 `workspace_only` 子对话仍仅在实际出现磁盘附件时按需放行。
     let needs_attachments_dir_this_turn =
         include_attachments && (!degraded_image_paths.is_empty() || !file_paths.is_empty());
     let has_prior_disk_attachments =
         conversation_has_disk_attachments(conversation, accepts_images, def.image_mime_whitelist);
-    if needs_attachments_dir_this_turn {
+    if (persistent && !workspace_only) || needs_attachments_dir_this_turn {
         if let Ok(dir) = crate::chat::storage::conversation_attachments_dir(app, &conversation.id) {
             push_unique_dir(&mut extra_dirs, dir.to_string_lossy().to_string());
-        }
-        for path in file_paths {
-            if path.is_dir() {
-                push_unique_dir(&mut extra_dirs, path.to_string_lossy().into_owned());
-            }
         }
     } else if has_prior_disk_attachments {
         if let Some(dir) =
@@ -744,6 +746,13 @@ async fn run_external_cli_reply_owned(
                 .filter(|dir| dir.is_dir())
         {
             push_unique_dir(&mut extra_dirs, dir.to_string_lossy().to_string());
+        }
+    }
+    if needs_attachments_dir_this_turn {
+        for path in file_paths {
+            if path.is_dir() {
+                push_unique_dir(&mut extra_dirs, path.to_string_lossy().into_owned());
+            }
         }
     }
     for message in &conversation.messages {
@@ -843,11 +852,6 @@ async fn run_external_cli_reply_owned(
         Some(composed.full_prompt.as_str())
     };
     let mut args = (def.build_args)(&runtime_ctx, &build_options, prompt_for_args);
-    if def.stream_format == StreamFormat::CodexAppServer {
-        args.extend(crate::external_agents::providers::codex::service_tier_args(
-            conversation.agent_runtime.external_service_tier.as_deref(),
-        ));
-    }
     if agent_id == "claude" {
         args.extend(
             crate::external_agents::providers::claude::thinking_display_args(
@@ -927,18 +931,6 @@ async fn run_external_cli_reply_owned(
     );
     let _protocol_guard =
         crate::chat::protocol::RegisteredRunGuard::new(app, &run_id, conversation.revision);
-
-    // All rich external protocols, including Pi RPC, use the live-session registry so one child
-    // process serves multiple turns for the same Kivio conversation.
-    let persistent = matches!(
-        def.stream_format,
-        StreamFormat::ClaudeStreamJson
-            | StreamFormat::CodexAppServer
-            | StreamFormat::AcpJsonRpc
-            | StreamFormat::DshJsonRpc
-            | StreamFormat::PiRpc
-            | StreamFormat::AntigravityAcp
-    );
     if lease.is_cancelled()
         || !state
             .chat_runtime()
@@ -1106,11 +1098,9 @@ async fn run_external_cli_reply_owned(
             }
             if persistent {
                 // 本轮的启动配置指纹：变了就换进程（spec 第 8 条）。指令哈希在通过启动文件
-                // （claude / pi）或线程握手 `developerInstructions`（codex）注入时参与判定；
-                // 斜杠命令那一轮不注入，传 `None` 保持复用。
-                let launch_instructions_hash = (!is_slash
-                    && (system_prompt_file.is_some()
-                        || def.stream_format == StreamFormat::CodexAppServer))
+                // （claude / pi）注入时参与判定；Codex 在常驻进程内通过 `thread/resume`
+                // 更新 `developerInstructions`，不再因记忆或提示词微调杀掉 `app-server`。
+                let launch_instructions_hash = (!is_slash && system_prompt_file.is_some())
                     .then(|| stable_prompt_hash(daemon_instructions.trim()));
                 let session_instructions = (!is_slash
                     && (def.stream_format == StreamFormat::CodexAppServer
@@ -1130,12 +1120,6 @@ async fn run_external_cli_reply_owned(
                 // The MCP catalog is fixed when the resident CLI receives its credential.
                 if schedule_mcp {
                     launch_config.flags.push_str("|kivio-schedule");
-                }
-                if def.stream_format == StreamFormat::CodexAppServer {
-                    crate::external_agents::providers::codex::append_service_tier_fingerprint(
-                        &mut launch_config.flags,
-                        conversation.agent_runtime.external_service_tier.as_deref(),
-                    );
                 }
                 let recover_acp_prompt = (!is_slash
                     && matches!(
@@ -2380,6 +2364,20 @@ where
         if cancel() {
             return Err("cancelled".into());
         }
+        if protocol == StreamFormat::CodexAppServer {
+            let _ = control
+                .send(
+                    crate::external_agents::session::live::SessionCommand::StageCodexTurnOptions {
+                        developer_instructions: session_instructions.map(str::to_string),
+                        service_tier:
+                            crate::external_agents::providers::codex::normalize_service_tier(
+                                conversation.agent_runtime.external_service_tier.as_deref(),
+                            )
+                            .map(str::to_string),
+                    },
+                )
+                .await;
+        }
         let delivery = crate::external_agents::session::live::TurnDelivery::default();
         let outcome = drive_persistent_turn(
             &control,
@@ -2420,11 +2418,26 @@ where
         .await;
 
         let err = match outcome {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                state.external_live_sessions().refresh_identity_after_turn(
+                    conversation_id,
+                    &control,
+                    def,
+                    resolved_bin,
+                );
+                return Ok(());
+            }
             Err(e) => e,
         };
 
-        if !cancel_keeps_live_session(&err, protocol) {
+        if cancel_keeps_live_session(&err, protocol) {
+            state.external_live_sessions().refresh_identity_after_turn(
+                conversation_id,
+                &control,
+                def,
+                resolved_bin,
+            );
+        } else {
             state
                 .external_live_sessions()
                 .remove_exact(conversation_id, &control);
@@ -2785,9 +2798,7 @@ fn launch_config_for_turn(
         };
     }
     if matches!(protocol, StreamFormat::CodexAppServer) {
-        let mut cfg = crate::external_agents::providers::codex::launch_config(sandbox);
-        cfg.instructions = instructions_hash.map(str::to_string);
-        return cfg;
+        return crate::external_agents::providers::codex::launch_config(sandbox);
     }
     if matches!(protocol, StreamFormat::AcpJsonRpc) {
         return LaunchConfig {
@@ -2809,16 +2820,18 @@ fn launch_config_for_turn(
     if !matches!(protocol, StreamFormat::ClaudeStreamJson) {
         return LaunchConfig::default();
     }
-    let effort = crate::external_agents::providers::claude::claude_effective_reasoning(reasoning);
+    let thinking =
+        crate::external_agents::providers::claude::claude_launch_thinking_flag(reasoning);
     LaunchConfig {
         identity: None,
-        // `model` 与 `permission-mode`（sandbox）均走会话内控制请求（`set_model` /
-        // `set_permission_mode`），失败时 `run_turn` 返回 `NEEDS_RECONNECT` 降级换进程。
-        // `reasoning` 归一化默认档（含 `settings.json` 的 `effortLevel`），避免首轮目录回填误触发重连。
-        flags: if additional_dirs_key.is_empty() {
-            effort
-        } else {
-            format!("{effort}|{additional_dirs_key}")
+        // `model`、`permission-mode` 与非 `off` 思考强度（`apply_flag_settings`）均走常驻会话内
+        // 控制请求，失败时 `run_turn` 返回 `NEEDS_RECONNECT` 降级换进程；仅思考总开关
+        // （`--thinking disabled` 与 `--thinking-display`）属于进程级启动参数。
+        flags: match (thinking.is_empty(), additional_dirs_key.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => thinking.to_string(),
+            (true, false) => additional_dirs_key.to_string(),
+            (false, false) => format!("{thinking}|{additional_dirs_key}"),
         },
         instructions: instructions_hash.map(str::to_string),
     }
@@ -9105,9 +9118,21 @@ mod tests {
             Some("hash-1"),
             "",
         );
-        // model (`set_model`) 与 permission-mode (`set_permission_mode`) 均在会话内切换，不进进程指纹。
-        assert_eq!(claude.flags, "high");
+        // model (`set_model`)、permission-mode (`set_permission_mode`) 与非 `off` effort
+        // (`apply_flag_settings`) 均在会话内切换，不进进程指纹；仅 `off` 进启动指纹。
+        assert_eq!(claude.flags, "");
         assert_eq!(claude.instructions.as_deref(), Some("hash-1"));
+        let claude_off = launch_config_for_turn(
+            "claude",
+            StreamFormat::ClaudeStreamJson,
+            Some("opus"),
+            Some("off"),
+            Some("plan"),
+            None,
+            Some("hash-1"),
+            "/extra",
+        );
+        assert_eq!(claude_off.flags, "thinking:off|/extra");
 
         let dsh = |model, reasoning, sandbox, preset| {
             launch_config_for_turn(
@@ -9230,8 +9255,8 @@ mod tests {
         )));
     }
 
-    /// 真正的启动 flag（`--effort` 与 `--append-system-prompt-file` 内容哈希）任一变化都要触发重连；
-    /// 模型与权限模式走会话内 `control_request`，不换进程。
+    /// 真正的启动 flag（`--thinking disabled` 与 `--append-system-prompt-file` 内容哈希）任一变化都要触发重连；
+    /// 模型、非 `off` 思考强度与权限模式走会话内 `control_request`，不换进程。
     #[test]
     fn every_launch_flag_change_forces_a_reconnect() {
         let base = |model, reasoning, sandbox, hash| {
@@ -9248,7 +9273,14 @@ mod tests {
         };
         let established = base(Some("opus"), Some("high"), Some("plan"), Some("h1"));
         assert!(established.accepts(&base(Some("opus"), Some("high"), Some("plan"), Some("h1"))));
-        assert!(!established.accepts(&base(Some("opus"), Some("low"), Some("plan"), Some("h1"))));
+        assert!(established.accepts(&base(Some("opus"), Some("low"), Some("plan"), Some("h1"))));
+        assert!(established.accepts(&base(
+            Some("opus"),
+            Some("ultracode"),
+            Some("plan"),
+            Some("h1")
+        )));
+        assert!(!established.accepts(&base(Some("opus"), Some("off"), Some("plan"), Some("h1"))));
         assert!(established.accepts(&base(
             Some("opus"),
             Some("high"),
@@ -9280,7 +9312,8 @@ mod tests {
         assert!(with(None, None).accepts(&with(Some("opus"), Some("bypassPermissions"))));
     }
 
-    /// Codex 线程级 sandbox 或系统指令切档需重连；`read-only` 与 `plan` 共享 `read-only` 线程沙箱并按轮切换 `collaborationMode`。
+    /// Unix 下 Codex 的 `sandboxPolicy`、`approvalPolicy`、`collaborationMode`、`serviceTier` 与
+    /// `developerInstructions` 均在常驻 `app-server` 内更新，不因切档换进程；Windows 保留启动级沙箱指纹。
     #[test]
     fn codex_sandbox_change_forces_a_reconnect() {
         let with = |model, reasoning, sandbox, hash| {
@@ -9296,33 +9329,34 @@ mod tests {
             )
         };
         let workspace = with(None, None, Some("workspace-write"), Some("h1"));
-        assert_eq!(workspace.flags, "workspace-write");
-        assert_eq!(workspace.instructions.as_deref(), Some("h1"));
+        assert!(workspace.instructions.is_none());
         assert!(workspace.accepts(&with(None, None, Some("workspace-write"), Some("h1"))));
         assert!(workspace.accepts(&with(None, None, Some("workspace-write"), None)));
-        assert!(!workspace.accepts(&with(None, None, Some("workspace-write"), Some("h2"))));
-        assert!(!workspace.accepts(&with(Some("gpt-5.6-sol"), Some("high"), None, Some("h1"))));
-        assert!(!workspace.accepts(&with(None, None, Some("danger-full-access"), Some("h1"))));
-        assert!(!workspace.accepts(&with(None, None, Some("read-only"), Some("h1"))));
+        assert!(workspace.accepts(&with(None, None, Some("workspace-write"), Some("h2"))));
         let read_only = with(None, None, Some("read-only"), Some("h1"));
-        assert_eq!(read_only.flags, "read-only");
         assert!(read_only.accepts(&with(
             Some("gpt-5.5"),
             Some("medium"),
             Some("plan"),
             Some("h1")
         )));
-        assert!(!read_only.accepts(&workspace));
         let full = with(None, None, Some("danger-full-access"), Some("h1"));
-        assert_eq!(full.flags, "danger-full-access");
         assert!(full.accepts(&with(None, None, None, Some("h1"))));
-        assert!(full.accepts(&with(
-            Some("gpt-5.5"),
-            Some("low"),
-            Some("danger-full-access"),
-            Some("h1")
-        )));
-        assert!(!full.accepts(&workspace));
+        #[cfg(not(windows))]
+        {
+            assert_eq!(workspace.flags, "");
+            assert!(workspace.accepts(&read_only));
+            assert!(workspace.accepts(&full));
+            assert!(read_only.accepts(&workspace));
+            assert!(full.accepts(&workspace));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(workspace.flags, "workspace-write");
+            assert!(!workspace.accepts(&read_only));
+            assert!(!workspace.accepts(&full));
+            assert!(!read_only.accepts(&workspace));
+        }
     }
 
     /// claude / codex / pi / dsh 每轮都发整份 composed prompt：会话级指令走启动参数或

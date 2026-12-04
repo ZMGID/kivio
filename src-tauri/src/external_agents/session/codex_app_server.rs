@@ -2156,6 +2156,12 @@ pub struct CodexAppServerSession {
     /// thread/start / resume 回报的模型，`collaborationMode.settings.model` 的兜底。
     thread_model: Option<String>,
     service_tier: Option<String>,
+    workspace_write_policy: Option<Value>,
+    pending_sandbox: Option<Option<String>>,
+    pending_service_tier: Option<Option<String>>,
+    mcp_config: Value,
+    developer_instructions: String,
+    pending_developer_instructions: Option<String>,
 }
 
 /// Handshake timeouts (缺陷 4 / R3): 30s each, up from 15/20s.
@@ -2274,6 +2280,11 @@ impl CodexAppServerSession {
             .to_string_lossy()
             .into_owned();
         let chosen_model = model.filter(|m| !m.is_empty() && *m != "default");
+        let mcp_config = codex_thread_config(mcp);
+        let initial_instructions = developer_instructions
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
 
         let handshake = async {
             let mut next_id = 1u64;
@@ -2365,30 +2376,40 @@ impl CodexAppServerSession {
         .await;
 
         match handshake {
-            Ok((thread_id, next_id, thread_model, sandbox_policy)) => Ok(Self {
-                child,
-                stdin,
-                reader,
-                thread_id,
-                cwd: cwd_str,
-                cli_bin: resolved_bin.to_path_buf(),
-                next_id,
-                emitted_tools: HashSet::new(),
-                active_turn_id: None,
-                seen_turn_ids: HashSet::new(),
-                child_threads: CodexChildThreads::default(),
-                stderr_tail,
-                approval_policy,
-                sandbox_policy,
-                plan_mode: tier == CODEX_PLAN_MODE,
-                thread_model,
-                service_tier: args
-                    .windows(2)
-                    .filter(|pair| pair[0] == "-c" || pair[0] == "--config")
-                    .filter_map(|pair| pair[1].strip_prefix("service_tier="))
-                    .filter_map(|value| serde_json::from_str::<String>(value).ok())
-                    .last(),
-            }),
+            Ok((thread_id, next_id, thread_model, sandbox_policy)) => {
+                let workspace_write_policy =
+                    (sandbox_mode == "workspace-write").then(|| sandbox_policy.clone());
+                Ok(Self {
+                    child,
+                    stdin,
+                    reader,
+                    thread_id,
+                    cwd: cwd_str,
+                    cli_bin: resolved_bin.to_path_buf(),
+                    next_id,
+                    emitted_tools: HashSet::new(),
+                    active_turn_id: None,
+                    seen_turn_ids: HashSet::new(),
+                    child_threads: CodexChildThreads::default(),
+                    stderr_tail,
+                    approval_policy,
+                    sandbox_policy,
+                    plan_mode: tier == CODEX_PLAN_MODE,
+                    thread_model,
+                    service_tier: args
+                        .windows(2)
+                        .filter(|pair| pair[0] == "-c" || pair[0] == "--config")
+                        .filter_map(|pair| pair[1].strip_prefix("service_tier="))
+                        .filter_map(|value| serde_json::from_str::<String>(value).ok())
+                        .last(),
+                    workspace_write_policy,
+                    pending_sandbox: None,
+                    pending_service_tier: None,
+                    mcp_config,
+                    developer_instructions: initial_instructions,
+                    pending_developer_instructions: None,
+                })
+            }
             Err(msg) => {
                 let tail = join_stderr_tail(&mut child, stderr_tail).await;
                 Err(fold_stderr(msg, &tail))
@@ -2471,10 +2492,187 @@ impl CodexAppServerSession {
         self.child.id()
     }
 
-    pub(crate) fn apply_turn_sandbox(&mut self, sandbox: Option<&str>) {
-        if let Some(sandbox) = sandbox {
-            self.plan_mode = normalize_codex_sandbox(Some(sandbox)) == CODEX_PLAN_MODE;
+    fn current_sandbox_mode(&self) -> Option<&'static str> {
+        match self.sandbox_policy.get("type").and_then(Value::as_str) {
+            Some("dangerFullAccess") => Some("danger-full-access"),
+            Some("readOnly") => Some("read-only"),
+            Some("workspaceWrite") => Some("workspace-write"),
+            _ => None,
         }
+    }
+
+    async fn request_before_turn(
+        &mut self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+        control: &mut mpsc::Receiver<SessionCommand>,
+    ) -> Result<Value, String> {
+        let reconnect = || crate::external_agents::session::acp::NEEDS_RECONNECT.to_string();
+        let request = tokio::time::timeout(limit, self.request(method, params));
+        tokio::pin!(request);
+        loop {
+            tokio::select! {
+                result = &mut request => {
+                    return match result {
+                        Ok(Ok(value)) => Ok(value),
+                        _ => Err(reconnect()),
+                    };
+                }
+                command = control.recv() => match command {
+                    Some(SessionCommand::Cancel) => {
+                        return Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.into());
+                    }
+                    Some(SessionCommand::Close) | None => return Err("closed".into()),
+                    Some(SessionCommand::Steer { accepted, .. }) => { let _ = accepted.send(false); }
+                    Some(SessionCommand::RunTurn { done, .. }) => { let _ = done.send(Err("session busy".into())); }
+                    Some(
+                        SessionCommand::StopTask { .. }
+                        | SessionCommand::StageCodexTurnOptions { .. },
+                    ) => {}
+                }
+            }
+        }
+    }
+
+    async fn resolve_workspace_write_policy(
+        &mut self,
+        control: &mut mpsc::Receiver<SessionCommand>,
+    ) -> Result<Value, String> {
+        if cfg!(windows) {
+            return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
+        }
+        let reconnect = || crate::external_agents::session::acp::NEEDS_RECONNECT.to_string();
+        let cfg_params = if self.cwd.is_empty() {
+            json!({})
+        } else {
+            json!({ "cwd": self.cwd.clone() })
+        };
+        let cfg = self
+            .request_before_turn("config/read", cfg_params, Duration::from_secs(2), control)
+            .await?;
+        let reqs = self
+            .request_before_turn(
+                "configRequirements/read",
+                json!({}),
+                Duration::from_secs(2),
+                control,
+            )
+            .await?;
+        if reqs.get("requirements") != Some(&Value::Null) {
+            return Err(reconnect());
+        }
+        let config = cfg
+            .get("config")
+            .and_then(Value::as_object)
+            .ok_or_else(reconnect)?;
+        let sw = config
+            .get("sandbox_workspace_write")
+            .and_then(Value::as_object);
+        let mut writable_roots = Vec::<String>::new();
+        if let Some(roots) = sw
+            .and_then(|o| o.get("writable_roots"))
+            .and_then(Value::as_array)
+        {
+            for root in roots.iter().filter_map(Value::as_str) {
+                if !root.is_empty() && !writable_roots.iter().any(|r| r == root) {
+                    writable_roots.push(root.to_string());
+                }
+            }
+        }
+        let network_access = sw
+            .and_then(|o| o.get("network_access"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let exclude_tmpdir_env_var = sw
+            .and_then(|o| o.get("exclude_tmpdir_env_var"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let exclude_slash_tmp = sw
+            .and_then(|o| o.get("exclude_slash_tmp"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let policy = json!({
+            "type": "workspaceWrite",
+            "writableRoots": writable_roots,
+            "networkAccess": network_access,
+            "excludeTmpdirEnvVar": exclude_tmpdir_env_var,
+            "excludeSlashTmp": exclude_slash_tmp,
+        });
+        self.workspace_write_policy = Some(policy.clone());
+        Ok(policy)
+    }
+
+    async fn apply_turn_sandbox_change(
+        &mut self,
+        sandbox: Option<&str>,
+        control: &mut mpsc::Receiver<SessionCommand>,
+    ) -> Result<(), String> {
+        let Some(raw) = sandbox else {
+            return Ok(());
+        };
+        let tier = normalize_codex_sandbox(Some(raw));
+        let desired_mode = codex_thread_sandbox(tier);
+        let desired_approval = codex_approval_policy(Some(desired_mode));
+        let desired_plan = tier == CODEX_PLAN_MODE;
+        if self.current_sandbox_mode() == Some(desired_mode) {
+            self.approval_policy = desired_approval;
+            self.plan_mode = desired_plan;
+            return Ok(());
+        }
+        if cfg!(windows) {
+            return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
+        }
+        let policy = match desired_mode {
+            "danger-full-access" => json!({ "type": "dangerFullAccess" }),
+            "read-only" => json!({ "type": "readOnly" }),
+            "workspace-write" => match self.workspace_write_policy.clone() {
+                Some(cached) => cached,
+                None => self.resolve_workspace_write_policy(control).await?,
+            },
+            _ => return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string()),
+        };
+        self.approval_policy = desired_approval;
+        self.sandbox_policy = policy;
+        self.plan_mode = desired_plan;
+        Ok(())
+    }
+
+    async fn apply_developer_instructions_change(
+        &mut self,
+        desired_raw: &str,
+        control: &mut mpsc::Receiver<SessionCommand>,
+    ) -> Result<(), String> {
+        let desired = desired_raw.trim();
+        if desired == self.developer_instructions {
+            return Ok(());
+        }
+        if desired.is_empty() {
+            return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
+        }
+        let params = json!({
+            "threadId": self.thread_id,
+            "excludeTurns": true,
+            "config": self.mcp_config,
+            "developerInstructions": desired,
+        });
+        let resumed = self
+            .request_before_turn(
+                "thread/resume",
+                params,
+                CODEX_THREAD_RESUME_TIMEOUT,
+                control,
+            )
+            .await?;
+        if let Some(model) = resumed
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+        {
+            self.thread_model = Some(model.to_string());
+        }
+        self.developer_instructions = desired.to_string();
+        Ok(())
     }
 
     /// Run one turn over the live thread. Emits events into `events`; polls `control` so an
@@ -2493,6 +2691,17 @@ impl CodexAppServerSession {
         turn_cancelled: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<(), String> {
         self.active_turn_id = None;
+        if let Some(tier) = self.pending_service_tier.take() {
+            self.service_tier = tier;
+        }
+        if let Some(desired) = self.pending_developer_instructions.take() {
+            self.apply_developer_instructions_change(&desired, control)
+                .await?;
+        }
+        if let Some(sandbox) = self.pending_sandbox.take() {
+            self.apply_turn_sandbox_change(sandbox.as_deref(), control)
+                .await?;
+        }
         let chosen_model = model.filter(|m| !m.is_empty() && *m != "default");
         let chosen_effort = normalize_codex_effort(reasoning);
         // 本轮计费基线：由本轮第一条 tokenUsage 定下，轮次之间不复用。
@@ -2516,7 +2725,10 @@ impl CodexAppServerSession {
                         Some(SessionCommand::Close) | None => return Err("closed".into()),
                         Some(SessionCommand::Steer { accepted, .. }) => { let _ = accepted.send(false); }
                         Some(SessionCommand::RunTurn { done, .. }) => { let _ = done.send(Err("session busy".into())); }
-                        Some(SessionCommand::StopTask { .. }) => {}
+                        Some(
+                            SessionCommand::StopTask { .. }
+                            | SessionCommand::StageCodexTurnOptions { .. },
+                        ) => {}
                     }
                 }
             };
@@ -2659,6 +2871,15 @@ impl CodexAppServerSession {
                         self.next_id += 1;
                         let _ = write_rpc(&mut self.stdin, iid, "turn/interrupt", params).await;
                     }
+                }
+                Ok(SessionCommand::StageCodexTurnOptions {
+                    developer_instructions,
+                    service_tier,
+                }) => {
+                    if let Some(instructions) = developer_instructions {
+                        self.pending_developer_instructions = Some(instructions);
+                    }
+                    self.pending_service_tier = Some(service_tier);
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -4083,7 +4304,7 @@ pub fn spawn_codex_session_actor(
                         let _ = done.send(Err("cancelled".into()));
                         continue;
                     }
-                    session.apply_turn_sandbox(sandbox.as_deref());
+                    session.pending_sandbox = Some(sandbox);
                     // Invariant (A4): `run_turn` sends every `event` before returning, and mpsc
                     // preserves order, so the caller's post-`done` drain sees them all. `done.send`
                     // stays LAST.
@@ -4120,6 +4341,15 @@ pub fn spawn_codex_session_actor(
                 SessionCommand::Cancel => {} // no active turn between turns
                 // codex 无后台任务协议，忽略。
                 SessionCommand::StopTask { .. } => {}
+                SessionCommand::StageCodexTurnOptions {
+                    developer_instructions,
+                    service_tier,
+                } => {
+                    if let Some(instructions) = developer_instructions {
+                        session.pending_developer_instructions = Some(instructions);
+                    }
+                    session.pending_service_tier = Some(service_tier);
+                }
                 SessionCommand::Close => {
                     session.close().await;
                     return;
@@ -4429,6 +4659,8 @@ mod tests {
                 seen_turn_ids: HashSet::new(), child_threads: CodexChildThreads::default(), approval_policy: "never",
                 sandbox_policy: json!({"type":"dangerFullAccess"}), plan_mode: false,
                 thread_model: None, service_tier: None,
+                workspace_write_policy: None, pending_sandbox: None, pending_service_tier: None,
+                mcp_config: json!({}), developer_instructions: String::new(), pending_developer_instructions: None,
             };
             session.request("initialize", json!({"SECRET-key":"SECRET-handshake"})).await.unwrap();
             spawn_codex_session_actor(session)
@@ -4532,6 +4764,12 @@ mod tests {
                 plan_mode: false,
                 thread_model: None,
                 service_tier: None,
+                workspace_write_policy: None,
+                pending_sandbox: None,
+                pending_service_tier: None,
+                mcp_config: json!({}),
+                developer_instructions: String::new(),
+                pending_developer_instructions: None,
             };
             session.request("initialize", json!({})).await.unwrap();
             let (events, mut output) = mpsc::channel(32);
@@ -4709,6 +4947,12 @@ mod tests {
                 plan_mode: false,
                 thread_model: None,
                 service_tier: None,
+                workspace_write_policy: None,
+                pending_sandbox: None,
+                pending_service_tier: None,
+                mcp_config: json!({}),
+                developer_instructions: String::new(),
+                pending_developer_instructions: None,
             };
             let (events, mut event_rx) = mpsc::channel(32);
             let (_control_tx, mut control) = mpsc::channel(8);
@@ -5035,6 +5279,12 @@ mod tests {
                 plan_mode: false,
                 thread_model: None,
                 service_tier: None,
+                workspace_write_policy: None,
+                pending_sandbox: None,
+                pending_service_tier: None,
+                mcp_config: json!({}),
+                developer_instructions: String::new(),
+                pending_developer_instructions: None,
             };
             let (events, mut event_rx) = mpsc::channel(32);
             let (_control_tx, mut control) = mpsc::channel(8);
@@ -7723,11 +7973,74 @@ mod tests {
         );
         std::io::stdout().flush().unwrap();
 
-        // Turn 2 on the same live session: verifies no leftover frames corrupt the next turn,
-        // and verifies collaborationMode switches from plan -> default when sandbox changes.
+        // Turn 2 on the same live session: verifies in-session `thread/resume` refreshes
+        // `developerInstructions` without restarting `app-server`, no leftover frames corrupt
+        // the next turn, and collaborationMode switches from plan -> default.
+        let resume2: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(resume2["method"], "thread/resume");
+        assert_eq!(resume2["params"]["threadId"], "thr_live");
+        assert_eq!(
+            resume2["params"]["developerInstructions"],
+            "v2 instructions"
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": resume2["id"],
+                "result": { "thread": { "id": "thr_live" }, "model": "gpt-5.5" }
+            })
+        );
+        std::io::stdout().flush().unwrap();
+
+        let cfg2: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(cfg2["method"], "config/read");
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": cfg2["id"],
+                "result": {
+                    "config": {
+                        "sandbox_workspace_write": {
+                            "writable_roots": ["/extra/root"],
+                            "network_access": true,
+                            "exclude_tmpdir_env_var": false,
+                            "exclude_slash_tmp": false
+                        }
+                    }
+                }
+            })
+        );
+        std::io::stdout().flush().unwrap();
+
+        let reqs2: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reqs2["method"], "configRequirements/read");
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": reqs2["id"],
+                "result": { "requirements": null }
+            })
+        );
+        std::io::stdout().flush().unwrap();
+
         let start2: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(start2["method"], "turn/start");
         assert_eq!(start2["params"]["collaborationMode"]["mode"], "default");
+        assert_eq!(start2["params"]["approvalPolicy"], "on-request");
+        assert_eq!(start2["params"]["serviceTier"], "fast");
+        assert_eq!(
+            start2["params"]["sandboxPolicy"],
+            json!({
+                "type": "workspaceWrite",
+                "writableRoots": ["/extra/root"],
+                "networkAccess": true,
+                "excludeTmpdirEnvVar": false,
+                "excludeSlashTmp": false
+            })
+        );
         println!(
             "{}",
             json!({
@@ -7765,6 +8078,12 @@ mod tests {
         // Turn 3: cancel followed by EOF without turn/completed -> CANCELLED_SESSION_LOST.
         let start3: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(start3["method"], "turn/start");
+        assert_eq!(start3["params"]["approvalPolicy"], "never");
+        assert_eq!(
+            start3["params"]["sandboxPolicy"],
+            json!({"type": "dangerFullAccess"})
+        );
+        assert!(start3["params"].get("serviceTier").is_none());
         std::process::exit(0);
     }
 
@@ -7810,6 +8129,12 @@ mod tests {
             plan_mode: true,
             thread_model: Some("gpt-5.5".into()),
             service_tier: None,
+            workspace_write_policy: None,
+            pending_sandbox: None,
+            pending_service_tier: None,
+            mcp_config: json!({"tools.update_plan.enabled": true}),
+            developer_instructions: "v1 instructions".into(),
+            pending_developer_instructions: None,
         };
 
         let (commands, mut control) = mpsc::channel(8);
@@ -7835,52 +8160,66 @@ mod tests {
             .await;
         assert_eq!(res1, Err("cancelled".to_string()));
 
-        // Turn 2: switch from plan -> read-only in-session and reuse the exact same session.
-        session.apply_turn_sandbox(Some("read-only"));
-        assert!(!session.plan_mode);
-        let res2 = session
-            .run_turn(
-                &TurnDelivery::default(),
-                "continue",
-                None,
-                None,
-                &[],
-                &[],
-                &events,
-                &mut control,
-                None,
-                None,
-            )
-            .await;
-        assert_eq!(res2, Ok(()));
-        let mut text = String::new();
-        while let Ok(ev) = output.try_recv() {
-            if let UnifiedAgentEvent::TextItemDelta { delta, .. } = ev {
-                text.push_str(&delta);
+        // Turn 2: switch from plan -> workspace-write (resolved via config/read +
+        // configRequirements/read), set serviceTier = "fast", AND update developerInstructions
+        // in-session on the exact same `CodexAppServerSession` process.
+        #[cfg(not(windows))]
+        {
+            session.pending_sandbox = Some(Some("workspace-write".into()));
+            session.pending_service_tier = Some(Some("fast".into()));
+            session.pending_developer_instructions = Some("v2 instructions".into());
+            let res2 = session
+                .run_turn(
+                    &TurnDelivery::default(),
+                    "continue",
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    &events,
+                    &mut control,
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(res2, Ok(()));
+            assert!(!session.plan_mode);
+            assert_eq!(session.developer_instructions, "v2 instructions");
+            assert_eq!(session.service_tier.as_deref(), Some("fast"));
+            let mut text = String::new();
+            while let Ok(ev) = output.try_recv() {
+                if let UnifiedAgentEvent::TextItemDelta { delta, .. } = ev {
+                    text.push_str(&delta);
+                }
             }
-        }
-        assert_eq!(text, "reused ok");
+            assert_eq!(text, "reused ok");
 
-        // Turn 3: cancel when peer exits before turn/completed -> CANCELLED_SESSION_LOST.
-        commands.send(SessionCommand::Cancel).await.unwrap();
-        let res3 = session
-            .run_turn(
-                &TurnDelivery::default(),
-                "broken cancel",
-                None,
-                None,
-                &[],
-                &[],
-                &events,
-                &mut control,
-                None,
-                None,
-            )
-            .await;
-        assert_eq!(
-            res3,
-            Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string())
-        );
+            // Turn 3: switch workspace-write -> danger-full-access, clear serviceTier -> None,
+            // verify matching `developer_instructions` sends zero extra `thread/resume` RPCs,
+            // and cancel when peer exits before turn/completed -> CANCELLED_SESSION_LOST.
+            session.pending_sandbox = Some(Some("danger-full-access".into()));
+            session.pending_service_tier = Some(None);
+            session.pending_developer_instructions = Some("v2 instructions".into());
+            commands.send(SessionCommand::Cancel).await.unwrap();
+            let res3 = session
+                .run_turn(
+                    &TurnDelivery::default(),
+                    "broken cancel",
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    &events,
+                    &mut control,
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(
+                res3,
+                Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string())
+            );
+        }
         session.close().await;
     }
 }

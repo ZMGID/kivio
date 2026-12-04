@@ -1372,6 +1372,7 @@ fn launch_config_file_revision(
                     for key in [
                         "model",
                         "model_reasoning_effort",
+                        "service_tier",
                         "tui",
                         "desktop",
                         "notice",
@@ -1415,6 +1416,8 @@ fn launch_config_file_revision(
                     strategy == ProviderProfileStrategy::Pi && name == "settings.json";
                 if claude_settings {
                     config.remove("model");
+                    config.remove("effortLevel");
+                    config.remove("ultracode");
                     if let Some(env) = config.get_mut("env").and_then(Value::as_object_mut) {
                         env.retain(|key, _| !CLAUDE_CHAT_MODEL_ENV_KEYS.contains(&key.as_str()));
                         if env.is_empty() {

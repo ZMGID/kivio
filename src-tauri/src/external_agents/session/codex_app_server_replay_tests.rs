@@ -27,6 +27,12 @@ async fn offline_replay_recorded_codex_turn_emits_text_usage_and_delivery() {
         plan_mode: false,
         thread_model: None,
         service_tier: None,
+        workspace_write_policy: None,
+        pending_sandbox: None,
+        pending_service_tier: None,
+        mcp_config: json!({}),
+        developer_instructions: String::new(),
+        pending_developer_instructions: None,
     };
     let delivery = TurnDelivery::default();
     let (events, mut output) = mpsc::channel(64);

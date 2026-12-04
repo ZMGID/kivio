@@ -3811,7 +3811,10 @@ async fn acp_read_prompt(
                 Ok(SessionCommand::RunTurn { done, .. }) => {
                     let _ = done.send(Err("session busy".to_string()));
                 }
-                Ok(SessionCommand::StopTask { .. }) | Err(mpsc::error::TryRecvError::Empty) => {}
+                Ok(
+                    SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. },
+                )
+                | Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     return Err("control channel closed".to_string());
                 }
@@ -4732,7 +4735,7 @@ async fn handle_cursor_extension(
             Ok(SessionCommand::Steer { accepted, .. }) => {
                 let _ = accepted.send(false);
             }
-            Ok(SessionCommand::StopTask { .. }) => {}
+            Ok(SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. }) => {}
             Err(mpsc::error::TryRecvError::Empty) => {}
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 let _ = write_rpc_result(stdin, id, host_request_cancelled_result(method)).await;
@@ -4911,7 +4914,7 @@ pub fn spawn_acp_session_actor(
                 }
                 SessionCommand::Cancel => {}
                 // ACP 无后台任务协议，忽略。
-                SessionCommand::StopTask { .. } => {}
+                SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. } => {}
                 SessionCommand::Close => {
                     session.close().await;
                     return;

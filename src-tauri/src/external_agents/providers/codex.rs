@@ -54,39 +54,34 @@ pub fn build_codex_args(
     vec!["app-server".to_string()]
 }
 
-fn normalize_service_tier(tier: Option<&str>) -> Option<&str> {
+pub(crate) fn normalize_service_tier(tier: Option<&str>) -> Option<&str> {
     tier.map(str::trim)
         .filter(|tier| !tier.is_empty() && !tier.eq_ignore_ascii_case("default"))
-}
-
-pub(crate) fn service_tier_args(tier: Option<&str>) -> Vec<String> {
-    normalize_service_tier(tier).map_or_else(Vec::new, |tier| {
-        vec![
-            "-c".to_string(),
-            format!("service_tier={}", serde_json::to_string(tier).unwrap()),
-        ]
-    })
-}
-
-pub(crate) fn append_service_tier_fingerprint(flags: &mut String, tier: Option<&str>) {
-    flags.push_str("|service-tier:");
-    flags.push_str(normalize_service_tier(tier).unwrap_or_default());
 }
 
 pub(crate) fn launch_config(
     sandbox: Option<&str>,
 ) -> crate::external_agents::session::live::LaunchConfig {
-    use crate::external_agents::session::{
-        codex_app_server::{codex_thread_sandbox, normalize_codex_sandbox},
-        live::LaunchConfig,
-    };
+    use crate::external_agents::session::live::LaunchConfig;
 
-    // Changing sandbox reloads the process-bound network and writable-directory policy.
-    // `read-only` and `plan` share the read-only thread sandbox; `collaborationMode` switches per turn.
-    LaunchConfig {
-        identity: None,
-        flags: codex_thread_sandbox(normalize_codex_sandbox(sandbox)).to_string(),
-        instructions: None,
+    #[cfg(windows)]
+    {
+        use crate::external_agents::session::codex_app_server::{
+            codex_thread_sandbox, normalize_codex_sandbox,
+        };
+        // Windows sandbox setup (`ensure_windows_sandbox`) runs during handshake.
+        LaunchConfig {
+            identity: None,
+            flags: codex_thread_sandbox(normalize_codex_sandbox(sandbox)).to_string(),
+            instructions: None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = sandbox;
+        // On Unix, `sandboxPolicy`, `approvalPolicy`, `collaborationMode`, and `serviceTier`
+        // update per turn on the live `codex app-server` (`config/read` resolves workspace-write).
+        LaunchConfig::default()
     }
 }
 
@@ -194,24 +189,34 @@ mod tests {
     }
 
     #[test]
-    fn service_tier_reaches_argv_and_reconnect_fingerprint() {
-        assert!(service_tier_args(None).is_empty());
-        assert!(service_tier_args(Some("")).is_empty());
-        assert!(service_tier_args(Some("default")).is_empty());
-        assert_eq!(
-            service_tier_args(Some("fast")),
-            ["-c", "service_tier=\"fast\""]
-        );
+    fn service_tier_normalizes_and_launch_config_matches_platform_policy() {
+        assert_eq!(normalize_service_tier(None), None);
+        assert_eq!(normalize_service_tier(Some("")), None);
+        assert_eq!(normalize_service_tier(Some(" Default ")), None);
+        assert_eq!(normalize_service_tier(Some(" fast ")), Some("fast"));
 
-        let mut launch = launch_config(Some("read-only"));
-        assert_eq!(launch, launch_config(Some("plan")));
-        append_service_tier_fingerprint(&mut launch.flags, Some("fast"));
-        assert_eq!(launch.flags, "read-only|service-tier:fast");
-        let mut default_tier = launch_config(Some("read-only"));
-        append_service_tier_fingerprint(&mut default_tier.flags, Some("default"));
-        let mut unset_tier = launch_config(Some("read-only"));
-        append_service_tier_fingerprint(&mut unset_tier.flags, None);
-        assert_eq!(default_tier, unset_tier);
+        assert_eq!(
+            launch_config(Some("read-only")),
+            launch_config(Some("plan"))
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                launch_config(Some("read-only")),
+                launch_config(Some("workspace-write"))
+            );
+            assert_eq!(
+                launch_config(Some("workspace-write")),
+                launch_config(Some("danger-full-access"))
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_ne!(
+                launch_config(Some("read-only")),
+                launch_config(Some("workspace-write"))
+            );
+        }
     }
 
     #[test]
