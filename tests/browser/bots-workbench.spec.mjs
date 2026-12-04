@@ -505,7 +505,9 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
 
   // 5. 切到「记忆」标签 -> CAS 保存 SOUL.md -> 查看变更历史并执行「一键撤销」
   const dock = page.locator('.chat-dock-shell')
-  await dock.getByRole('button', { name: '记忆', exact: true }).click()
+  // On non-macOS the Dock renders its toolbar in the window title bar.
+  const toolbarHost = dock.or(page.locator('.chat-titlebar-dock-tools'))
+  await toolbarHost.getByRole('button', { name: '记忆', exact: true }).click()
   const soulTextarea = dock.locator('textarea').first()
   await expect(soulTextarea).toHaveValue(/首席日常助理/)
   await soulTextarea.fill('# 首席日常助理\n\n统筹日常优先事项、周报与亮色看板交付。\n')
@@ -519,7 +521,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await expect(dock.getByText('已撤销', { exact: true })).toBeVisible()
 
   // 6. 切到「Bot 设置」标签 -> 验证大脑选择器、L1 只读开关、Tidy-Up 开关与单槽位连接器预留卡
-  await dock.getByRole('button', { name: 'Bot 设置', exact: true }).click()
+  await toolbarHost.getByRole('button', { name: 'Bot 设置', exact: true }).click()
   await expect(dock.getByText('继承全局个人偏好（L1 只读）')).toBeVisible()
   await expect(dock.getByText('夜间无工具记忆整理（Tidy-Up）')).toBeVisible()
   await expect(dock.getByText('外部渠道连接器（单槽位）')).toBeVisible()
