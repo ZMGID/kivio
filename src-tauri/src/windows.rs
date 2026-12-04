@@ -1147,7 +1147,7 @@ pub(crate) fn restore_previous_frontmost_app(
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_chat_last_route;
+    use super::chat_route;
 
     #[test]
     fn accepts_conversation_routes() {
