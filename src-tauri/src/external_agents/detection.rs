@@ -455,6 +455,32 @@ impl DshSettings {
             Some(provider) => Some(format!("{provider}:{model}")),
         }
     }
+
+    fn default_reasoning_for(&self, current_model: &str) -> Option<String> {
+        let thinking_disabled = self
+            .llm_deepseek
+            .as_ref()
+            .and_then(|section| section.thinking.as_deref())
+            == Some("disabled");
+        let native_model = self.selected_model();
+        let selected_effort = self
+            .selection()
+            .filter(|_| {
+                native_model
+                    .as_ref()
+                    .is_some_and(|model| model == current_model)
+            })
+            .and_then(|selection| selection.reasoning_effort.clone())
+            .filter(|value| !value.trim().is_empty() && value != "default");
+        selected_effort.or_else(|| {
+            (!current_model.contains(':')).then(|| {
+                self.llm_deepseek
+                    .as_ref()
+                    .and_then(|section| section.reasoning_effort.clone())
+                    .unwrap_or_else(|| if thinking_disabled { "off" } else { "high" }.into())
+            })
+        })
+    }
 }
 
 pub(crate) fn dsh_configured_selection() -> Result<(Option<String>, Option<String>), String> {
@@ -465,6 +491,13 @@ pub(crate) fn dsh_configured_selection() -> Result<(Option<String>, Option<Strin
             .selection()
             .and_then(|value| value.reasoning_effort.clone()),
     ))
+}
+
+pub(crate) fn dsh_default_reasoning_for_model(current_model: &str) -> Option<String> {
+    match read_dsh_settings() {
+        Ok(settings) => settings.default_reasoning_for(current_model),
+        Err(_) => (!current_model.contains(':')).then(|| "high".to_string()),
+    }
 }
 
 const DSH_PI_EFFORT_ORDER: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -676,24 +709,7 @@ fn dsh_settings_models(settings: DshSettings) -> Result<ProbeModelsOutput, Strin
             None,
         );
     }
-    let selected_effort = settings
-        .selection()
-        .filter(|_| {
-            native_model
-                .as_ref()
-                .is_some_and(|model| model == &current_model)
-        })
-        .and_then(|selection| selection.reasoning_effort.clone())
-        .filter(|value| !value.trim().is_empty() && value != "default");
-    let current_reasoning = selected_effort.or_else(|| {
-        (!current_model.contains(':')).then(|| {
-            settings
-                .llm_deepseek
-                .as_ref()
-                .and_then(|section| section.reasoning_effort.clone())
-                .unwrap_or_else(|| if thinking_disabled { "off" } else { "high" }.into())
-        })
-    });
+    let current_reasoning = settings.default_reasoning_for(&current_model);
     // Conversations saved with Auto use the same input capabilities as the resolved model.
     models[0].capabilities = models
         .iter()
@@ -862,7 +878,7 @@ fn unquote_toml_scalar(value: &str) -> Option<String> {
 }
 
 /// 读 pi settings.json 的当前模型与默认思考档。缺文件/键 → None。
-fn read_pi_current_config() -> (Option<String>, Option<String>) {
+pub(crate) fn read_pi_current_config() -> (Option<String>, Option<String>) {
     let Some(agent_dir) = super::provider_profile::pi_agent_dir() else {
         return (None, None);
     };

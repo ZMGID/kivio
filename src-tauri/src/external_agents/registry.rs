@@ -260,7 +260,7 @@ mod tests {
                 "antigravity",
                 Unavailable,
                 Fallback,
-                Fallback,
+                Native,
                 Fallback,
                 Native,
                 Native,

@@ -25,6 +25,8 @@ async fn offline_replay_claude_recorded_approval_fails_closed_and_disconnect_kee
             handler: create_stream_handler(StreamFormat::ClaudeStreamJson),
             session_id: String::new(),
             active_model: None,
+            active_permission_mode:
+                crate::external_agents::providers::claude::DEFAULT_PERMISSION_MODE.to_string(),
             stale_frames_left: 0,
             idle_handler: None,
             idle_wake_text: String::new(),
@@ -38,6 +40,7 @@ async fn offline_replay_claude_recorded_approval_fails_closed_and_disconnect_kee
             session.run_turn(
                 &delivery,
                 "probe",
+                None,
                 None,
                 &[],
                 &events,

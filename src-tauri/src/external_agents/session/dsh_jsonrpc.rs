@@ -1324,6 +1324,7 @@ pub fn spawn_dsh_session_actor_with_sink(
                     cancelled,
                     prompt,
                     model,
+                    sandbox: _,
                     reasoning: _,
                     images,
                     events,
@@ -1996,7 +1997,34 @@ fn resolve_model_route(selected: Option<&str>) -> ModelRoute {
     }
 }
 
-fn normalize_sandbox(sandbox: Option<&str>) -> &'static str {
+pub(crate) fn effective_launch_selection(
+    selected_model: Option<&str>,
+    selected_reasoning: Option<&str>,
+) -> (String, String) {
+    let route = resolve_dsh_selection(selected_model)
+        .map(|(route, _)| route)
+        .unwrap_or_else(|_| resolve_model_route(selected_model));
+    let current_model = if route.provider == DEFAULT_PROVIDER {
+        route.model.clone()
+    } else {
+        format!("{}:{}", route.provider, route.model)
+    };
+    let explicit_reasoning = selected_reasoning
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("default"))
+        .map(str::to_string);
+    let effective_reasoning = explicit_reasoning
+        .or_else(|| {
+            crate::external_agents::detection::dsh_default_reasoning_for_model(&current_model)
+        })
+        .unwrap_or_default();
+    (
+        format!("{}:{}", route.provider, route.model),
+        effective_reasoning,
+    )
+}
+
+pub(crate) fn normalize_sandbox(sandbox: Option<&str>) -> &'static str {
     match sandbox.map(str::trim) {
         Some("read-only") => "read-only",
         None | Some("" | "danger-full-access") => "danger-full-access",

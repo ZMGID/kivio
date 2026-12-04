@@ -1447,13 +1447,12 @@ where
     Ok(false)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PiSelection {
     model: Option<String>,
     reasoning: Option<String>,
 }
 
-// shortcut: default keeps the current selection; restore the baseline if reset is required.
 fn normalize_pi_selection(value: Option<&str>) -> Option<&str> {
     value
         .map(str::trim)
@@ -1475,11 +1474,13 @@ fn pi_launch_selection(args: &[String]) -> PiSelection {
 
 fn pi_selection_commands(
     current: &PiSelection,
+    defaults: &PiSelection,
     model: Option<&str>,
     reasoning: Option<&str>,
 ) -> Result<Vec<Value>, String> {
     let mut commands = Vec::new();
-    if let Some(model) = normalize_pi_selection(model) {
+    let desired_model = normalize_pi_selection(model).or(defaults.model.as_deref());
+    if let Some(model) = desired_model {
         if current.model.as_deref() != Some(model) {
             let (provider, model_id) = model.split_once('/').ok_or("Invalid Pi model id")?;
             if provider.trim().is_empty() || model_id.trim().is_empty() {
@@ -1488,7 +1489,8 @@ fn pi_selection_commands(
             commands.push(json!({"type": "set_model", "provider": provider, "modelId": model_id}));
         }
     }
-    if let Some(reasoning) = normalize_pi_selection(reasoning) {
+    let desired_reasoning = normalize_pi_selection(reasoning).or(defaults.reasoning.as_deref());
+    if let Some(reasoning) = desired_reasoning {
         if current.reasoning.as_deref() != Some(reasoning) {
             commands.push(json!({"type": "set_thinking_level", "level": reasoning}));
         }
@@ -2730,6 +2732,7 @@ pub struct PiRpcSession {
     session_id: String,
     resumed: bool,
     selection: PiSelection,
+    default_selection: PiSelection,
     stderr_tail: Arc<Mutex<String>>,
     _stderr_task: tokio::task::JoinHandle<()>,
     _mcp_extension: Option<tempfile::NamedTempFile>,
@@ -2824,13 +2827,29 @@ impl PiRpcSession {
             }
         });
 
+        let launch_selection = pi_launch_selection(&effective_args);
+        let (cfg_model, cfg_reasoning) =
+            crate::external_agents::detection::read_pi_current_config();
+        let default_selection = PiSelection {
+            model: cfg_model,
+            reasoning: cfg_reasoning,
+        };
+        let initial_selection = PiSelection {
+            model: launch_selection
+                .model
+                .or_else(|| default_selection.model.clone()),
+            reasoning: launch_selection
+                .reasoning
+                .or_else(|| default_selection.reasoning.clone()),
+        };
         let mut session = Self {
             child,
             stdin: Arc::new(Mutex::new(stdin)),
             reader: Arc::new(Mutex::new(BufReader::new(stdout).lines())),
             session_id,
             resumed,
-            selection: pi_launch_selection(&effective_args),
+            selection: initial_selection,
+            default_selection,
             stderr_tail,
             _stderr_task: stderr_task,
             _mcp_extension: mcp_extension,
@@ -2904,6 +2923,7 @@ pub fn spawn_pi_rpc_session_actor(
                     approvals,
                     model,
                     reasoning,
+                    sandbox: _,
                     extra_writable_roots: _,
                 } => {
                     if done.is_closed()
@@ -2914,6 +2934,7 @@ pub fn spawn_pi_rpc_session_actor(
                     }
                     let commands = pi_selection_commands(
                         &session.selection,
+                        &session.default_selection,
                         model.as_deref(),
                         reasoning.as_deref(),
                     )
@@ -2925,6 +2946,7 @@ pub fn spawn_pi_rpc_session_actor(
                         }
                         commands
                     });
+                    let default_selection = session.default_selection.clone();
                     let mut selection = std::mem::take(&mut session.selection);
                     let generation_cancelled = cancelled;
                     let cancelled = Arc::new(AtomicBool::new(false));
@@ -2971,11 +2993,13 @@ pub fn spawn_pi_rpc_session_actor(
                                     Some("set_model") => {
                                         selection.model = normalize_pi_selection(model.as_deref())
                                             .map(str::to_string)
+                                            .or_else(|| default_selection.model.clone())
                                     }
                                     Some("set_thinking_level") => {
                                         selection.reasoning =
                                             normalize_pi_selection(reasoning.as_deref())
                                                 .map(str::to_string)
+                                                .or_else(|| default_selection.reasoning.clone())
                                     }
                                     _ => {}
                                 }
@@ -3284,23 +3308,50 @@ mod tests {
             "--thinking".into(),
             "low".into(),
         ]);
+        let defaults = PiSelection {
+            model: Some("cfg/default-model".into()),
+            reasoning: Some("medium".into()),
+        };
         assert_eq!(
-            pi_selection_commands(&current, Some("new/model/variant"), Some("high")).unwrap(),
+            pi_selection_commands(&current, &defaults, Some("new/model/variant"), Some("high"))
+                .unwrap(),
             vec![
                 json!({"type":"set_model", "provider":"new", "modelId":"model/variant"}),
                 json!({"type":"set_thinking_level", "level":"high"}),
             ]
         );
         assert!(
-            pi_selection_commands(&current, Some(" old/model "), Some("low"))
+            pi_selection_commands(&current, &defaults, Some(" old/model "), Some("low"))
                 .unwrap()
                 .is_empty()
         );
-        assert!(pi_selection_commands(&current, Some("default"), Some(" "))
-            .unwrap()
-            .is_empty());
+        // Resetting to "default" restores baseline settings when current differs, and sends
+        // zero redundant RPCs when Turn-2 catalog backfill matches the baseline settings.
+        assert_eq!(
+            pi_selection_commands(&current, &defaults, Some("default"), Some("default")).unwrap(),
+            vec![
+                json!({"type":"set_model", "provider":"cfg", "modelId":"default-model"}),
+                json!({"type":"set_thinking_level", "level":"medium"}),
+            ]
+        );
+        assert!(pi_selection_commands(
+            &defaults,
+            &defaults,
+            Some("cfg/default-model"),
+            Some("medium")
+        )
+        .unwrap()
+        .is_empty());
+        assert!(pi_selection_commands(
+            &current,
+            &PiSelection::default(),
+            Some("default"),
+            Some(" ")
+        )
+        .unwrap()
+        .is_empty());
         for invalid in ["invalid", "/missing", "missing/"] {
-            assert!(pi_selection_commands(&current, Some(invalid), None).is_err());
+            assert!(pi_selection_commands(&current, &defaults, Some(invalid), None).is_err());
         }
     }
 
