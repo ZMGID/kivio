@@ -92,8 +92,8 @@ fn application_utilities_do_not_reintroduce_feature_cycles() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|module| module == "screenshot"),
-            "Screenshot cleanup should remain independent of feature cycles: {component}",
+                .any(|module| matches!(module.as_str(), Some("screenshot" | "windows"))),
+            "Screenshot and window lifecycle should remain independent of feature cycles: {component}",
         );
     }
 }

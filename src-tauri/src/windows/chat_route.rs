@@ -1,8 +1,7 @@
-//! Shared chat route contract.
+//! Validation of the saved route used to reopen the Chat window.
 //!
 //! The vocabulary and cross-language fixtures live in `src/chat/routeContract.json`, which is
-//! imported directly by TypeScript and embedded here at compile time. Keep parsing mechanics in
-//! this module so persisted-route validation cannot grow a second allowlist in `windows.rs`.
+//! imported directly by TypeScript and embedded here at compile time.
 
 use std::sync::OnceLock;
 
@@ -43,7 +42,7 @@ fn contract() -> &'static ChatRouteContract {
     })
 }
 
-pub(crate) fn path_from_route(route: &str) -> &str {
+fn path_from_route(route: &str) -> &str {
     route
         .strip_prefix('#')
         .unwrap_or(route)
@@ -125,14 +124,14 @@ fn route_kind(path: &str) -> RouteKind<'_> {
     }
 }
 
-pub(crate) fn decode_conversation_route_id(path: &str) -> Option<String> {
+fn decode_conversation_route_id(path: &str) -> Option<String> {
     if route_kind(path) != RouteKind::Conversation {
         return None;
     }
     decode_percent_encoded_segment(path.strip_prefix("chat/")?)
 }
 
-pub(crate) fn is_rememberable_chat_path(path: &str) -> bool {
+fn is_rememberable_chat_path(path: &str) -> bool {
     match route_kind(path) {
         RouteKind::Conversation => decode_conversation_route_id(path).is_some(),
         RouteKind::Center(segment) => is_rememberable_center_segment(segment),
@@ -140,7 +139,7 @@ pub(crate) fn is_rememberable_chat_path(path: &str) -> bool {
     }
 }
 
-pub(crate) fn is_restorable_chat_route(route: &str) -> bool {
+pub(super) fn is_restorable_chat_route(route: &str) -> bool {
     let path = path_from_route(route);
     path == "chat" || is_rememberable_chat_path(path)
 }
