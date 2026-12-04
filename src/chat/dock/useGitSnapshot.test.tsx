@@ -1,14 +1,14 @@
 import { StrictMode } from 'react'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { useGitBadge } from './useGitBadge'
+import { useGitSnapshot } from './useGitSnapshot'
+import { GitPanel } from './GitPanel'
 import type { GitRepoState, GitSnapshot, WorkspaceActivityEvent } from '../../api/dockContracts'
 
 const mocks = vi.hoisted(() => ({
   gitStatus: vi.fn(),
   gitDiffStat: vi.fn(),
-  gitInit: vi.fn(),
-  resolveCwd: vi.fn(),
+  gitStage: vi.fn(),
   gitSnapshot: vi.fn(),
   listeners: new Map<string, Set<(event: WorkspaceActivityEvent) => void>>(),
   subscribe: vi.fn(),
@@ -39,15 +39,12 @@ const state: GitRepoState = {
 const stat = { filesChanged: 1, additions: 3, deletions: 1, files: [] }
 
 function Branch({ workdir = '/repo' }: { workdir?: string }) {
-  const badge = useGitBadge(workdir)
-  return <>
-    <span>{badge.state?.head}</span>
-    <button onClick={() => badge.applyMutationState(state)}>apply</button>
-  </>
+  const { state } = useGitSnapshot(workdir)
+  return <span>{state?.head}</span>
 }
 
 function Diff({ workdir = '/repo' }: { workdir?: string }) {
-  const { diffStat } = useGitBadge(workdir, true)
+  const { diffStat } = useGitSnapshot(workdir, { includeDiffStat: true })
   return diffStat ? <span>+{diffStat.additions}</span> : null
 }
 
@@ -67,9 +64,6 @@ function emit(workdir = '/repo') {
 beforeEach(() => {
   vi.resetAllMocks()
   mocks.available = true
-  mocks.resolveCwd.mockResolvedValue('/repo')
-  mocks.gitStatus.mockResolvedValue(state)
-  mocks.gitDiffStat.mockResolvedValue(stat)
   mocks.gitSnapshot.mockImplementation(async (_workdir: string, includeDiffStat: boolean) => ({
     state, diffStat: includeDiffStat ? stat : null,
   }))
@@ -105,6 +99,42 @@ describe('Git badges resource sharing', () => {
     await act(async () => emit())
     expect(mocks.gitSnapshot).toHaveBeenCalledTimes(1)
     expect(mocks.gitSnapshot).toHaveBeenCalledWith('/repo', true)
+  })
+
+  it('shares one repository read with the Git panel and updates per-file counts when totals match', async () => {
+    const entries: GitRepoState['entries'] = ['a.txt', 'b.txt'].map(path => ({
+      path, oldPath: null, kind: 'modified', indexStatus: ' ', worktreeStatus: 'M',
+      staged: false, conflicted: false, untracked: false,
+    }))
+    const repo = { ...state, entries }
+    const firstStat = {
+      filesChanged: 2, additions: 5, deletions: 0,
+      files: [{ path: 'a.txt', additions: 2, deletions: 0 }, { path: 'b.txt', additions: 3, deletions: 0 }],
+    }
+    mocks.gitSnapshot.mockResolvedValue({ state: repo, diffStat: firstStat })
+    render(<><Diff /><GitPanel workdir="/repo" active lang="en" /></>)
+    await screen.findByRole('button', { name: /a\.txt \+2/ })
+    expect(screen.getByText('+5')).toBeVisible()
+    expect(mocks.subscribe).toHaveBeenCalledTimes(1)
+    expect(mocks.gitSnapshot).toHaveBeenCalledTimes(1)
+    expect(mocks.gitStatus).not.toHaveBeenCalled()
+    expect(mocks.gitDiffStat).not.toHaveBeenCalled()
+
+    const nextStat = {
+      ...firstStat,
+      files: [{ path: 'a.txt', additions: 3, deletions: 0 }, { path: 'b.txt', additions: 2, deletions: 0 }],
+    }
+    mocks.gitSnapshot.mockResolvedValue({ state: repo, diffStat: nextStat })
+    await act(async () => emit())
+    expect(screen.getByRole('button', { name: /a\.txt \+3/ })).toBeVisible()
+    expect(screen.getByRole('button', { name: /b\.txt \+2/ })).toBeVisible()
+    expect(screen.getByText('+5')).toBeVisible()
+    expect(mocks.gitSnapshot).toHaveBeenCalledTimes(2)
+
+    mocks.gitSnapshot.mockResolvedValue({ state: repo, diffStat: null })
+    await act(async () => emit())
+    expect(screen.getByRole('button', { name: /a\.txt \+3/ })).toBeVisible()
+    expect(screen.queryByText('+5')).not.toBeInTheDocument()
   })
 
   it('does not calculate line statistics for a branch-only consumer', async () => {
@@ -185,33 +215,44 @@ describe('Git badges resource sharing', () => {
     expect(mocks.gitSnapshot).toHaveBeenLastCalledWith('/repo', false)
   })
 
-  it('retries after a failed query and does not query an empty workdir', async () => {
+  it('shows the shared read error in the Git panel and recovers when the user refreshes', async () => {
     mocks.gitSnapshot.mockRejectedValueOnce(new Error('unavailable'))
-    const view = render(<Badges />)
-    await act(async () => {})
-    await act(async () => emit())
-    expect(screen.getByText('+3')).toBeInTheDocument()
-    view.rerender(<Badges workdir="" />)
+    const view = render(<><Badges /><GitPanel workdir="/repo" active lang="en" /></>)
+    expect(await screen.findByText('unavailable')).toBeVisible()
+    expect(screen.queryByText('+3')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByText('+3')).toBeVisible()
+    expect(screen.queryByText('unavailable')).not.toBeInTheDocument()
+    view.rerender(<><Badges workdir="" /><GitPanel workdir="" active lang="en" /></>)
     await act(async () => {})
     expect(mocks.gitSnapshot).toHaveBeenCalledTimes(2)
     expect(mocks.listeners.size).toBe(0)
     expect(screen.queryByText('+3')).not.toBeInTheDocument()
   })
 
-  it('shares mutation state immediately and rejects a query started before the mutation', async () => {
+  it('shares a panel mutation immediately and retires a repository read that started earlier', async () => {
     const pending = deferred<GitSnapshot>()
     const postMutation = deferred<GitSnapshot>()
-    const noRepo = { ...state, status: 'not_repo' as const, head: '' }
-    mocks.gitSnapshot.mockResolvedValueOnce({ state: noRepo, diffStat: null })
+    const changed: GitRepoState = { ...state, entries: [{
+      path: 'a.txt', oldPath: null, kind: 'modified', indexStatus: ' ', worktreeStatus: 'M',
+      staged: false, conflicted: false, untracked: false,
+    }] }
+    const staged: GitRepoState = {
+      ...changed, head: 'updated',
+      entries: [{ ...changed.entries[0], indexStatus: 'M', worktreeStatus: ' ', staged: true }],
+    }
+    mocks.gitStage.mockResolvedValue({ ok: true, state: staged, stdout: '', stderr: '', message: '' })
+    mocks.gitSnapshot.mockResolvedValueOnce({ state: changed, diffStat: stat })
     mocks.gitSnapshot.mockReturnValueOnce(pending.promise).mockReturnValueOnce(postMutation.promise)
-    render(<Badges />)
-    await act(async () => {})
+    render(<><Badges /><GitPanel workdir="/repo" active lang="en" /></>)
+    const row = await screen.findByRole('button', { name: /a\.txt/ })
+    const stageButton = within(row).getByRole('button', { name: 'Stage' })
     await act(async () => emit())
-    fireEvent.click(screen.getByText('apply'))
-    await waitFor(() => expect(screen.getByText('main')).toBeInTheDocument())
-    await act(async () => pending.resolve({ state: noRepo, diffStat: null }))
-    expect(screen.getByText('main')).toBeInTheDocument()
-    await act(async () => postMutation.resolve({ state, diffStat: stat }))
+    fireEvent.click(stageButton)
+    await waitFor(() => expect(screen.getAllByText('updated')).toHaveLength(2))
+    await act(async () => pending.resolve({ state: changed, diffStat: null }))
+    expect(screen.getAllByText('updated')).toHaveLength(2)
+    await act(async () => postMutation.resolve({ state: staged, diffStat: stat }))
     expect(screen.getByText('+3')).toBeInTheDocument()
     expect(mocks.gitSnapshot).toHaveBeenCalledTimes(3)
   })

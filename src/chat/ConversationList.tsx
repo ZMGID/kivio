@@ -29,7 +29,7 @@ import {
   type ConversationMenuAnchor,
 } from './ConversationContextMenu'
 import { formatRelativeTime } from './sessionLibrary/format'
-import { useGitBadge } from './dock/useGitBadge'
+import { useGitSnapshot } from './dock/useGitSnapshot'
 import {
   findCachedPullRequestForBranch,
   getPullRequestCacheVersion,
@@ -86,7 +86,7 @@ function waitingKindLabel(kind: SidebarWaitKind, t: I18n): string {
 }
 
 function ProjectBranch({ workdir }: { workdir: string }) {
-  const { state } = useGitBadge(workdir)
+  const { state } = useGitSnapshot(workdir)
   if (state?.status !== 'ready' || !state.head) return null
   return (
     <span className="ml-auto flex min-w-0 max-w-[45%] items-center gap-1" title={state.head}>

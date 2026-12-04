@@ -2,7 +2,7 @@ import { FolderIcon as FolderOpen } from '../../components/FileIcon'
 // 标题栏工作区面板，参照 T3 Code 的 ThreadDetailsPanel：
 // 段一 = 项目行 / Open in 拆分按钮；段二 = 分支 / Git 主操作拆分按钮 / Changes（仅项目对话）；
 // 段三 = 历史分支；段四 = 后台任务 / 子代理。
-// Git 数据来自 useGitBadge（只在面板可见时订阅），主操作规则见 workspaceGitAction。
+// Git 数据来自 useGitSnapshot（只在面板可见时订阅），主操作规则见 workspaceGitAction。
 // 位置：面板贴对话区右缘；内联常驻时通过 --chat-details-inset 让出内容宽度。
 import { useCallback, useContext, useEffect, useInsertionEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
@@ -32,7 +32,7 @@ import { DelegationTaskListRow } from '../AgentHub'
 import { isDelegationPending, useDelegationProjection, type DelegationChild } from '../delegation'
 import { useSubagentRoster } from '../useSubagentRoster'
 import { subagentsApi, type SubagentView } from '../../api/subagents'
-import { useGitBadge } from './useGitBadge'
+import { useGitSnapshot } from './useGitSnapshot'
 import { stopBackgroundTask, useBackgroundTasks } from '../useBackgroundTasks'
 import { formatTaskElapsed, partitionTasks } from '../backgroundTasks'
 import { defaultCommitMessage, resolveGitMenu, resolveGitQuickAction, type GitAction, type GitHint } from './workspaceGitAction'
@@ -222,7 +222,7 @@ function WorkspaceActionsPanel({
   const presence = usePresence(open, conversationChanged)
   const panelMotion = !inline || presence.closing ? motionClass(presence.closing) : ''
   const showGit = Boolean(projectName)
-  const { state, diffStat, loading: gitLoading, applyMutationState, refresh } = useGitBadge(open && showGit ? workdir : '', true)
+  const { state, diffStat, loading: gitLoading, applyMutationState, refresh } = useGitSnapshot(open && showGit ? workdir : '', { includeDiffStat: true })
   const tasks = useBackgroundTasks(conversationId)
   const { running: activeTasks, finished: finishedTasks } = partitionTasks(tasks)
   const runningTasks = activeTasks.length

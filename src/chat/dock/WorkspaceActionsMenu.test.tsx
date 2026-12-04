@@ -43,8 +43,8 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('./api', () => ({ dockApi: mocks.dockApi }))
-vi.mock('./useGitBadge', () => ({
-  useGitBadge: (workdir: string) => {
+vi.mock('./useGitSnapshot', () => ({
+  useGitSnapshot: (workdir: string) => {
     mocks.badgeWorkdirs.push(workdir)
     return { ...mocks.badge, applyMutationState: mocks.applyMutationState, refresh: mocks.refresh }
   },

@@ -9,10 +9,8 @@ import {
   normalizeDockFsSearchResult,
   normalizeGitBranchesResult,
   normalizeGitDiffResult,
-  normalizeGitDiffStat,
   normalizeGitLogResult,
   normalizeGitMutationResult,
-  normalizeGitRepoState,
   normalizeLinkedPullRequests,
   normalizePullRequestDetail,
   normalizePullRequestList,
@@ -23,7 +21,6 @@ import {
   type DockFsSearchResult,
   type GitBranchesResult,
   type GitDiffResult,
-  type GitDiffStat,
   type GitLogResult,
   type GitMutationResult,
   type GitRepoState,
@@ -184,12 +181,6 @@ export const dockApi = {
     await invoke('dock_terminal_close', { sessionId })
   },
 
-  async gitStatus(workdir: string): Promise<GitRepoState> {
-    if (!isTauriRuntime()) return MOCK_NOT_REPO
-    const raw = await invoke('dock_git_status', { workdir })
-    return normalizeGitRepoState(raw)
-  },
-
   async gitSnapshot(workdir: string, includeDiffStat = false): Promise<GitSnapshot> {
     if (!isTauriRuntime()) return { state: MOCK_NOT_REPO, diffStat: null }
     return api.dockGitSnapshot(workdir, includeDiffStat)
@@ -242,12 +233,6 @@ export const dockApi = {
     if (!isTauriRuntime()) return { branches: [], remotes: [], remoteBranches: [], defaultBranch: '' }
     const raw = await invoke('dock_git_branches', { workdir })
     return normalizeGitBranchesResult(raw)
-  },
-
-  async gitDiffStat(workdir: string): Promise<GitDiffStat> {
-    if (!isTauriRuntime()) return { filesChanged: 0, additions: 0, deletions: 0, files: [] }
-    const raw = await invoke('dock_git_diff_stat', { workdir })
-    return normalizeGitDiffStat(raw)
   },
 
   // ---- 变更类（均返回 { ok, state, stdout, stderr, message }）----
