@@ -12,4 +12,6 @@ cargo run --locked --release --manifest-path scripts/native-module-graph/Cargo.t
 
 `strongly_connected` 包含全部记录。`strongly_connected_without_test_only_references` 剔除标记明确要求 `test` 的模块、导入和函数内引用，保留平台分支。其中包含 `#[tokio::test]` 和 `#[cfg(test)] impl`。后者仍是源码视图，不代表任一编译配置的精确依赖图。
 
-CI 的质量任务运行 `cargo test --locked --manifest-path scripts/native-module-graph/Cargo.toml`。该测试核对夹具的源码行号与测试边，也检查实际仓库的生产源码图，防止 `atomic_file` 依赖 `chat`，以及 `proc` 依赖 `chat` 或 `dock`。同时检查 `computer_control`、`notes`、`screenshot`、`windows` 和 `html_preview` 没有重新进入非测试强连通分量。
+CI 的质量任务运行 `cargo test --locked --manifest-path scripts/native-module-graph/Cargo.toml`。该测试核对夹具的源码行号与测试边，也检查实际仓库的生产源码图，防止 `atomic_file` 依赖 `chat`，以及 `proc` 依赖 `chat` 或 `dock`。
+
+[实仓测试中的 `HISTORICAL_COMPONENTS`](tests/graph.rs) 记录当前待治理的 30 模块分量。新增分量或独立模块进入历史分量时，门禁会列出新增的分量及源码位置。已经拆出的模块和已经拆开的分量应在同一提交中从基线移除或拆分，测试会要求同步收紧记录。这份基线仅记录历史现状。依赖规则见[统一工程规范](../../docs/engineering-standards.md)，剩余边界见[治理任务池](../../docs/research/architecture-governance.md#需要架构决定的原生依赖)。
