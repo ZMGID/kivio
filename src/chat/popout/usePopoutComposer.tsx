@@ -2,22 +2,14 @@ import { useRefreshContextOnSettingsChange } from '../hooks/useConversationConte
 import { additionalDirectoriesOf, isPlainBlankConversation } from '../conversationFields'
 import { loadLastWebSearchMode, saveLastWebSearchMode } from '../composerPreferences'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
-import {
-  api,
-  builtinWebSearchSupported,
-  isTauriRuntime,
-  type ChatMcpServer,
-  type ChatToolDefinition,
-} from '../../api/tauri'
-import { getSettingsCached, refreshSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
-import { isPluginManagedServer, preservePluginManagedServers } from '../../settings/public/connectors'
+import { api, isTauriRuntime } from '../../api/tauri'
 import { i18n, type Lang } from '../../components/i18n'
 import { notifyError } from '../../components/appNoticeStore'
-import { hasEnabledNativeBuiltinTool, hasEnabledSkillRuntime } from '../../api/chatTools'
 import { chatApi, type AgentRuntimeConfig } from '../api'
 import { keepNewerContextMeasurement, mergeContextMeasurement, type ContextMeasurementIncoming } from '../contextPanel'
 import { ContextIndicator } from '../ContextIndicator'
 import { useTauriEvent } from '../hooks/useTauriEvent'
+import { useChatToolIndicator } from '../hooks/useChatToolIndicator'
 import { isPartialConversation, mergeConversationMetadata } from '../conversationHistoryWindow'
 import type { InputBarProps } from '../InputBar'
 import {
@@ -26,7 +18,7 @@ import {
   useDshCustomPresets,
 } from '../permissionModes'
 import { normalizeSkill, resolveSendSkillId, skillRecommendedTools, skillsForExpert } from '../skillSelection'
-import { findUnavailableRecommendedTools } from '../toolAvailability'
+import { deriveToolStatusHint, findUnavailableRecommendedTools } from '../toolAvailability'
 import type {
   AdditionalDirectory,
   AgentPlanMode,
@@ -106,17 +98,11 @@ export function usePopoutComposer({
   const [contextLoading, setContextLoading] = useState(false)
   const [contextError, setContextError] = useState('')
   const [contextCompressing, setContextCompressing] = useState(false)
-  const [enabledTools, setEnabledTools] = useState<ChatToolDefinition[]>([])
-  const [toolDiscoveryPending, setToolDiscoveryPending] = useState(true)
-  const [enabledToolCount, setEnabledToolCount] = useState<number | null>(null)
-  const [toolsDisabledReason, setToolsDisabledReason] = useState('')
-  const [toolsRequested, setToolsRequested] = useState(false)
-  const [mcpServers, setMcpServers] = useState<ChatMcpServer[]>([])
-  const [webSearchEnabled, setWebSearchEnabled] = useState(true)
-  const [providerApiFormats, setProviderApiFormats] = useState<Record<string, string>>({})
-  const [providerBaseUrls, setProviderBaseUrls] = useState<Record<string, string>>({})
+  const {
+    enabledTools, toolDiscoveryPending, enabledToolCount, toolsDisabledReason, toolsRequested,
+    mcpServers, webSearchEnabled, providerApiFormats, webSearchForProvider, disabledSkillIds, toggleMcpServer,
+  } = useChatToolIndicator({ initialRead: 'immediate' })
   const [catalog, setCatalog] = useState<{ conversationId: string; skills: SkillMeta[] } | null>(null)
-  const [disabledSkillIds, setDisabledSkillIds] = useState<string[]>([])
   const [boundProject, setBoundProject] = useState<ChatProject | null>(null)
   const [boundSet, setBoundSet] = useState<ChatSet | null>(null)
 
@@ -187,85 +173,6 @@ export function usePopoutComposer({
       }
     }
   }, [patchContextState])
-
-  const refreshToolIndicator = useCallback(async () => {
-    setToolDiscoveryPending(true)
-    setToolsDisabledReason('')
-    setEnabledToolCount(null)
-    if (!isTauriRuntime()) {
-      setToolDiscoveryPending(false)
-      setEnabledTools([])
-      setEnabledToolCount(null)
-      setToolsDisabledReason('')
-      setToolsRequested(false)
-      setMcpServers([])
-      return
-    }
-    try {
-      const settings = await getSettingsCached()
-      const chatTools = settings.chatTools
-      setMcpServers(chatTools?.servers ?? [])
-      setWebSearchEnabled(chatTools?.nativeTools?.webSearch !== false)
-      setProviderApiFormats(
-        Object.fromEntries((settings.providers ?? []).map((provider) => [provider.id, provider.apiFormat ?? ''])),
-      )
-      setProviderBaseUrls(
-        Object.fromEntries((settings.providers ?? []).map((provider) => [provider.id, provider.baseUrl ?? ''])),
-      )
-      const nextDisabledSkillIds = chatTools?.disabledSkillIds ?? []
-      setDisabledSkillIds((prev) =>
-        prev.length === nextDisabledSkillIds.length
-        && prev.every((id, index) => id === nextDisabledSkillIds[index])
-          ? prev
-          : nextDisabledSkillIds,
-      )
-      if (!chatTools) {
-        setToolDiscoveryPending(false)
-        setEnabledTools([])
-        setEnabledToolCount(null)
-        setToolsDisabledReason('')
-        setToolsRequested(false)
-        return
-      }
-      const anyMcpEnabled = chatTools.enabled && chatTools.servers.some((server) => server.enabled)
-      const requested = anyMcpEnabled
-        || hasEnabledNativeBuiltinTool(chatTools.nativeTools)
-        || hasEnabledSkillRuntime(chatTools.nativeTools)
-      setToolsRequested(requested)
-      if (!requested) {
-        setToolDiscoveryPending(false)
-        setEnabledTools([])
-        setEnabledToolCount(null)
-        setToolsDisabledReason('')
-        return
-      }
-      const result = await api.chatMcpListTools(true)
-      const tools = result.success ? result.tools : []
-      const discoveryPending = Boolean(result.discoveryPending)
-      setToolDiscoveryPending(discoveryPending)
-      setEnabledTools(tools)
-      setEnabledToolCount(discoveryPending ? null : tools.length)
-      setToolsDisabledReason(result.success ? '' : result.error || '工具不可用')
-    } catch (err) {
-      setToolDiscoveryPending(false)
-      setEnabledTools([])
-      setToolsRequested(false)
-      setEnabledToolCount(null)
-      setToolsDisabledReason(err instanceof Error ? err.message : String(err))
-    }
-  }, [])
-
-  useEffect(() => {
-    void refreshToolIndicator()
-    return subscribeSettings((next) => {
-      setMcpServers(next.chatTools?.servers ?? [])
-      setWebSearchEnabled(next.chatTools?.nativeTools?.webSearch !== false)
-    })
-  }, [refreshToolIndicator])
-
-  useTauriEvent(api.onMcpServerState, (event) => {
-    if (event.state.kind !== 'connecting') void refreshToolIndicator()
-  }, [refreshToolIndicator])
 
   useRefreshContextOnSettingsChange(loadedId === conversationId ? conversation : null, refreshContextStats)
 
@@ -450,40 +357,6 @@ export function usePopoutComposer({
     }
   }, [conversationId, setConversation])
 
-  const handleToggleMcpServer = useCallback(async (serverId: string) => {
-    try {
-      const settings = await refreshSettings()
-      const prevServers = settings.chatTools?.servers ?? []
-      const current = prevServers.find((server) => server.id === serverId)
-      if (current && isPluginManagedServer(current)) return
-      const desiredEnabled = !current?.enabled
-      const servers = preservePluginManagedServers(
-        prevServers,
-        prevServers.map((server) =>
-          server.id === serverId ? { ...server, enabled: !server.enabled } : server,
-        ),
-      )
-      setMcpServers(servers)
-      await updateSettingsCached((fresh) => {
-        const currentServers = fresh.chatTools?.servers ?? []
-        const currentServer = currentServers.find((server) => server.id === serverId)
-        if (!currentServer || isPluginManagedServer(currentServer)) return fresh
-        const nextServers = preservePluginManagedServers(
-          currentServers,
-          currentServers.map((server) => (
-            server.id === serverId ? { ...server, enabled: desiredEnabled } : server
-          )),
-        )
-        return { ...fresh, chatTools: { ...fresh.chatTools, servers: nextServers } }
-      })
-      await refreshToolIndicator()
-    } catch (err) {
-      console.error('Failed to toggle MCP server:', err)
-      notifyError(err instanceof Error ? err.message : String(err))
-      void refreshToolIndicator()
-    }
-  }, [refreshToolIndicator])
-
   const handleAgentPlanModeChange = useCallback(async (mode: AgentPlanMode) => {
     try {
       const next = await chatApi.setAgentPlanMode(conversationId, mode)
@@ -550,27 +423,20 @@ export function usePopoutComposer({
     [enabledSkills, storedActiveSkillId],
   )
   const recommendedTools = skillRecommendedTools(effectiveSkill)
-  const unavailableRecommendedTools = useMemo(
-    () => findUnavailableRecommendedTools(recommendedTools, enabledTools, toolDiscoveryPending),
-    [enabledTools, recommendedTools, toolDiscoveryPending],
-  )
-  const toolStatusHint = useMemo(() => {
-    if (toolsDisabledReason && (enabledToolCount ?? 0) === 0 && (toolsRequested || recommendedTools.length > 0)) {
-      return recommendedTools.length > 0
-        ? `当前 Skill 需要工具，但${toolsDisabledReason}`
-        : toolsDisabledReason
-    }
-    if (unavailableRecommendedTools.length > 0) {
-      return `当前 Skill 推荐的工具不可用：${unavailableRecommendedTools.slice(0, 3).join(', ')}`
-    }
-    return ''
-  }, [enabledToolCount, recommendedTools.length, toolsDisabledReason, toolsRequested, unavailableRecommendedTools])
+  const toolStatusHint = useMemo(() => deriveToolStatusHint({
+    toolsDisabledReason,
+    enabledToolCount,
+    toolsRequested,
+    effectiveSkillId: effectiveSkill?.id ?? null,
+    recommendedTools,
+    unavailableRecommendedTools: findUnavailableRecommendedTools(recommendedTools, enabledTools, toolDiscoveryPending),
+  }), [effectiveSkill, enabledToolCount, enabledTools, recommendedTools, toolDiscoveryPending, toolsDisabledReason, toolsRequested])
 
   const conversationBlank = isPlainBlankConversation(conversation)
-  const explicitWebSearch = conversation?.webSearchMode ?? conversation?.web_search_mode
-  const webSearchMode: WebSearchMode = explicitWebSearch
+  const preferredWebSearchMode = (conversation?.webSearchMode ?? conversation?.web_search_mode)
     || loadLastWebSearchMode()
     || (webSearchEnabled ? 'third_party' : 'off')
+  const { mode: webSearchMode, builtinSupported } = webSearchForProvider(conversation?.provider_id, preferredWebSearchMode)
   const currentAssistant = assistantSnapshot
     ? { id: assistantSnapshot.id, name: assistantSnapshot.name }
     : null
@@ -682,13 +548,10 @@ export function usePopoutComposer({
     onChangeAdditionalDirectories: handleChangeAdditionalDirectories,
     additionalDirectoryPrimaryRoot: boundProject?.root_path ?? boundProject?.rootPath ?? null,
     mcpServers,
-    onToggleMcpServer: handleToggleMcpServer,
+    onToggleMcpServer: toggleMcpServer,
     webSearchMode,
     onSetWebSearchMode: handleSetWebSearchMode,
-    builtinWebSearchSupported: builtinWebSearchSupported(
-      providerApiFormats[conversation?.provider_id ?? ''],
-      providerBaseUrls[conversation?.provider_id ?? ''],
-    ),
+    builtinWebSearchSupported: builtinSupported,
     replyModels,
     onChangeReplyModels: handleChangeReplyModels,
     contextSlot,

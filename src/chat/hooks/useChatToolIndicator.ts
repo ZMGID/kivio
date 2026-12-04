@@ -1,17 +1,21 @@
-import { useCallback, useEffect, useState } from 'react'
-import { api, type ChatMcpServer, type ChatToolDefinition } from '../../api/tauri'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  api, builtinWebSearchSupported, resolveProviderWebSearchMode, type ChatMcpServer, type ChatToolDefinition, type Settings,
+} from '../../api/tauri'
 import { notifyError } from '../../components/appNoticeStore'
-import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
+import { getSettingsCached, peekSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
 import { isPluginManagedServer, preservePluginManagedServers } from '../../settings/public/connectors'
 import { isTauriRuntime } from '../utils'
 import { scheduleIdleTask } from '../idleTask'
 import { readChatToolAvailability } from '../toolAvailability'
 import { useTauriEvent } from './useTauriEvent'
 import { DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
+import type { WebSearchMode } from '../types'
 
 export interface UseChatToolIndicatorOptions {
   /** 审批策略 / MCP 开关落盘后通知宿主（App 级 settings 变更回调）。 */
-  onSettingsChange: () => void
+  onSettingsChange?: () => void
+  initialRead?: 'idle' | 'immediate'
 }
 
 /**
@@ -23,7 +27,7 @@ export interface UseChatToolIndicatorOptions {
  * 写入路径（审批策略、MCP 开关）一律读-改-写：后端 OAuth 刷新会改写 servers[].auth，
  * 拿缓存快照整体保存会把新 token 覆盖回旧值。
  */
-export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorOptions) {
+export function useChatToolIndicator({ onSettingsChange, initialRead = 'idle' }: UseChatToolIndicatorOptions) {
   const [enabledTools, setEnabledTools] = useState<ChatToolDefinition[]>([])
   const [mcpServers, setMcpServers] = useState<ChatMcpServer[]>([])
   const [webSearchEnabled, setWebSearchEnabled] = useState(true)
@@ -36,6 +40,22 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
   const [toolsRequested, setToolsRequested] = useState(false)
   const [approvalPolicy, setApprovalPolicyState] = useState(DEFAULT_APPROVAL_POLICY)
   const [disabledSkillIds, setDisabledSkillIds] = useState<string[]>([])
+  const latestRefresh = useRef(0)
+
+  const applySettings = useCallback(({ chatTools, providers = [] }: Settings) => {
+    setMcpServers(chatTools?.servers ?? [])
+    setWebSearchEnabled(chatTools?.nativeTools?.webSearch !== false)
+    setProviderOAuthTypes(Object.fromEntries(providers.map((provider) => [provider.id, provider.request?.oauth?.provider ?? ''])))
+    setProviderApiFormats(Object.fromEntries(providers.map((provider) => [provider.id, provider.apiFormat ?? ''])))
+    setProviderBaseUrls(Object.fromEntries(providers.map((provider) => [provider.id, provider.baseUrl ?? ''])))
+    const nextDisabledSkillIds = chatTools?.disabledSkillIds ?? []
+    setDisabledSkillIds((prev) =>
+      prev.length === nextDisabledSkillIds.length
+      && prev.every((id, index) => id === nextDisabledSkillIds[index])
+        ? prev
+        : nextDisabledSkillIds,
+    )
+  }, [])
 
   const resetToolCatalog = useCallback((reason = '') => {
     setToolDiscoveryPending(false)
@@ -46,6 +66,7 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
   }, [])
 
   const refresh = useCallback(async () => {
+    const request = ++latestRefresh.current
     setToolDiscoveryPending(true)
     setEnabledToolCount(null)
     setToolsDisabledReason('')
@@ -56,43 +77,29 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
       return
     }
     try {
-      const settings = await getSettingsCached()
+      const readSettings = await getSettingsCached()
+      if (request !== latestRefresh.current) return
+      const settings = peekSettings() ?? readSettings
+      applySettings(settings)
       const chatTools = settings.chatTools
-      setMcpServers(chatTools?.servers ?? [])
-      setWebSearchEnabled(chatTools?.nativeTools?.webSearch !== false)
-      setProviderOAuthTypes(
-        Object.fromEntries(settings.providers.map((p) => [p.id, p.request.oauth?.provider ?? ''])),
-      )
-      setProviderApiFormats(
-        Object.fromEntries((settings.providers ?? []).map((p) => [p.id, p.apiFormat ?? ''])),
-      )
-      setProviderBaseUrls(
-        Object.fromEntries((settings.providers ?? []).map((p) => [p.id, p.baseUrl ?? ''])),
-      )
       setApprovalPolicyState(chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY)
-      const nextDisabledSkillIds = chatTools?.disabledSkillIds ?? []
-      setDisabledSkillIds((prev) =>
-        prev.length === nextDisabledSkillIds.length
-        && prev.every((id, index) => id === nextDisabledSkillIds[index])
-          ? prev
-          : nextDisabledSkillIds,
-      )
       if (!chatTools) {
         resetToolCatalog()
-        setApprovalPolicyState(DEFAULT_APPROVAL_POLICY)
         return
       }
       const availability = await readChatToolAvailability(chatTools)
+      if (request !== latestRefresh.current) return
       setToolsRequested(availability.toolsRequested)
       setEnabledTools(availability.enabledTools)
       setToolDiscoveryPending(availability.toolDiscoveryPending)
       setEnabledToolCount(availability.enabledToolCount)
       setToolsDisabledReason(availability.toolsDisabledReason)
     } catch (err) {
+      if (request !== latestRefresh.current) return
       resetToolCatalog(err instanceof Error ? err.message : String(err))
       setApprovalPolicyState(DEFAULT_APPROVAL_POLICY)
     }
-  }, [resetToolCatalog])
+  }, [applySettings, resetToolCatalog])
 
   const setApprovalPolicy = useCallback(async (nextApprovalPolicy: string) => {
     setApprovalPolicyState(nextApprovalPolicy)
@@ -104,7 +111,7 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
           approvalPolicy: nextApprovalPolicy,
         },
       }))
-      onSettingsChange()
+      onSettingsChange?.()
     } catch (err) {
       console.error('Failed to update approval policy:', err)
       notifyError(err instanceof Error ? err.message : String(err))
@@ -138,7 +145,7 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
         )
         return { ...fresh, chatTools: { ...fresh.chatTools, servers: nextServers } }
       })
-      onSettingsChange()
+      onSettingsChange?.()
       await refresh()
     } catch (err) {
       console.error('Failed to toggle MCP server:', err)
@@ -151,13 +158,23 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
     if (event.state.kind !== 'connecting') void refresh()
   }, [refresh])
 
-  // 首次读延后到空闲：挂载帧先给会话页；工具目录本来就是被动缓存读。
-  useEffect(() => scheduleIdleTask(() => { void refresh() }, 1500), [refresh])
+  useEffect(() => {
+    if (initialRead === 'idle') return scheduleIdleTask(() => { void refresh() }, 1500)
+    void refresh()
+  }, [initialRead, refresh])
 
-  // 其他窗口 / 设置页改了 server 列表，MCP 开关列表立即跟上（工具目录仍等 server 状态事件）。
-  useEffect(() => subscribeSettings((next) => {
-    setMcpServers(next.chatTools?.servers ?? [])
-  }), [])
+  // Settings changes update the controls as soon as the snapshot arrives.
+  // The catalog still waits for server events and uses only cached discovery.
+  useEffect(() => subscribeSettings(applySettings), [applySettings])
+
+  function webSearchForProvider(providerId: string | null | undefined, preferredMode: WebSearchMode) {
+    const id = providerId ?? ''
+    const oauthProvider = providerOAuthTypes[id]
+    return {
+      mode: resolveProviderWebSearchMode(preferredMode, oauthProvider),
+      builtinSupported: builtinWebSearchSupported(providerApiFormats[id], providerBaseUrls[id], oauthProvider),
+    }
+  }
 
   return {
     enabledTools,
@@ -165,7 +182,7 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
     webSearchEnabled,
     providerApiFormats,
     providerOAuthTypes,
-    providerBaseUrls,
+    webSearchForProvider,
     enabledToolCount,
     toolDiscoveryPending,
     toolsDisabledReason,

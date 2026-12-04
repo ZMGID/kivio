@@ -125,8 +125,6 @@ import type {
 } from './types'
 import {
   api,
-  builtinWebSearchSupported,
-  resolveProviderWebSearchMode,
   type ChatHookPayload,
 } from '../api/tauri'
 import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../api/settingsCache'
@@ -474,7 +472,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     webSearchEnabled,
     providerApiFormats,
     providerOAuthTypes,
-    providerBaseUrls,
+    webSearchForProvider,
     enabledToolCount,
     toolDiscoveryPending,
     toolsDisabledReason,
@@ -916,15 +914,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     if (remembered) return remembered
     return webSearchEnabled ? 'third_party' : 'off'
   }, [currentConversation, currentConversationIsBlank, draftWebSearchMode, webSearchEnabled])
-  const activeWebSearchMode = resolveProviderWebSearchMode(requestedWebSearchMode, providerOAuthTypes[activeProviderId ?? ''])
-  const activeBuiltinWebSearchSupported = useMemo(
-    () => builtinWebSearchSupported(
-      providerApiFormats[activeProviderId ?? ''],
-      providerBaseUrls[activeProviderId ?? ''],
-      providerOAuthTypes[activeProviderId ?? ''],
-    ),
-    [providerApiFormats, providerBaseUrls, providerOAuthTypes, activeProviderId],
-  )
+  const { mode: activeWebSearchMode, builtinSupported: activeBuiltinWebSearchSupported } =
+    webSearchForProvider(activeProviderId, requestedWebSearchMode)
   // 多模型一问多答（任务 06-30）：当前生效的多答模型集（会话级持久 reply_models，欢迎页用草稿）。
   const activeReplyModels = useMemo<ModelRef[]>(
     () => (currentConversation && !currentConversationIsBlank
