@@ -62,3 +62,5 @@
 | 请求调试与原生 CLI 诊断 | `chat::request_debug::RequestDebugState`、`external_agents::diagnostics::NativeDiagnostics` | 各自处理模型 HTTP 调试和 CLI 管道观察；两者有不同的数据与启用范围 |
 | 宿主运行时资源 | `chat::runtime_injections::RuntimeInjections`、`native_tools::lsp::LspService`、`chat::media_station::MediaStation` | 分别持有投递邮箱、语言服务和媒体作业。应用共享句柄，各领域负责执行或结束相应工作 |
 | 可选扩展与 Study | `src/extensions/runtime.ts`、`src-tauri/src/extensions.rs`、`extensions/study/native` | 前端持有页面实例及 Hook，原生侧准入与租约保护正在执行的操作，阅读库持有文献、笔记及聊天关联 |
+| Pi 扩展与技能设置 | `src/settings/piInventories.ts` 中的两个窗口内 store | 同一窗口离开页面后仍保留查询、安装状态与草稿。扩展与技能各自处理刷新失败。实际安装状态由外部 Pi CLI 提供。 |
+| 聊天窗口的工具指示器 | `src/chat/hooks/useChatToolIndicator.ts`、`src/api/settingsCache.ts` | 主窗与独立窗按同一规则展示工具。每个窗口持有显示状态，开关写入通过设置版本校验与最新 MCP 配置合并。 |
