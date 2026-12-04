@@ -9,7 +9,7 @@
  */
 export type ConversationPin = { id: string; row: number }
 
-export function applyConversationPins<T extends { id: string }>(
+function applyConversationPins<T extends { id: string }>(
   timeOrdered: T[],
   pins: ConversationPin[],
 ): T[] {
@@ -37,6 +37,21 @@ export function applyConversationPins<T extends { id: string }>(
     if (slots[i] === undefined) slots[i] = rest[cursor++]
   }
   return slots.filter((item): item is T => item !== undefined)
+}
+
+/** Preserve manual row order within each group, with globally pinned conversations first. */
+export function orderSidebarConversations<T extends { id: string; pinned?: boolean }>(
+  timeOrdered: T[],
+  rowPins: ConversationPin[] = [],
+): T[] {
+  const ordered = applyConversationPins(timeOrdered, rowPins)
+  const pinned: T[] = []
+  const rest: T[] = []
+  for (const item of ordered) {
+    if (item.pinned) pinned.push(item)
+    else rest.push(item)
+  }
+  return pinned.length === 0 ? ordered : [...pinned, ...rest]
 }
 
 /** 把 `id` 钉到 `row`，替换它原有的钉子。 */

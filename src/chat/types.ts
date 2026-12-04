@@ -332,6 +332,11 @@ export interface ChatSet {
   updatedAt?: number
 }
 
+export interface ConversationSelectionScope {
+  project: ChatProject | null
+  set: ChatSet | null
+}
+
 export interface ChatAssistant {
   tool_policy?: 'allowlist' | 'preferences'
   id: string

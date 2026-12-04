@@ -2,7 +2,7 @@ import { ExtensionCenter, catalog, initializeExtensions, extensionIdForPath, use
 import { PluginCenterHeading } from './market/PluginCenterHeading'
 import { lazy, memo, Profiler, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ProfilerOnRenderCallback, type ReactNode, type Ref } from 'react'
 import { flushSync } from 'react-dom'
-import { SettingsNavFooter, type ConversationSelectionScope, type ExtensionsNavItem } from './Sidebar'
+import { SettingsNavFooter, type ExtensionsNavItem } from './Sidebar'
 import { ChatSidebarPane } from './ChatSidebarPane'
 import { marketUsePrompt } from './market/marketModel'
 import type { MarketPlugin } from '../api/market'
@@ -99,7 +99,7 @@ import {
   pruneSettledOptimisticItems,
   settleOptimisticConversationListItems,
 } from './optimisticSidebar'
-import { additionalDirectoriesOf, isPlainBlankConversation } from './conversationFields'
+import { additionalDirectoriesOf, conversationBotId, isPlainBlankConversation } from './conversationFields'
 import { isEmptyChatPresentation } from './emptyHero'
 import { scheduleIdleTask } from './idleTask'
 import {
@@ -110,6 +110,7 @@ import {
 import type {
   ChatProject,
   ChatSet,
+  ConversationSelectionScope,
   Conversation,
   ConversationListItem,
   ConversationSearchHit,
@@ -3273,7 +3274,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
               openTabRequest={dock.openTabRequest}
               workdir={dockWorkdir}
               lang={uiLang}
-              botId={currentConversation?.bot_id ?? currentConversation?.botId ?? null}
+              botId={conversationBotId(currentConversation)}
               onBotDeleted={() => {
                 handleSidebarConversationDeleted()
                 refreshSidebar()

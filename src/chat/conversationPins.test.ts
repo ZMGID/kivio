@@ -1,23 +1,29 @@
 import { describe, expect, it } from 'vitest'
-import { applyConversationPins, withPinAt } from './conversationPins'
+import { orderSidebarConversations, withPinAt } from './conversationPins'
 
 const items = (...ids: string[]) => ids.map((id) => ({ id }))
 const ids = (list: { id: string }[]) => list.map((item) => item.id)
 
-describe('applyConversationPins', () => {
+describe('orderSidebarConversations', () => {
+  it('分组拖拽行在各自的置顶分区内保持顺序', () => {
+    const rows = [{ id: 'a' }, { id: 'b', pinned: true }, { id: 'c', pinned: true }, { id: 'd' }]
+    expect(ids(orderSidebarConversations(rows, [{ id: 'd', row: 0 }, { id: 'c', row: 1 }])))
+      .toEqual(['c', 'b', 'd', 'a'])
+  })
+
   it('没有钉子时原样返回时间序', () => {
     const timeOrdered = items('a', 'b', 'c')
-    expect(applyConversationPins(timeOrdered, [])).toBe(timeOrdered)
+    expect(orderSidebarConversations(timeOrdered, [])).toBe(timeOrdered)
   })
 
   it('钉子占住指定行，其余按时间填空位', () => {
     // c 本来在最后，钉到第 0 行 → c 在最上面，a b 依次填 1、2。
-    expect(ids(applyConversationPins(items('a', 'b', 'c'), [{ id: 'c', row: 0 }]))).toEqual([
+    expect(ids(orderSidebarConversations(items('a', 'b', 'c'), [{ id: 'c', row: 0 }]))).toEqual([
       'c',
       'a',
       'b',
     ])
-    expect(ids(applyConversationPins(items('a', 'b', 'c'), [{ id: 'a', row: 2 }]))).toEqual([
+    expect(ids(orderSidebarConversations(items('a', 'b', 'c'), [{ id: 'a', row: 2 }]))).toEqual([
       'b',
       'c',
       'a',
@@ -25,7 +31,7 @@ describe('applyConversationPins', () => {
   })
 
   it('多个钉子按 row 升序落位', () => {
-    const out = applyConversationPins(items('a', 'b', 'c', 'd'), [
+    const out = orderSidebarConversations(items('a', 'b', 'c', 'd'), [
       { id: 'd', row: 0 },
       { id: 'b', row: 2 },
     ])
@@ -33,7 +39,7 @@ describe('applyConversationPins', () => {
   })
 
   it('两条钉同一行时后者顺延到下一个空位，不丢项', () => {
-    const out = applyConversationPins(items('a', 'b', 'c'), [
+    const out = orderSidebarConversations(items('a', 'b', 'c'), [
       { id: 'b', row: 0 },
       { id: 'c', row: 0 },
     ])
@@ -41,12 +47,12 @@ describe('applyConversationPins', () => {
   })
 
   it('行号越界夹到最后一行；钉子指向已删除的对话直接忽略', () => {
-    expect(ids(applyConversationPins(items('a', 'b'), [{ id: 'a', row: 99 }]))).toEqual(['b', 'a'])
-    expect(ids(applyConversationPins(items('a', 'b'), [{ id: 'gone', row: 0 }]))).toEqual(['a', 'b'])
+    expect(ids(orderSidebarConversations(items('a', 'b'), [{ id: 'a', row: 99 }]))).toEqual(['b', 'a'])
+    expect(ids(orderSidebarConversations(items('a', 'b'), [{ id: 'gone', row: 0 }]))).toEqual(['a', 'b'])
   })
 
   it('输出长度恒等于输入长度', () => {
-    const out = applyConversationPins(items('a', 'b', 'c'), [
+    const out = orderSidebarConversations(items('a', 'b', 'c'), [
       { id: 'a', row: 5 },
       { id: 'b', row: 5 },
       { id: 'c', row: 5 },

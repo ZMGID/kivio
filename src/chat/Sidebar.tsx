@@ -5,7 +5,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { createPortal } from 'react-dom'
 import { save } from '@tauri-apps/plugin-dialog'
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Search, Settings, SquarePen } from 'lucide-react'
-import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
+import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit, ConversationSelectionScope } from './types'
 import { HighlightText } from './searchHighlight'
 import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, PluginIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
 import { ConversationList, type SidebarWaitKind } from './ConversationList'
@@ -30,7 +30,8 @@ import { Select } from '../settings/public/controls'
 import { chatApi, type SidebarConversations } from './api'
 import { applyIdOrder, moveIdToIndex } from '../utils/pointerReorder'
 import { useInsertionReorder } from '../utils/insertionReorder'
-import { applyConversationPins, withPinAt, type ConversationPin } from './conversationPins'
+import { conversationBotId } from './conversationFields'
+import { orderSidebarConversations, withPinAt, type ConversationPin } from './conversationPins'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { chatTitlebarMacInsetClass, isMac, usesNativeTitlebar } from './platform'
 import { clampSidebarWidth, SIDEBAR_DEFAULT_WIDTH, getRememberedRecentHidesProjects, getRememberedRecentHidesSets, getRememberedSidebarView, getRememberedSidebarTab, rememberRecentHidesProjects, rememberRecentHidesSets, rememberSidebarView, rememberSidebarTab } from './persistence'
@@ -67,10 +68,6 @@ export type ExtensionsNavItem = import('./chatRoutes').ChatExtensionsNavItem
  * 必须和会话选择合并成一次动作：若先调用 onSelectProject/onSelectSet，它们会先把路由
  * 写成空会话 #chat，hashchange 随后会取消正在加载的目标会话，最终停在新对话页。
  */
-export interface ConversationSelectionScope {
-  project: ChatProject | null
-  set: ChatSet | null
-}
 
 const extensionSubItems: Array<{
   id: ExtensionsNavItem
@@ -110,10 +107,6 @@ function conversationProjectId(conversation: ConversationListItem): string | nul
   return conversation.project_id ?? conversation.projectId ?? null
 }
 
-function conversationBotId(conversation: ConversationListItem): string | null {
-  return conversation.bot_id ?? conversation.botId ?? null
-}
-
 function conversationBelongsToProject(
   conversation: ConversationListItem,
   project: ChatProject,
@@ -123,17 +116,6 @@ function conversationBelongsToProject(
 }
 
 /** 置顶会话排前，同组内保持原有相对顺序（时间序 / 拖拽钉子）。 */
-function partitionPinnedFirst(
-  conversations: ConversationListItem[],
-): ConversationListItem[] {
-  const pinned: ConversationListItem[] = []
-  const rest: ConversationListItem[] = []
-  for (const item of conversations) {
-    if (item.pinned) pinned.push(item)
-    else rest.push(item)
-  }
-  return pinned.length === 0 ? conversations : [...pinned, ...rest]
-}
 
 function conversationMatchesSearch(conversation: ConversationListItem, query: string): boolean {
   if (!query) return true
@@ -1402,9 +1384,7 @@ export const Sidebar = memo(function Sidebar({
       // 手动拖拽顺序之上，置顶会话始终压在分组顶部。
       map.set(
         project.id,
-        partitionPinnedFirst(
-          applyConversationPins(inProject, conversationPins[project.id] ?? []),
-        ),
+        orderSidebarConversations(inProject, conversationPins[project.id]),
       )
     })
     return map
@@ -1498,13 +1478,9 @@ export const Sidebar = memo(function Sidebar({
     sets.forEach((set) => {
       map.set(
         set.id,
-        partitionPinnedFirst(
-          applyConversationPins(
-            visibleConversations.filter(
-              (conversation) => (conversation.set_id ?? conversation.setId) === set.id,
-            ),
-            conversationPins[set.id] ?? [],
-          ),
+        orderSidebarConversations(
+          visibleConversations.filter((conversation) => (conversation.set_id ?? conversation.setId) === set.id),
+          conversationPins[set.id],
         ),
       )
     })
@@ -1514,7 +1490,7 @@ export const Sidebar = memo(function Sidebar({
   // 「最近」标签：跨集/项目的全部普通对话（严格排除 Bot 对话），置顶在前、再按更新时间倒序。
   const recentConversations = useMemo(
     () =>
-      partitionPinnedFirst(
+      orderSidebarConversations(
         visibleConversations
           .filter((c) => !conversationBotId(c))
           .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)),

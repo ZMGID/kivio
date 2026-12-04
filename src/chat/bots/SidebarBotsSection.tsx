@@ -23,12 +23,12 @@ import { applyIdOrder, moveIdToIndex } from '../../utils/pointerReorder'
 import { useInsertionReorder } from '../../utils/insertionReorder'
 import { ConversationList, type SidebarWaitKind } from '../ConversationList'
 import type { ConversationMenuAnchor } from '../ConversationContextMenu'
-import type { ConversationSelectionScope } from '../Sidebar'
-import { applyConversationPins, withPinAt, type ConversationPin } from '../conversationPins'
+import { conversationBotId } from '../conversationFields'
+import { orderSidebarConversations, withPinAt, type ConversationPin } from '../conversationPins'
 import { ChatDockTabContext } from '../dock/dockPreview'
 import type { DockTab } from '../dock/RightDock'
 import type { ConversationRunMark } from '../hooks/useConversationRunMarks'
-import type { ConversationListItem } from '../types'
+import type { ConversationListItem, ConversationSelectionScope } from '../types'
 import { useClampedMenuPosition } from '../useClampedMenuPosition'
 import { useCloseAnimation } from '../useCloseAnimation'
 import { BotAvatar } from './BotAvatar'
@@ -40,16 +40,6 @@ const EMPTY_SETS: never[] = []
 const NOOP_ASYNC = async () => {}
 const TOPIC_PREVIEW_LIMIT = 5
 const BOTS_COLLAPSED_STORAGE_KEY = 'kivio-chat-sidebar-bots-collapsed'
-
-function partitionPinnedFirst(conversations: ConversationListItem[]): ConversationListItem[] {
-  const pinned: ConversationListItem[] = []
-  const rest: ConversationListItem[] = []
-  for (const item of conversations) {
-    if (item.pinned) pinned.push(item)
-    else rest.push(item)
-  }
-  return pinned.length === 0 ? conversations : [...pinned, ...rest]
-}
 
 function getRememberedBotsCollapsed(): boolean {
   try {
@@ -326,13 +316,13 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     const map = new Map<string, ConversationListItem[]>()
     for (const bot of bots) {
       const raw = conversations.filter((conv) => {
-        const bId = conv.bot_id ?? conv.botId ?? null
+        const bId = conversationBotId(conv)
         return bId === bot.id && conv.id !== bot.homeConversationId
       })
       const pinScope = `bot:${bot.id}`
       map.set(
         bot.id,
-        partitionPinnedFirst(applyConversationPins(raw, conversationPins[pinScope] ?? [])),
+        orderSidebarConversations(raw, conversationPins[pinScope]),
       )
     }
     return map
@@ -342,7 +332,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   useEffect(() => {
     if (!currentConversationId) return
     const activeConv = conversations.find((c) => c.id === currentConversationId)
-    const activeBotId = activeConv?.bot_id ?? activeConv?.botId ?? null
+    const activeBotId = conversationBotId(activeConv)
     if (!activeBotId) return
     const owner = bots.find((b) => b.id === activeBotId)
     if (owner && owner.homeConversationId !== currentConversationId) {
@@ -427,7 +417,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
       try {
         const activeConv = conversations.find((c) => c.id === currentConversationId)
         const activeBelongsToBot =
-          (activeConv?.bot_id ?? activeConv?.botId) === bot.id
+          conversationBotId(activeConv) === bot.id
           || currentConversationId === bot.homeConversationId
         await api.botsDelete(bot.id, false)
         if (activeBelongsToBot && currentConversationId) {
