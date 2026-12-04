@@ -2,11 +2,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { parse as parseCss } from 'postcss'
 import ts from 'typescript'
 
 const DEFAULT_CONFIG = JSON.parse(fs.readFileSync(
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'architecture-boundaries.json'), 'utf8',
 ))
+const TYPESCRIPT_SOURCE = /\.[cm]?tsx?$/
+const STYLESHEET_SOURCE = /\.css$/i
+const TEST_SOURCE = /\.(test|spec)\.[^.]+$/
+const SCROLLBAR_PROPERTY = /^scrollbar-(?:width|color)$/i
 
 function matchesPath(pattern, file) {
   return pattern.endsWith('/**')
@@ -18,8 +23,8 @@ function walk(directory) {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(directory, entry.name)
     if (entry.isDirectory()) return walk(full)
-    if (!/\.[cm]?tsx?$/.test(entry.name) || /\.(test|spec)\.[cm]?tsx?$/.test(entry.name)) return []
-    return [full]
+    if (TEST_SOURCE.test(entry.name)) return []
+    return TYPESCRIPT_SOURCE.test(entry.name) || STYLESHEET_SOURCE.test(entry.name) ? [full] : []
   })
 }
 
@@ -88,7 +93,8 @@ function scanDependencies(root) {
   const roots = ['src', 'extensions'].map(dir => path.join(root, dir)).filter(dir => fs.existsSync(dir))
   const options = compilerOptions(root)
   const edges = new Map()
-  const sources = roots.flatMap(walk)
+  const sourceFiles = roots.flatMap(walk)
+  const sources = sourceFiles.filter(file => TYPESCRIPT_SOURCE.test(file))
   const files = new Set(sources.map(file => relativeFile(root, file)))
   for (const source of sources) {
     for (const { specifier, type, line } of moduleSpecifiers(source)) {
@@ -112,7 +118,21 @@ function scanDependencies(root) {
   return {
     files: [...files].sort(),
     edges: [...edges.values()].sort((a, b) => `${a.source}:${a.target}:${a.type}`.localeCompare(`${b.source}:${b.target}:${b.type}`)),
+    stylesheets: sourceFiles.filter(file => STYLESHEET_SOURCE.test(file)),
   }
+}
+
+function scrollbarViolations(root, stylesheets) {
+  const violations = []
+  for (const file of stylesheets) {
+    const source = relativeFile(root, file)
+    const css = parseCss(fs.readFileSync(file, 'utf8'), { from: file })
+    css.walkDecls(SCROLLBAR_PROPERTY, declaration => {
+      const { line, column } = declaration.source.start
+      violations.push({ kind: 'scrollbar_property', source, line, column, property: declaration.prop.toLowerCase() })
+    })
+  }
+  return violations
 }
 
 function isPublicInterfaceEdge(edge) {
@@ -245,13 +265,16 @@ function moduleCycles(owners, edges) {
 function violationKey(violation) {
   if (violation.kind === 'eager_import_cycle') return `eager_import_cycle:${violation.files.join(',')}`
   if (violation.kind === 'module_cycle') return `module_cycle:${violation.modules.join(',')}`
+  if (violation.kind === 'scrollbar_property') {
+    return `scrollbar_property:${violation.source}:${violation.line}:${violation.column}:${violation.property}`
+  }
   return `${violation.kind ?? 'deep_feature_import'}:${violation.source} -> ${violation.target}`
 }
 
 export function newViolations(root, config) {
   const policy = { ...DEFAULT_CONFIG, ...config }
   const baseline = new Set((policy.existingViolations ?? []).map(violationKey))
-  const { files, edges: detailedEdges } = scanDependencies(root)
+  const { files, edges: detailedEdges, stylesheets } = scanDependencies(root)
   const owners = new Map(files.map(file => [file, moduleInfo(file, policy)]))
   const pairs = new Map()
   for (const { source, target } of detailedEdges) {
@@ -270,13 +293,20 @@ export function newViolations(root, config) {
     && owners.get(edge.source) && owners.get(edge.source).name === owners.get(edge.target)?.name)
   const eagerCycles = fileCycleComponents(internalImports)
     .map(files => ({ kind: 'eager_import_cycle', files }))
-  return [...unknown, ...direct, ...eagerCycles, ...crossFeatureCycles(owners, edges), ...moduleCycles(owners, detailedEdges)]
+  return [
+    ...unknown, ...direct, ...eagerCycles,
+    ...crossFeatureCycles(owners, edges), ...moduleCycles(owners, detailedEdges),
+    ...scrollbarViolations(root, stylesheets),
+  ]
     .filter((violation) => !baseline.has(violationKey(violation)))
     .sort((a, b) => violationKey(a).localeCompare(violationKey(b)))
 }
 
 export function formatViolation(violation) {
   if (violation.kind === 'eager_import_cycle') return `[eager_import_cycle] mutually dependent files: ${violation.files.join(', ')}`
+  if (violation.kind === 'scrollbar_property') {
+    return `[scrollbar_property] ${violation.source}:${violation.line}:${violation.column} declares ${violation.property}. Use the shared custom-scrollbar styles.`
+  }
   if (violation.kind === 'module_cycle') {
     return [
       `[module_cycle] ${violation.cycle.join(' -> ')} (SCC: ${violation.modules.join(', ')})`,

@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, test } from 'node:test'
 import {
+  formatViolation,
   newViolations,
 } from './check-architecture.mjs'
 
@@ -284,4 +285,31 @@ test('detects eager cycles inside one owner while allowing type-only and lazy re
     kind: 'eager_import_cycle',
     files: ['src/chat/a.ts', 'src/chat/b.ts'],
   }])
+})
+
+test('reports native scrollbar declarations in production stylesheets only', () => {
+  const root = fixture({
+    'src/chat/panel.css': [
+      '/* Example: .panel { scrollbar-width: none; } */',
+      '.panel {',
+      '  --scrollbar-width: none;',
+      '  content: "scrollbar-color: red blue";',
+      '  scrollbar-width: thin;',
+      '}',
+      '@supports (scrollbar-width: thin) { .panel { overflow: auto; } }',
+    ].join('\n'),
+    'extensions/study/word/pane.css': [
+      '@media (prefers-color-scheme: dark) {',
+      '  .pane { SCROLLBAR-COLOR: red blue; }',
+      '}',
+    ].join('\n'),
+    'docs/examples/scrollbar.css': '.example { scrollbar-width: none; }',
+    'scripts/fixtures/scrollbar.css': '.fixture { scrollbar-color: red blue; }',
+    'src/chat/panel.test.css': '.test { scrollbar-width: none; }',
+  })
+
+  assert.deepEqual(newViolations(root).map(formatViolation), [
+    '[scrollbar_property] extensions/study/word/pane.css:2:11 declares scrollbar-color. Use the shared custom-scrollbar styles.',
+    '[scrollbar_property] src/chat/panel.css:5:3 declares scrollbar-width. Use the shared custom-scrollbar styles.',
+  ])
 })
