@@ -13,6 +13,24 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+/// Persistent copy of a capture referenced by Lens history.
+pub(crate) fn history_image_path<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    image_id: &str,
+) -> Result<PathBuf, String> {
+    use tauri::Manager;
+
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("app_data_dir unavailable: {e}"))?;
+    let dir = base.join("lens-history");
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create lens-history dir: {e}"))?;
+    }
+    Ok(dir.join(format!("{image_id}.png")))
+}
+
 const LENS_OPEN_GRACE: Duration = Duration::from_secs(2);
 
 /// Lens-owned runtime state.
@@ -75,6 +93,27 @@ impl LensRuntimeState {
             .images
             .get(image_id)
             .cloned()
+    }
+
+    /// Read the active image when it exists, otherwise resolve a saved screenshot.
+    pub(crate) fn resolve_image_path<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        image_id: &str,
+    ) -> Result<PathBuf, String> {
+        if let Some(path) = self.image_path(image_id) {
+            if !path.starts_with(std::env::temp_dir()) {
+                return Err("Invalid image path".to_string());
+            }
+            if path.exists() {
+                return Ok(path);
+            }
+        }
+        let history = history_image_path(app, image_id)?;
+        if history.exists() {
+            return Ok(history);
+        }
+        Err("Image not found".to_string())
     }
 
     pub(crate) fn current_image_id(&self) -> Option<String> {
@@ -586,6 +625,39 @@ mod runtime_state_tests {
         assert!(state.is_stream_current(generation));
         state.cancel_stream();
         assert!(!state.is_stream_current(generation));
+    }
+
+    #[test]
+    fn resolves_live_captures_and_falls_back_to_saved_history() {
+        use tauri::utils::config::AppDirectoriesOverride;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().app.app_directories_override = Some(AppDirectoriesOverride::Root(
+            dir.path().join("isolated-app"),
+        ));
+        let app = tauri::test::mock_builder().build(context).unwrap();
+        let handle = app.handle();
+        let state = LensRuntimeState::default();
+        let live = dir.path().join("live.png");
+        std::fs::write(&live, b"live capture").unwrap();
+        state.register_image("capture".into(), live.clone());
+        let saved = history_image_path(handle, "capture").unwrap();
+        std::fs::write(&saved, b"saved capture").unwrap();
+
+        assert_eq!(state.resolve_image_path(handle, "capture").unwrap(), live);
+        std::fs::remove_file(&live).unwrap();
+        assert_eq!(state.resolve_image_path(handle, "capture").unwrap(), saved);
+        assert_eq!(
+            LensRuntimeState::default()
+                .resolve_image_path(handle, "capture")
+                .unwrap(),
+            saved
+        );
+        assert_eq!(
+            state.resolve_image_path(handle, "missing").unwrap_err(),
+            "Image not found"
+        );
     }
 
     #[test]

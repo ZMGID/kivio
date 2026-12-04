@@ -27,7 +27,6 @@ use crate::chat::model::{
     StreamSink,
 };
 use crate::chat::provider_runtime::ProviderRuntimeState;
-use crate::lens_commands::resolve_explain_image_path;
 use crate::prompts::COMBINED_TRANSLATE_SEPARATOR;
 use crate::settings::{
     self, default_lens_system_prompt, no_think_instruction, ExplainMessage, Settings,
@@ -989,7 +988,7 @@ pub async fn call_vision_api(
     };
     let mut api_messages: Vec<ModelMessage> = Vec::new();
     if has_image {
-        let image_path = resolve_explain_image_path(app, state, image_id)?;
+        let image_path = state.lens().resolve_image_path(app, image_id)?;
         if let Some(first) = messages.first() {
             api_messages.push(ocr_image_message(&image_path, &first.content)?);
             for message in messages.iter().skip(1) {

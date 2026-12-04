@@ -168,7 +168,7 @@ fn application_utilities_do_not_reintroduce_feature_cycles() {
             !edge["test_only"].as_bool().unwrap()
                 && matches!(
                     (edge["from"].as_str().unwrap(), edge["to"].as_str().unwrap()),
-                    ("atomic_file", "chat") | ("proc", "chat" | "dock")
+                    ("atomic_file", "chat") | ("proc", "chat" | "dock") | ("api", "lens_commands")
                 )
         })
         .map(edge_evidence)
