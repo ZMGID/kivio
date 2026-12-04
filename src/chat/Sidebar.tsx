@@ -62,13 +62,6 @@ const modLabel = isMac ? '⌘' : 'Ctrl'
 
 export type ExtensionsNavItem = import('./chatRoutes').ChatExtensionsNavItem
 
-/**
- * 点击会话时要同步切换的侧栏导航上下文。
- *
- * 必须和会话选择合并成一次动作：若先调用 onSelectProject/onSelectSet，它们会先把路由
- * 写成空会话 #chat，hashchange 随后会取消正在加载的目标会话，最终停在新对话页。
- */
-
 const extensionSubItems: Array<{
   id: ExtensionsNavItem
   label: (t: I18n) => string
@@ -114,8 +107,6 @@ function conversationBelongsToProject(
   const projectId = conversationProjectId(conversation)
   return projectId ? projectId === project.id : conversation.folder === project.name
 }
-
-/** 置顶会话排前，同组内保持原有相对顺序（时间序 / 拖拽钉子）。 */
 
 function conversationMatchesSearch(conversation: ConversationListItem, query: string): boolean {
   if (!query) return true
