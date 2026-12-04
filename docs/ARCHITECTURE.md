@@ -29,6 +29,8 @@ AppState (composition root)
 
 Run `node scripts/check-architecture.mjs --graph` to export the resolved frontend graph as JSON. It lists each file with its declared owner and each import with its source line, specifier and kind. Isolated production TypeScript files and imported local JSON resources are included. Vite glob discovery (the extension catalog and bundled experts), IPC calls, CSS and native dependencies are outside this graph. See the [governance inventory](research/architecture-governance.md) for their entry points.
 
+The [native module graph](../scripts/native-module-graph/README.md) reports explicit Rust source dependencies, their locations and strongly connected components. The governance inventory compares those dependencies with the baseline and identifies the Chat, Bot and external CLI ownership decisions that need cross-domain review.
+
 ## Frontend owners
 
 - `src/chat/routeContract.json` is the shared Chat route vocabulary and conformance corpus. `routeCodec.ts` consumes it at runtime; Rust embeds the same declaration for persisted-window restoration. `browserRoute.ts` reads the DOM, `persistence.ts` owns ordered/retryable storage migration, and `conversationTransitionStore.ts` owns the navigation generation that gates asynchronous UI commits without cancelling background execution.
