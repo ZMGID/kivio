@@ -477,6 +477,7 @@ pub(super) async fn create_thread(
             thinking_level,
             cwd: None,
             worktree: None,
+            bot_id: None,
         }),
     )
     .await?;

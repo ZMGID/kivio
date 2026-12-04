@@ -358,14 +358,31 @@ async fn run_external_cli_reply_owned(
             .transpose()?
     };
 
-    let memory_body = if is_slash || !settings.chat_memory.enabled {
+    let raw_l1_body = if is_slash || !settings.chat_memory.enabled {
         String::new()
     } else {
         l1_prompt_block(app).unwrap_or(None).unwrap_or_default()
     };
+    let prepared_bot_prompts = if is_slash {
+        None
+    } else {
+        crate::bots::prepare_bot_turn_prompts(
+            app,
+            conversation,
+            Some(latest_user_message),
+            (!raw_l1_body.is_empty()).then_some(raw_l1_body.as_str()),
+        )
+    };
+    let memory_body = if prepared_bot_prompts.is_some() {
+        String::new()
+    } else {
+        raw_l1_body
+    };
 
     let set_system_prompt = if is_slash {
         None
+    } else if let Some(bot_p) = prepared_bot_prompts.as_ref() {
+        Some(bot_p.standing_instructions.clone())
     } else {
         live_set_system_prompt(app, conversation)
     };
@@ -404,6 +421,10 @@ async fn run_external_cli_reply_owned(
         if schedule_mcp {
             daemon_instructions.push_str("\n\n");
             daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
+        }
+        if conversation.bot_id.is_some() {
+            daemon_instructions.push_str("\n\n");
+            daemon_instructions.push_str(crate::bots::tools::CLI_BOT_TOOLS_HINT);
         }
     }
 
@@ -514,6 +535,16 @@ async fn run_external_cli_reply_owned(
             || agent_id == "grok"
             || (agent_id == "antigravity" && !resume_ctx.is_resuming));
     let omit_daemon_from_prompt = system_prompt_file.is_some() || native_protocol_instructions;
+    let effective_user_message_cow: std::borrow::Cow<'_, str> = match prepared_bot_prompts
+        .as_ref()
+        .and_then(|p| p.dynamic_turn_context.as_deref())
+    {
+        Some(dyn_ctx) if !is_slash => std::borrow::Cow::Owned(format!(
+            "<kivio_bot_live_work>\n{dyn_ctx}\n</kivio_bot_live_work>\n\n{}",
+            latest_user_message.trim()
+        )),
+        _ => std::borrow::Cow::Borrowed(latest_user_message),
+    };
     let composed = if is_slash {
         compose_external_prompt_passthrough(latest_user_message)
     } else {
@@ -530,7 +561,7 @@ async fn run_external_cli_reply_owned(
             skill_dir.as_deref(),
             skill_folder.as_deref(),
             resume_ctx.skip_instructions,
-            latest_user_message,
+            effective_user_message_cow.as_ref(),
         )
     };
     let mut return_prompt = match (&returning, &history_transition) {

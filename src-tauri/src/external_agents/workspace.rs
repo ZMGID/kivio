@@ -159,6 +159,18 @@ fn project_cli_root_for_conversation(
                 .map(Some)
                 .ok_or_else(|| format!("worktree 目录不存在：{}", worktree.path));
         }
+        if let Some(bot_id) = conversation
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if let Ok(home) = crate::bots::resolve_bot_home(app, bot_id) {
+                if let Some(dir) = cli_dir_if_exists(home) {
+                    return Ok(Some(dir));
+                }
+            }
+        }
         if let Some(project) = resolve_conversation_project(app, conversation)? {
             return project_cli_root(project).map(Some);
         }

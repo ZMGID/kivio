@@ -1469,6 +1469,7 @@ async fn publish_import(
         folder: None,
         project_id: Some(project_id.to_string()),
         set_id: None,
+        bot_id: None,
         context_state: ConversationContextState::default(),
         agent_todo_state: Default::default(),
         agent_plan_state: AgentPlanState::default(),

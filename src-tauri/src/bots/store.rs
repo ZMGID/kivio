@@ -1,0 +1,1376 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use parking_lot::{Mutex, RwLock};
+use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+use uuid::Uuid;
+
+use super::templates::find_template;
+use super::types::{
+    Bot, BotAvatar, BotConnectorSlot, BotCreateInput, BotHomeDocument, BotRuntimeSelection,
+    BotSummary, BotTemplate, BotTidyUpConfig, BotUpdateInput, BotsSnapshot,
+};
+
+const DEFAULT_MEMORY_MD: &str =
+    "# Memory\n\n一行一条事实（带 YYYY-MM-DD 日期），最新在前；长篇专题笔记放入 memory/<topic>.md。\n";
+
+#[derive(Clone)]
+struct CachedHomeFile {
+    mtime_ns: u128,
+    len: u64,
+    signature: String,
+    content: String,
+    summary: Option<String>,
+}
+
+#[derive(Default)]
+struct BotHotCache {
+    bots_in_order: Vec<Bot>,
+    by_id: HashMap<String, usize>,
+    files: HashMap<(String, &'static str), CachedHomeFile>,
+}
+
+impl BotHotCache {
+    fn rebuild_from(&mut self, bots: Vec<Bot>) {
+        let valid_ids: HashSet<&str> = bots.iter().map(|b| b.id.as_str()).collect();
+        self.files
+            .retain(|(id, _), _| valid_ids.contains(id.as_str()));
+        self.by_id = bots
+            .iter()
+            .enumerate()
+            .map(|(idx, bot)| (bot.id.clone(), idx))
+            .collect();
+        self.bots_in_order = bots;
+    }
+
+    fn get(&self, bot_id: &str) -> Option<Bot> {
+        self.by_id
+            .get(bot_id)
+            .and_then(|&idx| self.bots_in_order.get(idx))
+            .cloned()
+    }
+}
+
+pub struct BotStore {
+    root: PathBuf,
+    db: Mutex<Connection>,
+    cache: RwLock<BotHotCache>,
+}
+
+impl BotStore {
+    pub fn open(root: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&root).map_err(|e| format!("create bots root dir: {e}"))?;
+        let db_path = root.join("bots.sqlite");
+        let conn =
+            Connection::open(&db_path).map_err(|e| format!("open bots.sqlite failed: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )
+        .map_err(|e| format!("configure bots.sqlite pragmas: {e}"))?;
+        init_schema(&conn)?;
+
+        let bots = load_all_bots_from_conn(&conn)?;
+        let mut hot = BotHotCache::default();
+        hot.rebuild_from(bots);
+
+        let store = Self {
+            root,
+            db: Mutex::new(conn),
+            cache: RwLock::new(hot),
+        };
+        // Ensure managed files exist for every registered bot without blocking on errors.
+        for bot in store.list_bots() {
+            let home = store.bot_home_dir(&bot);
+            if home.exists() {
+                let _ = sync_managed_home_files(&home, &bot);
+            }
+        }
+        Ok(store)
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn with_conn<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut guard = self.db.lock();
+        f(&mut guard)
+    }
+
+    pub fn bot_home_dir(&self, bot: &Bot) -> PathBuf {
+        self.root.join(&bot.slug)
+    }
+
+    pub fn bot_home_dir_by_id(&self, bot_id: &str) -> Result<PathBuf, String> {
+        let bot = self.get_bot(bot_id)?;
+        Ok(self.bot_home_dir(&bot))
+    }
+
+    /// O(1) lock-light lookup used on every conversation turn / working-directory check.
+    pub fn get_bot(&self, bot_id: &str) -> Result<Bot, String> {
+        let trimmed = bot_id.trim();
+        if trimmed.is_empty() {
+            return Err("Bot ID 不能为空".to_string());
+        }
+        self.cache
+            .read()
+            .get(trimmed)
+            .ok_or_else(|| format!("Bot 不存在: {trimmed}"))
+    }
+
+    pub fn find_bot_by_name_or_id(&self, target: &str) -> Option<Bot> {
+        let needle = target.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let cache = self.cache.read();
+        if let Some(bot) = cache.get(needle) {
+            return Some(bot);
+        }
+        cache
+            .bots_in_order
+            .iter()
+            .find(|bot| {
+                bot.name.eq_ignore_ascii_case(needle) || bot.slug.eq_ignore_ascii_case(needle)
+            })
+            .cloned()
+    }
+
+    pub fn list_bots(&self) -> Vec<Bot> {
+        self.cache.read().bots_in_order.clone()
+    }
+
+    /// Batch snapshot for Sidebar & RightDock: single grouped SQL query + mtime-cached SOUL summaries.
+    pub fn snapshot(&self) -> Result<BotsSnapshot, String> {
+        let bots = self.list_bots();
+        if bots.is_empty() {
+            return Ok(BotsSnapshot { bots: Vec::new() });
+        }
+
+        let item_stats = self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT owner_bot_id,
+                            SUM(CASE WHEN status = 'needs_you' THEN 1 ELSE 0 END) AS needs_you_cnt,
+                            SUM(CASE WHEN status = 'working' THEN 1 ELSE 0 END) AS working_cnt,
+                            SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END) AS waiting_cnt,
+                            COALESCE(MAX(last_event_id), 0) AS max_event_id
+                     FROM bot_items
+                     GROUP BY owner_bot_id",
+                )
+                .map_err(|e| format!("prepare bot item summary query: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?.max(0) as usize,
+                        row.get::<_, i64>(2)?.max(0) as usize,
+                        row.get::<_, i64>(3)?.max(0) as usize,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(|e| format!("query bot item summary: {e}"))?;
+            let mut map = HashMap::new();
+            for row in rows {
+                let (owner_id, needs_you, working, waiting, max_ev) =
+                    row.map_err(|e| format!("read bot item summary row: {e}"))?;
+                map.insert(owner_id, (needs_you, working, waiting, max_ev));
+            }
+            Ok(map)
+        })?;
+
+        let mut summaries = Vec::with_capacity(bots.len());
+        for bot in bots {
+            let home_path = self.bot_home_dir(&bot);
+            let soul_summary = self.read_soul_summary_cached(&bot);
+            let (needs_you_count, working_count, waiting_count, max_event_id) =
+                item_stats.get(&bot.id).copied().unwrap_or((0, 0, 0, 0));
+            let unseen_item_activity = max_event_id > bot.items_seen_event_id;
+            summaries.push(BotSummary {
+                home_path: home_path.to_string_lossy().into_owned(),
+                soul_summary,
+                needs_you_count,
+                working_count,
+                waiting_count,
+                unseen_item_activity,
+                bot,
+            });
+        }
+        Ok(BotsSnapshot { bots: summaries })
+    }
+
+    pub fn create_bot(&self, input: BotCreateInput) -> Result<(Bot, Option<BotTemplate>), String> {
+        let name = normalize_bot_name(&input.name)?;
+        let template = input.template_id.as_deref().and_then(find_template);
+        if let Some(requested_id) = input
+            .template_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if template.is_none() {
+                return Err(format!("未知的 Bot 模板: {requested_id}"));
+            }
+        }
+
+        let now = now_secs();
+        let bot_id = format!("bot_{}", Uuid::new_v4());
+        let avatar = input.avatar.unwrap_or_else(|| {
+            template
+                .as_ref()
+                .map(|tpl| BotAvatar::Mascot {
+                    id: tpl.mascot.clone(),
+                })
+                .unwrap_or_default()
+        });
+        let color = input
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| template.as_ref().map(|tpl| tpl.color.clone()))
+            .unwrap_or_else(|| "#bae6fd".to_string());
+        let runtime = input.runtime.unwrap_or_default();
+        let inherit_global_l1 = input.inherit_global_l1.unwrap_or(true);
+
+        // Step 1: Reserve unique name, slug, and top sort_order inside DB lock.
+        let bot = self.with_conn(|conn| {
+            let existing = load_all_bots_from_conn(conn)?;
+            ensure_unique_bot_name(&existing, &name, None)?;
+            let slug = allocate_unique_slug(&self.root, &existing, &name, template.as_ref());
+            // ADR-0004: newly created bots go to the very top of the manual order.
+            let min_order = existing.iter().map(|b| b.sort_order).min().unwrap_or(1);
+            let bot = Bot {
+                id: bot_id.clone(),
+                slug,
+                name: name.clone(),
+                avatar,
+                color,
+                home_conversation_id: None,
+                runtime,
+                inherit_global_l1,
+                paused: false,
+                first_run: true,
+                template_id: template.as_ref().map(|t| t.id.clone()),
+                tidy_up: BotTidyUpConfig::default(),
+                items_stale_days: 5,
+                items_seen_event_id: 0,
+                connector: None,
+                sort_order: min_order - 1,
+                created_at: now,
+                updated_at: now,
+            };
+            Ok(bot)
+        })?;
+
+        // Step 2: Initialize isolated home directory & initial files atomically before committing DB row.
+        let home_dir = self.bot_home_dir(&bot);
+        initialize_bot_home_directory(
+            &home_dir,
+            &bot,
+            input.purpose.as_deref(),
+            template.as_ref(),
+            input.selected_skills.as_deref(),
+        )?;
+
+        // Step 3: Commit row to SQLite and refresh hot cache; roll back newly created folder if DB insert fails.
+        let insert_res = self.with_conn(|conn| {
+            insert_bot_row(conn, &bot)?;
+            let all = load_all_bots_from_conn(conn)?;
+            self.cache.write().rebuild_from(all);
+            Ok(())
+        });
+        if let Err(err) = insert_res {
+            let _ = fs::remove_dir_all(&home_dir);
+            return Err(err);
+        }
+
+        Ok((bot, template))
+    }
+
+    pub fn set_home_conversation_id(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+    ) -> Result<Bot, String> {
+        let now = now_secs();
+        self.with_conn(|conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE bots SET home_conversation_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![conversation_id, now, bot_id],
+                )
+                .map_err(|e| format!("update home_conversation_id: {e}"))?;
+            if affected == 0 {
+                return Err(format!("Bot 不存在: {bot_id}"));
+            }
+            let all = load_all_bots_from_conn(conn)?;
+            self.cache.write().rebuild_from(all);
+            Ok(())
+        })?;
+        self.get_bot(bot_id)
+    }
+
+    pub fn end_first_run(&self, bot_id: &str) -> Result<bool, String> {
+        let now = now_secs();
+        self.with_conn(|conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE bots SET first_run = 0, updated_at = ?1 WHERE id = ?2 AND first_run != 0",
+                    params![now, bot_id],
+                )
+                .map_err(|e| format!("end_first_run failed: {e}"))?;
+            if affected > 0 {
+                let all = load_all_bots_from_conn(conn)?;
+                self.cache.write().rebuild_from(all);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    pub fn mark_items_seen(&self, bot_id: &str, seen_event_id: Option<i64>) -> Result<(), String> {
+        self.with_conn(|conn| {
+            let target_seen = match seen_event_id {
+                Some(id) => id,
+                None => conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(last_event_id), 0) FROM bot_items WHERE owner_bot_id = ?1",
+                        params![bot_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0),
+            };
+            conn.execute(
+                "UPDATE bots SET items_seen_event_id = MAX(items_seen_event_id, ?1) WHERE id = ?2",
+                params![target_seen, bot_id],
+            )
+            .map_err(|e| format!("mark_items_seen failed: {e}"))?;
+            let all = load_all_bots_from_conn(conn)?;
+            self.cache.write().rebuild_from(all);
+            Ok(())
+        })
+    }
+
+    pub fn update_bot(&self, bot_id: &str, patch: BotUpdateInput) -> Result<Bot, String> {
+        let updated = self.with_conn(|conn| {
+            let all = load_all_bots_from_conn(conn)?;
+            let mut bot = all
+                .iter()
+                .find(|b| b.id == bot_id)
+                .cloned()
+                .ok_or_else(|| format!("Bot 不存在: {bot_id}"))?;
+
+            if let Some(raw_name) = patch.name.as_deref() {
+                let next_name = normalize_bot_name(raw_name)?;
+                ensure_unique_bot_name(&all, &next_name, Some(bot_id))?;
+                bot.name = next_name;
+            }
+            if let Some(avatar) = patch.avatar {
+                bot.avatar = avatar;
+            }
+            if let Some(color) = patch
+                .color
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                bot.color = color.to_string();
+            }
+            if let Some(runtime) = patch.runtime {
+                bot.runtime = runtime;
+            }
+            if let Some(inherit_l1) = patch.inherit_global_l1 {
+                bot.inherit_global_l1 = inherit_l1;
+            }
+            if let Some(paused) = patch.paused {
+                bot.paused = paused;
+            }
+            if let Some(tidy_up) = patch.tidy_up {
+                bot.tidy_up = tidy_up;
+            }
+            if let Some(stale_days) = patch.items_stale_days {
+                bot.items_stale_days = stale_days.min(90);
+            }
+            if let Some(connector_opt) = patch.connector {
+                bot.connector = connector_opt;
+            }
+            bot.updated_at = now_secs();
+
+            update_bot_row(conn, &bot)?;
+            let refreshed = load_all_bots_from_conn(conn)?;
+            self.cache.write().rebuild_from(refreshed);
+            Ok(bot)
+        })?;
+
+        let home_dir = self.bot_home_dir(&updated);
+        if home_dir.exists() {
+            sync_managed_home_files(&home_dir, &updated)?;
+        }
+        Ok(updated)
+    }
+
+    /// ADR-0004 manual ordering: unmentioned newly created bots stay at the front in their
+    /// relative order; recognized `ordered_ids` follow in exact caller order; unknown IDs ignored.
+    pub fn reorder_bots(&self, ordered_ids: &[String]) -> Result<Vec<Bot>, String> {
+        self.with_conn(|conn| {
+            let current = load_all_bots_from_conn(conn)?;
+            if current.is_empty() {
+                return Ok(Vec::new());
+            }
+            let by_id: HashMap<&str, &Bot> = current.iter().map(|b| (b.id.as_str(), b)).collect();
+            let mut mentioned = HashSet::new();
+            let mut explicit = Vec::with_capacity(ordered_ids.len());
+            for id in ordered_ids {
+                let trimmed = id.trim();
+                if by_id.contains_key(trimmed) && mentioned.insert(trimmed.to_string()) {
+                    explicit.push(trimmed.to_string());
+                }
+            }
+            let mut final_ids: Vec<String> = current
+                .iter()
+                .filter(|b| !mentioned.contains(&b.id))
+                .map(|b| b.id.clone())
+                .collect();
+            final_ids.extend(explicit);
+
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("begin reorder_bots tx: {e}"))?;
+            {
+                let mut stmt = tx
+                    .prepare_cached("UPDATE bots SET sort_order = ?1 WHERE id = ?2")
+                    .map_err(|e| format!("prepare reorder_bots: {e}"))?;
+                for (idx, id) in final_ids.iter().enumerate() {
+                    stmt.execute(params![idx as i64, id])
+                        .map_err(|e| format!("execute reorder_bots: {e}"))?;
+                }
+            }
+            tx.commit()
+                .map_err(|e| format!("commit reorder_bots: {e}"))?;
+
+            let refreshed = load_all_bots_from_conn(conn)?;
+            self.cache.write().rebuild_from(refreshed.clone());
+            Ok(refreshed)
+        })
+    }
+
+    pub fn delete_bot(&self, bot_id: &str, delete_home_folder: bool) -> Result<Bot, String> {
+        let bot = self.get_bot(bot_id)?;
+        let home_dir = self.bot_home_dir(&bot);
+        if delete_home_folder && home_dir.exists() {
+            verify_home_ownership(&home_dir, &bot.id)?;
+        }
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])
+                .map_err(|e| format!("delete bot row: {e}"))?;
+            let refreshed = load_all_bots_from_conn(conn)?;
+            self.cache.write().rebuild_from(refreshed);
+            Ok(())
+        })?;
+        if delete_home_folder && home_dir.exists() {
+            fs::remove_dir_all(&home_dir).map_err(|e| format!("删除 Bot 家目录失败: {e}"))?;
+        }
+        Ok(bot)
+    }
+
+    // ===== Fast mtime-cached Home Document Reads & CAS Writes =====
+
+    pub fn read_soul_document(&self, bot_id: &str) -> Result<BotHomeDocument, String> {
+        let bot = self.get_bot(bot_id)?;
+        self.read_home_doc_cached(&bot, "SOUL.md", || default_blank_soul(&bot.name))
+    }
+
+    pub fn read_memory_document(&self, bot_id: &str) -> Result<BotHomeDocument, String> {
+        let bot = self.get_bot(bot_id)?;
+        self.read_home_doc_cached(&bot, "MEMORY.md", || DEFAULT_MEMORY_MD.to_string())
+    }
+
+    pub fn read_soul_summary_cached(&self, bot: &Bot) -> Option<String> {
+        self.read_cached_entry(bot, "SOUL.md", || default_blank_soul(&bot.name))
+            .ok()
+            .and_then(|entry| entry.summary)
+    }
+
+    fn read_home_doc_cached(
+        &self,
+        bot: &Bot,
+        file_name: &'static str,
+        fallback: impl FnOnce() -> String,
+    ) -> Result<BotHomeDocument, String> {
+        let entry = self.read_cached_entry(bot, file_name, fallback)?;
+        let line_count = count_effective_lines(&entry.content);
+        Ok(BotHomeDocument {
+            content: entry.content,
+            signature: entry.signature,
+            line_count,
+        })
+    }
+
+    fn read_cached_entry(
+        &self,
+        bot: &Bot,
+        file_name: &'static str,
+        fallback: impl FnOnce() -> String,
+    ) -> Result<CachedHomeFile, String> {
+        let home = self.bot_home_dir(bot);
+        verify_home_ownership(&home, &bot.id)?;
+        let path = home.join(file_name);
+        let meta = fs::metadata(&path).ok();
+        let (mtime_ns, len) = meta
+            .as_ref()
+            .map(|m| {
+                let ns = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                (ns, m.len())
+            })
+            .unwrap_or((0, 0));
+
+        let key = (bot.id.clone(), file_name);
+        if meta.is_some() {
+            if let Some(hit) = self.cache.read().files.get(&key) {
+                if hit.mtime_ns == mtime_ns && hit.len == len {
+                    return Ok(hit.clone());
+                }
+            }
+        }
+
+        let content = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => fallback(),
+            Err(err) => return Err(format!("读取 {file_name} 失败: {err}")),
+        };
+        let signature = compute_text_signature(&content);
+        let summary = if file_name == "SOUL.md" {
+            extract_soul_summary(&content, &bot.name)
+        } else {
+            None
+        };
+        let cached = CachedHomeFile {
+            mtime_ns,
+            len,
+            signature,
+            content,
+            summary,
+        };
+        if meta.is_some() {
+            self.cache.write().files.insert(key, cached.clone());
+        }
+        Ok(cached)
+    }
+
+    pub fn invalidate_file_cache(&self, bot_id: &str, file_name: &'static str) {
+        self.cache
+            .write()
+            .files
+            .remove(&(bot_id.to_string(), file_name));
+    }
+
+    /// CAS write for `SOUL.md` or `MEMORY.md` with disk conflict detection.
+    pub fn write_home_doc_cas(
+        &self,
+        bot_id: &str,
+        file_name: &'static str,
+        next_content: &str,
+        expected_signature: Option<&str>,
+    ) -> Result<BotHomeDocument, String> {
+        if file_name != "SOUL.md" && file_name != "MEMORY.md" {
+            return Err(format!("不允许直接写入受管文件: {file_name}"));
+        }
+        let bot = self.get_bot(bot_id)?;
+        let home = self.bot_home_dir(&bot);
+        verify_home_ownership(&home, &bot.id)?;
+        fs::create_dir_all(&home).map_err(|e| format!("create home dir: {e}"))?;
+        let path = home.join(file_name);
+
+        if let Some(expected) = expected_signature.map(str::trim).filter(|s| !s.is_empty()) {
+            let current = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if file_name == "SOUL.md" {
+                        default_blank_soul(&bot.name)
+                    } else {
+                        DEFAULT_MEMORY_MD.to_string()
+                    }
+                }
+                Err(err) => return Err(format!("读取磁盘当前 {file_name} 失败: {err}")),
+            };
+            let actual_sig = compute_text_signature(&current);
+            if actual_sig != expected {
+                return Err(format!(
+                    "disk_conflict: {file_name} 已被后台或外部修改，请刷新后再保存"
+                ));
+            }
+        }
+
+        let normalized = ensure_trailing_newline(next_content);
+        atomic_write_text(&path, &normalized)?;
+        self.invalidate_file_cache(bot_id, file_name);
+        if file_name == "SOUL.md" {
+            self.read_soul_document(bot_id)
+        } else {
+            self.read_memory_document(bot_id)
+        }
+    }
+}
+
+// ===== Pure Helpers, Schema & File Initialization =====
+
+pub fn compute_text_signature(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    let digest = hasher.finalize();
+    hex_prefix(&digest, 16)
+}
+
+pub(crate) fn hex_prefix(bytes: &[u8], byte_len: usize) -> String {
+    let mut out = String::with_capacity(byte_len * 2);
+    for &b in bytes.iter().take(byte_len) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn default_blank_soul(bot_name: &str) -> String {
+    format!("# {bot_name}\n\n在这里描述 {bot_name}：它负责做什么、怎么沟通、以及绝不能做什么。\n")
+}
+
+pub fn build_initial_soul(
+    bot_name: &str,
+    purpose: Option<&str>,
+    template: Option<&BotTemplate>,
+) -> String {
+    let custom_purpose = purpose.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(tpl) = template {
+        let lead = custom_purpose.unwrap_or(tpl.purpose.as_str());
+        return format!(
+            "# {bot_name}\n\n{lead}\n\n## 工作方式\n\n- 关注：{}\n- 负责：{}\n- 汇报：{}\n\n## 边界与禁忌\n\n- 未经主人确认，不擅自修改外部仓库主分支或对外发送内容；先核实并汇报。\n",
+            tpl.watches.trim(),
+            tpl.does.trim(),
+            tpl.reports.trim(),
+        );
+    }
+    if let Some(lead) = custom_purpose {
+        return format!(
+            "# {bot_name}\n\n{lead}\n\n## 边界与禁忌\n\n- 未经主人确认，不擅自修改外部仓库主分支或对外发送内容；先核实并汇报。\n"
+        );
+    }
+    default_blank_soul(bot_name)
+}
+
+/// Extracts the first non-heading paragraph of `SOUL.md` (<= 140 chars),
+/// strictly skipping blank-creation placeholder lines (both Chinese and English).
+pub fn extract_soul_summary(soul_markdown: &str, bot_name: &str) -> Option<String> {
+    let normalized = soul_markdown.replace("\r\n", "\n");
+    for block in normalized.split("\n\n") {
+        let joined = block
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if joined.is_empty() || joined.starts_with('#') || joined.starts_with("<!--") {
+            continue;
+        }
+        if is_placeholder_soul_paragraph(&joined, bot_name) {
+            return None;
+        }
+        let truncated: String = joined.chars().take(140).collect();
+        return Some(truncated);
+    }
+    None
+}
+
+fn is_placeholder_soul_paragraph(paragraph: &str, bot_name: &str) -> bool {
+    let zh_exact = format!("在这里描述 {bot_name}：它负责做什么、怎么沟通、以及绝不能做什么。");
+    if paragraph == zh_exact {
+        return true;
+    }
+    if paragraph.starts_with("在这里描述 ")
+        && paragraph.ends_with("：它负责做什么、怎么沟通、以及绝不能做什么。")
+    {
+        return true;
+    }
+    if paragraph.starts_with("Describe ")
+        && paragraph.ends_with(" here: what it is for, how it talks, and what it must never do.")
+    {
+        return true;
+    }
+    false
+}
+
+fn count_effective_lines(text: &str) -> usize {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .count()
+}
+
+fn ensure_trailing_newline(text: &str) -> String {
+    if text.ends_with('\n') {
+        text.to_string()
+    } else {
+        format!("{text}\n")
+    }
+}
+
+pub fn normalize_bot_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Bot 名称不能为空".to_string());
+    }
+    let name: String = trimmed.chars().take(64).collect();
+    if name.chars().any(|c| c.is_control()) {
+        return Err("Bot 名称不能包含控制字符".to_string());
+    }
+    Ok(name)
+}
+
+fn ensure_unique_bot_name(
+    existing: &[Bot],
+    candidate: &str,
+    ignore_bot_id: Option<&str>,
+) -> Result<(), String> {
+    let conflict = existing
+        .iter()
+        .any(|b| ignore_bot_id != Some(b.id.as_str()) && b.name.eq_ignore_ascii_case(candidate));
+    if conflict {
+        Err(format!("已存在同名 Bot「{candidate}」"))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn slugify_bot_name(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.nfkd() {
+        if unicode_normalization::char::is_combining_mark(ch) {
+            continue;
+        }
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            slug.push(lower);
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        return "bot".to_string();
+    }
+    if is_windows_reserved_slug(&slug) {
+        format!("{slug}-bot")
+    } else {
+        slug
+    }
+}
+
+fn is_windows_reserved_slug(slug: &str) -> bool {
+    matches!(
+        slug,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+fn allocate_unique_slug(
+    root: &Path,
+    existing: &[Bot],
+    name: &str,
+    template: Option<&BotTemplate>,
+) -> String {
+    let base_from_name = slugify_bot_name(name);
+    let base = if base_from_name == "bot" {
+        template
+            .map(|tpl| slugify_bot_name(&tpl.id))
+            .unwrap_or(base_from_name)
+    } else {
+        base_from_name
+    };
+    let taken: HashSet<&str> = existing.iter().map(|b| b.slug.as_str()).collect();
+    if !taken.contains(base.as_str()) && !root.join(&base).exists() {
+        return base;
+    }
+    for n in 2..10_000 {
+        let candidate = format!("{base}-{n}");
+        if !taken.contains(candidate.as_str()) && !root.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("bot-{}", &Uuid::new_v4().simple().to_string()[..8])
+}
+
+pub fn verify_home_ownership(home_dir: &Path, expected_bot_id: &str) -> Result<(), String> {
+    let lock_file = home_dir.join("bot.json");
+    if !lock_file.exists() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&lock_file).map_err(|e| format!("读取 bot.json 失败: {e}"))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("解析 bot.json 失败: {e}"))?;
+    if let Some(owner_id) = parsed.get("id").and_then(serde_json::Value::as_str) {
+        if owner_id != expected_bot_id {
+            return Err(format!(
+                "bot_folder_not_owned: 家目录归属于 {owner_id}，与当前 {expected_bot_id} 不一致"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create parent dir: {e}"))?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("botfile"),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        let mut file = fs::File::create(&tmp_path).map_err(|e| format!("create temp file: {e}"))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("write temp file: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("fsync temp file: {e}"))?;
+    }
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("atomic rename {:?} failed: {e}", path)
+    })
+}
+
+fn build_managed_agents_md(bot: &Bot) -> String {
+    format!(
+        "# {name}\n\n\
+         你是 {name}，运行在 Kivio 中的常驻全能数字员工，当前目录是你的专属家目录。\n\n\
+         - `SOUL.md` 定义你的职责、工作方式以及边界与禁忌；除非主人明确要求调整（或处于首轮建档引导），不要随意改写。\n\
+         - `MEMORY.md` 是你的常驻长期记忆：每行一条带 `YYYY-MM-DD` 日期的关键事实，最新在前；长篇专题细节放入 `memory/<topic>.md`。\n\
+         - 删除或替换 `MEMORY.md` 中的旧行时，必须先调用 `bot_memory_forget` 登记要移除的原句；未经登记直接删除的行会在回合结束时被自动还原。严禁把任何密钥、Token 或密码写入记忆。\n\n\
+         *(本文件与 `CLAUDE.md`、`bot.json` 由 Kivio 自动维护，手动编辑会被覆盖。)*\n",
+        name = bot.name
+    )
+}
+
+fn sync_managed_home_files(home_dir: &Path, bot: &Bot) -> Result<(), String> {
+    verify_home_ownership(home_dir, &bot.id)?;
+    fs::create_dir_all(home_dir.join("memory")).map_err(|e| format!("create memory dir: {e}"))?;
+    let bot_json = serde_json::to_string_pretty(&serde_json::json!({
+        "id": bot.id,
+        "name": bot.name,
+        "slug": bot.slug,
+    }))
+    .map_err(|e| format!("serialize bot.json: {e}"))?;
+    atomic_write_text(&home_dir.join("bot.json"), &format!("{bot_json}\n"))?;
+    atomic_write_text(&home_dir.join("AGENTS.md"), &build_managed_agents_md(bot))?;
+    atomic_write_text(&home_dir.join("CLAUDE.md"), "@AGENTS.md\n")?;
+    Ok(())
+}
+
+fn initialize_bot_home_directory(
+    home_dir: &Path,
+    bot: &Bot,
+    purpose: Option<&str>,
+    template: Option<&BotTemplate>,
+    selected_skills: Option<&[String]>,
+) -> Result<(), String> {
+    verify_home_ownership(home_dir, &bot.id)?;
+    fs::create_dir_all(home_dir.join("memory"))
+        .map_err(|e| format!("create bot home memory dir: {e}"))?;
+    sync_managed_home_files(home_dir, bot)?;
+
+    let soul_path = home_dir.join("SOUL.md");
+    if !soul_path.exists() {
+        let initial_soul = build_initial_soul(&bot.name, purpose, template);
+        atomic_write_text(&soul_path, &initial_soul)?;
+    }
+
+    let memory_path = home_dir.join("MEMORY.md");
+    if !memory_path.exists() {
+        atomic_write_text(&memory_path, DEFAULT_MEMORY_MD)?;
+    }
+
+    if let Some(tpl) = template {
+        let skill_allow: Option<HashSet<&str>> =
+            selected_skills.map(|ids| ids.iter().map(String::as_str).collect());
+        for skill in &tpl.skills {
+            let keep = skill_allow
+                .as_ref()
+                .map(|set| set.contains(skill.id.as_str()))
+                .unwrap_or(true);
+            if keep {
+                let skill_file = home_dir.join("skills").join(&skill.id).join("SKILL.md");
+                atomic_write_text(&skill_file, &ensure_trailing_newline(skill.markdown))?;
+            }
+        }
+        let setup_note = serde_json::to_string_pretty(&serde_json::json!({
+            "templateId": tpl.id,
+            "templateName": tpl.name,
+            "firstChatGuide": tpl.first_chat,
+            "defaultOffSchedules": tpl.schedules.iter().map(|s| &s.name).collect::<Vec<_>>(),
+        }))
+        .map_err(|e| format!("serialize setup.json: {e}"))?;
+        atomic_write_text(&home_dir.join("setup.json"), &format!("{setup_note}\n"))?;
+    }
+
+    Ok(())
+}
+
+fn init_schema(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS bot_meta (
+            key   TEXT PRIMARY KEY,
+            value INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO bot_meta (key, value) VALUES ('next_item_number', 1);
+
+        CREATE TABLE IF NOT EXISTS bots (
+            id                    TEXT PRIMARY KEY,
+            slug                  TEXT NOT NULL UNIQUE,
+            name                  TEXT NOT NULL,
+            avatar_json           TEXT NOT NULL,
+            color                 TEXT NOT NULL,
+            home_conversation_id  TEXT,
+            runtime_json          TEXT NOT NULL,
+            inherit_global_l1     INTEGER NOT NULL DEFAULT 1,
+            paused                INTEGER NOT NULL DEFAULT 0,
+            first_run             INTEGER NOT NULL DEFAULT 1,
+            template_id           TEXT,
+            tidy_up_json          TEXT NOT NULL,
+            items_stale_days      INTEGER NOT NULL DEFAULT 5,
+            items_seen_event_id   INTEGER NOT NULL DEFAULT 0,
+            connector_json        TEXT,
+            sort_order            INTEGER NOT NULL DEFAULT 0,
+            created_at            INTEGER NOT NULL,
+            updated_at            INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS bot_items (
+            uid              TEXT PRIMARY KEY,
+            number           INTEGER NOT NULL UNIQUE,
+            owner_bot_id     TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+            conversation_id  TEXT NOT NULL,
+            title            TEXT NOT NULL,
+            description      TEXT NOT NULL DEFAULT '',
+            done_means       TEXT NOT NULL DEFAULT '',
+            status           TEXT NOT NULL CHECK(status IN ('planned','working','waiting','needs_you','done','canceled')),
+            question_json    TEXT,
+            wait_summary     TEXT,
+            close_note       TEXT,
+            snoozed_until    INTEGER,
+            version          INTEGER NOT NULL DEFAULT 1,
+            last_event_id    INTEGER NOT NULL DEFAULT 0,
+            last_activity_at INTEGER NOT NULL,
+            created_at       INTEGER NOT NULL,
+            updated_at       INTEGER NOT NULL,
+            closed_at        INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_items_owner_status
+            ON bot_items(owner_bot_id, status, last_activity_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_item_events (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_uid         TEXT NOT NULL REFERENCES bot_items(uid) ON DELETE CASCADE,
+            action_group_id  INTEGER NOT NULL,
+            kind             TEXT NOT NULL CHECK(kind IN ('made','edited','status','commented','linked','snoozed','unsnoozed','wait_ended')),
+            actor_json       TEXT NOT NULL,
+            data_json        TEXT NOT NULL,
+            mail_state       TEXT NOT NULL CHECK(mail_state IN ('none','owed','sent')),
+            created_at       INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_item_events_item
+            ON bot_item_events(item_uid, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_item_events_owed
+            ON bot_item_events(action_group_id) WHERE mail_state = 'owed';
+
+        CREATE TABLE IF NOT EXISTS bot_item_links (
+            item_uid         TEXT NOT NULL REFERENCES bot_items(uid) ON DELETE CASCADE,
+            kind             TEXT NOT NULL CHECK(kind IN ('delegation','schedule','url','file')),
+            ref              TEXT NOT NULL,
+            label            TEXT,
+            added_event_id   INTEGER NOT NULL,
+            PRIMARY KEY (item_uid, kind, ref)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_item_links_kind_ref
+            ON bot_item_links(kind, ref);
+
+        CREATE TABLE IF NOT EXISTS bot_requests (
+            message_id       TEXT PRIMARY KEY,
+            root_key         TEXT NOT NULL,
+            from_bot_id      TEXT REFERENCES bots(id) ON DELETE SET NULL,
+            to_bot_id        TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+            purpose          TEXT NOT NULL CHECK(purpose IN ('question','handoff','status')),
+            depth            INTEGER NOT NULL,
+            send_key         TEXT,
+            awaiting         INTEGER NOT NULL DEFAULT 0,
+            outcome          TEXT CHECK(outcome IN ('answered','delivered','dropped')),
+            created_at       INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_requests_pair
+            ON bot_requests(from_bot_id, to_bot_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_memory_history (
+            id               TEXT PRIMARY KEY,
+            bot_id           TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+            actor_kind       TEXT NOT NULL CHECK(actor_kind IN ('owner','chat_added','chat_kept','bot_forget','tidy_up','undo')),
+            actor_detail     TEXT,
+            added_json       TEXT NOT NULL,
+            removed_json     TEXT NOT NULL,
+            undoable         INTEGER NOT NULL DEFAULT 1,
+            undone_by        TEXT,
+            created_at       INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_memory_history_bot
+            ON bot_memory_history(bot_id, created_at DESC);",
+    )
+    .map_err(|e| format!("initialize bots.sqlite schema: {e}"))
+}
+
+fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
+    let avatar_json =
+        serde_json::to_string(&bot.avatar).map_err(|e| format!("serialize avatar: {e}"))?;
+    let runtime_json =
+        serde_json::to_string(&bot.runtime).map_err(|e| format!("serialize runtime: {e}"))?;
+    let tidy_up_json =
+        serde_json::to_string(&bot.tidy_up).map_err(|e| format!("serialize tidy_up: {e}"))?;
+    let connector_json = bot
+        .connector
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| format!("serialize connector: {e}"))?;
+
+    conn.execute(
+        "INSERT INTO bots (
+            id, slug, name, avatar_json, color, home_conversation_id, runtime_json,
+            inherit_global_l1, paused, first_run, template_id, tidy_up_json,
+            items_stale_days, items_seen_event_id, connector_json, sort_order,
+            created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        params![
+            bot.id,
+            bot.slug,
+            bot.name,
+            avatar_json,
+            bot.color,
+            bot.home_conversation_id,
+            runtime_json,
+            i64::from(bot.inherit_global_l1),
+            i64::from(bot.paused),
+            i64::from(bot.first_run),
+            bot.template_id,
+            tidy_up_json,
+            i64::from(bot.items_stale_days),
+            bot.items_seen_event_id,
+            connector_json,
+            bot.sort_order,
+            bot.created_at,
+            bot.updated_at,
+        ],
+    )
+    .map_err(|e| format!("insert bot row: {e}"))?;
+    Ok(())
+}
+
+fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
+    let avatar_json =
+        serde_json::to_string(&bot.avatar).map_err(|e| format!("serialize avatar: {e}"))?;
+    let runtime_json =
+        serde_json::to_string(&bot.runtime).map_err(|e| format!("serialize runtime: {e}"))?;
+    let tidy_up_json =
+        serde_json::to_string(&bot.tidy_up).map_err(|e| format!("serialize tidy_up: {e}"))?;
+    let connector_json = bot
+        .connector
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| format!("serialize connector: {e}"))?;
+
+    conn.execute(
+        "UPDATE bots SET
+            name = ?1,
+            avatar_json = ?2,
+            color = ?3,
+            home_conversation_id = ?4,
+            runtime_json = ?5,
+            inherit_global_l1 = ?6,
+            paused = ?7,
+            first_run = ?8,
+            tidy_up_json = ?9,
+            items_stale_days = ?10,
+            items_seen_event_id = ?11,
+            connector_json = ?12,
+            updated_at = ?13
+         WHERE id = ?14",
+        params![
+            bot.name,
+            avatar_json,
+            bot.color,
+            bot.home_conversation_id,
+            runtime_json,
+            i64::from(bot.inherit_global_l1),
+            i64::from(bot.paused),
+            i64::from(bot.first_run),
+            tidy_up_json,
+            i64::from(bot.items_stale_days),
+            bot.items_seen_event_id,
+            connector_json,
+            bot.updated_at,
+            bot.id,
+        ],
+    )
+    .map_err(|e| format!("update bot row: {e}"))?;
+    Ok(())
+}
+
+fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, slug, name, avatar_json, color, home_conversation_id, runtime_json,
+                    inherit_global_l1, paused, first_run, template_id, tidy_up_json,
+                    items_stale_days, items_seen_event_id, connector_json, sort_order,
+                    created_at, updated_at
+             FROM bots
+             ORDER BY sort_order ASC, created_at DESC",
+        )
+        .map_err(|e| format!("prepare load_all_bots: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let avatar_raw: String = row.get(3)?;
+            let runtime_raw: String = row.get(6)?;
+            let tidy_raw: String = row.get(11)?;
+            let connector_raw: Option<String> = row.get(14)?;
+
+            let avatar: BotAvatar = serde_json::from_str(&avatar_raw).unwrap_or_default();
+            let runtime: BotRuntimeSelection =
+                serde_json::from_str(&runtime_raw).unwrap_or_default();
+            let tidy_up: BotTidyUpConfig = serde_json::from_str(&tidy_raw).unwrap_or_default();
+            let connector: Option<BotConnectorSlot> = connector_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+
+            Ok(Bot {
+                id: row.get(0)?,
+                slug: row.get(1)?,
+                name: row.get(2)?,
+                avatar,
+                color: row.get(4)?,
+                home_conversation_id: row.get(5)?,
+                runtime,
+                inherit_global_l1: row.get::<_, i64>(7)? != 0,
+                paused: row.get::<_, i64>(8)? != 0,
+                first_run: row.get::<_, i64>(9)? != 0,
+                template_id: row.get(10)?,
+                tidy_up,
+                items_stale_days: row.get::<_, i64>(12)?.max(0) as u32,
+                items_seen_event_id: row.get(13)?,
+                connector,
+                sort_order: row.get(15)?,
+                created_at: row.get(16)?,
+                updated_at: row.get(17)?,
+            })
+        })
+        .map_err(|e| format!("query load_all_bots: {e}"))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("decode bot row: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn allocate_next_item_number(conn: &Connection) -> Result<i64, String> {
+    let current: i64 = conn
+        .query_row(
+            "SELECT value FROM bot_meta WHERE key = 'next_item_number'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("read next_item_number: {e}"))?
+        .unwrap_or(1);
+    conn.execute(
+        "INSERT INTO bot_meta (key, value) VALUES ('next_item_number', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![current + 1],
+    )
+    .map_err(|e| format!("increment next_item_number: {e}"))?;
+    Ok(current)
+}
+
+pub(crate) fn now_secs() -> i64 {
+    chrono::Local::now().timestamp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_soul_presets_and_placeholder_filtering_work_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+
+        // 1. Blank creation (no template, no purpose) -> placeholder SOUL.md, soul_summary == None
+        let (blank, _) = store
+            .create_bot(BotCreateInput {
+                name: "空白员工".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(blank.first_run);
+        assert!(blank.inherit_global_l1);
+        assert_eq!(store.read_soul_summary_cached(&blank), None);
+        let blank_soul = store.read_soul_document(&blank.id).unwrap();
+        assert!(blank_soul.content.contains("在这里描述 空白员工："));
+
+        // 2. Non-template with custom purpose -> structured SOUL.md, soul_summary extracted
+        let (custom, _) = store
+            .create_bot(BotCreateInput {
+                name: "电商客服小助".into(),
+                purpose: Some("负责整理每日售后退换货清单并核对物流异常。".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            store.read_soul_summary_cached(&custom).as_deref(),
+            Some("负责整理每日售后退换货清单并核对物流异常。")
+        );
+        let custom_soul = store.read_soul_document(&custom.id).unwrap();
+        assert!(custom_soul.content.contains("## 边界与禁忌"));
+
+        // 3. Template creation -> copies selected SKILL.md + writes setup.json + structured SOUL.md
+        let (templated, tpl) = store
+            .create_bot(BotCreateInput {
+                name: "PR 审查官".into(),
+                template_id: Some("code-review".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(tpl.is_some());
+        let tpl_home = store.bot_home_dir(&templated);
+        assert!(tpl_home
+            .join("skills/pr-review-checklist/SKILL.md")
+            .is_file());
+        assert!(tpl_home.join("setup.json").is_file());
+        assert!(tpl_home.join("AGENTS.md").is_file());
+        assert!(tpl_home.join("CLAUDE.md").is_file());
+        assert!(store.read_soul_summary_cached(&templated).is_some());
+
+        // 4. ADR-0004 manual ordering: newly created is at index 0; reorder preserves unmentioned new ones at front
+        let list = store.list_bots();
+        assert_eq!(list[0].id, templated.id);
+        assert_eq!(list[1].id, custom.id);
+        assert_eq!(list[2].id, blank.id);
+
+        let reordered = store
+            .reorder_bots(&[blank.id.clone(), templated.id.clone()])
+            .unwrap();
+        // `custom` was omitted -> stays at front, followed by `blank`, then `templated`
+        assert_eq!(reordered[0].id, custom.id);
+        assert_eq!(reordered[1].id, blank.id);
+        assert_eq!(reordered[2].id, templated.id);
+
+        // 5. CAS conflict check on SOUL.md
+        let old_sig = blank_soul.signature.clone();
+        let updated_doc = store
+            .write_home_doc_cas(
+                &blank.id,
+                "SOUL.md",
+                "# 空白员工\n\n专门帮主人盯每日账单。\n",
+                Some(&old_sig),
+            )
+            .unwrap();
+        assert_eq!(
+            store.read_soul_summary_cached(&blank).as_deref(),
+            Some("专门帮主人盯每日账单。")
+        );
+        // Stale signature must reject overwrite
+        let stale_err = store
+            .write_home_doc_cas(
+                &blank.id,
+                "SOUL.md",
+                "# 空白员工\n\n覆盖失败\n",
+                Some(&old_sig),
+            )
+            .unwrap_err();
+        assert!(stale_err.contains("disk_conflict"));
+        assert_ne!(updated_doc.signature, old_sig);
+    }
+
+    #[test]
+    fn windows_reserved_slugs_and_ownership_guard_are_enforced() {
+        assert_eq!(slugify_bot_name("CON"), "con-bot");
+        assert_eq!(slugify_bot_name("Aux"), "aux-bot");
+        assert_eq!(slugify_bot_name("PR Reviewer #1!"), "pr-reviewer-1");
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "GuardBot".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let home = store.bot_home_dir(&bot);
+        // Tamper bot.json owner id -> ownership check must block read/write/delete
+        fs::write(
+            home.join("bot.json"),
+            r#"{"id":"bot_someone_else","name":"Hijacked","slug":"guardbot"}"#,
+        )
+        .unwrap();
+        let err = store.read_soul_document(&bot.id).unwrap_err();
+        assert!(err.contains("bot_folder_not_owned"));
+    }
+}

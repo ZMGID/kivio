@@ -1,6 +1,6 @@
 import type { ExternalModelChange } from './externalModelEffort'
-import { memo } from 'react'
-import { ExternalLink } from 'lucide-react'
+import { memo, useContext } from 'react'
+import { Brain, ExternalLink, ListTodo, Settings2 } from 'lucide-react'
 import { IconButton } from '../components/Button'
 import { i18n, type Lang } from '../components/i18n'
 import { AgentModelPicker } from './AgentModelPicker'
@@ -11,6 +11,9 @@ import { SidebarToggleIcon } from './SidebarToggleIcon'
 import { usesNativeTitlebar } from './platform'
 import { WorkspaceActionsMenu, type WorkspaceEnvironment } from './dock/WorkspaceActionsMenu'
 import { ConversationHistoryBranches, type HistoryBranchActions } from './ConversationHistoryBranches'
+import { ChatDockTabContext } from './dock/dockPreview'
+import { BotAvatar } from './bots/BotAvatar'
+import { findBotById, useBotsSnapshot } from './bots/botsStore'
 import type { WorkspaceUsageSource } from './dock/WorkspaceUsageSection'
 import type { AgentRuntimeConfig, Conversation, ConversationContextState, DetectedExternalAgent, ThinkingLevel } from './types'
 
@@ -18,7 +21,7 @@ export interface ConversationTitlebarControlsProps {
   readOnly?: boolean
   activeAgentRuntime: AgentRuntimeConfig
   externalAgent?: DetectedExternalAgent
-  conversation: (CliAccountConversation & Partial<Pick<Conversation, 'messages'>>) | null
+  conversation: (CliAccountConversation & Partial<Pick<Conversation, 'messages' | 'bot_id' | 'botId'>>) | null
   draftProjectId?: string | null
   /** 有消息、或主窗已被弹出占住：锁死 kind / agent。 */
   runtimeLocked: boolean
@@ -92,6 +95,11 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
 }: ConversationTitlebarControlsProps) {
   // 工作区面板对所有 agent 对话可用；无项目对话里不含 Git。
   const conversationId = conversation?.id ?? null
+  const botId = conversation?.bot_id ?? conversation?.botId ?? null
+  const showDockTab = useContext(ChatDockTabContext)
+  const { bots } = useBotsSnapshot()
+  const bot = findBotById(bots, botId)
+  const zh = uiLang === 'zh'
   const showWorkspace = !usesChatRuntime
   return (
     <fieldset className="contents" disabled={readOnly}>
@@ -130,6 +138,45 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
       </div>
       <div className="min-w-5 flex-1" data-tauri-drag-region />
       <div className="flex min-w-0 shrink items-center justify-end gap-1">
+        {bot && showDockTab && (
+          <div
+            className="flex shrink-0 items-center gap-0.5 rounded-lg border border-neutral-200/80 bg-white/80 px-1 py-0.5 dark:border-neutral-800 dark:bg-neutral-900/70"
+            data-tauri-drag-region="false"
+          >
+            <button
+              type="button"
+              onClick={() => showDockTab('bot_items')}
+              title={zh ? '打开事项看板' : 'Open Items Board'}
+              className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-[12px] font-medium text-neutral-800 hover:bg-neutral-900/[0.05] dark:text-neutral-200"
+            >
+              <BotAvatar avatar={bot.avatar} color={bot.color} size={18} paused={bot.paused} />
+              <span className="max-w-[96px] truncate">{bot.name}</span>
+              {bot.needsYouCount > 0 ? (
+                <span className="rounded-full bg-amber-500/15 px-1.5 py-0.2 text-[10.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
+                  {bot.needsYouCount}
+                </span>
+              ) : (
+                <ListTodo size={13} className="text-neutral-400" />
+              )}
+            </button>
+            <IconButton
+              size="xs"
+              variant="ghost"
+              label={zh ? '记忆与灵魂' : 'Soul & Memory'}
+              onClick={() => showDockTab('bot_memory')}
+            >
+              <Brain size={13} strokeWidth={1.75} />
+            </IconButton>
+            <IconButton
+              size="xs"
+              variant="ghost"
+              label={zh ? 'Bot 设置' : 'Bot Settings'}
+              onClick={() => showDockTab('bot_settings')}
+            >
+              <Settings2 size={13} strokeWidth={1.75} />
+            </IconButton>
+          </div>
+        )}
         {conversationId && (
           <div className="shrink-0" data-tauri-drag-region="false">
             <IconButton

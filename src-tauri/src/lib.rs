@@ -8,6 +8,7 @@ mod app_mcp;
 pub use app_mcp::stdio::{run_stdio_mcp_bridge, STDIO_MCP_BRIDGE_ARG};
 pub mod automation;
 pub mod backup;
+pub mod bots;
 pub mod capture_geometry;
 pub mod chat;
 pub mod commands;
@@ -402,6 +403,12 @@ pub fn run() {
                     .map_err(|err| format!("app_data_dir unavailable: {err}"))?
                     .join("scheduled_tasks"),
             )?);
+            app.manage(bots::Bots::load(
+                app.path()
+                    .app_data_dir()
+                    .map_err(|err| format!("app_data_dir unavailable: {err}"))?
+                    .join("bots"),
+            )?);
             app.manage(chat::media_station::MediaStation::default());
             app.manage(connectors::OAuthFlows::default());
             app.manage(voice_codex::VoiceCodexService::default());
@@ -449,6 +456,7 @@ pub fn run() {
             }
             crate::automation::spawn_scheduler(app.handle().clone());
             crate::scheduled_tasks::spawn_scheduler(app.handle().clone());
+            crate::bots::tidy_up::spawn_scheduler(app.handle().clone());
             if let Some(queue) = app.try_state::<chat::orchestration_queue::OrchestrationQueue>() {
                 queue.resume(app.handle());
                 app.state::<app_mcp::KivioServer>().resume_developer(app.handle());
@@ -956,6 +964,25 @@ pub fn run() {
             dock::terminal::dock_terminal_write,
             dock::terminal::dock_terminal_resize,
             dock::terminal::dock_terminal_close,
+            bots::commands::bots_get_snapshot,
+            bots::commands::bots_list_templates,
+            bots::commands::bots_create,
+            bots::commands::bots_open_home_chat,
+            bots::commands::bots_create_topic_chat,
+            bots::commands::bots_update,
+            bots::commands::bots_reorder,
+            bots::commands::bots_delete,
+            bots::commands::bots_read_home_doc,
+            bots::commands::bots_write_home_doc,
+            bots::commands::bots_mark_items_seen,
+            bots::commands::bots_list_items,
+            bots::commands::bots_get_item_detail,
+            bots::commands::bots_save_item,
+            bots::commands::bots_comment_item,
+            bots::commands::bots_answer_needs_you,
+            bots::commands::bots_list_memory_history,
+            bots::commands::bots_undo_memory_change,
+            bots::commands::bots_run_tidy_up_now,
         ];
             handler(invoke)
         })

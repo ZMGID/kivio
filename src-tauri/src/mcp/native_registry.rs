@@ -844,6 +844,48 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
         requires_session_consent: false,
         call: NativeToolCall::Conversation(crate::chat::orchestration::call_native_submit_output),
     },
+    NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
+        name: crate::bots::tools::BOT_ITEMS_TOOL,
+        def: crate::bots::tools::bot_items_definition,
+        enabled: |_, _, _| false,
+        parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
+        bypasses_approval: true,
+        read_only: false,
+        read_only_actions: &["list", "get"],
+        requires_session_consent: false,
+        call: NativeToolCall::Conversation(crate::bots::tools::call_native_bot_items),
+    },
+    NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
+        name: crate::bots::tools::BOT_MEMORY_FORGET_TOOL,
+        def: crate::bots::tools::bot_memory_forget_definition,
+        enabled: |_, _, _| false,
+        parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
+        bypasses_approval: true,
+        read_only: false,
+        read_only_actions: &[],
+        requires_session_consent: false,
+        call: NativeToolCall::Conversation(crate::bots::tools::call_native_bot_memory_forget),
+    },
+    NativeToolEntry {
+        load_mode: ToolLoadMode::OnDemand,
+        name: crate::bots::tools::BOT_SEND_TOOL,
+        def: crate::bots::tools::bot_send_definition,
+        enabled: |_, _, _| false,
+        parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
+        bypasses_approval: true,
+        read_only: false,
+        read_only_actions: &["list"],
+        requires_session_consent: false,
+        call: NativeToolCall::Conversation(crate::bots::tools::call_native_bot_send),
+    },
 ];
 
 fn bash_output_timeout_ms(default_ms: u64, arguments: &Value) -> u64 {
@@ -2078,6 +2120,9 @@ mod tests {
             "kivio_thread_wait",
             "kivio_thread_interrupt",
             "kivio_submit_output",
+            "bot_items",
+            "bot_memory_forget",
+            "bot_send",
         ];
         assert_eq!(NATIVE_TOOLS.len(), essential.len() + on_demand.len());
         for (mode, names) in [
@@ -2407,6 +2452,9 @@ mod tests {
         "kivio_thread_wait",
         "kivio_thread_interrupt",
         "kivio_submit_output",
+        "bot_items",
+        "bot_memory_forget",
+        "bot_send",
     ];
 
     #[test]
@@ -2487,6 +2535,9 @@ mod tests {
                 "task_status",
                 "kivio_thread_wait",
                 "kivio_submit_output",
+                "bot_items",
+                "bot_memory_forget",
+                "bot_send",
             ]
         );
     }

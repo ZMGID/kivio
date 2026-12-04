@@ -817,6 +817,7 @@ pub(crate) struct ConversationLaunch {
     pub thinking_level: Option<String>,
     pub cwd: Option<String>,
     pub worktree: Option<crate::chat::types::ConversationWorktree>,
+    pub bot_id: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -951,6 +952,7 @@ pub(crate) async fn create_chat_conversation_configured(
                 folder,
                 project_id,
                 set_id,
+                bot_id: None,
                 context_state: ConversationContextState::default(),
                 agent_todo_state: AgentTodoState::default(),
                 agent_plan_state: AgentPlanState::default(),
@@ -976,6 +978,12 @@ pub(crate) async fn create_chat_conversation_configured(
                 conversation.thinking_level = launch.thinking_level;
                 conversation.external_cwd = launch.cwd;
                 conversation.worktree = launch.worktree;
+                if let Some(bot_id) = launch.bot_id.filter(|id| !id.trim().is_empty()) {
+                    conversation.bot_id = Some(bot_id);
+                    conversation.project_id = None;
+                    conversation.set_id = None;
+                    conversation.folder = None;
+                }
             }
             crate::chat::repository::repository(app)
                 .create(app, conversation)
@@ -1385,6 +1393,7 @@ pub(crate) async fn chat_create_builder_conversation(
         folder,
         project_id: resolved_project_id,
         set_id: None,
+        bot_id: None,
         context_state: ConversationContextState::default(),
         agent_todo_state: AgentTodoState::default(),
         agent_plan_state: AgentPlanState::default(),

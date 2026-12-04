@@ -14,6 +14,7 @@ import { Button, IconButton } from '../components/Button'
 import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
 import { api } from '../api/tauri'
+import { isBotKickoffMessage } from '../api/botContracts'
 import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
 import { messageBodySegments, messageBodyText } from './messageBody'
@@ -1713,6 +1714,17 @@ function MessageBubbleComponent({
   }
 
   if (isUser) {
+    if (isBotKickoffMessage(message.content)) {
+      return (
+        <div
+          className="flex items-center gap-2 py-2 text-[12px] text-neutral-400 dark:text-neutral-500"
+          role="status"
+        >
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500/80" aria-hidden="true" />
+          <span>{zh ? '正在准备就绪…' : 'Getting set up…'}</span>
+        </div>
+      )
+    }
     const hasText = message.content.trim().length > 0
     // R8（多模型一问多答）：本问发给 ≥2 个模型时，在 user 气泡顶部渲染模型标签行（如 @deepseek @qwen）。
     // 单模型不显示这行（sentModels 缺省或 <2）。

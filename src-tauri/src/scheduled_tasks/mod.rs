@@ -952,6 +952,7 @@ pub async fn save_task(
                     thinking_level,
                     cwd: None,
                     worktree: None,
+                    bot_id: None,
                 }),
             )
             .await?
@@ -1150,6 +1151,7 @@ pub fn start_run_with_prompt(
             service(&app).finish_run(&task, &run.id, status, error, disable, now_secs(), details)
         {
             emit_changed(&app, &task.id, Some(&finished));
+            crate::bots::items::on_schedule_settled(&app, &task, &finished);
         }
     });
     Ok(initial)
@@ -1231,6 +1233,13 @@ fn resolve_precheck_cwd(app: &AppHandle, conversation_id: &str) -> PathBuf {
             let path = PathBuf::from(&worktree.path);
             if path.is_dir() {
                 return path;
+            }
+        }
+        if let Some(bot_id) = conv.bot_id.as_deref() {
+            if let Ok(home) = crate::bots::resolve_bot_home(app, bot_id) {
+                if home.is_dir() {
+                    return home;
+                }
             }
         }
         if let Ok(Some(project)) = crate::chat::storage::resolve_conversation_project(app, &conv) {
@@ -1389,6 +1398,18 @@ async fn execute(
     prompt_override: Option<String>,
     mut cancelled: tokio::sync::watch::Receiver<bool>,
 ) -> ExecuteOutcome {
+    if trigger != RunTrigger::Manual {
+        if let Ok(conv) = crate::chat::storage::load_conversation(app, &task.conversation_id) {
+            if let Some(bot_id) = conv.bot_id.as_deref() {
+                if crate::bots::try_service(app)
+                    .and_then(|bots| bots.store.get_bot(bot_id).ok())
+                    .is_some_and(|bot| bot.paused)
+                {
+                    return ExecuteOutcome::Cancelled;
+                }
+            }
+        }
+    }
     let mut precheck_result = None;
     if trigger == RunTrigger::Schedule {
         if let Some(precheck) = task.precheck.as_ref() {

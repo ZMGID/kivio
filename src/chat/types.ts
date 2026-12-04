@@ -633,6 +633,8 @@ export interface Conversation {
   projectId?: string | null
   set_id?: string | null
   setId?: string | null
+  bot_id?: string | null
+  botId?: string | null
   context_state?: ConversationContextState
   contextState?: ConversationContextState
   agent_todo_state?: AgentTodoState
@@ -713,6 +715,8 @@ export interface ConversationListItem {
   projectId?: string | null
   set_id?: string | null
   setId?: string | null
+  bot_id?: string | null
+  botId?: string | null
   assistant_id?: string | null
   assistantId?: string | null
   assistant_name?: string | null

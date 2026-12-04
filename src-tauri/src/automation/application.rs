@@ -883,6 +883,7 @@ async fn load_or_create_external_conversation(
         folder: None,
         project_id: None,
         set_id: None,
+        bot_id: None,
         context_state: ConversationContextState::default(),
         agent_todo_state: AgentTodoState::default(),
         agent_plan_state: AgentPlanState::default(),

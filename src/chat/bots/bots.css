@@ -1,0 +1,87 @@
+/* ===== Kivio Bots Layout & Surface Styles =====
+   Strictly respects Engineering Standards §1.1:
+   - Never overrides global controls (.kv-btn, .kv-icon-btn, .kv-input, .kv-select, .kv-toggle, .custom-scrollbar).
+   - Only defines layout sizing for the two Bot modals, soft header tint band, and mascot badge container. */
+
+.kv-modal.kv-bot-create-modal {
+  display: none;
+  position: relative;
+  overflow: hidden;
+  width: min(496px, calc(100vw - 32px));
+  max-width: 496px;
+  max-height: min(88dvh, 720px);
+  padding: 20px;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.kv-modal.kv-bot-create-modal[open] {
+  display: flex;
+}
+
+.kv-bot-create-band {
+  pointer-events: none;
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 84px;
+  z-index: 0;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--new-bot-band, #bae6fd) 42%, transparent),
+    transparent
+  );
+}
+
+.dark .kv-bot-create-band {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--new-bot-band, #bae6fd) 22%, transparent),
+    transparent
+  );
+}
+
+.kv-bot-name-bare-input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text);
+  outline: none;
+  border-radius: 6px;
+}
+
+.kv-bot-name-bare-input::placeholder {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.kv-bot-name-bare-input:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand, #2563eb) 35%, transparent);
+}
+
+.kv-modal.kv-bot-templates-modal {
+  display: none;
+  width: min(860px, calc(100vw - 32px));
+  max-width: 860px;
+  height: min(82dvh, 640px);
+  max-height: min(82dvh, 640px);
+  padding: 0;
+  overflow: hidden;
+}
+
+.kv-modal.kv-bot-templates-modal[open] {
+  display: grid;
+  grid-template-columns: 310px minmax(0, 1fr);
+}
+
+@media (max-width: 720px) {
+  .kv-modal.kv-bot-templates-modal[open] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 45% minmax(0, 1fr);
+  }
+}

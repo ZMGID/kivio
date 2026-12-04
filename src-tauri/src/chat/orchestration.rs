@@ -56,6 +56,7 @@ pub(crate) enum Tool {
 
 pub(crate) const VOICE_OWNER: &str = "@voice-orchestration";
 pub(super) const WORKSPACE_EVENT_OWNER: &str = "@workspace-event";
+pub(crate) const BOT_EVENT_OWNER: &str = "@bot-event";
 pub(crate) const SUBMIT_OUTPUT_TOOL_NAME: &str = "kivio_submit_output";
 pub(crate) const SUBMIT_OUTPUT_DESCRIPTION: &str = "Submit this turn's structured JSON result in `value` when the prompt requested an output_schema. Validation errors explain what did not match so you can fix `value` and call again; the parent reads the accepted output via task_status.";
 
@@ -195,6 +196,54 @@ pub(crate) async fn enqueue_workspace_event(
     )?;
     queue.start_worker(app, conversation_id);
     Ok(())
+}
+
+pub(crate) async fn enqueue_bot_event(
+    app: &AppHandle,
+    bot_id: &str,
+    conversation_id: &str,
+    text: &str,
+    request_id: &str,
+    allow_when_paused: bool,
+) -> Result<String, String> {
+    let bots = crate::bots::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
+    let bot = bots.store.get_bot(bot_id)?;
+    if bot.paused && !allow_when_paused {
+        return Err(format!("Bot「{}」当前已暂停", bot.name));
+    }
+    let target = load_conversation(app, conversation_id)?;
+    if target.bot_id.as_deref() != Some(bot_id) {
+        return Err("目标对话不属于该 Bot".into());
+    }
+    let queue = app.state::<OrchestrationQueue>();
+    if !queue.contains_thread(conversation_id) {
+        queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+    }
+    let request = format!(
+        "bot-event:{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&[bot_id, conversation_id, request_id]).map_err(|e| e.to_string())?
+        )
+    );
+    let voice_grant = if allow_when_paused {
+        format!("bot_owner:{bot_id}")
+    } else {
+        format!("bot:{bot_id}")
+    };
+    let (queued, _) = queue.save_with_inputs(
+        BOT_EVENT_OWNER,
+        conversation_id,
+        text,
+        Some(&request),
+        Some(voice_grant),
+        QueueStatus::Queued,
+        false,
+        None,
+        None,
+        Default::default(),
+    )?;
+    queue.start_worker(app, conversation_id);
+    Ok(queued.id)
 }
 
 #[derive(Clone, Copy)]
@@ -1922,6 +1971,27 @@ pub(super) fn authorize_delivery_target(
     expected_voice_scope: Option<&str>,
     target: &Conversation,
 ) -> Result<(), String> {
+    if owner == BOT_EVENT_OWNER {
+        let Some(grant) = expected_voice_scope else {
+            return Err("Missing bot event grant".into());
+        };
+        let (allow_paused, bot_id) = if let Some(id) = grant.strip_prefix("bot_owner:") {
+            (true, id)
+        } else if let Some(id) = grant.strip_prefix("bot:") {
+            (false, id)
+        } else {
+            return Err("Invalid bot event grant".into());
+        };
+        if target.bot_id.as_deref() != Some(bot_id) {
+            return Err("The destination thread no longer belongs to this bot".into());
+        }
+        let bots = crate::bots::try_service(app).ok_or_else(|| "Bots unavailable".to_string())?;
+        let bot = bots.store.get_bot(bot_id)?;
+        if bot.paused && !allow_paused {
+            return Err(format!("Bot {} is paused", bot.name));
+        }
+        return Ok(());
+    }
     if owner == WORKSPACE_EVENT_OWNER {
         if app
             .state::<OrchestrationQueue>()
@@ -2560,6 +2630,11 @@ async fn launch(
                     thinking_level,
                     cwd,
                     worktree,
+                    bot_id: if changed_workspace {
+                        None
+                    } else {
+                        parent.bot_id.clone()
+                    },
                 }),
             )
             .await?
@@ -3107,6 +3182,7 @@ mod kivio_agent_delegation_tests {
                 thinking_level: None,
                 cwd: None,
                 worktree: None,
+                bot_id: None,
             }),
         )
         .await

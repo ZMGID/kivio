@@ -70,6 +70,12 @@ fn project_skill_dirs_inner(cwd: &Path, skip: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut current = cwd.to_path_buf();
     for _ in 0..MAX_PROJECT_WALK {
+        if current.join("bot.json").is_file() {
+            let bot_skills = current.join("skills");
+            if bot_skills.is_dir() && !is_skipped(&bot_skills, skip) {
+                out.push(bot_skills);
+            }
+        }
         for rel in [".kivio", ".agents"] {
             let skills = current.join(rel).join("skills");
             if skills.is_dir() && !is_skipped(&skills, skip) {

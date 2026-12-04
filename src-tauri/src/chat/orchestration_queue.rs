@@ -2325,6 +2325,7 @@ impl OrchestrationQueue {
                 .map(|job| {
                     job.voice_scope.is_none()
                         || job.owner == super::orchestration::WORKSPACE_EVENT_OWNER
+                        || job.owner == super::orchestration::BOT_EVENT_OWNER
                 });
             let workspace_only = queued_by_chat == Some(true)
                 && state

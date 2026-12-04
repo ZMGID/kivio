@@ -27,6 +27,21 @@ import type {
   ScheduledTasksRunsDashboard,
   ScheduledTasksSnapshot,
 } from './scheduledTaskContracts'
+import type {
+  BotConversationRef,
+  BotCreatedResult,
+  BotCreateInput,
+  BotHomeDocument,
+  BotItem,
+  BotItemDetail,
+  BotMemoryHistoryEntry,
+  BotsSnapshot,
+  BotSummary,
+  BotTemplate,
+  BotUpdateInput,
+  OwnerSaveItemInput,
+  TidyUpOutcome,
+} from './botContracts'
 import type { GoalState } from './goalContracts'
 import { normalizeGitDiffStat, normalizeGitRepoState, type GitSnapshot } from './dockContracts'
 import type { ThemeDefinition } from '../theme/types'
@@ -2789,4 +2804,52 @@ export const api = {
     invoke<RapidOcrInstallResult>('replace_translation_pack_install', { tier }),
   onReplaceTranslationPackProgress: (listener: (progress: OfflineModelProgress) => void) =>
     on<OfflineModelProgress>('replace-translation-pack-progress', payload => listener(payload)),
+
+  // ========== Bots（全能数字员工） ==========
+  botsGetSnapshot: () => invoke<BotsSnapshot>('bots_get_snapshot'),
+  botsListTemplates: () => invoke<BotTemplate[]>('bots_list_templates'),
+  botsCreate: (input: BotCreateInput) => invoke<BotCreatedResult>('bots_create', { input }),
+  botsOpenHomeChat: (botId: string) =>
+    invoke<{ conversation: BotConversationRef }>('bots_open_home_chat', { botId }),
+  botsCreateTopicChat: (botId: string, title?: string) =>
+    invoke<{ conversation: BotConversationRef }>('bots_create_topic_chat', { botId, title }),
+  botsUpdate: (botId: string, patch: BotUpdateInput) =>
+    invoke<BotSummary>('bots_update', { botId, patch }),
+  botsReorder: (orderedIds: string[]) =>
+    invoke<BotsSnapshot>('bots_reorder', { orderedIds }),
+  botsDelete: (botId: string, deleteHomeFolder = false) =>
+    invoke<{ success: boolean }>('bots_delete', { botId, deleteHomeFolder }),
+  botsReadHomeDoc: (botId: string, fileName: 'SOUL.md' | 'MEMORY.md') =>
+    invoke<BotHomeDocument>('bots_read_home_doc', { botId, fileName }),
+  botsWriteHomeDoc: (
+    botId: string,
+    fileName: 'SOUL.md' | 'MEMORY.md',
+    content: string,
+    expectedSignature?: string,
+  ) => invoke<BotHomeDocument>('bots_write_home_doc', { botId, fileName, content, expectedSignature }),
+  botsMarkItemsSeen: (botId: string, seenEventId?: number) =>
+    invoke<{ success: boolean }>('bots_mark_items_seen', { botId, seenEventId }),
+  botsListItems: (botId: string, includeClosed = false) =>
+    invoke<BotItem[]>('bots_list_items', { botId, includeClosed }),
+  botsGetItemDetail: (botId: string, number: number) =>
+    invoke<BotItemDetail>('bots_get_item_detail', { botId, number }),
+  botsSaveItem: (botId: string, input: OwnerSaveItemInput) =>
+    invoke<BotItem>('bots_save_item', { botId, input }),
+  botsCommentItem: (botId: string, number: number, body: string, wakeBot = true, requestId?: string) =>
+    invoke<BotItem>('bots_comment_item', { botId, number, body, wakeBot, requestId }),
+  botsAnswerNeedsYou: (
+    botId: string,
+    number: number,
+    answers: Record<string, string | string[]>,
+    note: string | null | undefined,
+    requestId: string,
+  ) => invoke<BotItem>('bots_answer_needs_you', { botId, number, answers, note, requestId }),
+  botsListMemoryHistory: (botId: string, limit = 50) =>
+    invoke<BotMemoryHistoryEntry[]>('bots_list_memory_history', { botId, limit }),
+  botsUndoMemoryChange: (botId: string, historyId: string) =>
+    invoke<BotHomeDocument>('bots_undo_memory_change', { botId, historyId }),
+  botsRunTidyUpNow: (botId: string) =>
+    invoke<TidyUpOutcome>('bots_run_tidy_up_now', { botId }),
+  onBotsChanged: (listener: (snapshot: BotsSnapshot) => void) =>
+    on<BotsSnapshot>('bots-changed', (payload) => listener(payload)),
 }

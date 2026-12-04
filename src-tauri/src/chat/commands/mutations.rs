@@ -1059,6 +1059,7 @@ pub(crate) async fn fork_conversation_snapshot(
         folder: source.folder.clone(),
         project_id: source.project_id.clone(),
         set_id: source.set_id.clone(),
+        bot_id: source.bot_id.clone(),
         context_state: if source.agent_runtime.is_external() {
             ConversationContextState::default()
         } else {
@@ -1809,6 +1810,9 @@ pub(crate) async fn chat_update_conversation(
                 conversation.archived = a;
             }
             if let Some(folder) = folder {
+                if conversation.bot_id.is_some() && !folder.trim().is_empty() {
+                    return Err("Bot 对话与项目互斥，无法移入项目文件夹".into());
+                }
                 let trimmed = folder.trim();
                 conversation.folder = if trimmed.is_empty() {
                     None
@@ -1826,6 +1830,9 @@ pub(crate) async fn chat_update_conversation(
                     conversation.project_id = None;
                     conversation.folder = None;
                 } else {
+                    if conversation.bot_id.is_some() {
+                        return Err("Bot 对话与项目互斥，无法移入项目".into());
+                    }
                     let project = find_project_by_id(&app, trimmed)?;
                     conversation.project_id = Some(project.id);
                     conversation.folder = Some(project.name);
@@ -1837,6 +1844,9 @@ pub(crate) async fn chat_update_conversation(
                 if trimmed.is_empty() {
                     conversation.set_id = None;
                 } else {
+                    if conversation.bot_id.is_some() {
+                        return Err("Bot 对话与集互斥，无法移入集".into());
+                    }
                     let set = find_set_by_id(&app, trimmed)?;
                     conversation.set_id = Some(set.id);
                     // 集与项目互斥：归入集即移出项目/文件夹
@@ -2073,6 +2083,9 @@ pub(crate) async fn chat_bulk_update_conversations(
             // 集与项目互斥：若两者都传，set 优先（与单条 update 一致的产品语义可调整；
             // 前端批量条一次只发一种归属）。
             if let Some(set_id_opt) = &set_patch {
+                if conversation.bot_id.is_some() && set_id_opt.is_some() {
+                    return Ok(false);
+                }
                 let next = set_id_opt.clone();
                 if conversation.set_id != next {
                     conversation.set_id = next;
@@ -2083,6 +2096,9 @@ pub(crate) async fn chat_bulk_update_conversations(
                     changed = true;
                 }
             } else if let Some((proj_id, folder)) = &project_patch {
+                if conversation.bot_id.is_some() && proj_id.is_some() {
+                    return Ok(false);
+                }
                 if conversation.project_id != *proj_id || conversation.folder != *folder {
                     conversation.project_id = proj_id.clone();
                     conversation.folder = folder.clone();

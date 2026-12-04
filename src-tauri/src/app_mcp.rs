@@ -516,6 +516,17 @@ impl Backend for AppBackend {
                     (writable && crate::scheduled_tasks::tools::mcp_enabled(app))
                         .then(webhook::definition),
                 )
+                .chain(
+                    writable
+                        .then(|| {
+                            crate::bots::tools::mcp_definitions_for_conversation(
+                                app,
+                                conversation_id,
+                            )
+                        })
+                        .into_iter()
+                        .flatten(),
+                )
                 .collect()
             }
             _ => Vec::new(),
@@ -583,6 +594,22 @@ impl Backend for AppBackend {
                         .call(app, conversation_id, grant, files, arguments)
                         .await?
                         .into());
+                }
+                if crate::bots::tools::is_bot_tool_name(name) {
+                    crate::chat::orchestration::workspace_source(
+                        app,
+                        conversation_id,
+                        grant,
+                        true,
+                    )?;
+                    return crate::bots::tools::execute_bot_tool(
+                        app,
+                        conversation_id,
+                        name,
+                        arguments,
+                    )
+                    .await
+                    .map(Into::into);
                 }
                 if let Some(tool) = developer::find(name) {
                     return tool.call(app, conversation_id, grant, arguments).await;

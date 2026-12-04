@@ -463,6 +463,7 @@ pub(super) fn reusable_blank_index_matches(
     // 归档对话只出现在对话库「归档」书架。复用它当新对话，侧栏会在乐观行剪掉后把它吃掉：
     // 用户只能在生成中看到这条会话，结束后找不到。
     !item.archived
+        && item.bot_id.is_none()
         && item.message_count == 0
         && item.provider_id == provider_id
         && item.model == model
@@ -506,7 +507,7 @@ pub fn find_reusable_blank_conversation(
                 continue;
             }
         };
-        if conversation.archived {
+        if conversation.archived || conversation.bot_id.is_some() {
             continue;
         }
         if conversation.messages.is_empty()

@@ -170,6 +170,7 @@ import {
 } from './streamApply'
 import { isPlanApproval } from './toolApproval'
 import { PendingInteractionSlot } from './PendingInteractionSlot'
+import { isBotKickoffMessage } from '../api/botContracts'
 
 const AssistantCenter = lazy(() => import('./AssistantCenter').then((module) => ({
   default: module.AssistantCenter,
@@ -704,7 +705,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     try {
       const complete = await chatApi.getConversation(current.id)
       if (!isCurrentConversationNavigation(lease) || currentConversationIdRef.current !== current.id) return null
-      return complete.messages.filter(message => message.role === 'user').map(message => message.content)
+      return complete.messages
+        .filter(message => message.role === 'user' && !isBotKickoffMessage(message.content))
+        .map(message => message.content)
     } catch (error) {
       if (isCurrentConversationNavigation(lease) && currentConversationIdRef.current === current.id) {
         setStreamErrorForConversation(current.id, '读取输入历史失败，请重试。')
@@ -2796,7 +2799,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     usesExternalRuntime,
     externalAgentName: activeAgentRuntime.externalAgentId ?? null,
     conversationId: currentConversation?.id ?? null,
-    inputHistory: currentConversation?.messages.filter((message) => message.role === 'user').map((message) => message.content),
+    inputHistory: currentConversation?.messages
+      .filter((message) => message.role === 'user' && !isBotKickoffMessage(message.content))
+      .map((message) => message.content),
     onLoadInputHistory: isPartialConversation(currentConversation) ? loadInputHistory : undefined,
     knowledgeBaseIds: composerKnowledgeBaseIds,
     onChangeKnowledgeBaseIds: handleChangeKnowledgeBaseIds,
@@ -3268,6 +3273,11 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
               openTabRequest={dock.openTabRequest}
               workdir={dockWorkdir}
               lang={uiLang}
+              botId={currentConversation?.bot_id ?? currentConversation?.botId ?? null}
+              onBotDeleted={() => {
+                handleSidebarConversationDeleted()
+                refreshSidebar()
+              }}
               conversationId={currentConversation?.id ?? null}
               conversationMessages={currentConversation?.messages}
               externalAgentId={usesExternalRuntime ? activeAgentRuntime.externalAgentId ?? undefined : undefined}

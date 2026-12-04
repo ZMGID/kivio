@@ -247,7 +247,17 @@ const CHAT_DOCK_TREE_EXPANDED_KEY = 'kivio-chat-dock-tree-expanded'
 /** 每项目展开状态 map 的最大项目键数（超出时丢弃最旧的键）。 */
 const DOCK_TREE_EXPANDED_MAX_KEYS = 50
 
-export type RememberedDockTab = 'files' | 'git' | 'pulls' | 'terminal' | 'tasks' | 'devices' | 'preview'
+export type RememberedDockTab =
+  | 'bot_items'
+  | 'bot_memory'
+  | 'bot_settings'
+  | 'files'
+  | 'git'
+  | 'pulls'
+  | 'terminal'
+  | 'tasks'
+  | 'devices'
+  | 'preview'
 
 export function getRememberedDockOpen(): boolean {
   return getLocalStorageItem(CHAT_DOCK_OPEN_KEY) === '1'
