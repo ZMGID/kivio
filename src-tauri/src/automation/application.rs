@@ -49,6 +49,16 @@ pub(crate) fn begin_run(
         .map_err(|error| error.to_string())
 }
 
+pub(super) fn update_run_history_fallback(
+    app: &AppHandle,
+    record: &super::types::AutomationRun,
+    error: Option<&str>,
+) {
+    app.state::<AppState>()
+        .automation_runs
+        .update_history_fallback(record, error);
+}
+
 pub(crate) fn finish_run_slot(app: &AppHandle, automation_id: &str, run_id: &str) {
     app.state::<AppState>()
         .automation_runs

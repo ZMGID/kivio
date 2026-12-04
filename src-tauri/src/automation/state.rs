@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::types::{ActiveAutomationRun, AutomationRun};
 
 const DEFAULT_MAX_CONCURRENT_RUNS: usize = 4;
 
@@ -27,6 +29,7 @@ impl fmt::Display for BeginRunError {
 #[derive(Debug)]
 struct ActiveRun {
     id: String,
+    history_fallback: Option<Arc<ActiveAutomationRun>>,
     agent_nodes: Vec<String>,
     cancelled: bool,
 }
@@ -82,6 +85,7 @@ impl AutomationRunState {
             automation_id.to_owned(),
             ActiveRun {
                 id: run_id.to_owned(),
+                history_fallback: None,
                 agent_nodes,
                 cancelled: false,
             },
@@ -89,8 +93,27 @@ impl AutomationRunState {
         Ok(())
     }
 
-    pub(crate) fn active_run(&self, automation_id: &str) -> Option<String> {
-        self.active().get(automation_id).map(|run| run.id.clone())
+    pub(super) fn active_run(
+        &self,
+        automation_id: &str,
+    ) -> Option<(String, Option<Arc<ActiveAutomationRun>>)> {
+        let slots = self.active();
+        let active = slots.get(automation_id)?;
+        Some((active.id.clone(), active.history_fallback.clone()))
+    }
+
+    pub(super) fn update_history_fallback(&self, record: &AutomationRun, error: Option<&str>) {
+        let fallback = error.map(|detail| {
+            Arc::new(ActiveAutomationRun {
+                record: record.clone(),
+                history_error: Some(detail.to_owned()),
+            })
+        });
+        if let Some(active) = self.active().get_mut(&record.automation_id) {
+            if active.id == record.id {
+                active.history_fallback = fallback;
+            }
+        }
     }
 
     pub(crate) fn is_active(&self, automation_id: &str, run_id: &str) -> bool {
@@ -159,7 +182,10 @@ mod tests {
             runs.begin("c", "run-c", vec![]),
             Err(BeginRunError::AtCapacity { max: 2 })
         );
-        assert_eq!(runs.active_run("a").as_deref(), Some("run-a"));
+        assert_eq!(
+            runs.active_run("a").map(|(id, _)| id).as_deref(),
+            Some("run-a")
+        );
         assert!(runs.is_active("b", "run-b"));
         assert_eq!(runs.active_automation_ids().len(), 2);
     }
@@ -183,12 +209,53 @@ mod tests {
     }
 
     #[test]
+    fn active_run_preserves_unsaved_results_until_history_recovers_or_the_run_finishes() {
+        let runs = AutomationRunState::default();
+        let record: AutomationRun = serde_json::from_value(serde_json::json!({
+            "id": "current",
+            "automationId": "automation",
+            "origin": "manual",
+            "status": "running",
+            "startedAt": "0001",
+            "nodes": [{"nodeId": "set", "nodeType": "action.set", "status": "success", "output": "result"}]
+        }))
+        .unwrap();
+        runs.begin(&record.automation_id, &record.id, vec![])
+            .unwrap();
+        let (_, fallback) = runs.active_run(&record.automation_id).unwrap();
+        assert!(fallback.is_none());
+
+        runs.update_history_fallback(&record, Some("disk full"));
+        let (_, fallback) = runs.active_run(&record.automation_id).unwrap();
+        let snapshot = serde_json::to_value(&*fallback.unwrap()).unwrap();
+        assert_eq!(snapshot["historyError"], "disk full");
+        assert_eq!(snapshot["status"], "running");
+        assert_eq!(snapshot["nodes"][0]["output"], "result");
+
+        let mut old = record.clone();
+        old.id = "old".into();
+        runs.update_history_fallback(&old, None);
+        let (_, fallback) = runs.active_run(&record.automation_id).unwrap();
+        assert_eq!(fallback.unwrap().record.id, "current");
+
+        runs.update_history_fallback(&record, None);
+        let (_, fallback) = runs.active_run(&record.automation_id).unwrap();
+        assert!(fallback.is_none());
+        runs.update_history_fallback(&record, Some("disk full"));
+        runs.finish(&record.automation_id, &record.id);
+        assert!(runs.active_run(&record.automation_id).is_none());
+    }
+
+    #[test]
     fn stale_finish_does_not_remove_a_different_active_run() {
         let runs = AutomationRunState::with_capacity(1);
         runs.begin("a", "current", vec![]).unwrap();
 
         runs.finish("a", "stale");
 
-        assert_eq!(runs.active_run("a").as_deref(), Some("current"));
+        assert_eq!(
+            runs.active_run("a").map(|(id, _)| id).as_deref(),
+            Some("current")
+        );
     }
 }

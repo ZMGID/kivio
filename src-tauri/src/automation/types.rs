@@ -278,6 +278,16 @@ pub struct AutomationRun {
     pub nodes: Vec<AutomationRunNode>,
 }
 
+/// IPC view of an active run. Only the persisted record belongs on disk.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveAutomationRun {
+    #[serde(flatten)]
+    pub(super) record: AutomationRun,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) history_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationRunSummary {

@@ -479,6 +479,7 @@ impl RunProgress {
             }
         }
         self.history_error = error;
+        application::update_run_history_fallback(app, &self.record, self.history_error.as_deref());
     }
 
     fn finish(&mut self, app: &AppHandle, status: &str, error: Option<String>) {
