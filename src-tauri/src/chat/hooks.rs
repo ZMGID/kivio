@@ -570,12 +570,11 @@ async fn run_http_hook(hook: &HookDef, body: &str) -> Result<(), String> {
     // leak the payload and make an otherwise healthy local integration depend on proxy health.
     let direct = reqwest::Url::parse(hook.url.trim())
         .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .is_some_and(|host| {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
+        .is_some_and(|url| match url.host() {
+            Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
         });
     let client = if direct {
         crate::api::build_loopback_http_client()
@@ -905,10 +904,19 @@ mod tests {
         delay: std::time::Duration,
         accepted: Option<std::sync::Arc<AtomicBool>>,
     ) -> String {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind hook http fixture");
+        respond_to_http_once(listener, status_line, delay, accepted)
+    }
+
+    fn respond_to_http_once(
+        listener: tokio::net::TcpListener,
+        status_line: &'static str,
+        delay: std::time::Duration,
+        accepted: Option<std::sync::Arc<AtomicBool>>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let addr = listener.local_addr().expect("local addr");
         tokio::spawn(async move {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -944,6 +952,59 @@ mod tests {
             failures.try_recv().is_err(),
             "2xx http hook should not report failure"
         );
+    }
+
+    #[tokio::test]
+    async fn ipv6_loopback_hook_bypasses_the_inherited_http_proxy() {
+        use std::io::ErrorKind;
+
+        const CHILD: &str = "KIVIO_TEST_IPV6_HOOK_PROXY";
+        if std::env::var_os(CHILD).is_none() {
+            let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            proxy.set_nonblocking(true).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env_remove("http_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy")
+                .env(
+                    "HTTP_PROXY",
+                    format!("http://{}", proxy.local_addr().unwrap()),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                matches!(proxy.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
+                "the inherited proxy received a connection for an IPv6 loopback hook"
+            );
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let listener = match tokio::net::TcpListener::bind("[::1]:0").await {
+            Ok(listener) => listener,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
+                ) =>
+            {
+                eprintln!("IPv6 loopback unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("could not bind IPv6 hook fixture: {error}"),
+        };
+        let url = respond_to_http_once(listener, "200 OK", std::time::Duration::ZERO, None);
+        let mut hook = http_hook(&url, "POST");
+        hook.timeout_ms = 2_000;
+        run_http_hook(&hook, "{}").await.unwrap();
     }
 
     #[tokio::test]
