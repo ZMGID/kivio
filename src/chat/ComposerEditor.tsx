@@ -176,7 +176,7 @@ export interface ComposerEditorHandle {
   readonly selectedText: string
   selectionStart: number
   selectionEnd: number
-  focus: (options?: FocusOptions) => void
+  focus: (options?: FocusOptions & { caret?: 'end' }) => void
   setSelectionRange: (start: number, end: number) => void
   select: () => void
   replaceText: (start: number, end: number, text: string) => void
@@ -207,6 +207,13 @@ type Props = {
   onAnimationEnd?: AnimationEventHandler<HTMLDivElement>
 }
 
+function restoredDraftLineStartDirection(event: KeyboardEvent): 'backward' | 'left' | null {
+  if (event.altKey || event.ctrlKey || event.shiftKey) return null
+  if (event.metaKey) return isMac && event.key === 'ArrowLeft' ? 'left' : null
+  // macOS WebKit reserves physical Home for scrolling.
+  return event.key === 'Home' && !(isMac && /Apple Computer/.test(navigator.vendor)) ? 'backward' : null
+}
+
 /** Owns rich editing/selection/history; InputBar still owns the serializable draft. */
 export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function ComposerEditor(props, ref) {
   const mount = useRef<HTMLDivElement>(null)
@@ -215,10 +222,12 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
   current.current = props
   const scope = useRef(props.scopeKey)
   const pendingInsertions = useRef(new Set<AttachmentInsertionAnchor>())
+  const restoredDraft = useRef<ProseNode | null>(null)
   const [, finishComposition] = useState(0)
 
   useImperativeHandle(ref, () => {
     const selection = (start: number, end: number) => {
+      restoredDraft.current = null
       const view = viewRef.current
       if (!view) return
       const from = documentPosition(view.state.doc, start, { bias: start === end ? 1 : -1 })
@@ -238,7 +247,16 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
       set selectionStart(start: number) { selection(start, Math.max(start, this.selectionEnd)) },
       set selectionEnd(end: number) { selection(Math.min(this.selectionStart, end), end) },
       setSelectionRange: selection,
-      focus(options) { viewRef.current?.dom.focus(options) },
+      focus(options) {
+        const view = viewRef.current
+        if (!view) return
+        view.dom.focus(options)
+        if (options?.caret === 'end') {
+          const end = plainText(view.state.doc).length
+          selection(end, end)
+          if (view.hasFocus() && view.editable) restoredDraft.current = view.state.doc
+        }
+      },
       select() { const v = viewRef.current; if (v) selectAll(v.state, v.dispatch) },
       replaceText(start, end, text) {
         const view = viewRef.current
@@ -318,40 +336,45 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
     if (!mount.current) return
     let compositionJustEnded = false
     let compositionTimer: ReturnType<typeof setTimeout> | undefined
-    let lineBoundaryKey: string | null = null
-    function acceptNativeLineStart() {
-      if (!lineBoundaryKey || !view.hasFocus() || view.composing) return
-      const selection = view.dom.ownerDocument.getSelection()
-      if (!selection?.isCollapsed || !selection.focusNode || !view.dom.contains(selection.focusNode)
-        || view.posAtDOM(selection.focusNode, selection.focusOffset) !== 0) return
+    let lineBoundaryKey: {
+      event: KeyboardEvent
+      recovery: { doc: ProseNode; direction: 'backward' | 'left'; scrollTop: number } | null
+    } | null = null
+
+    function acceptNativeLineStart(onKeyUp = false) {
+      if (!lineBoundaryKey || lineBoundaryKey.event.defaultPrevented || !view.hasFocus() || view.composing
+        || !(view.state.selection instanceof TextSelection) || !view.state.selection.empty) return
+      const dom = view.dom
+      const selection = dom.ownerDocument.getSelection()
+      if (!selection?.isCollapsed || !selection.focusNode || !dom.contains(selection.focusNode)) return
+      const { doc } = view.state
+      let caret = view.posAtDOM(selection.focusNode, selection.focusOffset)
+      if (caret !== 0) {
+        const recovery = lineBoundaryKey.recovery
+        // A late focus write can erase the native movement before its event is
+        // delivered. Retry only the first line-start key of a restored plain
+        // draft that is still at the original caret.
+        if (!onKeyUp || recovery?.doc !== doc || caret !== doc.content.size
+          || view.state.selection.head !== caret || doc.childCount !== 1 || !doc.firstChild?.isText
+          || !selection.modify) return
+        // Physical Home can scroll an overflowing editor toward the top. A
+        // downward scroll instead shows it brought the restored caret into view.
+        const canScroll = dom.scrollHeight > dom.clientHeight || dom.scrollWidth > dom.clientWidth
+        if (recovery.direction === 'backward' && canScroll && dom.scrollTop <= recovery.scrollTop) return
+        selection.modify('move', recovery.direction, 'lineboundary')
+        if (!selection.focusNode || !dom.contains(selection.focusNode)) return
+        caret = view.posAtDOM(selection.focusNode, selection.focusOffset)
+      }
       lineBoundaryKey = null
-      // An explicit keyboard move to the document start can look like a focus
-      // reset to ProseMirror. Accept the native caret before its observer runs.
-      const start = TextSelection.create(view.state.doc, 0)
-      if (!start.eq(view.state.selection)) view.dispatch(view.state.tr.setSelection(start))
+      // Commit before ProseMirror can mistake a native move to the start for
+      // a browser focus reset.
+      const next = TextSelection.create(doc, caret)
+      if (!next.eq(view.state.selection)) view.dispatch(view.state.tr.setSelection(next))
     }
 
-    function moveToLineBoundary(event: KeyboardEvent): boolean {
-      if (event.altKey || event.ctrlKey || event.shiftKey) return false
-      let direction: 'backward' | 'forward' | 'left' | 'right'
-      if (isMac && event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
-        direction = event.key === 'ArrowLeft' ? 'left' : 'right'
-      } else if (!event.metaKey && (event.key === 'Home' || event.key === 'End')
-        && !(isMac && /Apple Computer/.test(navigator.vendor))) {
-        direction = event.key === 'Home' ? 'backward' : 'forward'
-      } else {
-        return false
-      }
-      const selection = view.dom.ownerDocument.getSelection()
-      if (!selection?.modify || !view.dom.contains(selection.focusNode) || !view.dom.contains(selection.anchorNode)) return false
-      // Let the browser find the visual line boundary, then commit the position
-      // before focus synchronization can restore the previous editor selection.
-      selection.modify('move', direction, 'lineboundary')
-      if (!selection.focusNode || !view.dom.contains(selection.focusNode)) return false
-      const caret = view.posAtDOM(selection.focusNode, selection.focusOffset)
-      const next = TextSelection.create(view.state.doc, caret)
-      if (!next.eq(view.state.selection)) view.dispatch(view.state.tr.setSelection(next).scrollIntoView())
-      return true
+    function cancelLineBoundaryInput() {
+      lineBoundaryKey = null
+      restoredDraft.current = null
     }
     const normalize = new Plugin({
       appendTransaction(transactions, _old, state) {
@@ -402,10 +425,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
       },
       handleKeyDown(_view, event) {
         current.current.onKeyDown(event)
-        if (event.defaultPrevented) return true
-        if (!lineBoundaryKey || !moveToLineBoundary(event)) return false
-        lineBoundaryKey = null
-        return true
+        return event.defaultPrevented
       },
       handleDoubleClickOn(view, _pos, node, nodePos) {
         if (node.type !== schema.nodes.attachment) return false
@@ -416,9 +436,15 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
         keydown(view, event) {
           const movingToLineBoundary = event.key === 'Home' || event.key === 'End'
             || (event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight'))
-          lineBoundaryKey = movingToLineBoundary && !event.defaultPrevented && view.editable
-            && !view.composing && !event.isComposing && event.keyCode !== 229 && !compositionJustEnded
-            ? event.key : null
+          lineBoundaryKey = null
+          if (movingToLineBoundary && !event.defaultPrevented && view.editable
+            && !view.composing && !event.isComposing && event.keyCode !== 229 && !compositionJustEnded) {
+            const doc = restoredDraft.current
+            const direction = doc && event.isTrusted && restoredDraftLineStartDirection(event)
+            const recovery = doc && direction ? { doc, direction, scrollTop: view.dom.scrollTop } : null
+            lineBoundaryKey = { event, recovery }
+          }
+          if (!['Meta', 'Alt', 'Shift', 'Control'].includes(event.key)) restoredDraft.current = null
           // Handle send before ProseMirror's 500ms Safari composition heuristic.
           // Candidate confirmation must still stay with the native IME.
           if (event.key !== 'Enter' || event.shiftKey || current.current.readOnly
@@ -427,18 +453,19 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
           return event.defaultPrevented
         },
         keyup(_view, event) {
-          if (event.key === lineBoundaryKey) {
-            acceptNativeLineStart()
+          if (event.key === lineBoundaryKey?.event.key) {
+            acceptNativeLineStart(true)
             lineBoundaryKey = null
           }
           compositionJustEnded = false
           return false
         },
-        blur() { lineBoundaryKey = null; return false },
-        pointerdown() { lineBoundaryKey = null; return false },
+        blur() { cancelLineBoundaryInput(); return false },
+        pointerdown() { cancelLineBoundaryInput(); return false },
+        wheel() { cancelLineBoundaryInput(); return false },
         contextmenu(_view, event) { current.current.onContextMenu(event); return event.defaultPrevented },
         compositionstart(view) {
-          lineBoundaryKey = null
+          cancelLineBoundaryInput()
           // Preedit text is visible before the draft updates; hide the overlay now.
           view.dom.dataset.empty = 'false'
           return false
@@ -528,10 +555,12 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
     })
     viewRef.current = view
     const ownerDocument = view.dom.ownerDocument
-    ownerDocument.addEventListener('selectionchange', acceptNativeLineStart, true)
+    const onSelectionChange = () => acceptNativeLineStart()
+    ownerDocument.addEventListener('selectionchange', onSelectionChange, true)
     const pending = pendingInsertions.current
     return () => {
-      ownerDocument.removeEventListener('selectionchange', acceptNativeLineStart, true)
+      ownerDocument.removeEventListener('selectionchange', onSelectionChange, true)
+      cancelLineBoundaryInput()
       clearTimeout(compositionTimer)
       pending.clear()
       viewRef.current = null

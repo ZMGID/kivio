@@ -1468,10 +1468,7 @@ export const InputBar = memo(function InputBar({
     if (!autoFocus || (disabled && !draftOnly)) return
     requestAnimationFrame(() => {
       if (shouldComposerAutoFocus(document.activeElement)) {
-        const el = editorRef.current
-        el?.focus({ preventScroll: true })
-        // 恢复草稿后光标应落到末尾，而非开头，省得每次手动移到最后再输入。
-        if (el) el.selectionStart = el.selectionEnd = el.value.length
+        editorRef.current?.focus({ preventScroll: true, caret: 'end' })
       }
     })
   }, [autoFocus, disabled, draftOnly])

@@ -69,54 +69,68 @@ test('keeps the effort fill and knob on the previewed step while dragging in eit
   await expect(step('Medium')).toBeChecked()
 })
 
-function expectTextCaret(editor, offset) {
-  return expect.poll(() => editor.evaluate(element => {
+function readTextCaret(editor) {
+  return editor.evaluate(element => {
     const selection = getSelection()
     if (!selection?.isCollapsed || !element.contains(selection.focusNode)) return null
     const before = document.createRange()
     before.selectNodeContents(element)
     before.setEnd(selection.focusNode, selection.focusOffset)
     return before.toString().length
-  })).toBe(offset)
+  })
 }
 
-test('keeps the line-start caret when focus settles before the key selection event', async ({ browserName, page }) => {
-  const macWebKit = browserName === 'webkit' && process.platform === 'darwin'
-  const home = macWebKit ? 'ArrowLeft' : 'Home'
-  const initialTime = new Date(2026, 0, 1)
-  await page.clock.install({ time: initialTime })
-  await page.clock.pauseAt(new Date(initialTime.getTime() + 1000))
-  await page.addInitScript(() => {
-    window.addEventListener('selectionchange', event => {
-      if (window.holdComposerSelectionEvents) event.stopImmediatePropagation()
-    }, true)
+function expectTextCaret(editor, offset) {
+  return expect.poll(() => readTextCaret(editor)).toBe(offset)
+}
+
+for (const [shape, draft] of [
+  ['one line', 'Restored draft'],
+  ['a hard line break', 'First line\nSecond line'],
+  ['a soft wrap', 'A restored draft across several visual lines. '.repeat(3) + 'End'],
+  ['a scrollable draft', Array.from({ length: 30 }, (_, line) => `Line ${line + 1} Words`).join('\n')],
+]) {
+  test(`keeps the native line-start caret when focus settles before the key selection event in ${shape}`, async ({ browserName, page }) => {
+    const macWebKit = browserName === 'webkit' && process.platform === 'darwin'
+    const home = macWebKit ? 'ArrowLeft' : 'Home'
+    const initialTime = new Date(2026, 0, 1)
+    await page.clock.install({ time: initialTime })
+    await page.clock.pauseAt(new Date(initialTime.getTime() + 1000))
+    await page.addInitScript(() => {
+      window.addEventListener('selectionchange', event => {
+        if (window.holdComposerSelectionEvents) event.stopImmediatePropagation()
+      }, true)
+    })
+    await page.goto(`/scripts/fixtures/chat-composer.html?draft=${encodeURIComponent(draft)}`)
+    const composer = page.getByRole('textbox')
+    await expect(composer).toBeAttached()
+    await page.keyboard.press('Home')
+    await expect(composer).not.toBeFocused()
+
+    await page.clock.runFor(16)
+    await expect(composer).toBeFocused()
+    await expectTextCaret(composer, draft.length)
+
+    // Let the real key move the DOM caret, while withholding its selection event
+    // until the pending focus work has had a chance to restore the old caret.
+    await page.evaluate(() => { window.holdComposerSelectionEvents = true })
+    if (macWebKit) await page.keyboard.down('Meta')
+    await page.keyboard.down(home)
+    const nativeLineStart = await readTextCaret(composer)
+    expect(nativeLineStart).not.toBeNull()
+    if (shape === 'one line') expect(nativeLineStart).toBe(0)
+    else expect(nativeLineStart).toBeGreaterThan(0)
+    expect(nativeLineStart).toBeLessThan(draft.length)
+    await page.clock.runFor(100)
+    await page.evaluate(() => { window.holdComposerSelectionEvents = false })
+    await page.keyboard.up(home)
+    if (macWebKit) await page.keyboard.up('Meta')
+
+    await expectTextCaret(composer, nativeLineStart)
+    await page.keyboard.insertText('!')
+    await expect(composer).toHaveText(`${draft.slice(0, nativeLineStart)}!${draft.slice(nativeLineStart)}`)
   })
-  const draft = 'Restored draft'
-  await page.goto(`/scripts/fixtures/chat-composer.html?draft=${encodeURIComponent(draft)}`)
-  const composer = page.getByRole('textbox')
-  await expect(composer).toBeAttached()
-  await page.keyboard.press('Home')
-  await expect(composer).not.toBeFocused()
-
-  await page.clock.runFor(16)
-  await expect(composer).toBeFocused()
-  await expectTextCaret(composer, draft.length)
-
-  // Drive the real browser key while postponing delivery of its selection event.
-  // Finish the work queued on focus before releasing the key and the notification.
-  await page.evaluate(() => { window.holdComposerSelectionEvents = true })
-  if (macWebKit) await page.keyboard.down('Meta')
-  await page.keyboard.down(home)
-  await expectTextCaret(composer, 0)
-  await page.clock.runFor(100)
-  await page.evaluate(() => { window.holdComposerSelectionEvents = false })
-  await page.keyboard.up(home)
-  if (macWebKit) await page.keyboard.up('Meta')
-
-  await expectTextCaret(composer, 0)
-  await page.keyboard.insertText('!')
-  await expect(composer).toHaveText(`!${draft}`)
-})
+}
 
 test('uses native line-start and line-end keys on the current composer line', async ({ browserName, page }) => {
   const macWebKit = browserName === 'webkit' && process.platform === 'darwin'
@@ -142,6 +156,59 @@ test('uses native line-start and line-end keys on the current composer line', as
   await page.keyboard.press(end)
   await expectTextCaret(composer, draft.length)
 })
+
+test('collapses a selected slash command at its right edge on macOS', async ({ page }) => {
+  test.skip(process.platform !== 'darwin', 'Uses the macOS line navigation shortcut')
+  const draft = '/plan Some plain text\nMore'
+  await page.goto(`/scripts/fixtures/chat-composer.html?draft=${encodeURIComponent(draft)}`)
+  const editor = page.getByRole('textbox')
+  const token = editor.locator('.chat-composer-command')
+  await expect(token).toHaveText('/plan')
+  const position = await editor.evaluate(element => {
+    const text = [...element.childNodes].find(node => node.textContent.startsWith(' Some'))
+    const range = document.createRange()
+    range.setStart(text, 1)
+    range.collapse(true)
+    const bounds = range.getBoundingClientRect()
+    return { x: bounds.left, y: (bounds.top + bounds.bottom) / 2 }
+  })
+  await page.mouse.click(position.x, position.y)
+  await expectTextCaret(editor, 6)
+  await page.keyboard.press('Meta+ArrowLeft')
+  await expectTextCaret(editor, 0)
+  await page.keyboard.press('ArrowRight')
+  await expect(token).toHaveClass(/ProseMirror-selectednode/)
+  await page.keyboard.press('Meta+ArrowRight')
+  await expectTextCaret(editor, 5)
+  await expect(token).not.toHaveClass(/ProseMirror-selectednode/)
+})
+
+for (const key of ['Home', 'End']) {
+  test(`keeps the caret while physical ${key} scrolls a long draft in macOS Chromium`, async ({ browserName, page }) => {
+    test.skip(browserName !== 'chromium' || process.platform !== 'darwin', 'Uses the Chromium macOS editing and scroll bindings')
+    const draft = Array.from({ length: 30 }, (_, line) => `Line ${line + 1} Words`).join('\n')
+    const caret = draft.indexOf('Line 16') + 6
+    await page.goto(`/scripts/fixtures/chat-composer.html?draft=${encodeURIComponent(draft)}`)
+    const editor = page.getByRole('textbox')
+    await expect(editor).toBeFocused()
+    const position = await editor.evaluate((element, offset) => {
+      const range = document.createRange()
+      range.setStart(element.firstChild, offset)
+      range.collapse(true)
+      element.scrollTop += range.getBoundingClientRect().top - element.getBoundingClientRect().top - element.clientHeight / 2
+      const bounds = range.getBoundingClientRect()
+      return { x: bounds.left, y: (bounds.top + bounds.bottom) / 2 }
+    }, caret)
+    await page.mouse.click(position.x, position.y)
+    await expectTextCaret(editor, caret)
+    await page.keyboard.press(key)
+    const remainingScroll = () => editor.evaluate((element, home) => (
+      home ? element.scrollTop : element.scrollHeight - element.clientHeight - element.scrollTop
+    ), key === 'Home')
+    await expect.poll(remainingScroll).toBeLessThan(1)
+    await expectTextCaret(editor, caret)
+  })
+}
 
 test('shows the local agent icon or the Kivio mascot beside the empty chat greeting', async ({ page }) => {
   await page.addInitScript(() => {
