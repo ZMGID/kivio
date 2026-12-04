@@ -960,13 +960,10 @@ pub fn header_pairs(provider: &ModelProvider) -> Vec<(String, String)> {
 }
 
 pub fn apply_headers(
-    mut request: reqwest::RequestBuilder,
+    request: reqwest::RequestBuilder,
     provider: &ModelProvider,
 ) -> reqwest::RequestBuilder {
-    for (name, value) in crate::provider_request::header_pairs(provider, None) {
-        request = request.header(name, value);
-    }
-    request
+    crate::provider_request::apply(request, provider, None)
 }
 
 #[derive(Default)]
