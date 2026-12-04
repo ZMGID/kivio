@@ -385,23 +385,52 @@ fn sqlite_reports_match_explicit_accounting_and_filters() {
 fn missing_usage_matches_accounting_source_independently_of_request_status() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = UsageLedger::default();
-    for (id, source) in [("reported", "provider_reported"), ("missing", "missing")] {
-        let record = record(id, 24, 2, 1, json!({ "usageSource": source }));
+    for (id, status, source) in [
+        ("reported-success", "success", "provider_reported"),
+        ("reported-error", "error", "provider_reported"),
+        ("missing-success", "success", "missing"),
+        ("missing-error", "error", "missing"),
+    ] {
+        let record = record(
+            id,
+            24,
+            2,
+            1,
+            json!({ "status": status, "usageSource": source }),
+        );
         ledger.append(dir.path(), &record).unwrap();
     }
-    let report = ledger
-        .stats(
-            dir.path(),
-            UsageStatsQuery {
-                range: "all".into(),
-                status: Some("missing_usage".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(report.logs.len(), 1);
-    assert_eq!(report.logs[0].id, "missing");
-    assert_eq!(report.summary.successful_requests, 1);
+
+    for (status, expected_ids, successful, missing) in [
+        ("missing_usage", ["missing-error", "missing-success"], 1, 2),
+        ("error", ["missing-error", "reported-error"], 0, 1),
+    ] {
+        let query = UsageStatsQuery {
+            range: "7d".into(),
+            status: Some(status.into()),
+            ..Default::default()
+        };
+        let report = ledger
+            .with_stats_reader(dir.path(), |reader| reader.stats(query, local(24, 2, 30)))
+            .unwrap();
+        let mut ids: Vec<_> = report
+            .logs
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, expected_ids, "{status}");
+        assert_eq!(report.total_logs, 2, "{status}");
+        assert_eq!(report.summary.total_requests, 2, "{status}");
+        assert_eq!(report.summary.successful_requests, successful, "{status}");
+        assert_eq!(report.summary.failed_requests, 2 - successful, "{status}");
+        assert_eq!(report.summary.missing_usage_requests, missing, "{status}");
+        assert_eq!(
+            report.summary.provider_reported_requests,
+            2 - missing,
+            "{status}"
+        );
+    }
 }
 
 #[test]
