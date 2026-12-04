@@ -10,4 +10,4 @@ cargo run --locked --release --manifest-path scripts/native-module-graph/Cargo.t
 
 图记录 Rust AST 中显式 `crate::` 路径和回到根的 `super::`、`self::` 路径，包括分组导入和再导出。它按源码合并各平台声明，不展开宏或 `include!`，不解析别名、未限定名称、类型分发或运行时调用。缺少边不能证明独立，强连通分量也不能证明初始化或执行顺序存在循环。
 
-`strongly_connected` 包含全部记录。`strongly_connected_without_test_only_references` 剔除标记明确要求 `test` 的模块、导入和函数内引用，保留平台分支。后者仍是源码视图，不代表任一编译配置的精确依赖图。
+`strongly_connected` 包含全部记录。`strongly_connected_without_test_only_references` 剔除标记明确要求 `test` 的模块、导入和函数内引用，保留平台分支。其中包含 `#[tokio::test]` 和 `#[cfg(test)] impl`。后者仍是源码视图，不代表任一编译配置的精确依赖图。

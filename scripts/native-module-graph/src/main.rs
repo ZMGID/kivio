@@ -32,6 +32,7 @@ struct Edge {
 
 #[derive(Default)]
 struct Scanner {
+    root: PathBuf,
     modules: BTreeSet<String>,
     files: BTreeSet<String>,
     edges: BTreeSet<Edge>,
@@ -40,7 +41,6 @@ struct Scanner {
 
 struct Module<'a> {
     scanner: &'a mut Scanner,
-    root: &'a Path,
     file: String,
     default_dir: PathBuf,
     attribute_dir: PathBuf,
@@ -68,8 +68,13 @@ fn test_only(attrs: &[Attribute]) -> bool {
         }
     }
     attrs.iter().any(|attr| {
-        attr.path().is_ident("test")
-            || attr.path().is_ident("cfg")
+        let path = attr.path();
+        let tokio_test = path.segments.len() == 2
+            && path.segments[0].ident == "tokio"
+            && path.segments[1].ident == "test";
+        path.is_ident("test")
+            || tokio_test
+            || path.is_ident("cfg")
                 && attr
                     .parse_args::<Meta>()
                     .ok()
@@ -85,26 +90,25 @@ fn path_attribute(attrs: &[Attribute]) -> Option<PathBuf> {
         if !value.path.is_ident("path") {
             return None;
         }
-        let Expr::Lit(value) = &value.value else {
-            return None;
-        };
-        let Lit::Str(value) = &value.lit else {
-            return None;
-        };
-        Some(value.value().into())
+        match &value.value {
+            Expr::Lit(syn::ExprLit {
+                lit: Lit::Str(path),
+                ..
+            }) => Some(path.value().into()),
+            _ => None,
+        }
     })
 }
 
 impl Scanner {
     fn scan_file(
         &mut self,
-        root: &Path,
         file: &Path,
         module: Vec<String>,
         inherited_test_only: bool,
         explicit_path: bool,
     ) {
-        let result = self.read_file(root, file, module, inherited_test_only, explicit_path);
+        let result = self.read_file(file, module, inherited_test_only, explicit_path);
         if let Err(error) = result {
             self.errors.push(error);
         }
@@ -112,7 +116,6 @@ impl Scanner {
 
     fn read_file(
         &mut self,
-        root: &Path,
         file: &Path,
         module: Vec<String>,
         inherited_test_only: bool,
@@ -122,7 +125,7 @@ impl Scanner {
             .canonicalize()
             .map_err(|error| format!("{}: {error}", file.display()))?;
         let relative_file = file
-            .strip_prefix(root)
+            .strip_prefix(&self.root)
             .map_err(|_| format!("{} is outside the repository", file.display()))?
             .to_string_lossy()
             .replace('\\', "/");
@@ -146,7 +149,6 @@ impl Scanner {
         };
         let mut visitor = Module {
             scanner: self,
-            root,
             file: relative_file,
             default_dir,
             attribute_dir: directory,
@@ -160,32 +162,21 @@ impl Scanner {
 
 impl Module<'_> {
     fn record(&mut self, segments: &[&syn::Ident]) {
-        let mut route = segments.iter();
-        let mut module = self.module.clone();
-        match route.next().map(|seg| seg.to_string()).as_deref() {
-            Some("crate") => module.clear(),
-            Some("self") => {}
-            Some("super") => {
-                if module.pop().is_none() {
-                    return;
-                }
-                while route
-                    .as_slice()
-                    .first()
-                    .is_some_and(|next| *next == "super")
-                {
-                    route.next();
-                    if module.pop().is_none() {
-                        return;
-                    }
-                }
-            }
-            _ => return,
-        }
-        if !module.is_empty() {
+        let [first, remaining @ ..] = segments else {
             return;
-        }
-        let Some(target) = route.next() else { return };
+        };
+        let target = if *first == "crate" || (*first == "self" && self.module.is_empty()) {
+            remaining.first()
+        } else if *first == "super" {
+            let ascents = segments.iter().take_while(|&&part| part == "super").count();
+            if ascents != self.module.len() {
+                return;
+            }
+            segments.get(ascents)
+        } else {
+            None
+        };
+        let Some(target) = target else { return };
         let line = target.span().start().line;
         let target = target.to_string();
         let owner = self.module.first().map_or("<lib>", String::as_str);
@@ -204,6 +195,13 @@ impl Module<'_> {
                 .join("::"),
             test_only: self.test_only,
         });
+    }
+
+    fn with_test_scope(&mut self, attrs: &[Attribute], visit: impl FnOnce(&mut Self)) {
+        let previous = self.test_only;
+        self.test_only |= test_only(attrs);
+        visit(self);
+        self.test_only = previous;
     }
 
     fn record_use<'a>(&mut self, tree: &'a UseTree, prefix: &mut Vec<&'a syn::Ident>) {
@@ -247,78 +245,75 @@ impl<'ast> Visit<'ast> for Module<'_> {
         visit::visit_path(self, path);
     }
 
+    fn visit_item(&mut self, item: &'ast Item) {
+        let attrs: &[_] = match item {
+            Item::Fn(item) => &item.attrs,
+            Item::Impl(item) => &item.attrs,
+            Item::Mod(item) => &item.attrs,
+            Item::Use(item) => &item.attrs,
+            _ => &[],
+        };
+        self.with_test_scope(attrs, |visitor| visit::visit_item(visitor, item));
+    }
+
     fn visit_item_use(&mut self, usage: &'ast syn::ItemUse) {
-        let previous = self.test_only;
-        self.test_only |= test_only(&usage.attrs);
         if usage.leading_colon.is_none() {
             self.record_use(&usage.tree, &mut Vec::new());
         }
-        self.test_only = previous;
-    }
-
-    fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
-        let previous = self.test_only;
-        self.test_only |= test_only(&function.attrs);
-        visit::visit_item_fn(self, function);
-        self.test_only = previous;
     }
 
     fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
-        let previous = self.test_only;
-        self.test_only |= test_only(&method.attrs);
-        visit::visit_impl_item_fn(self, method);
-        self.test_only = previous;
+        self.with_test_scope(&method.attrs, |visitor| {
+            visit::visit_impl_item_fn(visitor, method)
+        });
     }
 
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         let name = item.ident.to_string();
         let mut module = self.module.clone();
         module.push(name.clone());
-        let within_test = self.test_only || test_only(&item.attrs);
+        let path = path_attribute(&item.attrs);
         if let Some((_, items)) = &item.content {
-            let directory = self.default_dir.join(&name);
+            let directory = path.map_or_else(
+                || self.default_dir.join(&name),
+                |path| self.attribute_dir.join(path),
+            );
             let mut nested = Module {
                 scanner: self.scanner,
-                root: self.root,
                 file: self.file.clone(),
                 attribute_dir: directory.clone(),
                 default_dir: directory,
                 module,
-                test_only: within_test,
+                test_only: self.test_only,
             };
             for item in items {
                 nested.visit_item(item);
             }
             return;
         }
-        if let Some(path) = path_attribute(&item.attrs) {
-            self.scanner.scan_file(
-                self.root,
-                &self.attribute_dir.join(path),
-                module,
-                within_test,
-                true,
-            );
-            return;
-        }
-        let standard = self.default_dir.join(format!("{name}.rs"));
-        let legacy = self.default_dir.join(&name).join("mod.rs");
-        let source = match (standard.is_file(), legacy.is_file()) {
-            (true, false) => standard,
-            (false, true) => legacy,
-            _ => {
-                self.scanner.errors.push(format!(
-                    "{}:{}: expected one source for module {name} at {} or {}",
-                    self.file,
-                    item.span().start().line,
-                    standard.display(),
-                    legacy.display()
-                ));
-                return;
+        let explicit_path = path.is_some();
+        let source = if let Some(path) = path {
+            self.attribute_dir.join(path)
+        } else {
+            let standard = self.default_dir.join(format!("{name}.rs"));
+            let legacy = self.default_dir.join(&name).join("mod.rs");
+            match (standard.is_file(), legacy.is_file()) {
+                (true, false) => standard,
+                (false, true) => legacy,
+                _ => {
+                    self.scanner.errors.push(format!(
+                        "{}:{}: expected one source for module {name} at {} or {}",
+                        self.file,
+                        item.span().start().line,
+                        standard.display(),
+                        legacy.display()
+                    ));
+                    return;
+                }
             }
         };
         self.scanner
-            .scan_file(self.root, &source, module, within_test, false);
+            .scan_file(&source, module, self.test_only, explicit_path);
     }
 }
 
@@ -373,14 +368,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .map_or_else(|| PathBuf::from("."), PathBuf::from)
         .canonicalize()?;
-    let mut scanner = Scanner::default();
-    scanner.scan_file(
-        &root,
-        &root.join("src-tauri/src/lib.rs"),
-        Vec::new(),
-        false,
-        false,
-    );
+    let entry = root.join("src-tauri/src/lib.rs");
+    let mut scanner = Scanner {
+        root,
+        ..Scanner::default()
+    };
+    scanner.scan_file(&entry, Vec::new(), false, false);
     if !scanner.errors.is_empty() {
         return Err(scanner.errors.join("\n").into());
     }
