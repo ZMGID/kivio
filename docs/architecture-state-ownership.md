@@ -6,12 +6,12 @@
 
 | 原始可变字段 | 新 owner / Interface | 调用方迁移 | 生命周期与失效 | 锁顺序 / 等待约束 | 状态 |
 |---|---|---|---|---|---|
-| `external_slash_commands_cache` | `external_agents::discovery_state::ExternalDiscoveryState`；get/set cache | `slash` 等沿用 AppState 行为转发；没有 cache/map getter | 进程内；空结果短 TTL、非空长 TTL；容量 64，保留 LRU 清理 | 单次 map 锁，不跨探测 await | 已迁移 |
+| `external_slash_commands_cache` | `external_agents::discovery_state::ExternalDiscoveryState`；get/set cache | `slash` 通过 `AppState::external_discovery()` 调用领域缓存操作 | 进程内；空结果短 TTL、非空长 TTL；容量 64，保留 LRU 清理 | 单次 map 锁，不跨探测 await | 已迁移 |
 | `external_agent_models_cache` | 同上；get/set/agent-scoped invalidate/all invalidate | `external_agents/commands`、设置保存与 profile 清理通过行为方法 | 保留 probed / fallback 分别 TTL；按 `agent:cwd` 隔离；更换设置失效 | map 锁只做内存操作；探测 permit 先于缓存复查 | 已迁移 |
 | `external_detected_agents_cache` | 同上；get/set/clear availability cache | 可用性命令和后台刷新 | 进程内 TTL；原有磁盘 availability snapshot 路径与刷新策略保留 | map 锁不包围磁盘快照 I/O 或子进程 | 已迁移 |
 | `availability_probe_lock` | 同上；`acquire_availability_probe` / `try_acquire_availability_probe` | `external_agents/commands.rs` 两处等待/跳过路径 | 一次可用性探测期间持有异步 permit；退出或取消即释放 | 允许异步探测持有专用 permit；无同步 map guard 跨 await | 已迁移 |
 | `model_probe_locks` | 同上；`acquire_model_probe(key)` | 模型探测直接获取 owned permit；不再暴露 `Arc<Mutex>` | 相同 key single-flight，不同 key 并行；key 表仍按原实现存活到进程退出 | 短持 map 锁找到 permit，先释放 map 再 await permit | 已迁移 |
-| `key_cooldowns`、`active_key_idx` | `chat::provider_runtime::ProviderRuntimeState`；pick/fail/ok/prefer/sync | provider model 与设置保存保留原行为调用，AppState 只转发 | 初始化读取规范设置；60 秒冷却；provider 删除清理；无关设置变化保留 failover 指针 | pick 按 cooldown → active；其他写操作分段释放，不存在反向嵌套；无 I/O/await | 已迁移 |
+| `key_cooldowns`、`active_key_idx` | `chat::provider_runtime::ProviderRuntimeState`；pick/fail/ok/prefer/sync | 模型请求与设置保存通过 `AppState::provider_runtime()` 调用领域操作 | 初始化读取规范设置；60 秒冷却；provider 删除清理；无关设置变化保留 failover 指针 | pick 按 cooldown → active；其他写操作分段释放，不存在反向嵌套；无 I/O/await | 已迁移 |
 | `prompt_cache_key_unsupported`、`prompt_cache_retention_unsupported`、`reasoning_replay_unsupported` | 同上；各 capability 的 query/mark | OpenAI / Responses adapters | 按 endpoint 记录本进程观察到的拒绝；三类能力独立；重启清空 | 各集合私有短锁；不持锁调用 provider | 已迁移 |
 | `image_route_cache` | 同上；`image_route` / `remember_image_route` | `chat/image_generation.rs` 两处裸读写已删除 | `(provider_id, normalized_model)` 隔离；仅备用端点成功后记忆；进程内 | 锁仅围绕 get/insert；请求前释放 | 已迁移 |
 | `background_commands` | `native_tools::background_registry::BackgroundCommandRegistry`；register/snapshot(s)/complete/kill/clear/kill-all/kill-conversation | `native_tools/shell.rs` 全部调用（含 detached waiter）；`chat/commands/interaction.rs` 列表与清理；AppState 注册与退出转发 | 跨 turn 存活；显式 kill、删所属对话、退出 sweep 清理；waiter 持 `Arc<owner>`；运行中条目不因容量被淘汰 | 查找、终态转换、take kill sender、移除归属在一个短锁内；释放后发送/杀进程/删日志；Killed 不被迟到 completion 覆盖 | 已迁移 |
