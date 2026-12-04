@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { PROVIDER_RESERVED_HEADER_KEYS } from '../generated/providerRequest'
 import {
-  effectiveUserAgent,
+  customUserAgent,
   HeaderImportError,
   headerIssue,
   mergeImportedHeaders,
@@ -168,45 +168,19 @@ describe('mergeImportedHeaders', () => {
   })
 })
 
-describe('effectiveUserAgent', () => {
-  it('falls back to the builtin version when the configured one is not header-safe', () => {
-    // Rust 的 identity_version 会校验后退回内置版本。前端不校验的话，面板上那块
-    // 「实际发送的 User-Agent」显示的就是个假值。
-    for (const bad of ['1.2.3\u4e2d\u6587', '1.2.3\r\n0']) {
-      expect(effectiveUserAgent([], 'claude_code', bad), bad).toEqual({
-        value: 'claude-cli/2.1.287 (external, cli)',
-        source: 'preset',
-      })
-    }
-    // 首尾空白先 trim，剩下合法就照用（粘贴常带尾换行，那不该算非法）。
-    expect(effectiveUserAgent([], 'claude_code', '  9.9.9\n').value).toBe(
-      'claude-cli/9.9.9 (external, cli)',
-    )
+describe('customUserAgent', () => {
+  it('previews the last usable custom value, ignoring case and invalid entries', () => {
+    expect(customUserAgent([
+      { key: 'user-agent', value: 'first/1' },
+      { key: 'User-Agent', value: 'last/2' },
+      { key: ' User-Agent ', value: 'invalid name' },
+      { key: 'user-agent', value: 'invalid\nvalue' },
+    ])).toBe('last/2')
   })
 
-  it('falls back to the preset when no custom UA is set', () => {
-    expect(effectiveUserAgent([], 'claude_code', '')).toEqual({
-      value: 'claude-cli/2.1.287 (external, cli)',
-      source: 'preset',
-    })
-    expect(effectiveUserAgent([], 'codex', '1.2.3').value).toContain('codex_cli_rs/1.2.3')
-  })
-
-  it('lets a custom User-Agent win, taking the last row when duplicated', () => {
-    const result = effectiveUserAgent(
-      [
-        { key: 'user-agent', value: 'first/1' },
-        { key: 'User-Agent', value: 'last/2' },
-      ],
-      'claude_code',
-      '',
-    )
-    // Rust 侧 header_pairs 也是后写的覆盖前面的，两边必须一致。
-    expect(result).toEqual({ value: 'last/2', source: 'custom' })
-  })
-
-  it('reports none when identity is off and nothing custom is set', () => {
-    expect(effectiveUserAgent([], '', '')).toEqual({ value: null, source: 'none' })
+  it('distinguishes an explicit empty custom value from no override', () => {
+    expect(customUserAgent([{ key: 'User-Agent', value: '' }])).toBe('')
+    expect(customUserAgent([{ key: 'X-Other', value: 'unrelated' }])).toBeNull()
   })
 })
 

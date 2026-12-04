@@ -617,6 +617,7 @@ pub fn run() {
             lens_commands::lens_read_image,
             commands::fetch_models,
             commands::test_provider_connection,
+            provider_request::provider_cli_identity_preview,
             commands::test_web_search,
             commands::get_permission_status,
             commands::open_permission_settings,

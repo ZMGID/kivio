@@ -1,5 +1,5 @@
 // 供应商「请求配置」的纯逻辑：请求头校验 / 常用头联想 / 从 JSON 或 cURL 导入。
-import { CLI_IDENTITY_BUILTIN_VERSIONS, PROVIDER_RESERVED_HEADER_KEYS } from '../generated/providerRequest'
+import { PROVIDER_RESERVED_HEADER_KEYS } from '../generated/providerRequest'
 
 export type ProviderCustomHeader = { key: string; value: string }
 
@@ -250,35 +250,12 @@ export function mergeImportedHeaders(
   return { headers, added, overwritten }
 }
 
-/**
- * CLI 身份预设的 User-Agent；与 Rust 侧 `provider_request::identity_pairs` 保持一致。
- *
- * 版本号要过头值校验后才用 —— Rust 的 `identity_version` 非法就退回内置版本。不校验的话
- * 面板上那块「实际发送的 User-Agent」在用户填了非 ASCII / 带换行的版本号时显示的是假值。
- */
-export function identityUserAgent(identity: string, version: string): string | null {
-  const configured = version.trim()
-  const v = (isValidHeaderValue(configured) ? configured : '') || CLI_IDENTITY_BUILTIN_VERSIONS[identity]
-  if (!v) return null
-  if (identity === 'claude_code') return `claude-cli/${v} (external, cli)`
-  if (identity === 'codex') return `codex_cli_rs/${v} (Ubuntu 24.4.0; x86_64) WindowsTerminal`
-  if (identity === 'grok') return `grok-shell/${v} (linux; x86_64)`
-  return null
-}
-
-/** 最终真正会发出去的 User-Agent，以及它是哪儿来的。自定义头优先于身份预设。 */
-export function effectiveUserAgent(
-  headers: ProviderCustomHeader[],
-  identity: string,
-  version: string,
-): { value: string | null; source: 'custom' | 'preset' | 'none' } {
-  // 从后往前找：同名多行时最后一行生效（与 Rust 侧的覆盖顺序一致）。
+export function customUserAgent(headers: ProviderCustomHeader[]): string | null {
   for (let i = headers.length - 1; i >= 0; i -= 1) {
     const header = headers[i]
     if (header.key.toLowerCase() !== 'user-agent') continue
-    if (!isValidHeaderKey(header.key) || !isValidHeaderValue(header.value)) continue
-    return { value: header.value, source: 'custom' }
+    if (headerIssue(header, true)) continue
+    return header.value
   }
-  const preset = identityUserAgent(identity, version)
-  return preset ? { value: preset, source: 'preset' } : { value: null, source: 'none' }
+  return null
 }

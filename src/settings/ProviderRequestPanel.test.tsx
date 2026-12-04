@@ -1,10 +1,20 @@
 import { useState } from 'react'
-import { cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ProviderRequestPanel } from './ProviderRequestPanel'
 import { makeProvider } from './tabs/testFixtures'
 import { i18n } from '../components/i18n'
+import { api, isTauriRuntime } from '../api/tauri'
+
+vi.mock('../api/tauri', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../api/tauri')>()
+  return {
+    ...actual,
+    api: { ...actual.api, previewProviderCliIdentity: vi.fn() },
+    isTauriRuntime: vi.fn(() => false),
+  }
+})
 
 const t = i18n.zh
 
@@ -25,6 +35,11 @@ function renderPanel(overrides: Partial<Parameters<typeof makeProvider>[0]> = {}
 }
 
 describe('ProviderRequestPanel', () => {
+  beforeEach(() => {
+    vi.mocked(api.previewProviderCliIdentity).mockReset()
+    vi.mocked(isTauriRuntime).mockReturnValue(false)
+  })
+
 
   it('shows default retention for OpenAI and Anthropic', () => {
     renderPanel({ apiFormat: 'openai_chat' })
@@ -80,5 +95,76 @@ describe('ProviderRequestPanel', () => {
     render(<Host />)
     await userEvent.click(screen.getByRole('button', { name: t.addCustomHeader }))
     expect(screen.queryByText(t.headerIssueInvalidKey)).toBeNull()
+  })
+
+  it('shows the native preset for the latest draft and ignores a superseded reply', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true)
+    let replyToOldDraft: (value: string) => void = () => {}
+    vi.mocked(api.previewProviderCliIdentity)
+      .mockImplementationOnce(() => new Promise((resolve) => { replyToOldDraft = resolve }))
+      .mockResolvedValueOnce('codex_cli_rs/2.0 (Mac OS fixture; arm64) Apple_Terminal/455.1')
+    const provider = makeProvider()
+    const draft = (version: string) => ({
+      ...provider,
+      request: { ...provider.request, cliIdentity: 'codex', cliIdentityVersion: version },
+    })
+    const renderDraft = (version: string) => (
+      <ProviderRequestPanel
+        provider={draft(version)}
+        t={t}
+        lang="zh"
+        gzipInfoOpen={new Set<string>()}
+        onToggleGzipInfo={vi.fn()}
+        onUpdateProvider={vi.fn()}
+      />
+    )
+    const panel = render(renderDraft('1.0'))
+    panel.rerender(renderDraft('2.0'))
+
+    expect(await screen.findByText(/codex_cli_rs\/2\.0 .* Apple_Terminal/)).toBeInTheDocument()
+    await act(async () => { replyToOldDraft('superseded native preview') })
+    expect(screen.queryByText('superseded native preview')).not.toBeInTheDocument()
+    expect(api.previewProviderCliIdentity).toHaveBeenCalledWith('codex', '2.0')
+  })
+
+  it('distinguishes a browser-only preset from a failed native preview', async () => {
+    const provider = makeProvider()
+    const request = { ...provider.request, cliIdentity: 'codex' }
+    renderPanel({ request })
+    expect(screen.getByText(t.cliIdentityPreviewDesktopOnly)).toBeInTheDocument()
+    expect(api.previewProviderCliIdentity).not.toHaveBeenCalled()
+
+    cleanup()
+    vi.mocked(isTauriRuntime).mockReturnValue(true)
+    vi.mocked(api.previewProviderCliIdentity).mockRejectedValueOnce(new Error('IPC failure'))
+    renderPanel({ request })
+    expect(await screen.findByText(t.cliIdentityPreviewFailed)).toBeInTheDocument()
+    expect(screen.queryByText(t.cliIdentityPreviewDesktopOnly)).not.toBeInTheDocument()
+    expect(screen.queryByText(/codex_cli_rs/)).not.toBeInTheDocument()
+  })
+
+  it('shows the usable custom value and explains when OAuth owns the request identity', () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true)
+    const provider = makeProvider()
+    const request = {
+      ...provider.request,
+      cliIdentity: 'codex',
+      customHeaders: [
+        { key: 'uSeR-aGeNt', value: 'fixture-UA' },
+        { key: 'User-Agent', value: 'invalid\nvalue' },
+      ],
+    }
+    renderPanel({ request })
+    expect(screen.getByText('fixture-UA')).toBeInTheDocument()
+    expect(screen.getByText(t.cliIdentitySourceCustom)).toBeInTheDocument()
+    expect(screen.getByText(t.headerIssueInvalidValue)).toBeInTheDocument()
+    expect(api.previewProviderCliIdentity).not.toHaveBeenCalled()
+
+    cleanup()
+    renderPanel({ request: { ...request, oauth: { provider: 'codex' } } })
+    expect(screen.getByText(t.cliIdentityOAuthManaged)).toBeInTheDocument()
+    expect(screen.queryByText('fixture-UA')).not.toBeInTheDocument()
+    expect(screen.getByDisplayValue('fixture-UA')).toBeInTheDocument()
+    expect(api.previewProviderCliIdentity).not.toHaveBeenCalled()
   })
 })

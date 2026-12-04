@@ -2005,6 +2005,8 @@ export const api = {
   clearRequestDebugRecords: () => invoke<void>('clear_request_debug_records'),
 
   // 提供商相关
+  previewProviderCliIdentity: (cliIdentity: string, cliIdentityVersion: string) =>
+    invoke<string | null>('provider_cli_identity_preview', { cliIdentity, cliIdentityVersion }),
   fetchModels: (providerId: string, provider?: ProviderConnectionInput) =>
     invoke<string[]>('fetch_models', { providerId, provider }),
   fetchModelCatalog: (providerId: string, provider?: ProviderConnectionInput) =>

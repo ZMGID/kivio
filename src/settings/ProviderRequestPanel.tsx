@@ -1,10 +1,10 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Plus, Trash2, ClipboardPaste, Info } from 'lucide-react'
 import { Toggle, Select, Input, TextArea, SettingRow, FieldBlock } from './components'
 import { Button, IconButton } from '../components/Button'
 import { CLI_IDENTITY_BUILTIN_VERSIONS } from '../generated/providerRequest'
 import {
-  effectiveUserAgent,
+  customUserAgent,
   HeaderImportError,
   headerIssue,
   mergeImportedHeaders,
@@ -14,7 +14,7 @@ import {
   type HeaderIssue,
   type ProviderCustomHeader,
 } from './providerRequest'
-import { promptCachingSupported, type PromptCacheRetention } from '../api/tauri'
+import { api, isTauriRuntime, promptCachingSupported, type PromptCacheRetention } from '../api/tauri'
 import type { I18n, Lang } from '../components/i18n'
 import type { ModelProvider, ProviderRequestConfig } from '../api/tauri'
 
@@ -114,8 +114,29 @@ export function ProviderRequestPanel({
     }
   }
 
-  // 身份预设与自定义头可能都写了 User-Agent，用户得看得见最后哪条赢。
-  const ua = effectiveUserAgent(headers, config.cliIdentity, config.cliIdentityVersion)
+  const customUa = customUserAgent(headers)
+  const { cliIdentityVersion, oauth } = config
+  const presetIdentity = !oauth && customUa === null ? config.cliIdentity : ''
+  const desktop = isTauriRuntime()
+  const [preset, setPreset] = useState<{ identity: string; version: string; value: string | null } | null>(null)
+
+  useEffect(() => {
+    if (!desktop || !presetIdentity) return
+    let active = true
+    const update = (value: string | null) => {
+      if (active) setPreset({ identity: presetIdentity, version: cliIdentityVersion, value })
+    }
+    void api.previewProviderCliIdentity(presetIdentity, cliIdentityVersion).then(update, () => update(null))
+    return () => { active = false }
+  }, [desktop, presetIdentity, cliIdentityVersion])
+
+  const currentPreset = preset?.identity === presetIdentity && preset.version === cliIdentityVersion ? preset : null
+  const ua = oauth ? null : customUa ?? currentPreset?.value ?? null
+  const uaNote = oauth
+    ? t.cliIdentityOAuthManaged
+    : presetIdentity && !desktop
+      ? t.cliIdentityPreviewDesktopOnly
+      : currentPreset?.value === null ? t.cliIdentityPreviewFailed : null
   const rawVersion = config.cliIdentityVersion.trim()
   const versionIssue = rawVersion !== '' && !isValidHeaderValue(rawVersion)
 
@@ -196,15 +217,19 @@ export function ProviderRequestPanel({
         />
       </SettingRow>
 
-      {ua.value && (
+      {(ua !== null || uaNote) && (
         <div className="mt-1 rounded-lg bg-neutral-900/[0.03] px-3 py-2">
           <div className="flex items-center justify-between gap-3">
-            <span className="kv-row-desc">{t.cliIdentityEffective}</span>
-            <span className="kv-row-desc">
-              {ua.source === 'custom' ? t.cliIdentitySourceCustom : t.cliIdentitySourcePreset}
-            </span>
+            <span className="kv-row-desc">{t.cliIdentityConfigured}</span>
+            {ua !== null && (
+              <span className="kv-row-desc">
+                {customUa === null ? t.cliIdentitySourcePreset : t.cliIdentitySourceCustom}
+              </span>
+            )}
           </div>
-          <div className="mt-0.5 break-all font-mono text-[11px] leading-relaxed">{ua.value}</div>
+          {uaNote
+            ? <p className="kv-row-desc mt-0.5">{uaNote}</p>
+            : <div className="mt-0.5 whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed">{ua || t.cliIdentityEmptyValue}</div>}
         </div>
       )}
 
