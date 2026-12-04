@@ -1,14 +1,15 @@
 //! Sandboxed generated HTML is served from an origin without the application's IPC access.
+use crate::html_render::GENERATED_PAGE_CSP;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::{
     collections::HashMap,
     sync::{LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PREVIEWS: usize = 32;
 const PREVIEW_TTL: Duration = Duration::from_secs(3600);
-pub(crate) const PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; connect-src https:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts";
 // Frame height follows the page, so the page never scrolls itself below the 2000px cap: a classic (WebView2) scrollbar would narrow the page and change its height mid-measure.
 const BOOTSTRAP: &str = r#"<style id="kivio-preview-theme" data-kivio-theme="">html,body{margin:0;background:transparent}body{color:var(--foreground,#1d1d1f);font:14px/1.6 var(--font-sans,system-ui,sans-serif);overflow-wrap:anywhere}a{color:var(--accent,#2f6ff0)}</style><script>(function(){var s=document.getElementById('kivio-preview-theme'),v=s&&s.getAttribute('data-kivio-theme'),h=location.hash;if(h.indexOf('#kivio-theme=')===0){v=h.slice(13);try{history.replaceState(null,'',location.href.split('#')[0])}catch(_){try{location.hash=''}catch(_){}}}if(s){s.removeAttribute('data-kivio-theme');if(v)try{var b=atob(v.replace(/-/g,'+').replace(/_/g,'/'));s.textContent=new TextDecoder().decode(Uint8Array.from(b,function(c){return c.charCodeAt(0)}))}catch(_){}}var K='kivioHtmlPreview',last=-1,lastVh=-1,lastD=0,frozen=false;function send(t,v){parent.postMessage({[K]:t,value:v},'*')}
 function post() {
@@ -342,7 +343,7 @@ fn serve_with(
     tauri::http::Response::builder()
         .status(status)
         .header("Content-Type", "text/html; charset=utf-8")
-        .header("Content-Security-Policy", PREVIEW_CSP)
+        .header("Content-Security-Policy", GENERATED_PAGE_CSP)
         .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .body(body.into_bytes())

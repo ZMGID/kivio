@@ -12,4 +12,4 @@ cargo run --locked --release --manifest-path scripts/native-module-graph/Cargo.t
 
 `strongly_connected` 包含全部记录。`strongly_connected_without_test_only_references` 剔除标记明确要求 `test` 的模块、导入和函数内引用，保留平台分支。其中包含 `#[tokio::test]` 和 `#[cfg(test)] impl`。后者仍是源码视图，不代表任一编译配置的精确依赖图。
 
-CI 的质量任务运行 `cargo test --locked --manifest-path scripts/native-module-graph/Cargo.toml`。该测试核对夹具的源码行号与测试边，也检查实际仓库的生产源码图，防止 `atomic_file` 依赖 `chat`，以及 `proc` 依赖 `chat` 或 `dock`。同时检查 `screenshot` 和 `windows` 没有重新进入非测试强连通分量。
+CI 的质量任务运行 `cargo test --locked --manifest-path scripts/native-module-graph/Cargo.toml`。该测试核对夹具的源码行号与测试边，也检查实际仓库的生产源码图，防止 `atomic_file` 依赖 `chat`，以及 `proc` 依赖 `chat` 或 `dock`。同时检查 `screenshot`、`windows` 和 `html_preview` 没有重新进入非测试强连通分量。

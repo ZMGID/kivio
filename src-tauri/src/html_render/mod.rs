@@ -21,6 +21,10 @@ use tauri::{AppHandle, Manager};
 
 pub(crate) const HTML_RENDER_TOOL: &str = "html_render";
 pub(crate) const HTML_PREVIEW_TOOL: &str = "html_preview";
+
+/// Default isolation policy for rendered HTML in the preview protocol and browser.
+pub(crate) const GENERATED_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; connect-src https:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts";
+
 pub(crate) const MIN_HEIGHT: u32 = 80;
 pub(crate) const MAX_HEIGHT: u32 = 2000;
 pub(crate) const COLUMN_WIDTH: u32 = 728;

@@ -88,12 +88,11 @@ fn application_utilities_do_not_reintroduce_feature_cycles() {
         .unwrap()
     {
         assert!(
-            !component
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|module| matches!(module.as_str(), Some("screenshot" | "windows"))),
-            "Screenshot and window lifecycle should remain independent of feature cycles: {component}",
+            !component.as_array().unwrap().iter().any(|module| matches!(
+                module.as_str(),
+                Some("html_preview" | "screenshot" | "windows")
+            )),
+            "Independent native owners should remain outside feature cycles: {component}",
         );
     }
 }
