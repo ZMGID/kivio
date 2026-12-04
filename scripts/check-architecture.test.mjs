@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   formatViolation,
   newViolations,
@@ -27,6 +29,45 @@ function fixture(files) {
   }
   return root
 }
+
+test('piped CLI reports are complete and the normal gate exits nonzero for violations', () => {
+  const count = 4096
+  const root = fs.realpathSync(fixture({
+    'src/chat/a.ts': "import './b'\n".repeat(count),
+    'src/chat/b.ts': 'export {}',
+    'src/chat/invalid.css': '.pane { scrollbar-width: thin; }\n'.repeat(count),
+  }))
+  const script = path.join(root, 'scripts', 'check-architecture.mjs')
+  fs.mkdirSync(path.dirname(script))
+  fs.copyFileSync(new URL('./check-architecture.mjs', import.meta.url), script)
+  fs.copyFileSync(new URL('../architecture-boundaries.json', import.meta.url), path.join(root, 'architecture-boundaries.json'))
+  fs.symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), path.join(root, 'node_modules'), 'junction')
+  const run = (...args) => {
+    const result = spawnSync(process.execPath, [script, ...args], {
+      encoding: 'utf8', timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
+    })
+    assert.ifError(result.error)
+    return result
+  }
+
+  const graph = run('--graph')
+  assert.equal(graph.status, 0, graph.stderr)
+  assert.ok(graph.stdout, 'the CLI wrote a graph')
+  const { edges } = JSON.parse(graph.stdout)
+  assert.equal(edges.length, count)
+  assert.equal(edges.at(-1).line, count)
+
+  const list = run('--list')
+  assert.equal(list.status, 0, list.stderr)
+  const violations = JSON.parse(list.stdout)
+  assert.equal(violations.length, count)
+  assert(violations.some((violation) => violation.line === count))
+
+  const check = run()
+  assert.equal(check.status, 1)
+  assert.equal(check.stdout, '')
+  assert.equal(check.stderr.match(/\[scrollbar_property\]/g)?.length, count)
+})
 
 test('resolves relative, aliased, re-exported and dynamic literal imports', () => {
   const root = fixture({

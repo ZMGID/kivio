@@ -339,26 +339,30 @@ export function formatViolation(violation) {
     ? `\n    ${violation.cycle.join(' -> ')}` : ''}`
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+function runCli(root) {
   if (process.argv.includes('--graph')) {
     const graph = scanDependencies(root)
     const files = graph.files.map(file => ({ file, module: moduleInfo(file)?.name ?? null }))
     process.stdout.write(`${JSON.stringify({ files, edges: graph.edges }, null, 2)}\n`)
-    process.exit(0)
+    return
   }
 
   const violations = newViolations(root)
   if (process.argv.includes('--list')) {
     process.stdout.write(`${JSON.stringify(violations, null, 2)}\n`)
-    process.exit(0)
+    return
   }
 
   if (violations.length > 0) {
     console.error('Architecture boundary violations:')
     for (const violation of violations) console.error(`  ${formatViolation(violation)}`)
-    process.exit(1)
+    process.exitCode = 1
+    return
   }
 
   console.log(`Architecture boundaries passed (${DEFAULT_CONFIG.existingViolations.length} temporary exceptions, no new violations).`)
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  runCli(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'))
 }
