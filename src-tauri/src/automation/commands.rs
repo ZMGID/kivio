@@ -67,7 +67,7 @@ pub fn automation_run(
     id: String,
     until_node_id: Option<String>,
 ) -> Result<AutomationRunStarted, String> {
-    runner::enqueue(app, id, RunOrigin::Manual, until_node_id, None)
+    runner::enqueue(app, id, RunOrigin::Manual, until_node_id, None).map(|run| run.started)
 }
 
 #[tauri::command]
@@ -77,7 +77,7 @@ pub fn automation_test_node(
     node_id: String,
     input: super::types::NodeOutput,
 ) -> Result<AutomationRunStarted, String> {
-    runner::test_node(app, id, node_id, input)
+    runner::test_node(app, id, node_id, input).map(|run| run.started)
 }
 
 #[tauri::command]

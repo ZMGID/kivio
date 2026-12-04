@@ -2,7 +2,7 @@
 //! for external CLIs). Chat native tools are thin wrappers over this module;
 //! do not put protocol-specific framing here.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tauri::AppHandle;
@@ -139,18 +139,23 @@ pub(crate) async fn run(
     let automation = storage::get(app, &id)?;
     let input = parse_run_input(arguments.get("input"));
     let timeout = Duration::from_secs(parse_timeout_secs(arguments));
-    let started = runner::enqueue(app.clone(), id.clone(), RunOrigin::Agent, None, input)?;
-    let run_id = started.run_id;
+    let running = runner::enqueue(app.clone(), id.clone(), RunOrigin::Agent, None, input)?;
+    let run_id = running.started.run_id;
+    let completion = tokio::time::timeout(timeout, running.completion);
+    tokio::pin!(completion);
     let mut guard = CancelOnDrop {
         app: app.clone(),
         id: id.clone(),
+        run_id: run_id.clone(),
         armed: true,
     };
-    let deadline = Instant::now() + timeout;
+    let mut owner_poll = tokio::time::interval(Duration::from_millis(POLL_MS));
     loop {
+        let outcome = tokio::select! {
+            result = &mut completion => Some(result),
+            _ = owner_poll.tick(), if chat_generation.is_some() => None,
+        };
         if !application::chat_owner_active(app, chat_generation) {
-            let _ = runner::cancel(app, &id);
-            guard.disarm();
             return Ok(error_json(
                 "cancelled",
                 json!({
@@ -163,29 +168,33 @@ pub(crate) async fn run(
                 "Automation run was cancelled.",
             ));
         }
-        if Instant::now() >= deadline {
-            guard.disarm();
-            return ok_json(json!({
+        let Some(outcome) = outcome else { continue };
+        guard.disarm();
+        return match outcome {
+            Ok(result) => {
+                let progress =
+                    result.map_err(|error| format!("Automation task failed: {error}"))?;
+                Ok(run_tool_result(
+                    &automation.name,
+                    &progress.record,
+                    progress.history_error.as_deref(),
+                ))
+            }
+            Err(_) => ok_json(json!({
                 "status": "running",
                 "runId": run_id,
                 "automationId": id,
                 "name": automation.name,
                 "message": "Automation is still running. Use automation action=runs with this run_id to inspect progress.",
-            }));
-        }
-        if !application::automation_run_active(app, &id, &run_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(POLL_MS)).await;
+            })),
+        };
     }
-    guard.disarm();
-    let record = history::get(app, &id, &run_id)?;
-    Ok(run_tool_result(&automation.name, &record))
 }
 
 struct CancelOnDrop {
     app: AppHandle,
     id: String,
+    run_id: String,
     armed: bool,
 }
 
@@ -198,7 +207,7 @@ impl CancelOnDrop {
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            let _ = runner::cancel(&self.app, &self.id);
+            application::cancel_run(&self.app, &self.id, Some(&self.run_id));
         }
     }
 }
@@ -296,9 +305,13 @@ fn last_output(run: &AutomationRun) -> Option<String> {
     run.nodes.iter().rev().find_map(|node| node.output.clone())
 }
 
-fn run_tool_result(name: &str, run: &AutomationRun) -> McpToolCallResult {
+fn run_tool_result(
+    name: &str,
+    run: &AutomationRun,
+    history_error: Option<&str>,
+) -> McpToolCallResult {
     let output = last_output(run).map(|text| clip(&text, TOOL_OUTPUT_MAX_BYTES));
-    let body = json!({
+    let mut body = json!({
         "status": run.status,
         "runId": run.id,
         "automationId": run.automation_id,
@@ -314,7 +327,7 @@ fn run_tool_result(name: &str, run: &AutomationRun) -> McpToolCallResult {
             "error": node.error,
         })).collect::<Vec<_>>(),
     });
-    let structured = json!({
+    let mut structured = json!({
         "type": "automation_run",
         "automationId": run.automation_id,
         "runId": run.id,
@@ -322,6 +335,10 @@ fn run_tool_result(name: &str, run: &AutomationRun) -> McpToolCallResult {
         "status": run.status,
         "nodes": body["nodes"],
     });
+    if let Some(detail) = history_error {
+        body["historyError"] = json!(detail);
+        structured["historyError"] = json!(detail);
+    }
     let is_error = run.status == "error";
     McpToolCallResult {
         content: stringify(&body),
@@ -547,7 +564,18 @@ mod tests {
             ],
         };
         assert_eq!(last_output(&run).as_deref(), Some("done"));
-        let result = run_tool_result("demo", &run);
+        let result = run_tool_result("demo", &run, Some("disk full"));
+        assert_eq!(result.raw["output"], "done");
+        assert_eq!(result.raw["status"], "success");
+        assert_eq!(result.raw["historyError"], "disk full");
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["historyError"],
+            "disk full"
+        );
+        assert!(run_tool_result("demo", &run, None)
+            .raw
+            .get("historyError")
+            .is_none());
         assert!(!result.is_error);
         assert_eq!(
             result.structured_content.as_ref().unwrap()["type"],

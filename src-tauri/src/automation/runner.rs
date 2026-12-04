@@ -24,13 +24,18 @@ use super::workspace;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_BODY_MAX: usize = 50 * 1024;
+pub(crate) struct RunningAutomation {
+    pub(super) started: AutomationRunStarted,
+    pub(super) completion: tauri::async_runtime::JoinHandle<RunProgress>,
+}
+
 pub fn enqueue(
     app: AppHandle,
     id: String,
     origin: RunOrigin,
     until_node_id: Option<String>,
     input: Option<NodeOutput>,
-) -> Result<AutomationRunStarted, String> {
+) -> Result<RunningAutomation, String> {
     enqueue_mode(app, id, origin, until_node_id, input, None)
 }
 
@@ -39,7 +44,7 @@ pub fn test_node(
     id: String,
     node_id: String,
     input: NodeOutput,
-) -> Result<AutomationRunStarted, String> {
+) -> Result<RunningAutomation, String> {
     enqueue_mode(app, id, RunOrigin::Manual, None, Some(input), Some(node_id))
 }
 
@@ -50,7 +55,7 @@ fn enqueue_mode(
     until_node_id: Option<String>,
     input: Option<NodeOutput>,
     single_node_id: Option<String>,
-) -> Result<AutomationRunStarted, String> {
+) -> Result<RunningAutomation, String> {
     let mut automation = storage::get(&app, &id)?;
     automation.id = id;
     enqueue_graph(
@@ -71,7 +76,7 @@ pub(super) fn enqueue_workflow(
     run_id: String,
     input: NodeOutput,
     completed: Vec<AutomationRunNode>,
-) -> Result<AutomationRunStarted, String> {
+) -> Result<RunningAutomation, String> {
     if completed
         .iter()
         .any(|checkpoint| checkpoint.result.is_none())
@@ -99,7 +104,7 @@ fn enqueue_graph(
     single_node_id: Option<String>,
     run_id: String,
     completed: Vec<AutomationRunNode>,
-) -> Result<AutomationRunStarted, String> {
+) -> Result<RunningAutomation, String> {
     let id = automation.id.clone();
     if single_node_id.is_none() {
         super::validate::ensure_runnable(&automation)?;
@@ -111,7 +116,7 @@ fn enqueue_graph(
     if automation.nodes.is_empty() {
         return Err("automation has no nodes".to_string());
     }
-    application::begin_run(&app, &id, &run_id)?;
+    application::begin_run(&app, &automation, &run_id)?;
 
     let record = AutomationRun {
         id: run_id.clone(),
@@ -135,7 +140,7 @@ fn enqueue_graph(
     history::write_run(&app, &record)?;
     let app_run = app.clone();
     let run_id_spawn = run_id.clone();
-    tauri::async_runtime::spawn(async move {
+    let completion = tauri::async_runtime::spawn(async move {
         let _cleanup = cleanup;
         let mut progress = RunProgress {
             record,
@@ -160,8 +165,12 @@ fn enqueue_graph(
                 Some("automation execution panicked".into()),
             );
         }
+        progress
     });
-    Ok(AutomationRunStarted { run_id })
+    Ok(RunningAutomation {
+        started: AutomationRunStarted { run_id },
+        completion,
+    })
 }
 
 /// Release the concurrency slot even if the future panics or is dropped.
@@ -200,16 +209,7 @@ pub async fn wait_all_finished(app: &AppHandle) {
 }
 
 pub fn cancel(app: &AppHandle, id: &str) -> Result<(), String> {
-    if !application::mark_run_cancelled(app, id) {
-        return Ok(());
-    }
-    let agent_node_ids = storage::get(app, id)
-        .ok()
-        .into_iter()
-        .flat_map(|automation| automation.nodes)
-        .filter(|node| node.node_type == "action.agent")
-        .map(|node| node.id);
-    application::cancel_agent_generations(app, id, agent_node_ids);
+    application::cancel_run(app, id, None);
     Ok(())
 }
 
@@ -455,9 +455,9 @@ pub(super) fn finish_run_record(record: &mut AutomationRun, status: &str, error:
     record.error = error;
 }
 
-struct RunProgress {
-    record: AutomationRun,
-    history_error: Option<String>,
+pub(super) struct RunProgress {
+    pub(super) record: AutomationRun,
+    pub(super) history_error: Option<String>,
 }
 
 impl RunProgress {

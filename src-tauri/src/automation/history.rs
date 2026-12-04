@@ -237,7 +237,8 @@ mod tests {
         let mut active = old.clone();
         active.id = "new".into();
         active.started_at = "0002".into();
-        runs.begin(&active.automation_id, &active.id).unwrap();
+        runs.begin(&active.automation_id, &active.id, vec![])
+            .unwrap();
         write_run_in(dir.path(), &active).unwrap();
 
         let displayed = list_for_display(dir.path(), &active.automation_id, &runs).unwrap();
