@@ -72,6 +72,35 @@ display_name = "GPT 5.6"
     expect(again.models[0]?.model).toBe('gpt-5.6')
   })
 
+  it('ignores provider examples and field names inside multiline values', () => {
+    const source = `template = '''
+[providers.example]
+base_url = "https://example.test/v1"
+'''
+default_model = "real/gpt-5"
+
+[providers.real]
+type = "openai"
+notes = """
+base_url = "https://example.test/v1" # example URL
+[models."real/example"]
+"""
+base_url = "https://real.example/v1"
+api_key = "real-key"
+
+[models."real/gpt-5"]
+provider = "real"
+model = "gpt-5"
+`
+    expect(parseKimiConfigToml(source)).toMatchObject({
+      providerId: 'real',
+      baseUrl: 'https://real.example/v1',
+      apiKey: 'real-key',
+      defaultModel: 'gpt-5',
+      models: [{ model: 'gpt-5' }],
+    })
+  })
+
   it('setKimiStructuredFields rebuilds a clean fragment', () => {
     const source = buildKimiConfigToml({
       providerId: 'old',

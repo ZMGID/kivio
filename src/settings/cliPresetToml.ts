@@ -1,4 +1,4 @@
-/** Single-line fields and table keys used by the CLI preset editors. */
+/** Encode a string value or quoted key for the CLI preset editors. */
 export function tomlString(value: string): string {
   return JSON.stringify(value)
 }
@@ -7,65 +7,116 @@ export function escapeTomlKey(key: string): string {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ? key : tomlString(key)
 }
 
-// A hash inside a TOML basic or literal string belongs to the value.
-function lineContent(line: string): string {
+// Only complete statements can be table headers or preset fields. The raw
+// statement stays available for rewriting other sections without editing its values.
+function* presetTomlStatements(text: string): Generator<{ raw: string; content?: string }> {
   let quote = ''
-  for (let i = 0; i < line.length; i++) {
-    const char = line[i]
-    if (quote === '"' && char === '\\') i++
-    else if (quote) {
-      if (char === quote) quote = ''
-    } else if (char === '"' || char === "'") quote = char
-    else if (char === '#') return line.slice(0, i)
+  let depth = 0
+  let raw: string[] = []
+  let contents: string[] = []
+  for (const [rawLine] of text.matchAll(/[^\n]*(?:\n|$)/g)) {
+    const line = rawLine.replace(/\r?\n$/, '')
+    let comment = line.length
+    for (let i = 0; i < line.length; i++) {
+      const char = line[i]
+      if (quote) {
+        if (quote[0] === '"' && char === '\\') i++
+        else if (line.startsWith(quote, i)) {
+          i += quote.length - 1
+          if (quote.length === 3) {
+            while (line[i + 1] === char) i++
+          }
+          quote = ''
+        }
+      } else if (char === '"' || char === "'") {
+        const triple = char.repeat(3)
+        quote = line.startsWith(triple, i) ? triple : char
+        i += quote.length - 1
+      } else if (char === '#') {
+        comment = i
+        break
+      } else if (char === '[' || char === '{') depth++
+      else if (char === ']' || char === '}') depth = Math.max(0, depth - 1)
+    }
+    raw.push(rawLine)
+    contents.push(line.slice(0, comment))
+    if (quote.length === 3 || (!quote && depth > 0)) continue
+    yield { raw: raw.join(''), content: quote ? undefined : contents.join('\n') }
+    quote = ''
+    depth = 0
+    raw = []
+    contents = []
   }
-  return line
+  if (raw.length) yield { raw: raw.join('') }
+}
+
+type TomlTableHeader = { keys: string[]; array: boolean }
+
+function tableHeader(content: string): TomlTableHeader | undefined {
+  if (!content.startsWith('[') || !content.endsWith(']')) return undefined
+  const array = content.startsWith('[[') && content.endsWith(']]')
+  const brackets = array ? 2 : 1
+  const source = content.slice(brackets, -brackets)
+  const segment = /[\t ]*("(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)[\t ]*(\.|$)/gy
+  const keys: string[] = []
+  while (segment.lastIndex < source.length) {
+    const match = segment.exec(source)
+    if (!match || (match[2] && segment.lastIndex === source.length)) return undefined
+    keys.push(unquoteToml(match[1]))
+  }
+  return keys.length ? { keys, array } : undefined
 }
 
 export function presetTomlSections(text: string) {
-  const sections: { header: string; rawHeader: string; body: string }[] = []
-  let header = ''
+  const sections: { header?: TomlTableHeader; rawHeader: string; body: string }[] = []
+  let header: TomlTableHeader | undefined
   let rawHeader = ''
   let body: string[] = []
-  for (const line of text.split(/\r?\n/)) {
-    const content = line.trimStart().startsWith('[') ? lineContent(line).trim() : ''
-    if (content.startsWith('[') && content.endsWith(']')) {
-      sections.push({ header, rawHeader, body: body.join('\n') })
-      header = content.slice(1, -1)
-      rawHeader = line
+  let complete = true
+  for (const { raw, content } of presetTomlStatements(text)) {
+    if (content === undefined) complete = false
+    const nextHeader = content === undefined ? undefined : tableHeader(content.trim())
+    if (nextHeader) {
+      sections.push({ header, rawHeader, body: body.join('') })
+      header = nextHeader
+      rawHeader = raw
       body = []
     } else {
-      body.push(line)
+      body.push(raw)
     }
   }
-  sections.push({ header, rawHeader, body: body.join('\n') })
-  return sections
+  sections.push({ header, rawHeader, body: body.join('') })
+  return { sections, complete }
 }
 
 function unquoteToml(value: string): string {
   const trimmed = value.trim()
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"'))
-    || (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    try {
-      // JSON 双引号串可直接 parse；单引号简单去壳。
-      if (trimmed.startsWith('"')) return JSON.parse(trimmed) as string
-      return trimmed.slice(1, -1)
-    } catch {
-      return trimmed.slice(1, -1)
+  const quote = trimmed[0]
+  if ((quote !== '"' && quote !== "'") || !trimmed.endsWith(quote)) return trimmed
+  const delimiter = trimmed.startsWith(quote.repeat(3)) ? 3 : 1
+  const content = trimmed.slice(delimiter, -delimiter)
+  const inner = delimiter === 3 ? content.replace(/^\n/, '') : content
+  if (quote === "'") return inner
+  return inner.replace(/\\(?:[ \t]*\n\s*|U[\dA-Fa-f]{8}|u[\dA-Fa-f]{4}|[btnfr"\\])/g, (escape) => {
+    if (escape.includes('\n')) return ''
+    if (escape[1] === 'U') {
+      const codePoint = Number.parseInt(escape.slice(2), 16)
+      return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : escape
     }
-  }
-  return trimmed
+    return JSON.parse('"' + escape + '"') as string
+  })
 }
 
 export function readTomlField(section: string, key: string): string {
-  const re = new RegExp(`^[\\t ]*${key}[\\t ]*=[\\t ]*([^\\r\\n]*)`, 'im')
-  const match = section.match(re)
-  if (!match) return ''
-  return unquoteToml(lineContent(match[1] ?? ''))
+  const re = new RegExp(`^[\\t ]*${key}[\\t ]*=[\\t ]*([\\s\\S]*)$`, 'i')
+  for (const { content } of presetTomlStatements(section)) {
+    const match = content?.match(re)
+    if (match) return unquoteToml(match[1] ?? '')
+  }
+  return ''
 }
 
-/** Decode the portion after the table name in a CLI preset's single-key tables. */
-export function presetTableKey(header: string, table: string): string | undefined {
-  return header.startsWith(table + '.') ? unquoteToml(header.slice(table.length + 1)) : undefined
+export function presetTableKey(header: TomlTableHeader | undefined, table: string): string | undefined {
+  return header && !header.array && header.keys.length === 2 && header.keys[0] === table
+    ? header.keys[1] : undefined
 }

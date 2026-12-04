@@ -72,8 +72,10 @@ export function buildGrokConfigToml(fields: GrokProviderFields): string {
 export function parseGrokConfigToml(configToml: string): GrokProviderFields {
   if (!configToml.trim()) return { ...DEFAULT_GROK_FIELDS, baseUrl: '', model: '' }
 
-  const sections = presetTomlSections(configToml)
-  const defaults = sections.find((section) => section.header === 'models')?.body ?? ''
+  const { sections } = presetTomlSections(configToml)
+  const defaults = sections.find(({ header }) =>
+    header && !header.array && header.keys.length === 1 && header.keys[0] === 'models',
+  )?.body ?? ''
   const models = sections.flatMap(({ header, body }) => {
     const id = presetTableKey(header, 'model')
     return id ? [{ id, body }] : []
@@ -101,6 +103,8 @@ export function setGrokStructuredFields(
   currentToml: string,
   patch: Partial<GrokProviderFields>,
 ): string {
+  const { sections, complete } = presetTomlSections(currentToml)
+  if (!complete) return currentToml
   const current = parseGrokConfigToml(currentToml)
   const next: GrokProviderFields = {
     baseUrl: patch.baseUrl ?? current.baseUrl,
@@ -110,12 +114,19 @@ export function setGrokStructuredFields(
     apiBackend: patch.apiBackend ?? current.apiBackend,
     contextWindow: patch.contextWindow ?? current.contextWindow,
   }
-  const kept = presetTomlSections(currentToml)
-    .filter(({ header }) => header !== 'models' && !header.startsWith('model.'))
-    .map(({ rawHeader, body }) => rawHeader ? `${rawHeader}\n${body}` : body)
-    .join('\n').trimEnd()
+  const kept = sections
+    .filter(({ header }) => {
+      if (!header || header.array) return true
+      const [table] = header.keys
+      return !(table === 'models' && header.keys.length === 1)
+        && !(table === 'model' && header.keys.length > 1)
+    })
+    .map(({ rawHeader, body }) => rawHeader + body)
+    .join('')
   const fragment = buildGrokConfigToml(next)
-  return kept ? `${kept}\n\n${fragment}` : fragment
+  if (!kept.trim()) return fragment
+  const separator = /(?:\r?\n){2}$/.test(kept) ? '' : kept.endsWith('\n') ? '\n' : '\n\n'
+  return kept + separator + fragment
 }
 
 export function initialGrokToml(initial?: { configToml?: string } | null): string {
@@ -126,6 +137,7 @@ export function initialGrokToml(initial?: { configToml?: string } | null): strin
 /** 轻量校验：能 parse 出 model + base_url 即过。 */
 export function validateGrokConfigToml(configToml: string): string | null {
   if (!configToml.trim()) return 'empty'
+  if (!presetTomlSections(configToml).complete) return 'incomplete'
   const fields = parseGrokConfigToml(configToml)
   if (!fields.model.trim()) return 'missing-model'
   if (!fields.baseUrl.trim()) return 'missing-base-url'

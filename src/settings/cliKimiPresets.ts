@@ -162,7 +162,7 @@ export function parseKimiConfigToml(configToml: string): KimiProviderFields {
     }
   }
 
-  const sections = presetTomlSections(configToml)
+  const { sections } = presetTomlSections(configToml)
   const top = sections.find((s) => !s.header)?.body ?? ''
   const defaultAlias = readTomlField(top, 'default_model')
     || readTomlField(configToml, 'default_model')
