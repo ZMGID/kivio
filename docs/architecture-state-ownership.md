@@ -31,7 +31,7 @@
 | 审批、会话授权、ask-user | `chat::interaction_state::ChatInteractionState` | 以原子行为完成/取消；不公开 sender/map；方法专属响应保留 | 前序批次，R3 保持 |
 | Lens 图片/捕获/请求生命周期 | `lens::LensRuntimeState` | 图像身份、generation 和请求取消独立于 Chat；不因窗口卸载停止其他后台工作 | 前序批次，R3 保持 |
 | MCP 会话与 schema 快照 | `mcp::McpRuntimeState` | session actor 及缓存生命周期仍由 MCP 管理；现有 session 句柄是领域 Interface | 前序批次，R3 保持 |
-| 自动化执行 | `automation::AutomationRunState` | 句柄内部字段私有；运行转换与取消由 automation 管理 | 前序批次，R3 保持 |
+| 自动化执行 | `automation::AutomationRunState` | 运行槽拥有执行与取消；持久历史保存完整检查点；活动节点结果、执行错误与保存错误分别通过运行事件报告，见 [ADR 0010](adr/0010-automation-history-write-failures.md) | 前序批次，R3 保持 |
 | 定时任务 | `scheduled_tasks::ScheduledTasks`（与 AppState 并列 manage） | 任务、运行记录、排队集合均私有；调度、手动运行、对话工具都走它的方法 | 新增 |
 | settings 值、epoch/revision、直连 HTTP OnceLock | `AppState` 私有设置/CAS 与客户端构造实现 | `settings_read` 只读 guard；写入经版本校验的行为入口；无外部裸 mutable 字段 | 已封装，保持 |
 | `macos_ocr`、`offline_models`、`rapidocr`、`sub_agents` | 既有 OCR/model manager / `SubAgentManager` | 暴露的是封装了内部状态的领域句柄；不因本次整理另建可变副本 | 保留 |
@@ -58,7 +58,7 @@
 | 本机 MCP 服务、凭据和连接 | `app_mcp::KivioServer`，语音通话另由 `VoiceCodexService` 管理 | 同一应用的聊天和语音共用服务，按凭据隔离；第三方 MCP 客户端连接由 `McpRuntimeState` 管理 |
 | OAuth 进行中的连接 | `connectors::OAuthFlows` | 按窗口与请求取消，迟到清理不能移除后继请求。持久凭据由各连接器或供应商的凭据存储持有 |
 | Dock 文件监听、Git 展示、PTY | `dock::watch::WorkspaceWatchService`、`src/chat/dock/useGitSnapshot.ts`、`dock::terminal::TerminalService` | 原生服务发文件活动；同一窗口的目录快照供侧栏、标题栏和 Git 面板订阅；Git 仓库与终端进程各自持有真实状态 |
-| 用量账本、笔记目录 | `usage::UsageLedger`、`notes::NoteCatalog` | SQLite 账本与读取缓存按目录管理；笔记元数据缓存不取得文件写入权 |
+| 用量账本、笔记目录 | `usage::UsageLedger`、`notes::NoteCatalog` | SQLite 账本按目录管理。桌面组合根注册每个应用唯一的 NoteCatalog，列表、读取和搜索共用其元数据缓存。笔记文件写入由笔记模块串行化 |
 | 请求调试与原生 CLI 诊断 | `chat::request_debug::RequestDebugState`、`external_agents::diagnostics::NativeDiagnostics` | 各自处理模型 HTTP 调试和 CLI 管道观察；两者有不同的数据与启用范围 |
 | 宿主运行时资源 | `chat::runtime_injections::RuntimeInjections`、`native_tools::lsp::LspService`、`chat::media_station::MediaStation` | 分别持有投递邮箱、语言服务和媒体作业。应用共享句柄，各领域负责执行或结束相应工作 |
 | 可选扩展与 Study | `src/extensions/runtime.ts`、`src-tauri/src/extensions.rs`、`extensions/study/native` | 前端持有页面实例及 Hook，原生侧准入与租约保护正在执行的操作，阅读库持有文献、笔记及聊天关联 |
