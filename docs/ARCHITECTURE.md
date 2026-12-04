@@ -77,7 +77,7 @@ MCP form elicitation supports the explicitly validated schema subset documented 
 
 Conversation files remain the source of truth. The existing repository contract continues to own keyed locks, revision/CAS, migration barriers and index locks. Conversation, index, project, set, assistant, migration and search implementations are private `chat::storage` modules behind the existing facade. Search tolerates a corrupt conversation as a skipped result rather than blocking valid conversations.
 
-Atomic writes keep the established order: write a temporary file, flush it, then atomically replace the destination. Rename-failure tests prove that an old record stays readable and no temporary file is leaked; restart tests create a fresh storage owner and re-read the committed record from disk. Do not introduce another repository or a second write path for the same logical record.
+Desktop domains publish private records through `src-tauri/src/atomic_file.rs`. It writes and syncs a temporary file in the destination directory before renaming it. The owning domain still decides when to lock, check revisions, or prune records. Rename-failure tests prove that an old record stays readable and no temporary file is leaked; restart tests create a fresh storage owner and re-read the committed record from disk. Do not introduce another repository or a second write path for the same logical record.
 
 ## Required checks
 
