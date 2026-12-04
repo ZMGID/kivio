@@ -5,6 +5,7 @@ import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getVersion } from '@tauri-apps/api/app'
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window'
+import { isTauriRuntime } from '../utils/windowPlatform'
 import type {
   ChatProtocolDelivery,
   ChatProtocolIssue,
@@ -62,8 +63,7 @@ export interface ThinkingCapabilities {
 }
 
 
-/** 是否运行在 Tauri 运行时(而非纯浏览器/SSR) */
-export const isTauriRuntime = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+export { isTauriRuntime }
 
 export type LensWebSearchResult = {
   title: string

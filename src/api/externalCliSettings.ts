@@ -1,7 +1,7 @@
 import { concreteCliModelId, isConcreteCliModel } from './cliModelId'
 import { invoke } from '@tauri-apps/api/core'
 import type { ProviderCapabilities } from '../generated/chatProtocol'
-import { isTauriRuntime } from './tauri'
+import { isTauriRuntime } from '../utils/windowPlatform'
 
 export interface AgentRuntimeConfig {
   kind: 'builtin' | 'chat' | 'external'

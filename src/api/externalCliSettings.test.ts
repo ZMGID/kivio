@@ -1,21 +1,23 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { isTauriRuntime } from './tauri'
 import { externalCliSettingsApi, onExternalAgentsUpdated } from './externalCliSettings'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
-vi.mock('./tauri', () => ({ isTauriRuntime: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
 
 describe('external CLI settings transport', () => {
   beforeEach(() => {
     vi.mocked(invoke).mockReset()
-    vi.mocked(isTauriRuntime).mockReset().mockReturnValue(true)
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: undefined })
   })
+  afterEach(() => vi.unstubAllGlobals())
 
-  it('keeps browser preview fallbacks local without calling native commands', async () => {
-    vi.mocked(isTauriRuntime).mockReturnValue(false)
+  it.each([
+    { surface: 'browser preview', window: { isTauri: true } },
+    { surface: 'SSR', window: undefined },
+  ])('keeps $surface fallbacks local without calling native commands', async ({ window }) => {
+    vi.stubGlobal('window', window)
 
     expect(await externalCliSettingsApi.externalCliScanCcSwitch()).toEqual({ providers: [], skipped: 0 })
     expect(await externalCliSettingsApi.dshPluginInventory()).toEqual([])
@@ -153,7 +155,7 @@ describe('external CLI settings transport', () => {
   })
 
   it('does not subscribe to agent updates in browser preview', async () => {
-    vi.mocked(isTauriRuntime).mockReturnValue(false)
+    vi.stubGlobal('window', {})
     const unlisten = await onExternalAgentsUpdated(vi.fn())
     expect(listen).not.toHaveBeenCalled()
     unlisten()
