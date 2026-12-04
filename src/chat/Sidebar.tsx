@@ -180,6 +180,9 @@ function overlayOptimisticConversation(
   if (!real) return optimistic
   const nextPinned = Boolean(real.pinned)
   const pinChanged = nextPinned !== Boolean(optimistic.pinned)
+  const realBotId = conversationBotId(real)
+  const optBotId = conversationBotId(optimistic)
+  const botChanged = Boolean(realBotId && realBotId !== optBotId)
   const optimisticStillAuto =
     isPlaceholderTitle(optimistic.title)
     || isProvisionalTitle(optimistic.title, optimistic.preview)
@@ -188,11 +191,12 @@ function overlayOptimisticConversation(
     && !isPlaceholderTitle(real.title)
     && !isProvisionalTitle(real.title, real.preview)
   const titleChanged = optimisticStillAuto && realHasGeneratedTitle && real.title !== optimistic.title
-  if (!pinChanged && !titleChanged) return optimistic
+  if (!pinChanged && !titleChanged && !botChanged) return optimistic
   return {
     ...optimistic,
     pinned: nextPinned,
     ...(titleChanged ? { title: real.title } : {}),
+    ...(botChanged ? { bot_id: realBotId, botId: realBotId } : {}),
   }
 }
 
@@ -796,6 +800,15 @@ export const Sidebar = memo(function Sidebar({
   }, [pendingParents, delegatedParents, generatingConversationIds, interactionWaits])
   const { tasks: scheduledTasks } = useScheduledTasks()
   const { bots } = useBotsSnapshot()
+  const botHomeIds = useMemo(
+    () => new Set(bots.map((b) => b.homeConversationId).filter((id): id is string => Boolean(id))),
+    [bots],
+  )
+  const isBotConversation = useCallback(
+    (conv: ConversationListItem): boolean =>
+      Boolean(conversationBotId(conv) || botHomeIds.has(conv.id)),
+    [botHomeIds],
+  )
   const scheduledTaskNamesByConversation = useMemo(() => {
     const names = new Map<string, string[]>()
     for (const task of scheduledTasks ?? []) {
@@ -1321,8 +1334,8 @@ export const Sidebar = memo(function Sidebar({
 
   const handleClearAllConversations = async () => {
     const targetConversations = flatView ? flatConversations : selectedProject
-      ? conversations.filter((conv) => conversationBelongsToProject(conv, selectedProject))
-      : conversations.filter((conv) => !conversationBotId(conv))
+      ? conversations.filter((conv) => !isBotConversation(conv) && conversationBelongsToProject(conv, selectedProject))
+      : conversations.filter((conv) => !isBotConversation(conv))
     if (targetConversations.length === 0) return
     const confirmText = flatView
       ? t.chatSidebarClearConfirm
@@ -1396,8 +1409,8 @@ export const Sidebar = memo(function Sidebar({
   const projectConversationMap = useMemo(() => {
     const map = new Map<string, ConversationListItem[]>()
     projects.forEach((project) => {
-      const inProject = visibleConversations.filter((conversation) =>
-        conversationBelongsToProject(conversation, project),
+      const inProject = visibleConversations.filter(
+        (conversation) => !isBotConversation(conversation) && conversationBelongsToProject(conversation, project),
       )
       // 手动拖拽顺序之上，置顶会话始终压在分组顶部。
       map.set(
@@ -1408,7 +1421,7 @@ export const Sidebar = memo(function Sidebar({
       )
     })
     return map
-  }, [conversationPins, projects, visibleConversations])
+  }, [conversationPins, isBotConversation, projects, visibleConversations])
 
   const visibleProjects = projects
 
@@ -1501,7 +1514,8 @@ export const Sidebar = memo(function Sidebar({
         partitionPinnedFirst(
           applyConversationPins(
             visibleConversations.filter(
-              (conversation) => (conversation.set_id ?? conversation.setId) === set.id,
+              (conversation) =>
+                !isBotConversation(conversation) && (conversation.set_id ?? conversation.setId) === set.id,
             ),
             conversationPins[set.id] ?? [],
           ),
@@ -1509,17 +1523,17 @@ export const Sidebar = memo(function Sidebar({
       )
     })
     return map
-  }, [conversationPins, sets, visibleConversations])
+  }, [conversationPins, isBotConversation, sets, visibleConversations])
 
   // 「最近」标签：跨集/项目的全部普通对话（严格排除 Bot 对话），置顶在前、再按更新时间倒序。
   const recentConversations = useMemo(
     () =>
       partitionPinnedFirst(
         visibleConversations
-          .filter((c) => !conversationBotId(c))
+          .filter((c) => !isBotConversation(c))
           .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)),
       ),
-    [visibleConversations],
+    [isBotConversation, visibleConversations],
   )
 
   const flatScopeOptions = [
@@ -1614,8 +1628,8 @@ export const Sidebar = memo(function Sidebar({
   }, [normalizedSearchQuery, projects, visibleConversations, fullSearchResults])
 
   const clearableConversationCount = flatView ? flatConversations.length : selectedProject
-    ? conversations.filter((conv) => conversationBelongsToProject(conv, selectedProject)).length
-    : conversations.filter((conv) => !conversationBotId(conv)).length
+    ? conversations.filter((conv) => !isBotConversation(conv) && conversationBelongsToProject(conv, selectedProject)).length
+    : conversations.filter((conv) => !isBotConversation(conv)).length
 
   const allVisibleProjectsCollapsed = visibleProjects.length > 0 &&
     visibleProjects.every((project) => collapsedProjectIds.has(project.id))

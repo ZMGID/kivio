@@ -53,34 +53,40 @@
 .kv-bot-name-bare-input {
   width: 100%;
   min-width: 0;
-  border: 0;
-  background: transparent;
-  padding: 2px 6px;
-  margin-left: -6px;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 0;
+  margin: 0;
   font-size: 20px;
   line-height: 28px;
   font-weight: 650;
   letter-spacing: -0.018em;
   color: var(--text);
-  outline: none;
-  border-radius: 8px;
-  transition:
-    background-color var(--kv-dur-fast) var(--kv-ease-out),
-    box-shadow var(--kv-dur-fast) var(--kv-ease-out);
-}
-
-.kv-bot-name-bare-input:hover {
-  background: color-mix(in srgb, var(--text) 4%, transparent);
+  outline: none !important;
+  border-radius: 0;
 }
 
 .kv-bot-name-bare-input::placeholder {
-  color: var(--text-muted);
+  color: var(--text-faint, var(--text-muted));
   font-weight: 600;
 }
 
-.kv-bot-name-bare-input:focus-visible {
-  background: color-mix(in srgb, var(--theme-surface) 75%, transparent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #2563eb) 32%, transparent);
+.kv-bot-bare-quick-input {
+  width: 100%;
+  min-width: 0;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 0;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--text);
+  outline: none !important;
+}
+
+.kv-bot-bare-quick-input::placeholder {
+  color: var(--text-faint, var(--text-muted));
 }
 
 .kv-modal.kv-bot-templates-modal {

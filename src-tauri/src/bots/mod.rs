@@ -124,7 +124,7 @@ pub fn prepare_bot_turn_prompts(
         .stage_turn_commit(&conversation.id, next_live_hash, next_seen_nudges);
     if let Some(user_text) = latest_user_text {
         if let Some(mentioned) =
-            runtime::build_mentioned_bots_context(&bots.store, &bot.id, user_text)
+            runtime::build_mentioned_bots_context(&bots.store, Some(&bot.id), user_text)
         {
             dynamic_parts.push(mentioned);
         }
@@ -136,6 +136,49 @@ pub fn prepare_bot_turn_prompts(
         dynamic_turn_context,
         is_kickoff_turn: false,
     })
+}
+
+/// Returns the compact Kivio Bots roster & `bot_send` guidance for an ordinary non-Bot conversation
+/// (`None` when 0 Bots exist).
+pub fn ordinary_chat_bots_context(
+    app: &AppHandle,
+    conversation: &Conversation,
+    latest_user_text: Option<&str>,
+) -> Option<String> {
+    if conversation
+        .bot_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        return None;
+    }
+    let bots = try_service(app)?;
+    runtime::build_ordinary_chat_bots_context(&bots.store, latest_user_text)
+}
+
+/// Returns CLI daemon instructions for `Kivio-server` Bot tools (for both Bot conversations and
+/// ordinary CLI conversations when at least 1 Bot exists; `None` when 0 Bots exist).
+pub fn cli_bots_instructions(app: &AppHandle, conversation: &Conversation) -> Option<String> {
+    let bots = try_service(app)?;
+    runtime::build_cli_bots_instructions(&bots.store, conversation.bot_id.as_deref())
+}
+
+/// Resolves `@BotName` / `@slug` mentions in an ordinary CLI turn so mentioning a Bot in a local
+/// CLI chat immediately surfaces its ID and summary.
+pub fn ordinary_turn_mentioned_bots_context(
+    app: &AppHandle,
+    conversation: &Conversation,
+    latest_user_text: &str,
+) -> Option<String> {
+    if conversation
+        .bot_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        return None;
+    }
+    let bots = try_service(app)?;
+    runtime::build_mentioned_bots_context(&bots.store, None, latest_user_text)
 }
 
 pub fn service<R: Runtime>(app: &AppHandle<R>) -> tauri::State<'_, Bots> {

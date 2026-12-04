@@ -499,7 +499,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await botsSection.getByRole('button', { name: '新建 Bot' }).click()
   const createDialog = page.getByRole('dialog', { name: '新建 bot' })
   await expect(createDialog).toBeVisible()
-  await expect(createDialog.getByRole('button', { name: '日常全能助理' })).toBeVisible()
+  await expect(createDialog.getByPlaceholder('给它起个名字…')).toBeVisible()
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, '00b-new-bot-blank.png') })
 
   await createDialog.getByRole('button', { name: '模板' }).click()
@@ -535,16 +535,22 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await expect(recentSection.getByText('首席日常助理')).toHaveCount(0)
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, '03-bot-home-kickoff.png') })
 
-  // 4. 推送 Needs You 事项 -> 验证侧栏与顶栏同时亮起琥珀色「1」徽标，且侧栏折叠态仍透出琥珀色头像胶囊条 -> 打开右侧「事项」工作台拍板唤醒
+  // 3b. 打开右侧面板验证顶部四枚固定胶囊（主页 / 记忆 / 聊天 / 文件）、身份栏与「还没有事项」空态
+  const titlebarItemsBtn = page.getByTitle('打开事项看板')
+  await titlebarItemsBtn.click()
+  await page.mouse.move(12, 12)
+  await expect(page.getByText('还没有事项')).toBeVisible()
+  await expect(page.getByText('自动化', { exact: true })).toBeVisible()
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '03c-bot-home-panel-empty.png') })
+
+  // 4. 推送 Needs You 事项 -> 验证侧栏与顶栏同时亮起琥珀色「1」徽标，且侧栏折叠态仍透出琥珀色头像胶囊条 -> 拍板唤醒
   await page.evaluate(() => window.__pushNeedsYouItem('bot_chief_1'))
   await expect(botsSection.getByTitle('有事项等待你拍板')).toHaveText('1')
   const botsToggleBtn = botsSection.getByRole('button', { name: 'Bots', exact: true })
   await botsToggleBtn.click()
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, '03b-bot-sidebar-collapsed.png') })
   await botsToggleBtn.click()
-  const titlebarItemsBtn = page.getByTitle('打开事项看板')
   await expect(titlebarItemsBtn).toContainText('1')
-  await titlebarItemsBtn.click()
 
   await expect(page.getByText('确认周报分发范围与图表形式')).toBeVisible()
   const fullSyncOption = page.getByRole('button', { name: /全员同步（含亮色 HTML 看板）/ })
@@ -589,7 +595,8 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await dock.getByRole('button', { name: '一键撤销' }).click()
   await expect(dock.getByText('已撤销', { exact: true })).toBeVisible()
 
-  // 6. 切到「Bot 设置」标签 -> 验证大脑/模型选择器、家目录复制路径、L1 只读开关、Tidy-Up 开关与单槽位连接器预留卡
+  // 6. 切回「主页」点击右上角齿轮进入「Bot 设置」 -> 验证大脑/模型选择器、家目录复制路径、L1 只读开关、Tidy-Up 开关与单槽位连接器预留卡
+  await dock.getByRole('button', { name: '主页', exact: true }).click()
   await dock.getByRole('button', { name: 'Bot 设置', exact: true }).click()
   await expect(dock.getByRole('button', { name: '复制路径' })).toBeVisible()
   await expect(dock.getByText('继承全局个人偏好（L1 只读）')).toBeVisible()

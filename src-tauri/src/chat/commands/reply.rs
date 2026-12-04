@@ -858,11 +858,12 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         {
             crate::scheduled_tasks::tools::append_tools(app, &conversation.id, &mut tools);
         }
-        if conversation.bot_id.is_some()
-            && !chat_mode
-            && !builder_mode
+        if !builder_mode
+            && !is_brain
             && arm.is_none()
-            && !last_user_api_content.is_some_and(crate::bots::types::is_bot_kickoff_message)
+            && !(conversation.bot_id.is_some()
+                && (chat_mode
+                    || last_user_api_content.is_some_and(crate::bots::types::is_bot_kickoff_message)))
         {
             crate::bots::tools::append_tools(app, &conversation.id, plan_mode, &mut tools);
         }
@@ -974,6 +975,18 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             has_submit_output,
         ) {
             conversation_context.push_str(&format!("\n\n{orchestration_prompt}"));
+        }
+        if tools
+            .iter()
+            .any(|tool| tool.source == "native" && tool.name == crate::bots::tools::BOT_SEND_TOOL)
+        {
+            if let Some(bots_roster_ctx) = crate::bots::ordinary_chat_bots_context(
+                app,
+                conversation,
+                last_user_api_content,
+            ) {
+                conversation_context.push_str(&format!("\n\n{bots_roster_ctx}"));
+            }
         }
         if !settings.chat.default_language.trim().is_empty() {
             conversation_context.push_str(&format!(

@@ -17,7 +17,7 @@ pub const BOT_ITEMS_TOOL: &str = "bot_items";
 pub const BOT_MEMORY_FORGET_TOOL: &str = "bot_memory_forget";
 pub const BOT_SEND_TOOL: &str = "bot_send";
 
-pub const CLI_BOT_TOOLS_HINT: &str = "You have Bot tools on Kivio-server (use `tool_search` with query `bot_` then `tool_call`): `bot_items` (manage your Items board: list, get, save, comment, link), `bot_memory_forget` (authorize removing outdated lines from MEMORY.md), and `bot_send` (list or message peer Bots with question/handoff/status).";
+pub const CLI_BOT_TOOLS_HINT: &str = "You have Bot tools on Kivio-server (use `tool_search` with query `bot_` then `tool_call`): `bot_items` (manage your Items board: list, get, save, comment, link), `bot_memory_forget` (authorize removing outdated lines from MEMORY.md), and `bot_send` (list or inspect peer Bots' items, or message peer Bots with question/handoff/status).";
 
 pub fn is_bot_tool_name(name: &str) -> bool {
     matches!(
@@ -26,23 +26,42 @@ pub fn is_bot_tool_name(name: &str) -> bool {
     )
 }
 
-/// Appends the `OnDemand` Bot tools ONLY when `conversation_id` belongs to a Bot.
-/// In `plan_mode`, mutating-only `bot_memory_forget` is omitted so Plan mode remains strictly read-only.
-/// Ordinary non-Bot conversations receive 0 extra tools.
+fn has_any_bots(app: &AppHandle) -> bool {
+    super::try_service(app).is_some_and(|bots| bots.store.has_any_bots())
+}
+
+/// Appends Bot tools for a conversation:
+/// - Bot conversations (`bot_id.is_some()`): `bot_items`, `bot_memory_forget` (unless `plan_mode`), and `bot_send`.
+/// - Ordinary conversations (`bot_id.is_none()`): `bot_send` when at least 1 Bot exists in Kivio (0 tools when no Bots exist).
+/// - In `plan_mode`, tools with read-only actions are stamped `restrict_to_read_only_calls("plan")`.
 pub fn append_tools(
     app: &AppHandle,
     conversation_id: &str,
     plan_mode: bool,
     tools: &mut Vec<ChatToolDefinition>,
 ) {
-    if resolve_conversation_bot_id(app, conversation_id).is_none() {
-        return;
+    let is_bot_conv = resolve_conversation_bot_id(app, conversation_id).is_some();
+    if is_bot_conv {
+        let mut items_def = bot_items_definition();
+        if plan_mode {
+            items_def.restrict_to_read_only_calls("plan");
+        }
+        tools.push(items_def);
+        if !plan_mode {
+            tools.push(bot_memory_forget_definition());
+        }
+        let mut send_def = bot_send_definition();
+        if plan_mode {
+            send_def.restrict_to_read_only_calls("plan");
+        }
+        tools.push(send_def);
+    } else if has_any_bots(app) {
+        let mut send_def = bot_send_definition();
+        if plan_mode {
+            send_def.restrict_to_read_only_calls("plan");
+        }
+        tools.push(send_def);
     }
-    tools.push(bot_items_definition());
-    if !plan_mode {
-        tools.push(bot_memory_forget_definition());
-    }
-    tools.push(bot_send_definition());
 }
 
 pub fn is_read_only_bot_tool_call(name: &str, arguments: &Value) -> bool {
@@ -52,26 +71,29 @@ pub fn is_read_only_bot_tool_call(name: &str, arguments: &Value) -> bool {
         .unwrap_or_default();
     match name {
         BOT_ITEMS_TOOL => matches!(action, "list" | "get"),
-        BOT_SEND_TOOL => action == "list",
+        BOT_SEND_TOOL => matches!(action, "list" | "items"),
         _ => false,
     }
 }
 
-/// MCP searchable JSON definitions for `Kivio-server` when the credential belongs to a Bot chat.
+/// MCP searchable JSON definitions for `Kivio-server` (full suite for Bot chats; `bot_send` for
+/// ordinary CLI sessions whenever at least 1 Kivio Bot exists).
 pub fn mcp_definitions_for_conversation(
     app: &AppHandle,
     conversation_id: &str,
     writable: bool,
 ) -> Vec<Value> {
-    if resolve_conversation_bot_id(app, conversation_id).is_none() {
-        return Vec::new();
-    }
+    let is_bot_conv = resolve_conversation_bot_id(app, conversation_id).is_some();
     let mut defs = Vec::with_capacity(3);
-    defs.push(bot_items_definition());
-    if writable {
-        defs.push(bot_memory_forget_definition());
+    if is_bot_conv {
+        defs.push(bot_items_definition());
+        if writable {
+            defs.push(bot_memory_forget_definition());
+        }
+        defs.push(bot_send_definition());
+    } else if has_any_bots(app) {
+        defs.push(bot_send_definition());
     }
-    defs.push(bot_send_definition());
     defs.into_iter()
         .map(|def| {
             json!({
@@ -202,7 +224,7 @@ pub fn bot_send_definition() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__bot_send".into(),
         name: BOT_SEND_TOOL.into(),
-        description: "跨数字员工点对点协同工具：action=list 查看本机所有可用数字员工（名称、职责摘要、暂停状态）；action=send 向指定数字员工发送 question（提问并等待自动回执）、handoff（正式移交任务）或 status（仅同步备注到关联事项，不唤醒对方）。".into(),
+        description: "Kivio 数字员工（Bots）发现、事项查看与任务移交/协同工具：action=list 查看本应用内所有可用数字员工（名称、职责摘要、暂停状态、事项计数）；action=items 查看指定数字员工当前的事项看板（传入 to）；action=send 向指定数字员工发送 handoff（正式移交任务接手跟进）、question（提问并在对方作答后自动回执唤醒本会话）或 status（仅同步备注到关联事项，不唤醒对方）。".into(),
         source: "native".into(),
         server_id: None,
         server_name: Some("Kivio".into()),
@@ -211,16 +233,20 @@ pub fn bot_send_definition() -> ChatToolDefinition {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "send"]
+                    "enum": ["list", "items", "send"]
                 },
                 "to": {
                     "type": "string",
-                    "description": "action=send 时的目标 Bot 名称、slug 或 ID。"
+                    "description": "action=items 或 action=send 时的目标 Bot 名称、@slug 或 ID。"
+                },
+                "include_closed": {
+                    "type": "boolean",
+                    "description": "可选：action=items 时是否包含已完成/已取消的历史事项，默认 false。"
                 },
                 "purpose": {
                     "type": "string",
                     "enum": ["question", "handoff", "status"],
-                    "description": "question=提问等回复；handoff=移交接手；status=仅记录状态不唤醒对方。"
+                    "description": "question=提问并在对方回复后自动唤醒本对话；handoff=将已完成的前置结论与后续任务正式移交对方接手；status=仅记录状态备注不唤醒对方。"
                 },
                 "subject": { "type": "string", "maxLength": 160 },
                 "body": { "type": "string", "maxLength": 8000 },
@@ -342,6 +368,8 @@ struct BotSendCallArgs {
     #[serde(default)]
     to: Option<String>,
     #[serde(default)]
+    include_closed: Option<bool>,
+    #[serde(default)]
     purpose: Option<String>,
     #[serde(default)]
     subject: Option<String>,
@@ -361,16 +389,28 @@ pub async fn execute_bot_tool(
     arguments: &Value,
 ) -> Result<Value, String> {
     let conv = crate::chat::storage::load_conversation(app, conversation_id)?;
-    let bot_id = conv
+    let in_plan_mode = !conv.agent_runtime.is_chat()
+        && conv.agent_plan_state.mode == crate::chat::types::AgentPlanMode::Plan;
+    if in_plan_mode && !is_read_only_bot_tool_call(tool_name, arguments) {
+        return Err(
+            "当前对话处于只读计划模式（Plan），仅允许调用 list / get / items 查询操作".to_string(),
+        );
+    }
+
+    let bots = super::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
+    let caller_bot = conv
         .bot_id
         .as_deref()
-        .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| "当前对话不属于任何 Bot，无法调用 Bot 工具".to_string())?;
-    let bots = super::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
-    let bot = bots.store.get_bot(bot_id)?;
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| bots.store.get_bot(id))
+        .transpose()?;
 
     match tool_name {
         BOT_ITEMS_TOOL => {
+            let bot = caller_bot.ok_or_else(|| {
+                "当前对话不属于任何 Bot，无法直接改写事项看板；如需查看某个 Bot 的事项或移交任务，请调用 bot_send".to_string()
+            })?;
             let args: BotItemsCallArgs = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("bot_items 参数格式错误: {e}"))?;
             let actor = json!({ "kind": "bot", "id": bot.id, "name": bot.name });
@@ -457,6 +497,8 @@ pub async fn execute_bot_tool(
             }
         }
         BOT_MEMORY_FORGET_TOOL => {
+            let bot = caller_bot
+                .ok_or_else(|| "当前对话不属于任何 Bot，无法调用 bot_memory_forget".to_string())?;
             let args: MemoryForgetArgs = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("bot_memory_forget 参数格式错误: {e}"))?;
             let removed = bots.memory_turns.forget_facts(
@@ -476,23 +518,50 @@ pub async fn execute_bot_tool(
                 .map_err(|e| format!("bot_send 参数格式错误: {e}"))?;
             match args.action.as_str() {
                 "list" => {
-                    let peers: Vec<Value> = bots
-                        .store
-                        .list_bots()
+                    let caller_id = caller_bot.as_ref().map(|b| b.id.as_str());
+                    let snapshot = bots.store.snapshot()?;
+                    let entries: Vec<Value> = snapshot
+                        .bots
                         .into_iter()
-                        .filter(|p| p.id != bot.id)
-                        .map(|p| {
-                            let summary = bots.store.read_soul_summary_cached(&p);
+                        .filter(|s| caller_id != Some(s.bot.id.as_str()))
+                        .map(|s| {
                             json!({
-                                "id": p.id,
-                                "slug": p.slug,
-                                "name": p.name,
-                                "paused": p.paused,
-                                "soulSummary": summary,
+                                "id": s.bot.id,
+                                "slug": s.bot.slug,
+                                "name": s.bot.name,
+                                "paused": s.bot.paused,
+                                "soulSummary": s.soul_summary,
+                                "homeConversationId": s.bot.home_conversation_id,
+                                "needsYouCount": s.needs_you_count,
+                                "workingCount": s.working_count,
+                                "waitingCount": s.waiting_count,
                             })
                         })
                         .collect();
-                    Ok(json!({ "bots": peers }))
+                    Ok(json!({ "bots": entries }))
+                }
+                "items" => {
+                    let to_target = args
+                        .to
+                        .ok_or_else(|| "bot_send(action=\"items\") 需要传入 to".to_string())?;
+                    let target = bots
+                        .store
+                        .find_bot_by_name_or_id(&to_target)
+                        .ok_or_else(|| format!("找不到目标 Bot「{}」", to_target.trim()))?;
+                    let list = items::list_items(
+                        &bots.store,
+                        &target.id,
+                        args.include_closed.unwrap_or(false),
+                    )?;
+                    Ok(json!({
+                        "bot": {
+                            "id": target.id,
+                            "slug": target.slug,
+                            "name": target.name,
+                            "paused": target.paused,
+                        },
+                        "items": list,
+                    }))
                 }
                 "send" => {
                     let to_target = args
@@ -513,11 +582,20 @@ pub async fn execute_bot_tool(
                         .rev()
                         .find(|m| m.role == "user")
                         .map(|m| m.id.clone());
+                    let from_label = if caller_bot.is_none() {
+                        let t = conv.title.trim();
+                        (!t.is_empty()
+                            && t != crate::chat::commands::title::PLACEHOLDER_CONVERSATION_TITLE)
+                            .then(|| t.to_string())
+                    } else {
+                        None
+                    };
                     let receipt = peer::dispatch_peer_send(
                         app,
                         &bots.store,
                         PeerSendArgs {
-                            from_bot_id: bot.id,
+                            from_bot_id: caller_bot.map(|b| b.id),
+                            from_label,
                             from_conversation_id: conversation_id.to_string(),
                             triggering_message_id: triggering_msg_id,
                             to_target,

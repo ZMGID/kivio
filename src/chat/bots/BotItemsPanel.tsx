@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   AlertCircle,
   ArrowRight,
@@ -6,17 +7,24 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock,
+  Copy,
   ExternalLink,
   FileText,
+  FolderOpen,
   GitFork,
   Link2,
   ListTodo,
   MessageSquare,
   MessageSquarePlus,
+  MoreHorizontal,
+  Pause,
   Pencil,
+  Play,
   Plus,
-  RefreshCw,
+  Settings,
+  Sparkles,
   Star,
+  X,
   XCircle,
 } from 'lucide-react'
 import { api } from '../../api/tauri'
@@ -31,6 +39,9 @@ import { Button, IconButton } from '../../components/Button'
 import { Input, SearchInput, Select, TextArea } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
+import { copyToClipboard } from '../../utils/clipboard'
+import { useScheduledTasks } from '../scheduledTasks/useScheduledTasks'
+import { BotAvatar } from './BotAvatar'
 import { SmoothCollapse } from './SmoothCollapse'
 import { botErrorMessage, findBotById, refreshBotsSnapshot, useBotsSnapshot } from './botsStore'
 
@@ -60,39 +71,20 @@ function statusLabel(status: string | undefined, zh: boolean): string {
   }
 }
 
-function statusBadge(status: BotItemStatus, zh: boolean) {
+function statusTextTone(status: BotItemStatus): string {
   switch (status) {
     case 'needs_you':
-      return {
-        label: statusLabel(status, zh),
-        cls: 'bg-amber-500/15 text-amber-800 dark:text-amber-300',
-      }
+      return 'text-amber-700 dark:text-amber-300 font-medium'
     case 'working':
-      return {
-        label: statusLabel(status, zh),
-        cls: 'bg-sky-500/15 text-sky-800 dark:text-sky-300',
-      }
+      return 'text-sky-700 dark:text-sky-300'
     case 'waiting':
-      return {
-        label: statusLabel(status, zh),
-        cls: 'bg-violet-500/12 text-violet-800 dark:text-violet-300',
-      }
+      return 'text-violet-700 dark:text-violet-300'
     case 'done':
-      return {
-        label: statusLabel(status, zh),
-        cls: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300',
-      }
+      return 'text-emerald-700 dark:text-emerald-400'
     case 'canceled':
-      return {
-        label: statusLabel(status, zh),
-        cls: 'bg-neutral-500/12 text-neutral-600 dark:text-neutral-400',
-      }
     case 'planned':
     default:
-      return {
-        label: statusLabel(status, zh),
-        cls: 'bg-neutral-500/12 text-neutral-700 dark:text-neutral-300',
-      }
+      return 'text-[var(--text-muted)]'
   }
 }
 
@@ -212,7 +204,7 @@ function EventTimelineNode({ ev }: { ev: BotItemEvent }) {
   const data = ev.data ?? {}
   if (ev.kind === 'made') {
     return (
-      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-blue-600 ring-2 ring-[var(--theme-surface)] dark:text-blue-400">
+      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-blue-600 dark:text-blue-400">
         <Plus size={11} strokeWidth={2.3} />
       </span>
     )
@@ -221,20 +213,20 @@ function EventTimelineNode({ ev }: { ev: BotItemEvent }) {
     const to = typeof data.to === 'string' ? data.to : ''
     if (to === 'done') {
       return (
-        <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-emerald-600 ring-2 ring-[var(--theme-surface)] dark:text-emerald-400">
+        <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-emerald-600 dark:text-emerald-400">
           <CheckCircle2 size={11} strokeWidth={2.2} />
         </span>
       )
     }
     if (to === 'canceled') {
       return (
-        <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-neutral-400 ring-2 ring-[var(--theme-surface)]">
+        <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-neutral-400">
           <XCircle size={11} strokeWidth={2} />
         </span>
       )
     }
     return (
-      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-sky-600 ring-2 ring-[var(--theme-surface)] dark:text-sky-400">
+      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-sky-600 dark:text-sky-400">
         <ArrowRight size={11} strokeWidth={2.2} />
       </span>
     )
@@ -243,7 +235,7 @@ function EventTimelineNode({ ev }: { ev: BotItemEvent }) {
     const isDecision = Array.isArray(data.resolvedLines) || Boolean(data.answers)
     return (
       <span
-        className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] ring-2 ring-[var(--theme-surface)] ${
+        className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] ${
           isDecision
             ? 'text-amber-600 dark:text-amber-400'
             : 'text-[var(--text-muted)]'
@@ -255,20 +247,20 @@ function EventTimelineNode({ ev }: { ev: BotItemEvent }) {
   }
   if (ev.kind === 'linked') {
     return (
-      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-violet-600 ring-2 ring-[var(--theme-surface)] dark:text-violet-400">
+      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-violet-600 dark:text-violet-400">
         <Link2 size={10.5} strokeWidth={2.1} />
       </span>
     )
   }
   if (ev.kind === 'wait_ended') {
     return (
-      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-emerald-600 ring-2 ring-[var(--theme-surface)] dark:text-emerald-400">
+      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-emerald-600 dark:text-emerald-400">
         <Clock size={10.5} strokeWidth={2.1} />
       </span>
     )
   }
   return (
-    <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-[var(--text-muted)] ring-2 ring-[var(--theme-surface)]">
+    <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-[var(--text-muted)]">
       <Pencil size={10} strokeWidth={2} />
     </span>
   )
@@ -389,7 +381,7 @@ function ItemLinksRow({
               }
             }
           }}
-          className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] px-2 py-0.5 text-[11.5px] text-[var(--text)] transition-colors duration-[var(--kv-dur-fast)] hover:border-blue-300/70 hover:bg-[var(--bg-hover)] dark:hover:border-blue-700/60"
+          className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-[var(--theme-surface-soft)] px-2 py-0.5 text-[11.5px] text-[var(--text)] transition-colors duration-[var(--kv-dur-fast)] hover:bg-[var(--bg-hover)]"
         >
           {link.kind === 'delegation' ? (
             <GitFork size={11} className="shrink-0 text-blue-500" />
@@ -447,7 +439,6 @@ function NeedsYouDecisionCard({
           : [...current, option]
         return { ...prev, [askId]: next }
       }
-      // 单选支持再次点击取消选中
       return { ...prev, [askId]: current.includes(option) ? [] : [option] }
     })
   }
@@ -502,7 +493,7 @@ function NeedsYouDecisionCard({
 
   return (
     <div
-      className="kv-bot-card-in rounded-2xl border border-amber-300/85 bg-gradient-to-b from-amber-50/90 to-[var(--theme-surface)] p-3.5 shadow-2xs dark:border-amber-800/70 dark:from-amber-950/30 dark:to-[var(--theme-surface)]"
+      className="kv-bot-card-in rounded-xl border border-amber-300/70 bg-amber-50/55 px-3 py-2.5 dark:border-amber-800/60 dark:bg-amber-950/20"
       onKeyDown={(e) => {
         if (submitting || asks.length !== 1) return
         const tag = (e.target as HTMLElement | null)?.tagName
@@ -521,16 +512,11 @@ function NeedsYouDecisionCard({
       }}
     >
       <div className="flex items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-start gap-2.5">
-          <span
-            className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-400"
-            aria-hidden="true"
-          >
-            <AlertCircle size={14} strokeWidth={2.1} />
-          </span>
+        <div className="flex min-w-0 flex-1 items-start gap-2">
+          <AlertCircle size={14} className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text)]">
-              <span className="rounded bg-amber-500/12 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+            <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text)]">
+              <span className="font-mono text-[11px] text-amber-700 dark:text-amber-300">
                 #{item.number}
               </span>
               <span className="min-w-0 flex-1 truncate">{item.title}</span>
@@ -541,7 +527,7 @@ function NeedsYouDecisionCard({
               </p>
             )}
             {item.description && (
-              <p className="mt-1 select-text whitespace-pre-wrap text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+              <p className="mt-0.5 select-text whitespace-pre-wrap text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                 {item.description}
               </p>
             )}
@@ -560,7 +546,7 @@ function NeedsYouDecisionCard({
       </div>
 
       {item.links.length > 0 && (
-        <div className="mt-2.5">
+        <div className="mt-2">
           <ItemLinksRow
             links={item.links}
             homePath={homePath}
@@ -570,7 +556,7 @@ function NeedsYouDecisionCard({
       )}
 
       {asks.length > 0 && (
-        <div className="mt-3 space-y-2.5">
+        <div className="mt-2.5 space-y-2">
           {asks.map((ask) => {
             const chosen = selectedByAsk[ask.id] ?? []
             const customActive = Boolean(customOpenByAsk[ask.id])
@@ -581,8 +567,8 @@ function NeedsYouDecisionCard({
                     {ask.question}
                   </p>
                   {ask.multi && ask.options.length > 0 && (
-                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-200">
-                      {zh ? '可多选' : 'Multi'}
+                    <span className="text-[10.5px] text-amber-700 dark:text-amber-300">
+                      {zh ? '· 可多选' : '· Multi'}
                     </span>
                   )}
                 </div>
@@ -616,10 +602,10 @@ function NeedsYouDecisionCard({
                               }
                               toggleChoice(ask.id, opt, ask.multi)
                             }}
-                            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[12px] transition-all duration-[var(--kv-dur-fast)] active:scale-[0.985] ${
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] transition-colors duration-[var(--kv-dur-fast)] ${
                               active
-                                ? 'border-amber-500 bg-[var(--theme-surface)] font-medium text-amber-900 shadow-2xs ring-2 ring-amber-500/20 dark:border-amber-500 dark:text-amber-100'
-                                : 'border-amber-200/90 bg-white/80 text-[var(--text)] hover:border-amber-300 hover:bg-[var(--theme-surface)] dark:border-neutral-700 dark:bg-neutral-900/60'
+                                ? 'border-amber-500 bg-[var(--theme-surface)] font-medium text-amber-900 dark:border-amber-500 dark:text-amber-100'
+                                : 'border-transparent bg-[var(--theme-surface)]/85 text-[var(--text)] hover:bg-[var(--theme-surface)]'
                             }`}
                           >
                             {active ? (
@@ -631,14 +617,14 @@ function NeedsYouDecisionCard({
                             ) : optIdx < 9 ? (
                               <span
                                 aria-hidden="true"
-                                className="inline-flex h-4 min-w-[16px] items-center justify-center rounded bg-amber-500/10 px-1 font-mono text-[10px] font-medium text-amber-700/80 dark:text-amber-300/80"
+                                className="font-mono text-[10.5px] text-[var(--text-muted)]"
                               >
                                 {optIdx + 1}
                               </span>
                             ) : null}
                             <span>{opt}</span>
                             {isRecommended && (
-                              <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                              <span className="inline-flex items-center gap-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
                                 <Star size={9.5} className="fill-current" aria-hidden="true" />
                                 <span>{zh ? '推荐' : 'Rec'}</span>
                               </span>
@@ -658,10 +644,10 @@ function NeedsYouDecisionCard({
                             return { ...prev, [ask.id]: nextOpen }
                           })
                         }}
-                        className={`inline-flex items-center gap-1 rounded-xl border border-dashed px-2.5 py-1 text-[12px] transition-colors duration-[var(--kv-dur-fast)] ${
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[12px] transition-colors duration-[var(--kv-dur-fast)] ${
                           customActive
                             ? 'border-amber-500 bg-[var(--theme-surface)] font-medium text-amber-900 dark:text-amber-100'
-                            : 'border-amber-300/80 text-[var(--text-muted)] hover:border-amber-400 hover:text-[var(--text)] dark:border-neutral-700'
+                            : 'border-transparent text-[var(--text-muted)] hover:bg-[var(--theme-surface)]/70 hover:text-[var(--text)]'
                         }`}
                       >
                         {zh ? '其他…' : 'Other…'}
@@ -690,7 +676,7 @@ function NeedsYouDecisionCard({
         </div>
       )}
 
-      <div className="mt-3 space-y-2 border-t border-amber-200/60 pt-2.5 dark:border-amber-800/40">
+      <div className="mt-2.5 space-y-2">
         <Input
           value={note}
           onChange={setNote}
@@ -735,28 +721,27 @@ function NeedsYouDecisionCard({
   )
 }
 
-type StatusFilter = 'open' | 'needs_you' | 'closed'
-
-const FILTER_TABS: StatusFilter[] = ['open', 'needs_you', 'closed']
-
 export function BotItemsPanel({
   botId,
   active,
   lang,
   onOpenConversation,
+  onOpenSettings,
 }: {
   botId: string
   active: boolean
   lang: Lang
   onOpenConversation?: (id: string) => void
+  onOpenSettings?: () => void
 }) {
   const zh = lang === 'zh'
   const { bots } = useBotsSnapshot()
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
+  const scheduledState = useScheduledTasks()
 
   const [items, setItems] = useState<BotItem[]>([])
   const [loading, setLoading] = useState(false)
-  const [filterMode, setFilterMode] = useState<StatusFilter>('open')
+  const [showClosed, setShowClosed] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [creating, setCreating] = useState(false)
   const [newTitle, setNewTitle] = useState('')
@@ -769,8 +754,39 @@ export function BotItemsPanel({
   const [commentDraft, setCommentDraft] = useState('')
   const [sendingComment, setSendingComment] = useState(false)
 
-  const showClosed = filterMode === 'closed'
-  const segIndex = Math.max(0, FILTER_TABS.indexOf(filterMode))
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 })
+  const moreBtnRef = useRef<HTMLButtonElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+
+  const [automationsOpen, setAutomationsOpen] = useState(false)
+
+  useLayoutEffect(() => {
+    if (!menuOpen || !moreBtnRef.current) return
+    const rect = moreBtnRef.current.getBoundingClientRect()
+    const left = Math.max(8, Math.min(rect.right - 184, window.innerWidth - 196))
+    const top = Math.min(rect.bottom + 6, window.innerHeight - 240)
+    setMenuPos({ left, top })
+  }, [menuOpen])
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node
+      if (!moreBtnRef.current?.contains(target) && !menuRef.current?.contains(target)) {
+        setMenuOpen(false)
+      }
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [menuOpen])
 
   const loadDetail = useCallback(
     async (itemNumber: number) => {
@@ -889,8 +905,8 @@ export function BotItemsPanel({
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     return items.filter((it) => {
-      if (filterMode === 'needs_you' && it.status !== 'needs_you') return false
-      if (filterMode === 'closed' && it.status !== 'done' && it.status !== 'canceled') return false
+      if (showClosed && it.status !== 'done' && it.status !== 'canceled') return false
+      if (!showClosed && (it.status === 'done' || it.status === 'canceled')) return false
       if (!q) return true
       return (
         it.title.toLowerCase().includes(q)
@@ -898,123 +914,216 @@ export function BotItemsPanel({
         || `#${it.number}` === q
       )
     })
-  }, [filterMode, items, searchQuery])
+  }, [items, searchQuery, showClosed])
 
   const needsYouItems = useMemo(
-    () => (filterMode === 'closed' ? [] : filteredItems.filter((i) => i.status === 'needs_you')),
-    [filterMode, filteredItems],
+    () => (showClosed ? [] : filteredItems.filter((i) => i.status === 'needs_you')),
+    [filteredItems, showClosed],
   )
   const otherItems = useMemo(
     () => filteredItems.filter((i) => i.status !== 'needs_you'),
     [filteredItems],
   )
 
-  const liveNeedsYouCount = bot?.needsYouCount ?? needsYouItems.length
-  const liveActiveCount =
-    bot !== undefined
-      ? (bot.workingCount || 0) + (bot.waitingCount || 0) + (bot.needsYouCount || 0)
-      : items.filter((i) => i.status !== 'done' && i.status !== 'canceled').length
+  const botScheduledTasks = useMemo(() => {
+    if (!bot?.homeConversationId || !scheduledState.tasks) return []
+    return scheduledState.tasks.filter((t) => t.conversationId === bot.homeConversationId)
+  }, [bot?.homeConversationId, scheduledState.tasks])
+
+  const subtitleText = useMemo(() => {
+    if (!bot) return ''
+    if (bot.paused) return zh ? '已暂停自动唤醒' : 'Paused'
+    if (bot.needsYouCount > 0) {
+      return zh ? `${bot.needsYouCount} 项等待你拍板` : `${bot.needsYouCount} waiting on you`
+    }
+    if (bot.workingCount > 0) {
+      return zh ? `${bot.workingCount} 项正在推进` : `${bot.workingCount} working`
+    }
+    return bot.soulSummary || (zh ? '独立家目录与长期记忆已就绪' : 'Ready')
+  }, [bot, zh])
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* 顶栏滑块分段筛选与动作区 */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--theme-surface-border)] px-3 py-2">
-        <div
-          className="kv-bot-segment grid-cols-3"
-          style={
-            {
-              '--seg-count': 3,
-              '--seg-index': segIndex,
-            } as CSSProperties
-          }
-          role="group"
-          aria-label={zh ? '事项筛选' : 'Filter items'}
-        >
-          <span className="kv-bot-segment-thumb" aria-hidden="true" />
-          <button
-            type="button"
-            aria-pressed={filterMode === 'open'}
-            onClick={() => setFilterMode('open')}
-            className="kv-bot-segment-btn"
-          >
-            <span>{zh ? '推进中' : 'Open'}</span>
-            {liveActiveCount > 0 && (
-              <span
-                aria-hidden="true"
-                className="rounded-full bg-neutral-500/12 px-1.5 text-[10px] tabular-nums text-[var(--text-muted)]"
-              >
-                {liveActiveCount}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            aria-pressed={filterMode === 'needs_you'}
-            onClick={() => setFilterMode('needs_you')}
-            className="kv-bot-segment-btn"
-          >
-            <span>{zh ? '待拍板' : 'Needs you'}</span>
-            {liveNeedsYouCount > 0 && (
-              <span
-                aria-hidden="true"
-                className="kv-bot-pop rounded-full bg-amber-500/18 px-1.5 text-[10px] font-semibold tabular-nums text-amber-700 dark:text-amber-300"
-              >
-                {liveNeedsYouCount}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            aria-pressed={filterMode === 'closed'}
-            onClick={() => setFilterMode('closed')}
-            className="kv-bot-segment-btn"
-          >
-            <span>{zh ? '已完结' : 'Closed'}</span>
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1">
-          <IconButton
-            size="xs"
-            label={zh ? '刷新事项' : 'Refresh items'}
-            onClick={() => void loadItems()}
-          >
-            <RefreshCw size={13} className={loading ? 'kv-bot-spin' : ''} />
-          </IconButton>
-          <Button
-            size="sm"
-            variant={creating ? 'primary' : undefined}
-            onClick={() => setCreating((v) => !v)}
-          >
-            <Plus
-              size={13}
-              className={`transition-transform duration-[var(--kv-dur-fast)] ${creating ? 'rotate-45' : ''}`}
+      {/* 主页顶部数字员工身份头（头像 + 名称简介 + ⚙️ 设置 + ⋯ 更多） */}
+      {bot && (
+        <div className="flex shrink-0 items-center gap-3 px-4 pb-2 pt-3.5">
+          <div className="relative shrink-0">
+            <BotAvatar
+              avatar={bot.avatar}
+              color={bot.color}
+              size={38}
+              paused={bot.paused}
+              cutout={!bot.paused}
             />
-            <span>{zh ? '新建事项' : 'New Item'}</span>
-          </Button>
+            {!bot.paused && (
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ${
+                  bot.needsYouCount > 0
+                    ? 'bg-amber-500'
+                    : bot.workingCount > 0
+                      ? 'bg-sky-500'
+                      : 'bg-neutral-300 dark:bg-neutral-600'
+                }`}
+              />
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[14.5px] font-semibold leading-5 text-[var(--text)]">
+              {bot.name}
+            </div>
+            <div className="mt-0.5 truncate text-[12px] leading-4 text-[var(--text-muted)]">
+              {subtitleText}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            {onOpenSettings && (
+              <IconButton
+                size="sm"
+                variant="ghost"
+                label={zh ? 'Bot 设置' : 'Bot Settings'}
+                onClick={onOpenSettings}
+              >
+                <Settings size={15} strokeWidth={1.75} />
+              </IconButton>
+            )}
+            <button
+              ref={moreBtnRef}
+              type="button"
+              aria-label={zh ? '更多操作' : 'More'}
+              title={zh ? '更多操作' : 'More'}
+              onClick={() => setMenuOpen((v) => !v)}
+              className="kv-icon-btn sm ghost"
+            >
+              <MoreHorizontal size={15} strokeWidth={1.75} />
+            </button>
+          </div>
         </div>
-      </div>
+      )}
+
+      {menuOpen &&
+        bot &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            style={{ position: 'fixed', left: `${menuPos.left}px`, top: `${menuPos.top}px` }}
+            className="kv-menu kv-bot-popover-in z-[240] min-w-[180px]"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="kv-menu-item"
+              onClick={() => {
+                setMenuOpen(false)
+                setShowClosed(false)
+                setCreating(true)
+              }}
+            >
+              <Plus strokeWidth={1.75} />
+              {zh ? '新建事项' : 'New Item'}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="kv-menu-item"
+              onClick={() => {
+                setMenuOpen(false)
+                setShowClosed((v) => !v)
+              }}
+            >
+              <CheckCircle2 strokeWidth={1.75} />
+              {showClosed
+                ? zh
+                  ? '返回推进中事项'
+                  : 'Show Active Items'
+                : zh
+                  ? '查看已完结事项'
+                  : 'Show Closed Items'}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="kv-menu-item"
+              onClick={() => {
+                setMenuOpen(false)
+                void api
+                  .botsUpdate(bot.id, { paused: !bot.paused })
+                  .then(() => refreshBotsSnapshot())
+                  .catch((err) => notifyError(botErrorMessage(err)))
+              }}
+            >
+              {bot.paused ? <Play strokeWidth={1.75} /> : <Pause strokeWidth={1.75} />}
+              {bot.paused ? (zh ? '恢复运行' : 'Resume Bot') : zh ? '暂停此 Bot' : 'Pause Bot'}
+            </button>
+            <div className="my-1 border-t border-[var(--theme-surface-border)]" />
+            <button
+              type="button"
+              role="menuitem"
+              className="kv-menu-item"
+              onClick={() => {
+                setMenuOpen(false)
+                void copyToClipboard(bot.homePath)
+              }}
+            >
+              <Copy strokeWidth={1.75} />
+              {zh ? '复制家目录路径' : 'Copy Home Path'}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="kv-menu-item"
+              onClick={() => {
+                setMenuOpen(false)
+                void api
+                  .openLocalFile(bot.homePath)
+                  .catch((err) => notifyError(botErrorMessage(err)))
+              }}
+            >
+              <FolderOpen strokeWidth={1.75} />
+              {zh ? '打开家目录' : 'Open Home Folder'}
+            </button>
+          </div>,
+          document.body,
+        )}
 
       {loading && items.length > 0 && (
         <div className="kv-bot-progress shrink-0" aria-hidden="true" />
       )}
 
-      {items.length > 4 && (
-        <div className="shrink-0 border-b border-[var(--theme-surface-border)] px-3 py-2">
-          <SearchInput
-            value={searchQuery}
-            onChange={setSearchQuery}
-            clearLabel={zh ? '清空搜索' : 'Clear search'}
-            placeholder={zh ? '搜索事项标题或 #编号…' : 'Filter items…'}
-          />
-        </div>
-      )}
+      <div className="custom-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-3 pt-1">
+        {/* 已完结筛选提示芯片 */}
+        {showClosed && (
+          <div className="mb-2 flex items-center justify-between px-1 text-[11.5px] text-[var(--text-muted)]">
+            <span>{zh ? '已完结与已取消事项' : 'Closed items'}</span>
+            <button
+              type="button"
+              onClick={() => setShowClosed(false)}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
+            >
+              <X size={11} />
+              <span>{zh ? '返回推进中' : 'Back'}</span>
+            </button>
+          </div>
+        )}
 
-      <div className="custom-scrollbar min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
-        {/* 平滑展开的新建事项卡片 */}
+        {items.length > 5 && (
+          <div className="mb-2 px-0.5">
+            <SearchInput
+              value={searchQuery}
+              onChange={setSearchQuery}
+              clearLabel={zh ? '清空搜索' : 'Clear search'}
+              placeholder={zh ? '搜索事项标题或 #编号…' : 'Filter items…'}
+            />
+          </div>
+        )}
+
+        {/* 平铺新建表单 */}
         <SmoothCollapse open={creating}>
-          <div className="space-y-2 rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3 shadow-2xs">
-            <p className="text-[12px] font-semibold text-[var(--text)]">
+          <div className="mb-2.5 space-y-2 border-b border-[var(--theme-surface-border)] px-1 pb-3">
+            <p className="text-[12px] font-medium text-[var(--text-muted)]">
               {zh ? '新建交付事项' : 'Create Deliverable Item'}
             </p>
             <Input
@@ -1057,7 +1166,7 @@ export function BotItemsPanel({
 
         {/* Needs You 优先拍板区 */}
         {needsYouItems.length > 0 && (
-          <section className="space-y-2.5" aria-label={zh ? '待你拍板' : 'Needs your input'}>
+          <section className="mb-2.5 space-y-2" aria-label={zh ? '待你拍板' : 'Needs your input'}>
             {needsYouItems.map((item) => (
               <NeedsYouDecisionCard
                 key={`${item.uid}-${item.version}`}
@@ -1078,11 +1187,10 @@ export function BotItemsPanel({
           </section>
         )}
 
-        {/* 常规事项列表 */}
+        {/* 常规事项列表或极简留白空态 */}
         {otherItems.length > 0 ? (
-          <div className="space-y-2">
+          <div className="space-y-0.5">
             {otherItems.map((item) => {
-              const badge = statusBadge(item.status, zh)
               const expanded = expandedNumber === item.number
               const detail = detailCache[item.number]
               const isClosed = item.status === 'done' || item.status === 'canceled'
@@ -1092,24 +1200,21 @@ export function BotItemsPanel({
               }))
 
               return (
-                <div
-                  key={item.uid}
-                  className={`rounded-2xl border bg-[var(--theme-surface)] transition-colors duration-[var(--kv-dur-fast)] ${
-                    expanded
-                      ? 'border-neutral-300/90 shadow-2xs dark:border-neutral-700'
-                      : 'border-[var(--theme-surface-border)] hover:border-neutral-300/75 dark:hover:border-neutral-700/80'
-                  }`}
-                >
-                  <div className="group/item flex items-start gap-1 pr-2.5">
+                <div key={item.uid}>
+                  <div
+                    className={`group/item flex items-start gap-1 rounded-lg pr-1.5 transition-colors duration-[var(--kv-dur-fast)] ${
+                      expanded ? 'bg-[var(--bg-hover)]/70' : 'hover:bg-[var(--bg-hover)]'
+                    }`}
+                  >
                     <button
                       type="button"
                       onClick={() => handleToggleExpand(item.number)}
                       aria-expanded={expanded}
-                      className="flex min-w-0 flex-1 items-start gap-2.5 px-3 py-2.5 text-left"
+                      className="flex min-w-0 flex-1 items-start gap-2 px-2 py-2 text-left"
                     >
                       <ItemStatusGlyph status={item.status} className="mt-[3px]" />
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-baseline gap-1.5">
                           <span className="font-mono text-[11px] text-[var(--text-muted)]">
                             #{item.number}
                           </span>
@@ -1124,7 +1229,7 @@ export function BotItemsPanel({
                           </span>
                         </div>
                         {item.waitSummary && item.status === 'waiting' && (
-                          <p className="mt-1 flex items-center gap-1 truncate text-[11.5px] text-violet-700 dark:text-violet-300">
+                          <p className="mt-0.5 flex items-center gap-1 truncate text-[11.5px] text-violet-700 dark:text-violet-300">
                             <Clock size={11} className="shrink-0" />
                             <span className="truncate">{item.waitSummary}</span>
                           </p>
@@ -1138,7 +1243,7 @@ export function BotItemsPanel({
                       </div>
                     </button>
 
-                    <div className="flex shrink-0 items-center gap-1 py-2">
+                    <div className="flex shrink-0 items-center gap-1 py-1.5">
                       {!isClosed && (
                         <IconButton
                           size="xs"
@@ -1161,10 +1266,8 @@ export function BotItemsPanel({
                           <MessageSquare size={12} />
                         </IconButton>
                       )}
-                      <span
-                        className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${badge.cls}`}
-                      >
-                        {badge.label}
+                      <span className={`shrink-0 text-[11px] ${statusTextTone(item.status)}`}>
+                        {statusLabel(item.status, zh)}
                       </span>
                       <ChevronRight
                         size={13}
@@ -1177,11 +1280,11 @@ export function BotItemsPanel({
                   </div>
 
                   <SmoothCollapse open={expanded}>
-                    <div className="space-y-2.5 border-t border-[var(--theme-surface-border)] px-3 pb-3 pt-2.5 text-[12px]">
+                    <div className="ml-[15px] space-y-2.5 border-l border-[var(--theme-surface-border)] pb-2.5 pl-3 pr-1 pt-2 text-[12px]">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">
                           <span className="text-[11.5px] text-[var(--text-muted)]">
-                            {zh ? '状态流转' : 'Status'}
+                            {zh ? '状态' : 'Status'}
                           </span>
                           {onOpenConversation && item.conversationId && (
                             <Button
@@ -1194,7 +1297,7 @@ export function BotItemsPanel({
                             </Button>
                           )}
                         </div>
-                        <div className="w-36">
+                        <div className="w-32">
                           <Select
                             ariaLabel={zh ? '切换事项状态' : 'Change item status'}
                             value={item.status}
@@ -1205,8 +1308,8 @@ export function BotItemsPanel({
                       </div>
 
                       {item.doneMeans && (
-                        <div className="rounded-xl bg-[var(--theme-surface-soft)] px-2.5 py-2">
-                          <span className="text-[10.5px] font-medium text-[var(--text-muted)]">
+                        <div>
+                          <span className="text-[11px] text-[var(--text-muted)]">
                             {zh ? '完成标准' : 'Done Means'}
                           </span>
                           <p className="mt-0.5 select-text whitespace-pre-wrap text-[12px] text-[var(--text)]">
@@ -1217,7 +1320,7 @@ export function BotItemsPanel({
 
                       {item.description && (
                         <div>
-                          <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                          <span className="text-[11px] text-[var(--text-muted)]">
                             {zh ? '详情说明' : 'Description'}
                           </span>
                           <p className="mt-0.5 select-text whitespace-pre-wrap leading-relaxed text-[var(--text)]">
@@ -1227,8 +1330,8 @@ export function BotItemsPanel({
                       )}
 
                       {item.closeNote && (
-                        <div className="select-text rounded-xl border border-emerald-200/70 bg-emerald-50/55 p-2.5 text-[11.5px] text-[var(--text)] dark:border-emerald-900/50 dark:bg-emerald-950/20">
-                          <span className="font-medium text-emerald-800 dark:text-emerald-300">
+                        <div className="select-text border-l-2 border-emerald-500/70 pl-2.5 text-[11.5px] text-[var(--text)]">
+                          <span className="font-medium text-emerald-700 dark:text-emerald-300">
                             {zh ? '结项结论：' : 'Close note: '}
                           </span>
                           {item.closeNote}
@@ -1237,7 +1340,7 @@ export function BotItemsPanel({
 
                       {item.links.length > 0 && (
                         <div className="space-y-1">
-                          <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                          <span className="text-[11px] text-[var(--text-muted)]">
                             {zh ? '关联委派与产物' : 'Links'}
                           </span>
                           <ItemLinksRow
@@ -1248,7 +1351,6 @@ export function BotItemsPanel({
                         </div>
                       )}
 
-                      {/* 备注追加（支持 Enter 快捷提交） */}
                       <div className="flex items-center gap-1.5 pt-0.5">
                         <div className="min-w-0 flex-1">
                           <Input
@@ -1277,13 +1379,12 @@ export function BotItemsPanel({
                         </Button>
                       </div>
 
-                      {/* 纵向串联动态时间线 */}
                       {detail && detail.events.length > 0 && (
-                        <div className="space-y-1.5 border-t border-[var(--theme-surface-border)] pt-2.5">
-                          <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                        <div className="space-y-1.5 border-t border-[var(--theme-surface-border)]/70 pt-2">
+                          <span className="text-[11px] text-[var(--text-muted)]">
                             {zh ? '动态记录' : 'Activity'}
                           </span>
-                          <div className="kv-bot-timeline custom-scrollbar max-h-44 space-y-2 overflow-y-auto pr-1 text-[11.5px]">
+                          <div className="kv-bot-timeline custom-scrollbar max-h-44 space-y-1.5 overflow-y-auto pr-1 text-[11.5px]">
                             {detail.events.slice(0, 15).map((ev) => (
                               <div key={ev.id} className="relative flex items-start gap-2">
                                 <EventTimelineNode ev={ev} />
@@ -1307,38 +1408,103 @@ export function BotItemsPanel({
             })}
           </div>
         ) : needsYouItems.length === 0 && !creating ? (
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] px-4 py-10 text-center">
-            <span className="mb-2.5 flex h-10 w-10 items-center justify-center rounded-2xl bg-[var(--theme-surface)] text-[var(--text-muted)] shadow-2xs ring-1 ring-[var(--theme-surface-border)]">
-              <ListTodo size={20} strokeWidth={1.65} />
-            </span>
-            <p className="text-[13px] font-medium text-[var(--text)]">
-              {filterMode === 'closed'
+          <div className="my-auto flex flex-col items-center justify-center px-5 py-10 text-center">
+            <ListTodo size={22} strokeWidth={1.65} className="mb-2.5 text-[var(--text-muted)]" />
+            <p className="text-[14px] font-semibold text-[var(--text)]">
+              {showClosed
                 ? zh
-                  ? '暂无已完结的历史事项'
+                  ? '暂无已完结事项'
                   : 'No closed items yet'
-                : filterMode === 'needs_you'
-                  ? zh
-                    ? '当前没有需要你拍板的事项'
-                    : 'Nothing waiting on your decision'
-                  : zh
-                    ? '当前没有跟进中的事项'
-                    : 'No active items right now'}
+                : zh
+                  ? '还没有事项'
+                  : 'No items yet'}
             </p>
-            <p className="mt-1 max-w-[240px] text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-              {zh
-                ? '在对话里交代跨轮次任务、委派子代理或需要你拍板时，事项会自动挂到这里。'
-                : 'Multi-step deliverables, background delegations, and decisions will appear here.'}
+            <p className="mt-1.5 max-w-[244px] text-[12.5px] leading-relaxed text-[var(--text-muted)]">
+              {showClosed
+                ? zh
+                  ? '完结或取消的事项会归档在这里。'
+                  : 'Completed and canceled items are archived here.'
+                : zh
+                  ? `当 ${bot?.name || '数字员工'} 为你接手任务时，会在这里显示它正在做什么，以及需要你做什么`
+                  : `When ${bot?.name || 'this bot'} picks up work, active tasks and decisions appear here.`}
             </p>
-            {filterMode === 'open' && (
-              <div className="mt-3">
-                <Button size="sm" onClick={() => setCreating(true)}>
-                  <Plus size={13} />
-                  <span>{zh ? '手动创建一项' : 'Create Item'}</span>
-                </Button>
-              </div>
-            )}
           </div>
         ) : null}
+
+        {/* 底部折叠「自动化」分区 */}
+        {bot && (
+          <div className="mt-auto pt-4">
+            <button
+              type="button"
+              aria-expanded={automationsOpen}
+              onClick={() => setAutomationsOpen((v) => !v)}
+              className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[12.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
+            >
+              <ChevronRight
+                size={13.5}
+                strokeWidth={2}
+                className={`shrink-0 transition-transform duration-[var(--kv-dur-fast)] ${
+                  automationsOpen ? 'rotate-90' : ''
+                }`}
+              />
+              <span>{zh ? '自动化' : 'Automations'}</span>
+              {botScheduledTasks.length > 0 && (
+                <span className="text-[11px] font-normal tabular-nums opacity-75">
+                  {botScheduledTasks.length}
+                </span>
+              )}
+            </button>
+
+            <SmoothCollapse open={automationsOpen}>
+              <div className="space-y-1 pl-4 pr-1 pt-1 text-[12px]">
+                {botScheduledTasks.map((task) => (
+                  <button
+                    key={task.id}
+                    type="button"
+                    onClick={() => {
+                      window.location.hash = `#chat/schedules/${encodeURIComponent(task.id)}`
+                    }}
+                    className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <Clock size={12.5} className="shrink-0 text-[var(--text-muted)]" />
+                      <span className="truncate text-[var(--text)]">{task.name}</span>
+                    </span>
+                    <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                      {task.enabled ? (zh ? '已启用' : 'On') : zh ? '已关闭' : 'Off'}
+                    </span>
+                  </button>
+                ))}
+
+                <button
+                  type="button"
+                  onClick={() => onOpenSettings?.()}
+                  className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <Sparkles size={12.5} className="shrink-0 text-[var(--text-muted)]" />
+                    <span className="truncate text-[var(--text)]">
+                      {zh ? '夜间记忆整理' : 'Tidy memory'}
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                    {bot.tidyUp.enabled
+                      ? bot.tidyUp.every === 'week'
+                        ? zh
+                          ? '每周'
+                          : 'Weekly'
+                        : zh
+                          ? '每晚'
+                          : 'Nightly'
+                      : zh
+                        ? '已关闭'
+                        : 'Off'}
+                  </span>
+                </button>
+              </div>
+            </SmoothCollapse>
+          </div>
+        )}
       </div>
     </div>
   )

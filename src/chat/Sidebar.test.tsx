@@ -210,6 +210,56 @@ describe('Sidebar pin while generating', () => {
     expect(await screen.findByRole('button', { name: '取消置顶' })).toBeInTheDocument()
     expect(chatApi.updateConversation).toHaveBeenCalledWith(running.id, { pinned: true })
   })
+
+  it('never leaks a running Bot conversation into Recent while generating', async () => {
+    const botHome: ConversationListItem = {
+      ...conversation('conv_bot_home', '日常全能助理', project1),
+      bot_id: 'bot_1',
+      botId: 'bot_1',
+    }
+    const normalChat = conversation('conv_normal', '普通工作对话', project1)
+    vi.spyOn(chatApi, 'getProjects').mockResolvedValue([])
+    vi.spyOn(chatApi, 'getSets').mockResolvedValue([])
+    vi.spyOn(chatApi, 'getAssistants').mockResolvedValue([])
+    vi.spyOn(chatApi, 'getSidebarConversations').mockResolvedValue({
+      conversations: [botHome, normalChat],
+      delegatedParents: {},
+    })
+    vi.spyOn(chatApi, 'getConversationPins').mockResolvedValue({})
+
+    // Even if an optimistic entry arrives without bot_id while generating, real.bot_id keeps it out of Recent
+    const strippedOptimistic: ConversationListItem = {
+      ...botHome,
+      bot_id: undefined,
+      botId: undefined,
+    }
+
+    render(
+      <Sidebar
+        lang="zh"
+        currentConversationId={botHome.id}
+        generatingConversationIds={new Set([botHome.id])}
+        optimisticConversations={[strippedOptimistic]}
+        onSelectProject={vi.fn()}
+        selectedSet={null}
+        onSelectSet={vi.fn()}
+        onSelectConversation={vi.fn()}
+        onNewConversation={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenExtensionsItem={vi.fn()}
+        onSelectLang={vi.fn()}
+        onOpenUsage={vi.fn()}
+        collapsed={false}
+        onToggleCollapsed={vi.fn()}
+        refreshKey={0}
+        searchOpen={false}
+        onSearchOpenChange={vi.fn()}
+      />,
+    )
+
+    expect(await screen.findByText('普通工作对话')).toBeInTheDocument()
+    expect(screen.queryByText('日常全能助理')).not.toBeInTheDocument()
+  })
 })
 
 describe('Sidebar open archived conversation', () => {

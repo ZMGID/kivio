@@ -642,7 +642,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                 <button
                   type="button"
                   onClick={() => setNewBotOpen(true)}
-                  className="kv-bot-empty-card group mx-0.5 mt-0.5 flex w-[calc(100%-4px)] items-center gap-2.5 rounded-xl border border-dashed border-[var(--theme-surface-border)] bg-[var(--theme-surface)]/75 px-2.5 py-2 text-left hover:border-[var(--accent)]/40 hover:bg-[var(--theme-surface)]"
+                  className="kv-bot-empty-card group flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
                 >
                   <span className="flex shrink-0 items-center -space-x-1.5 py-0.5">
                     <span className="kv-bot-trio-item kv-bot-trio-left rounded-md ring-2 ring-[var(--theme-surface)]">
@@ -706,7 +706,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                       }}
                       className={`kv-sidebar-group-row group flex min-w-0 items-center rounded-lg pr-0.5 transition-colors ${
                         isHomeActive
-                          ? 'bg-[var(--bg-active)]'
+                          ? 'bg-[var(--theme-surface-active)]'
                           : isTopicActive
                             ? 'bg-[var(--bg-hover)]'
                             : 'hover:bg-[var(--bg-hover)]'
@@ -788,28 +788,17 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                           </span>
                           <span className="min-w-0 flex-1 truncate">{bot.name}</span>
 
-                          {isBotGenerating && !bot.paused && (
+                          {bot.paused ? (
+                            <span className="shrink-0 rounded bg-[var(--theme-surface-active)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
+                              {zh ? '暂停' : 'Paused'}
+                            </span>
+                          ) : isBotGenerating ? (
                             <span
                               className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
                               aria-label={zh ? '运行中' : 'Running'}
                               title={zh ? '数字员工正在处理' : 'Bot is working'}
                             >
                               <span className="kv-bot-spin h-3 w-3 rounded-full border-[1.75px] border-emerald-500/30 border-t-emerald-500" />
-                            </span>
-                          )}
-
-                          {homeScheduleNames && homeScheduleNames.length > 0 && !bot.paused && !isBotGenerating && (
-                            <span
-                              title={homeScheduleNames.join(' · ')}
-                              className="shrink-0 text-[var(--text-muted)]"
-                            >
-                              <Clock size={11} strokeWidth={1.9} />
-                            </span>
-                          )}
-
-                          {bot.paused ? (
-                            <span className="shrink-0 rounded bg-[var(--bg-active)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
-                              {zh ? '暂停' : 'Paused'}
                             </span>
                           ) : bot.needsYouCount > 0 ? (
                             <span
@@ -834,8 +823,15 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                               title={zh ? '主对话上一轮执行异常' : 'Last run failed'}
                               className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
                             />
-                          ) : homeRunMark === 'unread' || bot.unseenItemActivity ? (
+                          ) : !isHomeActive && (homeRunMark === 'unread' || bot.unseenItemActivity) ? (
                             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500" aria-hidden="true" />
+                          ) : homeScheduleNames && homeScheduleNames.length > 0 ? (
+                            <span
+                              title={homeScheduleNames.join(' · ')}
+                              className="shrink-0 text-[var(--text-muted)]"
+                            >
+                              <Clock size={11} strokeWidth={1.9} />
+                            </span>
                           ) : null}
                         </button>
                       )}

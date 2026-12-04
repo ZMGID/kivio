@@ -1,5 +1,5 @@
 import { useContext, useState } from 'react'
-import { ArrowUpRight, Clock, GitFork, MessageSquarePlus, Play } from 'lucide-react'
+import { ArrowUpRight, Bot, Clock, GitFork, MessageSquarePlus, Play } from 'lucide-react'
 import { api } from '../api/tauri'
 import { notifyError } from '../components/appNoticeStore'
 import { Button } from '../components/Button'
@@ -48,6 +48,32 @@ export function McpActionReceipt({ receipt }: { receipt: Exclude<McpActionReceip
         </Button>
       )}
       <ScheduledTasksLink taskId={receipt.taskId} />
+    </div>
+  }
+  if (receipt.resource === 'bot-send') {
+    const actionLabel =
+      receipt.purpose === 'question'
+        ? zh ? '已向数字员工提问' : 'Question sent to bot'
+        : receipt.purpose === 'status'
+          ? zh ? '已同步事项备注' : 'Status note recorded'
+          : zh ? '已移交给数字员工' : 'Handed off to bot'
+    const summaryTitle = receipt.subject
+      ? `${receipt.toBotName} · ${receipt.subject}`
+      : receipt.toBotName
+    return <div className="not-prose kv-agent-event flex-wrap">
+      <Bot size={14} className="shrink-0" aria-hidden />
+      <span className="min-w-0 truncate text-sm text-[var(--text)]" title={summaryTitle}>{summaryTitle}</span>
+      <span className="text-xs text-[var(--text-muted)]">{actionLabel}</span>
+      {receipt.targetConversationId && openConversation && (
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={zh ? `打开 ${receipt.toBotName} 的对话` : `Open ${receipt.toBotName} chat`}
+          onClick={() => openConversation(receipt.targetConversationId!)}
+        >
+          <ArrowUpRight size={14} aria-hidden />{zh ? '打开对话' : 'Open conversation'}
+        </Button>
+      )}
     </div>
   }
   return <div className="not-prose kv-agent-events">

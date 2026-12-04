@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { BadgeCheck, Clock, Compass, Eye, FileCheck2, MessageSquare, Sparkles, X } from 'lucide-react'
+import { BadgeCheck, Clock, Compass, Eye, FileCheck2, Sparkles, X } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type { BotTemplate, BotTemplateCategory } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
@@ -103,11 +103,11 @@ export function BotTemplatesModal({
         if (e.target === e.currentTarget) onClose()
       }}
     >
-      {/* 左侧栏：搜索 + 分类 + 模板列表 */}
+      {/* 左侧目录栏：无框化分类标签与列表项 */}
       <div className="flex min-h-0 flex-col border-r border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)]">
-        <div className="space-y-2.5 border-b border-[var(--theme-surface-border)] p-3.5">
+        <div className="space-y-2.5 px-3.5 pb-2.5 pt-3.5">
           <div className="flex items-center justify-between">
-            <span className="text-[13.5px] font-semibold text-[var(--text)]">
+            <span className="text-[13px] font-semibold text-[var(--text)]">
               选择数字员工模板
             </span>
             <span className="text-[11px] tabular-nums text-[var(--text-muted)]">
@@ -129,10 +129,10 @@ export function BotTemplatesModal({
                   type="button"
                   aria-pressed={active}
                   onClick={() => setCategory(cat)}
-                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-all duration-[var(--kv-dur-fast)] ${
+                  className={`rounded-md px-2 py-1 text-[11.5px] transition-colors duration-[var(--kv-dur-fast)] ${
                     active
-                      ? 'bg-[var(--text)] text-[var(--theme-surface)] shadow-2xs'
-                      : 'border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]'
+                      ? 'bg-[var(--theme-surface-active)] font-medium text-[var(--text)]'
+                      : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]'
                   }`}
                 >
                   {CATEGORY_LABELS[cat]}
@@ -142,14 +142,18 @@ export function BotTemplatesModal({
           </div>
         </div>
 
-        <div className="custom-scrollbar flex-1 space-y-1.5 overflow-y-auto p-2.5" role="listbox" aria-label="数字员工模板列表">
+        <div
+          className="custom-scrollbar flex-1 space-y-0.5 overflow-y-auto px-2 pb-3"
+          role="listbox"
+          aria-label="数字员工模板列表"
+        >
           {filtered.length === 0 ? (
-            <div className="kv-bot-card-in flex flex-col items-center gap-2.5 px-4 py-10 text-center">
+            <div className="flex flex-col items-center gap-2.5 px-4 py-10 text-center">
               <p className="text-[13px] font-medium text-[var(--text)]">
                 没有匹配「{query.trim()}」的模板
               </p>
               <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
-                可以直接创建一个空白数字员工，把你的需求填进职责框即可。
+                可以直接创建一个空白数字员工，把你的需求填进职责说明即可。
               </p>
               <div className="flex gap-2">
                 {onBlankWithQuery && query.trim() && (
@@ -179,28 +183,22 @@ export function BotTemplatesModal({
                   aria-selected={selected}
                   onClick={() => setSelectedId(tpl.id)}
                   onDoubleClick={() => onSelectTemplate(tpl)}
-                  className={`group flex cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 transition-all duration-[var(--kv-dur-fast)] ${
+                  className={`group flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 transition-colors duration-[var(--kv-dur-fast)] ${
                     selected
-                      ? 'bg-[var(--theme-surface)] shadow-xs ring-1 ring-[var(--accent)]/35'
+                      ? 'bg-[var(--theme-surface-active)]'
                       : 'hover:bg-[var(--bg-hover)]'
                   }`}
                 >
                   <BotAvatar
                     avatar={{ kind: 'mascot', id: tpl.mascot }}
                     color={tpl.color}
-                    size={36}
-                    className="transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] group-hover:scale-105"
+                    size={34}
                   />
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[13px] font-semibold text-[var(--text)]">
-                        {tpl.name}
-                      </span>
-                      {tpl.skills.length > 0 && (
-                        <Sparkles size={11} className="shrink-0 text-blue-500/80" />
-                      )}
+                    <div className="truncate text-[13px] font-medium text-[var(--text)]">
+                      {tpl.name}
                     </div>
-                    <div className="mt-0.5 truncate text-[11.5px] text-[var(--text-muted)]">
+                    <div className="truncate text-[11.5px] text-[var(--text-muted)]">
                       {tpl.line}
                     </div>
                   </div>
@@ -211,32 +209,30 @@ export function BotTemplatesModal({
         </div>
       </div>
 
-      {/* 右侧详情预览区 */}
+      {/* 右侧详情预览区：呼吸感排版 + 单层柔和底块，彻底取消盒中盒 */}
       <div
         className="relative flex min-h-0 flex-col overflow-hidden bg-[var(--theme-surface)]"
         style={{ ['--tpl-band' as string]: activeTemplate?.color ?? '#bae6fd' }}
       >
         <div className="kv-bot-template-band" aria-hidden="true" />
 
-        <div className="relative z-10 flex items-start justify-between border-b border-[var(--theme-surface-border)] px-6 py-4">
+        <div className="relative z-10 flex items-start justify-between px-6 pb-3 pt-5">
           {activeTemplate ? (
             <div className="flex min-w-0 items-center gap-3.5">
-              <div className="rounded-2xl shadow-[0_0_0_3px_var(--theme-surface)]">
-                <BotAvatar
-                  avatar={{ kind: 'mascot', id: activeTemplate.mascot }}
-                  color={activeTemplate.color}
-                  size={54}
-                />
-              </div>
+              <BotAvatar
+                avatar={{ kind: 'mascot', id: activeTemplate.mascot }}
+                color={activeTemplate.color}
+                size={52}
+              />
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
-                  <h2 className="truncate text-[16.5px] font-semibold text-[var(--text)]">
+                  <h2 className="truncate text-[17px] font-semibold text-[var(--text)]">
                     {activeTemplate.name}
                   </h2>
                   <BadgeCheck size={15} className="shrink-0 text-blue-500" aria-label="内置精选模板" />
                 </div>
                 <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">
-                  {CATEGORY_LABELS[activeTemplate.category]} · 内置精选模板
+                  {CATEGORY_LABELS[activeTemplate.category]}
                 </p>
               </div>
             </div>
@@ -252,117 +248,117 @@ export function BotTemplatesModal({
           <>
             <div
               key={activeTemplate.id}
-              className="kv-bot-card-in custom-scrollbar relative z-10 flex-1 space-y-4 overflow-y-auto px-6 py-5"
+              className="kv-bot-card-in custom-scrollbar relative z-10 flex-1 space-y-5 overflow-y-auto px-6 pb-6 pt-1"
             >
               <p className="text-[13.5px] leading-relaxed text-[var(--text)]">
                 {activeTemplate.purpose}
               </p>
 
-              {/* 三维职责速览卡片 */}
+              {/* 关注 / 执行 / 交付：扁平分割行，不再放三个小方框 */}
               {(activeTemplate.watches || activeTemplate.does || activeTemplate.reports) && (
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  <div className="rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)]/70 p-2.5">
-                    <div className="flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)]">
-                      <Eye size={12} className="text-sky-500" />
+                <div className="divide-y divide-[var(--theme-surface-border)]/60 border-y border-[var(--theme-surface-border)]/60 text-[12.5px]">
+                  <div className="grid grid-cols-[84px_minmax(0,1fr)] items-baseline gap-3 py-2.5">
+                    <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-muted)]">
+                      <Eye size={13} className="shrink-0" />
                       <span>关注范围</span>
-                    </div>
-                    <p className="mt-1 text-[12px] leading-snug text-[var(--text)]">
-                      {activeTemplate.watches}
-                    </p>
+                    </span>
+                    <span className="text-[var(--text)]">{activeTemplate.watches}</span>
                   </div>
-                  <div className="rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)]/70 p-2.5">
-                    <div className="flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)]">
-                      <Compass size={12} className="text-emerald-600" />
+                  <div className="grid grid-cols-[84px_minmax(0,1fr)] items-baseline gap-3 py-2.5">
+                    <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-muted)]">
+                      <Compass size={13} className="shrink-0" />
                       <span>执行方式</span>
-                    </div>
-                    <p className="mt-1 text-[12px] leading-snug text-[var(--text)]">
-                      {activeTemplate.does}
-                    </p>
+                    </span>
+                    <span className="text-[var(--text)]">{activeTemplate.does}</span>
                   </div>
-                  <div className="rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)]/70 p-2.5">
-                    <div className="flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)]">
-                      <FileCheck2 size={12} className="text-violet-500" />
+                  <div className="grid grid-cols-[84px_minmax(0,1fr)] items-baseline gap-3 py-2.5">
+                    <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-muted)]">
+                      <FileCheck2 size={13} className="shrink-0" />
                       <span>交付形态</span>
-                    </div>
-                    <p className="mt-1 text-[12px] leading-snug text-[var(--text)]">
-                      {activeTemplate.reports}
-                    </p>
+                    </span>
+                    <span className="text-[var(--text)]">{activeTemplate.reports}</span>
                   </div>
                 </div>
               )}
 
-              {/* 拟真对话效果预览 */}
-              <section className="rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] p-3.5">
-                <div className="mb-2.5 flex items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
-                  <MessageSquare size={12.5} />
-                  <span className="font-medium text-[var(--text)]">
-                    {activeTemplate.name}
-                  </span>
-                  <span>在主对话中的真实汇报示例</span>
-                </div>
-                <div className="space-y-2">
+              {/* 真实汇报示例：单层无框柔和底块，内部不再套气泡框 */}
+              {activeTemplate.examples.length > 0 && (
+                <section className="space-y-2">
+                  <h3 className="text-[11.5px] font-medium text-[var(--text-muted)]">
+                    主对话汇报示例
+                  </h3>
                   {activeTemplate.examples.map((ex, idx) => (
-                    <div key={idx} className="flex items-start gap-2.5">
-                      <BotAvatar
-                        avatar={{ kind: 'mascot', id: activeTemplate.mascot }}
-                        color={activeTemplate.color}
-                        size={24}
-                        roundedFull
-                        className="mt-0.5"
-                      />
-                      <div className="min-w-0 flex-1 rounded-2xl rounded-tl-sm border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text)] shadow-2xs">
-                        {ex}
+                    <div
+                      key={idx}
+                      className="rounded-lg bg-[var(--theme-surface-soft)] px-3.5 py-3"
+                    >
+                      <div className="flex items-center gap-2 text-[12px]">
+                        <BotAvatar
+                          avatar={{ kind: 'mascot', id: activeTemplate.mascot }}
+                          color={activeTemplate.color}
+                          size={18}
+                        />
+                        <span className="font-medium text-[var(--text)]">
+                          {activeTemplate.name}
+                        </span>
                       </div>
+                      <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--text)]">
+                        {ex}
+                      </p>
                     </div>
                   ))}
-                </div>
-              </section>
+                </section>
+              )}
 
-              {/* 首次对话会先做什么 */}
-              <section className="rounded-xl border border-[var(--theme-surface-border)]/80 bg-[var(--theme-surface)] px-3.5 py-2.5">
-                <h3 className="text-[11.5px] font-medium text-[var(--text-muted)]">创建后首轮交互</h3>
-                <p className="mt-1 text-[12.5px] leading-relaxed text-[var(--text)]">
+              {/* 首轮交互：纯排版段落 */}
+              <section className="space-y-1">
+                <h3 className="text-[11.5px] font-medium text-[var(--text-muted)]">
+                  创建后首轮交互
+                </h3>
+                <p className="text-[13px] leading-relaxed text-[var(--text)]">
                   {activeTemplate.firstChat}
                 </p>
               </section>
 
-              {/* 随附技能与预置定时任务 */}
+              {/* 随附技能与定时任务：纯分割行列表，零外框 */}
               {(activeTemplate.skills.length > 0 || activeTemplate.schedules.length > 0) && (
-                <section className="space-y-2">
+                <section className="space-y-1.5">
                   <h3 className="text-[11.5px] font-medium text-[var(--text-muted)]">
-                    随附配置（定时任务默认关闭，聊清楚后再开启）
+                    随附配置
                   </h3>
-                  <ul className="divide-y divide-[var(--theme-surface-border)] rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-3.5">
+                  <ul className="divide-y divide-[var(--theme-surface-border)]/60">
                     {activeTemplate.skills.map((skill) => (
-                      <li key={skill.id} className="flex items-start justify-between gap-3 py-2.5">
-                        <div className="flex items-start gap-2.5">
-                          <Sparkles size={14} className="mt-0.5 shrink-0 text-blue-500" />
-                          <div>
-                            <div className="font-mono text-[12px] font-medium text-[var(--text)]">
-                              {skill.name}
-                            </div>
-                            <div className="text-[11.5px] text-[var(--text-muted)]">{skill.line}</div>
-                          </div>
+                      <li
+                        key={skill.id}
+                        className="grid grid-cols-[16px_minmax(0,1fr)_auto] items-start gap-x-2.5 py-2 text-[12.5px]"
+                      >
+                        <Sparkles size={14} className="mt-0.5 text-[var(--text-muted)]" />
+                        <div className="min-w-0">
+                          <span className="block font-mono text-[12px] text-[var(--text)]">
+                            {skill.name}
+                          </span>
+                          <span className="block text-[11.5px] text-[var(--text-muted)]">
+                            {skill.line}
+                          </span>
                         </div>
-                        <span className="shrink-0 rounded-full bg-blue-500/10 px-2 py-0.5 text-[10.5px] font-medium text-blue-700 dark:text-blue-300">
-                          专属技能
-                        </span>
+                        <span className="text-[11.5px] text-[var(--text-muted)]">技能</span>
                       </li>
                     ))}
-                    {activeTemplate.schedules.map((sched) => (
-                      <li key={sched.id} className="flex items-start justify-between gap-3 py-2.5">
-                        <div className="flex items-start gap-2.5">
-                          <Clock size={14} className="mt-0.5 shrink-0 text-amber-500" />
-                          <div>
-                            <div className="text-[12.5px] font-medium text-[var(--text)]">
-                              {sched.whenLabel} · {sched.name}
-                            </div>
-                            <div className="text-[11.5px] text-[var(--text-muted)]">{sched.whatLabel}</div>
-                          </div>
+                    {activeTemplate.schedules.map((sch) => (
+                      <li
+                        key={sch.id}
+                        className="grid grid-cols-[16px_minmax(0,1fr)_auto] items-start gap-x-2.5 py-2 text-[12.5px]"
+                      >
+                        <Clock size={14} className="mt-0.5 text-[var(--text-muted)]" />
+                        <div className="min-w-0">
+                          <span className="block text-[var(--text)]">
+                            {sch.whenLabel} · {sch.name}
+                          </span>
+                          <span className="block text-[11.5px] text-[var(--text-muted)]">
+                            {sch.whatLabel}
+                          </span>
                         </div>
-                        <span className="shrink-0 rounded-full bg-[var(--theme-surface-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)] ring-1 ring-[var(--theme-surface-border)]">
-                          默认关闭
-                        </span>
+                        <span className="text-[11.5px] text-[var(--text-muted)]">默认关闭</span>
                       </li>
                     ))}
                   </ul>
@@ -370,11 +366,15 @@ export function BotTemplatesModal({
               )}
             </div>
 
-            <div className="relative z-10 flex items-center justify-end gap-2 border-t border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-6 py-3.5">
-              <Button variant="ghost" onClick={onClose}>
+            <div className="relative z-10 flex shrink-0 items-center justify-end gap-2 border-t border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-6 py-3">
+              <Button variant="ghost" size="sm" onClick={onClose}>
                 取消
               </Button>
-              <Button variant="primary" onClick={() => onSelectTemplate(activeTemplate)}>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => onSelectTemplate(activeTemplate)}
+              >
                 使用此模板…
               </Button>
             </div>

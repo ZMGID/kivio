@@ -273,7 +273,7 @@ export function BotAvatarEditor({
                     onClick={() => onChange({ kind: 'mascot', id: m.id }, m.defaultColor)}
                     className={`flex items-center justify-center rounded-xl p-1 transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-105 ${
                       selected
-                        ? 'bg-[var(--bg-active)] ring-2 ring-[var(--accent)]'
+                        ? 'bg-[var(--theme-surface-active)] ring-2 ring-[var(--accent)]'
                         : 'hover:bg-[var(--bg-hover)]'
                     }`}
                   >
@@ -294,7 +294,7 @@ export function BotAvatarEditor({
                     onClick={() => onChange({ kind: 'emoji', emoji }, color)}
                     className={`flex h-8 items-center justify-center rounded-lg text-[17px] transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-110 ${
                       selected
-                        ? 'bg-[var(--bg-active)] ring-2 ring-[var(--accent)]'
+                        ? 'bg-[var(--theme-surface-active)] ring-2 ring-[var(--accent)]'
                         : 'hover:bg-[var(--bg-hover)]'
                     }`}
                   >

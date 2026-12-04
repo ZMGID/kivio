@@ -23,6 +23,7 @@ export type ScheduleCall = {
 export type McpActionReceiptData =
   | { resource: 'conversation'; rows: ConversationReceiptRow[] }
   | { resource: 'schedule'; action: 'create' | 'update' | 'run_now'; taskId?: string; title?: string; nextRunAt?: string }
+  | { resource: 'bot-send'; toBotName: string; purpose: 'handoff' | 'question' | 'status'; subject?: string; targetConversationId?: string }
   | ScheduleCall
 
 const scheduleLabels = {
@@ -91,6 +92,22 @@ export function mcpActionReceipt(tool: ToolCallRecord): McpActionReceiptData | n
     return activity
   }
   if (!call || normalizeToolCallStatus(tool.status) !== 'completed') return null
+  if (call.name === 'bot_send' && call.args.action === 'send') {
+    if (kivioMcpResultFailed(tool)) return null
+    const result = kivioMcpResult(tool) ?? record(tool.structured_content ?? tool.structuredContent)
+    const toBotName = nonempty(result.toBotName) ?? nonempty(call.args.to)
+    if (!toBotName) return null
+    const rawPurpose = nonempty(result.purpose) ?? nonempty(call.args.purpose) ?? 'handoff'
+    const purpose: 'handoff' | 'question' | 'status' =
+      rawPurpose === 'question' || rawPurpose === 'status' ? rawPurpose : 'handoff'
+    return {
+      resource: 'bot-send',
+      toBotName,
+      purpose,
+      subject: nonempty(call.args.subject),
+      targetConversationId: localConversationId(result.targetConversationId),
+    }
+  }
   const fork = call.name === 'kivio_thread_transfer' && call.args.action === 'fork'
   if (!fork && !['kivio_thread_launch', 'create_threads'].includes(call.name)) return null
   const result = kivioMcpResult(tool)

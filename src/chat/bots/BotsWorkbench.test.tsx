@@ -9,6 +9,7 @@ import {
   type BotItem,
   type BotSummary,
 } from '../../api/botContracts'
+import { mcpActionReceipt } from '../mcpActionReceipts'
 import { hasEstablishedRuntime, isPlainBlankConversation } from '../conversationFields'
 import type { Conversation } from '../types'
 import { BotItemsPanel } from './BotItemsPanel'
@@ -68,6 +69,8 @@ vi.mock('../../api/tauri', () => ({
     botsMarkItemsSeen: vi.fn(),
     openLocalFile: vi.fn(async () => {}),
     onBotsChanged: vi.fn(async () => () => {}),
+    scheduledTasksSnapshot: vi.fn(async () => ({ tasks: [], liveRuns: [] })),
+    onScheduledTasksChanged: vi.fn(async () => () => {}),
   },
 }))
 
@@ -159,6 +162,93 @@ describe('BotsWorkbench', () => {
       kind: 'peer_reply',
       senderName: '日常全能助理',
       body: '每周五 17:00。',
+    })
+
+    const workConvHandoffRaw =
+      '[工作会话协同请求 · 来自对话「登录模块联调」(conv: `conv_work_9`) · 类型：handoff · 主题：整理接口文档与回归验收]\n这是一项正式移交…\n\n<peer_bot_message from="登录模块联调">\n登录接口已通过自测，请接手整理文档并盯测试验收。\n</peer_bot_message>'
+    expect(summarizeBotSystemTurnPreview(workConvHandoffRaw)).toBe(
+      '来自对话「登录模块联调」的任务移交：整理接口文档与回归验收',
+    )
+    expect(parseBotSystemTurnMessage(workConvHandoffRaw)).toEqual({
+      kind: 'peer_request',
+      senderName: '登录模块联调',
+      senderKind: 'conversation',
+      sourceConversationId: 'conv_work_9',
+      purpose: 'handoff',
+      subject: '整理接口文档与回归验收',
+      body: '登录接口已通过自测，请接手整理文档并盯测试验收。',
+    })
+  })
+
+  it('produces bot-send action receipts for both native on-demand and Kivio-server MCP calls', () => {
+    const nativeOnDemandHandoff = mcpActionReceipt({
+      id: 'tc_1',
+      name: 'write',
+      source: 'native',
+      status: 'completed',
+      arguments: JSON.stringify({
+        path: 'tool://bot_send',
+        content: JSON.stringify({
+          action: 'send',
+          to: '日常全能助理',
+          purpose: 'handoff',
+          subject: '跟进发布验收',
+          body: '请验收预发环境',
+        }),
+      }),
+      structuredContent: {
+        status: 'queued',
+        toBotId: 'bot_1',
+        toBotName: '日常全能助理',
+        purpose: 'handoff',
+        targetConversationId: 'conv_bot_home_1',
+      },
+    } as never)
+    expect(nativeOnDemandHandoff).toEqual({
+      resource: 'bot-send',
+      toBotName: '日常全能助理',
+      purpose: 'handoff',
+      subject: '跟进发布验收',
+      targetConversationId: 'conv_bot_home_1',
+    })
+
+    const mcpToolCallQuestion = mcpActionReceipt({
+      id: 'tc_2',
+      name: 'mcp__Kivio-server__tool_call',
+      serverName: 'Kivio-server',
+      source: 'external_cli',
+      status: 'completed',
+      arguments: JSON.stringify({
+        name: 'bot_send',
+        arguments: {
+          action: 'send',
+          to: '@daily-assistant',
+          purpose: 'question',
+          subject: '核对客户名单路径',
+          body: '上次整理的名单在哪个文件？',
+        },
+      }),
+      result: JSON.stringify({
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              status: 'queued',
+              toBotId: 'bot_1',
+              toBotName: '日常全能助理',
+              purpose: 'question',
+              targetConversationId: 'conv_bot_home_1',
+            }),
+          },
+        ],
+      }),
+    } as never)
+    expect(mcpToolCallQuestion).toEqual({
+      resource: 'bot-send',
+      toBotName: '日常全能助理',
+      purpose: 'question',
+      subject: '核对客户名单路径',
+      targetConversationId: 'conv_bot_home_1',
     })
   })
 

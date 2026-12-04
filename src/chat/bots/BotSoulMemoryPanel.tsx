@@ -20,7 +20,7 @@ import type {
   TidyUpOutcome,
 } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
-import { Input, TextArea } from '../../settings/public/controls'
+import { TextArea } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
 import { botErrorMessage, findBotById, refreshBotsSnapshot, useBotsSnapshot } from './botsStore'
@@ -50,45 +50,21 @@ function actorLabel(actorKind: string, zh: boolean): string {
   }
 }
 
-function ActorBadgeIcon({ actorKind }: { actorKind: string }) {
+function ActorIcon({ actorKind }: { actorKind: string }) {
   switch (actorKind) {
     case 'tidy_up':
-      return (
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-violet-500/12 text-violet-600 dark:text-violet-400">
-          <Sparkles size={11.5} />
-        </span>
-      )
+      return <Sparkles size={13} className="shrink-0 text-violet-600 dark:text-violet-400" />
     case 'chat_kept':
-      return (
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300">
-          <ShieldCheck size={11.5} />
-        </span>
-      )
+      return <ShieldCheck size={13} className="shrink-0 text-amber-600 dark:text-amber-400" />
     case 'bot_forget':
     case 'forget':
-      return (
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-rose-500/12 text-rose-600 dark:text-rose-400">
-          <Trash2 size={11} />
-        </span>
-      )
+      return <Trash2 size={12.5} className="shrink-0 text-rose-600 dark:text-rose-400" />
     case 'undo':
-      return (
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
-          <RotateCcw size={11} />
-        </span>
-      )
+      return <RotateCcw size={12.5} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
     case 'owner':
-      return (
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-neutral-500/12 text-[var(--text-muted)]">
-          <Pencil size={10.5} />
-        </span>
-      )
+      return <Pencil size={12} className="shrink-0 text-[var(--text-muted)]" />
     default:
-      return (
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/12 text-sky-600 dark:text-sky-400">
-          <Plus size={11.5} />
-        </span>
-      )
+      return <Plus size={13} className="shrink-0 text-sky-600 dark:text-sky-400" />
   }
 }
 
@@ -133,7 +109,7 @@ function insertMemoryBullet(existing: string, bulletText: string): string {
   return `${trimmed}\n${line}\n`
 }
 
-/** 轻量结构化 Markdown 预览（双击任意处回到编辑态） */
+/** 无框纯净文档预览（双击任意处切换回编辑） */
 function HomeDocPreview({
   content,
   zh,
@@ -149,7 +125,7 @@ function HomeDocPreview({
       <button
         type="button"
         onClick={onEdit}
-        className="flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] p-6 text-center text-[12px] text-[var(--text-muted)]"
+        className="flex flex-1 flex-col items-center justify-center p-6 text-center text-[12px] text-[var(--text-muted)]"
       >
         {zh ? '当前文档为空，点击开始编辑' : 'Empty document — click to edit'}
       </button>
@@ -160,7 +136,7 @@ function HomeDocPreview({
     <div
       onDoubleClick={onEdit}
       title={zh ? '双击切换回编辑模式' : 'Double-click to edit'}
-      className="custom-scrollbar min-h-[240px] flex-1 select-text space-y-1.5 overflow-y-auto rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-3.5 py-3 text-[12.5px] leading-relaxed text-[var(--text)]"
+      className="custom-scrollbar min-h-[220px] flex-1 select-text space-y-1.5 overflow-y-auto px-3.5 py-3 text-[12.5px] leading-relaxed text-[var(--text)]"
     >
       {lines.map((raw, idx) => {
         const line = raw.trimEnd()
@@ -195,15 +171,15 @@ function HomeDocPreview({
           const itemBody = line.replace(/^[-*]\s+/, '')
           const dateMatch = itemBody.match(/^(\d{4}-\d{2}-\d{2})\s+(.*)$/)
           return (
-            <div key={idx} className="flex items-start gap-2 pl-0.5">
+            <div key={idx} className="flex items-start gap-2">
               <span
-                className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500/65"
+                className="mt-[7px] h-1 w-1 shrink-0 rounded-full bg-[var(--text-muted)]"
                 aria-hidden="true"
               />
               <span className="min-w-0 flex-1 break-words">
                 {dateMatch ? (
                   <>
-                    <span className="mr-1.5 rounded bg-[var(--theme-surface-soft)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                    <span className="mr-1.5 font-mono text-[11px] text-[var(--text-muted)]">
                       {dateMatch[1]}
                     </span>
                     <span>{dateMatch[2]}</span>
@@ -258,7 +234,6 @@ export function BotSoulMemoryPanel({
   const segIndex = Math.max(0, SUB_TABS.indexOf(subTab))
 
   useEffect(() => {
-    // 切换 Bot 或子标签时默认回到编辑态，保证直接可写
     setViewMode('edit')
   }, [botId, subTab])
 
@@ -303,7 +278,6 @@ export function BotSoulMemoryPanel({
     }
   }, [active, botId, subTab, loadCurrentDoc, loadHistory])
 
-  // Real-time live sync when a Bot conversation turn updates SOUL.md or MEMORY.md on disk
   const externalSignature =
     subTab === 'soul'
       ? bot?.soulSignature
@@ -424,10 +398,10 @@ export function BotSoulMemoryPanel({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* 顶部三段滑块切换（保持精确可访问文本） */}
+      {/* 顶部三段切换 */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--theme-surface-border)] px-3 py-2">
         <div
-          className="kv-bot-segment grid-cols-3"
+          className="kv-bot-segment"
           style={
             {
               '--seg-count': 3,
@@ -472,64 +446,63 @@ export function BotSoulMemoryPanel({
       {(loading || tidying) && <div className="kv-bot-progress shrink-0" aria-hidden="true" />}
 
       {subTab === 'history' ? (
-        <div className="custom-scrollbar min-h-0 flex-1 space-y-3.5 overflow-y-auto p-3">
+        <div className="custom-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto px-3.5 py-3">
           {groupedHistory.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] px-4 py-10 text-center">
-              <span className="mb-2.5 flex h-10 w-10 items-center justify-center rounded-2xl bg-[var(--theme-surface)] text-[var(--text-muted)] shadow-2xs ring-1 ring-[var(--theme-surface-border)]">
-                <History size={20} strokeWidth={1.65} />
-              </span>
+            <div className="flex flex-col items-center justify-center px-4 py-12 text-center">
+              <History size={22} strokeWidth={1.6} className="mb-2 text-[var(--text-muted)]" />
               <p className="text-[12.5px] font-medium text-[var(--text)]">
                 {zh ? '暂无记忆变更记录' : 'No memory history yet'}
               </p>
               <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                 {zh
-                  ? '每次对话写入、手动编辑、显式遗忘与夜间 Tidy-Up 都会在此留痕，支持 90 天内一键撤销。'
+                  ? '对话写入、手动编辑、显式遗忘与夜间整理均在此留痕，支持 90 天内一键撤销。'
                   : 'All memory edits and Tidy-Up runs are tracked here with 1-click Undo.'}
               </p>
             </div>
           ) : (
             groupedHistory.map((group) => (
-              <div key={group.dayLabel} className="space-y-2">
-                <div className="flex items-center gap-2 px-0.5">
-                  <span className="text-[11px] font-semibold text-[var(--text-muted)]">
-                    {group.dayLabel}
-                  </span>
-                  <span className="h-px flex-1 bg-[var(--theme-surface-border)]" aria-hidden="true" />
+              <div key={group.dayLabel}>
+                <div className="pb-1 text-[11px] font-medium text-[var(--text-muted)]">
+                  {group.dayLabel}
                 </div>
 
-                {group.entries.map((entry) => (
-                  <div
-                    key={entry.id}
-                    className="space-y-2 rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3 text-[12px] shadow-2xs"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <ActorBadgeIcon actorKind={entry.actorKind} />
-                        <span className="truncate font-medium text-[var(--text)]">
-                          {actorLabel(entry.actorKind, zh)}
-                        </span>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5 text-[11px]">
-                        {entry.removed.length > 0 && (
-                          <span className="rounded bg-red-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-red-700 dark:text-red-300">
-                            -{entry.removed.length}
+                <div className="divide-y divide-[var(--theme-surface-border)]/70">
+                  {group.entries.map((entry) => (
+                    <div key={entry.id} className="space-y-2 py-2.5 text-[12px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <ActorIcon actorKind={entry.actorKind} />
+                          <span className="truncate font-medium text-[var(--text)]">
+                            {actorLabel(entry.actorKind, zh)}
                           </span>
-                        )}
-                        {entry.added.length > 0 && (
-                          <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                            +{entry.added.length}
+                          <span className="shrink-0 tabular-nums text-[11px] text-[var(--text-muted)]">
+                            {formatTimeShort(entry.createdAt)}
                           </span>
-                        )}
-                        <span className="tabular-nums text-[var(--text-muted)]">
-                          {formatTimeShort(entry.createdAt)}
-                        </span>
-                      </div>
-                    </div>
+                        </div>
 
-                    {entry.removed.length > 0 && (
-                      <div className="select-text space-y-0.5 rounded-xl border-l-2 border-red-400 bg-red-50/75 px-2.5 py-1.5 font-mono text-[11px] text-red-700 dark:bg-red-950/30 dark:text-red-300">
+                        {entry.undoneBy ? (
+                          <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                            {zh ? '已撤销' : 'Undone'}
+                          </span>
+                        ) : entry.undoable ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={undoingId !== null}
+                            onClick={() => void handleUndo(entry.id)}
+                          >
+                            <RotateCcw size={12} />
+                            <span>{zh ? '一键撤销' : 'Undo'}</span>
+                          </Button>
+                        ) : null}
+                      </div>
+
+                      <div className="select-text space-y-1 pl-0.5 font-mono text-[11px]">
                         {entry.removed.slice(0, 6).map((diff, i) => (
-                          <div key={i} className="flex items-baseline gap-1.5 truncate">
+                          <div
+                            key={`rm-${i}`}
+                            className="flex items-baseline gap-1.5 truncate border-l-2 border-red-400/80 pl-2 text-red-700 dark:text-red-300"
+                          >
                             <span className="select-none opacity-65" aria-hidden="true">
                               −
                             </span>
@@ -537,17 +510,15 @@ export function BotSoulMemoryPanel({
                           </div>
                         ))}
                         {entry.removed.length > 6 && (
-                          <div className="text-[10.5px] opacity-75">
+                          <div className="pl-2.5 text-[10.5px] text-[var(--text-muted)]">
                             …{zh ? `另移除 ${entry.removed.length - 6} 行` : `${entry.removed.length - 6} more`}
                           </div>
                         )}
-                      </div>
-                    )}
-
-                    {entry.added.length > 0 && (
-                      <div className="select-text space-y-0.5 rounded-xl border-l-2 border-emerald-500 bg-emerald-50/75 px-2.5 py-1.5 font-mono text-[11px] text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300">
                         {entry.added.slice(0, 6).map((diff, i) => (
-                          <div key={i} className="flex items-baseline gap-1.5 truncate">
+                          <div
+                            key={`add-${i}`}
+                            className="flex items-baseline gap-1.5 truncate border-l-2 border-emerald-500/80 pl-2 text-emerald-700 dark:text-emerald-300"
+                          >
                             <span className="select-none opacity-65" aria-hidden="true">
                               +
                             </span>
@@ -555,95 +526,56 @@ export function BotSoulMemoryPanel({
                           </div>
                         ))}
                         {entry.added.length > 6 && (
-                          <div className="text-[10.5px] opacity-75">
+                          <div className="pl-2.5 text-[10.5px] text-[var(--text-muted)]">
                             …{zh ? `另新增 ${entry.added.length - 6} 行` : `${entry.added.length - 6} more`}
                           </div>
                         )}
                       </div>
-                    )}
-
-                    <div className="flex items-center justify-end">
-                      {entry.undoneBy ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--theme-surface-soft)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
-                          <Check size={10.5} />
-                          <span>{zh ? '已撤销' : 'Undone'}</span>
-                        </span>
-                      ) : entry.undoable ? (
-                        <Button
-                          size="sm"
-                          disabled={undoingId !== null}
-                          onClick={() => void handleUndo(entry.id)}
-                        >
-                          <RotateCcw size={12} />
-                          <span>{zh ? '一键撤销' : 'Undo'}</span>
-                        </Button>
-                      ) : null}
                     </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
             ))
           )}
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col gap-2.5 p-3">
-          {/* 顶部容量与视图模式控制栏 */}
+        <div className="flex min-h-0 flex-1 flex-col">
+          {/* 顶部扁平状态条（无外框） */}
           {subTab === 'soul' ? (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11.5px] text-[var(--text-muted)]">
-                {zh
-                  ? '定义身份、沟通语气与红线，每轮对话常驻生效。'
-                  : 'Standing identity, tone, and hard boundaries.'}
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--theme-surface-border)]/70 px-3.5 py-2">
+              <span className="truncate text-[11.5px] text-[var(--text-muted)]">
+                {zh ? '身份、语气与红线，每轮常驻生效' : 'Standing identity, tone, and boundaries'}
               </span>
-              <button
-                type="button"
+              <Button
+                size="sm"
+                variant="ghost"
                 onClick={() => setViewMode((m) => (m === 'edit' ? 'preview' : 'edit'))}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
               >
-                {viewMode === 'edit' ? (
-                  <>
-                    <Eye size={11.5} />
-                    <span>{zh ? '预览视图' : 'Preview'}</span>
-                  </>
-                ) : (
-                  <>
-                    <Pencil size={11} />
-                    <span>{zh ? '返回编辑' : 'Edit'}</span>
-                  </>
-                )}
-              </button>
+                {viewMode === 'edit' ? <Eye size={12} /> : <Pencil size={11.5} />}
+                <span>{viewMode === 'edit' ? (zh ? '预览' : 'Preview') : zh ? '编辑' : 'Edit'}</span>
+              </Button>
             </div>
           ) : (
-            <div className="space-y-2 rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-3 py-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--text)]">
-                  <span className="shrink-0 tabular-nums">
+            <div className="shrink-0 border-b border-[var(--theme-surface-border)]/70">
+              <div className="flex items-center justify-between gap-2 px-3.5 pb-1.5 pt-2">
+                <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+                  <span className="shrink-0 font-medium tabular-nums text-[var(--text)]">
                     {currentLineCount} / 200 {zh ? '行' : 'lines'}
                   </span>
-                  <span className="truncate text-[11px] font-normal text-[var(--text-muted)]">
-                    {zh ? '· 常驻预算' : '· Top 200'}
-                  </span>
+                  <span className="truncate">{zh ? '· 常驻预算' : '· Top 200'}</span>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setViewMode((m) => (m === 'edit' ? 'preview' : 'edit'))}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] px-2 py-1 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
-                  >
-                    {viewMode === 'edit' ? (
-                      <>
-                        <Eye size={11.5} />
-                        <span>{zh ? '预览' : 'Preview'}</span>
-                      </>
-                    ) : (
-                      <>
-                        <Pencil size={11} />
-                        <span>{zh ? '编辑' : 'Edit'}</span>
-                      </>
-                    )}
-                  </button>
+                <div className="flex items-center gap-1">
                   <Button
                     size="sm"
+                    variant="ghost"
+                    onClick={() => setViewMode((m) => (m === 'edit' ? 'preview' : 'edit'))}
+                  >
+                    {viewMode === 'edit' ? <Eye size={12} /> : <Pencil size={11.5} />}
+                    <span>{viewMode === 'edit' ? (zh ? '预览' : 'Preview') : zh ? '编辑' : 'Edit'}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
                     disabled={tidying || dirty}
                     title={dirty ? (zh ? '请先保存当前修改' : 'Save changes first') : undefined}
                     onClick={() => void handleRunTidyUp()}
@@ -655,25 +587,19 @@ export function BotSoulMemoryPanel({
                   </Button>
                 </div>
               </div>
-              <div
-                className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-500/12"
-                aria-hidden="true"
-              >
+              <div className="mx-3.5 mb-2 h-1 overflow-hidden rounded-full bg-neutral-500/12" aria-hidden="true">
                 <div
                   className={`h-full rounded-full transition-[width,background-color] duration-[var(--kv-dur-normal)] ${capacityBarCls}`}
                   style={{ width: `${capacityRatio}%` }}
                 />
               </div>
-            </div>
-          )}
 
-          {/* MEMORY 快速单行追加栏 */}
-          {subTab === 'memory' && (
-            <div className="flex items-center gap-1.5">
-              <div className="min-w-0 flex-1">
-                <Input
+              {/* 无框单行快速追加栏 */}
+              <div className="flex items-center gap-2 border-t border-[var(--theme-surface-border)]/60 px-3.5 py-1.5">
+                <input
+                  type="text"
                   value={quickMemory}
-                  onChange={setQuickMemory}
+                  onChange={(e) => setQuickMemory(e.target.value)}
                   placeholder={
                     zh
                       ? '+ 快速记住一条新偏好或事实，按 Enter 追加…'
@@ -685,26 +611,27 @@ export function BotSoulMemoryPanel({
                       void handleQuickAddMemory()
                     }
                   }}
+                  className="kv-bot-bare-quick-input flex-1"
                 />
+                {quickMemory.trim() && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={saving}
+                    onClick={() => void handleQuickAddMemory()}
+                  >
+                    <span>{zh ? '追加' : 'Add'}</span>
+                  </Button>
+                )}
               </div>
-              {quickMemory.trim() && (
-                <Button
-                  size="sm"
-                  disabled={saving}
-                  onClick={() => void handleQuickAddMemory()}
-                >
-                  <Plus size={13} />
-                  <span>{zh ? '追加' : 'Add'}</span>
-                </Button>
-              )}
             </div>
           )}
 
           {lastTidyOutcome && subTab === 'memory' && (
-            <div className="kv-bot-card-in rounded-xl border border-blue-200/80 bg-blue-50/75 px-3 py-2 text-[11.5px] text-blue-800 dark:border-blue-800/60 dark:bg-blue-950/30 dark:text-blue-200">
+            <div className="border-b border-blue-200/70 bg-blue-50/55 px-3.5 py-1.5 text-[11.5px] text-blue-800 dark:border-blue-800/50 dark:bg-blue-950/25 dark:text-blue-200">
               {lastTidyOutcome.appliedOps > 0
                 ? zh
-                  ? `整理完成：合并 ${lastTidyOutcome.mergedRemoved} 行 · 归档过期 ${lastTidyOutcome.retiredRemoved} 行 · 下沉专题 ${lastTidyOutcome.demotedMoved} 行（可在变更历史一键撤销）`
+                  ? `整理完成：合并 ${lastTidyOutcome.mergedRemoved} 行 · 归档过期 ${lastTidyOutcome.retiredRemoved} 行 · 下沉专题 ${lastTidyOutcome.demotedMoved} 行`
                   : `Applied ${lastTidyOutcome.appliedOps} ops`
                 : zh
                   ? '记忆很干净，无需精简。'
@@ -713,21 +640,20 @@ export function BotSoulMemoryPanel({
           )}
 
           {conflict && (
-            <div className="kv-bot-card-in flex items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+            <div className="flex items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/65 px-3.5 py-1.5 text-[11.5px] text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
               <span className="flex items-center gap-1.5">
-                <AlertTriangle size={14} className="shrink-0" />
+                <AlertTriangle size={13.5} className="shrink-0" />
                 <span>
-                  {zh
-                    ? '磁盘文件已由最新对话回合更新，可点击加载最新内容。'
-                    : 'File updated on disk. Reload latest version.'}
+                  {zh ? '文件已由最新回合更新' : 'File updated on disk'}
                 </span>
               </span>
-              <Button size="sm" onClick={() => void loadCurrentDoc(subTab)}>
+              <Button size="sm" variant="ghost" onClick={() => void loadCurrentDoc(subTab)}>
                 {zh ? '加载最新' : 'Reload'}
               </Button>
             </div>
           )}
 
+          {/* 无边框纯纸面文档编辑区 */}
           <div className="flex min-h-0 flex-1 flex-col">
             {viewMode === 'preview' ? (
               <HomeDocPreview
@@ -737,8 +663,10 @@ export function BotSoulMemoryPanel({
               />
             ) : (
               <TextArea
+                variant="plain"
                 rows={15}
-                className="min-h-[240px] flex-1 font-mono"
+                mono
+                className="min-h-[220px] flex-1 !px-3.5 !py-3 !text-[12.5px] !leading-relaxed"
                 value={draft}
                 onChange={setDraft}
                 onKeyDown={(e) => {
@@ -756,14 +684,14 @@ export function BotSoulMemoryPanel({
             )}
           </div>
 
-          <div className="flex shrink-0 items-center justify-between gap-2 pt-0.5">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--theme-surface-border)] px-3.5 py-2">
             <div className="flex items-center gap-2 text-[11px] tabular-nums text-[var(--text-muted)]">
               <span>
                 {currentLineCount} {zh ? '行' : 'L'} · {draft.length} {zh ? '字' : 'chars'}
               </span>
               {savedFlash && !dirty && (
                 <span
-                  className="kv-bot-pop inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+                  className="kv-bot-pop inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400"
                   role="status"
                 >
                   <Check size={11} />
@@ -772,7 +700,7 @@ export function BotSoulMemoryPanel({
               )}
               {dirty && (
                 <span className="text-amber-700 dark:text-amber-300">
-                  {zh ? '未保存修改' : 'Unsaved'}
+                  {zh ? '未保存' : 'Unsaved'}
                 </span>
               )}
             </div>

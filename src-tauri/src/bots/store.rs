@@ -135,7 +135,7 @@ impl BotStore {
     }
 
     pub fn find_bot_by_name_or_id(&self, target: &str) -> Option<Bot> {
-        let needle = target.trim();
+        let needle = target.trim().trim_start_matches('@').trim();
         if needle.is_empty() {
             return None;
         }
@@ -150,6 +150,10 @@ impl BotStore {
                 bot.name.eq_ignore_ascii_case(needle) || bot.slug.eq_ignore_ascii_case(needle)
             })
             .cloned()
+    }
+
+    pub fn has_any_bots(&self) -> bool {
+        !self.cache.read().bots_in_order.is_empty()
     }
 
     pub fn list_bots(&self) -> Vec<Bot> {

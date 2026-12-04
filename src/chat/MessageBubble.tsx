@@ -2,6 +2,7 @@ import { requestDockPreview } from './dock/dockPreview'
 import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import {
   AlertCircle,
+  ArrowUpRight,
   Check,
   ChevronRight,
   Copy,
@@ -1811,7 +1812,7 @@ function MessageBubbleComponent({
     if (parsedBotSystemTurn && parsedBotSystemTurn.kind !== 'kickoff') {
       if (parsedBotSystemTurn.kind === 'item_wakeup') {
         return (
-          <div className="kv-bot-card-in my-1.5 rounded-2xl border border-amber-200/85 bg-gradient-to-r from-amber-50/85 to-[var(--theme-surface)] px-3.5 py-2.5 text-[12px] shadow-2xs dark:border-amber-800/55 dark:from-amber-950/25 dark:to-[var(--theme-surface)]">
+          <div className="kv-bot-card-in my-1.5 rounded-xl border border-amber-200/75 bg-amber-50/55 px-3.5 py-2.5 text-[12px] dark:border-amber-800/50 dark:bg-amber-950/25">
             <div className="flex items-center gap-2 font-medium text-amber-900 dark:text-amber-200">
               <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300" aria-hidden="true">
                 <ListChecks size={11.5} />
@@ -1831,26 +1832,42 @@ function MessageBubbleComponent({
         )
       }
 
+      const senderPrefix =
+        parsedBotSystemTurn.kind === 'peer_request' && parsedBotSystemTurn.senderKind === 'conversation'
+          ? zh ? `来自对话「${parsedBotSystemTurn.senderName}」` : `From chat "${parsedBotSystemTurn.senderName}"`
+          : zh ? `来自「${parsedBotSystemTurn.senderName}」` : `From ${parsedBotSystemTurn.senderName}`
       const badgeLabel =
         parsedBotSystemTurn.kind === 'peer_reply'
           ? zh
-            ? `来自「${parsedBotSystemTurn.senderName}」的协同答复`
-            : `Reply from ${parsedBotSystemTurn.senderName}`
+            ? `${senderPrefix}的协同答复`
+            : `Reply · ${senderPrefix}`
           : parsedBotSystemTurn.purpose === 'handoff'
             ? zh
-              ? `来自「${parsedBotSystemTurn.senderName}」的任务移交${parsedBotSystemTurn.subject ? ` · ${parsedBotSystemTurn.subject}` : ''}`
-              : `Handoff from ${parsedBotSystemTurn.senderName}`
+              ? `${senderPrefix}的任务移交${parsedBotSystemTurn.subject ? ` · ${parsedBotSystemTurn.subject}` : ''}`
+              : `Handoff · ${senderPrefix}`
             : zh
-              ? `来自「${parsedBotSystemTurn.senderName}」的协同提问${parsedBotSystemTurn.subject ? ` · ${parsedBotSystemTurn.subject}` : ''}`
-              : `Question from ${parsedBotSystemTurn.senderName}`
+              ? `${senderPrefix}的协同提问${parsedBotSystemTurn.subject ? ` · ${parsedBotSystemTurn.subject}` : ''}`
+              : `Question · ${senderPrefix}`
+      const sourceConvId =
+        parsedBotSystemTurn.kind === 'peer_request' ? parsedBotSystemTurn.sourceConversationId : undefined
 
       return (
-        <div className="kv-bot-card-in my-1.5 rounded-2xl border border-sky-200/85 bg-gradient-to-r from-sky-50/85 to-[var(--theme-surface)] px-3.5 py-2.5 text-[12px] shadow-2xs dark:border-sky-800/55 dark:from-sky-950/25 dark:to-[var(--theme-surface)]">
-          <div className="flex items-center gap-2 font-medium text-sky-900 dark:text-sky-200">
+        <div className="kv-bot-card-in my-1.5 rounded-xl border border-sky-200/75 bg-sky-50/55 px-3.5 py-2.5 text-[12px] dark:border-sky-800/50 dark:bg-sky-950/25">
+          <div className="flex flex-wrap items-center gap-2 font-medium text-sky-900 dark:text-sky-200">
             <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-700 dark:text-sky-300" aria-hidden="true">
               <GitBranch size={11.5} />
             </span>
-            <span>{badgeLabel}</span>
+            <span className="min-w-0 flex-1">{badgeLabel}</span>
+            {sourceConvId && openDelegatedConversation && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => openDelegatedConversation(sourceConvId)}
+              >
+                <ArrowUpRight size={13} aria-hidden />
+                {zh ? '查看来源对话' : 'Open source chat'}
+              </Button>
+            )}
           </div>
           {parsedBotSystemTurn.body && (
             <p className="mt-1.5 select-text whitespace-pre-wrap pl-7 text-[12px] leading-relaxed text-[var(--text)]">

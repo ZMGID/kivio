@@ -269,6 +269,51 @@ pub(crate) async fn enqueue_bot_event(
     Ok(queued.id)
 }
 
+pub(crate) async fn enqueue_bot_reply_to_conversation(
+    app: &AppHandle,
+    conversation_id: &str,
+    text: &str,
+    request_id: &str,
+) -> Result<String, String> {
+    let target = load_conversation(app, conversation_id)?;
+    if target.archived {
+        return Err("目标会话已归档，无法投递回执".into());
+    }
+    if target.agent_plan_state.mode == AgentPlanMode::Plan
+        || matches!(
+            target.agent_runtime.external_sandbox.as_deref(),
+            Some("plan" | "read-only" | "readonly" | "read_only")
+        )
+    {
+        return Err("目标会话处于只读模式，无法自动唤醒".into());
+    }
+    let queue = app.state::<OrchestrationQueue>();
+    if !queue.contains_thread(conversation_id) {
+        queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+    }
+    let request = format!(
+        "bot-reply:{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&[conversation_id, request_id]).map_err(|e| e.to_string())?
+        )
+    );
+    let voice_grant = format!("bot_reply:{conversation_id}");
+    let (queued, _) = queue.save_with_inputs(
+        BOT_EVENT_OWNER,
+        conversation_id,
+        text,
+        Some(&request),
+        Some(voice_grant),
+        QueueStatus::Queued,
+        false,
+        None,
+        None,
+        Default::default(),
+    )?;
+    queue.start_worker(app, conversation_id);
+    Ok(queued.id)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Caller<'a> {
     Chat {
@@ -1998,6 +2043,20 @@ pub(super) fn authorize_delivery_target(
         let Some(grant) = expected_voice_scope else {
             return Err("Missing bot event grant".into());
         };
+        if let Some(conv_id) = grant.strip_prefix("bot_reply:") {
+            if target.id != conv_id || target.archived {
+                return Err("The destination thread is no longer available for bot reply".into());
+            }
+            if target.agent_plan_state.mode == AgentPlanMode::Plan
+                || matches!(
+                    target.agent_runtime.external_sandbox.as_deref(),
+                    Some("plan" | "read-only" | "readonly" | "read_only")
+                )
+            {
+                return Err("The destination thread is read-only".into());
+            }
+            return Ok(());
+        }
         let (allow_paused, bot_id) = if let Some(id) = grant.strip_prefix("bot_owner:") {
             (true, id)
         } else if let Some(id) = grant.strip_prefix("bot:") {

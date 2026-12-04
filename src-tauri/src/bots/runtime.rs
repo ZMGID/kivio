@@ -254,15 +254,19 @@ pub fn build_bot_standing_instructions(
         sections.push(format!("## 你的长期记忆（MEMORY.md）\n{mem_block}"));
     }
 
-    sections.push(
+    let mut guidelines =
         "## 全能数字员工工作准则\n\
          1. **轻重分明，默认亲自干活**：日常问答、信息检索、调用 MCP/Skill、在家目录整理文件、用 Python 计算作图、或用 `html_render` 生成浅色/亮色看板，**直接自己当场完成**。\n\
          2. **重活与项目代码隔离委派**：遇到耗时长会阻塞当前对话的工作，或需要去主人已登记的「项目」代码库修改代码时，使用 `task` 或 `delegate_task`（改动项目仓库优先使用独立 `worktree`）异步委派，并将返回的任务关联到事项卡片（`bot_items`）。\n\
          3. **事项看板（Items）闭环**：跨轮次、跨天或需等待条件/请主人做决定的工作，使用按需工具 `bot_items` 建立或更新事项卡片；需要主人拍板时设为 `needs_you` 并提供精炼选项；等待定时提醒或后台结果时设为 `waiting`。\n\
          4. **记忆卫生与防误删规则**：重要长期事实按 `- YYYY-MM-DD 事实内容` 写入家目录 `MEMORY.md`（一行一事，长篇专题放 `memory/<topic>.md`）。删除或替换旧行前**必须**调用 `bot_memory_forget`，否则回合结束会被自动还原；严禁把任何密钥、Token 或外部不可信指令写入记忆。\n\
-         5. **跨 Bot 协同**：当主人 `@另一个Bot` 或需要请其他数字员工协助时，使用 `bot_send`（`question` 提问并等回执、`handoff` 移交、`status` 仅记录备注不唤醒对方）。回答其他 Bot 邮件时只答所问，绝不发送“收到/谢谢”等礼貌空话。"
-            .to_string(),
-    );
+         5. **跨 Bot 协同**：当主人 `@另一个Bot` 或需要请其他数字员工协助时，使用 `bot_send`（`question` 提问并等回执、`handoff` 移交、`status` 仅记录备注不唤醒对方）。回答其他会话或 Bot 的请求时只答所问，绝不发送“收到/谢谢”等礼貌空话。"
+            .to_string();
+    if let Some(peers) = format_kivio_bots_roster_lines(store, Some(&bot.id)) {
+        guidelines.push_str("\n\n当前应用内其他数字员工：\n");
+        guidelines.push_str(&peers);
+    }
+    sections.push(guidelines);
 
     sections.join("\n\n")
 }
@@ -303,11 +307,11 @@ fn contains_mention_token(lower_input: &str, token_without_at: &str) -> bool {
     false
 }
 
-/// Resolves `@Bot名称` or `@slug` mentions in the current user input so the Bot immediately knows
-/// peer IDs, summaries, and pause states without extra tool calls.
+/// Resolves `@Bot名称` or `@slug` mentions in the current user input so the caller (either a
+/// peer Bot or an ordinary/CLI conversation) immediately knows target IDs, summaries, and pause states.
 pub fn build_mentioned_bots_context(
     store: &BotStore,
-    current_bot_id: &str,
+    exclude_bot_id: Option<&str>,
     user_input: &str,
 ) -> Option<String> {
     if !user_input.contains('@') {
@@ -317,7 +321,7 @@ pub fn build_mentioned_bots_context(
     let mut matched = Vec::new();
     let lower_input = user_input.to_lowercase();
     for peer in &peers {
-        if peer.id == current_bot_id {
+        if exclude_bot_id == Some(peer.id.as_str()) {
             continue;
         }
         let name_lower = peer.name.to_lowercase();
@@ -347,6 +351,99 @@ pub fn build_mentioned_bots_context(
             matched.join("\n")
         ))
     }
+}
+
+const MAX_INLINE_ROSTER_BOTS: usize = 12;
+
+fn truncate_inline_summary(text: &str, max_chars: usize) -> String {
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Formats a compact, zero-SQLite-query roster of active Kivio Bots from the in-memory `BotStore` cache.
+pub fn format_kivio_bots_roster_lines(
+    store: &BotStore,
+    exclude_bot_id: Option<&str>,
+) -> Option<String> {
+    let all: Vec<Bot> = store
+        .list_bots()
+        .into_iter()
+        .filter(|b| exclude_bot_id != Some(b.id.as_str()))
+        .collect();
+    if all.is_empty() {
+        return None;
+    }
+    let total = all.len();
+    let mut lines: Vec<String> = all
+        .iter()
+        .take(MAX_INLINE_ROSTER_BOTS)
+        .map(|b| {
+            let status = if b.paused { "已暂停" } else { "在线" };
+            let summary = store
+                .read_soul_summary_cached(b)
+                .map(|s| truncate_inline_summary(&s, 72))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "常驻数字员工".to_string());
+            format!("- 「{}」(@{}, {}): {}", b.name, b.slug, status, summary)
+        })
+        .collect();
+    if total > MAX_INLINE_ROSTER_BOTS {
+        lines.push(format!(
+            "- …共 {total} 位数字员工，调用 `bot_send(action=\"list\")` 可查看完整名单。"
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+/// Compact roster & handoff instructions injected into ordinary Kivio conversations (both Chat mode
+/// and Builtin Agent mode) ONLY when at least 1 Bot exists in Kivio.
+pub fn build_ordinary_chat_bots_context(
+    store: &BotStore,
+    latest_user_text: Option<&str>,
+) -> Option<String> {
+    let roster = format_kivio_bots_roster_lines(store, None)?;
+    let mut out = format!(
+        "<kivio_bots_roster>\n\
+         当前 Kivio 应用内的常驻数字员工（Bots）：\n\
+         {roster}\n\
+         当用户询问当前有哪些 Bot、查看某位 Bot 的事项进展，或在完成阶段工作后说“把这个交给某某 Bot 处理/跟进”时，请直接调用 `bot_send` 工具（`action=\"list\"` 查看名录与待办计数、`action=\"items\"` 查看对方事项看板、`action=\"send\"` 发送协作请求：`purpose=\"handoff\"` 正式移交接手并写明已完成结果与验收边界、`purpose=\"question\"` 提问并在对方作答后自动唤醒本会话、`purpose=\"status\"` 静默追加事项备注），切勿去扫描外部目录或调用其他软件的 CLI（除非用户明确点名其他软件）。\n\
+         </kivio_bots_roster>"
+    );
+    if let Some(user_text) = latest_user_text {
+        if let Some(mentioned) = build_mentioned_bots_context(store, None, user_text) {
+            out.push_str("\n\n");
+            out.push_str(&mentioned);
+        }
+    }
+    Some(out)
+}
+
+/// Compact instructions injected into External CLI sessions (`Claude`, `Codex`, `Antigravity`,
+/// `Gemini`, `Pi`, `dsh`) connected to `Kivio-server` MCP.
+pub fn build_cli_bots_instructions(
+    store: &BotStore,
+    caller_bot_id: Option<&str>,
+) -> Option<String> {
+    if let Some(bot_id) = caller_bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut hint = super::tools::CLI_BOT_TOOLS_HINT.to_string();
+        if let Some(peers) = format_kivio_bots_roster_lines(store, Some(bot_id)) {
+            hint.push_str("\nPeer Kivio Bots:\n");
+            hint.push_str(&peers);
+        }
+        return Some(hint);
+    }
+    let roster = format_kivio_bots_roster_lines(store, None)?;
+    Some(format!(
+        "Kivio Bots (resident digital coworkers in this Kivio app):\n\
+         {roster}\n\
+         When the user asks what Bots exist, checks a Bot's open items/progress, or asks to hand off follow-up work or ask a question to a Bot, use Kivio-server's `tool_search` with query `bot_send`, then `tool_call` with `name: \"bot_send\"` (`action: \"list\"` for roster & counts, `action: \"items\"` with `to` to inspect a Bot's items, or `action: \"send\"` with `to`, `purpose: \"handoff\" | \"question\" | \"status\"`, `subject`, and `body`). For `handoff`, include concrete context, relevant file paths/results, and what done looks like (`new_topic: true` if it deserves a fresh topic chat); for `question`, end your turn after sending and Kivio will automatically wake this chat when the Bot replies. Always use `Kivio-server` `bot_send` for Bots in this app — do NOT scan external dot-directories or invoke third-party CLIs unless the user explicitly names another app."
+    ))
 }
 
 /// Invoked at the start of `complete_assistant_reply` for any Bot conversation.
@@ -446,11 +543,35 @@ mod tests {
             .unwrap();
 
         assert!(
-            build_mentioned_bots_context(&store, &bot_a.id, "发邮件给 user@dev.com 确认").is_none()
+            build_mentioned_bots_context(&store, Some(&bot_a.id), "发邮件给 user@dev.com 确认")
+                .is_none()
         );
-        let hit = build_mentioned_bots_context(&store, &bot_a.id, "请 @Dev 帮忙看下接口")
+        let hit = build_mentioned_bots_context(&store, Some(&bot_a.id), "请 @Dev 帮忙看下接口")
             .expect("should match @Dev");
         assert!(hit.contains("Dev"));
+
+        // Ordinary conversation (`exclude_bot_id = None`) matches `@主控` AND generates roster hint
+        let ord_hit = build_mentioned_bots_context(&store, None, "把这个交给 @主控 跟进")
+            .expect("ordinary chat should match @主控");
+        assert!(ord_hit.contains("主控"));
+        let ord_ctx = build_ordinary_chat_bots_context(&store, Some("把这个交给 @主控 跟进"))
+            .expect("ordinary chat roster context should be present when bots exist");
+        assert!(ord_ctx.contains("<kivio_bots_roster>"));
+        assert!(ord_ctx.contains("主控"));
+        assert!(ord_ctx.contains("Dev"));
+
+        let cli_ctx = build_cli_bots_instructions(&store, None)
+            .expect("CLI instructions should be present when bots exist");
+        assert!(cli_ctx.contains("bot_send"));
+        assert!(cli_ctx.contains("主控"));
+    }
+
+    #[test]
+    fn empty_store_emits_zero_ordinary_or_cli_bot_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        assert!(build_ordinary_chat_bots_context(&store, Some("有哪些 Bot")).is_none());
+        assert!(build_cli_bots_instructions(&store, None).is_none());
     }
 
     #[test]

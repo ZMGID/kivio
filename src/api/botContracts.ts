@@ -25,6 +25,8 @@ export type ParsedBotSystemTurn =
   | {
       kind: 'peer_request'
       senderName: string
+      senderKind?: 'bot' | 'conversation'
+      sourceConversationId?: string
       purpose: string
       subject: string
       body: string
@@ -59,10 +61,14 @@ export function parseBotSystemTurnMessage(
       lines,
     }
   }
-  if (trimmed.startsWith('[跨数字员工请求 · ')) {
+  const isWorkConvRequest = trimmed.startsWith('[工作会话协同请求 · ')
+  if (trimmed.startsWith('[跨数字员工请求 · ') || isWorkConvRequest) {
     const nl = trimmed.indexOf('\n')
     const head = nl >= 0 ? trimmed.slice(0, nl) : trimmed
-    const senderName = head.match(/来自「([^」]+)」/)?.[1]?.trim() || '其他数字员工'
+    const senderName =
+      head.match(/来自(?:对话)?「([^」]+)」/)?.[1]?.trim() ||
+      (isWorkConvRequest ? '当前工作会话' : '其他数字员工')
+    const sourceConversationId = head.match(/\(conv:\s*`([^`]+)`\)/)?.[1]?.trim()
     const purpose = head.match(/类型：([a-z_]+)/i)?.[1]?.trim() || 'question'
     const subject = head.match(/主题：([^\]]+)/)?.[1]?.trim() || ''
     const xmlBody = trimmed.match(/<peer_bot_message[^>]*>([\s\S]*?)<\/peer_bot_message>/)?.[1]?.trim()
@@ -70,6 +76,8 @@ export function parseBotSystemTurnMessage(
     return {
       kind: 'peer_request',
       senderName,
+      ...(isWorkConvRequest ? { senderKind: 'conversation' as const } : {}),
+      ...(sourceConversationId ? { sourceConversationId } : {}),
       purpose,
       subject,
       body,
@@ -104,9 +112,11 @@ export function summarizeBotSystemTurnPreview(content: string | undefined | null
       return parsed.header
     case 'peer_request': {
       const action = parsed.purpose === 'handoff' ? '任务移交' : '协同提问'
-      return parsed.subject
-        ? `来自「${parsed.senderName}」的${action}：${parsed.subject}`
-        : `来自「${parsed.senderName}」的${action}`
+      const prefix =
+        parsed.senderKind === 'conversation'
+          ? `来自对话「${parsed.senderName}」的${action}`
+          : `来自「${parsed.senderName}」的${action}`
+      return parsed.subject ? `${prefix}：${parsed.subject}` : prefix
     }
     case 'peer_reply':
       return `来自「${parsed.senderName}」的协同答复`

@@ -436,9 +436,11 @@ async fn run_external_cli_reply_owned(
             daemon_instructions.push_str("\n\n");
             daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
         }
-        if conversation.bot_id.is_some() {
+        if let Some(bot_cli_instructions) =
+            crate::bots::cli_bots_instructions(app, conversation)
+        {
             daemon_instructions.push_str("\n\n");
-            daemon_instructions.push_str(crate::bots::tools::CLI_BOT_TOOLS_HINT);
+            daemon_instructions.push_str(&bot_cli_instructions);
         }
     }
 
@@ -557,6 +559,17 @@ async fn run_external_cli_reply_owned(
             "<kivio_bot_live_work>\n{dyn_ctx}\n</kivio_bot_live_work>\n\n{}",
             latest_user_message.trim()
         )),
+        _ if !is_slash && kivio_mcp => match crate::bots::ordinary_turn_mentioned_bots_context(
+            app,
+            conversation,
+            latest_user_message,
+        ) {
+            Some(mentioned_ctx) => std::borrow::Cow::Owned(format!(
+                "{mentioned_ctx}\n\n{}",
+                latest_user_message.trim()
+            )),
+            None => std::borrow::Cow::Borrowed(latest_user_message),
+        },
         _ => std::borrow::Cow::Borrowed(latest_user_message),
     };
     let composed = if is_slash {

@@ -332,6 +332,8 @@ function toListItem(conversation: Conversation): ConversationListItem {
     agent_runtime: conversation.agent_runtime ?? conversation.agentRuntime,
     agentRuntime: conversation.agent_runtime ?? conversation.agentRuntime,
     forked_from: conversation.forked_from ?? conversation.forkedFrom ?? null,
+    bot_id: conversation.bot_id ?? conversation.botId ?? null,
+    botId: conversation.bot_id ?? conversation.botId ?? null,
     forkedFrom: conversation.forked_from ?? conversation.forkedFrom ?? null,
     worktree: conversation.worktree ?? null,
   }
