@@ -1934,10 +1934,7 @@ pub struct ScreenshotAnnotateConfig {
 }
 
 fn default_screenshot_annotate_hotkey() -> String {
-    if crate::app_data::is_dev() {
-        return String::new();
-    }
-    "CommandOrControl+Shift+S".to_string()
+    default_configured_hotkey(&HOTKEY_PRESETS.screenshot_annotate_hotkey)
 }
 
 impl Default for ScreenshotAnnotateConfig {
@@ -4022,46 +4019,54 @@ fn default_api_format() -> String {
     "openai_chat".to_string()
 }
 
-fn default_hotkey() -> String {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HotkeyPresets {
+    hotkey: String,
+    chat_hotkey: String,
+    close_chat_hotkey: String,
+    screenshot_hotkey: String,
+    screenshot_text_hotkey: String,
+    screenshot_replace_hotkey: String,
+    screenshot_annotate_hotkey: String,
+    lens_hotkey: String,
+}
+
+static HOTKEY_PRESETS: std::sync::LazyLock<HotkeyPresets> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../src/settings/hotkeyPresets.json"))
+        .expect("valid bundled hotkey presets")
+});
+
+fn default_configured_hotkey(preset: &str) -> String {
     if crate::app_data::is_dev() {
-        return String::new();
+        String::new()
+    } else {
+        preset.to_owned()
     }
-    "CommandOrControl+Alt+T".to_string()
+}
+
+fn default_hotkey() -> String {
+    default_configured_hotkey(&HOTKEY_PRESETS.hotkey)
 }
 
 fn default_chat_hotkey() -> String {
-    if crate::app_data::is_dev() {
-        return String::new();
-    }
-    "CommandOrControl+Shift+K".to_string()
+    default_configured_hotkey(&HOTKEY_PRESETS.chat_hotkey)
 }
 
 fn default_close_chat_hotkey() -> String {
-    if crate::app_data::is_dev() {
-        return String::new();
-    }
-    "CommandOrControl+Shift+W".to_string()
+    default_configured_hotkey(&HOTKEY_PRESETS.close_chat_hotkey)
 }
 
 fn default_screenshot_translation_hotkey() -> String {
-    if crate::app_data::is_dev() {
-        return String::new();
-    }
-    "CommandOrControl+Shift+A".to_string()
+    default_configured_hotkey(&HOTKEY_PRESETS.screenshot_hotkey)
 }
 
 fn default_screenshot_translation_text_hotkey() -> String {
-    if crate::app_data::is_dev() {
-        return String::new();
-    }
-    "CommandOrControl+Shift+T".to_string()
+    default_configured_hotkey(&HOTKEY_PRESETS.screenshot_text_hotkey)
 }
 
 fn default_screenshot_translation_replace_hotkey() -> String {
-    if crate::app_data::is_dev() {
-        return String::new();
-    }
-    "CommandOrControl+Shift+R".to_string()
+    default_configured_hotkey(&HOTKEY_PRESETS.screenshot_replace_hotkey)
 }
 
 /// 快速翻译结果卡默认宽度（px）。介于旧截图卡(~514)与选中文本卡(420)之间。
@@ -4070,10 +4075,7 @@ fn default_translate_card_width() -> u32 {
 }
 
 fn default_lens_hotkey() -> String {
-    if crate::app_data::is_dev() {
-        return String::new();
-    }
-    "CommandOrControl+Shift+G".to_string()
+    default_configured_hotkey(&HOTKEY_PRESETS.lens_hotkey)
 }
 
 fn default_theme() -> String {

@@ -107,9 +107,6 @@ export interface SettingsShellHandle {
   requestClose: (options?: SettingsCloseOptions) => void
 }
 
-/** 快捷键作用域。原本是组件体内的局部 type，抽 HotkeysTab 后需要跨模块共享，提到模块作用域。 */
-export type { HotkeyScopeKey } from './useSettingsHotkeyRecorder'
-
 function resolveEffectiveChatModel(settings: SettingsData): { provider?: ModelProvider, model: string } {
   const selected = resolvePreferredChatModel({
     providers: settings.providers,
