@@ -1,5 +1,26 @@
+import { BOT_KICKOFF_PREFIX } from '../generated/bots'
+import type {
+  BotAvatar,
+  BotConnectorKind,
+  BotConnectorSessionRouting,
+  BotItemLinkKind,
+  BotItemStatus,
+  BotTemplateCategory,
+  TidyUpFrequency,
+} from '../generated/bots'
 import type { AgentRuntimeConfig } from './externalCliSettings'
 import type { ScheduleRule } from './scheduledTaskContracts'
+
+export { BOT_KICKOFF_PREFIX }
+export type {
+  BotAvatar,
+  BotConnectorKind,
+  BotConnectorSessionRouting,
+  BotItemLinkKind,
+  BotItemStatus,
+  BotTemplateCategory,
+  TidyUpFrequency,
+}
 
 export interface BotConversationRef {
   id: string
@@ -9,16 +30,9 @@ export interface BotConversationRef {
   [key: string]: unknown
 }
 
-export const BOT_KICKOFF_PREFIX = '[Kivio Bot: first-run setup]'
-
 export function isBotKickoffMessage(content: string | undefined | null): boolean {
   return Boolean(content && content.trimStart().startsWith(BOT_KICKOFF_PREFIX))
 }
-
-export type BotAvatar =
-  | { kind: 'mascot'; id: string }
-  | { kind: 'emoji'; emoji: string }
-  | { kind: 'image'; dataUrl: string }
 
 export interface BotRuntimeSelection {
   followDefault: boolean
@@ -28,8 +42,6 @@ export interface BotRuntimeSelection {
   thinkingLevel?: string | null
 }
 
-export type TidyUpFrequency = 'night' | 'week'
-
 export interface BotTidyUpConfig {
   enabled: boolean
   every: TidyUpFrequency
@@ -38,16 +50,6 @@ export interface BotTidyUpConfig {
   consecutiveFailures: number
   lastError?: string | null
 }
-
-export type BotConnectorKind =
-  | 'feishu'
-  | 'wechat'
-  | 'telegram'
-  | 'slack'
-  | 'discord'
-  | 'webhook_custom'
-
-export type BotConnectorSessionRouting = 'home_chat' | 'per_external_thread'
 
 export interface BotConnectorSlot {
   kind: BotConnectorKind
@@ -114,8 +116,6 @@ export interface BotUpdateInput {
   connector?: BotConnectorSlot | null
 }
 
-export type BotTemplateCategory = 'daily' | 'coding' | 'content'
-
 export interface BotTemplateSkill {
   id: string
   name: string
@@ -148,14 +148,6 @@ export interface BotTemplate {
   schedules: BotTemplateSchedule[]
 }
 
-export type BotItemStatus =
-  | 'planned'
-  | 'working'
-  | 'waiting'
-  | 'needs_you'
-  | 'done'
-  | 'canceled'
-
 export interface BotItemAsk {
   id: string
   question: string
@@ -168,8 +160,6 @@ export interface BotItemQuestion {
   comment?: string | null
   asks: BotItemAsk[]
 }
-
-export type BotItemLinkKind = 'delegation' | 'schedule' | 'url' | 'file'
 
 export interface BotItemLink {
   kind: BotItemLinkKind
