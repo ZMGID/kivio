@@ -1,4 +1,4 @@
-import { ErrorNotice } from '../../components/AppNotice'
+import { ErrorNotice, OperationNotice } from '../../components/AppNotice'
 import { notifyError } from '../../components/appNoticeStore'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -288,7 +288,7 @@ function EditorInner({
   const [checksPos, setChecksPos] = useState<{ top: number; right: number }>({ top: 52, right: 16 })
   const checksRef = useRef<HTMLDivElement>(null)
   const checksPopoverRef = useRef<HTMLDivElement>(null)
-  const { running, setRunning, runError, setRunError, nodeStatus, nodeOutput, runs, liveStartedAt, runData } = useAutomationRunState(automation.id)
+  const { running, setRunning, historyError, runError, setRunError, nodeStatus, nodeOutput, runs, liveStartedAt, runData } = useAutomationRunState(automation.id)
   const latestAutomationRef = useRef(automation)
   latestAutomationRef.current = automation
   const localIssues = useMemo(
@@ -1133,6 +1133,7 @@ function EditorInner({
           ) : null}
 
           {runError && <ErrorNotice message={runError} />}
+          {historyError && <OperationNotice tone="warning" message={`${say('运行历史未保存', 'Run history was not saved')} · ${historyError}`} />}
 
           <RunStatusCapsule
             running={running}

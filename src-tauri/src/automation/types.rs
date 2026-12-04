@@ -241,6 +241,9 @@ pub struct AutomationRunEvent {
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Failure to persist the snapshot accompanying this event, independent of execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

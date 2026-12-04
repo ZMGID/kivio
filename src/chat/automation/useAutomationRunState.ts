@@ -12,6 +12,7 @@ function nodeStatus(status: string): NodeRunStatus {
 export function useAutomationRunState(automationId: string) {
   const [running, setRunning] = useState(false)
   const [runError, setRunError] = useState('')
+  const [historyError, setHistoryError] = useState('')
   const [statuses, setStatuses] = useState<Record<string, NodeRunStatus>>({})
   const [nodeOutput, setNodeOutput] = useState<Record<string, string>>({})
   const [runs, setRuns] = useState<AutomationRunSummary[]>([])
@@ -38,6 +39,7 @@ export function useAutomationRunState(automationId: string) {
     let disposed = false
     let revision = 0
     let dataRequest = 0
+    let historyUnsaved = false
     const readData = async (runId: string) => {
       const request = ++dataRequest
       try {
@@ -49,6 +51,13 @@ export function useAutomationRunState(automationId: string) {
     void api.onAutomationRun((event) => {
       if (disposed || event.automationId !== automationId) return
       revision += 1
+      historyUnsaved = Boolean(event.historyError)
+      setHistoryError(event.historyError ?? '')
+      if (event.historyError) {
+        dataRequest += 1
+        historyRequestRef.current += 1
+        setRunData(null)
+      }
       if (event.kind === 'run_started') {
         dataRequest += 1
         setRunData(null)
@@ -60,7 +69,7 @@ export function useAutomationRunState(automationId: string) {
         setStatuses({})
         setNodeOutput({})
       }
-      if (event.kind === 'node_finished' || event.kind === 'run_finished') void readData(event.runId)
+      if (!event.historyError && (event.kind === 'node_finished' || event.kind === 'run_finished')) void readData(event.runId)
       if (event.kind === 'node_started' && event.nodeId) {
         setRunning(true)
         setStatuses((current) => ({ ...current, [event.nodeId!]: 'running' }))
@@ -84,7 +93,7 @@ export function useAutomationRunState(automationId: string) {
         setRunning(false)
         setLiveStartedAt(null)
         setRunError(event.status === 'error' ? event.error ?? '' : '')
-        void loadRuns()
+        if (!event.historyError) void loadRuns()
       }
     }).then(async (fn) => {
       if (disposed) { fn(); return }
@@ -96,6 +105,7 @@ export function useAutomationRunState(automationId: string) {
         const run = await automationApi.activeRun(automationId)
         if (disposed) return
         if (before !== revision) continue
+        if (historyUnsaved) return
         if (!run) {
           const beforeHistory = revision
           const history = await automationApi.listRuns(automationId)
@@ -119,5 +129,5 @@ export function useAutomationRunState(automationId: string) {
     return () => { disposed = true; unlisten?.() }
   }, [automationId, loadRuns])
 
-  return { running, setRunning, runError, setRunError, nodeStatus: statuses, nodeOutput, runs, liveStartedAt, runData }
+  return { running, setRunning, historyError, runError, setRunError, nodeStatus: statuses, nodeOutput, runs, liveStartedAt, runData }
 }

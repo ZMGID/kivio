@@ -84,6 +84,46 @@ describe('useAutomationRunState', () => {
     expect(result.current.runError).toBe('')
   })
 
+  it('keeps execution and history outcomes independent when saving fails', async () => {
+    mocks.list.mockResolvedValue([snapshot])
+    const { result } = renderHook(() => useAutomationRunState('auto'))
+    await waitFor(() => expect(mocks.get).toHaveBeenCalled())
+    act(() => {
+      listener({ automationId: 'auto', runId: 'run', kind: 'run_started' })
+      listener({ automationId: 'auto', runId: 'run', kind: 'node_started', nodeId: 'agent', historyError: 'disk full' })
+    })
+    expect(result.current.running).toBe(true)
+    expect(result.current.historyError).toBe('disk full')
+    act(() => listener({ automationId: 'auto', runId: 'run', kind: 'node_finished', nodeId: 'agent', status: 'success' }))
+    expect(result.current.historyError).toBe('')
+    await act(async () => {
+      listener({ automationId: 'auto', runId: 'run', kind: 'run_finished', status: 'success', historyError: 'read-only' })
+    })
+    expect(result.current.running).toBe(false)
+    expect(result.current.runs[0].status).toBe('success')
+    expect(result.current.runError).toBe('')
+    expect(result.current.historyError).toBe('read-only')
+    expect(result.current.runData).toBeNull()
+  })
+
+  it('keeps the live failure and unsaved warning when the initial history read returns late', async () => {
+    let resolve!: (value: AutomationRun) => void
+    mocks.active.mockImplementationOnce(() => new Promise<AutomationRun>((done) => { resolve = done }))
+    mocks.active.mockResolvedValue(snapshot)
+    const { result } = renderHook(() => useAutomationRunState('auto'))
+    await waitFor(() => expect(mocks.active).toHaveBeenCalledOnce())
+    act(() => listener({
+      automationId: 'auto', runId: 'run', kind: 'run_finished', status: 'error',
+      error: 'step failed', historyError: 'disk full',
+    }))
+    await act(async () => { resolve(snapshot) })
+    expect(result.current.running).toBe(false)
+    expect(result.current.runError).toBe('step failed')
+    expect(result.current.historyError).toBe('disk full')
+    expect(result.current.runs[0].status).toBe('error')
+    expect(result.current.runData).toBeNull()
+  })
+
   it('does not apply an in-flight snapshot after unmount', async () => {
     let resolve!: (value: AutomationRun) => void
     mocks.active.mockImplementationOnce(() => new Promise<AutomationRun>((done) => { resolve = done }))

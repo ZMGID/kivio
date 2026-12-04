@@ -113,7 +113,7 @@ fn enqueue_graph(
     }
     application::begin_run(&app, &id, &run_id)?;
 
-    let mut record = AutomationRun {
+    let record = AutomationRun {
         id: run_id.clone(),
         automation_id: id.clone(),
         origin: if single_node_id.is_some() {
@@ -137,6 +137,10 @@ fn enqueue_graph(
     let run_id_spawn = run_id.clone();
     tauri::async_runtime::spawn(async move {
         let _cleanup = cleanup;
+        let mut progress = RunProgress {
+            record,
+            history_error: None,
+        };
         let outcome = std::panic::AssertUnwindSafe(execute_graph(
             &app_run,
             automation,
@@ -144,15 +148,14 @@ fn enqueue_graph(
             until_node_id,
             &run_id_spawn,
             input,
-            &mut record,
+            &mut progress,
             single_node_id,
         ))
         .catch_unwind()
         .await;
         if outcome.is_err() {
-            let _ = finish_run(
+            progress.finish(
                 &app_run,
-                &mut record,
                 "error",
                 Some("automation execution panicked".into()),
             );
@@ -249,47 +252,47 @@ async fn execute_graph(
     until_node_id: Option<String>,
     run_id: &str,
     input: Option<NodeOutput>,
-    record: &mut AutomationRun,
+    progress: &mut RunProgress,
     single_node_id: Option<String>,
-) -> Result<(), String> {
+) {
     events::run_started(app, &automation.id, run_id);
 
     let trigger = match execution_start(&automation, origin, single_node_id.as_deref()) {
         Ok(node) => node,
-        Err(error) => return finish_run(app, record, "error", Some(error)),
+        Err(error) => return progress.finish(app, "error", Some(error)),
     };
 
     let mut incoming = if single_node_id.is_some() {
         input.unwrap_or_else(|| NodeOutput::from_text(""))
     } else {
-        seed_incoming(origin, &record.started_at, input)
+        seed_incoming(origin, &progress.record.started_at, input)
     };
     let mut queue = VecDeque::from([(trigger.id.clone(), incoming.clone())]);
     let mut visited = HashSet::new();
     let mut hit_until = until_node_id.is_none();
-    let recovered = record.nodes.len();
+    let recovered = progress.record.nodes.len();
 
     while let Some((current_id, prev)) = queue.pop_front() {
         if !visited.insert(current_id.clone()) {
             continue;
         }
         if is_cancelled(app, run_id) {
-            return finish_run(app, record, "cancelled", Some("cancelled".into()));
+            return progress.finish(app, "cancelled", Some("cancelled".into()));
         }
         let Some(node) = automation.nodes.iter().find(|n| n.id == current_id) else {
-            return finish_run(app, record, "error", Some("missing node".into()));
+            return progress.finish(app, "error", Some("missing node".into()));
         };
 
         let handle_hint = if visited.len() <= recovered {
-            match restore_checkpoint(node, &record.nodes[visited.len() - 1]) {
+            match restore_checkpoint(node, &progress.record.nodes[visited.len() - 1]) {
                 Ok((output, handle)) => {
                     incoming = output;
                     handle
                 }
-                Err(error) => return finish_run(app, record, "error", Some(error)),
+                Err(error) => return progress.finish(app, "error", Some(error)),
             }
         } else {
-            record.nodes.push(AutomationRunNode {
+            progress.record.nodes.push(AutomationRunNode {
                 node_id: node.id.clone(),
                 node_type: node.node_type.clone(),
                 status: "running".into(),
@@ -298,22 +301,28 @@ async fn execute_graph(
                 output: None,
                 error: None,
             });
-            let node_index = record.nodes.len() - 1;
-            let _ = history::write_run(app, record);
-            events::node_started(app, &automation.id, run_id, &node.id);
+            let node_index = progress.record.nodes.len() - 1;
+            progress.save(app);
+            events::node_started(
+                app,
+                &automation.id,
+                run_id,
+                &node.id,
+                progress.history_error.clone(),
+            );
             let result = execute_node(app, &automation, run_id, node, &prev, origin).await;
             match result {
                 Ok((mut output, next_handle)) => {
-                    record.nodes[node_index] = success_node_record(
+                    progress.record.nodes[node_index] = success_node_record(
                         &node.id,
                         &node.node_type,
                         node_disabled(&node.data),
                         &prev,
                         &mut output,
                     );
-                    let preview = record.nodes[node_index].output.clone();
-                    let status = record.nodes[node_index].status.as_str();
-                    let _ = history::write_run(app, record);
+                    let preview = progress.record.nodes[node_index].output.clone();
+                    progress.save(app);
+                    let status = progress.record.nodes[node_index].status.as_str();
                     events::node_finished(
                         app,
                         &automation.id,
@@ -322,6 +331,7 @@ async fn execute_graph(
                         status,
                         preview,
                         None,
+                        progress.history_error.clone(),
                     );
                     incoming = output;
                     next_handle
@@ -329,7 +339,7 @@ async fn execute_graph(
                 Err(err) => {
                     let cancelled = err == "cancelled" || is_cancelled(app, run_id);
                     let status = if cancelled { "cancelled" } else { "error" };
-                    record.nodes[node_index] = AutomationRunNode {
+                    progress.record.nodes[node_index] = AutomationRunNode {
                         node_id: node.id.clone(),
                         node_type: node.node_type.clone(),
                         status: status.into(),
@@ -346,8 +356,9 @@ async fn execute_graph(
                         status,
                         None,
                         Some(err.clone()),
+                        progress.history_error.clone(),
                     );
-                    return finish_run(app, record, status, Some(err));
+                    return progress.finish(app, status, Some(err));
                 }
             }
         };
@@ -367,23 +378,21 @@ async fn execute_graph(
     }
 
     if visited.len() < recovered {
-        return finish_run(
+        return progress.finish(
             app,
-            record,
             "error",
             Some("Workflow history does not match the saved graph".into()),
         );
     }
     if !hit_until {
-        return finish_run(
+        return progress.finish(
             app,
-            record,
             "error",
             Some("that step is not on this run's path".into()),
         );
     }
 
-    finish_run(app, record, "success", None)
+    progress.finish(app, "success", None)
 }
 
 fn restore_checkpoint(
@@ -446,31 +455,60 @@ pub(super) fn finish_run_record(record: &mut AutomationRun, status: &str, error:
     record.error = error;
 }
 
-fn finish_run(
-    app: &AppHandle,
-    record: &mut AutomationRun,
-    status: &str,
-    error: Option<String>,
-) -> Result<(), String> {
-    finish_run_record(record, status, error.clone());
-    for node in &mut record.nodes {
-        if node.status == "running" {
-            node.status = status.to_string();
-            node.error = error.clone();
-            events::node_finished(
-                app,
-                &record.automation_id,
-                &record.id,
-                &node.node_id,
-                status,
-                None,
-                error.clone(),
+struct RunProgress {
+    record: AutomationRun,
+    history_error: Option<String>,
+}
+
+impl RunProgress {
+    // Each write is a complete snapshot. One notification covers a continuous outage.
+    fn save(&mut self, app: &AppHandle) {
+        let error = history::write_run(app, &self.record).err();
+        if let Some(detail) = &error {
+            eprintln!(
+                "automation {} run {} history write failed: {detail}",
+                self.record.automation_id, self.record.id
             );
+            if self.history_error.is_none() {
+                let title = if application::settings_language(app).starts_with("zh") {
+                    "自动化运行历史未保存"
+                } else {
+                    "Automation run history was not saved"
+                };
+                notify::show(app, title, &format!("{} · {detail}", self.record.id));
+            }
         }
+        self.history_error = error;
     }
-    let _ = history::write_run(app, record);
-    events::run_finished(app, &record.automation_id, &record.id, status, error);
-    Ok(())
+
+    fn finish(&mut self, app: &AppHandle, status: &str, error: Option<String>) {
+        finish_run_record(&mut self.record, status, error.clone());
+        for node in &mut self.record.nodes {
+            if node.status == "running" {
+                node.status = status.to_string();
+                node.error = error.clone();
+                events::node_finished(
+                    app,
+                    &self.record.automation_id,
+                    &self.record.id,
+                    &node.node_id,
+                    status,
+                    None,
+                    error.clone(),
+                    self.history_error.clone(),
+                );
+            }
+        }
+        self.save(app);
+        events::run_finished(
+            app,
+            &self.record.automation_id,
+            &self.record.id,
+            status,
+            error,
+            self.history_error.clone(),
+        );
+    }
 }
 
 async fn execute_node(

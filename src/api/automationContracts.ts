@@ -188,6 +188,7 @@ export interface AutomationRunEvent {
   status?: string | null
   output?: string | null
   error?: string | null
+  historyError?: string | null
 }
 
 export interface AutomationRunSummary {
