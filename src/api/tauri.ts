@@ -16,7 +16,7 @@ import type {
   ChatRunEventEnvelope,
   ChatSegmentPayload as GeneratedChatSegmentPayload,
 } from '../generated/chatProtocol'
-import type { Automation, AutomationChangedEvent, AutomationMeta, AutomationRun, AutomationRunEvent, AutomationRunStarted, AutomationRunSummary, NodeOutput, ValidationIssue } from './automationContracts'
+import type { ActiveAutomationRun, Automation, AutomationChangedEvent, AutomationMeta, AutomationRun, AutomationRunEvent, AutomationRunStarted, AutomationRunSummary, NodeOutput, ValidationIssue } from './automationContracts'
 import type {
   ScheduleRule,
   ScheduledTask,
@@ -2141,7 +2141,7 @@ export const api = {
   automationRunsList: (id: string) => invoke<AutomationRunSummary[]>('automation_runs_list', { id }),
   chatWorkflowRuns: (conversationId: string) => invoke<{ runs: ThreadWorkflowRun[] }>('chat_workflow_runs', { conversationId }),
   onThreadWorkflowsChanged: (listener: (conversationId: string) => void) => on<string>('thread-workflows-changed', listener),
-  automationActiveRun: (id: string) => invoke<AutomationRun | null>('automation_active_run', { id }),
+  automationActiveRun: (id: string) => invoke<ActiveAutomationRun | null>('automation_active_run', { id }),
   automationRunGet: (id: string, runId: string) => invoke<AutomationRun>('automation_run_get', { id, runId }),
   automationTestNode: (id: string, nodeId: string, input: NodeOutput) =>
     invoke<AutomationRunStarted>('automation_test_node', { id, nodeId, input }),

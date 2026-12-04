@@ -217,6 +217,10 @@ export interface AutomationRun extends AutomationRunSummary {
   }>
 }
 
+export interface ActiveAutomationRun extends AutomationRun {
+  historyError?: string | null
+}
+
 export interface NodeOutput {
   text: string
   json: unknown

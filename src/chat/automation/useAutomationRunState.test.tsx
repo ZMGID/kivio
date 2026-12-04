@@ -134,4 +134,32 @@ describe('useAutomationRunState', () => {
     expect(mocks.unlisten).toHaveBeenCalledOnce()
     expect(mocks.active).toHaveBeenCalledOnce()
   })
+
+  it('restores the actual active snapshot and clears its warning after a successful checkpoint', async () => {
+    mocks.active.mockResolvedValue({
+      ...snapshot, historyError: 'disk full',
+      nodes: [{ nodeId: 'agent', nodeType: 'action.agent', status: 'success', output: 'real output' }],
+    })
+    const { result } = renderHook(() => useAutomationRunState('auto'))
+    await waitFor(() => expect(result.current.historyError).toBe('disk full'))
+    expect(result.current.running).toBe(true)
+    expect(result.current.runError).toBe('')
+    expect(result.current.nodeOutput.agent).toBe('real output')
+    act(() => listener({ automationId: 'auto', runId: 'run', kind: 'node_started', nodeId: 'notify' }))
+    expect(result.current.historyError).toBe('')
+    expect(result.current.running).toBe(true)
+  })
+
+  it('reports an unavailable active snapshot separately from execution failure', async () => {
+    mocks.active.mockRejectedValue(new Error('cannot read active snapshot'))
+    const { result } = renderHook(() => useAutomationRunState('auto'))
+    await waitFor(() => expect(result.current.historyReadError).toBe('cannot read active snapshot'))
+    expect(result.current.runError).toBe('')
+    act(() => {
+      listener({ automationId: 'auto', runId: 'new', kind: 'run_started' })
+      listener({ automationId: 'auto', runId: 'old', kind: 'run_finished', status: 'error', error: 'old error' })
+    })
+    expect(result.current.running).toBe(true)
+    expect(result.current.runError).toBe('')
+  })
 })

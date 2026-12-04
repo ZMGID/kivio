@@ -540,6 +540,7 @@ function structuredAutomationRun(toolCall: ToolCallRecord): {
   runId: string
   name: string
   status?: string
+  historyError?: string
   nodes: AutomationRunNodeView[]
 } | null {
   const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
@@ -564,6 +565,7 @@ function structuredAutomationRun(toolCall: ToolCallRecord): {
     runId: stringValue(structured.runId ?? structured.run_id),
     name: stringValue(structured.name),
     status: stringValue(structured.status) || undefined,
+    historyError: stringValue(structured.historyError ?? structured.history_error) || undefined,
     nodes,
   }
 }
@@ -582,23 +584,27 @@ function AutomationRunBlock({ toolCall, defaultOpen }: ToolCallBlockProps) {
   const name = view?.name || stringValue(args?.name)
   const [liveNodes, setLiveNodes] = useState<AutomationRunNodeView[]>(view?.nodes ?? [])
   const [liveStep, setLiveStep] = useState('')
+  const [liveHistory, setLiveHistory] = useState<{ automationId: string; runId: string; error?: string }>()
+  const structuredFinished = view?.status ? view.status !== 'running' : Boolean(view && status !== 'running')
 
   useEffect(() => {
     if (view?.nodes?.length) setLiveNodes(view.nodes)
   }, [view])
 
   useEffect(() => {
-    if (!automationId) return
+    if (!automationId || structuredFinished) return
     const pinnedRunId = view?.runId ?? ''
     const followLive = status === 'running' || Boolean(pinnedRunId)
     if (!followLive) return
     let cancelled = false
+    let finished = false
     let lockedId = pinnedRunId
     let unlisten: (() => void) | undefined
     void api.onAutomationRun((event) => {
-      if (event.automationId !== automationId) return
+      if (cancelled || finished || event.automationId !== automationId) return
       if (lockedId && event.runId !== lockedId) return
       if (!lockedId && event.runId) lockedId = event.runId
+      setLiveHistory({ automationId, runId: event.runId, error: event.historyError ?? undefined })
       if (event.kind === 'node_started' && event.nodeId) {
         setLiveStep(event.nodeId)
         setLiveNodes((current) => upsertLiveNode(current, event.nodeId!, 'running'))
@@ -613,6 +619,7 @@ function AutomationRunBlock({ toolCall, defaultOpen }: ToolCallBlockProps) {
         ))
       }
       if (event.kind === 'run_finished') {
+        finished = true
         setLiveStep('')
       }
     }).then((fn) => {
@@ -623,8 +630,10 @@ function AutomationRunBlock({ toolCall, defaultOpen }: ToolCallBlockProps) {
       cancelled = true
       unlisten?.()
     }
-  }, [automationId, view?.runId, status])
+  }, [automationId, structuredFinished, view?.runId, status])
 
+  const hasLiveHistory = liveHistory?.automationId === automationId && (!view?.runId || liveHistory.runId === view.runId)
+  const historyError = !structuredFinished && hasLiveHistory ? liveHistory.error : view?.historyError
   const nodes = liveNodes.length ? liveNodes : (view?.nodes ?? [])
   const current = nodes.find((node) => node.status === 'running')
   const runningLabel = current
@@ -638,16 +647,17 @@ function AutomationRunBlock({ toolCall, defaultOpen }: ToolCallBlockProps) {
       ? (toolCall.error ? compactToolError(toolCall.error) : t.chatAutomationStatusError)
       : status === 'cancelled'
         ? t.chatAutomationCancelled
-        : ''
-  const target = [name || automationId, statusLine].filter(Boolean).join(' · ')
+        : view?.status === 'incomplete' ? t.chatAutomationHistoryIncomplete : ''
+  const target = [name || automationId, statusLine, historyError && t.chatAutomationHistoryNotSaved].filter(Boolean).join(' · ')
 
   return (
     <DefaultToolCallBlock
       toolCall={toolCall}
       defaultOpen={defaultOpen ?? (status === 'running' || nodes.length > 0)}
       target={target}
-      extraDetails={(nodes.length > 0 || automationId) ? (
+      extraDetails={(nodes.length > 0 || automationId || historyError) ? (
         <>
+          {historyError && <p className="whitespace-pre-wrap break-words text-warning">{historyError}</p>}
           {nodes.length > 0 && (
             <div className="space-y-0.5 font-mono text-[11px] text-neutral-500">
               {nodes.map((node) => (

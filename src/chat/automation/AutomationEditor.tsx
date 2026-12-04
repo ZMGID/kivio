@@ -288,7 +288,10 @@ function EditorInner({
   const [checksPos, setChecksPos] = useState<{ top: number; right: number }>({ top: 52, right: 16 })
   const checksRef = useRef<HTMLDivElement>(null)
   const checksPopoverRef = useRef<HTMLDivElement>(null)
-  const { running, setRunning, historyError, runError, setRunError, nodeStatus, nodeOutput, runs, liveStartedAt, runData } = useAutomationRunState(automation.id)
+  const {
+    running, setRunning, historyError, historyReadError, unsavedRunId, runError, setRunError,
+    nodeStatus, nodeOutput, runs, liveStartedAt, runData,
+  } = useAutomationRunState(automation.id)
   const latestAutomationRef = useRef(automation)
   latestAutomationRef.current = automation
   const localIssues = useMemo(
@@ -1133,12 +1136,15 @@ function EditorInner({
           ) : null}
 
           {runError && <ErrorNotice message={runError} />}
-          {historyError && <OperationNotice tone="warning" message={`${say('运行历史未保存', 'Run history was not saved')} · ${historyError}`} />}
+          <OperationNotice tone="warning" message={historyError
+            ? `${t.chatAutomationHistoryNotSaved} · ${historyError}`
+            : historyReadError ? `${t.chatAutomationHistoryUnavailable} · ${historyReadError}` : null} />
 
           <RunStatusCapsule
             running={running}
             runs={runs}
             error={runError}
+            historyUnavailable={Boolean(historyReadError)}
             liveStartedAt={liveStartedAt}
             resetKey={automation.id}
             onOpenRun={(runId) => {
@@ -1154,6 +1160,7 @@ function EditorInner({
                   key={historyRunId}
                   automation={automation}
                   runId={historyRunId}
+                  unsaved={historyRunId === unsavedRunId}
                   onClose={() => setHistoryRunId(null)}
                   onLocate={focusNode}
                 />
