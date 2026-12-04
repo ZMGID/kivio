@@ -195,7 +195,7 @@ function ItemLinksRow({
           type="button"
           onClick={() => {
             if (link.kind === 'delegation') {
-              onOpenConversation?.(link.ref)
+              onOpenConversation?.(link.targetConversationId || link.ref)
             } else if (link.kind === 'schedule') {
               window.location.hash = `#chat/schedules/${encodeURIComponent(link.ref)}`
             } else if (link.kind === 'file') {
@@ -246,11 +246,7 @@ function NeedsYouDecisionCard({
   const [selectedByAsk, setSelectedByAsk] = useState<Record<string, string[]>>(() => {
     const init: Record<string, string[]> = {}
     for (const ask of asks) {
-      if (ask.recommended && ask.options.includes(ask.recommended)) {
-        init[ask.id] = [ask.recommended]
-      } else {
-        init[ask.id] = []
-      }
+      init[ask.id] = []
     }
     return init
   })

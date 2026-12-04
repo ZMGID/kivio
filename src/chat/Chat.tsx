@@ -170,7 +170,7 @@ import {
 } from './streamApply'
 import { isPlanApproval } from './toolApproval'
 import { PendingInteractionSlot } from './PendingInteractionSlot'
-import { isBotKickoffMessage } from '../api/botContracts'
+import { isBotSyntheticUserMessage } from '../api/botContracts'
 
 const AssistantCenter = lazy(() => import('./AssistantCenter').then((module) => ({
   default: module.AssistantCenter,
@@ -706,7 +706,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       const complete = await chatApi.getConversation(current.id)
       if (!isCurrentConversationNavigation(lease) || currentConversationIdRef.current !== current.id) return null
       return complete.messages
-        .filter(message => message.role === 'user' && !isBotKickoffMessage(message.content))
+        .filter(message => message.role === 'user' && !isBotSyntheticUserMessage(message.content))
         .map(message => message.content)
     } catch (error) {
       if (isCurrentConversationNavigation(lease) && currentConversationIdRef.current === current.id) {
@@ -2827,7 +2827,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     conversationId: currentConversation?.id ?? null,
     botId: activeBotId,
     inputHistory: currentConversation?.messages
-      .filter((message) => message.role === 'user' && !isBotKickoffMessage(message.content))
+      .filter((message) => message.role === 'user' && !isBotSyntheticUserMessage(message.content))
       .map((message) => message.content),
     onLoadInputHistory: isPartialConversation(currentConversation) ? loadInputHistory : undefined,
     knowledgeBaseIds: composerKnowledgeBaseIds,

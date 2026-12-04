@@ -39,7 +39,7 @@ function BotCliRuntimeFields({
   const presets = deriveDshPresetModes(runtime, useDshCustomPresets(runtime))
   const cliDefault = { value: '', label: t.externalAgentsNativeProviderDefault }
   const hasReasoning = catalog.reasoningOptions.some((option) => option.id !== 'default')
-  const hasPermissions = !compact && permissions.options.length > 0
+  const hasPermissions = permissions.options.length > 0
   const hasPresets = !compact && presets.options.length > 0
 
   const explicitModel = concreteCliModelId(runtime.externalModel)

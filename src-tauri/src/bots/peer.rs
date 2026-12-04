@@ -424,7 +424,7 @@ pub fn settle_incoming_peer_turn(
                             pure_root,
                             responder_bot_id,
                             from_bot_id,
-                            parent_depth,
+                            parent_depth + 1,
                             now,
                         ],
                     );

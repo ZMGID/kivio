@@ -406,6 +406,8 @@ pub struct BotItemLink {
     pub kind: BotItemLinkKind,
     #[serde(rename = "ref")]
     pub target_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_conversation_id: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
     pub added_event_id: i64,

@@ -15,6 +15,104 @@ export function isBotKickoffMessage(content: string | undefined | null): boolean
   return Boolean(content && content.trimStart().startsWith(BOT_KICKOFF_PREFIX))
 }
 
+export type ParsedBotSystemTurn =
+  | { kind: 'kickoff' }
+  | {
+      kind: 'item_wakeup'
+      header: string
+      lines: string[]
+    }
+  | {
+      kind: 'peer_request'
+      senderName: string
+      purpose: string
+      subject: string
+      body: string
+    }
+  | {
+      kind: 'peer_reply'
+      senderName: string
+      body: string
+    }
+
+export function parseBotSystemTurnMessage(
+  content: string | undefined | null,
+): ParsedBotSystemTurn | null {
+  if (!content) return null
+  const trimmed = content.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith(BOT_KICKOFF_PREFIX)) {
+    return { kind: 'kickoff' }
+  }
+  if (trimmed.startsWith('[事项看板唤醒 · ')) {
+    const nl = trimmed.indexOf('\n')
+    const rawHeader = (nl >= 0 ? trimmed.slice(0, nl) : trimmed).replace(/^\[|\]$/g, '').trim()
+    const rest = nl >= 0 ? trimmed.slice(nl + 1) : ''
+    const beforeFooter = rest.split(/\n\n请根据上述最新进展继续推进事项/)[0] ?? rest
+    const lines = beforeFooter
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && l !== '主人选择的答复：{}')
+    return {
+      kind: 'item_wakeup',
+      header: rawHeader,
+      lines,
+    }
+  }
+  if (trimmed.startsWith('[跨数字员工请求 · ')) {
+    const nl = trimmed.indexOf('\n')
+    const head = nl >= 0 ? trimmed.slice(0, nl) : trimmed
+    const senderName = head.match(/来自「([^」]+)」/)?.[1]?.trim() || '其他数字员工'
+    const purpose = head.match(/类型：([a-z_]+)/i)?.[1]?.trim() || 'question'
+    const subject = head.match(/主题：([^\]]+)/)?.[1]?.trim() || ''
+    const xmlBody = trimmed.match(/<peer_bot_message[^>]*>([\s\S]*?)<\/peer_bot_message>/)?.[1]?.trim()
+    const body = xmlBody ?? (nl >= 0 ? trimmed.slice(nl + 1).trim() : '')
+    return {
+      kind: 'peer_request',
+      senderName,
+      purpose,
+      subject,
+      body,
+    }
+  }
+  if (trimmed.startsWith('[跨数字员工问题回执 · ')) {
+    const nl = trimmed.indexOf('\n')
+    const head = nl >= 0 ? trimmed.slice(0, nl) : trimmed
+    const senderName = head.match(/来自「([^」]+)」/)?.[1]?.trim() || '其他数字员工'
+    const xmlBody = trimmed.match(/<peer_bot_reply[^>]*>([\s\S]*?)<\/peer_bot_reply>/)?.[1]?.trim()
+    const body = xmlBody ?? (nl >= 0 ? trimmed.slice(nl + 1).trim() : '')
+    return {
+      kind: 'peer_reply',
+      senderName,
+      body,
+    }
+  }
+  return null
+}
+
+export function isBotSyntheticUserMessage(content: string | undefined | null): boolean {
+  return parseBotSystemTurnMessage(content) !== null
+}
+
+export function summarizeBotSystemTurnPreview(content: string | undefined | null): string | null {
+  const parsed = parseBotSystemTurnMessage(content)
+  if (!parsed) return null
+  switch (parsed.kind) {
+    case 'kickoff':
+      return '初始建档引导'
+    case 'item_wakeup':
+      return parsed.header
+    case 'peer_request': {
+      const action = parsed.purpose === 'handoff' ? '任务移交' : '协同提问'
+      return parsed.subject
+        ? `来自「${parsed.senderName}」的${action}：${parsed.subject}`
+        : `来自「${parsed.senderName}」的${action}`
+    }
+    case 'peer_reply':
+      return `来自「${parsed.senderName}」的协同答复`
+  }
+}
+
 export type BotAvatar =
   | { kind: 'mascot'; id: string }
   | { kind: 'emoji'; emoji: string }
@@ -177,6 +275,7 @@ export type BotItemLinkKind = 'delegation' | 'schedule' | 'url' | 'file'
 export interface BotItemLink {
   kind: BotItemLinkKind
   ref: string
+  targetConversationId?: string | null
   label?: string | null
   addedEventId: number
 }

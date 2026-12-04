@@ -170,11 +170,15 @@ pub fn bots_list_items(
     bot_id: String,
     include_closed: Option<bool>,
 ) -> Result<Vec<BotItem>, String> {
-    items::list_items(
+    let mut list = items::list_items(
         &service(&app).store,
         &bot_id,
         include_closed.unwrap_or(false),
-    )
+    )?;
+    for item in &mut list {
+        items::enrich_item_links_for_ui(&app, item);
+    }
+    Ok(list)
 }
 
 #[tauri::command]
@@ -183,7 +187,9 @@ pub fn bots_get_item_detail(
     bot_id: String,
     number: i64,
 ) -> Result<BotItemDetail, String> {
-    items::get_item_detail(&service(&app).store, &bot_id, number)
+    let mut detail = items::get_item_detail(&service(&app).store, &bot_id, number)?;
+    items::enrich_item_links_for_ui(&app, &mut detail.item);
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -254,7 +260,7 @@ pub async fn bots_answer_needs_you(
     note: Option<String>,
     request_id: String,
 ) -> Result<BotItem, String> {
-    let item = items::answer_needs_you(
+    let mut item = items::answer_needs_you(
         &service(&app).store,
         &bot_id,
         number,
@@ -262,6 +268,7 @@ pub async fn bots_answer_needs_you(
         note.as_deref(),
         &request_id,
     )?;
+    items::enrich_item_links_for_ui(&app, &mut item);
     emit_changed(&app);
     items::drain_owed_item_mail(&app).await;
     Ok(item)

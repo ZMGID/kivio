@@ -14,7 +14,7 @@ import { Button, IconButton } from '../components/Button'
 import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
 import { api } from '../api/tauri'
-import { isBotKickoffMessage } from '../api/botContracts'
+import { isBotKickoffMessage, parseBotSystemTurnMessage } from '../api/botContracts'
 import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
 import { messageBodySegments, messageBodyText } from './messageBody'
@@ -1746,6 +1746,10 @@ function MessageBubbleComponent({
   }
 
   const [kickoffGraceExpired, setKickoffGraceExpired] = useState(false)
+  const parsedBotSystemTurn = useMemo(
+    () => (isUser ? parseBotSystemTurnMessage(message.content) : null),
+    [isUser, message.content],
+  )
   const isKickoff = isUser && isBotKickoffMessage(message.content)
   useEffect(() => {
     if (!isKickoff || !isTrailingUserTurn || conversationStreaming) {
@@ -1797,6 +1801,55 @@ function MessageBubbleComponent({
         >
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500/85 animate-pulse" aria-hidden="true" />
           <span>{zh ? '正在准备就绪…' : 'Getting set up…'}</span>
+        </div>
+      )
+    }
+
+    if (parsedBotSystemTurn && parsedBotSystemTurn.kind !== 'kickoff') {
+      if (parsedBotSystemTurn.kind === 'item_wakeup') {
+        return (
+          <div className="my-1.5 rounded-xl border border-amber-200/80 bg-amber-50/60 px-3 py-2 text-[12px] dark:border-amber-800/50 dark:bg-amber-950/20">
+            <div className="flex items-center gap-1.5 font-medium text-amber-900 dark:text-amber-200">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+              <span>{parsedBotSystemTurn.header}</span>
+            </div>
+            {parsedBotSystemTurn.lines.length > 0 && (
+              <div className="mt-1 select-text space-y-0.5 text-[11.5px] leading-relaxed text-[var(--text)]">
+                {parsedBotSystemTurn.lines.map((line, i) => (
+                  <p key={i} className="whitespace-pre-wrap">
+                    {line}
+                  </p>
+                ))}
+              </div>
+            )}
+          </div>
+        )
+      }
+
+      const badgeLabel =
+        parsedBotSystemTurn.kind === 'peer_reply'
+          ? zh
+            ? `来自「${parsedBotSystemTurn.senderName}」的协同答复`
+            : `Reply from ${parsedBotSystemTurn.senderName}`
+          : parsedBotSystemTurn.purpose === 'handoff'
+            ? zh
+              ? `来自「${parsedBotSystemTurn.senderName}」的任务移交${parsedBotSystemTurn.subject ? ` · ${parsedBotSystemTurn.subject}` : ''}`
+              : `Handoff from ${parsedBotSystemTurn.senderName}`
+            : zh
+              ? `来自「${parsedBotSystemTurn.senderName}」的协同提问${parsedBotSystemTurn.subject ? ` · ${parsedBotSystemTurn.subject}` : ''}`
+              : `Question from ${parsedBotSystemTurn.senderName}`
+
+      return (
+        <div className="my-1.5 rounded-xl border border-sky-200/80 bg-sky-50/55 px-3 py-2 text-[12px] dark:border-sky-800/50 dark:bg-sky-950/20">
+          <div className="flex items-center gap-1.5 font-medium text-sky-900 dark:text-sky-200">
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500" aria-hidden="true" />
+            <span>{badgeLabel}</span>
+          </div>
+          {parsedBotSystemTurn.body && (
+            <p className="mt-1 select-text whitespace-pre-wrap text-[12px] leading-relaxed text-[var(--text)]">
+              {parsedBotSystemTurn.body}
+            </p>
+          )}
         </div>
       )
     }

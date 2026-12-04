@@ -653,7 +653,11 @@ pub async fn drain_owed_item_mail(app: &AppHandle) {
                     for line in lines.iter().filter_map(Value::as_str) {
                         summary_lines.push(line.to_string());
                     }
-                } else if let Some(answers) = data.get("answers").filter(|v| !v.is_null()) {
+                } else if let Some(answers) = data.get("answers").filter(|v| {
+                    !v.is_null()
+                        && v.as_object().is_none_or(|m| !m.is_empty())
+                        && v.as_array().is_none_or(|a| !a.is_empty())
+                }) {
                     is_owner_action = true;
                     summary_lines.push(format!("主人选择的答复：{}", answers));
                 }
@@ -1133,6 +1137,7 @@ fn load_links_for_item(conn: &Connection, item_uid: &str) -> Result<Vec<BotItemL
             Ok(BotItemLink {
                 kind: BotItemLinkKind::from_db(&kind_raw).unwrap_or(BotItemLinkKind::Url),
                 target_ref: r.get(1)?,
+                target_conversation_id: None,
                 label: r.get(2)?,
                 added_event_id: r.get(3)?,
             })
@@ -1167,6 +1172,7 @@ fn load_links_for_bot(
                 BotItemLink {
                     kind: BotItemLinkKind::from_db(&kind_raw).unwrap_or(BotItemLinkKind::Url),
                     target_ref: r.get(2)?,
+                    target_conversation_id: None,
                     label: r.get(3)?,
                     added_event_id: r.get(4)?,
                 },
@@ -1183,6 +1189,18 @@ fn load_links_for_bot(
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+pub fn enrich_item_links_for_ui(app: &AppHandle, item: &mut BotItem) {
+    let Some(orch_queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+    else {
+        return;
+    };
+    for link in &mut item.links {
+        if link.kind == BotItemLinkKind::Delegation {
+            link.target_conversation_id = orch_queue.delegation_thread_id(&link.target_ref);
+        }
+    }
 }
 
 #[cfg(test)]

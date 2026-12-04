@@ -1,7 +1,14 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
-import { isBotKickoffMessage, type BotItem, type BotSummary } from '../../api/botContracts'
+import {
+  isBotKickoffMessage,
+  isBotSyntheticUserMessage,
+  parseBotSystemTurnMessage,
+  summarizeBotSystemTurnPreview,
+  type BotItem,
+  type BotSummary,
+} from '../../api/botContracts'
 import { hasEstablishedRuntime, isPlainBlankConversation } from '../conversationFields'
 import type { Conversation } from '../types'
 import { BotItemsPanel } from './BotItemsPanel'
@@ -119,10 +126,40 @@ afterEach(() => {
 })
 
 describe('BotsWorkbench', () => {
-  it('detects first-run kickoff system messages cleanly', () => {
+  it('detects first-run kickoff and structured Bot wakeup/peer messages cleanly', () => {
     expect(isBotKickoffMessage('[Kivio Bot: first-run setup]\nBot 刚创建完成。')).toBe(true)
+    expect(summarizeBotSystemTurnPreview('[Kivio Bot: first-run setup]\nBot 刚创建完成。')).toBe('初始建档引导')
     expect(isBotKickoffMessage('普通用户消息')).toBe(false)
     expect(isBotKickoffMessage('')).toBe(false)
+
+    const wakeupRaw =
+      '[事项看板唤醒 · 事项 #1「确认周五周报接收范围」]\n主人已完成拍板选择：\n- 发给谁？ -> 仅核心组\n\n请根据上述最新进展继续推进事项 #1，完成后记得用 `bot_items` 更新状态。'
+    expect(isBotSyntheticUserMessage(wakeupRaw)).toBe(true)
+    expect(parseBotSystemTurnMessage(wakeupRaw)).toEqual({
+      kind: 'item_wakeup',
+      header: '事项看板唤醒 · 事项 #1「确认周五周报接收范围」',
+      lines: ['主人已完成拍板选择：', '- 发给谁？ -> 仅核心组'],
+    })
+
+    const peerReqRaw =
+      '[跨数字员工请求 · 来自「数据参谋」(id: `bot_2`) · 类型：question · 主题：核对周报时间]\n对方正在等待你的直接答复…\n\n<peer_bot_message from="数据参谋">\n周五几点汇总？\n</peer_bot_message>'
+    expect(summarizeBotSystemTurnPreview(peerReqRaw)).toBe('来自「数据参谋」的协同提问：核对周报时间')
+    expect(parseBotSystemTurnMessage(peerReqRaw)).toEqual({
+      kind: 'peer_request',
+      senderName: '数据参谋',
+      purpose: 'question',
+      subject: '核对周报时间',
+      body: '周五几点汇总？',
+    })
+
+    const peerReplyRaw =
+      '[跨数字员工问题回执 · 来自「日常全能助理」]\n对方已答复你之前的提问…\n<peer_bot_reply from="日常全能助理">\n每周五 17:00。\n</peer_bot_reply>'
+    expect(summarizeBotSystemTurnPreview(peerReplyRaw)).toBe('来自「日常全能助理」的协同答复')
+    expect(parseBotSystemTurnMessage(peerReplyRaw)).toEqual({
+      kind: 'peer_reply',
+      senderName: '日常全能助理',
+      body: '每周五 17:00。',
+    })
   })
 
   it('treats blank Bot Topic Chats as established runtime conversations so bot_id is never stripped on first send', () => {
@@ -222,7 +259,8 @@ describe('BotsWorkbench', () => {
     render(<BotItemsPanel botId="bot_1" active lang="zh" />)
 
     expect(await screen.findByText('确认周报分发范围')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /全员同步/ }))
+    // 点击推荐项必须选中该项（不会因默认预选而被反选成空对象）
+    fireEvent.click(screen.getByRole('button', { name: /仅核心组/ }))
     fireEvent.change(screen.getByPlaceholderText(/补充说明/), {
       target: { value: '附带本周数据简表' },
     })
@@ -234,7 +272,7 @@ describe('BotsWorkbench', () => {
     expect(api.botsAnswerNeedsYou).toHaveBeenCalledWith(
       'bot_1',
       3,
-      { scope: '全员同步' },
+      { scope: '仅核心组' },
       '附带本周数据简表',
       expect.stringMatching(/^ny_item_uid_1_v2_/),
     )
