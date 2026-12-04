@@ -85,4 +85,14 @@ wire_api = "chat"`
     expect(validateCodexConfigToml('model = "x"\nmodel_provider = "r"')).toBe('missing_base_url')
     expect(validateCodexConfigToml('model = "unterminated')).toMatch(/^unclosed_string/)
   })
+
+  it('validates generated text with hashes inside strings and comments after them', () => {
+    const toml = buildCodexProviderConfigToml('Team "#1"', 'https://example.com/v1#relay', 'gpt-x', 'chat', 'relay')
+      .replace('[model_providers.relay]', '[model_providers.relay] # relay settings')
+      .replace(/^name = .*$/m, '$& # display name')
+
+    expect(validateCodexConfigToml(toml)).toBeNull()
+    expect(validateCodexConfigToml(toml.replace('[model_providers.relay]', '[model providers]')))
+      .toBe('bad_table:[model providers]')
+  })
 })

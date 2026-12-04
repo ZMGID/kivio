@@ -7,6 +7,34 @@ export function escapeTomlKey(key: string): string {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ? key : tomlString(key)
 }
 
+function scanTomlLine(line: string, quote = '', depth = 0) {
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i]
+    if (quote) {
+      if (quote[0] === '"' && char === '\\') i++
+      else if (line.startsWith(quote, i)) {
+        i += quote.length - 1
+        if (quote.length === 3) {
+          while (line[i + 1] === char) i++
+        }
+        quote = ''
+      }
+    } else if (char === '"' || char === "'") {
+      const triple = char.repeat(3)
+      quote = line.startsWith(triple, i) ? triple : char
+      i += quote.length - 1
+    } else if (char === '#') {
+      return { content: line.slice(0, i), quote, depth }
+    } else if (char === '[' || char === '{') depth++
+    else if (char === ']' || char === '}') depth = Math.max(0, depth - 1)
+  }
+  return { content: line, quote, depth }
+}
+
+export function stripTomlLineComment(line: string): string {
+  return scanTomlLine(line).content
+}
+
 // Only complete statements can be table headers or preset fields. The raw
 // statement stays available for rewriting other sections without editing its values.
 function* presetTomlStatements(text: string): Generator<{ raw: string; content?: string }> {
@@ -15,31 +43,11 @@ function* presetTomlStatements(text: string): Generator<{ raw: string; content?:
   let raw: string[] = []
   let contents: string[] = []
   for (const [rawLine] of text.matchAll(/[^\n]*(?:\n|$)/g)) {
-    const line = rawLine.replace(/\r?\n$/, '')
-    let comment = line.length
-    for (let i = 0; i < line.length; i++) {
-      const char = line[i]
-      if (quote) {
-        if (quote[0] === '"' && char === '\\') i++
-        else if (line.startsWith(quote, i)) {
-          i += quote.length - 1
-          if (quote.length === 3) {
-            while (line[i + 1] === char) i++
-          }
-          quote = ''
-        }
-      } else if (char === '"' || char === "'") {
-        const triple = char.repeat(3)
-        quote = line.startsWith(triple, i) ? triple : char
-        i += quote.length - 1
-      } else if (char === '#') {
-        comment = i
-        break
-      } else if (char === '[' || char === '{') depth++
-      else if (char === ']' || char === '}') depth = Math.max(0, depth - 1)
-    }
+    const line = scanTomlLine(rawLine.replace(/\r?\n$/, ''), quote, depth)
+    quote = line.quote
+    depth = line.depth
     raw.push(rawLine)
-    contents.push(line.slice(0, comment))
+    contents.push(line.content)
     if (quote.length === 3 || (!quote && depth > 0)) continue
     yield { raw: raw.join(''), content: quote ? undefined : contents.join('\n') }
     quote = ''

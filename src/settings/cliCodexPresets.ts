@@ -1,4 +1,4 @@
-import { tomlString } from './cliPresetToml'
+import { stripTomlLineComment, tomlString } from './cliPresetToml'
 
 /**
  * Codex 第三方供应商预设。
@@ -407,7 +407,7 @@ export function validateCodexConfigToml(raw: string): string | null {
 
   // 逐行嗅探明显坏语法（未闭合引号、非 key=value / 表头 / 注释）
   for (const line of text.split(/\r?\n/)) {
-    const stripped = line.replace(/(^|[^\\])#.*$/, '$1').trim()
+    const stripped = stripTomlLineComment(line).trim()
     if (!stripped) continue
     if (stripped.startsWith('[')) {
       // [table] / [[array]]
