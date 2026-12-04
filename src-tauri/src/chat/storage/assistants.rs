@@ -262,9 +262,7 @@ fn normalize_assistant(assistant: &mut ChatAssistant) -> Result<(), String> {
 
 pub(super) fn retire_cua_mcp_server_ids(ids: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
-    ids.retain(|id| {
-        !crate::computer_control::is_cua_mcp_server_id(id.trim()) && seen.insert(id.clone())
-    });
+    ids.retain(|id| !crate::settings::is_retired_cua_server_id(id) && seen.insert(id.clone()));
 }
 
 fn normalize_assistant_source(source: &str, built_in: bool) -> String {

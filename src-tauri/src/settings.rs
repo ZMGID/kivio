@@ -1344,6 +1344,14 @@ pub struct ChatMcpServer {
     pub auth: Option<ConnectorAuth>,
 }
 
+/// IDs in persisted MCP settings and assistant assignments from the retired CUA integration.
+pub(crate) fn is_retired_cua_server_id(id: &str) -> bool {
+    matches!(
+        id.trim(),
+        "computer-control-cua-driver" | "plugin-cua-driver"
+    )
+}
+
 impl Default for ChatMcpServer {
     fn default() -> Self {
         Self {
@@ -3282,7 +3290,7 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
         {
             return false;
         }
-        let managed_cua = crate::computer_control::is_cua_mcp_server_id(server.id.trim())
+        let managed_cua = is_retired_cua_server_id(&server.id)
             || matches!(
                 server.connector_id.as_deref().map(str::trim),
                 Some("computer-control:cua" | "plugin:cua-driver")
