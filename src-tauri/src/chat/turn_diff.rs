@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,6 +30,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::AppHandle;
 use wait_timeout::ChildExt;
+
+use crate::proc::{configure_process_group, kill_child_process_tree};
 
 const TURN_DIFF_PREFIX: &str = "turndiff-";
 const GIT_TIMEOUT_SECS: u64 = 5;
@@ -1689,46 +1691,6 @@ fn is_readonly_git_invocation(args: &[String]) -> bool {
 // Git Process & Tree Snapshot Execution
 // ---------------------------------------------------------------------------
 
-fn configure_git_command(command: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
-}
-
-fn kill_git_process_tree(pid: u32, child: &mut Child) {
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 fn run_git_raw(
     workdir: &Path,
     args: &[&str],
@@ -1736,7 +1698,7 @@ fn run_git_raw(
     stdin_bytes: Option<&[u8]>,
 ) -> Option<Output> {
     let mut command = Command::new("git");
-    configure_git_command(&mut command);
+    configure_process_group(&mut command);
     command
         .args([
             "-c",
@@ -1790,11 +1752,10 @@ fn run_git_raw(
         let _ = std::io::copy(&mut stderr_pipe, &mut std::io::sink());
         buf
     });
-    let pid = child.id();
     let status = match child.wait_timeout(Duration::from_secs(GIT_TIMEOUT_SECS)) {
         Ok(Some(status)) => status,
         _ => {
-            kill_git_process_tree(pid, &mut child);
+            kill_child_process_tree(&mut child);
             let _ = stdout_reader.join();
             let _ = stderr_reader.join();
             return None;
