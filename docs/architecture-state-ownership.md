@@ -45,3 +45,20 @@
 - 请求调试已有磁盘镜像可能含用户请求内容；本批没有新增采集字段、改变默认开关或增加持久化范围，保留现有 header 脱敏与媒体裁剪。此前“完全不落盘”的注释不符合实现，已纠正；此处不声称实现了新的数据保留策略。
 - model-probe key 表仍按原实现进程级保留；本次改变所有权，不引入新的容量/回收算法。`AppState` 不再为 Chat generation/reply/input、外部发现/常驻会话、后台作业或 provider failover/capability 提供一对一行为转发。调用方改走 `chat_runtime()` / `chat_interactions()` / `external_discovery()` / `external_live_sessions()` / `external_background_tasks()` / `background_commands_handle()` / `provider_runtime()`。跨域编排仍留在组合根：`cancel_chat_generation`（runtime + 子 agent）、`forget_chat_conversation_runtime`（runtime + interactions）、MCP 管理器装配、Settings 完整保存 permit。`state.rs` 门禁测试禁止把这些领域转发加回去。
 - Windows 编译和 owner 测试不能替代 macOS 前台焦点、NSPanel、热键实机验收；该平台范围由整批交付明确记录。全量 cargo 验证由主任务在所有 R3 子任务完成后统一执行。
+
+## 组合根补充（2026-12-04）
+
+`src-tauri/src/lib.rs` 的应用装配同时登记下列服务。查看组合根可判断两个窗口是否会访问同一个实例。
+
+| 数据或资源 | 权威位置和访问入口 | 边界 |
+|---|---|---|
+| 对话文件及索引的并发写入 | `chat::repository::ConversationRepository`、`chat::storage` | 应用登记仓库后才恢复中断草稿，前端只经命令提交 |
+| Bot 配置、记忆操作及本轮上下文 | `bots::Bots` 组合 `BotStore`、`MemoryTurnRegistry`、`BotTurnContextCache` | 内置与外部代理共用 `prepare_bot_turn_prompts`；对话内容仍由 Chat 库持有 |
+| 外部队列和窗口内输入草稿 | `chat::orchestration_queue::OrchestrationQueue`、Chat composer | 前者从应用数据目录恢复，后者属于窗口编辑。队列项与草稿的所有权不同 |
+| 本机 MCP 服务、凭据和连接 | `app_mcp::KivioServer`，语音通话另由 `VoiceCodexService` 管理 | 同一应用的聊天和语音共用服务，按凭据隔离；第三方 MCP 客户端连接由 `McpRuntimeState` 管理 |
+| OAuth 进行中的连接 | `connectors::OAuthFlows` | 按窗口与请求取消，迟到清理不能移除后继请求。持久凭据由各连接器或供应商的凭据存储持有 |
+| Dock 文件监听、Git 展示、PTY | `dock::watch::WorkspaceWatchService`、`src/chat/dock/useGitSnapshot.ts`、`dock::terminal::TerminalService` | 原生服务发文件活动；同一窗口的目录快照供侧栏、标题栏和 Git 面板订阅；Git 仓库与终端进程各自持有真实状态 |
+| 用量账本、笔记目录 | `usage::UsageLedger`、`notes::NoteCatalog` | SQLite 账本与读取缓存按目录管理；笔记元数据缓存不取得文件写入权 |
+| 请求调试与原生 CLI 诊断 | `chat::request_debug::RequestDebugState`、`external_agents::diagnostics::NativeDiagnostics` | 各自处理模型 HTTP 调试和 CLI 管道观察；两者有不同的数据与启用范围 |
+| 宿主运行时资源 | `chat::runtime_injections::RuntimeInjections`、`native_tools::lsp::LspService`、`chat::media_station::MediaStation` | 分别持有投递邮箱、语言服务和媒体作业。应用共享句柄，各领域负责执行或结束相应工作 |
+| 可选扩展与 Study | `src/extensions/runtime.ts`、`src-tauri/src/extensions.rs`、`extensions/study/native` | 前端持有页面实例及 Hook，原生侧准入与租约保护正在执行的操作，阅读库持有文献、笔记及聊天关联 |
