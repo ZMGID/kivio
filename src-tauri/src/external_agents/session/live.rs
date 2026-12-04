@@ -1066,6 +1066,23 @@ impl LiveSessionRegistry {
         }))
     }
 
+    pub(crate) fn command_owner(
+        &self,
+        conversation_id: &str,
+        agent_id: &str,
+        cwd: &str,
+        revision: u64,
+    ) -> Option<uuid::Uuid> {
+        let registry = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = registry.get(conversation_id)?;
+        (session.agent_id == agent_id
+            && session.cwd == cwd
+            && !session.control.is_closed()
+            && session.launch_config.identity.as_ref()
+                .is_some_and(|identity| identity.owner().revision() == Some(revision)))
+            .then_some(session.control.instance_id)
+    }
+
     pub(crate) fn with_current<T>(
         &self,
         conversation_id: &str,
@@ -1400,6 +1417,36 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn command_catalog_owner_follows_the_registered_actor_and_its_scope() {
+        let registry = LiveSessionRegistry::default();
+        let def = crate::external_agents::registry::get_agent_def("antigravity").unwrap();
+        let launch = crate::external_agents::overrides::LaunchIdentity::capture(
+            def,
+            &std::env::current_exe().unwrap(),
+        );
+        let revision = launch.owner().revision().unwrap();
+        let (mut first, _first_rx) = make(def.id, "/workspace");
+        first.launch_config.identity = Some(launch.clone());
+        let first_id = first.control.instance_id;
+        registry.register("a".into(), first);
+        let (mut second, _second_rx) = make(def.id, "/workspace");
+        second.launch_config.identity = Some(launch.clone());
+        let second_id = second.control.instance_id;
+        registry.register("b".into(), second);
+        assert_eq!(registry.command_owner("a", def.id, "/workspace", revision), Some(first_id));
+        assert_eq!(registry.command_owner("b", def.id, "/workspace", revision), Some(second_id));
+        assert_eq!(registry.command_owner("a", "codex", "/workspace", revision), None);
+        assert_eq!(registry.command_owner("a", def.id, "/other", revision), None);
+        assert_eq!(registry.command_owner("a", def.id, "/workspace", revision + 1), None);
+        let (mut replacement, _replacement_rx) = make(def.id, "/workspace");
+        replacement.launch_config.identity = Some(launch);
+        let replacement_id = replacement.control.instance_id;
+        registry.register("a".into(), replacement);
+        assert_eq!(registry.command_owner("a", def.id, "/workspace", revision), Some(replacement_id));
+        assert_ne!(first_id, replacement_id);
     }
 
     #[test]

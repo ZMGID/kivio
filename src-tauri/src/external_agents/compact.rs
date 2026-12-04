@@ -32,11 +32,12 @@ pub async fn request_external_compaction(
     })?;
 
     if agent_id == "antigravity" {
+        let cwd = super::slash::picker_cwd(app, Some(&conversation.id), None)?;
         let (_, commands, _) = super::slash::list_external_cli_slash_commands(
-            app,
             state,
             &agent_id,
             Some(&conversation.id),
+            &cwd,
         )
         .await?;
         if !commands

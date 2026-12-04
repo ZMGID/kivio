@@ -308,7 +308,7 @@ export interface InputBarProps {
   appearance?: 'default' | 'embedded'
   /** 外部 CLI 模式：斜杠命令直通 Agent，不展示 Kivio 弹层 */
   usesExternalRuntime?: boolean
-  /** Kivio Chat：不提供 /plan / 技能斜杠（那些是 Agent 能力） */
+  /** Kivio Chat 不提供 Agent 的 /plan、/goal 和技能命令。 */
   usesChatRuntime?: boolean
   externalAgentName?: string | null
   conversationId?: string | null
@@ -457,9 +457,11 @@ export const InputBar = memo(function InputBar({
   const [activeToken, setActiveToken] = useState<ComposerToken | null>(null)
   const [commandError, setCommandError] = useState('')
   const [commandStatus, setCommandStatus] = useState('')
-  const [externalCliSlashCommands, setExternalCliSlashCommands] = useState<SlashCommandDefinition[]>([])
-  const [externalCliSlashHint, setExternalCliSlashHint] = useState<string | null>(null)
-  const [externalCliSlashLoading, setExternalCliSlashLoading] = useState(false)
+  const slashScope = usesExternalRuntime && externalAgentName
+    ? JSON.stringify([externalAgentName, conversationId ?? null, projectId ?? null]) : null
+  const [externalSlashCatalog, setExternalSlashCatalog] = useState<{
+    scope: string; commands: SlashCommandDefinition[]; hint: string | null
+  } | null>(null)
   const [slashPanelLeft, setSlashPanelLeft] = useState(0)
   const [optimizing, setOptimizing] = useState(false)
   const [optimizeMotion, setOptimizeMotion] = useState<'idle' | 'out' | 'in'>('idle')
@@ -638,72 +640,48 @@ export const InputBar = memo(function InputBar({
     }
   }, [usesChatRuntime])
 
+  const scopedCatalog = slashScope && externalSlashCatalog?.scope === slashScope ? externalSlashCatalog : null
+  const externalCliSlashLoading = !!slashScope && !scopedCatalog
   const allSlashCommands = useMemo(
     () => {
       if (usesExternalRuntime) {
-        // Keep native commands authoritative. CLIs without a native /reload can
-        // refresh Kivio-attached skills locally, without prompting the model.
-        if (externalCliSlashLoading || externalCliSlashCommands.some(command => command.slash === '/reload')) return externalCliSlashCommands
+        const slash = '/kivio:reload' as const
         const reload = LOCAL_SLASH_COMMANDS.filter(command => command.id === 'reload')
-          .map(command => ({ ...command, description: t.chatSkillReloadDescription }))
-        return [...buildSlashCommands(reload, []), ...externalCliSlashCommands]
+          .map(command => ({ ...command, slash, title: slash, description: t.chatSkillReloadDescription }))
+        return [...reload, ...(scopedCatalog?.commands ?? []).filter(command => command.slash.toLowerCase() !== slash)]
       }
       const local = usesChatRuntime
-        ? LOCAL_SLASH_COMMANDS.filter((command) => command.id !== 'plan')
+        ? LOCAL_SLASH_COMMANDS.filter(command => command.id !== 'plan' && command.id !== 'goal')
         : LOCAL_SLASH_COMMANDS
       return buildSlashCommands(local.map(command => command.id === 'reload'
         ? { ...command, description: t.chatSkillReloadDescription } : command), usesChatRuntime ? [] : enabledSkills)
     },
-    [enabledSkills, externalCliSlashCommands, externalCliSlashLoading, usesChatRuntime, usesExternalRuntime, t.chatSkillReloadDescription],
+    [enabledSkills, scopedCatalog, usesChatRuntime, usesExternalRuntime, t.chatSkillReloadDescription],
   )
 
+  const trigger = activeToken?.trigger
+  const cliPickerOpen = suggestionsOpen && trigger !== '@'
   useEffect(() => {
-    if (!usesExternalRuntime || !externalAgentName) {
-      setExternalCliSlashCommands([])
-      setExternalCliSlashHint(null)
-      setExternalCliSlashLoading(false)
-      return
-    }
-
+    if (!slashScope || !externalAgentName) return
     let cancelled = false
-    setExternalCliSlashLoading(true)
-    void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId)
+    void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId, projectId)
       .then((result) => {
         if (cancelled) return
-        setExternalCliSlashCommands(mapExternalCliSlashCommands(externalAgentName, result.commands))
-        setExternalCliSlashHint(result.message ?? null)
+        setExternalSlashCatalog({
+          scope: slashScope,
+          commands: mapExternalCliSlashCommands(externalAgentName, result.commands),
+          hint: result.message ?? null,
+        })
       })
       .catch((err) => {
         if (cancelled) return
-        setExternalCliSlashCommands([])
-        setExternalCliSlashHint(
-          typeof err === 'string' ? err : err instanceof Error ? err.message : t.chatCliCommandsLoadFailed,
-        )
+        setExternalSlashCatalog({
+          scope: slashScope, commands: [],
+          hint: typeof err === 'string' ? err : err instanceof Error ? err.message : t.chatCliCommandsLoadFailed,
+        })
       })
-      .finally(() => {
-        if (!cancelled) setExternalCliSlashLoading(false)
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [conversationId, externalAgentName, usesExternalRuntime, t])
-
-  const trigger = activeToken?.trigger
-  useEffect(() => {
-    if (!suggestionsOpen || trigger === '@' || !usesExternalRuntime || !externalAgentName) return
-    let cancelled = false
-    void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId)
-      .then((result) => {
-        if (cancelled) return
-        setExternalCliSlashCommands(mapExternalCliSlashCommands(externalAgentName, result.commands))
-        setExternalCliSlashHint(result.message ?? null)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [suggestionsOpen, trigger, conversationId, externalAgentName, usesExternalRuntime])
+    return () => { cancelled = true }
+  }, [cliPickerOpen, conversationId, externalAgentName, projectId, slashScope, t.chatCliCommandsLoadFailed])
   const { bots: allBots } = useBotsSnapshot()
   const fileQuery = suggestionsOpen && activeToken?.trigger === '@' ? activeToken.query : null
   const fileResult = useComposerFiles(fileQuery, conversationId, projectId)
@@ -727,20 +705,25 @@ export const InputBar = memo(function InputBar({
       return [...botItems, ...fileItems]
     }
     const query = activeToken?.query ?? ''
+    const normalizedQuery = query.toLowerCase()
     const reservedActions = trigger === '$'
       ? new Set(allSlashCommands.filter(command => command.kind === 'action').map(command => command.slash))
       : null
+    const exactCommand = `/${normalizedQuery}`
     return allSlashCommands.filter(command => {
       if (reservedActions && (command.kind !== 'skill' || reservedActions.has(command.slash))) return false
+      // A fuzzy match must not turn a typed native /reload into a host action.
+      if (usesExternalRuntime && command.kind === 'action') return command.slash.slice(1).startsWith(normalizedQuery)
       return commandMatches(command, query)
-    }).map(command => ({
+    }).sort((a, b) => Number(b.slash.toLowerCase() === exactCommand) - Number(a.slash.toLowerCase() === exactCommand))
+      .map(command => ({
       id: command.id,
       label: trigger === '$' ? `$${command.slash.slice(1)}` : command.slash,
       insert: command.slash,
       description: command.description,
       argumentHint: command.argumentHint,
     }))
-  }, [suggestionsOpen, trigger, allBots, botId, fileResult, activeToken?.query, allSlashCommands])
+  }, [suggestionsOpen, trigger, allBots, botId, fileResult, activeToken?.query, allSlashCommands, usesExternalRuntime])
   const completeSuggestion = useCallback((insert: string) => {
     const token = activeToken
     const editor = editorRef.current
@@ -1158,7 +1141,8 @@ export const InputBar = memo(function InputBar({
         }
         return
       }
-      if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || trigger === '/' || (trigger === '@' && !fileResult))) {
+      const keepSlashMenuOpen = trigger === '/' && (!usesExternalRuntime || !activeToken?.query)
+      if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || keepSlashMenuOpen || (trigger === '@' && !fileResult))) {
         e.preventDefault()
         if (selectedSuggestion) {
           completeSuggestion(selectedSuggestion.insert)
@@ -1764,7 +1748,7 @@ export const InputBar = memo(function InputBar({
                     : usesExternalRuntime
                     ? (externalCliSlashLoading
                       ? t.chatLoadingCliCommands
-                      : externalCliSlashHint ?? t.chatNoMatchingCliCommand)
+                      : scopedCatalog?.hint ?? t.chatNoMatchingCliCommand)
                     : t.chatNoMatchingCommand}
                 </div>
               )}

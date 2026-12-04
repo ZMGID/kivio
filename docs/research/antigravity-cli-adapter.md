@@ -63,6 +63,8 @@ T3 Code consumes command updates by working directory and checks whether the run
 advertises compaction. [Antigravity driver](https://github.com/pingdotgg/t3code/blob/dfba2c3b056816d0817fc9bfa2203689fa6b4469/apps/server/src/provider/Drivers/AntigravityDriver.ts#L843)
 and [ACP compaction check](https://github.com/pingdotgg/t3code/blob/dfba2c3b056816d0817fc9bfa2203689fa6b4469/packages/provider-acp/src/server/adapter.ts#L11114).
 
+Kivio applies the same scope distinction to every registered external CLI. The picker resolves the selected thread or draft project's working directory. Fresh probes are shared only by CLI ID, launch configuration revision, and directory; live reports are authoritative only for the currently registered actor. In external CLI conversations, `/kivio:reload` reloads Kivio skills while unqualified `/reload` is left to the selected CLI. See T3 Code's [workspace command projection](https://github.com/pingdotgg/t3code/blob/3b08d975ab58ed19ff7c61b077f69c4bd818989f/packages/client-runtime/src/providerSkills.ts#L129) and [ACP session command tracking](https://github.com/pingdotgg/t3code/blob/3b08d975ab58ed19ff7c61b077f69c4bd818989f/packages/provider-acp/src/server/adapter.ts#L7153).
+
 Orca applies a command update to the matching native session. Its picker can mark
 interactive commands for terminal use. [Session event routing](https://github.com/stablyai/orca/blob/dceb60f51d2f798555bb7889ce85a1d962607d87/src/main/acp/timeline/acp-session-event-routing.ts#L27)
 and [native command suggestions](https://github.com/stablyai/orca/blob/dceb60f51d2f798555bb7889ce85a1d962607d87/src/shared/native-chat/input/commands/native-chat-slash-commands.ts#L25).

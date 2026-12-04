@@ -372,7 +372,7 @@ mod tests {
             reasoning: None,
             sandbox: Some("sandbox".into()),
         };
-        for name in ["swarm", "teamwork", "boost", "plan", "compact"] {
+        for name in ["swarm", "teamwork", "boost", "plan", "goal", "compact"] {
             let prompt = format!("/{name} inspect");
             assert!(commands.iter().any(|c| c.name == name), "{name}");
             assert_eq!(

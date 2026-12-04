@@ -261,6 +261,10 @@ impl LaunchIdentity {
     }
 }
 impl LaunchOwner {
+    pub(crate) fn revision(&self) -> Option<u64> {
+        self.revision
+    }
+
     pub(super) fn binary_for(&self, agent: &str) -> Option<&Path> {
         (self.agent == agent).then_some(self.binary.as_path())
     }

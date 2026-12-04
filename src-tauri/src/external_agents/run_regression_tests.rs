@@ -2726,6 +2726,55 @@ fn failed_or_cancelled_external_turn_preserves_partial_answer() {
 }
 
 #[test]
+fn external_slash_input_reaches_the_cli_even_with_an_empty_catalog() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("complete", |app, directory| {
+        run_peer(async {
+            let conversation = repository(app)
+                .create(app, conversation("conv_external_slash"))
+                .await
+                .unwrap();
+            let cwd = crate::external_agents::workspace::ensure_effective_cwd(
+                app,
+                &conversation.id,
+                None,
+            )
+            .unwrap();
+            let state = app.state::<AppState>();
+            state.external_discovery().set_cached_external_slash_commands(
+                crate::external_agents::slash::workspace_command_key("grok", crate::external_agents::overrides::launch_revision("grok").unwrap(), &cwd.to_string_lossy()),
+                vec![],
+            );
+            let prompts = ["/goal", "/goal pause", "/compact", "What does /custom do?"];
+            for prompt in prompts {
+                let reply = crate::chat::commands::send::chat_send_message(
+                    app.clone(), app.state(), conversation.id.clone(), prompt.to_owned(),
+                    vec![], None, None, None, None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(reply["success"], true, "{prompt}: {reply}");
+            }
+            state.external_live_sessions().close_all().await;
+            let saved = repository(app).get(app, &conversation.id).await.unwrap();
+            assert!(saved.goal_state.is_none());
+            let wire = std::fs::read_to_string(directory.join("wire.jsonl")).unwrap();
+            let sent: Vec<_> = wire.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|frame| frame["method"] == "session/prompt")
+                .map(|frame| frame["params"]["prompt"][0]["text"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(sent.len(), prompts.len(), "{sent:?}");
+            for (actual, expected) in sent.iter().zip(prompts) {
+                assert!(actual.ends_with(expected), "{expected}: {actual}");
+            }
+        });
+    });
+}
+
+#[test]
 fn rejected_external_compact_preserves_compression_timestamp() {
     if isolated_peer_test() {
         return;
@@ -2739,15 +2788,16 @@ fn rejected_external_compact_preserves_compression_timestamp() {
                 conversation.context_state.compression_count = 2;
                 let before = conversation.context_state.clone();
                 let conversation = repository(app).create(app, conversation).await.unwrap();
-                let cwd = crate::external_agents::workspace::resolve_detection_cwd(
+                let cwd = crate::external_agents::workspace::ensure_effective_cwd(
                     app,
-                    Some(&conversation.id),
+                    &conversation.id,
+                    None,
                 )
                 .unwrap();
                 app.state::<AppState>()
                     .external_discovery()
                     .set_cached_external_slash_commands(
-                        crate::external_agents::slash::cache_key("grok", &cwd.to_string_lossy()),
+                        crate::external_agents::slash::workspace_command_key("grok", crate::external_agents::overrides::launch_revision("grok").unwrap(), &cwd.to_string_lossy()),
                         vec![crate::external_agents::types::ExternalCliSlashCommand {
                             is_skill: false,
                             name: "compact".into(),

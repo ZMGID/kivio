@@ -2691,6 +2691,11 @@ impl CodexAppServerSession {
         turn_cancelled: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<(), String> {
         self.active_turn_id = None;
+        if let Some(command) = codex_terminal_command(prompt) {
+            return Err(format!(
+                "Codex 的 /{command} 尚未接入 Kivio，请在 Codex 交互式终端中使用。"
+            ));
+        }
         if let Some(tier) = self.pending_service_tier.take() {
             self.service_tier = tier;
         }
@@ -3621,34 +3626,32 @@ async fn ensure_windows_sandbox_inner(
     }
 }
 
-/// Curated codex built-in slash commands (not exposed via any list RPC). Merged with the
-/// dynamic `skills/list` results for the slash popover.
-const CODEX_BUILTIN_COMMANDS: &[(&str, &str)] = &[
-    ("compact", "压缩对话历史"),
-    ("diff", "查看改动 diff"),
-    ("init", "生成 AGENTS.md"),
-    ("model", "切换模型"),
-    ("approvals", "审批策略"),
-    ("review", "审查改动"),
-    ("status", "会话状态"),
-    ("mcp", "MCP server 状态"),
-    ("new", "新会话"),
-    ("undo", "撤销上一步"),
+// The terminal dispatches these commands itself; turn/start cannot execute them.
+// Keep them out of the picker and don't send their text to the model by accident.
+const CODEX_TERMINAL_COMMANDS: &[&str] = &[
+    "approvals", "diff", "goal", "init", "mcp", "model", "new", "review", "status", "undo",
 ];
 
-pub(crate) fn codex_skill_command(prompt: &str) -> Option<&str> {
+fn codex_command_name(prompt: &str) -> Option<&str> {
     let prompt = prompt.trim_start();
     let range = crate::chat::slash_commands::command_ranges(prompt)
         .into_iter()
         .next()?;
-    if range.start != 0 {
-        return None;
-    }
-    let name = &prompt[1..range.end];
-    (!CODEX_BUILTIN_COMMANDS
-        .iter()
-        .any(|(builtin, _)| name.eq_ignore_ascii_case(builtin)))
-    .then_some(name)
+    (range.start == 0).then(|| &prompt[1..range.end])
+}
+
+fn is_codex_terminal_command(name: &str) -> bool {
+    CODEX_TERMINAL_COMMANDS.iter().any(|command| name.eq_ignore_ascii_case(command))
+}
+
+fn codex_terminal_command(prompt: &str) -> Option<&str> {
+    codex_command_name(prompt).filter(|name| is_codex_terminal_command(name))
+}
+
+pub(crate) fn codex_skill_command(prompt: &str) -> Option<&str> {
+    codex_command_name(prompt).filter(|name| {
+        !name.eq_ignore_ascii_case("compact") && !is_codex_terminal_command(name)
+    })
 }
 
 fn available_codex_skills(catalog: &Value) -> impl Iterator<Item = (&str, &str, &Value)> {
@@ -4197,16 +4200,13 @@ pub async fn detect_codex_commands(
     cwd: &Path,
     timeout_secs: u64,
 ) -> Option<Vec<ExternalCliSlashCommand>> {
-    let mut out: Vec<ExternalCliSlashCommand> = CODEX_BUILTIN_COMMANDS
-        .iter()
-        .map(|(name, desc)| ExternalCliSlashCommand {
-            is_skill: false,
-            slash: format!("/{name}"),
-            name: (*name).to_string(),
-            description: Some((*desc).to_string()),
-            argument_hint: None,
-        })
-        .collect();
+    let mut out = vec![ExternalCliSlashCommand {
+        is_skill: false,
+        slash: "/compact".into(),
+        name: "compact".into(),
+        description: Some("压缩对话历史".into()),
+        argument_hint: None,
+    }];
 
     // Best-effort: pull skills via the app-server. Failure leaves just the built-ins.
     if let Ok(mut child) = crate::external_agents::spawn::AgentChild::spawn(
@@ -4248,7 +4248,7 @@ pub async fn detect_codex_commands(
                 if let Ok(result) = read_until_response(&mut reader, &mut stdin, 2, overall).await {
                     let mut seen: HashSet<String> = out.iter().map(|c| c.name.clone()).collect();
                     for (name, _, skill) in available_codex_skills(&result) {
-                        if seen.insert(name.to_string()) {
+                        if !is_codex_terminal_command(name) && seen.insert(name.to_ascii_lowercase()) {
                             out.push(ExternalCliSlashCommand {
                                 is_skill: true,
                                 slash: format!("/{name}"),
@@ -5884,8 +5884,8 @@ mod tests {
         for c in cmds.iter().take(12) {
             eprintln!("  {}", c.slash);
         }
-        // At least the curated built-ins must be present.
         assert!(cmds.iter().any(|c| c.name == "compact"));
+        assert!(cmds.iter().all(|c| !is_codex_terminal_command(&c.name)));
     }
 
     #[test]
@@ -6771,6 +6771,17 @@ mod tests {
             assert!(
                 codex_skill_input("/wizard task", &json!({"data":[{"skills":skills}]})).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn codex_terminal_commands_are_not_treated_as_skills() {
+        for prompt in ["/goal finish", "/MODEL", "/diff", "/new"] {
+            assert!(codex_terminal_command(prompt).is_some(), "{prompt}");
+            assert_eq!(codex_skill_command(prompt), None, "{prompt}");
+        }
+        for prompt in ["/compact", "/wizard", "`/goal`", "/goal/file"] {
+            assert_eq!(codex_terminal_command(prompt), None, "{prompt}");
         }
     }
 

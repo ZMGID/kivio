@@ -2375,7 +2375,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
 
   const showEmptyHero = chatView === 'conversation'
     && !conversationOccupied
-    && !goalDraft && !goalActive
+    && !(activeAgentRuntime.kind === 'builtin' && goalDraft) && !goalActive
     && !activeBotId
     && !(currentConversation?.forked_from ?? currentConversation?.forkedFrom)
     && isEmptyChatPresentation(displayMessages.length, streamCoarse)

@@ -5,6 +5,7 @@ use crate::chat::attachments::{
     compose_text_attachments_for_api, compose_user_content_for_api, save_message_attachments,
     stored_image_paths_for_attachments, title_source_for_user_message, TextAttachmentInput,
 };
+use crate::chat::slash_commands::{builtin_goal_command, BuiltinGoalCommand};
 use crate::chat::storage::{conversation_attachments_dir, load_conversation};
 use crate::chat::Attachment;
 use crate::chat::{ChatMessage, Conversation, ToolCallRecord, ToolCallStatus};
@@ -1059,15 +1060,14 @@ async fn send_reserved(
         None
     };
 
-    if content.trim() == "/goal" {
-        strip_transcripts_for_frontend(&mut conversation);
-        return Ok(serde_json::json!({
-            "success": true,
-            "conversation": conversation,
-        }));
-    }
-
-    let goal_started = crate::chat::slash_commands::goal_objective(&content);
+    let goal_started = match builtin_goal_command(conversation.agent_runtime.kind, &content) {
+        Some(BuiltinGoalCommand::Start(objective)) => Some(objective),
+        Some(BuiltinGoalCommand::Empty) => {
+            strip_transcripts_for_frontend(&mut conversation);
+            return Ok(serde_json::json!({ "success": true, "conversation": conversation }));
+        }
+        None => None,
+    };
     if goal_started.is_some()
         && conversation.goal_state.as_ref().is_some_and(|goal| {
             !matches!(

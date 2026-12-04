@@ -331,13 +331,12 @@ async fn run_external_cli_reply_owned(
     {
         Vec::new()
     } else {
-        let (supported, commands, reason) =
-            slash::list_external_cli_slash_commands(app, state, &agent_id, Some(&conversation.id))
-                .await?;
-        if supported && commands.is_empty() {
-            return Err(reason.unwrap_or_else(|| "斜杠命令列表尚未加载，请刷新后重试。".into()));
-        }
-        commands
+        // Discovery only helps move a known inline command to the front. An
+        // unavailable catalog must not prevent the live CLI from resolving input.
+        slash::list_external_cli_slash_commands(state, &agent_id, Some(&conversation.id), &cwd)
+            .await
+            .map(|(_, commands, _)| commands)
+            .unwrap_or_default()
     };
     let inline_prompt = slash::inline_command_prompt(latest_user_message, &slash_catalog)?;
     let latest_user_message = inline_prompt.as_deref().unwrap_or(latest_user_message);
@@ -345,9 +344,7 @@ async fn run_external_cli_reply_owned(
 
     // Kivio-attached skills share the conversation catalog; native CLI command
     // discovery and native session history remain owned by the CLI.
-    let resources = if active_skill_id.is_some_and(|id| !id.is_empty())
-        || latest_user_message.trim() == "/reload"
-    {
+    let resources = if !is_slash && active_skill_id.is_some_and(|id| !id.is_empty()) {
         Some(
             state
                 .chat_runtime()
@@ -356,21 +353,17 @@ async fn run_external_cli_reply_owned(
                     &conversation.id,
                     &settings.chat_tools.skill_scan_paths,
                     Some(&cwd),
-                    latest_user_message.trim() == "/reload",
+                    false,
                 )
                 .await?,
         )
     } else {
         None
     };
-    let skill_detail = if is_slash {
-        None
-    } else {
-        active_skill_id
-            .and_then(|id| resources.as_ref()?.skills.find(id))
-            .map(crate::skills::read_skill_record)
-            .transpose()?
-    };
+    let skill_detail = active_skill_id
+        .and_then(|id| resources.as_ref()?.skills.find(id))
+        .map(crate::skills::read_skill_record)
+        .transpose()?;
 
     let raw_l1_body = if is_slash || !settings.chat_memory.enabled {
         String::new()
@@ -1005,13 +998,6 @@ async fn run_external_cli_reply_owned(
     let mut todo_state = conversation.agent_todo_state.clone();
     let conversation_id = conversation.id.clone();
     let started_at = Instant::now();
-    let slash_cache_key = if def.slash_strategy == super::types::SlashStrategy::Antigravity {
-        slash::antigravity_session_key(&conversation_id, &cwd.to_string_lossy())
-    } else {
-        crate::external_agents::workspace::resolve_detection_cwd(app, Some(&conversation.id))
-            .map(|dir| slash::cache_key(&agent_id, &dir.to_string_lossy()))
-            .unwrap_or_else(|_| slash::cache_key(&agent_id, &cwd.to_string_lossy()))
-    };
     let mut context_state = conversation.context_state.clone();
     let context_model = conversation
         .agent_runtime
@@ -1038,9 +1024,11 @@ async fn run_external_cli_reply_owned(
             );
         }
         if let Some(commands) = slash::slash_commands_from_event(&event) {
-            state
-                .external_discovery()
-                .set_cached_external_slash_commands(slash_cache_key.clone(), commands);
+            if let Some(actor_id) = actor_id {
+                state.external_discovery().set_cached_external_slash_commands(
+                    slash::session_command_key(actor_id), commands,
+                );
+            }
             return;
         }
         apply_unified_event(
@@ -2931,6 +2919,9 @@ fn accepts_prompt_attachments(
         StreamFormat::CodexAppServer => {
             crate::external_agents::session::codex_app_server::codex_skill_command(prompt).is_some()
         }
+        StreamFormat::DshJsonRpc => {
+            matches!(prompt.split_whitespace().next(), Some("/goal" | "/plan"))
+        }
         StreamFormat::PiRpc => {
             let prompt = prompt.trim_start();
             crate::chat::slash_commands::command_ranges(prompt)
@@ -4237,15 +4228,9 @@ fn apply_idle_external_event(
             ));
         }
         UnifiedAgentEvent::SlashCommands { commands } => {
-            let key = crate::external_agents::workspace::resolve_detection_cwd(
-                app,
-                Some(conversation_id),
-            )
-            .map(|cwd| slash::cache_key("dsh", &cwd.to_string_lossy()))
-            .unwrap_or_else(|_| slash::cache_key("dsh", conversation_id));
             app.state::<AppState>()
                 .external_discovery()
-                .set_cached_external_slash_commands(key, commands);
+                .set_cached_external_slash_commands(slash::session_command_key(actor_id), commands);
         }
         UnifiedAgentEvent::SessionTitle { title } => {
             crate::chat::commands::title::schedule_external_live_title(
@@ -9434,6 +9419,10 @@ mod tests {
             "/skill:wizard task",
             &[]
         ));
+        for command in ["/goal inspect the screenshot", "/plan inspect the screenshot"] {
+            assert!(accepts_prompt_attachments(StreamFormat::DshJsonRpc, command, &[]));
+        }
+        assert!(!accepts_prompt_attachments(StreamFormat::DshJsonRpc, "/compact", &[]));
         assert!(!accepts_prompt_attachments(
             StreamFormat::CodexAppServer,
             "/compact",

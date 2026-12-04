@@ -2233,6 +2233,7 @@ export const chatApi = {
   async listExternalCliSlashCommands(
     agentId: string,
     conversationId?: string | null,
+    projectId?: string | null,
   ): Promise<import('./externalCliSlashCommands').ExternalCliSlashCommandsResult> {
     if (!isTauriRuntime()) {
       return { supportsSlashCommands: false, commands: [], message: 'CLI slash commands unavailable in browser preview' }
@@ -2245,6 +2246,7 @@ export const chatApi = {
     }>('chat_list_external_cli_slash_commands', {
       agentId,
       conversationId: conversationId ?? null,
+      projectId: projectId ?? null,
     })
     return {
       supportsSlashCommands: result.supportsSlashCommands,
