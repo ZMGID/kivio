@@ -2957,7 +2957,7 @@ function MessageListBase({
               replyOccupiedModels={
                 lastAssistantTurn?.ids.has(msg.id) ? lastAssistantTurn.occupiedModels : undefined
               }
-              onForkMessage={streaming || streamFrozen ? undefined : onForkMessage}
+              onForkMessage={msg.optimistic ? undefined : onForkMessage}
               onRewindMessage={streaming || streamFrozen ? undefined : onRewindMessage}
               onDeleteMessage={onDeleteMessage}
               onSaveMessageToNote={onSaveMessageToNote}
@@ -2998,7 +2998,7 @@ function MessageListBase({
               replyOccupiedModels={
                 lastAssistantTurn?.ids.has(item.messages[0]?.id) ? lastAssistantTurn.occupiedModels : undefined
               }
-              onForkMessage={streaming || streamFrozen ? undefined : onForkMessage}
+              onForkMessage={onForkMessage}
               onDeleteMessage={streaming || streamFrozen ? undefined : onDeleteMessage}
               deleteLabel={messageDeleteLabel}
               onSaveMessageToNote={onSaveMessageToNote}

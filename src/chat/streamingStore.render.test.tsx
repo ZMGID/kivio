@@ -1,5 +1,5 @@
 import { StrictMode, Suspense, memo, startTransition, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MessageList } from './MessageList'
 import {
@@ -74,6 +74,31 @@ function message(id: number): ChatMessage {
 }
 
 describe('MessageList ← streamingStore 集成', () => {
+  it.each(['streaming', 'frozen'] as const)('forks saved messages while the next reply is %s', async phase => {
+    const conversationId = 'fork-during-preview'
+    const execution = createChatExecutionOwner()
+    const saved = [message(0), message(1)]
+    const onForkMessage = vi.fn(async () => {})
+    act(() => {
+      execution.begin({ conversationId, kind: 'send', startedAt: Date.now(),
+        optimistic: { content: 'Uncommitted question', attachments: [] } })
+      setSnapshot(snapWith({ messageId: 'live-answer', content: 'Uncommitted answer', streaming: phase === 'streaming' }))
+      setCoarse({ streaming: phase === 'streaming', streamFrozen: phase === 'frozen' })
+    })
+    const displayed = execution.overlayMessages(conversationId, saved)
+    const { container } = render(<MessageList conversationId={conversationId} messages={displayed} onForkMessage={onForkMessage} />)
+    await flush()
+    const row = (id: string) => within(container.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!)
+    for (const { id } of saved) {
+      const fork = row(id).getByRole('button', { name: '建分支' })
+      expect(fork).toBeEnabled()
+      fireEvent.click(fork)
+    }
+    expect(onForkMessage.mock.calls).toEqual(saved.map(({ id }) => [id]))
+    expect(row(displayed.at(-1)!.id).queryByRole('button', { name: '建分支' })).not.toBeInTheDocument()
+    expect(row('live-answer').queryByRole('button', { name: '建分支' })?.matches(':enabled') ?? false).toBe(false)
+  })
+
   it.each([false, true])('keeps rows distinct after an interrupted switch (StrictMode: %s)', async strict => {
     const user: ChatMessage = { id: 'switch-user', role: 'user', content: 'Question', timestamp: 1 }
     const answer: ChatMessage = { id: 'switch-answer', role: 'assistant', content: 'Finished answer', timestamp: 2 }

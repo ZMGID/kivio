@@ -904,64 +904,18 @@ pub(super) fn build_fork_messages_before_anchor(
 #[tauri::command]
 pub(crate) async fn chat_fork_conversation(
     app: AppHandle,
-    state: State<'_, AppState>,
     conversation_id: String,
     message_id: String,
     exclude_anchor: Option<bool>,
 ) -> Result<serde_json::Value, String> {
-    drop(state);
     tauri::async_runtime::spawn(async move {
-        fork_conversation_owned(
-            &app,
-            app.state(),
-            conversation_id,
-            message_id,
-            exclude_anchor,
-        )
-        .await
+        // Read committed history, not the live draft journal. Copying a prefix
+        // neither needs the source send reservation nor pauses its running goal.
+        let source = load_conversation(&app, &conversation_id)?;
+        fork_conversation_snapshot(&app, app.state(), source, message_id, exclude_anchor).await
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-async fn fork_conversation_owned(
-    app: &AppHandle,
-    state: State<'_, AppState>,
-    conversation_id: String,
-    message_id: String,
-    exclude_anchor: Option<bool>,
-) -> Result<serde_json::Value, String> {
-    let mut source = load_conversation(&app, &conversation_id)?;
-    if source
-        .goal_state
-        .as_ref()
-        .is_some_and(|goal| crate::chat::goal::is_running(goal.status))
-    {
-        state.cancel_chat_generation(&conversation_id);
-        source = crate::chat::repository::repository(&app)
-            .mutate(&app, &conversation_id, |conversation| {
-                if let Some(goal) = conversation
-                    .goal_state
-                    .as_mut()
-                    .filter(|goal| crate::chat::goal::is_running(goal.status))
-                {
-                    goal.version += 1;
-                    goal.status = crate::chat::types::GoalStatus::Paused;
-                    goal.status_reason = Some("Paused before creating a history branch".into());
-                    goal.active_run_id = None;
-                    goal.updated_at = chrono::Local::now().timestamp();
-                }
-                Ok(())
-            })
-            .await
-            .map_err(crate::chat::repository::repository_error)?;
-        crate::chat::goal::emit_goal_state(&app, &source);
-    }
-    let Some(_send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
-    else {
-        return Ok(serde_json::json!({ "success": false, "error": CHAT_REPLY_BUSY_ERROR }));
-    };
-    fork_conversation_snapshot(app, state, source, message_id, exclude_anchor).await
 }
 
 /// Clone the already-authorized, persisted conversation prefix. This reads assets

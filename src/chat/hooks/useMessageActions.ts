@@ -145,13 +145,12 @@ export function useMessageActions({
       if (navigation.isConversationCreationCurrent(creation)) {
         setAssistantStreamStatsByMessageId({})
         navigation.commitCreatedConversation(creation, forked)
-        setStreamError('')
       }
     } catch (err) {
       console.error('Failed to fork conversation:', err)
-      setStreamErrorForConversation(conv.id, errorMessage(err, tRef.current.chatMessageBranchFailed))
+      notifyError(errorMessage(err, tRef.current.chatMessageBranchFailed))
     }
-  }, [currentConversationRef, navigation, refreshSidebar, setAssistantStreamStatsByMessageId, setStreamErrorForConversation])
+  }, [currentConversationRef, navigation, refreshSidebar, setAssistantStreamStatsByMessageId])
 
   const saveMessageToNote = useCallback(async (messageId: string): Promise<boolean> => {
     const conv = currentConversationRef.current
