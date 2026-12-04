@@ -295,21 +295,27 @@ test('pastes over the captured selection and keeps later typing after a pending 
   })
   await page.goto('/scripts/fixtures/chat-composer.html')
   const composer = page.getByRole('textbox')
-  const paste = async name => {
-    await composer.evaluate((editor, name) => {
+  const paste = async (name, expectedSelection = '') => {
+    const selectedText = await composer.evaluate((editor, name) => {
+      const selection = editor.ownerDocument.getSelection()
+      const selectedText = editor.contains(selection?.anchorNode) && editor.contains(selection?.focusNode)
+        ? selection.toString()
+        : null
       const clipboardData = new DataTransfer()
       clipboardData.items.add(new File(['image'], name, { type: 'image/png' }))
       editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+      return selectedText
     }, name)
+    expect(selectedText, `selection before pasting ${name}`).toBe(expectedSelection)
     await expect.poll(() => page.evaluate(name => window.hasPendingImagePaste(name), name)).toBe(true)
   }
   const finish = name => page.evaluate(name => window.finishImagePaste(name), name)
 
   await composer.fill('前删后')
-  await page.keyboard.press('Home')
-  await page.keyboard.press('ArrowRight')
-  await page.keyboard.press('Shift+ArrowRight')
-  await paste('selection.png')
+  await expectTextCaret(composer, 3)
+  await page.keyboard.press('ArrowLeft')
+  await page.keyboard.press('Shift+ArrowLeft')
+  await paste('selection.png', '删')
   await finish('selection.png')
   await expect(composer).toHaveText('前selection.png 5 B后')
 
@@ -324,7 +330,7 @@ test('pastes over the captured selection and keeps later typing after a pending 
 
   await page.keyboard.press('End')
   await page.keyboard.press('Shift+ArrowLeft')
-  await paste('edited-selection.png')
+  await paste('edited-selection.png', '写')
   await page.keyboard.insertText('写的内容')
   await finish('edited-selection.png')
   await expect(composer).toHaveText('前selection.png 5 B后pending-first.png 5 Bpending-second.png 5 B续edited-selection.png 5 B写的内容')
