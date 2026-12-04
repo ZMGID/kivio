@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import type { ComposerEditorHandle } from './ComposerEditor'
-import { TextEditContextMenu } from '../settings/public/textEditing'
+import { TextEditContextMenu } from '../components/TextEditContextMenu'
 import { copyToClipboard } from '../utils/clipboard'
 import { api } from '../api/tauri'
 import { isTauriRuntime } from './utils'
