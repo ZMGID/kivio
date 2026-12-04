@@ -16,7 +16,7 @@ function fixture(files) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kivio-architecture-'))
   fixtures.push(root)
   fs.writeFileSync(path.join(root, 'tsconfig.json'), JSON.stringify({
-    compilerOptions: { moduleResolution: 'bundler', baseUrl: '.', paths: { '@/*': ['src/*'] } },
+    compilerOptions: { moduleResolution: 'bundler', resolveJsonModule: true, baseUrl: '.', paths: { '@/*': ['src/*'] } },
     include: ['src'],
   }))
   for (const [name, contents] of Object.entries(files)) {
@@ -257,14 +257,16 @@ test('an exact baseline permits only the recorded violation kind and edge', () =
   }])
 })
 
-test('detects no-substitution template literal dynamic imports and Vite query suffix imports', () => {
+test('detects no-substitution template literal dynamic imports with Vite query suffixes and import attributes', () => {
   const root = fixture({
-    'src/onboarding/a.ts': 'export const x = () => import(`../settings/private`); export const y = () => import("../settings/other?raw")',
+    'src/onboarding/a.ts': 'export const x = () => import(`../settings/private`); export const y = () => import("../settings/other?raw"); void import("../settings/prefs.json", { with: { type: "json" } })',
     'src/settings/private.ts': 'export const p = 1',
     'src/settings/other.ts': 'export const o = 2',
+    'src/settings/prefs.json': '{}',
   })
   assert.deepEqual(newViolations(root, { existingViolations: [] }), [
     { kind: 'deep_feature_import', source: 'src/onboarding/a.ts', target: 'src/settings/other.ts' },
+    { kind: 'deep_feature_import', source: 'src/onboarding/a.ts', target: 'src/settings/prefs.json' },
     { kind: 'deep_feature_import', source: 'src/onboarding/a.ts', target: 'src/settings/private.ts' },
   ])
 })

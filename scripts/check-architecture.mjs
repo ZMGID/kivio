@@ -44,7 +44,7 @@ function moduleSpecifiers(file) {
     if (
       ts.isCallExpression(node)
       && node.expression.kind === ts.SyntaxKind.ImportKeyword
-      && node.arguments.length === 1
+      && node.arguments.length >= 1
       && (ts.isStringLiteral(node.arguments[0]) || ts.isNoSubstitutionTemplateLiteral(node.arguments[0]))
     ) {
       record(node.arguments[0].text, 'dynamic', node)
