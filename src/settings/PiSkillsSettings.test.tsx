@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { open } from '@tauri-apps/plugin-dialog'
 import { externalCliSettingsApi, type PiSkillInventory } from '../api/externalCliSettings'
 import { PiSkillsSettings } from './PiSkillsSettings'
-import { resetPiSkillsOperationState } from './piSkillsOperation'
+import { resetPiSkillsOperationState } from './piInventories'
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
 vi.mock('../api/externalCliSettings', () => ({
@@ -104,6 +104,15 @@ describe('PiSkillsSettings', () => {
     vi.mocked(externalCliSettingsApi.piSkillRemove).mockResolvedValue()
     vi.mocked(externalCliSettingsApi.piSkillOpen).mockResolvedValue()
     vi.mocked(externalCliSettingsApi.piSkillsOpenDir).mockResolvedValue()
+  })
+
+  it('keeps the last skill list when a manual refresh fails', async () => {
+    render(<PiSkillsSettings lang="zh" onBack={vi.fn()} />)
+    await screen.findByText('local-review')
+    vi.mocked(externalCliSettingsApi.piSkillsInventory).mockRejectedValueOnce(new Error('inventory unavailable'))
+    fireEvent.click(screen.getByRole('button', { name: '刷新 Skill' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('inventory unavailable')
+    expect(screen.getByText('local-review')).toBeInTheDocument()
   })
 
   it('groups all Pi global Skill sources and exposes safe actions', async () => {

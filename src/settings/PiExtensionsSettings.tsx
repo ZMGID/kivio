@@ -13,36 +13,31 @@ import { Button, IconButton } from '../components/Button'
 import { Input, Toggle } from './components'
 import { i18n, type Lang } from '../components/i18n'
 import { confirmDialog } from '../components/dialogQueue'
-import {
-  refreshPiExtensionsNow,
-  refreshPiExtensionsOnVisit,
-  runPiExtensionAction,
-  usePiExtensionsOperation,
-} from './piExtensionsOperation'
+import { piExtensions } from './piInventories'
 
 export function PiExtensionsSettings({ lang, onBack }: { lang: Lang; onBack: () => void }) {
   const t = i18n[lang]
-  const [{ inventory, loading, error, query, source, busy, result }, setOperation] = usePiExtensionsOperation()
+  const { inventory, loading, error, query, source, busy, result } = piExtensions.useSnapshot()
   const pickerGeneration = useRef(0)
-  const setQuery = (value: string) => setOperation((current) => ({ ...current, query: value }))
+  const setQuery = piExtensions.setQuery
   const setSource = (value: string) => {
     pickerGeneration.current += 1
-    setOperation((current) => ({ ...current, source: value }))
+    piExtensions.setSource(value)
   }
 
   useEffect(() => {
-    void refreshPiExtensionsOnVisit()
+    void piExtensions.visit()
     return () => { pickerGeneration.current += 1 }
   }, [])
 
-  const reload = () => refreshPiExtensionsNow()
+  const reload = piExtensions.refresh
   const runAction = (key: string, action: () => Promise<{ output?: string } | void>) =>
-    runPiExtensionAction(key, action, t.externalAgentsPiExtensionsCommandDone)
+    piExtensions.run(key, action, t.externalAgentsPiExtensionsCommandDone)
 
   const install = () => {
     const value = source.trim()
     if (!value) return undefined
-    return runPiExtensionAction(
+    return piExtensions.run(
       'install',
       () => piExtensionsSettingsApi.piExtensionInstall(value),
       t.externalAgentsPiExtensionsCommandDone,

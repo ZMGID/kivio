@@ -11,27 +11,22 @@ import { Button, IconButton } from '../components/Button'
 import { Input, Toggle } from './components'
 import { i18n, type Lang } from '../components/i18n'
 import { confirmDialog } from '../components/dialogQueue'
-import {
-  refreshPiSkillsNow,
-  refreshPiSkillsOnVisit,
-  runPiSkillAction,
-  usePiSkillsOperation,
-} from './piSkillsOperation'
+import { piSkills } from './piInventories'
 
 const SOURCE_ORDER: PiSkillEntry['sourceKind'][] = ['pi', 'agents', 'package', 'configured']
 
 export function PiSkillsSettings({ lang, onBack }: { lang: Lang; onBack: () => void }) {
   const t = i18n[lang]
-  const [{ inventory, loading, error, query, busy, result }, setOperation] = usePiSkillsOperation()
-  const setQuery = (value: string) => setOperation((current) => ({ ...current, query: value }))
+  const { inventory, loading, error, query, busy, result } = piSkills.useSnapshot()
+  const setQuery = piSkills.setQuery
 
   useEffect(() => {
-    void refreshPiSkillsOnVisit()
+    void piSkills.visit()
   }, [])
 
-  const reload = () => refreshPiSkillsNow()
+  const reload = piSkills.refresh
   const runAction = (key: string, action: () => Promise<void>, success?: string) =>
-    runPiSkillAction(key, action, success)
+    piSkills.run(key, action, success)
 
   const pickScanPath = async () => {
     const picked = await open({
