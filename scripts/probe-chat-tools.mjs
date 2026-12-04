@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { publishRequest } from './probe-request.mjs'
 
 const identifier = 'com.zmair.kivio.test'
 const owner = { kind: 'kivio-stack-fixture', identifier, version: 1 }
@@ -60,16 +61,6 @@ function claimFixture(directory) {
     fs.writeFileSync(marker, JSON.stringify(owner), { flag: 'wx' })
   }
   return marker
-}
-
-function publishRequest(directory, request) {
-  const temporary = path.join(directory, `${request.id}.tmp`)
-  fs.writeFileSync(temporary, JSON.stringify(request), { flag: 'wx' })
-  try {
-    fs.linkSync(temporary, path.join(directory, 'request.json'))
-  } finally {
-    fs.unlinkSync(temporary)
-  }
 }
 
 function jsonResponse(response, status, value, headers = {}) {

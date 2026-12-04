@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { publishRequest } from './probe-request.mjs'
 
 const options = {}
 for (let index = 2; index < process.argv.length; index++) {
@@ -24,17 +25,6 @@ function readJson(file) {
   catch (error) {
     if (error.code === 'ENOENT') return null
     throw error
-  }
-}
-
-function publishRequest(directory, request) {
-  const temporary = path.join(directory, `${request.id}.tmp`)
-  fs.writeFileSync(temporary, JSON.stringify(request), { flag: 'wx' })
-  try {
-    // A hard link publishes a complete file and refuses to replace a pending request.
-    fs.linkSync(temporary, path.join(directory, 'request.json'))
-  } finally {
-    fs.unlinkSync(temporary)
   }
 }
 
