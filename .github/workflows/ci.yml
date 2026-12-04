@@ -79,6 +79,8 @@ jobs:
       - run: npm run build:swift
       - run: npm run lint
       - run: npm run architecture:check
+      - name: Check native module boundaries
+        run: cargo test --locked --manifest-path scripts/native-module-graph/Cargo.toml
       - run: npm run typecheck
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
