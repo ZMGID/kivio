@@ -1976,6 +1976,15 @@ export const api = {
     const id = await invoke<string>('create_html_preview', { html })
     return { id, url: convertFileSrc(id, 'kivio-preview') }
   },
+  loadMcpAppResource: async (serverId: string, resourceUri: string) => {
+    const result = await invoke<{ previewId: string; mimeType: string; prefersBorder: boolean }>('mcp_app_load_resource', { serverId, resourceUri })
+    return {
+      ...result,
+      url: convertFileSrc(result.previewId, 'kivio-preview'),
+    }
+  },
+  callMcpAppTool: (serverId: string, toolName: string, args?: Record<string, unknown>) =>
+    invoke<unknown>('mcp_app_call_tool', { serverId, toolName, arguments: args ?? {} }),
   htmlRenderUrl: (conversationId: string, attachmentId: string): string | null => {
     if (!/^conv_[a-zA-Z0-9_-]+$/.test(conversationId) || !/^htmlrender-[0-9a-f-]{36}$/.test(attachmentId)) return null
     return convertFileSrc(`render/${conversationId}/${attachmentId}`, 'kivio-preview')

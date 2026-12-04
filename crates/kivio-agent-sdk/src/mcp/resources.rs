@@ -37,12 +37,16 @@ pub enum McpResourceContents {
         uri: String,
         mime_type: Option<String>,
         text: String,
+        #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Value>,
     },
     #[serde(rename_all = "camelCase")]
     Blob {
         uri: String,
         mime_type: Option<String>,
         blob: String,
+        #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Value>,
     },
 }
 

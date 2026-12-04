@@ -25,10 +25,12 @@ import { ChatAttachments } from './ChatAttachments'
 import { ChatDotGridBackground } from './ChatDotGridBackground'
 import { ChatMarkdown, type ChatMarkdownOutlineSource, type MarkdownOutlineSourceUpdate } from './ChatMarkdown'
 import { HtmlFrame } from './HtmlFrame'
+import { McpAppFrame } from './McpAppFrame'
+import { MessagePromptSenderContext } from './messagePromptSender'
 import { GeneratedFileArtifacts } from './GeneratedFileArtifacts'
 import { MarkdownStreamingContext } from './markdownStreaming'
 import { LiveRevealContext } from './streamReveal'
-import { artifactId, artifactPresentationFromToolCall, htmlRenderReferenceFromToolCall, isPresentationToolCall, isVisiblePresentation, kivioMessageReceiptId, messageFromKivioTool } from './artifactPresentation'
+import { artifactId, artifactPresentationFromToolCall, htmlRenderReferenceFromToolCall, isPresentationToolCall, isVisiblePresentation, kivioMessageReceiptId, mcpAppReferenceFromToolCall, messageFromKivioTool } from './artifactPresentation'
 import { referencedArtifactIds } from './artifactReferences'
 import { hasAgentPlanText } from './agentPlan'
 import { artifactDataUrl, isImageArtifact } from './artifacts'
@@ -141,6 +143,8 @@ interface MessageBubbleProps {
   /** 仅已落库助手消息注册标题来源；live 行必须保持目录静默到 twin 提交。 */
   outlineEligible?: boolean
   onOutlineSourceChange?: (update: MarkdownOutlineSourceUpdate) => void
+  /** 沙箱 HTML 页面或 MCP App 通过 sendPrompt / ui/message 发回当前对话时的唯一入口。 */
+  onSendPrompt?: (prompt: string) => void
 }
 
 function markdownImageSources(content: string): Set<string> {
@@ -364,6 +368,7 @@ function ToolPresentationBlock({
   excludedArtifactIds?: ReadonlySet<string>
 }) {
   const t = useT()
+  const onSendPrompt = useContext(MessagePromptSenderContext)
   const structured = toolCall.structured_content ?? toolCall.structuredContent
   if (structured && typeof structured === 'object' && 'type' in structured && structured.type === 'html_render') {
     const reference = htmlRenderReferenceFromToolCall(toolCall)
@@ -371,9 +376,26 @@ function ToolPresentationBlock({
     const src = api.htmlRenderUrl(conversationId, reference.attachmentId)
     if (!src) return null
     return <HtmlFrame src={src} title={reference.title} initialHeight={reference.height}
+      onSendPrompt={onSendPrompt}
       onOpenInBrowser={(themeCss) => void api.openHtmlRender(conversationId, reference.attachmentId, themeCss)
         .catch((error) => notifyError(`${t.chatMsgOpenPageFailed}${String(error)}`))}
       fallback={<div className="my-3 text-[13px] text-[var(--text-muted)]" role="status">{t.chatMsgPageUnavailable}</div>} />
+  }
+  const mcpApp = mcpAppReferenceFromToolCall(toolCall)
+  if (mcpApp) {
+    return (
+      <McpAppFrame
+        reference={mcpApp}
+        toolCallId={toolCall.toolCallId ?? toolCall.call_id ?? toolCall.callId ?? toolCall.id}
+        toolArguments={toolCall.arguments ?? toolCall.args ?? toolCall.input}
+        onSendPrompt={onSendPrompt}
+        fallback={(
+          <ToolCallErrorBoundary>
+            <ToolCallBlock toolCall={toolCall} conversationId={conversationId} />
+          </ToolCallErrorBoundary>
+        )}
+      />
+    )
   }
   const presentation = artifactPresentationFromToolCall(toolCall)
   if (!presentation) {
@@ -620,6 +642,7 @@ function TimelineTextSegment({
   conversationId?: string | null
   outlineSource?: ChatMarkdownOutlineSource
 }) {
+  const onSendPrompt = useContext(MessagePromptSenderContext)
   const text = segmentText(segment).trim()
   if (!text) return null
   return (
@@ -631,6 +654,7 @@ function TimelineTextSegment({
         citations={citations}
         onImageClick={handleChatImageClick}
         outlineSource={outlineSource}
+        onSendPrompt={onSendPrompt}
       />
     </div>
   )
@@ -1445,6 +1469,7 @@ function MessageBubbleComponent({
   onExecuteAgentPlan,
   outlineEligible = false,
   onOutlineSourceChange,
+  onSendPrompt,
 }: MessageBubbleProps) {
   const t = useT()
   const connectingTitle = messageStreaming && cliConnectingAgent
@@ -1455,6 +1480,8 @@ function MessageBubbleComponent({
   const { children: delegations } = useContext(DelegationProjectionContext)
   const openDelegatedConversation = useContext(OpenDelegatedConversation)
   const externalAgentId = useContext(ExternalSubagentRuntimeContext)
+  const inheritedSendPrompt = useContext(MessagePromptSenderContext)
+  const effectiveSendPrompt = readOnly ? undefined : (onSendPrompt ?? inheritedSendPrompt)
   const showAnswer = !turnWork?.foldAnswer || turnWork.open
   const streamOutcome = message.stream_outcome ?? message.streamOutcome
   const cancelled = streamOutcome === 'cancelled'
@@ -1808,6 +1835,7 @@ function MessageBubbleComponent({
     && !message.reasoning && !hasGeneratedImages && !hasGeneratedFiles && !isAgentPlanMessage && !turnChanges) return null
 
   return (
+    <MessagePromptSenderContext.Provider value={effectiveSendPrompt}>
     <MarkdownStreamingContext.Provider value={markdownStreaming}>
     <LiveRevealContext.Provider value={messageStreaming}>
     <WorkDisclosureScope.Provider value={conversationId ? JSON.stringify([conversationId, message.id]) : null}>
@@ -1927,6 +1955,7 @@ function MessageBubbleComponent({
                   conversationId={conversationId}
                   onImageClick={handleChatImageClick}
                   outlineSource={outlineSource}
+                  onSendPrompt={effectiveSendPrompt}
                 />
               )}
               {hasGeneratedImages && (
@@ -2009,6 +2038,7 @@ function MessageBubbleComponent({
     </WorkDisclosureScope.Provider>
     </LiveRevealContext.Provider>
     </MarkdownStreamingContext.Provider>
+    </MessagePromptSenderContext.Provider>
   )
 }
 

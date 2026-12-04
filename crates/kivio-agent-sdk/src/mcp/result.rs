@@ -243,5 +243,61 @@ mod tests {
         assert_eq!(ours.name, "echo");
         assert_eq!(ours.description, "Echo text back");
         assert_eq!(ours.input_schema["properties"]["text"]["type"], "string");
+        assert_eq!(ours.meta, None);
+    }
+
+    #[test]
+    fn mcp_tool_and_resource_contents_preserve_sep1865_meta_and_client_capabilities() {
+        use rmcp::ClientHandler as _;
+        let tool: super::super::McpTool = serde_json::from_value(serde_json::json!({
+            "name": "forecast",
+            "description": "Weather widget",
+            "inputSchema": { "type": "object" },
+            "_meta": {
+                "ui": {
+                    "resourceUri": "ui://weather/dashboard",
+                    "visibility": ["model", "app"]
+                }
+            }
+        }))
+        .expect("deserialize McpTool with _meta");
+        assert_eq!(
+            tool.meta.as_ref().unwrap()["ui"]["resourceUri"],
+            "ui://weather/dashboard"
+        );
+
+        let contents: super::super::McpResourceContents =
+            serde_json::from_value(serde_json::json!({
+                "uri": "ui://weather/dashboard",
+                "mimeType": "text/html;profile=mcp-app",
+                "text": "<h1>Weather</h1>",
+                "_meta": {
+                    "ui": {
+                        "prefersBorder": true,
+                        "csp": { "connectDomains": ["https://api.weather.example"] }
+                    }
+                }
+            }))
+            .expect("deserialize McpResourceContents with _meta");
+        match contents {
+            super::super::McpResourceContents::Text { meta, .. } => {
+                assert_eq!(meta.unwrap()["ui"]["prefersBorder"], true);
+            }
+            _ => panic!("expected Text resource contents"),
+        }
+
+        let handler = super::super::conn::KivioClientHandler::default();
+        let info = handler.get_info();
+        let extensions = info
+            .capabilities
+            .extensions
+            .expect("client must advertise MCP extensions");
+        let ui = extensions
+            .get("io.modelcontextprotocol/ui")
+            .expect("client must advertise io.modelcontextprotocol/ui");
+        assert_eq!(
+            ui.get("mimeTypes"),
+            Some(&serde_json::json!(["text/html;profile=mcp-app"]))
+        );
     }
 }
