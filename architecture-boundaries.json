@@ -15,6 +15,7 @@
       "name": "chat",
       "role": "feature",
       "purpose": "Chat conversations, execution, and presentation",
+      "checkStaticTypeCycles": true,
       "paths": [
         "src/chat/**"
       ],

@@ -272,19 +272,46 @@ test('detects no-substitution template literal dynamic imports with Vite query s
   ])
 })
 
-test('detects eager cycles inside one owner while allowing type-only and lazy return edges', () => {
+test('detects eager cycles inside one owner while preserving the default type and lazy import policy', () => {
   const root = fixture({
     'src/chat/a.ts': "import b, { type Shape } from './b'; export default b",
     'src/chat/b.ts': "export { default } from './a'; export type Shape = string",
     'src/chat/loader.ts': "export const load = () => import('./page')",
     'src/chat/page.ts': "import './loader'",
-    'src/chat/view.ts': "import { type Props } from './controller'",
-    'src/chat/controller.ts': "import './view'; export type Props = string",
+    'src/settings/view.ts': "import { type Props } from './controller'",
+    'src/settings/controller.ts': "import './view'; export type Props = string",
   })
   assert.deepEqual(newViolations(root), [{
     kind: 'eager_import_cycle',
     files: ['src/chat/a.ts', 'src/chat/b.ts'],
   }])
+})
+
+test('detects the Chat ownership cycle through its type-only return edge', () => {
+  const root = fixture({
+    'src/chat/AgentHub.tsx': "import './delegation'",
+    'src/chat/SharedSubagentGroup.tsx': "import './AgentHub'; export type SharedSubagentMember = string",
+    'src/chat/delegation.ts': "import type { SharedSubagentMember } from './SharedSubagentGroup'; export type Member = SharedSubagentMember",
+    'src/chat/loader.ts': "export const load = () => import('./page')",
+    'src/chat/page.ts': "import './loader'",
+    'src/api/tauri.ts': "import type { Bot } from './botContracts'; export const isTauri = true; export type Payload = Bot",
+    'src/api/botContracts.ts': "import type { AgentRuntimeConfig } from './externalCliSettings'; export type Bot = AgentRuntimeConfig",
+    'src/api/externalCliSettings.ts': "import { isTauri } from './tauri'; export type AgentRuntimeConfig = { kind: string }; export const active = isTauri",
+  })
+  const violations = newViolations(root)
+  assert.equal(violations.length, 1)
+  assert.deepEqual(violations[0], {
+    kind: 'static_type_import_cycle',
+    files: ['src/chat/AgentHub.tsx', 'src/chat/SharedSubagentGroup.tsx', 'src/chat/delegation.ts'],
+    witness: [{
+      source: 'src/chat/delegation.ts', target: 'src/chat/SharedSubagentGroup.tsx',
+      type: 'type-only', line: 1, specifier: './SharedSubagentGroup',
+    }],
+  })
+  assert.equal(formatViolation(violations[0]), [
+    '[static_type_import_cycle] cycle includes type-only dependencies: src/chat/AgentHub.tsx, src/chat/SharedSubagentGroup.tsx, src/chat/delegation.ts',
+    '    [type-only] src/chat/delegation.ts:1 -> src/chat/SharedSubagentGroup.tsx (./SharedSubagentGroup)',
+  ].join('\n'))
 })
 
 test('reports native scrollbar declarations in production stylesheets only', () => {

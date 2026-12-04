@@ -85,6 +85,7 @@ function moduleInfo(rel, config = DEFAULT_CONFIG) {
     name: module.name,
     role: module.role,
     public: rel.startsWith(`src/${module.name}/public/`),
+    checkStaticTypeCycles: module.checkStaticTypeCycles,
   }
 }
 
@@ -263,7 +264,9 @@ function moduleCycles(owners, edges) {
 }
 
 function violationKey(violation) {
-  if (violation.kind === 'eager_import_cycle') return `eager_import_cycle:${violation.files.join(',')}`
+  if (violation.kind === 'eager_import_cycle' || violation.kind === 'static_type_import_cycle') {
+    return `${violation.kind}:${violation.files.join(',')}`
+  }
   if (violation.kind === 'module_cycle') return `module_cycle:${violation.modules.join(',')}`
   if (violation.kind === 'scrollbar_property') {
     return `scrollbar_property:${violation.source}:${violation.line}:${violation.column}:${violation.property}`
@@ -288,13 +291,24 @@ export function newViolations(root, config) {
     return kind ? [{ kind, ...edge }] : []
   })
   // Cross-module cycles already have a module-level diagnostic and import witness.
-  const internalImports = detailedEdges.filter(edge =>
-    (edge.type === 'runtime' || edge.type === 're-export')
-    && owners.get(edge.source) && owners.get(edge.source).name === owners.get(edge.target)?.name)
-  const eagerCycles = fileCycleComponents(internalImports)
+  const internalImports = detailedEdges.filter(edge => {
+    const owner = owners.get(edge.source)
+    return edge.type !== 'dynamic' && owner && owner.name === owners.get(edge.target)?.name
+  })
+  const eagerCycles = fileCycleComponents(internalImports.filter(edge => edge.type !== 'type-only'))
     .map(files => ({ kind: 'eager_import_cycle', files }))
+  const eagerFiles = new Set(eagerCycles.map(({ files }) => files.join(',')))
+  const checkedTypeImports = internalImports.filter(edge => owners.get(edge.source).checkStaticTypeCycles)
+  const staticTypeCycles = fileCycleComponents(checkedTypeImports)
+    .filter(files => !eagerFiles.has(files.join(',')))
+    .map(files => {
+      const members = new Set(files)
+      const witness = checkedTypeImports.filter(({ source, target, type }) =>
+        type === 'type-only' && members.has(source) && members.has(target))
+      return { kind: 'static_type_import_cycle', files, witness }
+    })
   return [
-    ...unknown, ...direct, ...eagerCycles,
+    ...unknown, ...direct, ...eagerCycles, ...staticTypeCycles,
     ...crossFeatureCycles(owners, edges), ...moduleCycles(owners, detailedEdges),
     ...scrollbarViolations(root, stylesheets),
   ]
@@ -304,6 +318,13 @@ export function newViolations(root, config) {
 
 export function formatViolation(violation) {
   if (violation.kind === 'eager_import_cycle') return `[eager_import_cycle] mutually dependent files: ${violation.files.join(', ')}`
+  if (violation.kind === 'static_type_import_cycle') {
+    return [
+      `[static_type_import_cycle] cycle includes type-only dependencies: ${violation.files.join(', ')}`,
+      ...violation.witness.map(edge =>
+        `    [${edge.type}] ${edge.source}:${edge.line} -> ${edge.target} (${edge.specifier})`),
+    ].join('\n')
+  }
   if (violation.kind === 'scrollbar_property') {
     return `[scrollbar_property] ${violation.source}:${violation.line}:${violation.column} declares ${violation.property}. Use the shared custom-scrollbar styles.`
   }
