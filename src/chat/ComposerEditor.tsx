@@ -8,6 +8,7 @@ import { deleteSelection, selectAll } from '@milkdown/prose/commands'
 import { composerCaret } from './composerCaret'
 import { findComposerCommands, type SlashCommandDefinition } from './slashCommands'
 import { formatBytes } from '../utils/formatBytes'
+import { isMac } from '../utils/windowPlatform'
 import type { ComposerAttachment } from './composerDraft'
 import type { PendingAttachment } from './types'
 
@@ -329,6 +330,29 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
       const start = TextSelection.create(view.state.doc, 0)
       if (!start.eq(view.state.selection)) view.dispatch(view.state.tr.setSelection(start))
     }
+
+    function moveToLineBoundary(event: KeyboardEvent): boolean {
+      if (event.altKey || event.ctrlKey || event.shiftKey) return false
+      let direction: 'backward' | 'forward' | 'left' | 'right'
+      if (isMac && event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+        direction = event.key === 'ArrowLeft' ? 'left' : 'right'
+      } else if (!event.metaKey && (event.key === 'Home' || event.key === 'End')
+        && !(isMac && /Apple Computer/.test(navigator.vendor))) {
+        direction = event.key === 'Home' ? 'backward' : 'forward'
+      } else {
+        return false
+      }
+      const selection = view.dom.ownerDocument.getSelection()
+      if (!selection?.modify || !view.dom.contains(selection.focusNode) || !view.dom.contains(selection.anchorNode)) return false
+      // Let the browser find the visual line boundary, then commit the position
+      // before focus synchronization can restore the previous editor selection.
+      selection.modify('move', direction, 'lineboundary')
+      if (!selection.focusNode || !view.dom.contains(selection.focusNode)) return false
+      const caret = view.posAtDOM(selection.focusNode, selection.focusOffset)
+      const next = TextSelection.create(view.state.doc, caret)
+      if (!next.eq(view.state.selection)) view.dispatch(view.state.tr.setSelection(next).scrollIntoView())
+      return true
+    }
     const normalize = new Plugin({
       appendTransaction(transactions, _old, state) {
         if (viewRef.current?.composing || !transactions.some(tr => tr.docChanged || tr.getMeta('normalize'))) return null
@@ -378,7 +402,10 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
       },
       handleKeyDown(_view, event) {
         current.current.onKeyDown(event)
-        return event.defaultPrevented
+        if (event.defaultPrevented) return true
+        if (!lineBoundaryKey || !moveToLineBoundary(event)) return false
+        lineBoundaryKey = null
+        return true
       },
       handleDoubleClickOn(view, _pos, node, nodePos) {
         if (node.type !== schema.nodes.attachment) return false

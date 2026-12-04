@@ -80,23 +80,39 @@ function expectTextCaret(editor, offset) {
   })).toBe(offset)
 }
 
-test('keeps the native line-start key at the start of a restored draft after autofocus', async ({ browserName, page }) => {
-  const home = browserName === 'webkit' && process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home'
-  let finishHome
-  const pressedHome = new Promise(resolve => { finishHome = resolve })
-  await page.exposeFunction('pressHomeOnComposerFocus', () => finishHome(page.keyboard.press(home)))
+test('keeps the line-start caret when focus settles before the key selection event', async ({ browserName, page }) => {
+  const macWebKit = browserName === 'webkit' && process.platform === 'darwin'
+  const home = macWebKit ? 'ArrowLeft' : 'Home'
+  const initialTime = new Date(2026, 0, 1)
+  await page.clock.install({ time: initialTime })
+  await page.clock.pauseAt(new Date(initialTime.getTime() + 1000))
   await page.addInitScript(() => {
-    document.addEventListener('focus', function onFocus(event) {
-      if (!(event.target instanceof HTMLElement) || !event.target.matches('.chat-composer-editor')) return
-      document.removeEventListener('focus', onFocus, true)
-      window.pressHomeOnComposerFocus()
+    window.addEventListener('selectionchange', event => {
+      if (window.holdComposerSelectionEvents) event.stopImmediatePropagation()
     }, true)
   })
   const draft = 'Restored draft'
   await page.goto(`/scripts/fixtures/chat-composer.html?draft=${encodeURIComponent(draft)}`)
   const composer = page.getByRole('textbox')
+  await expect(composer).toBeAttached()
+  await page.keyboard.press('Home')
+  await expect(composer).not.toBeFocused()
+
+  await page.clock.runFor(16)
   await expect(composer).toBeFocused()
-  await pressedHome
+  await expectTextCaret(composer, draft.length)
+
+  // Drive the real browser key while postponing delivery of its selection event.
+  // Finish the work queued on focus before releasing the key and the notification.
+  await page.evaluate(() => { window.holdComposerSelectionEvents = true })
+  if (macWebKit) await page.keyboard.down('Meta')
+  await page.keyboard.down(home)
+  await expectTextCaret(composer, 0)
+  await page.clock.runFor(100)
+  await page.evaluate(() => { window.holdComposerSelectionEvents = false })
+  await page.keyboard.up(home)
+  if (macWebKit) await page.keyboard.up('Meta')
+
   await expectTextCaret(composer, 0)
   await page.keyboard.insertText('!')
   await expect(composer).toHaveText(`!${draft}`)
@@ -109,9 +125,18 @@ test('uses native line-start and line-end keys on the current composer line', as
   const firstLine = 'First line'
   const secondLine = 'Second line'
   const draft = `${firstLine}\n${secondLine}`
+  await page.addInitScript(() => {
+    document.addEventListener('selectionchange', () => {
+      const editor = document.activeElement
+      if (editor?.matches('.chat-composer-editor') && editor.contains(getSelection()?.focusNode ?? null)) {
+        window.observedComposerSelection = true
+      }
+    })
+  })
   await page.goto(`/scripts/fixtures/chat-composer.html?draft=${encodeURIComponent(draft)}`)
   const composer = page.getByRole('textbox')
   await expectTextCaret(composer, draft.length)
+  await page.waitForFunction(() => window.observedComposerSelection)
   await page.keyboard.press(home)
   await expectTextCaret(composer, firstLine.length + 1)
   await page.keyboard.press(end)
