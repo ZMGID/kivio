@@ -5,8 +5,8 @@ use std::{
 };
 
 use super::user_home_dir;
-use crate::mcp::types::ChatToolArtifact;
 use base64::{engine::general_purpose, Engine as _};
+use kivio_agent_sdk::model::ModelArtifact as ChatToolArtifact;
 
 /// Legacy per-conversation output root from versions before ordinary chats used
 /// a unified workbench. Nothing writes here anymore; existing data is migrated
