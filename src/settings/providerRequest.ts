@@ -1,24 +1,9 @@
 // 供应商「请求配置」的纯逻辑：请求头校验 / 常用头联想 / 从 JSON 或 cURL 导入。
-// 与 Rust 侧 `provider_request.rs` 的校验规则保持一致（后端会再拦一遍——设置文件可被手改）。
+import { CLI_IDENTITY_BUILTIN_VERSIONS, PROVIDER_RESERVED_HEADER_KEYS } from '../generated/providerRequest'
 
 export type ProviderCustomHeader = { key: string; value: string }
 
-/** 由 Kivio 自己管理、不允许用户覆盖的头。 */
-// 必须与 Rust 侧 `provider_request.rs::RESERVED_HEADER_KEYS` **逐条一致**。少一条的后果是
-// 用户在面板里能填能存，保存后 sanitize_settings 把它静默删掉、列表里当场消失。
-const RESERVED_HEADER_KEYS = new Set([
-  'authorization',
-  'x-api-key',
-  'x-goog-api-key',
-  'host',
-  'content-length',
-  'content-encoding',
-  // 适配器已经发了 `Content-Type: application/json` 和 `Accept-Encoding: identity`，
-  // reqwest 的 .header() 是 append 不是覆盖——多一条 gzip 会让 SSE 变二进制垃圾。
-  'content-type',
-  'accept-encoding',
-  'anthropic-version',
-])
+const reservedHeaderKeys = new Set<string>(PROVIDER_RESERVED_HEADER_KEYS)
 
 // RFC 7230 token 字符集。
 const HEADER_KEY_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
@@ -27,7 +12,7 @@ const HEADER_VALUE_PATTERN = /^[\t\x20-\x7e]*$/
 
 export const isValidHeaderKey = (key: string) => HEADER_KEY_PATTERN.test(key)
 export const isValidHeaderValue = (value: string) => HEADER_VALUE_PATTERN.test(value)
-export const isReservedHeaderKey = (key: string) => RESERVED_HEADER_KEYS.has(key.toLowerCase())
+export const isReservedHeaderKey = (key: string) => reservedHeaderKeys.has(key.toLowerCase())
 
 export type HeaderIssue = 'invalid-key' | 'reserved' | 'invalid-value'
 
@@ -263,12 +248,6 @@ export function mergeImportedHeaders(
     headers[index] = header
   }
   return { headers, added, overwritten }
-}
-
-export const CLI_IDENTITY_BUILTIN_VERSIONS: Record<string, string> = {
-  claude_code: '2.1.287',
-  codex: '0.160.0',
-  grok: '0.2.110',
 }
 
 /**

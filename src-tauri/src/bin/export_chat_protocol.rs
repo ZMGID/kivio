@@ -28,6 +28,9 @@ use kivio::chat::sub_agent::{
     },
 };
 use kivio::external_agents::types::{CapabilitySupport, ProviderCapabilities};
+use kivio::provider_request::{
+    CLAUDE_CODE_BUILTIN_VERSION, CODEX_BUILTIN_VERSION, GROK_BUILTIN_VERSION, RESERVED_HEADER_KEYS,
+};
 use kivio::settings::KnowledgeBaseConfig;
 use schemars::schema_for;
 use serde_json::Value;
@@ -365,10 +368,34 @@ fn main() {
             ),
         ],
     );
+    let provider_request = typescript_module(
+        "",
+        &[
+            format!(
+                "const PROVIDER_RESERVED_HEADER_KEYS = {} as const",
+                serde_json::to_string_pretty(RESERVED_HEADER_KEYS)
+                    .expect("serialize reserved provider headers")
+            ),
+            format!(
+                "const CLI_IDENTITY_BUILTIN_VERSIONS: Readonly<Record<string, string>> = {}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "claude_code": CLAUDE_CODE_BUILTIN_VERSION,
+                    "codex": CODEX_BUILTIN_VERSION,
+                    "grok": GROK_BUILTIN_VERSION,
+                }))
+                .expect("serialize built-in CLI identity versions")
+            ),
+        ],
+    );
     let results = [
         write_or_check(&directory.join("bots.ts"), &bots_typescript(&config), check),
         write_or_check(&directory.join("webdav.ts"), &webdav, check),
         write_or_check(&directory.join("knowledgeBase.ts"), &knowledge_base, check),
+        write_or_check(
+            &directory.join("providerRequest.ts"),
+            &provider_request,
+            check,
+        ),
         write_or_check(&directory.join("mediaStation.ts"), &media, check),
         write_or_check(&directory.join("chatProtocol.ts"), &typescript(), check),
         write_or_check(

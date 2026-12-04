@@ -2,8 +2,8 @@ import { useRef, useState } from 'react'
 import { Plus, Trash2, ClipboardPaste, Info } from 'lucide-react'
 import { Toggle, Select, Input, TextArea, SettingRow, FieldBlock } from './components'
 import { Button, IconButton } from '../components/Button'
+import { CLI_IDENTITY_BUILTIN_VERSIONS } from '../generated/providerRequest'
 import {
-  CLI_IDENTITY_BUILTIN_VERSIONS,
   effectiveUserAgent,
   HeaderImportError,
   headerIssue,

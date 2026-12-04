@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { PROVIDER_RESERVED_HEADER_KEYS } from '../generated/providerRequest'
 import {
   effectiveUserAgent,
   HeaderImportError,
@@ -13,22 +14,24 @@ describe('headerIssue', () => {
     expect(headerIssue({ key: 'X-Title', value: 'kivio' }, true)).toBeNull()
   })
 
-  it('rejects every reserved key, case-insensitively', () => {
-    // 必须与 Rust 侧 provider_request.rs::RESERVED_HEADER_KEYS 逐条一致。少一条 = 用户
-    // 能填能存，保存后被 sanitize_settings 静默删掉、列表当场消失。
-    for (const key of [
-      'Authorization',
-      'X-API-Key',
-      'x-goog-api-key',
-      'Host',
-      'Content-Length',
-      'Content-Encoding',
-      'Content-Type',
-      'Accept-Encoding',
-      'anthropic-version',
-    ]) {
-      expect(headerIssue({ key, value: 'x' }, true), key).toBe('reserved')
+  it('rejects reserved keys in the form and in imports, ignoring case', () => {
+    for (const name of PROVIDER_RESERVED_HEADER_KEYS) {
+      const key = name.toUpperCase()
+      expect(headerIssue({ key, value: 'fixture' }, true), key).toBe('reserved')
+      expect(parseHeaderImport(JSON.stringify({ [` ${key} `]: 'fixture' })), key).toEqual({
+        headers: [],
+        issues: [{ key, reason: 'reserved' }],
+      })
     }
+  })
+
+  it('rejects spaces in a hand-entered name and trims them from an imported name', () => {
+    const header = { key: ' X-Custom ', value: 'fixture' }
+    expect(headerIssue(header, true)).toBe('invalid-key')
+    expect(parseHeaderImport(JSON.stringify([header]))).toEqual({
+      headers: [{ key: 'X-Custom', value: 'fixture' }],
+      issues: [],
+    })
   })
 
   it('rejects malformed keys and CRLF / non-ASCII values', () => {

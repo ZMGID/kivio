@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::settings::{ModelProvider, ProviderApiFormat, ProviderCustomHeader};
 
 /// 由 Kivio 自己管理、不允许用户覆盖的头。放开会让鉴权/路由错乱。
-const RESERVED_HEADER_KEYS: &[&str] = &[
+pub const RESERVED_HEADER_KEYS: &[&str] = &[
     "authorization",
     "x-api-key",
     "x-goog-api-key",
