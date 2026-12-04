@@ -22,7 +22,7 @@ import { BotAvatarEditor } from './BotAvatar'
 import { readAvatarImageFile } from './botAvatarUtils'
 import { BotRuntimeFields } from './BotRuntimeFields'
 import { BotTemplatesModal } from './BotTemplatesModal'
-import { BOT_MASCOTS, botErrorMessage } from './botsStore'
+import { BOT_MASCOTS, botErrorMessage, resolveBotInkColor } from './botsStore'
 import './bots.css'
 
 const DEFAULT_RUNTIME_SELECTION: BotRuntimeSelection = {
@@ -196,7 +196,12 @@ export function NewBotModal({
       <dialog
         ref={dialogRef}
         className="kv-modal kv-bot-create-modal"
-        style={{ ['--new-bot-band' as string]: color }}
+        style={{
+          ['--new-bot-band' as string]: resolveBotInkColor(
+            color,
+            avatar.kind === 'mascot' ? avatar.id : null,
+          ),
+        }}
         aria-label="新建 bot"
         onCancel={(e) => {
           e.preventDefault()

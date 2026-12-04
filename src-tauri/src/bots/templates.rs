@@ -85,7 +85,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             reports: "在本主对话直接交付结果，重要节点同步更新右侧事项看板".to_string(),
             first_chat: "简短打招呼，询问你最近最常处理或最想先交出去的一类日常事务，当场接手第一件小事并写好 SOUL.md。".to_string(),
             mascot: "seahorse".to_string(),
-            color: "#bae6fd".to_string(),
+            color: "#1d6bf0".to_string(),
             examples: vec![
                 "已把这三份报价单汇总成对比表，并标出了交期与单价异常项。".to_string(),
                 "事项 #3「整理季度复盘材料」已就绪，差最后一步确认口径，点右侧卡片即可拍板。".to_string(),
@@ -109,7 +109,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             reports: "在本主对话发布简报看板（默认预置工作日 09:00 定时任务，确认后开启）".to_string(),
             first_chat: "询问你最想追踪的 1-2 个主题或信息源，立刻试出第一期简报样板，再确认是否开启每日定时推送。".to_string(),
             mascot: "sunbird".to_string(),
-            color: "#fde68a".to_string(),
+            color: "#e07b18".to_string(),
             examples: vec![
                 "今日重点：关注的 3 个上游仓库发布了安全补丁；附亮色概览看板与变更摘要。".to_string(),
                 "其余 6 个信源今日无实质更新，已自动折叠免打扰。".to_string(),
@@ -144,7 +144,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             reports: "在本主对话与右侧事项看板同步提醒（预置每日 16:30 盘点任务，默认关闭）".to_string(),
             first_chat: "问你手头当前最怕忘掉的一两件事，当场建好第一张事项卡并确认提醒习惯。".to_string(),
             mascot: "otter".to_string(),
-            color: "#bbf7d0".to_string(),
+            color: "#1d8f65".to_string(),
             examples: vec![
                 "今天下午有 2 项待办临近截止：#2 合同核对（待你拍板）、#5 客户回访。".to_string(),
                 "#4 已等待外部反馈满 3 天，需要我先起草一版催促消息吗？".to_string(),
@@ -178,7 +178,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             reports: "在本主对话输出结构化审查报告".to_string(),
             first_chat: "询问你想先覆盖哪个已登记项目仓库，随后可立即对当前最新分支改动或指定 PR 做一次示范审查。".to_string(),
             mascot: "owl".to_string(),
-            color: "#ddd6fe".to_string(),
+            color: "#6d48e5".to_string(),
             examples: vec![
                 "src/store.rs:142 重试计数在成功后未清零，二次网络抖动会提前中断重试。".to_string(),
                 "新增的超时取消分支缺少回归单测覆盖。".to_string(),
@@ -202,7 +202,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             reports: "在本主对话汇报复现步骤、根因位置与候选修复方案".to_string(),
             first_chat: "询问主要负责哪个项目仓库，或者让你直接把手头正在头疼的一条报错/现象发过来立刻开查。".to_string(),
             mascot: "fox".to_string(),
-            color: "#fed7aa".to_string(),
+            color: "#d94e34".to_string(),
             examples: vec![
                 "已在独立 worktree 稳定复现：尾行无换行符时粘贴流提前截断。".to_string(),
                 "根因位于 parser.rs:88 结束标记先于末块刷新。确认后我直接补单测并修复？".to_string(),
@@ -226,7 +226,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             reports: "在本主对话输出清晰盘点清单（预置工作日 09:30 定时盘点，默认关闭）".to_string(),
             first_chat: "询问要纳入盘点的项目范围，当场为你快速扫一遍目前未提交/未审阅的工作区现状。".to_string(),
             mascot: "beaver".to_string(),
-            color: "#cbd5e1".to_string(),
+            color: "#475e7b".to_string(),
             examples: vec![
                 "feature/auth-refactor 工作树昨日已完成（+280 / -45 行），尚未提交或建 PR。".to_string(),
                 "另有 2 个实验分支已静置超过 10 天，包含少量未暂存修改。".to_string(),
@@ -256,7 +256,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             reports: "在本主对话交付成稿（预置每周五 17:00 自动起草周报，默认关闭）".to_string(),
             first_chat: "询问你平时写周报或纪要习惯包含哪几个板块（或让你贴一份过往样例），立刻把格式记进 SOUL.md。".to_string(),
             mascot: "penguin".to_string(),
-            color: "#fbcfe8".to_string(),
+            color: "#c43c72".to_string(),
             examples: vec![
                 "本周完成：上线 Bot 存储引擎与看板闭环（关联 #1、#2），修复 3 项并发边界问题。".to_string(),
                 "下周计划：接入飞书单连接器通道并完成端到端回归测试。".to_string(),
@@ -291,7 +291,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             reports: "在本主对话直接呈现统计结论、导出图表与可复现脚本".to_string(),
             first_chat: "询问你手头常看哪类表格或数据指标（也可以直接拖一份文件进来），当场跑通首份统计分析。".to_string(),
             mascot: "dolphin".to_string(),
-            color: "#a7f3d0".to_string(),
+            color: "#14849b".to_string(),
             examples: vec![
                 "已用 pandas 核算 1.2 万行订单：华东区复购率环比 +8.4%，异常退单集中在 SKU-19。".to_string(),
                 "浅色趋势对比图与清洗后汇总表已保存在家目录 reports/ 下。".to_string(),

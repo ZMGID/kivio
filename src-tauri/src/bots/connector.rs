@@ -107,7 +107,7 @@ mod tests {
             slug: "helper".into(),
             name: "小助手".into(),
             avatar: BotAvatar::default(),
-            color: "#bae6fd".into(),
+            color: "#1d6bf0".into(),
             home_conversation_id: Some("conv_home".into()),
             runtime: BotRuntimeSelection::default(),
             inherit_global_l1: true,

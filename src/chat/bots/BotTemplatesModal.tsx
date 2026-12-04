@@ -6,7 +6,7 @@ import { Button, IconButton } from '../../components/Button'
 import { SearchInput } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
 import { BotAvatar } from './BotAvatar'
-import { botErrorMessage } from './botsStore'
+import { botErrorMessage, resolveBotInkColor } from './botsStore'
 
 const CATEGORY_LABELS: Record<'all' | BotTemplateCategory, string> = {
   all: '全部',
@@ -212,7 +212,12 @@ export function BotTemplatesModal({
       {/* 右侧详情预览区：呼吸感排版 + 单层柔和底块，彻底取消盒中盒 */}
       <div
         className="relative flex min-h-0 flex-col overflow-hidden bg-[var(--theme-surface)]"
-        style={{ ['--tpl-band' as string]: activeTemplate?.color ?? '#bae6fd' }}
+        style={{
+          ['--tpl-band' as string]: resolveBotInkColor(
+            activeTemplate?.color,
+            activeTemplate?.mascot,
+          ),
+        }}
       >
         <div className="kv-bot-template-band" aria-hidden="true" />
 

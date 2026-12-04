@@ -588,20 +588,25 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                       type="button"
                       title={bot.name}
                       onClick={() => void openBotHome(bot)}
-                      className={`relative inline-flex shrink-0 items-center justify-center rounded-full ring-[1.5px] ring-[var(--theme-surface-soft)] transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:z-10 hover:scale-110 ${
-                        bot.needsYouCount > 0 ? 'ring-amber-500' : ''
-                      }`}
+                      className={`relative inline-flex shrink-0 items-center justify-center rounded-full transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:z-10 hover:scale-110 ${
+                        bot.avatar.kind === 'mascot'
+                          ? ''
+                          : 'ring-[1.5px] ring-[var(--theme-surface-soft)]'
+                      } ${bot.needsYouCount > 0 && bot.avatar.kind !== 'mascot' ? 'ring-amber-500' : ''}`}
                     >
                       <BotAvatar
                         avatar={bot.avatar}
                         color={bot.color}
-                        size={17}
+                        size={18}
                         paused={bot.paused}
+                        halo={bot.avatar.kind === 'mascot'}
                         roundedFull
                       />
-                      {running && (
+                      {bot.needsYouCount > 0 ? (
+                        <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-[var(--theme-surface)] bg-amber-500" />
+                      ) : running ? (
                         <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-[var(--theme-surface)] bg-emerald-500 animate-pulse" />
-                      )}
+                      ) : null}
                     </button>
                   )
                 })}
@@ -645,14 +650,14 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                   className="kv-bot-empty-card group flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
                 >
                   <span className="flex shrink-0 items-center -space-x-1.5 py-0.5">
-                    <span className="kv-bot-trio-item kv-bot-trio-left rounded-md ring-2 ring-[var(--theme-surface)]">
-                      <BotAvatar avatar={{ kind: 'mascot', id: 'sunbird' }} color="#fde68a" size={20} />
+                    <span className="kv-bot-trio-item kv-bot-trio-left">
+                      <BotAvatar avatar={{ kind: 'mascot', id: 'sunbird' }} color="#e07b18" size={20} halo />
                     </span>
-                    <span className="kv-bot-trio-item kv-bot-trio-mid z-10 rounded-md ring-2 ring-[var(--theme-surface)]">
-                      <BotAvatar avatar={{ kind: 'mascot', id: 'owl' }} color="#ddd6fe" size={22} />
+                    <span className="kv-bot-trio-item kv-bot-trio-mid z-10">
+                      <BotAvatar avatar={{ kind: 'mascot', id: 'seahorse' }} color="#1d6bf0" size={22} halo />
                     </span>
-                    <span className="kv-bot-trio-item kv-bot-trio-right rounded-md ring-2 ring-[var(--theme-surface)]">
-                      <BotAvatar avatar={{ kind: 'mascot', id: 'otter' }} color="#bbf7d0" size={20} />
+                    <span className="kv-bot-trio-item kv-bot-trio-right">
+                      <BotAvatar avatar={{ kind: 'mascot', id: 'otter' }} color="#1d8f65" size={20} halo />
                     </span>
                   </span>
                   <span className="min-w-0 flex-1">

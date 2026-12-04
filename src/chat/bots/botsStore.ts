@@ -4,26 +4,65 @@ import type { BotsSnapshot, BotSummary } from '../../api/botContracts'
 import { isTauriRuntime } from '../utils'
 
 export const BOT_MASCOTS = [
-  { id: 'seahorse', label: '海马', defaultColor: '#bae6fd' },
-  { id: 'sunbird', label: '太阳鸟', defaultColor: '#fde68a' },
-  { id: 'otter', label: '水獭', defaultColor: '#bbf7d0' },
-  { id: 'owl', label: '猫头鹰', defaultColor: '#ddd6fe' },
-  { id: 'fox', label: '小狐狸', defaultColor: '#fed7aa' },
-  { id: 'beaver', label: '海狸', defaultColor: '#cbd5e1' },
-  { id: 'penguin', label: '企鹅', defaultColor: '#fbcfe8' },
-  { id: 'dolphin', label: '海豚', defaultColor: '#a7f3d0' },
+  { id: 'seahorse', label: '墨墨 · 全能', defaultColor: '#1d6bf0' },
+  { id: 'sunbird', label: '晴团 · 简报', defaultColor: '#e07b18' },
+  { id: 'otter', label: '豆团 · 跟进', defaultColor: '#1d8f65' },
+  { id: 'owl', label: '方团 · 审查', defaultColor: '#6d48e5' },
+  { id: 'fox', label: '锋团 · 猎手', defaultColor: '#d94e34' },
+  { id: 'beaver', label: '云团 · 巡检', defaultColor: '#475e7b' },
+  { id: 'penguin', label: '泡团 · 纪要', defaultColor: '#c43c72' },
+  { id: 'dolphin', label: '晶团 · 数析', defaultColor: '#14849b' },
+  { id: 'sprout', label: '芽团 · 成长', defaultColor: '#3d8b40' },
+  { id: 'bunny', label: '兔团 · 灵感', defaultColor: '#8b4be0' },
+  { id: 'onigiri', label: '山团 · 执行', defaultColor: '#2b4c7e' },
+  { id: 'drop', label: '滴团 · 专注', defaultColor: '#0f7490' },
+  { id: 'crown', label: '冠团 · 统筹', defaultColor: '#b86214' },
+  { id: 'bolt', label: '闪团 · 速办', defaultColor: '#d46b08' },
+  { id: 'ghost', label: '灵团 · 守夜', defaultColor: '#554971' },
+  { id: 'heart', label: '心团 · 陪伴', defaultColor: '#d63b64' },
+  { id: 'ufo', label: '星团 · 探索', defaultColor: '#2855c7' },
+  { id: 'horns', label: '牛团 · 攻坚', defaultColor: '#b93829' },
+  { id: 'sleepy', label: '眠团 · 归档', defaultColor: '#526b76' },
+  { id: 'clover', label: '叶团 · 巧思', defaultColor: '#0d8a72' },
 ] as const
 
 export const BOT_COLORS = [
-  '#bae6fd',
-  '#fde68a',
-  '#bbf7d0',
-  '#ddd6fe',
-  '#fed7aa',
-  '#fbcfe8',
-  '#a7f3d0',
-  '#cbd5e1',
+  '#1d6bf0',
+  '#2855c7',
+  '#0f7490',
+  '#0d8a72',
+  '#1d8f65',
+  '#3d8b40',
+  '#e07b18',
+  '#d94e34',
+  '#c43c72',
+  '#6d48e5',
+  '#475e7b',
 ] as const
+
+const LEGACY_PASTEL_TO_INK: Record<string, string> = {
+  '#bae6fd': '#1d6bf0',
+  '#fde68a': '#e07b18',
+  '#bbf7d0': '#1d8f65',
+  '#ddd6fe': '#6d48e5',
+  '#fed7aa': '#d94e34',
+  '#cbd5e1': '#475e7b',
+  '#fbcfe8': '#c43c72',
+  '#a7f3d0': '#14849b',
+}
+
+export function resolveBotInkColor(color?: string | null, mascotId?: string | null): string {
+  const normalized = color?.trim().toLowerCase()
+  if (normalized) {
+    if (LEGACY_PASTEL_TO_INK[normalized]) return LEGACY_PASTEL_TO_INK[normalized]
+    return color!.trim()
+  }
+  if (mascotId) {
+    const preset = BOT_MASCOTS.find((m) => m.id === mascotId)
+    if (preset) return preset.defaultColor
+  }
+  return '#1d6bf0'
+}
 
 export const BOT_EMOJIS = [
   '🤖',
@@ -34,10 +73,22 @@ export const BOT_EMOJIS = [
   '🛠️',
   '📋',
   '✨',
+  '🚀',
+  '🧭',
+  '🛡️',
+  '📡',
+  '🗂️',
+  '📝',
+  '🧪',
+  '🎯',
+  '💡',
+  '🌱',
+  '🔮',
+  '🧩',
   '🦉',
   '🦊',
-  '🐬',
-  '🚀',
+  '🐙',
+  '🍀',
 ] as const
 
 export function botErrorMessage(err: unknown): string {

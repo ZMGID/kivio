@@ -36,7 +36,7 @@
   z-index: 0;
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--new-bot-band, #bae6fd) 46%, transparent),
+    color-mix(in srgb, var(--new-bot-band, #1d6bf0) 14%, transparent),
     transparent
   );
   transition: background var(--kv-dur-normal) var(--kv-ease-out);
@@ -45,7 +45,7 @@
 .dark .kv-bot-create-band {
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--new-bot-band, #bae6fd) 24%, transparent),
+    color-mix(in srgb, var(--new-bot-band, #1d6bf0) 20%, transparent),
     transparent
   );
 }
@@ -113,7 +113,7 @@
   z-index: 0;
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--tpl-band, #bae6fd) 36%, transparent),
+    color-mix(in srgb, var(--tpl-band, #1d6bf0) 12%, transparent),
     transparent
   );
   transition: background var(--kv-dur-normal) var(--kv-ease-out);
@@ -122,7 +122,7 @@
 .dark .kv-bot-template-band {
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--tpl-band, #bae6fd) 18%, transparent),
+    color-mix(in srgb, var(--tpl-band, #1d6bf0) 18%, transparent),
     transparent
   );
 }
@@ -226,15 +226,34 @@
 
 .kv-bot-avatar-cutout {
   -webkit-mask-image: radial-gradient(
-    circle at calc(100% - 2px) calc(100% - 2px),
-    transparent 5.5px,
-    #000 6px
+    circle at calc(100% - 3px) calc(100% - 3px),
+    transparent 6px,
+    #000 6.6px
   );
   mask-image: radial-gradient(
-    circle at calc(100% - 2px) calc(100% - 2px),
-    transparent 5.5px,
-    #000 6px
+    circle at calc(100% - 3px) calc(100% - 3px),
+    transparent 6px,
+    #000 6.6px
   );
+}
+
+.kv-bot-momo-rig {
+  transform-origin: 120px 124px;
+  transition: transform var(--kv-dur-normal) var(--kv-ease-spring);
+}
+
+.kv-bot-momo-eyes {
+  transition: transform var(--kv-dur-normal) var(--kv-ease-spring);
+}
+
+.group:hover .kv-bot-momo-rig,
+button:hover > .kv-bot-avatar-momo .kv-bot-momo-rig {
+  transform: translateY(-2px) rotate(-2.5deg) scale(1.03);
+}
+
+.group:hover .kv-bot-momo-eyes,
+button:hover > .kv-bot-avatar-momo .kv-bot-momo-eyes {
+  transform: translate(2.5px, -2px);
 }
 
 .kv-bot-empty-card {
@@ -378,7 +397,10 @@
   .kv-bot-template-band,
   .kv-bot-empty-card,
   .kv-bot-trio-item,
-  .kv-bot-avatar-tile {
+  .kv-bot-avatar-tile,
+  .kv-bot-avatar-momo,
+  .kv-bot-momo-rig,
+  .kv-bot-momo-eyes {
     transition: none !important;
   }
 }
