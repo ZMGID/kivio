@@ -836,3 +836,6 @@ mod tests {
         assert!(expired.trend.iter().all(|point| point.requests == 0));
     }
 }
+
+#[cfg(test)]
+mod report_tests;

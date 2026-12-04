@@ -670,51 +670,6 @@ pub async fn usage_clear(app: AppHandle) -> Result<(), String> {
     .map_err(|error| format!("usage_clear failed: {error}"))?
 }
 
-#[cfg(test)]
-fn filter_records(mut records: Vec<UsageRecord>, query: &UsageStatsQuery) -> Vec<UsageRecord> {
-    let start = range_start(&query.range);
-    let source = normalized_filter(query.source.as_deref());
-    let status = normalized_filter(query.status.as_deref());
-    let provider_search = normalized_search(query.provider_search.as_deref());
-    let model_search = normalized_search(query.model_search.as_deref());
-    records.retain(|record| {
-        if let Some(start) = start {
-            if record.created_at < start {
-                return false;
-            }
-        }
-        if let Some(source) = source.as_deref() {
-            if record.source != source {
-                return false;
-            }
-        }
-        if let Some(status) = status.as_deref() {
-            if status == "missing_usage" {
-                if record.usage_source != "missing" {
-                    return false;
-                }
-            } else if record.status != status {
-                return false;
-            }
-        }
-        if let Some(search) = provider_search.as_deref() {
-            let haystack =
-                format!("{} {}", record.provider_id, record.provider_name).to_ascii_lowercase();
-            if !haystack.contains(search) {
-                return false;
-            }
-        }
-        if let Some(search) = model_search.as_deref() {
-            if !record.model.to_ascii_lowercase().contains(search) {
-                return false;
-            }
-        }
-        true
-    });
-    records.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    records
-}
-
 fn range_start_at(range: &str, now: &chrono::DateTime<Local>) -> Option<i64> {
     let timestamp = now.timestamp();
     match range {
@@ -734,11 +689,6 @@ fn range_start_at(range: &str, now: &chrono::DateTime<Local>) -> Option<i64> {
     }
 }
 
-#[cfg(test)]
-fn range_start(range: &str) -> Option<i64> {
-    range_start_at(range, &Local::now())
-}
-
 fn normalized_filter(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
@@ -751,94 +701,6 @@ fn normalized_search(value: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| value.to_ascii_lowercase())
-}
-
-#[cfg(test)]
-fn summarize(records: &[UsageRecord]) -> UsageSummary {
-    let mut summary = UsageSummary {
-        session_count: records
-            .iter()
-            .filter_map(|r| r.conversation_id.as_ref())
-            .collect::<std::collections::BTreeSet<_>>()
-            .len() as u64,
-        unpriced_requests: records.iter().filter(|r| r.cost_usd.is_none()).count() as u64,
-        ..Default::default()
-    };
-    let mut duration_total = 0u64;
-    let mut duration_count = 0u64;
-    for record in records {
-        summary.total_requests = summary.total_requests.saturating_add(1);
-        if record.status == "success" {
-            summary.successful_requests = summary.successful_requests.saturating_add(1);
-        } else {
-            summary.failed_requests = summary.failed_requests.saturating_add(1);
-        }
-        if record.usage_source == "missing" {
-            summary.missing_usage_requests = summary.missing_usage_requests.saturating_add(1);
-        }
-        if record.usage_source == "provider_reported" {
-            summary.provider_reported_requests =
-                summary.provider_reported_requests.saturating_add(1);
-        }
-        summary.total_tokens = summary
-            .total_tokens
-            .saturating_add(record_total_tokens(record));
-        summary.input_tokens = summary
-            .input_tokens
-            .saturating_add(record_effective_input_tokens(record));
-        summary.output_tokens = summary
-            .output_tokens
-            .saturating_add(record.output_tokens.unwrap_or(0));
-        summary.cached_input_tokens = summary
-            .cached_input_tokens
-            .saturating_add(record.cached_input_tokens.unwrap_or(0));
-        summary.cache_creation_input_tokens = summary
-            .cache_creation_input_tokens
-            .saturating_add(record.cache_creation_input_tokens.unwrap_or(0));
-        summary.reasoning_tokens = summary
-            .reasoning_tokens
-            .saturating_add(record.reasoning_tokens.unwrap_or(0));
-        summary.total_cost_usd += record.cost_usd.unwrap_or(0.0);
-        duration_total = duration_total.saturating_add(record.duration_ms);
-        duration_count = duration_count.saturating_add(1);
-    }
-    if duration_count > 0 {
-        summary.average_duration_ms = Some(duration_total as f64 / duration_count as f64);
-    }
-    summary
-}
-
-/// 统一「输入 tokens」口径（对齐 crate::chat::model::context_usage::anchor_total_tokens，commit
-/// 85a3056）：Anthropic 的 input_tokens 是**非缓存**部分，全量输入 = input +
-/// cache_read + cache_creation（三者不相交）；OpenAI 系 input(=prompt_tokens)
-/// 已含 cached，直接用。聚合（summary/trend/分组）一律走这里，缓存命中率
-/// cached/input 才对两种口径同时成立。
-#[cfg(test)]
-fn record_effective_input_tokens(record: &UsageRecord) -> u64 {
-    let input = record.input_tokens.unwrap_or(0);
-    if record.api_format == "anthropic_messages" {
-        input
-            .saturating_add(record.cached_input_tokens.unwrap_or(0))
-            .saturating_add(record.cache_creation_input_tokens.unwrap_or(0))
-    } else {
-        input
-    }
-}
-
-#[cfg(test)]
-fn record_total_tokens(record: &UsageRecord) -> u64 {
-    // Anthropic：不能用落盘的 total_tokens（= input+output，漏 cache，见
-    // model_usage_from_anthropic_value）——显式加回缓存部分。
-    if record.api_format == "anthropic_messages" {
-        return record_effective_input_tokens(record)
-            .saturating_add(record.output_tokens.unwrap_or(0));
-    }
-    record.total_tokens.unwrap_or_else(|| {
-        record
-            .input_tokens
-            .unwrap_or(0)
-            .saturating_add(record.output_tokens.unwrap_or(0))
-    })
 }
 
 fn empty_trend(range: &str, now: &chrono::DateTime<Local>) -> Vec<UsageTrendPoint> {
@@ -889,83 +751,6 @@ fn empty_trend(range: &str, now: &chrono::DateTime<Local>) -> Vec<UsageTrendPoin
     points.into_values().collect()
 }
 
-#[cfg(test)]
-fn build_trend(records: &[UsageRecord], range: &str) -> Vec<UsageTrendPoint> {
-    let hourly = matches!(range, "today" | "1d");
-    let mut points: BTreeMap<_, _> = empty_trend(range, &Local::now())
-        .into_iter()
-        .map(|p| (p.date.clone(), p))
-        .collect();
-    for record in records {
-        let dt = Local
-            .timestamp_opt(record.created_at, 0)
-            .single()
-            .unwrap_or_else(Local::now);
-        let (key, label) = if hourly {
-            (
-                format!("{} {:02}", dt.date_naive().format("%Y-%m-%d"), dt.hour()),
-                format!("{:02}:00", dt.hour()),
-            )
-        } else {
-            let date = dt.date_naive();
-            (
-                date.format("%Y-%m-%d").to_string(),
-                date.format("%m/%d").to_string(),
-            )
-        };
-        let point = points
-            .entry(key.clone())
-            .or_insert_with(|| UsageTrendPoint {
-                date: key,
-                label,
-                ..UsageTrendPoint::default()
-            });
-        point.requests = point.requests.saturating_add(1);
-        point.total_tokens = point
-            .total_tokens
-            .saturating_add(record_total_tokens(record));
-        point.input_tokens = point
-            .input_tokens
-            .saturating_add(record_effective_input_tokens(record));
-        point.output_tokens = point
-            .output_tokens
-            .saturating_add(record.output_tokens.unwrap_or(0));
-        point.cached_input_tokens = point
-            .cached_input_tokens
-            .saturating_add(record.cached_input_tokens.unwrap_or(0));
-        point.cache_creation_input_tokens = point
-            .cache_creation_input_tokens
-            .saturating_add(record.cache_creation_input_tokens.unwrap_or(0));
-        point.cost_usd += record.cost_usd.unwrap_or(0.0);
-        let index = match point
-            .sources
-            .iter()
-            .position(|source| source.provider_id == record.provider_id)
-        {
-            Some(index) => index,
-            None => {
-                point.sources.push(UsageTrendSource {
-                    provider_id: record.provider_id.clone(),
-                    ..Default::default()
-                });
-                point.sources.len() - 1
-            }
-        };
-        let source = &mut point.sources[index];
-        source.requests = source.requests.saturating_add(1);
-        source.total_tokens = source
-            .total_tokens
-            .saturating_add(record_total_tokens(record));
-        source.cost_usd += record.cost_usd.unwrap_or(0.0);
-    }
-    for point in points.values_mut() {
-        point
-            .sources
-            .sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
-    }
-    points.into_values().collect()
-}
-
 fn range_days(range: &str) -> Option<usize> {
     match range {
         "today" | "1d" => Some(1),
@@ -976,128 +761,6 @@ fn range_days(range: &str) -> Option<usize> {
         // default 7d
         _ => Some(7),
     }
-}
-
-#[cfg(test)]
-fn group_provider_stats(records: &[UsageRecord]) -> Vec<UsageGroupStats> {
-    let mut groups: BTreeMap<String, UsageGroupStatsAccumulator> = BTreeMap::new();
-    for record in records {
-        let entry = groups
-            .entry(record.provider_id.clone())
-            .or_insert_with(|| UsageGroupStatsAccumulator::new_provider(record));
-        entry.add(record);
-    }
-    finalize_groups(groups)
-}
-
-#[cfg(test)]
-fn group_model_stats(records: &[UsageRecord]) -> Vec<UsageGroupStats> {
-    let mut groups: BTreeMap<String, UsageGroupStatsAccumulator> = BTreeMap::new();
-    for record in records {
-        let key = format!("{}::{}", record.provider_id, record.model);
-        let entry = groups
-            .entry(key)
-            .or_insert_with(|| UsageGroupStatsAccumulator::new_model(record));
-        entry.add(record);
-    }
-    finalize_groups(groups)
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone)]
-struct UsageGroupStatsAccumulator {
-    stats: UsageGroupStats,
-    duration_total: u64,
-    duration_count: u64,
-}
-
-#[cfg(test)]
-impl UsageGroupStatsAccumulator {
-    fn new_provider(record: &UsageRecord) -> Self {
-        Self {
-            stats: UsageGroupStats {
-                id: record.provider_id.clone(),
-                label: if record.provider_name.trim().is_empty() {
-                    record.provider_id.clone()
-                } else {
-                    record.provider_name.clone()
-                },
-                provider_id: Some(record.provider_id.clone()),
-                provider_name: Some(record.provider_name.clone()),
-                ..UsageGroupStats::default()
-            },
-            duration_total: 0,
-            duration_count: 0,
-        }
-    }
-
-    fn new_model(record: &UsageRecord) -> Self {
-        Self {
-            stats: UsageGroupStats {
-                id: format!("{}::{}", record.provider_id, record.model),
-                label: record.model.clone(),
-                provider_id: Some(record.provider_id.clone()),
-                provider_name: Some(record.provider_name.clone()),
-                model: Some(record.model.clone()),
-                ..UsageGroupStats::default()
-            },
-            duration_total: 0,
-            duration_count: 0,
-        }
-    }
-
-    fn add(&mut self, record: &UsageRecord) {
-        self.stats.unpriced_requests += u64::from(record.cost_usd.is_none());
-        self.stats.request_count = self.stats.request_count.saturating_add(1);
-        if record.status == "success" {
-            self.stats.success_count = self.stats.success_count.saturating_add(1);
-        }
-        self.stats.total_tokens = self
-            .stats
-            .total_tokens
-            .saturating_add(record_total_tokens(record));
-        self.stats.input_tokens = self
-            .stats
-            .input_tokens
-            .saturating_add(record_effective_input_tokens(record));
-        self.stats.output_tokens = self
-            .stats
-            .output_tokens
-            .saturating_add(record.output_tokens.unwrap_or(0));
-        self.stats.cached_input_tokens = self
-            .stats
-            .cached_input_tokens
-            .saturating_add(record.cached_input_tokens.unwrap_or(0));
-        self.stats.cache_creation_input_tokens = self
-            .stats
-            .cache_creation_input_tokens
-            .saturating_add(record.cache_creation_input_tokens.unwrap_or(0));
-        self.stats.cost_usd += record.cost_usd.unwrap_or(0.0);
-        self.duration_total = self.duration_total.saturating_add(record.duration_ms);
-        self.duration_count = self.duration_count.saturating_add(1);
-        self.stats.last_used_at = Some(
-            self.stats
-                .last_used_at
-                .unwrap_or(record.created_at)
-                .max(record.created_at),
-        );
-    }
-}
-
-#[cfg(test)]
-fn finalize_groups(groups: BTreeMap<String, UsageGroupStatsAccumulator>) -> Vec<UsageGroupStats> {
-    let mut stats = groups
-        .into_values()
-        .map(|mut group| {
-            if group.duration_count > 0 {
-                group.stats.average_duration_ms =
-                    Some(group.duration_total as f64 / group.duration_count as f64);
-            }
-            group.stats
-        })
-        .collect::<Vec<_>>();
-    stats.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
-    stats
 }
 
 pub use kivio_agent_sdk::model::usage::{
@@ -1304,47 +967,6 @@ mod tests {
         assert_eq!(usage.reasoning_tokens, Some(5));
     }
 
-    #[test]
-    fn filter_missing_usage_status() {
-        let mut record = UsageRecord {
-            id: format!("usage_{}", Uuid::new_v4()),
-            created_at: Local::now().timestamp(),
-            completed_at: Local::now().timestamp(),
-            duration_ms: 1,
-            first_token_ms: None,
-            source: "chat".to_string(),
-            operation: "plain".to_string(),
-            provider_id: "p".to_string(),
-            provider_name: "Provider".to_string(),
-            model: "model".to_string(),
-            api_format: "openai_chat".to_string(),
-            status: "success".to_string(),
-            status_code: Some(200),
-            usage_source: "missing".to_string(),
-            input_tokens: None,
-            output_tokens: None,
-            total_tokens: None,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-            cache_creation_input_tokens_long: None,
-            reasoning_tokens: None,
-            reasoning_effort: None,
-            service_tier: None,
-            cost_usd: None,
-            cost_source: "unavailable".to_string(),
-            conversation_id: None,
-            message_id: None,
-            error_kind: None,
-        };
-        let query = UsageStatsQuery {
-            status: Some("missing_usage".to_string()),
-            ..UsageStatsQuery::default()
-        };
-        assert_eq!(filter_records(vec![record.clone()], &query).len(), 1);
-        record.usage_source = "provider_reported".to_string();
-        assert!(filter_records(vec![record], &query).is_empty());
-    }
-
     fn base_record(api_format: &str) -> UsageRecord {
         UsageRecord {
             id: format!("usage_{}", Uuid::new_v4()),
@@ -1455,7 +1077,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("unreadable.jsonl"), "{broken record}\n").unwrap();
         let mut old = base_record("openai_chat");
-        old.created_at = range_start("today").unwrap() - 1;
+        old.created_at = range_start_at("today", &Local::now()).unwrap() - 1;
         old.cost_usd = Some(900.0);
         UsageLedger::default().append(dir.path(), &old).unwrap();
         let mut known = base_record("anthropic_messages");
@@ -1477,22 +1099,6 @@ mod tests {
         assert!(today_usage(&not_directory).is_err());
     }
 
-    /// 口径对齐 crate::chat::model::context_usage::anchor_total_tokens（85a3056）：Anthropic 的
-    /// input 是非缓存部分，全量要显式加 cache_read + cache_creation；OpenAI 的
-    /// input 已含 cached，直接用。
-    #[test]
-    fn effective_input_and_total_disambiguate_by_api_format() {
-        let anthropic = base_record("anthropic_messages");
-        // 1000(非缓存) + 800(cache_read) + 50(cache_creation) = 1850
-        assert_eq!(record_effective_input_tokens(&anthropic), 1_850);
-        // 全量 = 1850 + 100(out)，不能用漏 cache 的落盘 total_tokens(1100)。
-        assert_eq!(record_total_tokens(&anthropic), 1_950);
-
-        let openai = base_record("openai_chat");
-        assert_eq!(record_effective_input_tokens(&openai), 1_000);
-        assert_eq!(record_total_tokens(&openai), 1_100); // 落盘 total 优先
-    }
-
     #[test]
     fn usage_record_new_fields_are_backward_compatible_and_camel_case() {
         let mut value = serde_json::to_value(base_record("openai_chat")).expect("serialize");
@@ -1510,92 +1116,6 @@ mod tests {
         let serialized = serde_json::to_value(current).expect("serialize current record");
         assert_eq!(serialized["firstTokenMs"], 1_250);
         assert_eq!(serialized["reasoningEffort"], "high");
-    }
-
-    #[test]
-    fn sqlite_reports_match_existing_accounting_and_filters() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = UsageLedger::default();
-        let mut records = Vec::new();
-        for i in 0..24 {
-            let mut record = base_record(if i % 2 == 0 {
-                "anthropic_messages"
-            } else {
-                "openai_chat"
-            });
-            record.created_at -= i * 3700;
-            record.provider_id = format!("provider-{}", i % 3);
-            record.provider_name = format!("Name {}", i % 3);
-            record.model = format!("model_{}%", i % 4);
-            record.source = if i % 3 == 0 { "knowledge_base" } else { "chat" }.into();
-            record.status = if i % 5 == 0 { "error" } else { "success" }.into();
-            record.usage_source = if i % 7 == 0 {
-                "missing"
-            } else {
-                "provider_reported"
-            }
-            .into();
-            record.cost_usd = (i % 7 != 0).then_some(i as f64 / 8.0);
-            record.duration_ms = i as u64 + 1;
-            record.total_tokens = None;
-            ledger.append(dir.path(), &record).unwrap();
-            records.push(record);
-        }
-        for query in [
-            UsageStatsQuery {
-                range: "all".into(),
-                ..Default::default()
-            },
-            UsageStatsQuery {
-                range: "today".into(),
-                ..Default::default()
-            },
-            UsageStatsQuery {
-                source: Some("chat".into()),
-                ..Default::default()
-            },
-            UsageStatsQuery {
-                status: Some("missing_usage".into()),
-                ..Default::default()
-            },
-            UsageStatsQuery {
-                status: Some("error".into()),
-                ..Default::default()
-            },
-            UsageStatsQuery {
-                provider_search: Some("NAME 2".into()),
-                model_search: Some("_2%".into()),
-                ..Default::default()
-            },
-            UsageStatsQuery {
-                model_search: Some("absent".into()),
-                ..Default::default()
-            },
-        ] {
-            let filtered = filter_records(records.clone(), &query);
-            let actual = ledger.stats(dir.path(), query.clone()).unwrap();
-            assert_eq!(
-                serde_json::to_value(&actual.summary).unwrap(),
-                serde_json::to_value(summarize(&filtered)).unwrap()
-            );
-            assert_eq!(
-                serde_json::to_value(&actual.trend).unwrap(),
-                serde_json::to_value(build_trend(&filtered, &query.range)).unwrap()
-            );
-            let canonical = |mut groups: Vec<UsageGroupStats>| {
-                groups.sort_by(|a, b| a.id.cmp(&b.id));
-                serde_json::to_value(groups).unwrap()
-            };
-            assert_eq!(
-                canonical(actual.provider_stats),
-                canonical(group_provider_stats(&filtered))
-            );
-            assert_eq!(
-                canonical(actual.model_stats),
-                canonical(group_model_stats(&filtered))
-            );
-            assert_eq!(actual.total_logs, filtered.len());
-        }
     }
 
     #[test]
