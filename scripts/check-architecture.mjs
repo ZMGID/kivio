@@ -70,7 +70,7 @@ function relativeFile(root, file) {
   return path.relative(root, file).replaceAll('\\', '/')
 }
 
-export function moduleInfo(root, file, config = DEFAULT_CONFIG) {
+function moduleInfo(root, file, config = DEFAULT_CONFIG) {
   const rel = relativeFile(root, file)
   if (!rel.startsWith('src/') && !rel.startsWith('extensions/')) return null
   const matches = (config.modules ?? []).filter((module) => module.paths?.some((pattern) => matchesPath(pattern, rel)) && !module.exclude?.includes(rel))
@@ -85,11 +85,13 @@ export function moduleInfo(root, file, config = DEFAULT_CONFIG) {
 }
 
 /** Every resolved local TS import/re-export/dynamic-literal edge, including same-module edges. */
-function collectDetailedEdges(root) {
+function scanDependencies(root) {
   const roots = ['src', 'extensions'].map(dir => path.join(root, dir)).filter(dir => fs.existsSync(dir))
   const options = compilerOptions(root)
   const edges = new Map()
-  for (const source of roots.flatMap(walk)) {
+  const sources = roots.flatMap(walk)
+  const files = new Set(sources.map(file => relativeFile(root, file)))
+  for (const source of sources) {
     for (const { specifier, type, line } of moduleSpecifiers(source)) {
       const bareSpecifier = specifier.split('?')[0]
       const resolved = ts.resolveModuleName(bareSpecifier, source, options, ts.sys).resolvedModule?.resolvedFileName
@@ -104,27 +106,17 @@ function collectDetailedEdges(root) {
         line,
         specifier,
       }
+      files.add(edge.target)
       edges.set(`${edge.source}:${line} -> ${edge.target} (${type})`, edge)
     }
   }
-  return [...edges.values()].sort((a, b) => `${a.source}:${a.target}:${a.type}`.localeCompare(`${b.source}:${b.target}:${b.type}`))
+  return {
+    files: [...files].sort(),
+    edges: [...edges.values()].sort((a, b) => `${a.source}:${a.target}:${a.type}`.localeCompare(`${b.source}:${b.target}:${b.type}`)),
+  }
 }
 
-export function collectDependencyEdges(root) {
-  const edges = new Map()
-  for (const { source, target } of collectDetailedEdges(root)) edges.set(`${source} -> ${target}`, { source, target })
-  return [...edges.values()]
-}
-
-export function collectCrossDomainEdges(root, config = DEFAULT_CONFIG) {
-  return collectDependencyEdges(root).filter((edge) => {
-    const source = moduleInfo(root, path.join(root, edge.source), config)
-    const target = moduleInfo(root, path.join(root, edge.target), config)
-    return source && target && source.name !== target.name
-  })
-}
-
-export function isPublicInterfaceEdge(edge) {
+function isPublicInterfaceEdge(edge) {
   return /^src\/[^/]+\/public\/[^/]+\.[cm]?[jt]sx?$/.test(edge.target)
 }
 
@@ -259,10 +251,13 @@ function violationKey(violation) {
 export function newViolations(root, config) {
   const policy = { ...DEFAULT_CONFIG, ...config }
   const baseline = new Set((policy.existingViolations ?? []).map(violationKey))
-  const edges = collectDependencyEdges(root)
-  const detailedEdges = collectDetailedEdges(root)
-  const mappedPaths = new Set([...['src', 'extensions'].filter(dir => fs.existsSync(path.join(root, dir))).flatMap(dir => walk(path.join(root, dir))).map((file) => relativeFile(root, file)), ...edges.flatMap((edge) => [edge.source, edge.target])])
-  const unknown = [...mappedPaths].filter((file) => !moduleInfo(root, path.join(root, file), policy))
+  const { files, edges: detailedEdges } = scanDependencies(root)
+  const pairs = new Map()
+  for (const { source, target } of detailedEdges) {
+    pairs.set(`${source} -> ${target}`, { source, target })
+  }
+  const edges = [...pairs.values()]
+  const unknown = files.filter((file) => !moduleInfo(root, path.join(root, file), policy))
     .map((file) => ({ kind: 'unknown_module_path', source: file, target: file }))
   const direct = edges.flatMap((edge) => {
     const kind = directViolation(root, edge, policy)
@@ -287,10 +282,14 @@ export function formatViolation(violation) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-  const configPath = path.join(root, 'architecture-boundaries.json')
-  const config = JSON.parse(fs.readFileSync(configPath, 'utf8'))
-  const violations = newViolations(root, config)
+  if (process.argv.includes('--graph')) {
+    const graph = scanDependencies(root)
+    const files = graph.files.map(file => ({ file, module: moduleInfo(root, path.join(root, file))?.name ?? null }))
+    process.stdout.write(`${JSON.stringify({ files, edges: graph.edges }, null, 2)}\n`)
+    process.exit(0)
+  }
 
+  const violations = newViolations(root)
   if (process.argv.includes('--list')) {
     process.stdout.write(`${JSON.stringify(violations, null, 2)}\n`)
     process.exit(0)
@@ -302,5 +301,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     process.exit(1)
   }
 
-  console.log(`Architecture boundaries passed (${config.existingViolations.length} temporary exceptions, no new violations).`)
+  console.log(`Architecture boundaries passed (${DEFAULT_CONFIG.existingViolations.length} temporary exceptions, no new violations).`)
 }

@@ -4,8 +4,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, test } from 'node:test'
 import {
-  collectCrossDomainEdges,
-  isPublicInterfaceEdge,
   newViolations,
 } from './check-architecture.mjs'
 
@@ -36,10 +34,10 @@ test('resolves relative, aliased, re-exported and dynamic literal imports', () =
     'src/chat/dynamic.ts': "void import('../settings/a')",
     'src/settings/a.ts': 'export const a = 1',
   })
-  assert.deepEqual(collectCrossDomainEdges(root), [
-    { source: 'src/chat/alias.ts', target: 'src/settings/a.ts' },
-    { source: 'src/chat/dynamic.ts', target: 'src/settings/a.ts' },
-    { source: 'src/chat/relative.ts', target: 'src/settings/a.ts' },
+  assert.deepEqual(newViolations(root), [
+    { kind: 'deep_feature_import', source: 'src/chat/alias.ts', target: 'src/settings/a.ts' },
+    { kind: 'deep_feature_import', source: 'src/chat/dynamic.ts', target: 'src/settings/a.ts' },
+    { kind: 'deep_feature_import', source: 'src/chat/relative.ts', target: 'src/settings/a.ts' },
   ])
 })
 
@@ -51,8 +49,6 @@ test('allows a feature to depend only on another feature public interface', () =
     'src/settings/internal.ts': 'export const value = 1',
   })
 
-  const edges = collectCrossDomainEdges(root)
-  assert.equal(edges.some(isPublicInterfaceEdge), true)
   assert.deepEqual(newViolations(root, { existingViolations: [] }), [{
     kind: 'deep_feature_import',
     source: 'src/chat/blocked.ts',

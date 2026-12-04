@@ -25,7 +25,9 @@ AppState (composition root)
   └─ Settings persistence gate + platform focus owner
 ```
 
-`architecture-boundaries.json` declares logical Modules and their roles. `npm run architecture:check` resolves static, type-only, re-exported and literal dynamic TypeScript imports. It checks both the file graph and the graph aggregated by declared Module, reports an exact edge witness for every Module cycle, and rejects adapter-to-feature and other disallowed reverse edges. Cross-feature edges must target a `public/*` module, except at the explicit composition roots (`App.tsx`, `Lens.tsx`, and `main.tsx`). Unmapped source paths fail closed. The temporary violation baseline is empty; a green graph proves dependency direction, not platform behavior.
+`architecture-boundaries.json` declares logical Modules and their roles. `npm run architecture:check` resolves static, type-only, re-exported and literal dynamic TypeScript imports. It checks both the file graph and the graph aggregated by declared Module, reports an exact edge witness for every Module cycle, and rejects adapter-to-feature and other disallowed reverse edges. Cross-feature edges must target a `public/*` module, except at the explicit composition roots declared in the boundary manifest. Unmapped source paths fail closed. The temporary violation baseline is empty; a green graph proves dependency direction, not platform behavior.
+
+Run `node scripts/check-architecture.mjs --graph` to export the resolved frontend graph as JSON. It lists each file with its declared owner and each import with its source line, specifier and kind. Isolated production TypeScript files and imported local JSON resources are included. Vite glob discovery (the extension catalog and bundled experts), IPC calls, CSS and native dependencies are outside this graph. See the [governance inventory](research/architecture-governance.md) for their entry points.
 
 ## Frontend owners
 
