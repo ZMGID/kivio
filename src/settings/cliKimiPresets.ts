@@ -1,4 +1,4 @@
-import { escapeTomlKey, readTomlField, tomlString } from './cliPresetToml'
+import { escapeTomlKey, presetTableKey, presetTomlSections, readTomlField, tomlString } from './cliPresetToml'
 
 /**
  * Kimi Code CLI 第三方供应商：落盘到 `~/.kimi-code/config.toml`。
@@ -149,44 +149,6 @@ export function buildKimiConfigToml(fields: KimiProviderFields): string {
   return lines.join('\n')
 }
 
-type TomlSection = { header: string; body: string }
-
-function parseTomlSections(text: string): TomlSection[] {
-  const lines = text.split(/\r?\n/)
-  const sections: TomlSection[] = []
-  let header = ''
-  let body: string[] = []
-  const flush = () => {
-    if (!header && body.every((line) => !line.trim())) {
-      body = []
-      return
-    }
-    sections.push({ header, body: body.join('\n') })
-    body = []
-  }
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (/^\[.+\]$/.test(trimmed)) {
-      flush()
-      header = trimmed.slice(1, -1)
-      continue
-    }
-    body.push(line)
-  }
-  flush()
-  return sections
-}
-
-function parseSectionKey(header: string): { table: string; key: string } | null {
-  // providers.foo / providers."foo-bar" / models."a/b"
-  const m = header.match(/^(providers|models)\.(?:"([^"]+)"|'([^']+)'|(.+))$/)
-  if (!m) return null
-  return {
-    table: m[1]!,
-    key: m[2] || m[3] || (m[4] ?? '').trim(),
-  }
-}
-
 /**
  * 从 config.toml 片段抽出结构化字段。
  * 优先读 default_model 指向的 provider；否则取第一个 [providers.*]。
@@ -200,15 +162,14 @@ export function parseKimiConfigToml(configToml: string): KimiProviderFields {
     }
   }
 
-  const sections = parseTomlSections(configToml)
+  const sections = presetTomlSections(configToml)
   const top = sections.find((s) => !s.header)?.body ?? ''
   const defaultAlias = readTomlField(top, 'default_model')
     || readTomlField(configToml, 'default_model')
 
   const providerSections = sections.flatMap((s) => {
-    const parsed = parseSectionKey(s.header)
-    if (!parsed || parsed.table !== 'providers') return []
-    return [{ id: parsed.key, body: s.body }]
+    const id = presetTableKey(s.header, 'providers')
+    return id ? [{ id, body: s.body }] : []
   })
 
   let providerId = ''
@@ -226,8 +187,8 @@ export function parseKimiConfigToml(configToml: string): KimiProviderFields {
     : 'openai'
 
   const models: KimiModelFields[] = sections.flatMap((s) => {
-    const parsed = parseSectionKey(s.header)
-    if (!parsed || parsed.table !== 'models') return []
+    const alias = presetTableKey(s.header, 'models')
+    if (!alias) return []
     const body = s.body
     const provider = readTomlField(body, 'provider')
     if (providerId && provider && provider !== providerId) return []
@@ -235,13 +196,13 @@ export function parseKimiConfigToml(configToml: string): KimiProviderFields {
     if (
       providerId
       && !provider
-      && !parsed.key.startsWith(`${providerId}/`)
+      && !alias.startsWith(`${providerId}/`)
       && providerSections.length > 0
     ) {
       return []
     }
     const model = readTomlField(body, 'model')
-      || (parsed.key.includes('/') ? parsed.key.slice(parsed.key.indexOf('/') + 1) : parsed.key)
+      || (alias.includes('/') ? alias.slice(alias.indexOf('/') + 1) : alias)
     if (!model) return []
     return [{
       model,

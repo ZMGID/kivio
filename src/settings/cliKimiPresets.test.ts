@@ -38,15 +38,15 @@ describe('cliKimiPresets', () => {
   it('round-trips parse ↔ build', () => {
     const source = `default_model = "xb/gpt-5.6"
 
-[providers.xb]
+[providers.xb] # backend
 type = "openai"
 base_url = "https://xb1520.com/v1"
-api_key = "sk-756a"
+api_key = 'key#fragment' # credential
 
 [models."xb/gpt-5.6"]
 provider = "xb"
 model = "gpt-5.6"
-max_context_size = 272_000
+max_context_size = 272_000 # tokens
 display_name = "GPT 5.6"
 `
     const fields = parseKimiConfigToml(source)
@@ -54,7 +54,7 @@ display_name = "GPT 5.6"
       providerId: 'xb',
       type: 'openai',
       baseUrl: 'https://xb1520.com/v1',
-      apiKey: 'sk-756a',
+      apiKey: 'key#fragment',
       defaultModel: 'gpt-5.6',
     })
     expect(fields.models).toEqual([
@@ -66,7 +66,7 @@ display_name = "GPT 5.6"
       providerId: 'xb',
       type: 'openai',
       baseUrl: 'https://xb1520.com/v1',
-      apiKey: 'sk-756a',
+      apiKey: 'key#fragment',
       defaultModel: 'gpt-5.6',
     })
     expect(again.models[0]?.model).toBe('gpt-5.6')
