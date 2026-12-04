@@ -7,22 +7,10 @@ import {
   type KnowledgeBaseConfig,
 } from '../api/tauri'
 import { type Lang } from '../components/i18n'
+import { DEFAULT_KNOWLEDGE_BASE_CONFIG } from '../generated/knowledgeBase'
 import { Toggle, SettingsGroup, SliderField } from './components'
 import { DocumentProcessingPanel } from './DocumentProcessingPanel'
 import { RetrievalPanel } from './RetrievalPanel'
-
-const DEFAULT: KnowledgeBaseConfig = {
-  hybridEnabled: true,
-  weightVector: 1,
-  weightKeyword: 1,
-  rerankProviderId: '',
-  rerankModel: '',
-  chunkTokens: 480,
-  topK: 5,
-  candidateK: 60,
-  rerankTopK: 20,
-  minScore: 0,
-}
 
 export function KnowledgeRagPanel({
   providers,
@@ -38,14 +26,14 @@ export function KnowledgeRagPanel({
   lang: Lang
   docProcessing?: DocumentProcessingConfig
   onChangeDocProcessing: (next: DocumentProcessingConfig) => void
-  kbConfig?: KnowledgeBaseConfig
+  kbConfig?: Partial<KnowledgeBaseConfig>
   onChangeKbConfig: (next: KnowledgeBaseConfig) => void
   /** knowledge_search 工具开关（chatTools.nativeTools.knowledgeSearch）。 */
   ragEnabled: boolean
   onToggleRag: (v: boolean) => void
 }) {
   const t = (zh: string, en: string) => (lang === 'zh' ? zh : en)
-  const cfg: KnowledgeBaseConfig = { ...DEFAULT, ...kbConfig }
+  const cfg: KnowledgeBaseConfig = { ...DEFAULT_KNOWLEDGE_BASE_CONFIG, ...kbConfig }
   const patch = (u: Partial<KnowledgeBaseConfig>) => onChangeKbConfig({ ...cfg, ...u })
 
   return (

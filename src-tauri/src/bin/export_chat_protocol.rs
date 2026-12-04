@@ -28,6 +28,7 @@ use kivio::chat::sub_agent::{
     },
 };
 use kivio::external_agents::types::{CapabilitySupport, ProviderCapabilities};
+use kivio::settings::KnowledgeBaseConfig;
 use schemars::schema_for;
 use serde_json::Value;
 use ts_rs::{Config, TS};
@@ -353,9 +354,21 @@ fn main() {
         WebDavDownload::decl(&config),
     ];
     let webdav = typescript_module("", &webdav);
+    let knowledge_base = typescript_module(
+        "",
+        &[
+            KnowledgeBaseConfig::decl(&config),
+            format!(
+                "const DEFAULT_KNOWLEDGE_BASE_CONFIG: Readonly<KnowledgeBaseConfig> = {}",
+                serde_json::to_string_pretty(&KnowledgeBaseConfig::default())
+                    .expect("serialize knowledge base defaults")
+            ),
+        ],
+    );
     let results = [
         write_or_check(&directory.join("bots.ts"), &bots_typescript(&config), check),
         write_or_check(&directory.join("webdav.ts"), &webdav, check),
+        write_or_check(&directory.join("knowledgeBase.ts"), &knowledge_base, check),
         write_or_check(&directory.join("mediaStation.ts"), &media, check),
         write_or_check(&directory.join("chatProtocol.ts"), &typescript(), check),
         write_or_check(

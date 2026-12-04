@@ -1874,7 +1874,7 @@ impl Default for DocumentProcessingConfig {
 
 /// 知识库检索配置：hybrid(向量+关键词 RRF) 权重 + 可选全局 rerank。
 /// 只配 embedding 即可用：hybrid 免配可关，rerank 留空即关、失败降级。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase", default)]
 pub struct KnowledgeBaseConfig {
     /// 是否启用关键词(BM25)+向量 hybrid 融合（关掉=纯向量）。
