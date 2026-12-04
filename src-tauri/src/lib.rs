@@ -827,6 +827,8 @@ pub fn run() {
             mcp::registry::chat_mcp_list_tool_defs,
             mcp::registry::chat_mcp_reload_server,
             mcp::registry::chat_mcp_warmup,
+            mcp::registry::mcp_app_load_resource,
+            mcp::registry::mcp_app_call_tool,
             connectors::connector_oauth_connect,
             connectors::connector_oauth_cancel,
             market::market_snapshot,

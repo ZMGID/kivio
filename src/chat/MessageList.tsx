@@ -21,6 +21,7 @@ import type { QueuedMessage } from './hooks/useMessageQueue'
 import { QueuedMessages } from './QueuedMessages'
 import { isNativeTaskToolCall, isSubagentTimelineSegment, userSteerId, userFollowUpId } from './segments'
 import { MessageBubble, type TurnWorkDisclosure } from './MessageBubble'
+import { MessagePromptSenderContext } from './messagePromptSender'
 import { DelegationProjectionContext, isDelegationPending, OpenDelegatedConversation, useDelegationProjection } from './delegation'
 import { DegradedAnswerCard } from './DegradedAnswerCard'
 import { MessageGroup } from './MessageGroup'
@@ -148,6 +149,7 @@ export interface MessageListProps {
   messageDeleteLabel?: string
   onSaveMessageToNote?: (messageId: string) => Promise<boolean>
   onExecuteAgentPlan?: (messageId: string) => Promise<void> | void
+  onSendPrompt?: (prompt: string) => void
   // 多模型一问多答（任务 06-30）：多答组「选中条」映射 + 点选回调。
   groupSelections?: Record<string, string>
   onSetGroupSelection?: (groupId: string, messageId: string) => void
@@ -3266,7 +3268,11 @@ function MessageListBase({
 
 // memo：列表本身订阅 streamingStore，父级 Chat 重渲（非流式 state 变化）时不跟着白渲。
 export const MessageList = memo(function MessageList(props: MessageListProps) {
-  return <ExternalSubagentRuntimeContext.Provider value={props.externalAgentId}>
-    <MessageListBase {...props} />
-  </ExternalSubagentRuntimeContext.Provider>
+  return (
+    <ExternalSubagentRuntimeContext.Provider value={props.externalAgentId}>
+      <MessagePromptSenderContext.Provider value={props.onSendPrompt}>
+        <MessageListBase {...props} />
+      </MessagePromptSenderContext.Provider>
+    </ExternalSubagentRuntimeContext.Provider>
+  )
 })

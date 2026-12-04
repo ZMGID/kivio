@@ -202,4 +202,46 @@ describe('HtmlFrame', () => {
     expect(screen.getByText('Unavailable')).toBeVisible()
     expect(screen.queryByTitle('HTML 预览')).toBeNull()
   })
+
+  it('forwards prompt messages only from mounted frames with active user activation', () => {
+    const onSendPrompt = vi.fn()
+    render(<HtmlFrame src={src} title="Interactive" onOpenInBrowser={openBrowser} onSendPrompt={onSendPrompt} />)
+    const iframe = screen.getByTitle('Interactive') as HTMLIFrameElement
+
+    Object.defineProperty(navigator, 'userActivation', { configurable: true, value: { isActive: false } })
+    send(iframe.contentWindow, 'prompt', 'Compare Q3 vs Q4')
+    expect(onSendPrompt).not.toHaveBeenCalled()
+
+    Object.defineProperty(navigator, 'userActivation', { configurable: true, value: { isActive: true } })
+    send(window, 'prompt', 'Spoofed prompt')
+    send(iframe.contentWindow, 'prompt', '   ')
+    send(iframe.contentWindow, 'prompt', 'x'.repeat(4001))
+    expect(onSendPrompt).not.toHaveBeenCalled()
+
+    send(iframe.contentWindow, 'prompt', '  Compare Q3 vs Q4  ')
+    expect(onSendPrompt).toHaveBeenCalledOnce()
+    expect(onSendPrompt).toHaveBeenCalledWith('Compare Q3 vs Q4')
+  })
+
+  it('streams liveHtml DOM patches into the mounted iframe without reloading it', () => {
+    vi.useFakeTimers()
+    try {
+      const { rerender } = render(
+        <HtmlFrame src={src} title="Live" liveHtml="<p>step 1</p>" onOpenInBrowser={openBrowser} />,
+      )
+      const iframe = screen.getByTitle('Live') as HTMLIFrameElement
+      const post = vi.spyOn(iframe.contentWindow!, 'postMessage')
+      fireEvent.load(iframe)
+      expect(post).toHaveBeenCalledWith({ kivioHtmlPreview: 'patch', value: '<p>step 1</p>' }, '*')
+
+      post.mockClear()
+      rerender(<HtmlFrame src={src} title="Live" liveHtml="<p>step 2</p>" onOpenInBrowser={openBrowser} />)
+      rerender(<HtmlFrame src={src} title="Live" liveHtml="<p>step 3</p>" onOpenInBrowser={openBrowser} />)
+      act(() => { vi.advanceTimersByTime(150) })
+      expect(post).toHaveBeenCalledWith({ kivioHtmlPreview: 'patch', value: '<p>step 3</p>' }, '*')
+      expect(screen.getByTitle('Live')).toBe(iframe)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

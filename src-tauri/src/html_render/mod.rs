@@ -34,6 +34,30 @@ const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) const THEME_GUIDE: &str = "Use :root theme vars, e.g. --foreground, --background, --card, --border, --chart-1 through --chart-6, --radius, --font-sans/--font-mono; no fixed colors.";
 pub(crate) const LAYOUT_GUIDE: &str = "Fluid column (~728px desktop/360px phone). html/body/outer: no background/card/border/banner title/side padding. Background boxes: 16px padding, var(--radius). Charts: fixed px height. Content height; no vh/svh/lvh/dvh or html/body height:100%.";
+pub(crate) const INTERACTION_GUIDE: &str = "Interactive controls may call window.sendPrompt(text) inside a user click handler to send a follow-up message to the chat.";
+
+pub(crate) fn design_guidelines(topic: &str) -> Result<&'static str, String> {
+    match topic.trim().to_ascii_lowercase().as_str() {
+        "chart" => Ok(
+            "Chart guidelines: wrap each canvas/SVG in a relative container with an explicit px height (e.g. 260-360px); never use % or vh heights. Use --chart-1..--chart-6 for series, --muted-foreground for ticks/axes, --border for subtle gridlines, and tabular-nums for values. Show interactive hover tooltips and a compact inline legend.",
+        ),
+        "diagram" => Ok(
+            "Diagram guidelines: use inline SVG with explicit viewBox and width=\"100%\" height=\"auto\"; keep text >= 12px in var(--font-sans); use var(--card) fills, var(--border) strokes, and var(--chart-1..6) accent strokes so both light and dark themes remain legible. Keep labels short and avoid overlapping connectors.",
+        ),
+        "dashboard" => Ok(
+            "Dashboard guidelines: keep outer body transparent with no wrapper card or top banner. Use a responsive CSS grid (grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)), gap: 12px) for KPI tiles in var(--card) with 1px solid var(--border), 16px padding, and var(--radius). Highlight one primary takeaway and let tables scroll horizontally inside overflow-x:auto.",
+        ),
+        "interactive" => Ok(
+            "Interactive guidelines: keep local filtering, tabs, sliders, and toggles instant in inline JS without network fetches. For actions that should continue the conversation (drill-down, confirm selection, compare option), call window.sendPrompt('...') directly inside a button click handler. Provide clear hover/focus states with var(--accent) and var(--ring).",
+        ),
+        "all" => Ok(
+            "Generative UI guidelines: (1) Theme: use only :root vars (--background, --foreground, --card, --muted, --border, --accent, --chart-1..6, --radius, --font-sans, --font-mono), never hardcode light/dark hex. (2) Layout: fluid 360-728px column, transparent body, no outer frame or vh units, fixed px heights for charts. (3) Charts/Diagrams: inline SVG with viewBox or fixed-height canvas with tooltips and tabular-nums. (4) Interaction: local state in inline JS; call window.sendPrompt(text) inside click handlers to drive follow-up turns.",
+        ),
+        other => Err(format!(
+            "Unknown guidelines topic '{other}'. Expected one of: chart, diagram, dashboard, interactive, all."
+        )),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1219,7 +1243,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": HTML_RENDER_TOOL,
-            "description": format!("Show finished HTML above final reply; do not announce/restate it. {page_rules} {LAYOUT_GUIDE} {THEME_GUIDE}"),
+            "description": format!("Show finished HTML above final reply; do not announce/restate it. {page_rules} {LAYOUT_GUIDE} {THEME_GUIDE} {INTERACTION_GUIDE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1232,13 +1256,14 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": HTML_PREVIEW_TOOL,
-            "description": format!("Check before html_render: PNG screenshot, contentHeight, console, missing images. Browser installing? Retry in a minute. {page_rules} {LAYOUT_GUIDE} {THEME_GUIDE}"),
+            "description": format!("Check before html_render: PNG screenshot, contentHeight, console, missing images; optionally load design guidelines (pass guidelines with html=\"\" to fetch guidelines without launching a browser). Browser installing? Retry in a minute. {page_rules} {LAYOUT_GUIDE} {THEME_GUIDE} {INTERACTION_GUIDE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "html": {"type": "string", "minLength": 1, "maxLength": MAX_HTML_INPUT, "description": "Complete document."},
+                    "html": {"type": "string", "minLength": 0, "maxLength": MAX_HTML_INPUT, "description": "Complete document, or empty string when only requesting guidelines."},
                     "width": {"type": "integer", "minimum": MIN_PREVIEW_WIDTH, "maximum": MAX_PREVIEW_WIDTH, "default": COLUMN_WIDTH, "description": "Viewport CSS px; ~390 for phones."},
                     "appearance": {"type": "string", "enum": ["dark", "light"], "default": "dark"},
+                    "guidelines": {"type": "string", "enum": ["chart", "diagram", "dashboard", "interactive", "all"], "description": "Optional topic to return concise Generative UI design guidelines."},
                     "steps": {"description":"Optional ordered actions on this isolated HTML page before the screenshot. Each produces an observation.", "type":"array","maxItems":16,"items":schemars::schema_for!(browser::PreviewStep)}
                 },
                 "required": ["html"]
@@ -1321,6 +1346,28 @@ pub(crate) async fn call_tool(
             render_result(reference)
         }
         HTML_PREVIEW_TOOL => {
+            let html = string_arg(args, "html")?;
+            let guidelines_topic = if args.get("guidelines").is_some() {
+                Some(string_arg(args, "guidelines")?)
+            } else {
+                None
+            };
+            let guidelines_text = match guidelines_topic {
+                Some(topic) => Some(design_guidelines(topic)?),
+                None => None,
+            };
+            if html.trim().is_empty() {
+                if let Some(guide) = guidelines_text {
+                    let metadata = json!({
+                        "guidelines": guide,
+                    });
+                    return Ok(HtmlToolResult {
+                        text: guide.to_string(),
+                        structured: Some(metadata),
+                        image_png_base64: None,
+                    });
+                }
+            }
             let width = if args.get("width").is_some() {
                 Some(integer_arg(args, "width")?)
             } else {
@@ -1341,16 +1388,8 @@ pub(crate) async fn call_tool(
                 None => Vec::new(),
                 _ => return Err("steps must be an array of up to 16 preview actions".into()),
             };
-            let output = preview(
-                app,
-                conversation_id,
-                string_arg(args, "html")?,
-                width,
-                appearance,
-                steps,
-            )
-            .await?;
-            let metadata = json!({
+            let output = preview(app, conversation_id, html, width, appearance, steps).await?;
+            let mut metadata = json!({
                 "width": output.width,
                 "contentHeight": output.content_height,
                 "capturedHeight": output.captured_height,
@@ -1358,6 +1397,9 @@ pub(crate) async fn call_tool(
                 "missingImages": output.missing_images,
                 "observations": output.observations,
             });
+            if let Some(guide) = guidelines_text {
+                metadata["guidelines"] = json!(guide);
+            }
             let text = serde_json::to_string(&metadata).map_err(|error| error.to_string())?;
             Ok(HtmlToolResult {
                 text,
@@ -1509,6 +1551,14 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("--chart-6"));
+        assert!(definitions[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("window.sendPrompt"));
+        for topic in ["chart", "diagram", "dashboard", "interactive", "all"] {
+            assert!(!design_guidelines(topic).unwrap().is_empty(), "{topic}");
+        }
+        assert!(design_guidelines("unknown").is_err());
     }
 
     #[test]

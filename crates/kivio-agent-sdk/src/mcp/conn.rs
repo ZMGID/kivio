@@ -115,8 +115,17 @@ impl KivioClientHandler {
 
 impl ClientHandler for KivioClientHandler {
     fn get_info(&self) -> ClientConfig {
+        let mut extensions = rmcp::model::ExtensionCapabilities::new();
+        let mut ui_extension = rmcp::model::JsonObject::new();
+        ui_extension.insert(
+            "mimeTypes".to_string(),
+            serde_json::json!(["text/html;profile=mcp-app"]),
+        );
+        extensions.insert("io.modelcontextprotocol/ui".to_string(), ui_extension);
+        let mut capabilities = ClientCapabilities::default();
+        capabilities.extensions = Some(extensions);
         ClientConfig::new(
-            ClientCapabilities::default(),
+            capabilities,
             Implementation::new("Kivio", env!("CARGO_PKG_VERSION")),
         )
         .with_protocol_version(LEGACY_PROTOCOL_VERSION)

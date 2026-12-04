@@ -233,6 +233,7 @@ mod tests {
             annotations: Some(
                 serde_json::json!({ "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }),
             ),
+            meta: None,
         }
     }
 

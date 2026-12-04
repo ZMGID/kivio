@@ -2191,6 +2191,22 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     setStreamErrorForConversation,
   ])
 
+  const handleSendInteractivePrompt = useCallback((prompt: string) => {
+    const trimmed = prompt.trim()
+    const conversation = currentConversation
+    if (!trimmed || !conversation) return
+    if (executionOwner.snapshot(conversation.id).inFlight) {
+      handleSendWhileRunning(trimmed, [])
+      return
+    }
+    void handleSendMessage(trimmed, [], { conversationOverride: conversation })
+  }, [
+    currentConversation,
+    executionOwner,
+    handleSendMessage,
+    handleSendWhileRunning,
+  ])
+
   useEffect(() => {
     let cancelled = false
     const disposers: Array<() => void> = []
@@ -2928,6 +2944,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       messageDeleteLabel: usesExternalRuntime ? i18n[uiLang].dialogDelete : i18n[uiLang].chatMessageRemoveFromBranch,
       onSaveMessageToNote: handleSaveMessageToNote,
       onExecuteAgentPlan: handleExecuteAgentPlan,
+      onSendPrompt: handleSendInteractivePrompt,
       onSetGroupSelection: handleSetGroupSelection,
       compactionInProgress: contextCompressing,
       animateClearBoundaryId: animateClearBoundaryId,
@@ -2951,6 +2968,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     handleSidebarSelectConversation,
     handleDeleteMessage,
     handleExecuteAgentPlan,
+    handleSendInteractivePrompt,
     handleForkMessage,
     handleRegenerateMessage,
     handleReplyWithModel,

@@ -414,7 +414,7 @@ async fn run_external_cli_reply_owned(
     let schedule_mcp = kivio_mcp && settings.chat_tools.native_tools.scheduled_tasks;
     if !is_slash && kivio_mcp {
         daemon_instructions.push_str("\n\n");
-        daemon_instructions.push_str(crate::chat::orchestration::cli_runtime_instructions(
+        daemon_instructions.push_str(&crate::chat::orchestration::cli_runtime_instructions(
             app,
             conversation,
         ));

@@ -64,6 +64,8 @@ interface ChatMarkdownProps {
   citations?: Map<CitationKey, CitationView>
   /** 已完成助手回答才传入；ChatMarkdown 负责把同一份规范化 Markdown 的标题注册给消息目录。 */
   outlineSource?: ChatMarkdownOutlineSource
+  /** 沙箱页面通过 window.sendPrompt(text) 回传消息时调用的会话发送入口。 */
+  onSendPrompt?: (prompt: string) => void
 }
 
 const EMPTY_ARTIFACTS: ChatToolArtifact[] = []
@@ -739,12 +741,36 @@ function htmlPreviewSrcDoc(html: string): string {
 
 function HtmlCodePreview({ html }: { html: string }) {
   const t = useT()
+  const { onSendPrompt } = useContext(MarkdownReferencesContext)
   const [view, setView] = useState<'preview' | 'source'>('preview')
+  const [livePreview, setLivePreview] = useState(false)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+  const [livePreviewUrl, setLivePreviewUrl] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
-  // Avoid reloading the frame on every streaming delta.
+  // Avoid reloading the frame on every streaming delta; opt-in live preview streams DOM patches into one frame.
   const streaming = useContext(MarkdownStreamingContext)
   const showPreview = view === 'preview' && !streaming
+  const showLiveStream = view === 'preview' && streaming && livePreview
+
+  useEffect(() => {
+    if (!showLiveStream) {
+      setLivePreviewUrl(null)
+      return
+    }
+    let active = true
+    let id: string | null = null
+    void api.createHtmlPreview('<!doctype html><html><head></head><body></body></html>').then((preview) => {
+      id = preview.id
+      if (active) setLivePreviewUrl(preview.url)
+      else void api.releaseHtmlPreview(preview.id).catch(() => {})
+    }).catch(() => {
+      if (active) setLivePreview(false)
+    })
+    return () => {
+      active = false
+      if (id) void api.releaseHtmlPreview(id).catch(() => {})
+    }
+  }, [showLiveStream])
 
   useEffect(() => {
     if (!showPreview || !html) return
@@ -781,15 +807,30 @@ function HtmlCodePreview({ html }: { html: string }) {
 
   if (streaming) {
     return (
-      <div className="not-prose my-3 flex items-center gap-2 text-[13px] text-[var(--text-muted)]" role="status">
-        <Loader2 size={14} className="animate-spin" />
-        {t.chatMdGeneratingPage.replace('{n}', String(html.split('\n').length))}
+      <div className="not-prose my-3">
+        <div className="flex items-center gap-2 text-[13px] text-[var(--text-muted)]" role="status">
+          <Loader2 size={14} className="animate-spin" />
+          <span>{t.chatMdGeneratingPage.replace('{n}', String(html.split('\n').length))}</span>
+          {!livePreview && (
+            <Button size="sm" variant="ghost" onClick={() => setLivePreview(true)}>
+              {t.chatMdViewPreview}
+            </Button>
+          )}
+        </div>
+        {showLiveStream && (
+          <HtmlFrame
+            src={livePreviewUrl}
+            liveHtml={htmlPreviewSrcDoc(html)}
+            onOpenInBrowser={openInBrowser}
+            onSendPrompt={onSendPrompt}
+          />
+        )}
       </div>
     )
   }
   if (view === 'source') return source(true)
   return <HtmlFrame src={previewUrl} fullscreenHtml={html} onSource={() => setView('source')} onOpenInBrowser={openInBrowser}
-    failed={failed} fallback={source(false)} />
+    onSendPrompt={onSendPrompt} failed={failed} fallback={source(false)} />
 }
 
 /** Decode complete SVG snapshots offscreen; an unfinished delta never clears the last picture. */
@@ -1535,6 +1576,7 @@ const MarkdownReferencesContext = createContext<{
   citations?: ReadonlyMap<CitationKey, CitationView>
   conversationId?: string | null
   onImageClick?: ChatMarkdownProps['onImageClick']
+  onSendPrompt?: ChatMarkdownProps['onSendPrompt']
 }>({ artifacts: new Map(), artifactLookup: new Map() })
 
 function MarkdownArtifactReference({ url, label, image }: { url: string; label: string; image: boolean }) {
@@ -1782,6 +1824,7 @@ function ChatMarkdownComponent({
   variant = 'default',
   citations,
   outlineSource,
+  onSendPrompt,
 }: ChatMarkdownProps) {
   const streaming = useContext(MarkdownStreamingContext)
   // 出字中按节奏显示新增文字；完成或停止时立即显示全文。
@@ -1794,7 +1837,8 @@ function ChatMarkdownComponent({
     citations,
     conversationId,
     onImageClick,
-  }), [artifacts, citations, conversationId, onImageClick])
+    onSendPrompt,
+  }), [artifacts, citations, conversationId, onImageClick, onSendPrompt])
 
   return (
     <div
@@ -1825,7 +1869,8 @@ function ChatMarkdownComponent({
 // replacing an artifact (even with the same ID) must invalidate this boundary.
 export const ChatMarkdown = memo(ChatMarkdownComponent, (previous, next) => {
   if (previous.content !== next.content || previous.conversationId !== next.conversationId
-    || previous.onImageClick !== next.onImageClick || previous.variant !== next.variant) return false
+    || previous.onImageClick !== next.onImageClick || previous.onSendPrompt !== next.onSendPrompt
+    || previous.variant !== next.variant) return false
   const previousArtifacts = previous.artifacts ?? EMPTY_ARTIFACTS
   const nextArtifacts = next.artifacts ?? EMPTY_ARTIFACTS
   if (previousArtifacts !== nextArtifacts && (previousArtifacts.length !== nextArtifacts.length

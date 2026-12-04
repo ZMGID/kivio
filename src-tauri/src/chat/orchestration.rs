@@ -60,20 +60,43 @@ pub(crate) const BOT_EVENT_OWNER: &str = "@bot-event";
 pub(crate) const SUBMIT_OUTPUT_TOOL_NAME: &str = "kivio_submit_output";
 pub(crate) const SUBMIT_OUTPUT_DESCRIPTION: &str = "Submit this turn's structured JSON result in `value` when the prompt requested an output_schema. Validation errors explain what did not match so you can fix `value` and call again; the parent reads the accepted output via task_status.";
 
-pub(crate) fn cli_runtime_instructions(
-    app: &AppHandle,
-    conversation: &Conversation,
-) -> &'static str {
+pub(crate) fn cli_runtime_instructions(app: &AppHandle, conversation: &Conversation) -> String {
     let is_child = app
         .try_state::<OrchestrationQueue>()
         .is_some_and(|queue| queue.owner(&conversation.id).is_some());
     if is_read_only(conversation) {
-        return "## Kivio-server tools\nRead-only `Kivio-server` tools are available: call `orchestrator_capabilities` directly, or use `tool_search` + `tool_call` (or direct calls if dynamically loaded) to read threads (`kivio_thread_*`), projects/worktrees (`kivio_project_*`, `kivio_worktree_*`), GitHub PRs/issues/CI, previews (`html_preview`, `html_render`), and configured search/fetch/knowledge services.";
+        return "## Kivio-server tools\nRead-only `Kivio-server` tools are available: call `orchestrator_capabilities` directly, or use `tool_search` + `tool_call` (or direct calls if dynamically loaded) to read threads (`kivio_thread_*`), projects/worktrees (`kivio_project_*`, `kivio_worktree_*`), GitHub PRs/issues/CI, previews (`html_preview`, `html_render`), and configured search/fetch/knowledge services.".into();
     }
     if is_child {
-        return "## Kivio delegated task\nCarry out this delegated task directly; do not spawn subagents or call `delegate_task` unless the task explicitly asks. When the prompt specifies a JSON Schema, submit the matching value via `Kivio-server` `tool_call` with `name: \"kivio_submit_output\"` and `arguments: {\"value\": ...}`. Use `tool_search` when you need other `Kivio-server` tools.";
+        return "## Kivio delegated task\nCarry out this delegated task directly; do not spawn subagents or call `delegate_task` unless the task explicitly asks. When the prompt specifies a JSON Schema, submit the matching value via `Kivio-server` `tool_call` with `name: \"kivio_submit_output\"` and `arguments: {\"value\": ...}`. Use `tool_search` when you need other `Kivio-server` tools.".into();
     }
-    "## Kivio-server orchestration & tools\nOrdinary coding tasks need no Kivio-server tools.\n- Subagents: use your native subagent tool when staying on your own CLI, model catalog, and checkout. Use `delegate_task` when the user asks for another agent/CLI/provider/model (including `kivio`), an isolated Git worktree (`workspace_strategy: {\"kind\": \"worktree\"}`), structured `output_schema`, or cross-agent delegation. Call `orchestrator_capabilities` once before your first `delegate_task` (again only on error or a user-named runtime change). If a requested agent or model is unavailable, say so; never silently substitute or shell out to CLI binaries or `git worktree`.\n- Async wake & lifecycle: `delegate_task` defaults to `mode: \"async\"` and wakes this chat when idle. Each child starts with no parent history, so pass a self-contained `task` free of secrets. When a receipt includes `next`, continue other work or end your turn; never poll `task_status` or `sleep`. Cancel unneeded delegations with `tool_call` -> `task_cancel` (never `kivio_thread_interrupt`). Reserve `kivio_thread_launch` and `create_threads` for opening separate threads when asked, not for subagents.\n- Visuals & preview: for requested interactive charts, diagrams, or custom visuals, render inline with `html_render` (checking first with `html_preview`) instead of starting a local server; save `.png` files when asked for exportable images, and use `kivio_preview` only when live browser or dev-server inspection is requested.\n- Deferred tools: call `tool_search` for schemas, then `tool_call({ \"name\", \"arguments\" })` (or call directly if dynamically loaded) for `html_preview`, `kivio_preview`, `kivio_thread_*`, `kivio_project_*`, `kivio_worktree_*`, `kivio_workflow`, GitHub `pull_request_*` / `link_pull_request` / `watch_pull_request` / `ci_*` / `*_issue*`, `device_*`, `request_secret` (use instead of asking for secrets/passwords in chat), `send_to_user`, `kivio_environment_links`, and configured `kivio_web_search` / `kivio_web_fetch` / `kivio_knowledge_search` / `kivio_generate_image`."
+    cli_orchestration_prompt(conversation.agent_runtime.external_agent_id.as_deref())
+}
+
+fn cli_orchestration_prompt(agent_id: Option<&str>) -> String {
+    let native_tool = match agent_id {
+        Some("claude") => "Use the Claude tool exposed as `Agent` or `Task` in the foreground (`run_in_background: false`).",
+        Some("codex") => "Use `spawn_agent` and wait for its result.",
+        Some("opencode") => "Use the available OpenCode task tool with an allowed subagent.",
+        Some("gemini") => "Invoke a specialist advertised in this Gemini session through its agent tool.",
+        Some("kimi") => "Use Kimi's foreground `Agent`, or `AgentSwarm` for a batch when available.",
+        Some("pi") => "Use the Pi extension's `subagent` only if this session exposes it.",
+        Some("hermes") => "Use Hermes' own `delegate_task` from the delegation toolset. Host delegation uses the separate tool on the Kivio-server MCP server.",
+        Some("grok") => "Use the available Grok `task` or `spawn_subagent` tool and collect its output in this turn.",
+        Some("dsh") => "Use the subagent tool exposed by the active DSH profile, such as `subagent` or `subagent_fork`.",
+        Some("antigravity") => "Use the available Antigravity `invoke_subagent` or `swarm` add action.",
+        _ => "Use the native subagent tool exposed in this session.",
+    };
+    format!(
+        r#"## Kivio-server orchestration & tools
+Ordinary coding tasks need no Kivio-server tools.
+- For parallel work in this turn with the same CLI, provider, checkout and inherited settings, collect the result here. {native_tool} A model from your provider's own catalog qualifies. A role that runs another provider's model requires host delegation. As a child, do the assigned work yourself unless your task explicitly asks for further delegation.
+- Use Kivio-server's `delegate_task` when the user requests a background agent, a different CLI or provider (including the Kivio Agent), child settings beyond those inherited from this turn, an isolated checkout (`workspace_strategy: {{"kind": "worktree"}}`), schema-validated output (`output_schema`), or Kivio-managed delegation by name. If the user asks for a subagent and this session exposes no suitable native tool, use the host tool within the session's permissions.
+- Call `orchestrator_capabilities` once before your first Kivio-server `delegate_task` (again only on error or a user-named runtime change). If a requested agent or model is unavailable, say so; never silently substitute or shell out to CLI binaries or `git worktree`.
+- A Kivio-server `delegate_task` defaults to `mode: "async"` and wakes this chat when idle. Each child starts with no parent history, so pass a self-contained `task` free of secrets. When a receipt includes `next`, continue other work or end your turn; never poll `task_status` or `sleep`. Cancel unneeded delegations with `tool_call` -> `task_cancel` (never `kivio_thread_interrupt`). Reserve `kivio_thread_launch` and `create_threads` for opening separate threads when asked, not for subagents.
+- Visuals & preview: for requested interactive charts, diagrams, or custom visuals, render inline with `html_render` (checking first with `html_preview`) instead of starting a local server; save `.png` files when asked for exportable images, and use `kivio_preview` only when live browser or dev-server inspection is requested.
+- Deferred tools: call `tool_search` for schemas, then `tool_call({{ "name", "arguments" }})` (or call directly if dynamically loaded) for `html_preview`, `kivio_preview`, `kivio_thread_*`, `kivio_project_*`, `kivio_worktree_*`, `kivio_workflow`, GitHub `pull_request_*` / `link_pull_request` / `watch_pull_request` / `ci_*` / `*_issue*`, `device_*`, `request_secret` (use instead of asking for secrets/passwords in chat), `send_to_user`, `kivio_environment_links`, and configured `kivio_web_search` / `kivio_web_fetch` / `kivio_knowledge_search` / `kivio_generate_image`."#
+    )
 }
 
 pub(crate) fn builtin_runtime_instructions(
@@ -410,8 +433,8 @@ impl Tool {
         let string = || json!({"type":"string", "minLength":1});
         let page_size = || json!({"type":"integer","minimum":1,"maximum":20});
         let (description, mut properties, required) = match self {
-            Self::Capabilities => ("List available local CLI and Kivio agents, configured models, per-model reasoning options, inherited runtime config, delegation depth, and credential scope. Call once before your first delegate_task (and again only on error or a user-requested runtime change); use search to filter agents and models.", json!({"search":string()}),json!([])),
-            Self::CreateThreads => ("Create up to 20 standalone or background threads without waking this turn (not for subagent delegation; use delegate_task when you need results back). Each item takes a title, optional agent, provider_id, model, reasoning, workspace_strategy, and optional prompt to queue a turn. Keep request_id to resume the same batch.",json!({"threads":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"title":string(),"prompt":string(),"agent":string(),"provider_id":string(),"model":string(),"reasoning":string(),"project_id":string(),"workspace_strategy":workspace::strategy_schema()},"additionalProperties":false}},"request_id":string()}),json!(["threads"])),
+            Self::Capabilities => ("List available local CLI and Kivio agents, configured models, per-model reasoning options, inherited runtime config, delegation depth, and credential scope. Call once before your first Kivio-server delegate_task (and again only on error or a user-requested runtime change); use search to filter agents and models.", json!({"search":string()}),json!([])),
+            Self::CreateThreads => ("Create up to 20 standalone or background threads when the user asks for separate threads. Each item takes a title, optional agent, provider_id, model, reasoning, workspace_strategy, and optional prompt to queue a turn. Keep request_id to resume the same batch.",json!({"threads":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"title":string(),"prompt":string(),"agent":string(),"provider_id":string(),"model":string(),"reasoning":string(),"project_id":string(),"workspace_strategy":workspace::strategy_schema()},"additionalProperties":false}},"request_id":string()}),json!(["threads"])),
             Self::List => ("List accessible threads, projects, or agents. The agents view shows the native mode and whether choosing it needs confirmation.", json!({"limit":page_size(),"offset":{"type":"integer","minimum":0},"view":{"type":"string","enum":["threads","projects","agents"]},"project_id":string()}), json!([])),
             Self::Read => ("Read thread messages in chronological order. Page backwards using before_id, or forwards using after_id (empty string starts at the beginning). Activity includes tool outcomes, public question answers and attachment metadata. Read more tools for an item using item_id and tool_offset=next_tool_offset. For longer text, supply item_id and text_offset in characters.", json!({"thread_id":string(),"limit":page_size(),"before_id":string(),"after_id":{"type":"string"},"item_id":string(),"text_offset":{"type":"integer","minimum":0},"tool_offset":{"type":"integer","minimum":0},"view":{"enum":["messages","activity"]}}), json!([])),
             Self::Search => ("Find accessible threads by title or message text. Continue using next_offset.", json!({"query":{"type":"string","minLength":1,"maxLength":256},"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["query"])),
@@ -420,11 +443,11 @@ impl Tool {
             Self::Configure => ("Read the thread's current provider, model, reasoning level, and permission mode. Set model or reasoning (or \"default\" to clear reasoning override) with the same runtime. For a built-in thread, provider_id may select a configured provider.", json!({"thread_id":string(),"model":string(),"provider_id":string(),"reasoning":string()}), json!([])),
             Self::Transfer => ("Fork a persisted thread at message_id (default latest saved message). merge_back attaches visible text since that fork to the original thread's next message, up to 16,000 characters. status shows transfers and delivery.", json!({"thread_id":string(),"action":{"enum":["fork","merge_back","status"]},"target_thread_id":string(),"message_id":string()}), json!(["action"])),
             Self::Wait => ("Wait for a delegated task_id, a retained run_id, or the currently running replies of a thread (up to 60s). Idle threads return immediately. On timeout, if the result includes `next`, end your turn to receive the completion wake notice instead of polling; without `next`, call again.", json!({"thread_id":string(),"task_id":string(),"run_id":string(),"timeout_ms":{"type":"integer","minimum":1,"maximum":60000}}), json!([])),
-            Self::Launch => ("Create a standalone Kivio thread without starting a delegated task (only when the user asks to open a separate thread; use delegate_task for subagents). Optional agent, provider_id, model, and reasoning configure the target runtime (pass \"default\" to clear inherited reasoning). Defaults to this thread's workspace; project_id or workspace_strategy (root, existing_worktree, worktree) requires one-time approval.", json!({"title":string()}), json!(["title"])),
+            Self::Launch => ("Create a standalone Kivio thread when the user asks to open a separate thread. Optional agent, provider_id, model, and reasoning configure the target runtime (pass \"default\" to clear inherited reasoning). Defaults to this thread's workspace; project_id or workspace_strategy (root, existing_worktree, worktree) requires one-time approval.", json!({"title":string()}), json!(["title"])),
             Self::Send => ("Send text to an accessible thread. queue (default) starts a new turn when idle. steer requires a runtime accepting mid-turn input. auto tries steering, then queues. restart interrupts the active reply and queues a new turn. request_id deduplicates queued sends.", json!({"thread_id":string(),"text":string(),"request_id":string(),"mode":{"enum":["auto","queue","steer","restart"]}}), json!(["thread_id","text"])),
             Self::Interrupt => ("Stop a specific run or all active replies in an accessible destination thread; to cancel a delegated task and its child work, use task_cancel instead.", json!({"thread_id":string(),"run_id":string()}), json!(["thread_id"])),
             Self::Queue => ("List, read, edit, cancel, promote_to_steer, or reorder messages in a destination thread's send queue. Only queued messages can change. Reorder before before_id, or omit before_id to move to the end.", json!({"action":{"type":"string","enum":["list","read","edit","cancel","reorder","promote_to_steer"]},"thread_id":string(),"id":string(),"text":string(),"before_id":string(),"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["action"])),
-            Self::Delegate => ("Delegate an independent subagent task to a local CLI or Kivio agent in a new child thread with no parent history. Include self-contained context and requirements in task, and never put secrets in task. Default mode=async: chat callers receive a completion wake notice when idle unless wake_on_completion is false; when the receipt includes `next`, continue other work and end your turn instead of polling task_status. Choose an available agent, model, and reasoning (see orchestrator_capabilities; pass \"default\" to clear inherited reasoning), or inherit the current runtime; pass workspace_strategy={kind:\"worktree\"} for an isolated Git branch/checkout. Use mode=wait (up to 45s) or kivio_thread_wait (up to 60s) only if this turn must block for the result.", json!({"task":string(),"title":string(),"request_id":string(),"wake_on_completion":{"type":"boolean"},"mode":{"enum":["async","wait"]},"timeout_ms":{"type":"integer","minimum":1,"maximum":45000}}), json!(["task"])),
+            Self::Delegate => ("Delegate an independent subagent task when the user requests background execution, another runtime, separate settings or checkout, validated output, or this tool by name. Use the available native subagent tool for ordinary parallel work in this turn. The child starts with no parent history. Include self-contained context and requirements in task, and never put secrets in task. Default mode=async: chat callers receive a completion wake notice when idle unless wake_on_completion is false; when the receipt includes `next`, continue other work and end your turn instead of polling task_status. Choose an available agent, model, and reasoning (see orchestrator_capabilities; pass \"default\" to clear inherited reasoning), or inherit the current runtime; pass workspace_strategy={kind:\"worktree\"} for an isolated Git branch/checkout. Use mode=wait (up to 45s) or kivio_thread_wait (up to 60s) only if this turn must block for the result.", json!({"task":string(),"title":string(),"request_id":string(),"wake_on_completion":{"type":"boolean"},"mode":{"enum":["async","wait"]},"timeout_ms":{"type":"integer","minimum":1,"maximum":45000}}), json!(["task"])),
             Self::TaskStatus => ("Read one delegated task or queued message by task_id, returning work_state (working, waiting_for_children, result_available), response, and validated output. Do not poll a running task when its receipt says completion wakes this thread; a finished turn with work_state=waiting_for_children is still running child work. Reading a finished task marks it delivered. If you must block in the current turn, use kivio_thread_wait.", json!({"task_id":string()}), json!(["task_id"])),
             Self::TaskCancel => ("Cancel a queued or running delegated task by task_id, stopping its child thread's active/queued turns and descendant delegations. Finished results are retained.", json!({"task_id":string()}), json!(["task_id"])),
             Self::Schedule => {
@@ -2940,6 +2963,27 @@ mod tests {
 #[cfg(test)]
 mod kivio_agent_delegation_tests {
     use super::*;
+
+    #[test]
+    fn cli_prompt_names_only_the_current_agents_native_tools() {
+        for agent in registry::AGENT_DEFS {
+            let prompt = cli_orchestration_prompt(Some(agent.id));
+            for (owner, tool) in [
+                ("antigravity", "`invoke_subagent`"),
+                ("codex", "`spawn_agent`"),
+                ("kimi", "`AgentSwarm`"),
+                ("dsh", "`subagent_fork`"),
+            ] {
+                assert_eq!(
+                    prompt.contains(tool),
+                    agent.id == owner,
+                    "{}: {tool}",
+                    agent.id
+                );
+            }
+            assert!(prompt.len() < 4000, "{}", agent.id);
+        }
+    }
 
     fn conv_with_runtime(id: &str, runtime: AgentRuntimeConfig) -> Conversation {
         serde_json::from_value(json!({

@@ -71,4 +71,60 @@ describe('HTML render timeline', () => {
     expect(api.htmlRenderUrl('conv_../other', attachmentId)).toBeNull()
     expect(convertFileSrc).not.toHaveBeenCalled()
   })
+
+  it('forwards interactive prompt actions from html_render pages to onSendPrompt', () => {
+    const onSendPrompt = vi.fn()
+    Object.defineProperty(navigator, 'userActivation', { configurable: true, value: { isActive: true } })
+    render(<MessageBubble message={message} conversationId="conv_1" onSendPrompt={onSendPrompt} />)
+    const frame = screen.getByTitle('Interactive chart') as HTMLIFrameElement
+    window.dispatchEvent(new MessageEvent('message', {
+      source: frame.contentWindow,
+      data: { kivioHtmlPreview: 'prompt', value: 'Drill into October revenue' },
+    }))
+    expect(onSendPrompt).toHaveBeenCalledWith('Drill into October revenue')
+  })
+
+  it('renders SEP-1865 mcp_app tool results inline outside Work', async () => {
+    const load = vi.spyOn(api, 'loadMcpAppResource').mockResolvedValue({
+      previewId: 'mcp-app-1',
+      url: 'kivio-preview://localhost/mcp-app-1',
+      mimeType: 'text/html;profile=mcp-app',
+      prefersBorder: true,
+    })
+    const release = vi.spyOn(api, 'releaseHtmlPreview').mockResolvedValue()
+    const mcpMessage: ChatMessage = {
+      id: 'mcp-app-msg',
+      role: 'assistant',
+      timestamp: 2,
+      content: 'Here is the dashboard',
+      stream_outcome: 'completed',
+      tool_calls: [
+        {
+          id: 'app-tool',
+          name: 'weather_widget',
+          source: 'mcp',
+          server_id: 'srv-weather',
+          status: 'completed',
+          structured_content: {
+            type: 'mcp_app',
+            serverId: 'srv-weather',
+            toolName: 'weather_widget',
+            resourceUri: 'ui://weather/widget',
+            title: 'Beijing Weather',
+            toolResult: { content: [{ type: 'text', text: '22C' }] },
+          },
+        },
+      ],
+      segments: [
+        { id: 'seg-app', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'app-tool' },
+        { id: 'seg-text', kind: 'text', phase: 'plain', order: 1, text: 'Here is the dashboard' },
+      ],
+    }
+    const { unmount } = render(<MessageBubble message={mcpMessage} conversationId="conv_1" />)
+    const frame = await screen.findByTitle('Beijing Weather')
+    expect(load).toHaveBeenCalledWith('srv-weather', 'ui://weather/widget')
+    expect(frame.closest('[aria-label="过程分组"]')).toBeNull()
+    unmount()
+    expect(release).toHaveBeenCalledWith('mcp-app-1')
+  })
 })

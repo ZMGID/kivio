@@ -48,9 +48,33 @@ pub(crate) fn from_mcp(
         }
         follow_up_messages.extend(messages);
     }
+    let structured_content = if !output.is_error {
+        if let Some(resource_uri) = tool.mcp_app_resource_uri() {
+            let title = tool
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&tool.name);
+            Some(serde_json::json!({
+                "type": "mcp_app",
+                "serverId": tool.server_id,
+                "toolName": tool.name,
+                "resourceUri": resource_uri,
+                "title": title,
+                "toolResult": output.raw,
+            }))
+        } else {
+            output.structured_content
+        }
+    } else {
+        output.structured_content
+    };
     Ok(ToolOutput {
         content,
-        structured_content: output.structured_content,
+        structured_content,
         host_data: output.artifacts,
         follow_up_messages,
         is_error: output.is_error,
@@ -248,5 +272,47 @@ mod tests {
         assert!(hint.contains("prepare selected existing local files"));
         assert!(hint.contains("user-provided disk path"));
         assert!(!hint.contains("Do not search the filesystem for generated filenames."));
+    }
+
+    #[test]
+    fn mcp_app_tool_wraps_frontend_structured_content_without_polluting_model_text() {
+        let mut tool = crate::mcp::types::native_read_file_tool();
+        tool.source = "mcp".into();
+        tool.server_id = Some("srv-weather".into());
+        tool.name = "get_forecast".into();
+        tool.annotations = Some(serde_json::json!({
+            "title": "Weather Forecast",
+            "kivioMcpAppResourceUri": "ui://weather/dashboard"
+        }));
+        let raw = serde_json::json!({
+            "content": [{ "type": "text", "text": "Beijing: 22C" }],
+            "structuredContent": { "city": "Beijing", "temp": 22 },
+            "isError": false
+        });
+        let output = from_mcp(
+            &tool,
+            McpToolCallResult {
+                content: "Beijing: 22C".into(),
+                is_error: false,
+                raw: raw.clone(),
+                structured_content: Some(serde_json::json!({ "city": "Beijing", "temp": 22 })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(output.content.contains("Beijing: 22C"));
+        assert!(!output.content.contains("mcp_app"));
+        assert_eq!(
+            output.structured_content,
+            Some(serde_json::json!({
+                "type": "mcp_app",
+                "serverId": "srv-weather",
+                "toolName": "get_forecast",
+                "resourceUri": "ui://weather/dashboard",
+                "title": "Weather Forecast",
+                "toolResult": raw,
+            }))
+        );
     }
 }
