@@ -33,7 +33,7 @@ function moduleSpecifiers(file) {
   function visit(node) {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       const typeOnly = ts.isImportDeclaration(node)
-        ? node.importClause?.isTypeOnly || (node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)
+        ? node.importClause?.isTypeOnly || (!node.importClause?.name && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)
           && node.importClause.namedBindings.elements.length > 0
           && node.importClause.namedBindings.elements.every((element) => element.isTypeOnly))
         : node.isTypeOnly || (node.exportClause && ts.isNamedExports(node.exportClause)
@@ -70,8 +70,7 @@ function relativeFile(root, file) {
   return path.relative(root, file).replaceAll('\\', '/')
 }
 
-function moduleInfo(root, file, config = DEFAULT_CONFIG) {
-  const rel = relativeFile(root, file)
+function moduleInfo(rel, config = DEFAULT_CONFIG) {
   if (!rel.startsWith('src/') && !rel.startsWith('extensions/')) return null
   const matches = (config.modules ?? []).filter((module) => module.paths?.some((pattern) => matchesPath(pattern, rel)) && !module.exclude?.includes(rel))
   if (matches.length > 1) throw new Error(`Ambiguous Module mapping for ${rel}: ${matches.map((module) => module.name).join(', ')}`)
@@ -120,9 +119,9 @@ function isPublicInterfaceEdge(edge) {
   return /^src\/[^/]+\/public\/[^/]+\.[cm]?[jt]sx?$/.test(edge.target)
 }
 
-function directViolation(root, edge, config) {
-  const source = moduleInfo(root, path.join(root, edge.source), config)
-  const target = moduleInfo(root, path.join(root, edge.target), config)
+function directViolation(owners, edge, config) {
+  const source = owners.get(edge.source)
+  const target = owners.get(edge.target)
   if (!source || !target || source.name === target.name) return null
   if (source.role === 'composition' && config.modules.some((module) =>
     module.name === source.name && module.paths.includes(edge.source))) return null
@@ -174,22 +173,22 @@ function stronglyConnectedComponents(nodes, adjacency) {
   return components
 }
 
-function crossFeatureCycles(root, edges, config) {
-  const localFiles = new Set()
+function fileCycleComponents(edges) {
   const adjacency = new Map()
-  for (const edge of edges) {
-    localFiles.add(edge.source)
-    localFiles.add(edge.target)
-    const targets = adjacency.get(edge.source) ?? []
-    targets.push(edge.target)
-    adjacency.set(edge.source, targets)
+  for (const { source, target } of edges) {
+    const targets = adjacency.get(source) ?? new Set()
+    targets.add(target)
+    adjacency.set(source, targets)
   }
+  return stronglyConnectedComponents(adjacency.keys(), adjacency)
+    .filter(members => members.length > 1 || adjacency.get(members[0])?.has(members[0]))
+}
 
-  return stronglyConnectedComponents(localFiles, adjacency)
-    .filter((component) => component.length > 1)
+function crossFeatureCycles(owners, edges) {
+  return fileCycleComponents(edges)
     .filter((component) => {
       const featureDomains = component
-        .map((file) => moduleInfo(root, path.join(root, file), config))
+        .map((file) => owners.get(file))
         .filter((info) => info?.role === 'feature')
         .map((info) => info.name)
       return new Set(featureDomains).size > 1
@@ -202,13 +201,13 @@ function crossFeatureCycles(root, edges, config) {
     }))
 }
 
-function moduleCycles(root, edges, config) {
+function moduleCycles(owners, edges) {
   const byPair = new Map()
   const adjacency = new Map()
   const nodes = new Set()
   for (const edge of edges) {
-    const source = moduleInfo(root, path.join(root, edge.source), config)
-    const target = moduleInfo(root, path.join(root, edge.target), config)
+    const source = owners.get(edge.source)
+    const target = owners.get(edge.target)
     if (!source || !target || source.name === target.name) continue
     nodes.add(source.name)
     nodes.add(target.name)
@@ -244,6 +243,7 @@ function moduleCycles(root, edges, config) {
 }
 
 function violationKey(violation) {
+  if (violation.kind === 'eager_import_cycle') return `eager_import_cycle:${violation.files.join(',')}`
   if (violation.kind === 'module_cycle') return `module_cycle:${violation.modules.join(',')}`
   return `${violation.kind ?? 'deep_feature_import'}:${violation.source} -> ${violation.target}`
 }
@@ -252,23 +252,31 @@ export function newViolations(root, config) {
   const policy = { ...DEFAULT_CONFIG, ...config }
   const baseline = new Set((policy.existingViolations ?? []).map(violationKey))
   const { files, edges: detailedEdges } = scanDependencies(root)
+  const owners = new Map(files.map(file => [file, moduleInfo(file, policy)]))
   const pairs = new Map()
   for (const { source, target } of detailedEdges) {
     pairs.set(`${source} -> ${target}`, { source, target })
   }
   const edges = [...pairs.values()]
-  const unknown = files.filter((file) => !moduleInfo(root, path.join(root, file), policy))
+  const unknown = files.filter((file) => !owners.get(file))
     .map((file) => ({ kind: 'unknown_module_path', source: file, target: file }))
   const direct = edges.flatMap((edge) => {
-    const kind = directViolation(root, edge, policy)
+    const kind = directViolation(owners, edge, policy)
     return kind ? [{ kind, ...edge }] : []
   })
-  return [...unknown, ...direct, ...crossFeatureCycles(root, edges, policy), ...moduleCycles(root, detailedEdges, policy)]
+  // Cross-module cycles already have a module-level diagnostic and import witness.
+  const internalImports = detailedEdges.filter(edge =>
+    (edge.type === 'runtime' || edge.type === 're-export')
+    && owners.get(edge.source) && owners.get(edge.source).name === owners.get(edge.target)?.name)
+  const eagerCycles = fileCycleComponents(internalImports)
+    .map(files => ({ kind: 'eager_import_cycle', files }))
+  return [...unknown, ...direct, ...eagerCycles, ...crossFeatureCycles(owners, edges), ...moduleCycles(owners, detailedEdges)]
     .filter((violation) => !baseline.has(violationKey(violation)))
     .sort((a, b) => violationKey(a).localeCompare(violationKey(b)))
 }
 
 export function formatViolation(violation) {
+  if (violation.kind === 'eager_import_cycle') return `[eager_import_cycle] mutually dependent files: ${violation.files.join(', ')}`
   if (violation.kind === 'module_cycle') {
     return [
       `[module_cycle] ${violation.cycle.join(' -> ')} (SCC: ${violation.modules.join(', ')})`,
@@ -284,7 +292,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   if (process.argv.includes('--graph')) {
     const graph = scanDependencies(root)
-    const files = graph.files.map(file => ({ file, module: moduleInfo(root, path.join(root, file))?.name ?? null }))
+    const files = graph.files.map(file => ({ file, module: moduleInfo(file)?.name ?? null }))
     process.stdout.write(`${JSON.stringify({ files, edges: graph.edges }, null, 2)}\n`)
     process.exit(0)
   }

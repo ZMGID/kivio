@@ -268,3 +268,18 @@ test('detects no-substitution template literal dynamic imports and Vite query su
     { kind: 'deep_feature_import', source: 'src/onboarding/a.ts', target: 'src/settings/private.ts' },
   ])
 })
+
+test('detects eager cycles inside one owner while allowing type-only and lazy return edges', () => {
+  const root = fixture({
+    'src/chat/a.ts': "import b, { type Shape } from './b'; export default b",
+    'src/chat/b.ts': "export { default } from './a'; export type Shape = string",
+    'src/chat/loader.ts': "export const load = () => import('./page')",
+    'src/chat/page.ts': "import './loader'",
+    'src/chat/view.ts': "import { type Props } from './controller'",
+    'src/chat/controller.ts': "import './view'; export type Props = string",
+  })
+  assert.deepEqual(newViolations(root), [{
+    kind: 'eager_import_cycle',
+    files: ['src/chat/a.ts', 'src/chat/b.ts'],
+  }])
+})
