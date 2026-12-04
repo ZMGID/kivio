@@ -1,4 +1,4 @@
-import { hasEstablishedRuntime, isPlainBlankConversation } from './conversationFields'
+import { additionalDirectoriesOf, hasEstablishedRuntime, isPlainBlankConversation } from './conversationFields'
 import { resolveProviderWebSearchMode } from '../api/tauri'
 import { agentRuntimesEqual, chatApi, normalizeAgentRuntime } from './api'
 import type {
@@ -138,7 +138,7 @@ export async function prepareConversationForSend(
     }))
     if (error) return error
   }
-  const directories = conversation.additional_directories ?? conversation.additionalDirectories ?? []
+  const directories = additionalDirectoriesOf(conversation)
   if (draft.additionalDirectories.length > 0 && !sameDirectories(directories, draft.additionalDirectories)) {
     const error = await apply('additionalDirectories', () => persistence.updateConversation(conversation!.id, {
       additionalDirectories: draft.additionalDirectories,
