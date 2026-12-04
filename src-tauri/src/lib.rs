@@ -395,6 +395,7 @@ pub fn run() {
                 offline_models.clone(),
                 rapidocr::RapidOcrClient::new(offline_models),
             ));
+            app.manage(notes::NoteCatalog::default());
             app.manage(chat::repository::ConversationRepository::default());
             usage::start_price_refresh(app.handle().clone());
             app.manage(scheduled_tasks::ScheduledTasks::load(

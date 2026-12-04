@@ -90,7 +90,7 @@ fn application_utilities_do_not_reintroduce_feature_cycles() {
         assert!(
             !component.as_array().unwrap().iter().any(|module| matches!(
                 module.as_str(),
-                Some("computer_control" | "html_preview" | "screenshot" | "windows")
+                Some("computer_control" | "html_preview" | "notes" | "screenshot" | "windows")
             )),
             "Independent native owners should remain outside feature cycles: {component}",
         );

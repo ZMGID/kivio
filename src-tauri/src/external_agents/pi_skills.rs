@@ -9,7 +9,7 @@ use crate::external_agents::pi_extensions::{
     agent_dir, chat_pi_extensions_inventory, lock_settings_file, open_path,
     package_source as package_source_from_value, read_settings, write_settings,
 };
-use crate::skills::parse::split_frontmatter;
+use kivio_agent_sdk::skills::parse::split_frontmatter;
 
 const SKILL_READ_MAX_BYTES: u64 = 1_048_576;
 const WALK_ENTRY_LIMIT: usize = 20_000;

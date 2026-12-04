@@ -59,7 +59,6 @@ pub struct AppState {
     provider_runtime: crate::chat::provider_runtime::ProviderRuntimeState,
     /// MCP 会话池与持久化工具 schema 快照的领域句柄；内部索引只由 mcp 模块拥有。
     mcp_runtime: crate::mcp::McpRuntimeState,
-    pub(crate) note_catalog: crate::notes::NoteCatalog,
     /// Token usage ledger directory under app data. Model providers can append records
     /// without needing an AppHandle threaded through every call path.
     pub usage_dir: PathBuf,
@@ -219,7 +218,6 @@ impl AppState {
             mcp_runtime,
             usage_dir,
             usage_ledger: Default::default(),
-            note_catalog: Default::default(),
             http: http.into(),
             #[cfg(target_os = "macos")]
             macos_ocr,
