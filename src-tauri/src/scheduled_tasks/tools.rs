@@ -15,7 +15,7 @@ use crate::state::AppState;
 
 use super::types::{
     RunTrigger, ScheduleRule, ScheduledTask, ScheduledTaskInput, TaskPrecheck, TaskRun, TaskSource,
-    TaskTarget,
+    TaskTarget, MAX_GRACE_MINUTES, MAX_PRECHECK_TIMEOUT_SECS,
 };
 use super::{emit_changed, now_secs, service, start_run, TASK_NOT_BOUND};
 
@@ -61,13 +61,13 @@ pub fn tool_definition() -> ChatToolDefinition {
                 "name": {"type":"string"}, "prompt": {"type":"string"},
                 "schedule": schedule_schema(),
                 "delay_minutes": {"type":"integer", "minimum":1},
-                "missed_run_grace_minutes": {"type":"integer", "minimum":0, "maximum":2880},
+                "missed_run_grace_minutes": {"type":"integer", "minimum":0, "maximum": MAX_GRACE_MINUTES},
                 "precheck": {
                     "type": "object",
                     "description": "Optional shell gate run before scheduled fires; exit 0 proceeds, non-zero skips.",
                     "properties": {
                         "command": {"type": "string"},
-                        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600}
+                        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": MAX_PRECHECK_TIMEOUT_SECS}
                     },
                     "required": ["command"]
                 },
