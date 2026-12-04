@@ -10,6 +10,7 @@ import {
   type BotSummary,
 } from '../../api/botContracts'
 import { mcpActionReceipt } from '../mcpActionReceipts'
+import { chatApi } from '../api'
 import { hasEstablishedRuntime, isPlainBlankConversation } from '../conversationFields'
 import type { Conversation } from '../types'
 import { BotItemsPanel } from './BotItemsPanel'
@@ -71,6 +72,10 @@ vi.mock('../../api/tauri', () => ({
     onBotsChanged: vi.fn(async () => () => {}),
     scheduledTasksSnapshot: vi.fn(async () => ({ tasks: [], liveRuns: [] })),
     onScheduledTasksChanged: vi.fn(async () => () => {}),
+    automationList: vi.fn(async () => []),
+    onAutomationChanged: vi.fn(async () => () => {}),
+    onAutomationRun: vi.fn(async () => () => {}),
+    onChatConversationsChanged: vi.fn(async () => () => {}),
   },
 }))
 
@@ -493,5 +498,90 @@ describe('BotsWorkbench', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '月度图表' }))
     expect(api.openLocalFile).toHaveBeenCalledWith('/tmp/bots/chief/reports/monthly.png')
+  })
+}
+  it('aggregates Topic Chat scheduled tasks, Bot automations, and automation item links in BotItemsPanel', async () => {
+    const autoLinkedItem: BotItem = {
+      uid: 'item_uid_auto',
+      number: 9,
+      ownerBotId: 'bot_1',
+      conversationId: 'conv_home_1',
+      title: '等待巡检工作流跑完',
+      description: '等待画布工作流输出巡检结果',
+      doneMeans: '确认巡检报告无异常',
+      status: 'waiting',
+      waitSummary: '等待自动化巡检',
+      version: 1,
+      lastEventId: 15,
+      lastActivityAt: 1700000400,
+      createdAt: 1700000400,
+      updatedAt: 1700000400,
+      links: [{ kind: 'automation', ref: 'auto_inspect_1', label: '巡检工作流', addedEventId: 15 }],
+    }
+    vi.mocked(api.botsListItems).mockResolvedValue([autoLinkedItem])
+    vi.mocked(api.botsGetItemDetail).mockResolvedValue({ item: autoLinkedItem, events: [] })
+    const sidebarSpy = vi.spyOn(chatApi, 'getSidebarConversations').mockResolvedValue({
+      conversations: [
+        {
+          id: 'conv_topic_99',
+          title: '专项巡检子话题',
+          bot_id: 'bot_1',
+          revision: 1,
+          provider_id: '',
+          model: '',
+          message_count: 2,
+          preview: '',
+          created_at: 1,
+          updated_at: 2,
+        },
+      ],
+      delegatedParents: {},
+    })
+    vi.mocked(api.scheduledTasksSnapshot).mockResolvedValue({
+      tasks: [
+        {
+          id: 'sched_topic_1',
+          conversationId: 'conv_topic_99',
+          name: '子话题每日复盘',
+          prompt: '复盘',
+          schedule: { kind: 'daily', hour: 18, minute: 0 },
+          enabled: true,
+          status: 'active',
+          nextRunAt: null,
+          lastRunAt: null,
+          lastRunStatus: null,
+          lastError: null,
+          runCount: 0,
+          source: 'user',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      liveRuns: [],
+    })
+    vi.mocked(api.automationList).mockResolvedValue([
+      {
+        id: 'auto_bot_bound',
+        name: '早间值班工作流',
+        enabled: true,
+        triggerType: 'trigger.schedule',
+        botIds: ['bot_1'],
+        updatedAt: '2026-12-05T00:00:00Z',
+      },
+    ])
+
+    render(<BotItemsPanel botId="bot_1" active lang="zh" />)
+    const sectionBtn = await screen.findByRole('button', { name: /定时与自动化/ })
+    await waitFor(() => {
+      expect(sectionBtn).toHaveTextContent('2')
+    })
+    fireEvent.click(sectionBtn)
+    expect(await screen.findByText('子话题每日复盘')).toBeInTheDocument()
+    expect(screen.getByText('早间值班工作流')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByText('等待巡检工作流跑完'))
+    fireEvent.click(await screen.findByRole('button', { name: '巡检工作流' }))
+    expect(window.location.hash).toBe('#chat/automations/auto_inspect_1')
+    sidebarSpy.mockRestore()
   })
 })

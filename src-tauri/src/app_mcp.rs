@@ -517,6 +517,14 @@ impl Backend for AppBackend {
                         .then(webhook::definition),
                 )
                 .chain(
+                    (readable
+                        && crate::automation::tools::mcp_enabled_for_conversation(
+                            app,
+                            conversation_id,
+                        ))
+                    .then(|| crate::automation::tools::mcp_definition(writable)),
+                )
+                .chain(
                     readable
                         .then(|| {
                             crate::bots::tools::mcp_definitions_for_conversation(
@@ -595,6 +603,25 @@ impl Backend for AppBackend {
                         .call(app, conversation_id, grant, files, arguments)
                         .await?
                         .into());
+                }
+                if name == crate::automation::tools::TOOL_NAME {
+                    let require_writable =
+                        !crate::automation::tools::is_read_only_action(arguments);
+                    crate::chat::orchestration::workspace_source(
+                        app,
+                        conversation_id,
+                        grant,
+                        require_writable,
+                    )?;
+                    let (text, structured) =
+                        crate::automation::tools::execute_mcp_tool(app, conversation_id, arguments)
+                            .await?;
+                    return Ok(ToolOutput {
+                        text,
+                        structured,
+                        image_png_base64: None,
+                        pending_image: None,
+                    });
                 }
                 if crate::bots::tools::is_bot_tool_name(name) {
                     let require_writable =

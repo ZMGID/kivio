@@ -19,6 +19,7 @@ vi.mock('../../api/tauri', () => ({
       mocks.changed = cb
       return () => {}
     },
+    onAutomationRun: async () => () => {},
   },
 }))
 vi.mock('./api', () => ({ automationApi: { save: mocks.save, get: mocks.get, run: mocks.run } }))
@@ -230,7 +231,7 @@ it('filters automation list, displays last run status, and triggers Run Now dire
           enabled: true,
           triggerType: 'trigger.schedule',
           updatedAt: '2026-10-04T01:00:00Z',
-          lastRunStatus: 'succeeded',
+          lastRunStatus: 'success',
           lastRunAt: '2026-10-04T00:30:00Z',
         },
         {
@@ -239,7 +240,7 @@ it('filters automation list, displays last run status, and triggers Run Now dire
           enabled: false,
           triggerType: 'trigger.manual',
           updatedAt: '2026-10-03T01:00:00Z',
-          lastRunStatus: 'failed',
+          lastRunStatus: 'error',
         },
       ]}
       loading={false}

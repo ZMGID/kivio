@@ -1643,6 +1643,10 @@ pub(crate) async fn resolve_native_workspace(
     {
         return Ok(NativeToolWorkspace::conversation(directory));
     }
+    if let Some((bot_id, _)) = crate::automation::parse_bot_conversation_id(conversation_id) {
+        let home = crate::bots::resolve_bot_home(app, bot_id)?;
+        return Ok(NativeToolWorkspace::conversation(home));
+    }
     if let Some(workspace) =
         crate::automation::workspace_for_conversation(working_directory, conversation_id)
     {
@@ -2674,8 +2678,8 @@ FOO = "bar"
         assert_eq!(defs[0].mcp_app_resource_uri(), Some("ui://app/main"));
 
         let encoded = base64::engine::general_purpose::STANDARD.encode("<h1>Hello</h1>");
-        let (html, mime, csp, prefers_border) = extract_mcp_app_resource(&[
-            kivio_agent_sdk::mcp::McpResourceContents::Blob {
+        let (html, mime, csp, prefers_border) =
+            extract_mcp_app_resource(&[kivio_agent_sdk::mcp::McpResourceContents::Blob {
                 uri: "ui://app/main".into(),
                 mime_type: Some("text/html;profile=mcp-app".into()),
                 blob: encoded,
@@ -2685,22 +2689,23 @@ FOO = "bar"
                         "csp": { "connectDomains": ["https://api.app.example"] }
                     }
                 })),
-            },
-        ])
-        .expect("decode valid MCP App blob");
+            }])
+            .expect("decode valid MCP App blob");
         assert_eq!(html, "<h1>Hello</h1>");
         assert_eq!(mime, "text/html;profile=mcp-app");
         assert!(prefers_border);
-        assert!(csp.unwrap().contains("connect-src https://api.app.example;"));
+        assert!(csp
+            .unwrap()
+            .contains("connect-src https://api.app.example;"));
 
-        assert!(extract_mcp_app_resource(&[
-            kivio_agent_sdk::mcp::McpResourceContents::Text {
+        assert!(
+            extract_mcp_app_resource(&[kivio_agent_sdk::mcp::McpResourceContents::Text {
                 uri: "ui://app/main".into(),
                 mime_type: Some("application/json".into()),
                 text: "{}".into(),
                 meta: None,
-            },
-        ])
-        .is_err());
+            },])
+            .is_err()
+        );
     }
 }

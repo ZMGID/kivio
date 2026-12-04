@@ -14,6 +14,7 @@ export const AGENT_SLOTS: readonly AgentSlot[] = ['runtime', 'context', 'tool', 
 export interface NormalizedAgent {
   prompt: string
   runtimeKind: AgentRuntimeKind
+  botId: string | null
   externalAgentId: string | null
   externalModel: string | null
   providerId: string | null
@@ -22,7 +23,7 @@ export interface NormalizedAgent {
   skillIds: string[]
 }
 
-const RUNTIME_KINDS: AgentRuntimeKind[] = ['builtin', 'chat', 'external']
+const RUNTIME_KINDS: AgentRuntimeKind[] = ['builtin', 'chat', 'external', 'bot']
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value : ''
@@ -52,6 +53,7 @@ export function normalizeAgent(data?: AgentData | null): NormalizedAgent {
   return {
     prompt: text(data?.prompt),
     runtimeKind,
+    botId: data?.botId?.trim() || null,
     externalAgentId: data?.externalAgentId?.trim() || null,
     externalModel: concreteCliModelId(data?.externalModel),
     providerId: data?.providerId?.trim() || null,
@@ -63,14 +65,16 @@ export function normalizeAgent(data?: AgentData | null): NormalizedAgent {
 
 export function toAgentData(agent: NormalizedAgent): AgentData {
   const external = agent.runtimeKind === 'external'
+  const bot = agent.runtimeKind === 'bot'
   return {
     prompt: agent.prompt,
     skillId: agent.skillIds[0] ?? null,
     runtimeKind: agent.runtimeKind,
+    botId: bot ? agent.botId : null,
     externalAgentId: external ? agent.externalAgentId : null,
     externalModel: external ? agent.externalModel : null,
-    providerId: external ? null : agent.providerId,
-    model: external ? null : agent.model,
+    providerId: external || bot ? null : agent.providerId,
+    model: external || bot ? null : agent.model,
     toolIds: agent.toolIds,
     skillIds: agent.skillIds,
   }
@@ -78,6 +82,7 @@ export function toAgentData(agent: NormalizedAgent): AgentData {
 
 /** Model id that belongs to the current runtime. The other family is ignored so a leftover Kivio model cannot show up on a CLI node (or vice versa). */
 export function agentSelectedModel(agent: NormalizedAgent): string {
+  if (agent.runtimeKind === 'bot') return ''
   if (agent.runtimeKind === 'external') return agent.externalModel?.trim() || ''
   return agent.model?.trim() || ''
 }
@@ -87,11 +92,23 @@ export function withRuntimeKind(
   runtimeKind: AgentRuntimeKind,
   extra: Partial<NormalizedAgent> = {},
 ): NormalizedAgent {
+  if (runtimeKind === 'bot') {
+    return {
+      ...agent,
+      ...extra,
+      runtimeKind,
+      providerId: null,
+      model: null,
+      externalAgentId: null,
+      externalModel: null,
+    }
+  }
   if (runtimeKind === 'external') {
     return {
       ...agent,
       ...extra,
       runtimeKind,
+      botId: null,
       providerId: null,
       model: null,
     }
@@ -100,6 +117,7 @@ export function withRuntimeKind(
     ...agent,
     ...extra,
     runtimeKind,
+    botId: null,
     externalAgentId: null,
     externalModel: null,
   }
@@ -123,6 +141,7 @@ export function agentSlotLabel(slot: AgentSlot, t: I18n): string {
 }
 
 export function agentRuntimeSummary(agent: NormalizedAgent, t: I18n): string {
+  if (agent.runtimeKind === 'bot') return agent.botId || 'Bot'
   if (agent.runtimeKind === 'chat') return t.chatAutomationKivioChat
   if (agent.runtimeKind === 'external') {
     return agent.externalAgentId || t.chatAutomationExternalCli
@@ -205,6 +224,7 @@ function hasInlineAgentConfig(agent: NormalizedAgent): boolean {
     || agent.toolIds.length
     || agent.skillIds.length
     || agent.runtimeKind !== 'builtin'
+    || agent.botId
     || agent.externalAgentId
     || agent.providerId
     || agent.model,
@@ -237,14 +257,17 @@ export function explodeInlineAgents(
       spawned.push(child)
       spawnedEdges.push(connectSlotEdge(child.id, node.id, slot))
     }
-    const runtimeLabel = agent.runtimeKind === 'chat'
-      ? 'Kivio Chat'
-      : agent.runtimeKind === 'external'
-        ? (agent.externalAgentId || 'CLI')
-        : 'Kivio Agent'
+    const runtimeLabel = agent.runtimeKind === 'bot'
+      ? (agent.botId || 'Bot')
+      : agent.runtimeKind === 'chat'
+        ? 'Kivio Chat'
+        : agent.runtimeKind === 'external'
+          ? (agent.externalAgentId || 'CLI')
+          : 'Kivio Agent'
     spawn('runtime', toAgentData({
       prompt: '',
       runtimeKind: agent.runtimeKind,
+      botId: agent.botId,
       externalAgentId: agent.externalAgentId,
       externalModel: agent.externalModel,
       providerId: agent.providerId,

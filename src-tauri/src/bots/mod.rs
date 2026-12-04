@@ -202,6 +202,50 @@ pub fn resolve_bot_home(app: &AppHandle, bot_id: &str) -> Result<PathBuf, String
     bots.store.bot_home_dir_by_id(bot_id)
 }
 
+pub fn is_bot_home_conversation(app: &AppHandle, conv: &Conversation) -> bool {
+    let Some(bot_id) = conv
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(bots) = try_service(app) else {
+        return false;
+    };
+    bots.store
+        .get_bot(bot_id)
+        .map(|bot| bot.home_conversation_id.as_deref() == Some(conv.id.as_str()))
+        .unwrap_or(false)
+}
+
+pub fn ensure_not_bot_home_conversation(
+    app: &AppHandle,
+    conv: &Conversation,
+    action_label: &str,
+) -> Result<(), String> {
+    let Some(bot_id) = conv
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    if let Some(bots) = try_service(app) {
+        if let Ok(bot) = bots.store.get_bot(bot_id) {
+            if bot.home_conversation_id.as_deref() == Some(conv.id.as_str()) {
+                return Err(format!(
+                    "「{}」的主对话随该数字员工常驻保留，不能直接{}；如需移除请在 Bot 设置中删除该数字员工",
+                    bot.name, action_label
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn build_kickoff_prompt(bot: &Bot) -> String {
     if let Some(tpl_id) = bot.template_id.as_deref() {
         if let Some(tpl) = templates::find_template(tpl_id) {
@@ -216,7 +260,7 @@ pub fn build_kickoff_prompt(bot: &Bot) -> String {
     )
 }
 
-fn resolve_effective_bot_runtime_and_model(
+pub(crate) fn resolve_effective_bot_runtime_and_model(
     app: &AppHandle,
     bot: &Bot,
 ) -> (AgentRuntimeConfig, String, String, Option<String>) {

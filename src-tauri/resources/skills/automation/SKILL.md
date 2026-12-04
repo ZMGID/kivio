@@ -16,7 +16,7 @@ Kivio automations are directed graphs: one trigger, then actions and logic, stor
 
 **Do not:** glob the repo, invent node type names, or `dry_run` to discover the schema. `dry_run` is only for a finished candidate. This skill is the schema — `automation action=upsert`'s tool description is short on purpose. Validation errors also return `allowedNodeTypes` + `schemaHint`.
 
-Chat exposes one native `automation` tool with seven actions. It is an on-demand tool: when it is not in your tool list, read `tool://automation` for its schema and run it with `write` to `tool://automation` (`content` = JSON arguments, e.g. `{"action":"list"}`), or call `automation` directly by name. After creating a graph, tell the user to open `#chat/automations/{id}`.
+Chat exposes one `automation` tool with seven actions. In the built-in runtime it is an on-demand tool (`read tool://automation` for schema, `write tool://automation` or call `automation` directly). In local external CLIs connected to `Kivio-server`, discover it with `tool_search` (`query: "automation"`) and execute via `tool_call` (`name: "automation"`). After creating a graph, tell the user to open `#chat/automations/{id}`.
 
 ## Tools
 
@@ -59,6 +59,7 @@ Downstream templates:
 - `{{output}}` — previous node's text. After `automation action=run` with a string input, this is that string at the trigger.
 - `{{json.path}}` — walk the previous JSON. Agent-run input is nested at `json.input`.
 - `{{json.input.topic}}` — a field from `automation action=run` `{ "input": { "json": { "topic": "..." } } }`.
+- `{{nodes.<nodeId>#/json/path}}` — RFC 6901 JSON Pointer into any upstream ancestor node's recorded output (`#` or `#/text` for its text, `#/json/...` for its JSON).
 
 No `$json` expressions, no `$('Node')` cross-references.
 
@@ -125,6 +126,7 @@ Slot node `data.agent`:
 ```json
 "agent": {
   "runtimeKind": "builtin",
+  "botId": null,
   "providerId": "",
   "model": "",
   "externalAgentId": null,
@@ -132,7 +134,9 @@ Slot node `data.agent`:
 }
 ```
 
-`runtimeKind`: `builtin` | `chat` | `external`. External needs `externalAgentId` (claude, codex, cursor, …).
+`runtimeKind`: `builtin` | `chat` | `external` | `bot`.
+- `external` needs `externalAgentId` (claude, codex, gemini, …).
+- `bot` needs `botId` (use `bot_send action=list` to look up existing Kivio Bots). Runs headlessly in that Bot's home directory using its configured brain, `SOUL.md`, guarded `MEMORY.md`, and `bot_items` / `bot_send` tools.
 
 **`agent.context`** — `{ "agent": { "prompt": "Summarize {{output}} in 5 bullets." } }`
 

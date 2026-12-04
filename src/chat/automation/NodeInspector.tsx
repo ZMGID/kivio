@@ -176,7 +176,12 @@ export function NodeInspector({
       ) : null}
 
       {slot ? (
-        <AgentInspector node={node} onChange={onChange} slot={slot} />
+        <AgentInspector
+          node={node}
+          graph={graph}
+          onChange={onChange}
+          slot={slot}
+        />
       ) : null}
 
       {hasParams ? (
@@ -208,7 +213,7 @@ export function NodeInspector({
                 <FieldBlock label={t.chatAutomationScheduleEvery}>
                   <Input
                     type="number"
-                    min={5}
+                    min={1}
                     max={1440}
                     value={String(node.data.schedule.intervalMinutes)}
                     onChange={(value) =>
@@ -216,7 +221,7 @@ export function NodeInspector({
                         ...node.data,
                         schedule: {
                           ...node.data.schedule!,
-                          intervalMinutes: Math.min(1440, Math.max(5, Number(value) || 60)),
+                          intervalMinutes: Math.min(1440, Math.max(1, Number(value) || 60)),
                         },
                       })
                     }

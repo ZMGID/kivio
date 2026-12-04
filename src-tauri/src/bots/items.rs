@@ -809,6 +809,83 @@ pub fn on_schedule_settled(
     }
 }
 
+/// Transitions any `waiting` item linked to `automation_id` back to `working` and records `wait_ended` (`mail_state = 'owed'`).
+pub(crate) fn settle_waiting_automation_items(
+    store: &BotStore,
+    automation_id: &str,
+    automation_name: &str,
+    status: &str,
+) -> bool {
+    if status != "success" {
+        return false;
+    }
+    let now = now_secs();
+    let summary = format!("关联自动化工作流「{automation_name}」已完成本次运行。");
+    let mut need_drain = false;
+    let _ = store.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT i.uid
+                 FROM bot_item_links l
+                 JOIN bot_items i ON i.uid = l.item_uid
+                 WHERE l.kind = 'automation' AND l.ref = ?1 AND i.status = 'waiting'",
+            )
+            .map_err(|e| format!("query waiting items for automation: {e}"))?;
+        let uids: Vec<String> = stmt
+            .query_map(params![automation_id], |r| r.get(0))
+            .map_err(|e| format!("map waiting automation items: {e}"))?
+            .filter_map(Result::ok)
+            .collect();
+
+        for uid in uids {
+            need_drain = true;
+            let ev_id = insert_item_event(
+                conn,
+                &uid,
+                None,
+                "wait_ended",
+                &json!({ "kind": "automation", "id": automation_id, "name": automation_name }),
+                &json!({ "summary": summary }),
+                "owed",
+                now,
+            )?;
+            let _ = conn.execute(
+                "UPDATE bot_items SET
+                    status = 'working',
+                    wait_summary = NULL,
+                    version = version + 1,
+                    last_event_id = ?1,
+                    last_activity_at = ?2,
+                    updated_at = ?2
+                 WHERE uid = ?3",
+                params![ev_id, now, uid],
+            );
+        }
+        Ok(())
+    });
+    need_drain
+}
+
+/// Called by `automation` when a canvas automation run finishes successfully.
+/// Transitions any `waiting` item linked to `automation_id` back to `working` and records `wait_ended`.
+pub fn on_automation_settled(
+    app: &AppHandle,
+    automation_id: &str,
+    automation_name: &str,
+    status: &str,
+) {
+    let Some(bots) = super::try_service(app) else {
+        return;
+    };
+    if settle_waiting_automation_items(&bots.store, automation_id, automation_name, status) {
+        super::emit_changed(app);
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            drain_owed_item_mail(&app_clone).await;
+        });
+    }
+}
+
 /// Builds the bounded `<= 12 lines / 1500 bytes` Live Work digest for a Bot + identifies any
 /// idle `working` items belonging to `conversation_id` that have no active background work.
 pub fn build_live_work_digest(
@@ -860,6 +937,9 @@ pub fn build_live_work_digest(
         if item.status == BotItemStatus::Working && item.conversation_id == conversation_id {
             let has_active_link = item.links.iter().any(|l| match l.kind {
                 BotItemLinkKind::Schedule => scheduled_active.contains(&l.target_ref),
+                BotItemLinkKind::Automation => app
+                    .try_state::<crate::state::AppState>()
+                    .is_some_and(|st| st.automation_runs.active_run(&l.target_ref).is_some()),
                 BotItemLinkKind::Delegation => orch_queue
                     .as_ref()
                     .is_some_and(|q| q.is_delegation_ref_active(conversation_id, &l.target_ref)),
@@ -1313,5 +1393,125 @@ mod tests {
         )
         .unwrap();
         assert!(journal.contains("| #1 | done | 核对季度账单"));
+    }
+
+    #[test]
+    fn sqlite_v1_migration_template_skills_and_automation_settled_wakeup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bots.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE bot_items (
+                    uid TEXT PRIMARY KEY,
+                    number INTEGER NOT NULL UNIQUE,
+                    owner_bot_id TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    done_means TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    question_json TEXT,
+                    wait_summary TEXT,
+                    close_note TEXT,
+                    snoozed_until INTEGER,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    last_event_id INTEGER NOT NULL DEFAULT 0,
+                    last_activity_at INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    closed_at INTEGER
+                );
+                CREATE TABLE bot_item_links (
+                    item_uid TEXT NOT NULL REFERENCES bot_items(uid) ON DELETE CASCADE,
+                    kind TEXT NOT NULL CHECK(kind IN ('delegation','schedule','url','file')),
+                    ref TEXT NOT NULL,
+                    label TEXT,
+                    added_event_id INTEGER NOT NULL,
+                    PRIMARY KEY (item_uid, kind, ref)
+                );",
+            )
+            .unwrap();
+        }
+
+        // Opening BotStore must migrate v1 bot_item_links CHECK constraint cleanly
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot, _) = store
+            .create_bot(crate::bots::types::BotCreateInput {
+                name: "值班管家".into(),
+                template_id: Some("morning-brief".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Template skills must be indexed in AGENTS.md and surfaced to External CLI instructions
+        let agents_md = fs::read_to_string(store.bot_home_dir(&bot).join("AGENTS.md")).unwrap();
+        assert!(agents_md.contains("skills/brief-dashboard/SKILL.md"));
+        let cli_hint =
+            crate::bots::runtime::build_cli_bots_instructions(&store, Some(&bot.id)).unwrap();
+        assert!(cli_hint.contains("brief-dashboard"));
+        assert!(cli_hint.contains("automation"));
+
+        // Create a waiting item linked to an automation
+        let item = save_item(
+            &store,
+            &bot.id,
+            "conv_home",
+            SaveBotItemArgs {
+                title: Some("等待早间数据抓取工作流".into()),
+                status: Some(BotItemStatus::Waiting),
+                wait_summary: Some("等待 auto_fetch_1 完成".into()),
+                actor: json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let linked = set_link(
+            &store,
+            &bot.id,
+            item.number,
+            BotItemLinkKind::Automation,
+            "auto_fetch_1",
+            Some("早间抓取流"),
+            false,
+            &json!({ "kind": "bot", "id": bot.id }),
+        )
+        .unwrap();
+        assert_eq!(linked.links.len(), 1);
+        assert_eq!(linked.links[0].kind, BotItemLinkKind::Automation);
+
+        // Failed automation run must NOT wake the waiting item
+        assert!(!settle_waiting_automation_items(
+            &store,
+            "auto_fetch_1",
+            "早间抓取流",
+            "error"
+        ));
+        let still_waiting = get_item_detail(&store, &bot.id, item.number).unwrap();
+        assert_eq!(still_waiting.item.status, BotItemStatus::Waiting);
+
+        // Successful automation run wakes the item to `working` and queues `owed` mail
+        assert!(settle_waiting_automation_items(
+            &store,
+            "auto_fetch_1",
+            "早间抓取流",
+            "success"
+        ));
+        let woke = get_item_detail(&store, &bot.id, item.number).unwrap();
+        assert_eq!(woke.item.status, BotItemStatus::Working);
+        assert!(woke.item.wait_summary.is_none());
+        assert_eq!(woke.events[0].kind, "wait_ended");
+
+        let owed_count: i64 = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM bot_item_events WHERE item_uid = ?1 AND mail_state = 'owed'",
+                    params![woke.item.uid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_eq!(owed_count, 1);
     }
 }

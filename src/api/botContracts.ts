@@ -280,7 +280,7 @@ export interface BotItemQuestion {
   asks: BotItemAsk[]
 }
 
-export type BotItemLinkKind = 'delegation' | 'schedule' | 'url' | 'file'
+export type BotItemLinkKind = 'delegation' | 'schedule' | 'automation' | 'url' | 'file'
 
 export interface BotItemLink {
   kind: BotItemLinkKind

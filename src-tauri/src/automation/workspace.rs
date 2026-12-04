@@ -10,6 +10,22 @@ pub fn conversation_id(automation_id: &str) -> String {
     format!("auto_{automation_id}")
 }
 
+/// Synthetic conversation id for a headless Bot automation step: `auto_bot_{bot_id}__{automation_id}`.
+pub fn bot_conversation_id(automation_id: &str, bot_id: &str) -> String {
+    let bot = sanitize_conv_part(bot_id);
+    let auto = sanitize_conv_part(automation_id);
+    format!("auto_bot_{bot}__{auto}")
+}
+
+pub fn parse_bot_conversation_id(conversation_id: &str) -> Option<(&str, &str)> {
+    let rest = conversation_id.strip_prefix("auto_bot_")?;
+    let (bot_id, auto_id) = rest.split_once("__")?;
+    if bot_id.is_empty() || auto_id.is_empty() {
+        return None;
+    }
+    Some((bot_id, auto_id))
+}
+
 /// Persisted (archived) conversation used only when an Agent node runs an
 /// external CLI — `run_external_cli_reply` needs a `conv_` id and a native
 /// session file. Marked archived so it never appears in the sidebar.
@@ -35,6 +51,9 @@ pub fn workspace_for_conversation(
     working_directory: &str,
     conversation_id: &str,
 ) -> Option<Result<NativeToolWorkspace, String>> {
+    if parse_bot_conversation_id(conversation_id).is_some() {
+        return None;
+    }
     let rest = conversation_id.strip_prefix("auto_")?;
     if rest.is_empty()
         || rest.contains('/')
@@ -65,6 +84,23 @@ pub fn workbench_dir(working_directory: &str, automation_id: &str) -> Option<Pat
     let dir = PathBuf::from(root).join("automations").join(automation_id);
     let _ = fs::create_dir_all(&dir);
     Some(dir)
+}
+
+pub fn remove_workbench_dir(working_directory: &str, automation_id: &str) {
+    let root = working_directory.trim();
+    if root.is_empty()
+        || automation_id.is_empty()
+        || automation_id.contains('/')
+        || automation_id.contains('\\')
+        || automation_id.contains("..")
+        || !automation_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return;
+    }
+    let dir = PathBuf::from(root).join("automations").join(automation_id);
+    let _ = fs::remove_dir_all(dir);
 }
 
 /// Relative paths only; `~`, absolute, and `..` that leave `base` are rejected.

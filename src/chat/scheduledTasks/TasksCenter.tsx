@@ -45,6 +45,11 @@ export function TasksCenter({ tab, onOpenConversation, onCreateByChat, registerL
     return () => { loadGeneration.current += 1 }
   }, [reloadAutomations])
   useTauriEvent(api.onAutomationChanged, () => { void reloadAutomations() }, [])
+  useTauriEvent(api.onAutomationRun, (event) => {
+    if (event.kind === 'run_started' || event.kind === 'run_finished') {
+      void reloadAutomations()
+    }
+  }, [])
 
   const shell = (body: ReactNode, actions: ReactNode) => (
     <section className="kv kv-tasks assistant-center-root">

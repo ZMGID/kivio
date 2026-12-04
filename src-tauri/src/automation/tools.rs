@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::mcp::types::McpToolCallResult;
 use crate::native_tools::TOOL_OUTPUT_MAX_BYTES;
@@ -20,10 +20,74 @@ use super::types::{
 };
 use super::validate;
 
+pub(crate) const TOOL_NAME: &str = "automation";
 pub(crate) const RUN_DEFAULT_TIMEOUT_SECS: u64 = 600;
 pub(crate) const RUN_MAX_TIMEOUT_SECS: u64 = 1_800;
 const RUN_TIMEOUT_BUFFER_MS: u64 = 5_000;
 const POLL_MS: u64 = 300;
+
+pub(crate) fn is_read_only_action(arguments: &Value) -> bool {
+    matches!(
+        arguments.get("action").and_then(Value::as_str),
+        Some("list" | "get" | "runs")
+    )
+}
+
+pub(crate) fn mcp_enabled_for_conversation(app: &AppHandle, conversation_id: &str) -> bool {
+    if conversation_id.starts_with("conv_auto_") || conversation_id.starts_with("auto_") {
+        return false;
+    }
+    app.try_state::<crate::state::AppState>()
+        .map(|s| s.settings_read().chat_tools.native_tools.automation)
+        .unwrap_or(true)
+}
+
+pub(crate) fn mcp_definition(writable: bool) -> Value {
+    let mut def = crate::mcp::types::native_automation_tool();
+    if !writable {
+        def.restrict_to_read_only_calls("read-only");
+    }
+    json!({
+        "name": def.name,
+        "description": def.description,
+        "inputSchema": def.input_schema,
+    })
+}
+
+pub(crate) async fn execute_mcp_tool(
+    app: &AppHandle,
+    conversation_id: &str,
+    arguments: &Value,
+) -> Result<(String, Option<Value>), String> {
+    if !mcp_enabled_for_conversation(app, conversation_id) {
+        return Err("automation tool is not available in this session".to_string());
+    }
+    if let Ok(conv) = crate::chat::storage::load_conversation(app, conversation_id) {
+        let in_plan_mode = !conv.agent_runtime.is_chat()
+            && conv.agent_plan_state.mode == crate::chat::types::AgentPlanMode::Plan;
+        if in_plan_mode && !is_read_only_action(arguments) {
+            return Err(
+                "当前对话处于只读计划模式（Plan），仅允许调用 list / get / runs 查询操作"
+                    .to_string(),
+            );
+        }
+    }
+    // Keep MCP run wait within Kivio-server's 620s per-call budget so long runs return `status="running"` cleanly.
+    let mut adjusted = arguments.clone();
+    if let Some(obj) = adjusted.as_object_mut() {
+        if let Some(secs) = obj.get("timeout_seconds").and_then(Value::as_u64) {
+            if secs > RUN_DEFAULT_TIMEOUT_SECS {
+                obj.insert("timeout_seconds".into(), json!(RUN_DEFAULT_TIMEOUT_SECS));
+            }
+        }
+    }
+    let res = dispatch(app, &adjusted, None).await?;
+    if res.is_error {
+        Err(res.content)
+    } else {
+        Ok((res.content, res.structured_content))
+    }
+}
 
 pub(crate) fn run_timeout_ms(arguments: &Value) -> u64 {
     parse_timeout_secs(arguments)

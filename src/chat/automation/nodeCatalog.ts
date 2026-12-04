@@ -28,8 +28,11 @@ export function nodeSummary(type: string, data: FlowNodeData, t: I18n): string {
       return data.hotkey?.accelerator?.trim() ?? ''
     case 'action.agent':
       return ''
-    case 'agent.runtime':
-      return agentSelectedModel(normalizeAgent(data.agent))
+    case 'agent.runtime': {
+      const normalized = normalizeAgent(data.agent)
+      if (normalized.runtimeKind === 'bot') return 'Bot'
+      return agentSelectedModel(normalized)
+    }
     case 'agent.context':
       return clip(normalizeAgent(data.agent).prompt)
     case 'agent.tool': {

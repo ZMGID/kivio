@@ -62,9 +62,9 @@ Node data:\n\
 - logic.if: data.if {{op: contains|equals|notEmpty, value}}; outgoing sourceHandle true|false\n\
 - logic.switch: data.switch {{cases:[{{id, op, value}}]}}; handles = case ids + default\n\
 - logic.delay: data.delay {{seconds>=1}}\n\
-- agent.runtime: data.agent {{runtimeKind: builtin|chat|external, providerId, model, externalAgentId}}\n\
+- agent.runtime: data.agent {{runtimeKind: builtin|chat|external|bot, botId, providerId, model, externalAgentId}}\n\
 - agent.context: data.agent {{prompt}}  agent.tool: data.agent {{toolIds}}  agent.skill: data.agent {{skillIds}}\n\
-Main edges: {{id, source, target}}. Templates: {{{{output}}}} previous text; {{{{json.path}}}} previous JSON; automation action=run input is {{{{json.input.*}}}}.\n\
+Main edges: {{id, source, target}}. Templates: {{{{output}}}} previous text; {{{{json.path}}}} previous JSON; {{{{nodes.<nodeId>#/json/path}}}} upstream node JSON pointer; automation action=run input is {{{{json.input.*}}}}.\n\
 Omit node positions (auto-layout). Leave enabled=false until the user wants schedule/hotkey live. PDF/Word/Excel output = action.agent; attach an installed document skill with agent.skill if one exists — there is no dedicated output node.\n\
 Minimal example: {example}",
         types = allowed_node_types_csv(),
@@ -157,6 +157,8 @@ pub struct AutomationMeta {
     pub name: String,
     pub enabled: bool,
     pub trigger_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_ids: Vec<String>,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_status: Option<String>,
@@ -301,11 +303,42 @@ impl Automation {
             .iter()
             .find(|node| node.node_type.starts_with("trigger."))
             .map(|node| node.node_type.clone());
+        let mut bot_ids = Vec::new();
+        for node in &self.nodes {
+            if node
+                .data
+                .get("disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if node.node_type != "agent.runtime" && node.node_type != "action.agent" {
+                continue;
+            }
+            let Some(agent) = node.data.get("agent") else {
+                continue;
+            };
+            if agent.get("runtimeKind").and_then(|v| v.as_str()) != Some("bot") {
+                continue;
+            }
+            if let Some(bot_id) = agent
+                .get("botId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !bot_ids.iter().any(|existing| existing == bot_id) {
+                    bot_ids.push(bot_id.to_string());
+                }
+            }
+        }
         AutomationMeta {
             id: self.id.clone(),
             name: self.name.clone(),
             enabled: self.enabled,
             trigger_type,
+            bot_ids,
             updated_at: self.updated_at.clone(),
             last_run_status: None,
             last_run_at: None,
@@ -387,6 +420,41 @@ mod tests {
             automation.meta().trigger_type.as_deref(),
             Some("trigger.hotkey")
         );
+    }
+
+    #[test]
+    fn meta_collects_enabled_bot_runtime_ids() {
+        let automation = Automation {
+            schema_version: SCHEMA_VERSION,
+            id: "a1".into(),
+            name: "bot-flow".into(),
+            enabled: true,
+            nodes: vec![
+                FlowNode {
+                    id: "rt1".into(),
+                    node_type: "agent.runtime".into(),
+                    position: Vec2::default(),
+                    data: serde_json::json!({ "agent": { "runtimeKind": "bot", "botId": "bot_a" } }),
+                },
+                FlowNode {
+                    id: "rt2".into(),
+                    node_type: "agent.runtime".into(),
+                    position: Vec2::default(),
+                    data: serde_json::json!({ "disabled": true, "agent": { "runtimeKind": "bot", "botId": "bot_disabled" } }),
+                },
+                FlowNode {
+                    id: "rt3".into(),
+                    node_type: "agent.runtime".into(),
+                    position: Vec2::default(),
+                    data: serde_json::json!({ "agent": { "runtimeKind": "builtin", "botId": "leftover" } }),
+                },
+            ],
+            edges: vec![],
+            viewport: Viewport::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(automation.meta().bot_ids, vec!["bot_a".to_string()]);
     }
 
     #[test]

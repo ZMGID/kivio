@@ -17,7 +17,7 @@ pub const BOT_ITEMS_TOOL: &str = "bot_items";
 pub const BOT_MEMORY_FORGET_TOOL: &str = "bot_memory_forget";
 pub const BOT_SEND_TOOL: &str = "bot_send";
 
-pub const CLI_BOT_TOOLS_HINT: &str = "You have Bot tools on Kivio-server (use `tool_search` with query `bot_` then `tool_call`): `bot_items` (manage your Items board: list, get, save, comment, link), `bot_memory_forget` (authorize removing outdated lines from MEMORY.md), and `bot_send` (list or inspect peer Bots' items, or message peer Bots with question/handoff/status).";
+pub const CLI_BOT_TOOLS_HINT: &str = "You have Bot & workflow tools on Kivio-server (use `tool_search` then `tool_call`): `bot_items` (manage your Items board: list, get, save, comment, link with delegation/schedule/automation/url/file), `bot_memory_forget` (authorize removing outdated lines from MEMORY.md), `bot_send` (list or inspect peer Bots' items, or message peer Bots with question/handoff/status), and `automation` (list, get, upsert, set_enabled, run, runs, delete canvas automations).";
 
 pub fn is_bot_tool_name(name: &str) -> bool {
     matches!(
@@ -109,7 +109,7 @@ pub fn bot_items_definition() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__bot_items".into(),
         name: BOT_ITEMS_TOOL.into(),
-        description: "管理当前数字员工的事项看板（Items）：list 查看开放或全部事项；get 读取单条 #number 详情与事件历史；save 新建或更新事项（planned / working / waiting / needs_you / done / canceled，设为 needs_you 时附带结构化问题与选项请主人拍板）；comment 添加进展备注；link 绑定或解绑子代理任务(delegation)、定时任务(schedule)、链接(url)或本地文件(file)。".into(),
+        description: "管理当前数字员工的事项看板（Items）：list 查看开放或全部事项；get 读取单条 #number 详情与事件历史；save 新建或更新事项（planned / working / waiting / needs_you / done / canceled，设为 needs_you 时附带结构化问题与选项请主人拍板）；comment 添加进展备注；link 绑定或解绑子代理任务(delegation)、定时任务(schedule)、自动化工作流(automation)、链接(url)或本地文件(file)。".into(),
         source: "native".into(),
         server_id: None,
         server_name: Some("Kivio".into()),
@@ -178,7 +178,7 @@ pub fn bot_items_definition() -> ChatToolDefinition {
                 "body": { "type": "string", "description": "action=comment 时的进展备注正文。" },
                 "link_kind": {
                     "type": "string",
-                    "enum": ["delegation", "schedule", "url", "file"],
+                    "enum": ["delegation", "schedule", "automation", "url", "file"],
                     "description": "action=link 时的关联类型。"
                 },
                 "ref": { "type": "string", "description": "action=link 时的目标 ID、URL 或文件路径。" },
@@ -269,6 +269,9 @@ pub fn bot_send_definition() -> ChatToolDefinition {
 }
 
 fn resolve_conversation_bot_id(app: &AppHandle, conversation_id: &str) -> Option<String> {
+    if let Some((bot_id, _)) = crate::automation::parse_bot_conversation_id(conversation_id) {
+        return Some(bot_id.to_string());
+    }
     let conv = crate::chat::storage::load_conversation(app, conversation_id).ok()?;
     conv.bot_id.filter(|id| !id.trim().is_empty())
 }
@@ -388,23 +391,32 @@ pub async fn execute_bot_tool(
     tool_name: &str,
     arguments: &Value,
 ) -> Result<Value, String> {
-    let conv = crate::chat::storage::load_conversation(app, conversation_id)?;
-    let in_plan_mode = !conv.agent_runtime.is_chat()
-        && conv.agent_plan_state.mode == crate::chat::types::AgentPlanMode::Plan;
-    if in_plan_mode && !is_read_only_bot_tool_call(tool_name, arguments) {
-        return Err(
-            "当前对话处于只读计划模式（Plan），仅允许调用 list / get / items 查询操作".to_string(),
-        );
-    }
-
     let bots = super::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
-    let caller_bot = conv
-        .bot_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|id| bots.store.get_bot(id))
-        .transpose()?;
+    let (loaded_conv, caller_bot) =
+        if let Some((bot_id, _)) = crate::automation::parse_bot_conversation_id(conversation_id) {
+            (None, Some(bots.store.get_bot(bot_id)?))
+        } else {
+            let conv = crate::chat::storage::load_conversation(app, conversation_id)?;
+            let in_plan_mode = !conv.agent_runtime.is_chat()
+                && conv.agent_plan_state.mode == crate::chat::types::AgentPlanMode::Plan;
+            if in_plan_mode && !is_read_only_bot_tool_call(tool_name, arguments) {
+                return Err(
+                    "当前对话处于只读计划模式（Plan），仅允许调用 list / get / items 查询操作"
+                        .to_string(),
+                );
+            }
+            let bot = conv
+                .bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| bots.store.get_bot(id))
+                .transpose()?;
+            (Some(conv), bot)
+        };
+    let is_headless_automation = crate::automation::parse_bot_conversation_id(conversation_id)
+        .is_some()
+        || conversation_id.starts_with("conv_auto_");
 
     match tool_name {
         BOT_ITEMS_TOOL => {
@@ -431,10 +443,17 @@ pub async fn execute_bot_tool(
                     Ok(serde_json::to_value(detail).map_err(|e| e.to_string())?)
                 }
                 "save" => {
+                    let owner_conv_id = if is_headless_automation {
+                        bot.home_conversation_id
+                            .as_deref()
+                            .unwrap_or(conversation_id)
+                    } else {
+                        conversation_id
+                    };
                     let item = items::save_item(
                         &bots.store,
                         &bot.id,
-                        conversation_id,
+                        owner_conv_id,
                         SaveBotItemArgs {
                             number: args.number,
                             title: args.title,
@@ -448,7 +467,7 @@ pub async fn execute_bot_tool(
                             conversation_id: args
                                 .number
                                 .is_none()
-                                .then(|| conversation_id.to_string()),
+                                .then(|| owner_conv_id.to_string()),
                             actor,
                             wake_on_working: false,
                         },
@@ -576,19 +595,31 @@ pub async fn execute_bot_tool(
                     let body = args
                         .body
                         .ok_or_else(|| "bot_send(action=\"send\") 需要传入 body".to_string())?;
-                    let triggering_msg_id = conv
-                        .messages
-                        .iter()
-                        .rev()
-                        .find(|m| m.role == "user")
-                        .map(|m| m.id.clone());
+                    let triggering_msg_id = loaded_conv.as_ref().and_then(|c| {
+                        c.messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == "user")
+                            .map(|m| m.id.clone())
+                    });
                     let from_label = if caller_bot.is_none() {
-                        let t = conv.title.trim();
-                        (!t.is_empty()
-                            && t != crate::chat::commands::title::PLACEHOLDER_CONVERSATION_TITLE)
-                            .then(|| t.to_string())
+                        loaded_conv.as_ref().and_then(|c| {
+                            let t = c.title.trim();
+                            (!t.is_empty()
+                                && t
+                                    != crate::chat::commands::title::PLACEHOLDER_CONVERSATION_TITLE)
+                                .then(|| t.to_string())
+                        })
                     } else {
                         None
+                    };
+                    let effective_from_conv_id = if is_headless_automation {
+                        caller_bot
+                            .as_ref()
+                            .and_then(|b| b.home_conversation_id.clone())
+                            .unwrap_or_else(|| conversation_id.to_string())
+                    } else {
+                        conversation_id.to_string()
                     };
                     let receipt = peer::dispatch_peer_send(
                         app,
@@ -596,7 +627,7 @@ pub async fn execute_bot_tool(
                         PeerSendArgs {
                             from_bot_id: caller_bot.map(|b| b.id),
                             from_label,
-                            from_conversation_id: conversation_id.to_string(),
+                            from_conversation_id: effective_from_conv_id,
                             triggering_message_id: triggering_msg_id,
                             to_target,
                             purpose,

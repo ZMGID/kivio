@@ -34,6 +34,7 @@ describe('normalizeAgent', () => {
     const data = toAgentData({
       prompt: '',
       runtimeKind: 'external',
+      botId: null,
       externalAgentId: 'claude',
       externalModel: 'sonnet',
       providerId: 'openai',
@@ -99,5 +100,27 @@ describe('normalizeAgent', () => {
     expect(runtime?.data.agent?.externalModel).toBe('sonnet')
     expect(runtime?.data.agent?.model ?? null).toBeNull()
     expect(runtime?.data.agent?.providerId ?? null).toBeNull()
+  })
+
+  it('round-trips bot runtimeKind and strips provider/CLI model fields', () => {
+    const normalized = normalizeAgent({
+      prompt: 'review open items',
+      runtimeKind: 'bot',
+      botId: 'bot_1',
+      providerId: 'openai',
+      model: 'gpt-5',
+      externalAgentId: 'codex',
+      externalModel: 'gpt-5-codex',
+    })
+    expect(normalized.runtimeKind).toBe('bot')
+    expect(normalized.botId).toBe('bot_1')
+    expect(agentSelectedModel(normalized)).toBe('')
+    const saved = toAgentData(normalized)
+    expect(saved.runtimeKind).toBe('bot')
+    expect(saved.botId).toBe('bot_1')
+    expect(saved.providerId).toBeNull()
+    expect(saved.model).toBeNull()
+    expect(saved.externalAgentId).toBeNull()
+    expect(saved.externalModel).toBeNull()
   })
 })

@@ -432,6 +432,19 @@ pub fn build_cli_bots_instructions(
 ) -> Option<String> {
     if let Some(bot_id) = caller_bot_id.map(str::trim).filter(|s| !s.is_empty()) {
         let mut hint = super::tools::CLI_BOT_TOOLS_HINT.to_string();
+        if let Ok(home_dir) = store.bot_home_dir_by_id(bot_id) {
+            let skills = super::store::list_home_skill_paths(&home_dir);
+            if !skills.is_empty() {
+                let paths: Vec<String> = skills
+                    .into_iter()
+                    .map(|(id, path)| format!("{id} ({})", path.display()))
+                    .collect();
+                hint.push_str(
+                    "\nYour exclusive Bot skills (read SKILL.md before running matching tasks): ",
+                );
+                hint.push_str(&paths.join(", "));
+            }
+        }
         if let Some(peers) = format_kivio_bots_roster_lines(store, Some(bot_id)) {
             hint.push_str("\nPeer Kivio Bots:\n");
             hint.push_str(&peers);
@@ -542,10 +555,12 @@ mod tests {
             })
             .unwrap();
 
-        assert!(
-            build_mentioned_bots_context(&store, Some(&bot_a.id), "发邮件给 user@dev.com 确认")
-                .is_none()
-        );
+        assert!(build_mentioned_bots_context(
+            &store,
+            Some(&bot_a.id),
+            "发邮件给 user@dev.com 确认"
+        )
+        .is_none());
         let hit = build_mentioned_bots_context(&store, Some(&bot_a.id), "请 @Dev 帮忙看下接口")
             .expect("should match @Dev");
         assert!(hit.contains("Dev"));

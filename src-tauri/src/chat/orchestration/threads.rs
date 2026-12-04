@@ -535,7 +535,10 @@ pub(super) async fn organize(
         _ => None,
     };
     let archived = match args.action {
-        Organization::Archive => Some(true),
+        Organization::Archive => {
+            crate::bots::ensure_not_bot_home_conversation(app, &thread, "归档")?;
+            Some(true)
+        }
         Organization::Unarchive => Some(false),
         _ => None,
     };

@@ -31,11 +31,18 @@ function lastRunBadge(
   t: ReturnType<typeof useT>,
 ): { label: string; tone: string } | null {
   switch (status) {
-    case 'succeeded': return { label: t.chatAutomationLastRunOk, tone: 'is-succeeded' }
-    case 'failed': return { label: t.chatAutomationLastRunErr, tone: 'is-failed' }
-    case 'running': return { label: t.chatAutomationLastRunRunning, tone: 'is-running' }
-    case 'cancelled': return { label: t.chatSchedulesCancelledSkipped, tone: 'is-muted' }
-    default: return null
+    case 'success':
+    case 'succeeded':
+      return { label: t.chatAutomationLastRunOk, tone: 'is-succeeded' }
+    case 'error':
+    case 'failed':
+      return { label: t.chatAutomationLastRunErr, tone: 'is-failed' }
+    case 'running':
+      return { label: t.chatAutomationLastRunRunning, tone: 'is-running' }
+    case 'cancelled':
+      return { label: t.chatSchedulesCancelledSkipped, tone: 'is-muted' }
+    default:
+      return null
   }
 }
 

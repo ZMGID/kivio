@@ -265,7 +265,7 @@ impl BotStore {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| template.as_ref().map(|tpl| tpl.color.clone()))
-            .unwrap_or_else(|| "#bae6fd".to_string());
+            .unwrap_or_else(|| "#1d6bf0".to_string());
         let runtime = input.runtime.unwrap_or_default();
         let inherit_global_l1 = input.inherit_global_l1.unwrap_or(true);
 
@@ -987,12 +987,52 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), String
     })
 }
 
-fn build_managed_agents_md(bot: &Bot) -> String {
+pub fn list_home_skill_paths(home_dir: &Path) -> Vec<(String, PathBuf)> {
+    let skills_root = home_dir.join("skills");
+    let Ok(entries) = fs::read_dir(&skills_root) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let md = entry.path().join("SKILL.md");
+        if md.is_file() {
+            found.push((id, md));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+fn build_managed_agents_md(home_dir: &Path, bot: &Bot) -> String {
+    let skill_items = list_home_skill_paths(home_dir);
+    let skills_bullet = if skill_items.is_empty() {
+        String::new()
+    } else {
+        let refs: Vec<String> = skill_items
+            .iter()
+            .map(|(id, _)| format!("`skills/{id}/SKILL.md`"))
+            .collect();
+        format!(
+            "- 家目录预置了你的专属技能（{}）：遇到对应任务时先读取该 `SKILL.md` 再按步骤执行。\n",
+            refs.join("、")
+        )
+    };
     format!(
         "# {name}\n\n\
          你是 {name}，运行在 Kivio 中的常驻全能数字员工，当前目录是你的专属家目录。\n\n\
          - `SOUL.md` 定义你的职责、工作方式以及边界与禁忌；除非主人明确要求调整（或处于首轮建档引导），不要随意改写。\n\
          - `MEMORY.md` 是你的常驻长期记忆：每行一条带 `YYYY-MM-DD` 日期的关键事实，最新在前；长篇专题细节放入 `memory/<topic>.md`。\n\
+         {skills_bullet}\
          - 删除或替换 `MEMORY.md` 中的旧行时，必须先调用 `bot_memory_forget` 登记要移除的原句；未经登记直接删除的行会在回合结束时被自动还原。严禁把任何密钥、Token 或密码写入记忆。\n\n\
          *(本文件与 `CLAUDE.md`、`bot.json` 由 Kivio 自动维护，手动编辑会被覆盖。)*\n",
         name = bot.name
@@ -1009,7 +1049,10 @@ fn sync_managed_home_files(home_dir: &Path, bot: &Bot) -> Result<(), String> {
     }))
     .map_err(|e| format!("serialize bot.json: {e}"))?;
     atomic_write_text(&home_dir.join("bot.json"), &format!("{bot_json}\n"))?;
-    atomic_write_text(&home_dir.join("AGENTS.md"), &build_managed_agents_md(bot))?;
+    atomic_write_text(
+        &home_dir.join("AGENTS.md"),
+        &build_managed_agents_md(home_dir, bot),
+    )?;
     atomic_write_text(&home_dir.join("CLAUDE.md"), "@AGENTS.md\n")?;
     Ok(())
 }
@@ -1058,6 +1101,7 @@ fn initialize_bot_home_directory(
         }))
         .map_err(|e| format!("serialize setup.json: {e}"))?;
         atomic_write_text(&home_dir.join("setup.json"), &format!("{setup_note}\n"))?;
+        sync_managed_home_files(home_dir, bot)?;
     }
 
     Ok(())
@@ -1134,7 +1178,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
 
         CREATE TABLE IF NOT EXISTS bot_item_links (
             item_uid         TEXT NOT NULL REFERENCES bot_items(uid) ON DELETE CASCADE,
-            kind             TEXT NOT NULL CHECK(kind IN ('delegation','schedule','url','file')),
+            kind             TEXT NOT NULL CHECK(kind IN ('delegation','schedule','automation','url','file')),
             ref              TEXT NOT NULL,
             label            TEXT,
             added_event_id   INTEGER NOT NULL,
@@ -1172,7 +1216,39 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_bot_memory_history_bot
             ON bot_memory_history(bot_id, created_at DESC);",
     )
-    .map_err(|e| format!("initialize bots.sqlite schema: {e}"))
+    .map_err(|e| format!("initialize bots.sqlite schema: {e}"))?;
+
+    let links_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_item_links'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(sql) = links_sql {
+        if !sql.contains("'automation'") {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE bot_item_links_v2 (
+                     item_uid         TEXT NOT NULL REFERENCES bot_items(uid) ON DELETE CASCADE,
+                     kind             TEXT NOT NULL CHECK(kind IN ('delegation','schedule','automation','url','file')),
+                     ref              TEXT NOT NULL,
+                     label            TEXT,
+                     added_event_id   INTEGER NOT NULL,
+                     PRIMARY KEY (item_uid, kind, ref)
+                 );
+                 INSERT INTO bot_item_links_v2 (item_uid, kind, ref, label, added_event_id)
+                     SELECT item_uid, kind, ref, label, added_event_id FROM bot_item_links;
+                 DROP TABLE bot_item_links;
+                 ALTER TABLE bot_item_links_v2 RENAME TO bot_item_links;
+                 CREATE INDEX IF NOT EXISTS idx_bot_item_links_kind_ref
+                     ON bot_item_links(kind, ref);
+                 COMMIT;",
+            )
+            .map_err(|e| format!("migrate bot_item_links for automation kind: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {

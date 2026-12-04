@@ -200,13 +200,29 @@ pub fn cancel(app: &AppHandle, id: &str) -> Result<(), String> {
     if !application::mark_run_cancelled(app, id) {
         return Ok(());
     }
-    let agent_node_ids = storage::get(app, id)
+    let nodes = storage::get(app, id)
         .ok()
-        .into_iter()
-        .flat_map(|automation| automation.nodes)
+        .map(|automation| automation.nodes)
+        .unwrap_or_default();
+    let agent_node_ids = nodes
+        .iter()
         .filter(|node| node.node_type == "action.agent")
-        .map(|node| node.id);
+        .map(|node| node.id.clone());
+    let bot_ids: Vec<String> = nodes
+        .iter()
+        .filter(|node| node.node_type == "action.agent" || node.node_type == "agent.runtime")
+        .filter_map(|node| {
+            node.data
+                .get("agent")
+                .and_then(|a| a.get("botId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
     application::cancel_agent_generations(app, id, agent_node_ids);
+    application::cancel_bot_agent_generations(app, id, bot_ids);
     Ok(())
 }
 
@@ -468,7 +484,10 @@ fn finish_run(
             );
         }
     }
-    let _ = history::write_run(app, record);
+    if let Ok(saved) = storage::get(app, &record.automation_id) {
+        let _ = history::write_run(app, record);
+        crate::bots::items::on_automation_settled(app, &record.automation_id, &saved.name, status);
+    }
     events::run_finished(app, &record.automation_id, &record.id, status, error);
     Ok(())
 }
@@ -1092,7 +1111,7 @@ fn compose_agent_spec(automation: &Automation, node: &FlowNode) -> Value {
         };
         // A connected disabled slot still shadows legacy inline configuration.
         let part = if node_disabled(&src.data) {
-            json!({ "runtimeKind": "builtin", "externalAgentId": null, "externalModel": null,
+            json!({ "runtimeKind": "builtin", "botId": null, "externalAgentId": null, "externalModel": null,
                 "providerId": null, "model": null, "prompt": "", "toolIds": [], "skillIds": [] })
         } else {
             src.data.get("agent").cloned().unwrap_or(json!({}))
@@ -1104,6 +1123,7 @@ fn compose_agent_spec(automation: &Automation, node: &FlowNode) -> Value {
                 &part,
                 &[
                     "runtimeKind",
+                    "botId",
                     "externalAgentId",
                     "externalModel",
                     "providerId",
@@ -1153,10 +1173,18 @@ fn compose_agent_spec(automation: &Automation, node: &FlowNode) -> Value {
             Some("external") => {
                 obj.insert("providerId".into(), Value::Null);
                 obj.insert("model".into(), Value::Null);
+                obj.insert("botId".into(), Value::Null);
+            }
+            Some("bot") => {
+                obj.insert("providerId".into(), Value::Null);
+                obj.insert("model".into(), Value::Null);
+                obj.insert("externalAgentId".into(), Value::Null);
+                obj.insert("externalModel".into(), Value::Null);
             }
             _ => {
                 obj.insert("externalAgentId".into(), Value::Null);
                 obj.insert("externalModel".into(), Value::Null);
+                obj.insert("botId".into(), Value::Null);
             }
         }
     }
@@ -1622,5 +1650,61 @@ mod tests {
         assert_eq!(stored.json, input.json);
         assert_eq!(stored.text, input.text);
         assert!(snapshot(&NodeOutput::from_text("大".repeat(512 * 1024))).is_none());
+    }
+
+    #[test]
+    fn compose_agent_spec_merges_bot_runtime_and_cleans_foreign_fields() {
+        let mut agent_node = node("a", "action.agent");
+        agent_node.data = json!({
+            "agent": {
+                "providerId": "stale_provider",
+                "model": "stale_model",
+                "externalAgentId": "stale_cli"
+            }
+        });
+        let mut rt_node = node("rt", "agent.runtime");
+        rt_node.data = json!({
+            "agent": {
+                "runtimeKind": "bot",
+                "botId": "bot_chief",
+                "providerId": "ignored",
+                "externalAgentId": "ignored_cli"
+            }
+        });
+        let mut ctx_node = node("ctx", "agent.context");
+        ctx_node.data = json!({ "agent": { "prompt": "巡检 {{output}}" } });
+
+        let mut auto = graph(vec![
+            node("t", "trigger.manual"),
+            agent_node,
+            rt_node,
+            ctx_node,
+        ]);
+        auto.edges = vec![
+            crate::automation::types::FlowEdge {
+                id: "er".into(),
+                source: "rt".into(),
+                target: "a".into(),
+                source_handle: Some("slot".into()),
+                target_handle: Some("runtime".into()),
+            },
+            crate::automation::types::FlowEdge {
+                id: "ec".into(),
+                source: "ctx".into(),
+                target: "a".into(),
+                source_handle: Some("slot".into()),
+                target_handle: Some("context".into()),
+            },
+        ];
+
+        let target = auto.nodes.iter().find(|n| n.id == "a").unwrap();
+        let spec = compose_agent_spec(&auto, target);
+        assert_eq!(spec["runtimeKind"], "bot");
+        assert_eq!(spec["botId"], "bot_chief");
+        assert_eq!(spec["prompt"], "巡检 {{output}}");
+        assert!(spec["providerId"].is_null());
+        assert!(spec["model"].is_null());
+        assert!(spec["externalAgentId"].is_null());
+        assert!(spec["externalModel"].is_null());
     }
 }

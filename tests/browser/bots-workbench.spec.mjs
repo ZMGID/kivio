@@ -540,7 +540,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await titlebarItemsBtn.click()
   await page.mouse.move(12, 12)
   await expect(page.getByText('还没有事项')).toBeVisible()
-  await expect(page.getByText('自动化', { exact: true })).toBeVisible()
+  await expect(page.getByText('定时与自动化', { exact: true })).toBeVisible()
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, '03c-bot-home-panel-empty.png') })
 
   // 4. 推送 Needs You 事项 -> 验证侧栏与顶栏同时亮起琥珀色「1」徽标，且侧栏折叠态仍透出琥珀色头像胶囊条 -> 拍板唤醒

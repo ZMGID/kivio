@@ -24,9 +24,11 @@ import {
   Settings,
   Sparkles,
   Star,
+  Workflow,
   X,
   XCircle,
 } from 'lucide-react'
+import type { AutomationMeta } from '../../api/automationContracts'
 import { api } from '../../api/tauri'
 import type {
   BotItem,
@@ -40,6 +42,8 @@ import { Input, SearchInput, Select, TextArea } from '../../settings/public/cont
 import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
+import { chatApi } from '../api'
+import { useTauriEvent } from '../hooks/useTauriEvent'
 import { useScheduledTasks } from '../scheduledTasks/useScheduledTasks'
 import { BotAvatar } from './BotAvatar'
 import { SmoothCollapse } from './SmoothCollapse'
@@ -372,6 +376,8 @@ function ItemLinksRow({
               onOpenConversation?.(link.targetConversationId || link.ref)
             } else if (link.kind === 'schedule') {
               window.location.hash = `#chat/schedules/${encodeURIComponent(link.ref)}`
+            } else if (link.kind === 'automation') {
+              window.location.hash = `#chat/automations/${encodeURIComponent(link.ref)}`
             } else if (link.kind === 'file') {
               const targetPath = resolveFileLinkPath(link.ref, homePath)
               void api.openLocalFile(targetPath).catch((err) => notifyError(botErrorMessage(err)))
@@ -387,6 +393,8 @@ function ItemLinksRow({
             <GitFork size={11} className="shrink-0 text-blue-500" />
           ) : link.kind === 'schedule' ? (
             <Clock size={11} className="shrink-0 text-violet-500" />
+          ) : link.kind === 'automation' ? (
+            <Workflow size={11} className="shrink-0 text-amber-600" />
           ) : link.kind === 'file' ? (
             <FileText size={11} className="shrink-0 text-emerald-600" />
           ) : (
@@ -760,6 +768,56 @@ export function BotItemsPanel({
   const menuRef = useRef<HTMLDivElement>(null)
 
   const [automationsOpen, setAutomationsOpen] = useState(false)
+  const [botTopicIds, setBotTopicIds] = useState<string[]>([])
+  const [allAutomations, setAllAutomations] = useState<AutomationMeta[]>([])
+
+  const loadBotAuxData = useCallback(async () => {
+    if (!botId) return
+    try {
+      const [convRes, autoList] = await Promise.all([
+        chatApi.getSidebarConversations().catch(() => ({ conversations: [] })),
+        api.automationList ? api.automationList().catch(() => []) : Promise.resolve([]),
+      ])
+      const convs = Array.isArray(convRes?.conversations) ? convRes.conversations : []
+      setBotTopicIds(
+        convs
+          .filter((c) => (c.bot_id ?? c.botId ?? null) === botId)
+          .map((c) => c.id),
+      )
+      setAllAutomations(Array.isArray(autoList) ? autoList : [])
+    } catch {
+      // Ignore silent background refresh errors
+    }
+  }, [botId])
+
+  useEffect(() => {
+    if (!active || !botId) return
+    void loadBotAuxData()
+  }, [active, botId, loadBotAuxData])
+
+  useTauriEvent(
+    api.onChatConversationsChanged,
+    () => {
+      if (active && botId) void loadBotAuxData()
+    },
+    [active, botId, loadBotAuxData],
+  )
+  useTauriEvent(
+    api.onAutomationChanged,
+    () => {
+      if (active && botId) void loadBotAuxData()
+    },
+    [active, botId, loadBotAuxData],
+  )
+  useTauriEvent(
+    api.onAutomationRun,
+    (ev) => {
+      if (active && botId && (ev.kind === 'run_started' || ev.kind === 'run_finished')) {
+        void loadBotAuxData()
+      }
+    },
+    [active, botId, loadBotAuxData],
+  )
 
   useLayoutEffect(() => {
     if (!menuOpen || !moreBtnRef.current) return
@@ -926,9 +984,27 @@ export function BotItemsPanel({
   )
 
   const botScheduledTasks = useMemo(() => {
-    if (!bot?.homeConversationId || !scheduledState.tasks) return []
-    return scheduledState.tasks.filter((t) => t.conversationId === bot.homeConversationId)
-  }, [bot?.homeConversationId, scheduledState.tasks])
+    if (!scheduledState.tasks) return []
+    const ownedConvIds = new Set<string>(botTopicIds)
+    if (bot?.homeConversationId) ownedConvIds.add(bot.homeConversationId)
+    if (ownedConvIds.size === 0) return []
+    return scheduledState.tasks.filter((t) => ownedConvIds.has(t.conversationId))
+  }, [bot?.homeConversationId, botTopicIds, scheduledState.tasks])
+
+  const botAutomations = useMemo(() => {
+    if (!botId || allAutomations.length === 0) return []
+    const linkedIds = new Set<string>()
+    for (const it of items) {
+      for (const link of it.links) {
+        if (link.kind === 'automation') linkedIds.add(link.ref)
+      }
+    }
+    return allAutomations.filter(
+      (meta) => meta.botIds?.includes(botId) || linkedIds.has(meta.id),
+    )
+  }, [allAutomations, botId, items])
+
+  const totalScheduledAndAuto = botScheduledTasks.length + botAutomations.length
 
   const subtitleText = useMemo(() => {
     if (!bot) return ''
@@ -1431,7 +1507,7 @@ export function BotItemsPanel({
           </div>
         ) : null}
 
-        {/* 底部折叠「自动化」分区 */}
+        {/* 底部折叠「定时与自动化」分区 */}
         {bot && (
           <div className="mt-auto pt-4">
             <button
@@ -1447,10 +1523,10 @@ export function BotItemsPanel({
                   automationsOpen ? 'rotate-90' : ''
                 }`}
               />
-              <span>{zh ? '自动化' : 'Automations'}</span>
-              {botScheduledTasks.length > 0 && (
+              <span>{zh ? '定时与自动化' : 'Schedules & Automations'}</span>
+              {totalScheduledAndAuto > 0 && (
                 <span className="text-[11px] font-normal tabular-nums opacity-75">
-                  {botScheduledTasks.length}
+                  {totalScheduledAndAuto}
                 </span>
               )}
             </button>
@@ -1459,7 +1535,7 @@ export function BotItemsPanel({
               <div className="space-y-1 pl-4 pr-1 pt-1 text-[12px]">
                 {botScheduledTasks.map((task) => (
                   <button
-                    key={task.id}
+                    key={`sched-${task.id}`}
                     type="button"
                     onClick={() => {
                       window.location.hash = `#chat/schedules/${encodeURIComponent(task.id)}`
@@ -1472,6 +1548,29 @@ export function BotItemsPanel({
                     </span>
                     <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
                       {task.enabled ? (zh ? '已启用' : 'On') : zh ? '已关闭' : 'Off'}
+                    </span>
+                  </button>
+                ))}
+
+                {botAutomations.map((auto) => (
+                  <button
+                    key={`auto-${auto.id}`}
+                    type="button"
+                    onClick={() => {
+                      window.location.hash = `#chat/automations/${encodeURIComponent(auto.id)}`
+                    }}
+                    className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <Workflow size={12.5} className="shrink-0 text-[var(--text-muted)]" />
+                      <span className="truncate text-[var(--text)]">{auto.name}</span>
+                    </span>
+                    <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                      {auto.lastRunStatus === 'running'
+                        ? (zh ? '运行中' : 'Running')
+                        : auto.enabled
+                          ? (zh ? '已启用' : 'On')
+                          : (zh ? '草稿/未启用' : 'Off')}
                     </span>
                   </button>
                 ))}

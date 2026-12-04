@@ -596,8 +596,53 @@ fn lint_node_data(issues: &mut Vec<ValidationIssue>, automation: &Automation, no
             });
             if own_prompt.is_none() && !has_context_slot {
                 issues.push(ValidationIssue::warning(
-                    id,
+                    id.clone(),
                     "action.agent has no prompt and no agent.context slot; the step will fail at run time",
+                ));
+            }
+            let has_runtime_slot = automation.edges.iter().any(|edge| {
+                edge.target == node.id && edge.target_handle.as_deref() == Some("runtime")
+            });
+            if !has_runtime_slot {
+                let is_bot = node
+                    .data
+                    .get("agent")
+                    .and_then(|v| v.get("runtimeKind"))
+                    .and_then(Value::as_str)
+                    == Some("bot");
+                let bot_id = node
+                    .data
+                    .get("agent")
+                    .and_then(|v| v.get("botId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if is_bot && bot_id.is_empty() {
+                    issues.push(ValidationIssue::error(
+                        id,
+                        "agent.botId is empty; select a Bot for this runtime",
+                    ));
+                }
+            }
+        }
+        "agent.runtime" => {
+            let is_bot = node
+                .data
+                .get("agent")
+                .and_then(|v| v.get("runtimeKind"))
+                .and_then(Value::as_str)
+                == Some("bot");
+            let bot_id = node
+                .data
+                .get("agent")
+                .and_then(|v| v.get("botId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if is_bot && bot_id.is_empty() {
+                issues.push(ValidationIssue::error(
+                    id,
+                    "agent.botId is empty; select a Bot for this runtime",
                 ));
             }
         }
@@ -893,5 +938,46 @@ mod tests {
         );
         prepare_for_upsert(&mut automation);
         assert_eq!(automation.nodes[0].id, "n1");
+    }
+
+    #[test]
+    fn bot_runtime_requires_non_empty_bot_id() {
+        let mut rt = node("rt", "agent.runtime");
+        rt.data = json!({ "agent": { "runtimeKind": "bot", "botId": "   " } });
+        let bad = graph(
+            vec![node("t", "trigger.manual"), node("a", "action.agent"), rt],
+            vec![
+                edge("t", "a", None),
+                FlowEdge {
+                    id: "er".into(),
+                    source: "rt".into(),
+                    target: "a".into(),
+                    source_handle: Some("slot".into()),
+                    target_handle: Some("runtime".into()),
+                },
+            ],
+        );
+        assert!(errors_of(&bad).iter().any(|m| m.contains("agent.botId")));
+
+        let mut rt_ok = node("rt", "agent.runtime");
+        rt_ok.data = json!({ "agent": { "runtimeKind": "bot", "botId": "bot_1" } });
+        let ok = graph(
+            vec![
+                node("t", "trigger.manual"),
+                node("a", "action.agent"),
+                rt_ok,
+            ],
+            vec![
+                edge("t", "a", None),
+                FlowEdge {
+                    id: "er".into(),
+                    source: "rt".into(),
+                    target: "a".into(),
+                    source_handle: Some("slot".into()),
+                    target_handle: Some("runtime".into()),
+                },
+            ],
+        );
+        assert!(!has_errors(&validate(&ok)));
     }
 }

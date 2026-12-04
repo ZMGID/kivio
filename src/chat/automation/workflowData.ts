@@ -73,6 +73,9 @@ export function workflowIssues(graph: Automation, english = false): ValidationIs
     }
     const rule = required[node.type]
     if (rule && !String(readPath(node.data, rule[0]) ?? '').trim()) issue(rule[1])
+    if (node.type === 'agent.runtime' && node.data.agent?.runtimeKind === 'bot' && !node.data.agent?.botId?.trim()) {
+      issue(say('选择一个数字员工（Bot）', 'Select a Bot'))
+    }
     if (node.type === 'action.agent') {
       const hasPrompt = Boolean(node.data.agent?.prompt?.trim())
       const hasContext = graph.edges.some((edge) =>
@@ -120,6 +123,7 @@ export function localizeValidationIssue(issue: ValidationIssue, english = false)
     'a switch case is missing id': '有分支条件缺少 ID',
     'delay.seconds must be between 1 and 600': '延迟时间必须在 1–600 秒之间',
     'action.agent has no prompt and no agent.context slot; the step will fail at run time': '填写 Agent 提示词，或连接一个 Context 节点；否则运行时会失败',
+    'agent.botId is empty; select a Bot for this runtime': '选择一个数字员工（Bot）',
   }
   if (exact[message]) return { ...issue, message: exact[message] }
 

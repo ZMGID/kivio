@@ -1621,23 +1621,7 @@ async fn delete_conversation_with_delegations(
     conversation_id: &str,
 ) -> Result<(Vec<String>, std::collections::HashSet<String>), String> {
     if let Ok(target_conv) = crate::chat::storage::load_conversation(app, conversation_id) {
-        if let Some(bot_id) = target_conv
-            .bot_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(bots) = crate::bots::try_service(app) {
-                if let Ok(bot) = bots.store.get_bot(bot_id) {
-                    if bot.home_conversation_id.as_deref() == Some(conversation_id) {
-                        return Err(format!(
-                            "「{}」的主对话随该数字员工常驻保留；如需彻底移除请在 Bot 设置中删除该数字员工",
-                            bot.name
-                        ));
-                    }
-                }
-            }
-        }
+        crate::bots::ensure_not_bot_home_conversation(app, &target_conv, "删除")?;
     }
     let root = vec![conversation_id.to_owned()];
     let mut retired = std::collections::HashSet::new();
@@ -1780,6 +1764,9 @@ pub(crate) async fn chat_update_conversation(
                 conversation.pinned = p;
             }
             if let Some(a) = archived {
+                if a {
+                    crate::bots::ensure_not_bot_home_conversation(&app, conversation, "归档")?;
+                }
                 conversation.archived = a;
             }
             if let Some(folder) = folder {
@@ -2033,6 +2020,9 @@ pub(crate) async fn chat_bulk_update_conversations(
                 if let Some(a) =
                     archived.filter(|_| cascaded_archive_ids.contains(&conversation.id))
                 {
+                    if a && crate::bots::is_bot_home_conversation(&app, conversation) {
+                        return Ok(false);
+                    }
                     if conversation.archived != a {
                         conversation.archived = a;
                         return Ok(true);
@@ -2048,6 +2038,9 @@ pub(crate) async fn chat_bulk_update_conversations(
                 }
             }
             if let Some(a) = archived {
+                if a && crate::bots::is_bot_home_conversation(&app, conversation) {
+                    return Ok(false);
+                }
                 if conversation.archived != a {
                     conversation.archived = a;
                     changed = true;
