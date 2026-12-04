@@ -1,8 +1,9 @@
-import { useEffect, useRef } from 'react'
+import { useRef } from 'react'
 import { useT } from '../components/i18n'
 import { createPortal } from 'react-dom'
 import { Copy, ClipboardCopy } from 'lucide-react'
 import { useCloseAnimation } from './useCloseAnimation'
+import { useMenuDismissal } from './usePopoverMenu'
 
 export interface MessageMenuAnchor {
   left: number
@@ -32,21 +33,7 @@ export function MessageContextMenu({
   const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
   const onClose = startClose
 
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current?.contains(e.target as Node)) return
-      onClose()
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [onClose])
+  useMenuDismissal(menuRef, onClose)
 
   const itemClass =
     'kv-menu-item'

@@ -1,10 +1,11 @@
 import { FolderIcon as FolderOpen } from '../components/FileIcon'
-import { useEffect, useRef } from 'react'
+import { useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { Download, Pencil, Trash2 } from 'lucide-react'
 import { useT } from '../components/i18n'
 import type { ConversationMenuAnchor } from './ConversationContextMenu'
 import { useCloseAnimation } from './useCloseAnimation'
+import { useMenuDismissal } from './usePopoverMenu'
 import { useClampedMenuPosition } from './useClampedMenuPosition'
 
 interface ProjectContextMenuProps {
@@ -32,22 +33,7 @@ export function ProjectContextMenu({
   const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
   const onClose = startClose
 
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node
-      if (menuRef.current?.contains(target)) return
-      onClose()
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [onClose])
+  useMenuDismissal(menuRef, onClose)
 
   return createPortal(
     <div

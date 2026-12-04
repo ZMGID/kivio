@@ -30,6 +30,7 @@ import type { ConversationRunMark } from '../hooks/useConversationRunMarks'
 import type { ConversationListItem, ConversationSelectionScope } from '../types'
 import { useClampedMenuPosition } from '../useClampedMenuPosition'
 import { useCloseAnimation } from '../useCloseAnimation'
+import { useMenuDismissal } from '../usePopoverMenu'
 import { BotAvatar } from './BotAvatar'
 import { NewBotModal } from './NewBotModal'
 import { botErrorMessage, refreshBotsSnapshot, setBotsSnapshotLocal, useBotsSnapshot } from './botsStore'
@@ -85,22 +86,7 @@ function BotContextMenu({
   const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
   const onClose = startClose
 
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node
-      if (menuRef.current?.contains(target)) return
-      onClose()
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [onClose])
+  useMenuDismissal(menuRef, onClose)
 
   return createPortal(
     <div

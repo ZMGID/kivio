@@ -96,3 +96,21 @@ export function usePopoverMenu(
     }
   }, [open, menuRef])
 }
+
+/** Dismiss a mounted menu when a mouse press lands outside it or Escape bubbles to the window. */
+export function useMenuDismissal(menuRef: RefObject<HTMLElement | null>, onClose: () => void): void {
+  useEffect(() => {
+    const onMouseDown = (event: MouseEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) onClose()
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+    }
+    window.addEventListener('mousedown', onMouseDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [menuRef, onClose])
+}

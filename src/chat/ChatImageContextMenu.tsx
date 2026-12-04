@@ -1,6 +1,6 @@
 import { FolderIcon as FolderOpen } from '../components/FileIcon'
 import { notifyError } from '../components/appNoticeStore'
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { save } from '@tauri-apps/plugin-dialog'
 import { Check, Clipboard, Download, Maximize2 } from 'lucide-react'
@@ -8,6 +8,7 @@ import { api } from '../api/tauri'
 import { useT } from '../components/i18n'
 
 import { useCloseAnimation } from './useCloseAnimation'
+import { useMenuDismissal } from './usePopoverMenu'
 import { useClampedMenuPosition } from './useClampedMenuPosition'
 import { base64FromDataUrl, imageExtension } from './imageData'
 
@@ -54,21 +55,7 @@ export function ChatImageContextMenu({
     return full
   }
 
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current?.contains(e.target as Node)) return
-      onClose()
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [onClose])
+  useMenuDismissal(menuRef, onClose)
 
   const handleCopy = async () => {
     const image = await actionImage()
