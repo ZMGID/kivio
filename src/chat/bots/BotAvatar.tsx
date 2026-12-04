@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { Pencil, Upload } from 'lucide-react'
+import { Palette, Pencil, Upload } from 'lucide-react'
 import type { BotAvatar as BotAvatarType } from '../../api/botContracts'
 import { Button } from '../../components/Button'
-import { notifyError } from '../../components/appNoticeStore'
+import { readAvatarImageFile } from './botAvatarUtils'
 import { BOT_COLORS, BOT_EMOJIS, BOT_MASCOTS } from './botsStore'
 
 function MascotGlyph({ id }: { id: string }) {
@@ -109,22 +109,26 @@ export function BotAvatar({
   color,
   size = 32,
   paused = false,
+  cutout = false,
+  roundedFull = false,
   className = '',
 }: {
   avatar: BotAvatarType
   color?: string
   size?: number
   paused?: boolean
+  cutout?: boolean
+  roundedFull?: boolean
   className?: string
 }) {
   const bg = color || '#bae6fd'
-  const radius = Math.max(8, Math.round(size * 0.28))
+  const radius = roundedFull ? 999 : Math.max(7, Math.round(size * 0.28))
 
   return (
     <span
-      className={`inline-flex shrink-0 select-none items-center justify-center overflow-hidden border border-black/5 shadow-2xs ${
+      className={`kv-bot-avatar-tile inline-flex shrink-0 select-none items-center justify-center overflow-hidden border border-black/6 shadow-2xs transition-[background-color,opacity,filter] duration-[var(--kv-dur-normal)] ease-[var(--kv-ease-out)] dark:border-white/10 ${
         paused ? 'opacity-55 grayscale' : ''
-      } ${className}`}
+      } ${cutout ? 'kv-bot-avatar-cutout' : ''} ${className}`}
       style={{
         width: `${size}px`,
         height: `${size}px`,
@@ -146,11 +150,13 @@ export function BotAvatar({
 export function BotAvatarEditor({
   avatar,
   color,
+  size = 64,
   disabled,
   onChange,
 }: {
   avatar: BotAvatarType
   color: string
+  size?: number
   disabled?: boolean
   onChange: (avatar: BotAvatarType, color: string) => void
 }) {
@@ -160,6 +166,7 @@ export function BotAvatarEditor({
   const triggerRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  const colorInputRef = useRef<HTMLInputElement>(null)
 
   useLayoutEffect(() => {
     if (!open || !triggerRef.current) return
@@ -170,12 +177,12 @@ export function BotAvatarEditor({
       const hostDialog = btn.closest('dialog[open]')
       if (hostDialog) {
         const dRect = hostDialog.getBoundingClientRect()
-        const left = Math.max(12, Math.min(rect.left - dRect.left, dRect.width - 276))
-        const top = Math.min(rect.bottom - dRect.top + 8, Math.max(12, dRect.height - 340))
+        const left = Math.max(12, Math.min(rect.left - dRect.left, dRect.width - 284))
+        const top = Math.min(rect.bottom - dRect.top + 8, Math.max(12, dRect.height - 360))
         setPopoverPos({ left, top })
       } else {
-        const left = Math.max(12, Math.min(rect.left, window.innerWidth - 280))
-        const top = Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - 350))
+        const left = Math.max(12, Math.min(rect.left, window.innerWidth - 288))
+        const top = Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - 368))
         setPopoverPos({ left, top })
       }
     }
@@ -210,18 +217,10 @@ export function BotAvatarEditor({
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
-    if (file.size > 2 * 1024 * 1024) {
-      notifyError('头像图片大小不能超过 2 MB')
-      return
-    }
-    const reader = new FileReader()
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        onChange({ kind: 'image', dataUrl: reader.result }, color)
-        setOpen(false)
-      }
-    }
-    reader.readAsDataURL(file)
+    readAvatarImageFile(file, (dataUrl) => {
+      onChange({ kind: 'image', dataUrl }, color)
+      setOpen(false)
+    })
   }
 
   const portalHost = triggerRef.current?.closest('dialog[open]') ?? document.body
@@ -236,11 +235,11 @@ export function BotAvatarEditor({
         onClick={() => setOpen((v) => !v)}
         aria-label="编辑 Bot 头像"
         aria-expanded={open}
-        className="group relative rounded-2xl focus-visible:outline-none"
+        className="group relative rounded-[18px] shadow-[0_0_0_3px_var(--theme-surface)] transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-[1.03] active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
       >
-        <BotAvatar avatar={avatar} color={color} size={60} />
-        <span className="absolute -bottom-1 -right-1 flex h-6 w-6 items-center justify-center rounded-full border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] text-[var(--text-muted)] shadow-xs transition-transform group-hover:scale-105">
-          <Pencil size={12} strokeWidth={2} />
+        <BotAvatar avatar={avatar} color={color} size={size} />
+        <span className="absolute -bottom-1 -right-1 flex h-6 w-6 items-center justify-center rounded-full border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] text-[var(--text-muted)] shadow-xs transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] group-hover:scale-110 group-hover:text-[var(--text)]">
+          <Pencil size={11.5} strokeWidth={2} />
         </span>
       </button>
 
@@ -253,9 +252,16 @@ export function BotAvatarEditor({
               left: `${popoverPos.left}px`,
               top: `${popoverPos.top}px`,
             }}
-            className="z-[220] w-[264px] rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3 shadow-lg"
+            className="kv-bot-popover-in z-[220] w-[272px] rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3.5 shadow-xl"
           >
-            <p className="mb-2 text-[11px] font-medium text-[var(--text-muted)]">吉祥物形象</p>
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[11px] font-medium text-[var(--text-muted)]">吉祥物形象</span>
+              {avatar.kind === 'mascot' && (
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  {BOT_MASCOTS.find((m) => m.id === avatar.id)?.label}
+                </span>
+              )}
+            </div>
             <div className="grid grid-cols-4 gap-2">
               {BOT_MASCOTS.map((m) => {
                 const selected = avatar.kind === 'mascot' && avatar.id === m.id
@@ -265,8 +271,10 @@ export function BotAvatarEditor({
                     type="button"
                     title={m.label}
                     onClick={() => onChange({ kind: 'mascot', id: m.id }, m.defaultColor)}
-                    className={`flex items-center justify-center rounded-xl p-1 transition-colors ${
-                      selected ? 'ring-2 ring-[var(--accent)]' : 'hover:bg-[var(--bg-hover)]'
+                    className={`flex items-center justify-center rounded-xl p-1 transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-105 ${
+                      selected
+                        ? 'bg-[var(--bg-active)] ring-2 ring-[var(--accent)]'
+                        : 'hover:bg-[var(--bg-hover)]'
                     }`}
                   >
                     <BotAvatar avatar={{ kind: 'mascot', id: m.id }} color={m.defaultColor} size={38} />
@@ -284,8 +292,10 @@ export function BotAvatarEditor({
                     key={emoji}
                     type="button"
                     onClick={() => onChange({ kind: 'emoji', emoji }, color)}
-                    className={`flex h-8 items-center justify-center rounded-lg text-[17px] transition-colors ${
-                      selected ? 'bg-[var(--bg-active)] ring-2 ring-[var(--accent)]' : 'hover:bg-[var(--bg-hover)]'
+                    className={`flex h-8 items-center justify-center rounded-lg text-[17px] transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-110 ${
+                      selected
+                        ? 'bg-[var(--bg-active)] ring-2 ring-[var(--accent)]'
+                        : 'hover:bg-[var(--bg-hover)]'
                     }`}
                   >
                     {emoji}
@@ -294,20 +304,37 @@ export function BotAvatarEditor({
               })}
             </div>
 
-            <p className="mb-1.5 mt-3 text-[11px] font-medium text-[var(--text-muted)]">底色</p>
-            <div className="flex flex-wrap gap-1.5">
+            <p className="mb-1.5 mt-3 text-[11px] font-medium text-[var(--text-muted)]">专属底色</p>
+            <div className="flex flex-wrap items-center gap-1.5">
               {BOT_COLORS.map((c) => (
                 <button
                   key={c}
                   type="button"
                   aria-label={`颜色 ${c}`}
                   onClick={() => onChange(avatar, c)}
-                  className={`h-5 w-5 rounded-full border border-black/10 ${
-                    color === c ? 'ring-2 ring-[var(--accent)] ring-offset-1' : ''
+                  className={`h-5 w-5 rounded-full border border-black/10 transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-110 ${
+                    color === c ? 'scale-110 ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--theme-surface)]' : ''
                   }`}
                   style={{ backgroundColor: c }}
                 />
               ))}
+              <button
+                type="button"
+                title="自定义底色"
+                aria-label="自定义底色"
+                onClick={() => colorInputRef.current?.click()}
+                className="flex h-5 w-5 items-center justify-center rounded-full border border-dashed border-[var(--theme-surface-border)] text-[var(--text-muted)] transition-colors hover:border-[var(--text-muted)] hover:text-[var(--text)]"
+              >
+                <Palette size={11} />
+              </button>
+              <input
+                ref={colorInputRef}
+                type="color"
+                value={color.startsWith('#') && color.length === 7 ? color : '#bae6fd'}
+                onChange={(e) => onChange(avatar, e.target.value)}
+                className="sr-only"
+                tabIndex={-1}
+              />
             </div>
 
             <div className="mt-3 border-t border-[var(--theme-surface-border)] pt-2.5">
@@ -320,7 +347,7 @@ export function BotAvatarEditor({
               />
               <Button size="sm" fullWidth onClick={() => fileRef.current?.click()}>
                 <Upload size={13} />
-                <span>上传本地图片</span>
+                <span>上传图片（或拖入弹窗）</span>
               </Button>
             </div>
           </div>,

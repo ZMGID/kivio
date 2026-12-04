@@ -401,18 +401,39 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
           }
           case 'bots_list_items':
             return structuredClone(itemsByBot.get(args.botId) || [])
-          case 'bots_list_item_events':
-            return [
-              {
-                id: 2,
-                itemUid: args.itemUid,
-                ownerBotId: args.botId,
-                actor: 'bot',
-                kind: 'status',
-                payload: { from: 'working', to: 'needs_you' },
-                createdAt: 1700000500,
-              },
-            ]
+          case 'bots_get_item_detail': {
+            const list = itemsByBot.get(args.botId) || []
+            const item = list.find((i) => i.number === args.number) || list[0]
+            return {
+              item: structuredClone(item),
+              events: [
+                {
+                  id: 3,
+                  itemUid: item?.uid || 'item_uid_101',
+                  actor: { kind: 'owner', name: '你' },
+                  kind: 'commented',
+                  data: { resolvedLines: ['本次周报同步给谁？ -> 全员同步（含亮色 HTML 看板）'] },
+                  createdAt: 1700000560,
+                },
+                {
+                  id: 2,
+                  itemUid: item?.uid || 'item_uid_101',
+                  actor: { kind: 'bot', name: '首席日常助理' },
+                  kind: 'status',
+                  data: { from: 'planned', to: 'working' },
+                  createdAt: 1700000520,
+                },
+                {
+                  id: 1,
+                  itemUid: item?.uid || 'item_uid_101',
+                  actor: { kind: 'bot', name: '首席日常助理' },
+                  kind: 'made',
+                  data: { status: 'planned' },
+                  createdAt: 1700000400,
+                },
+              ],
+            }
+          }
           case 'bots_mark_items_seen':
             return { success: true }
           case 'bots_answer_needs_you': {
@@ -467,16 +488,19 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
 
   await page.goto('/scripts/fixtures/chat-bots.html#chat')
 
-  // 1. 验证侧栏一级 Bots 分区展示，且普通「最近」包含日常对话
+  // 1. 验证侧栏一级 Bots 分区展示（三小动物空态卡片），且普通「最近」包含日常对话
   const botsSection = page.getByRole('region', { name: 'Bots' })
   await expect(botsSection).toBeVisible()
   await expect(botsSection.getByText('创建第一位数字员工')).toBeVisible()
   await expect(page.getByText('今天查北京天气')).toBeVisible()
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '00-bot-sidebar-empty.png') })
 
-  // 2. 点击「新建 Bot」打开弹窗 -> 打开「模板」选择「首席日常助理」
+  // 2. 点击「新建 Bot」打开弹窗 -> 预览空白灵感卡 -> 打开「模板」选择「首席日常助理」
   await botsSection.getByRole('button', { name: '新建 Bot' }).click()
   const createDialog = page.getByRole('dialog', { name: '新建 bot' })
   await expect(createDialog).toBeVisible()
+  await expect(createDialog.getByRole('button', { name: '日常全能助理' })).toBeVisible()
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '00b-new-bot-blank.png') })
 
   await createDialog.getByRole('button', { name: '模板' }).click()
   const tplDialog = page.getByRole('dialog', { name: 'Bot 模板库' })
@@ -511,9 +535,13 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await expect(recentSection.getByText('首席日常助理')).toHaveCount(0)
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, '03-bot-home-kickoff.png') })
 
-  // 4. 推送 Needs You 事项 -> 验证侧栏与顶栏同时亮起琥珀色「1」徽标 -> 打开右侧「事项」工作台拍板唤醒
+  // 4. 推送 Needs You 事项 -> 验证侧栏与顶栏同时亮起琥珀色「1」徽标，且侧栏折叠态仍透出琥珀色头像胶囊条 -> 打开右侧「事项」工作台拍板唤醒
   await page.evaluate(() => window.__pushNeedsYouItem('bot_chief_1'))
   await expect(botsSection.getByTitle('有事项等待你拍板')).toHaveText('1')
+  const botsToggleBtn = botsSection.getByRole('button', { name: 'Bots', exact: true })
+  await botsToggleBtn.click()
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '03b-bot-sidebar-collapsed.png') })
+  await botsToggleBtn.click()
   const titlebarItemsBtn = page.getByTitle('打开事项看板')
   await expect(titlebarItemsBtn).toContainText('1')
   await titlebarItemsBtn.click()
@@ -531,11 +559,14 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, '04-bot-items-needs-you.png') })
 
   await page.getByRole('button', { name: '提交拍板并唤醒' }).click()
-  // 拍板后状态流转为「进行中」，待拍板徽标清零
+  // 拍板后状态流转为「进行中」，待拍板徽标清零；展开事项查看串联动态时间线
   await expect(page.getByText('进行中')).toBeVisible()
   await expect(botsSection.getByTitle('有事项等待你拍板')).toHaveCount(0)
+  await page.getByText('确认周报分发范围与图表形式').click()
+  await expect(page.getByText('动态记录')).toBeVisible()
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '04b-bot-item-timeline.png') })
 
-  // 5. 切到「记忆」标签 -> CAS 保存 SOUL.md -> 查看变更历史并执行「一键撤销」
+  // 5. 切到「记忆」标签 -> CAS 保存 SOUL.md -> 预览 MEMORY 容量条与单行快速追加 -> 查看变更历史并执行「一键撤销」
   const dock = page.locator('.chat-dock-shell')
   await dock.getByRole('button', { name: '记忆', exact: true }).click()
   const soulTextarea = dock.locator('textarea').first()
@@ -544,7 +575,15 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await dock.getByRole('button', { name: '保存' }).click()
   await expect(dock.getByText('已保存')).toBeVisible()
 
-  await dock.getByRole('button', { name: '变更历史' }).click()
+  await dock.getByRole('button', { name: '记忆 MEMORY', exact: true }).click()
+  const quickInput = dock.getByPlaceholder('+ 快速记住一条新偏好或事实，按 Enter 追加…')
+  await expect(quickInput).toBeVisible()
+  await quickInput.fill('偏好结构化一页结论卡')
+  await quickInput.press('Enter')
+  await expect(dock.locator('textarea').first()).toHaveValue(/偏好结构化一页结论卡/)
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '05a-bot-memory-editor.png') })
+
+  await dock.getByRole('button', { name: '变更历史', exact: true }).click()
   await expect(dock.getByText('夜间整理 (Tidy-Up)')).toBeVisible()
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, '05-bot-memory-history.png') })
   await dock.getByRole('button', { name: '一键撤销' }).click()

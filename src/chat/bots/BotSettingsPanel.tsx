@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Check, Copy, FolderOpen, Plug, Save, Trash2 } from 'lucide-react'
+import { Check, Copy, FolderOpen, Pause, Plug, Save, Sparkles, Trash2 } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type { TidyUpFrequency } from '../../api/botContracts'
 import { Button } from '../../components/Button'
@@ -10,6 +10,7 @@ import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
 import { BotAvatarEditor } from './BotAvatar'
 import { BotRuntimeFields } from './BotRuntimeFields'
+import { SmoothCollapse } from './SmoothCollapse'
 import { botErrorMessage, findBotById, refreshBotsSnapshot, useBotsSnapshot } from './botsStore'
 
 export function BotSettingsPanel({
@@ -33,6 +34,7 @@ export function BotSettingsPanel({
   const [deleteHomeFiles, setDeleteHomeFiles] = useState(false)
   const [savingName, setSavingName] = useState(false)
   const [copiedPath, setCopiedPath] = useState(false)
+  const [runningTidyNow, setRunningTidyNow] = useState(false)
 
   useEffect(() => {
     if (active) void refreshBotsSnapshot()
@@ -82,6 +84,19 @@ export function BotSettingsPanel({
     window.setTimeout(() => setCopiedPath(false), 1800)
   }
 
+  const handleRunTidyNow = async () => {
+    if (runningTidyNow) return
+    setRunningTidyNow(true)
+    try {
+      await api.botsRunTidyUpNow(bot.id)
+      await refreshBotsSnapshot()
+    } catch (err) {
+      notifyError(botErrorMessage(err))
+    } finally {
+      setRunningTidyNow(false)
+    }
+  }
+
   const handleDelete = async () => {
     const confirmed = await confirmDialog({
       message: deleteHomeFiles
@@ -104,13 +119,41 @@ export function BotSettingsPanel({
     }
   }
 
+  const activeItemsCount = (bot.workingCount || 0) + (bot.waitingCount || 0)
+  const nameChanged = Boolean(nameDraft.trim() && nameDraft.trim() !== bot.name)
+
   return (
-    <div className="custom-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto p-3.5 text-[12.5px]">
-      {/* 形象与名称 */}
-      <section className="space-y-3 rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3">
-        <p className="text-[12px] font-semibold text-[var(--text)]">
-          {zh ? '身份与形象' : 'Identity'}
-        </p>
+    <div className="custom-scrollbar min-h-0 flex-1 space-y-3.5 overflow-y-auto p-3.5 text-[12.5px]">
+      {/* 形象与身份名片 */}
+      <section className="space-y-3 rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3.5 shadow-2xs">
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-[12px] font-semibold text-[var(--text)]">
+            {zh ? '身份与形象' : 'Identity'}
+          </p>
+          <div className="flex items-center gap-1.5 text-[10.5px]">
+            <span className="rounded-md bg-[var(--theme-surface-soft)] px-1.5 py-0.5 font-mono text-[var(--text-muted)]">
+              @{bot.slug}
+            </span>
+            {bot.paused && (
+              <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-2 py-0.5 font-medium text-amber-800 dark:text-amber-300">
+                <Pause size={10} />
+                <span>{zh ? '已暂停' : 'Paused'}</span>
+              </span>
+            )}
+            {!bot.paused && (bot.needsYouCount > 0 || activeItemsCount > 0) && (
+              <span className="rounded-full bg-sky-500/12 px-2 py-0.5 font-medium tabular-nums text-sky-700 dark:text-sky-300">
+                {bot.needsYouCount > 0
+                  ? zh
+                    ? `待拍板 ${bot.needsYouCount}`
+                    : `${bot.needsYouCount} needs you`
+                  : zh
+                    ? `推进中 ${activeItemsCount}`
+                    : `${activeItemsCount} active`}
+              </span>
+            )}
+          </div>
+        </div>
+
         <div className="flex items-center gap-3">
           <BotAvatarEditor
             avatar={bot.avatar}
@@ -124,21 +167,37 @@ export function BotSettingsPanel({
               value={nameDraft}
               onChange={setNameDraft}
               placeholder={zh ? 'Bot 名称' : 'Bot name'}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && nameChanged) {
+                  e.preventDefault()
+                  void handleSaveName()
+                }
+              }}
             />
-            {nameDraft.trim() && nameDraft.trim() !== bot.name && (
-              <div className="flex justify-end">
-                <Button size="sm" variant="primary" disabled={savingName} onClick={() => void handleSaveName()}>
+            {bot.soulSummary && !nameChanged && (
+              <p className="truncate px-0.5 text-[11px] text-[var(--text-muted)]">
+                {bot.soulSummary}
+              </p>
+            )}
+            <SmoothCollapse open={nameChanged}>
+              <div className="flex justify-end pt-0.5">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={savingName}
+                  onClick={() => void handleSaveName()}
+                >
                   <Save size={12} />
                   <span>{zh ? '保存名称' : 'Save'}</span>
                 </Button>
               </div>
-            )}
+            </SmoothCollapse>
           </div>
         </div>
       </section>
 
       {/* 底层智能体与常驻模型 */}
-      <section className="space-y-2 rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3">
+      <section className="space-y-2 rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3.5 shadow-2xs">
         <p className="text-[12px] font-semibold text-[var(--text)]">
           {zh ? '底层大脑（智能体与模型）' : 'Agent Brain & Model'}
         </p>
@@ -154,7 +213,7 @@ export function BotSettingsPanel({
       </section>
 
       {/* 记忆与自治 */}
-      <section className="space-y-3 rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3">
+      <section className="space-y-3 rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3.5 shadow-2xs">
         <p className="text-[12px] font-semibold text-[var(--text)]">
           {zh ? '记忆边界与夜间整理' : 'Memory & Autonomy'}
         </p>
@@ -197,8 +256,8 @@ export function BotSettingsPanel({
               }
             />
           </div>
-          {bot.tidyUp.enabled && (
-            <div className="mt-2">
+          <SmoothCollapse open={bot.tidyUp.enabled}>
+            <div className="mt-2.5 space-y-2">
               <Select
                 ariaLabel={zh ? '整理频率' : 'Tidy-Up frequency'}
                 value={bot.tidyUp.every}
@@ -212,13 +271,41 @@ export function BotSettingsPanel({
                   { value: 'week', label: zh ? '每周一次' : 'Once a week' },
                 ]}
               />
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                <span className="truncate">
+                  {bot.tidyUp.lastRunAt
+                    ? zh
+                      ? `上次整理：${new Date(bot.tidyUp.lastRunAt * 1000).toLocaleString()}`
+                      : `Last run: ${new Date(bot.tidyUp.lastRunAt * 1000).toLocaleString()}`
+                    : zh
+                      ? '尚未执行过后台整理'
+                      : 'Never run yet'}
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={runningTidyNow}
+                  onClick={() => void handleRunTidyNow()}
+                >
+                  <Sparkles size={12} />
+                  <span>
+                    {runningTidyNow
+                      ? zh
+                        ? '整理中…'
+                        : 'Tidying…'
+                      : zh
+                        ? '立即执行一次'
+                        : 'Run now'}
+                  </span>
+                </Button>
+              </div>
             </div>
-          )}
+          </SmoothCollapse>
         </div>
       </section>
 
       {/* 运行控制与家目录 */}
-      <section className="space-y-3 rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3">
+      <section className="space-y-3 rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3.5 shadow-2xs">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="font-medium text-[var(--text)]">
@@ -241,7 +328,7 @@ export function BotSettingsPanel({
           <span className="block text-[11px] font-medium text-[var(--text-muted)]">
             {zh ? '独立家目录' : 'Isolated Home Directory'}
           </span>
-          <code className="mt-1 block select-text break-all rounded-lg bg-[var(--theme-surface-soft)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text)]">
+          <code className="mt-1 block select-text break-all rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text)]">
             {bot.homePath}
           </code>
           <div className="mt-2 flex flex-wrap justify-end gap-1.5">
@@ -251,7 +338,9 @@ export function BotSettingsPanel({
             </Button>
             <Button
               size="sm"
-              onClick={() => void api.openLocalFile(bot.homePath).catch((err) => notifyError(botErrorMessage(err)))}
+              onClick={() =>
+                void api.openLocalFile(bot.homePath).catch((err) => notifyError(botErrorMessage(err)))
+              }
             >
               <FolderOpen size={13} />
               <span>{zh ? '在访达 / 资源管理器打开' : 'Open Folder'}</span>
@@ -261,7 +350,7 @@ export function BotSettingsPanel({
       </section>
 
       {/* 单连接器预留槽位卡片 */}
-      <section className="space-y-1.5 rounded-xl border border-dashed border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] p-3">
+      <section className="space-y-1.5 rounded-2xl border border-dashed border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] p-3.5">
         <div className="flex items-center justify-between gap-2">
           <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text)]">
             <Plug size={13} className="text-blue-500" />
@@ -279,7 +368,7 @@ export function BotSettingsPanel({
       </section>
 
       {/* 删除区 */}
-      <section className="space-y-2.5 rounded-xl border border-red-200/70 bg-red-50/40 p-3 dark:border-red-900/50 dark:bg-red-950/20">
+      <section className="space-y-2.5 rounded-2xl border border-red-200/75 bg-red-50/45 p-3.5 dark:border-red-900/50 dark:bg-red-950/20">
         <p className="text-[12px] font-semibold text-red-700 dark:text-red-300">
           {zh ? '危险操作' : 'Danger Zone'}
         </p>

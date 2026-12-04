@@ -1,41 +1,51 @@
-/* ===== Kivio Bots Layout & Surface Styles =====
+/* ===== Kivio Bots Layout, Surfaces & Micro-Interactions =====
    Strictly respects Engineering Standards §1.1:
    - Never overrides global controls (.kv-btn, .kv-icon-btn, .kv-input, .kv-select, .kv-toggle, .custom-scrollbar).
-   - Only defines layout sizing for the two Bot modals, soft header tint band, and mascot badge container. */
+   - Never defines scrollbar-width / scrollbar-color.
+   - All motion durations & curves use --kv-dur-* and --kv-ease-* so reduced-motion flattens globally. */
+
+/* ---------- 1. Modals & Dynamic Header Tint Bands ---------- */
 
 .kv-modal.kv-bot-create-modal {
   display: none;
   position: relative;
   overflow: hidden;
-  width: min(496px, calc(100vw - 32px));
-  max-width: 496px;
-  max-height: min(88dvh, 720px);
-  padding: 20px;
+  width: min(512px, calc(100vw - 32px));
+  max-width: 512px;
+  max-height: min(90dvh, 740px);
+  padding: 20px 22px 18px;
   flex-direction: column;
   gap: 14px;
 }
 
 .kv-modal.kv-bot-create-modal[open] {
   display: flex;
+  animation: chat-motion-modal-in var(--kv-dur-normal) var(--kv-ease-standard) backwards;
+}
+
+.kv-modal.kv-bot-create-modal::backdrop,
+.kv-modal.kv-bot-templates-modal::backdrop {
+  animation: chat-motion-fade var(--kv-dur-fast) var(--kv-ease-out) backwards;
 }
 
 .kv-bot-create-band {
   pointer-events: none;
   position: absolute;
   inset: 0 0 auto 0;
-  height: 84px;
+  height: 92px;
   z-index: 0;
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--new-bot-band, #bae6fd) 42%, transparent),
+    color-mix(in srgb, var(--new-bot-band, #bae6fd) 46%, transparent),
     transparent
   );
+  transition: background var(--kv-dur-normal) var(--kv-ease-out);
 }
 
 .dark .kv-bot-create-band {
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--new-bot-band, #bae6fd) 22%, transparent),
+    color-mix(in srgb, var(--new-bot-band, #bae6fd) 24%, transparent),
     transparent
   );
 }
@@ -45,14 +55,22 @@
   min-width: 0;
   border: 0;
   background: transparent;
-  padding: 2px 4px;
+  padding: 2px 6px;
+  margin-left: -6px;
   font-size: 20px;
   line-height: 28px;
-  font-weight: 600;
-  letter-spacing: -0.015em;
+  font-weight: 650;
+  letter-spacing: -0.018em;
   color: var(--text);
   outline: none;
-  border-radius: 6px;
+  border-radius: 8px;
+  transition:
+    background-color var(--kv-dur-fast) var(--kv-ease-out),
+    box-shadow var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-bot-name-bare-input:hover {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
 }
 
 .kv-bot-name-bare-input::placeholder {
@@ -61,27 +79,300 @@
 }
 
 .kv-bot-name-bare-input:focus-visible {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #2563eb) 35%, transparent);
+  background: color-mix(in srgb, var(--theme-surface) 75%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #2563eb) 32%, transparent);
 }
 
 .kv-modal.kv-bot-templates-modal {
   display: none;
-  width: min(860px, calc(100vw - 32px));
-  max-width: 860px;
-  height: min(82dvh, 640px);
-  max-height: min(82dvh, 640px);
+  width: min(920px, calc(100vw - 32px));
+  max-width: 920px;
+  height: min(84dvh, 660px);
+  max-height: min(84dvh, 660px);
   padding: 0;
   overflow: hidden;
 }
 
 .kv-modal.kv-bot-templates-modal[open] {
   display: grid;
-  grid-template-columns: 310px minmax(0, 1fr);
+  grid-template-columns: 332px minmax(0, 1fr);
+  animation: chat-motion-modal-in var(--kv-dur-normal) var(--kv-ease-standard) backwards;
 }
 
-@media (max-width: 720px) {
+.kv-bot-template-band {
+  pointer-events: none;
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 88px;
+  z-index: 0;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--tpl-band, #bae6fd) 36%, transparent),
+    transparent
+  );
+  transition: background var(--kv-dur-normal) var(--kv-ease-out);
+}
+
+.dark .kv-bot-template-band {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--tpl-band, #bae6fd) 18%, transparent),
+    transparent
+  );
+}
+
+@media (max-width: 740px) {
   .kv-modal.kv-bot-templates-modal[open] {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 45% minmax(0, 1fr);
+    grid-template-rows: 44% minmax(0, 1fr);
+  }
+}
+
+/* ---------- 2. 60fps CSS Grid 0fr <-> 1fr Accordion ---------- */
+
+.kv-bot-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--kv-dur-normal) var(--kv-ease-standard);
+}
+
+.kv-bot-collapse.is-open {
+  grid-template-rows: 1fr;
+}
+
+.kv-bot-collapse > .kv-bot-collapse-clip {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.kv-bot-collapse-body {
+  opacity: 0;
+  transform: translateY(-4px);
+  transition:
+    opacity var(--kv-dur-fast) var(--kv-ease-out),
+    transform var(--kv-dur-normal) var(--kv-ease-standard);
+}
+
+.kv-bot-collapse.is-open > .kv-bot-collapse-clip > .kv-bot-collapse-body {
+  opacity: 1;
+  transform: none;
+  transition-delay: 25ms;
+}
+
+/* ---------- 3. Sliding Segmented Control Track ---------- */
+
+.kv-bot-segment {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: repeat(var(--seg-count, 3), minmax(0, 1fr));
+  padding: 2px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  isolation: isolate;
+}
+
+.kv-bot-segment-thumb {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  z-index: -1;
+  width: calc((100% - 4px) / var(--seg-count, 3));
+  border-radius: 6px;
+  background: var(--theme-surface);
+  box-shadow:
+    0 1px 2px rgba(24, 24, 27, 0.08),
+    0 0 0 0.5px rgba(24, 24, 27, 0.06);
+  transform: translateX(calc(var(--seg-index, 0) * 100%));
+  transition: transform var(--kv-dur-normal) var(--kv-ease-standard);
+}
+
+.dark .kv-bot-segment-thumb {
+  background: var(--theme-surface-active, var(--bg-active));
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.38);
+}
+
+.kv-bot-segment-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  color: var(--text-muted);
+  transition: color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-bot-segment-btn:hover {
+  color: var(--text);
+}
+
+.kv-bot-segment-btn[aria-selected='true'],
+.kv-bot-segment-btn[aria-pressed='true'] {
+  color: var(--text);
+  font-weight: 550;
+}
+
+/* ---------- 4. Avatars, Radial Cutout & Empty Trio Fan ---------- */
+
+.kv-bot-avatar-cutout {
+  -webkit-mask-image: radial-gradient(
+    circle at calc(100% - 2px) calc(100% - 2px),
+    transparent 5.5px,
+    #000 6px
+  );
+  mask-image: radial-gradient(
+    circle at calc(100% - 2px) calc(100% - 2px),
+    transparent 5.5px,
+    #000 6px
+  );
+}
+
+.kv-bot-empty-card {
+  transition:
+    border-color var(--kv-dur-fast) var(--kv-ease-out),
+    background-color var(--kv-dur-fast) var(--kv-ease-out),
+    transform var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-bot-empty-card:hover .kv-bot-trio-left {
+  transform: translateX(-2px) rotate(-8deg);
+}
+
+.kv-bot-empty-card:hover .kv-bot-trio-mid {
+  transform: translateY(-2px) scale(1.04);
+}
+
+.kv-bot-empty-card:hover .kv-bot-trio-right {
+  transform: translateX(2px) rotate(8deg);
+}
+
+.kv-bot-trio-item {
+  transition: transform var(--kv-dur-normal) var(--kv-ease-spring);
+}
+
+/* ---------- 5. Micro-Animations: Pop, Rise, Progress & Timeline ---------- */
+
+@keyframes kv-bot-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes kv-bot-card-in {
+  0% {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes kv-bot-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+@keyframes kv-bot-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.kv-bot-pop {
+  animation: kv-bot-pop var(--kv-dur-normal) var(--kv-ease-spring) both;
+}
+
+.kv-bot-card-in {
+  animation: kv-bot-card-in var(--kv-dur-normal) var(--kv-ease-standard) both;
+}
+
+.kv-bot-popover-in {
+  animation: chat-motion-modal-in var(--kv-dur-fast) var(--kv-ease-standard) backwards;
+}
+
+.kv-bot-spin {
+  animation: kv-bot-spin 1s linear infinite;
+}
+
+.kv-bot-progress {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--accent, #2563eb) 10%, transparent);
+}
+
+.kv-bot-progress::after {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 45%;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--accent, #2563eb),
+    transparent
+  );
+  animation: kv-bot-shimmer 1.15s var(--kv-ease-inout) infinite;
+}
+
+/* Connected Vertical Event Timeline */
+.kv-bot-timeline {
+  position: relative;
+}
+
+.kv-bot-timeline::before {
+  content: '';
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 8.5px;
+  width: 1px;
+  background: color-mix(in srgb, var(--text) 11%, transparent);
+}
+
+/* Drop overlay when dragging an image onto NewBotModal */
+.kv-bot-drop-overlay {
+  animation: chat-motion-fade var(--kv-dur-fast) var(--kv-ease-out) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kv-bot-create-modal[open],
+  .kv-bot-templates-modal[open],
+  .kv-bot-pop,
+  .kv-bot-card-in,
+  .kv-bot-popover-in,
+  .kv-bot-drop-overlay,
+  .kv-bot-progress::after,
+  .kv-bot-spin {
+    animation: none !important;
+  }
+
+  .kv-bot-collapse,
+  .kv-bot-collapse-body,
+  .kv-bot-segment-thumb,
+  .kv-bot-segment-btn,
+  .kv-bot-create-band,
+  .kv-bot-template-band,
+  .kv-bot-empty-card,
+  .kv-bot-trio-item,
+  .kv-bot-avatar-tile {
+    transition: none !important;
   }
 }

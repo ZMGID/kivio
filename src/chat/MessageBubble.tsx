@@ -1773,18 +1773,21 @@ function MessageBubbleComponent({
             className="flex items-center gap-2 py-1.5 text-[11.5px] text-[var(--text-muted)]"
             role="status"
           >
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-neutral-300 dark:bg-neutral-600" aria-hidden="true" />
+            <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400" aria-hidden="true">
+              <Check size={10} strokeWidth={2.5} />
+            </span>
             <span>{zh ? '已完成初始建档引导' : 'Initial setup'}</span>
+            <span className="h-px max-w-16 flex-1 bg-[var(--theme-surface-border)]" aria-hidden="true" />
           </div>
         )
       }
       if (!conversationStreaming && kickoffGraceExpired) {
         return (
           <div
-            className="flex flex-wrap items-center gap-2 py-2 text-[12px] text-amber-700 dark:text-amber-300"
+            className="kv-bot-card-in my-1 flex flex-wrap items-center gap-2 rounded-xl border border-amber-200/80 bg-amber-50/60 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-800/50 dark:bg-amber-950/25 dark:text-amber-200"
             role="status"
           >
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+            <AlertCircle size={13.5} className="shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
             <span>{zh ? '首轮招呼未完成，请检查智能体或模型配置' : 'Initial setup greeting did not complete'}</span>
             {onRegenerateMessage && (
               <Button size="sm" variant="ghost" onClick={() => void onRegenerateMessage(message.id)}>
@@ -1799,7 +1802,7 @@ function MessageBubbleComponent({
           className="flex items-center gap-2 py-2 text-[12px] text-[var(--text-muted)]"
           role="status"
         >
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500/85 animate-pulse" aria-hidden="true" />
+          <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500/85 animate-pulse" aria-hidden="true" />
           <span>{zh ? '正在准备就绪…' : 'Getting set up…'}</span>
         </div>
       )
@@ -1808,13 +1811,15 @@ function MessageBubbleComponent({
     if (parsedBotSystemTurn && parsedBotSystemTurn.kind !== 'kickoff') {
       if (parsedBotSystemTurn.kind === 'item_wakeup') {
         return (
-          <div className="my-1.5 rounded-xl border border-amber-200/80 bg-amber-50/60 px-3 py-2 text-[12px] dark:border-amber-800/50 dark:bg-amber-950/20">
-            <div className="flex items-center gap-1.5 font-medium text-amber-900 dark:text-amber-200">
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+          <div className="kv-bot-card-in my-1.5 rounded-2xl border border-amber-200/85 bg-gradient-to-r from-amber-50/85 to-[var(--theme-surface)] px-3.5 py-2.5 text-[12px] shadow-2xs dark:border-amber-800/55 dark:from-amber-950/25 dark:to-[var(--theme-surface)]">
+            <div className="flex items-center gap-2 font-medium text-amber-900 dark:text-amber-200">
+              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300" aria-hidden="true">
+                <ListChecks size={11.5} />
+              </span>
               <span>{parsedBotSystemTurn.header}</span>
             </div>
             {parsedBotSystemTurn.lines.length > 0 && (
-              <div className="mt-1 select-text space-y-0.5 text-[11.5px] leading-relaxed text-[var(--text)]">
+              <div className="mt-1.5 select-text space-y-0.5 pl-7 text-[11.5px] leading-relaxed text-[var(--text)]">
                 {parsedBotSystemTurn.lines.map((line, i) => (
                   <p key={i} className="whitespace-pre-wrap">
                     {line}
@@ -1840,13 +1845,15 @@ function MessageBubbleComponent({
               : `Question from ${parsedBotSystemTurn.senderName}`
 
       return (
-        <div className="my-1.5 rounded-xl border border-sky-200/80 bg-sky-50/55 px-3 py-2 text-[12px] dark:border-sky-800/50 dark:bg-sky-950/20">
-          <div className="flex items-center gap-1.5 font-medium text-sky-900 dark:text-sky-200">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500" aria-hidden="true" />
+        <div className="kv-bot-card-in my-1.5 rounded-2xl border border-sky-200/85 bg-gradient-to-r from-sky-50/85 to-[var(--theme-surface)] px-3.5 py-2.5 text-[12px] shadow-2xs dark:border-sky-800/55 dark:from-sky-950/25 dark:to-[var(--theme-surface)]">
+          <div className="flex items-center gap-2 font-medium text-sky-900 dark:text-sky-200">
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-700 dark:text-sky-300" aria-hidden="true">
+              <GitBranch size={11.5} />
+            </span>
             <span>{badgeLabel}</span>
           </div>
           {parsedBotSystemTurn.body && (
-            <p className="mt-1 select-text whitespace-pre-wrap text-[12px] leading-relaxed text-[var(--text)]">
+            <p className="mt-1.5 select-text whitespace-pre-wrap pl-7 text-[12px] leading-relaxed text-[var(--text)]">
               {parsedBotSystemTurn.body}
             </p>
           )}
