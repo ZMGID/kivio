@@ -101,6 +101,9 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
         const list = itemsByBot.get(b.id) || []
         return {
           ...b,
+          soulSignature: docsByBot.get(`${b.id}:SOUL.md`)?.signature || '',
+          memorySignature: docsByBot.get(`${b.id}:MEMORY.md`)?.signature || '',
+          itemsLastEventId: list.reduce((m, i) => Math.max(m, i.lastEventId || 0), 0),
           needsYouCount: list.filter((i) => i.status === 'needs_you').length,
           workingCount: list.filter((i) => i.status === 'working').length,
           waitingCount: list.filter((i) => i.status === 'waiting').length,
@@ -398,6 +401,18 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
           }
           case 'bots_list_items':
             return structuredClone(itemsByBot.get(args.botId) || [])
+          case 'bots_list_item_events':
+            return [
+              {
+                id: 2,
+                itemUid: args.itemUid,
+                ownerBotId: args.botId,
+                actor: 'bot',
+                kind: 'status',
+                payload: { from: 'working', to: 'needs_you' },
+                createdAt: 1700000500,
+              },
+            ]
           case 'bots_mark_items_seen':
             return { success: true }
           case 'bots_answer_needs_you': {
@@ -476,11 +491,19 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await expect(createDialog.getByText('预置 1 项定时任务（默认关闭）')).toBeVisible()
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, '02-new-bot-modal.png') })
 
-  // 3. 提交创建 -> 自动跳入主对话，验证首轮引导消息已折叠为「正在准备就绪…」，且不污染「最近」列表
+  // 3. 提交创建 -> 自动跳入主对话，验证已回复的首轮引导消息折叠为「已完成初始建档引导」，且不污染「最近」列表
   await createDialog.getByRole('button', { name: /创建/ }).click()
-  await expect(page.getByRole('status').filter({ hasText: '正在准备就绪…' })).toBeVisible()
+  await expect(page.getByRole('status').filter({ hasText: '已完成初始建档引导' })).toBeVisible()
   await expect(page.getByText('[Kivio Bot: first-run setup]')).toHaveCount(0)
   await expect(page.getByText(/平时你最常希望我先接手哪一类日常事务/)).toBeVisible()
+
+  // 验证侧栏 Bot 行支持右键打开操作菜单（含事项看板、重命名等），且 Bot 对话隐藏不支持的「换模型回答」
+  await expect(page.getByRole('button', { name: '换模型回答' })).toHaveCount(0)
+  await botsSection.getByText('首席日常助理').first().click({ button: 'right' })
+  const ctxMenu = page.getByRole('menu')
+  await expect(ctxMenu.getByRole('menuitem', { name: '事项看板' })).toBeVisible()
+  await expect(ctxMenu.getByRole('menuitem', { name: '重命名' })).toBeVisible()
+  await page.keyboard.press('Escape')
 
   // 验证普通「最近」分区绝不混入「首席日常助理」对话（严格互斥隔离）
   const recentSection = page.locator('section.group\\/conversations')
@@ -497,6 +520,11 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
 
   await expect(page.getByText('确认周报分发范围与图表形式')).toBeVisible()
   const fullSyncOption = page.getByRole('button', { name: /全员同步（含亮色 HTML 看板）/ })
+  await fullSyncOption.click()
+  await expect(fullSyncOption).toHaveClass(/border-amber-500/)
+  // 单选项支持再次点击取消选中，再重新选中
+  await fullSyncOption.click()
+  await expect(fullSyncOption).not.toHaveClass(/border-amber-500/)
   await fullSyncOption.click()
   await expect(fullSyncOption).toHaveClass(/border-amber-500/)
   await page.getByPlaceholder('补充说明或直接输入指令…').fill('顺便附上上周对比曲线')
@@ -522,8 +550,9 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await dock.getByRole('button', { name: '一键撤销' }).click()
   await expect(dock.getByText('已撤销', { exact: true })).toBeVisible()
 
-  // 6. 切到「Bot 设置」标签 -> 验证大脑选择器、L1 只读开关、Tidy-Up 开关与单槽位连接器预留卡
+  // 6. 切到「Bot 设置」标签 -> 验证大脑/模型选择器、家目录复制路径、L1 只读开关、Tidy-Up 开关与单槽位连接器预留卡
   await dock.getByRole('button', { name: 'Bot 设置', exact: true }).click()
+  await expect(dock.getByRole('button', { name: '复制路径' })).toBeVisible()
   await expect(dock.getByText('继承全局个人偏好（L1 只读）')).toBeVisible()
   await expect(dock.getByText('夜间无工具记忆整理（Tidy-Up）')).toBeVisible()
   await expect(dock.getByText('外部渠道连接器（单槽位）')).toBeVisible()

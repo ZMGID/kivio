@@ -768,6 +768,30 @@ pub fn service<R: Runtime>(app: &AppHandle<R>) -> tauri::State<'_, ScheduledTask
     app.state::<ScheduledTasks>()
 }
 
+/// Deletes all scheduled tasks bound to any conversation in `conv_ids` (used when deleting a Bot).
+pub fn delete_tasks_for_conversations(
+    app: &AppHandle,
+    conv_ids: &std::collections::HashSet<String>,
+) {
+    if conv_ids.is_empty() {
+        return;
+    }
+    let Some(svc) = app.try_state::<ScheduledTasks>() else {
+        return;
+    };
+    let matching_ids: Vec<String> = svc
+        .list()
+        .into_iter()
+        .filter(|task| conv_ids.contains(&task.conversation_id))
+        .map(|task| task.id)
+        .collect();
+    for id in matching_ids {
+        if svc.delete(&id).is_ok() {
+            emit_changed(app, &id, None);
+        }
+    }
+}
+
 pub fn now_secs() -> i64 {
     chrono::Local::now().timestamp()
 }

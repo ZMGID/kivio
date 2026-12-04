@@ -26,36 +26,61 @@ pub fn is_bot_tool_name(name: &str) -> bool {
     )
 }
 
-/// Appends the 3 `OnDemand` Bot tools ONLY when `conversation_id` belongs to a Bot.
+/// Appends the `OnDemand` Bot tools ONLY when `conversation_id` belongs to a Bot.
+/// In `plan_mode`, mutating-only `bot_memory_forget` is omitted so Plan mode remains strictly read-only.
 /// Ordinary non-Bot conversations receive 0 extra tools.
-pub fn append_tools(app: &AppHandle, conversation_id: &str, tools: &mut Vec<ChatToolDefinition>) {
+pub fn append_tools(
+    app: &AppHandle,
+    conversation_id: &str,
+    plan_mode: bool,
+    tools: &mut Vec<ChatToolDefinition>,
+) {
     if resolve_conversation_bot_id(app, conversation_id).is_none() {
         return;
     }
     tools.push(bot_items_definition());
-    tools.push(bot_memory_forget_definition());
+    if !plan_mode {
+        tools.push(bot_memory_forget_definition());
+    }
     tools.push(bot_send_definition());
 }
 
+pub fn is_read_only_bot_tool_call(name: &str, arguments: &Value) -> bool {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match name {
+        BOT_ITEMS_TOOL => matches!(action, "list" | "get"),
+        BOT_SEND_TOOL => action == "list",
+        _ => false,
+    }
+}
+
 /// MCP searchable JSON definitions for `Kivio-server` when the credential belongs to a Bot chat.
-pub fn mcp_definitions_for_conversation(app: &AppHandle, conversation_id: &str) -> Vec<Value> {
+pub fn mcp_definitions_for_conversation(
+    app: &AppHandle,
+    conversation_id: &str,
+    writable: bool,
+) -> Vec<Value> {
     if resolve_conversation_bot_id(app, conversation_id).is_none() {
         return Vec::new();
     }
-    [
-        bot_items_definition(),
-        bot_memory_forget_definition(),
-        bot_send_definition(),
-    ]
-    .into_iter()
-    .map(|def| {
-        json!({
-            "name": def.name,
-            "description": def.description,
-            "inputSchema": def.input_schema,
+    let mut defs = Vec::with_capacity(3);
+    defs.push(bot_items_definition());
+    if writable {
+        defs.push(bot_memory_forget_definition());
+    }
+    defs.push(bot_send_definition());
+    defs.into_iter()
+        .map(|def| {
+            json!({
+                "name": def.name,
+                "description": def.description,
+                "inputSchema": def.input_schema,
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 pub fn bot_items_definition() -> ChatToolDefinition {
@@ -224,37 +249,42 @@ fn resolve_conversation_bot_id(app: &AppHandle, conversation_id: &str) -> Option
 
 pub fn call_native_bot_items<'a>(
     app: &'a AppHandle,
-    _ctx: &'a NativeToolContext<'a>,
-    conversation_id: &'a str,
+    ctx: &'a NativeToolContext<'a>,
+    _tool_name: &'a str,
     arguments: Value,
 ) -> NativeToolFuture<'a> {
     Box::pin(async move {
-        let out = execute_bot_tool(app, conversation_id, BOT_ITEMS_TOOL, &arguments).await?;
+        let out = execute_bot_tool(app, &ctx.conversation_id, BOT_ITEMS_TOOL, &arguments).await?;
         Ok(text_result(out))
     })
 }
 
 pub fn call_native_bot_memory_forget<'a>(
     app: &'a AppHandle,
-    _ctx: &'a NativeToolContext<'a>,
-    conversation_id: &'a str,
+    ctx: &'a NativeToolContext<'a>,
+    _tool_name: &'a str,
     arguments: Value,
 ) -> NativeToolFuture<'a> {
     Box::pin(async move {
-        let out =
-            execute_bot_tool(app, conversation_id, BOT_MEMORY_FORGET_TOOL, &arguments).await?;
+        let out = execute_bot_tool(
+            app,
+            &ctx.conversation_id,
+            BOT_MEMORY_FORGET_TOOL,
+            &arguments,
+        )
+        .await?;
         Ok(text_result(out))
     })
 }
 
 pub fn call_native_bot_send<'a>(
     app: &'a AppHandle,
-    _ctx: &'a NativeToolContext<'a>,
-    conversation_id: &'a str,
+    ctx: &'a NativeToolContext<'a>,
+    _tool_name: &'a str,
     arguments: Value,
 ) -> NativeToolFuture<'a> {
     Box::pin(async move {
-        let out = execute_bot_tool(app, conversation_id, BOT_SEND_TOOL, &arguments).await?;
+        let out = execute_bot_tool(app, &ctx.conversation_id, BOT_SEND_TOOL, &arguments).await?;
         Ok(text_result(out))
     })
 }
@@ -375,8 +405,12 @@ pub async fn execute_bot_tool(
                             wait_summary: args.wait_summary,
                             close_note: args.close_note,
                             expected_version: args.expected_version,
-                            conversation_id: Some(conversation_id.to_string()),
+                            conversation_id: args
+                                .number
+                                .is_none()
+                                .then(|| conversation_id.to_string()),
                             actor,
+                            wake_on_working: false,
                         },
                     )?;
                     super::emit_changed(app);

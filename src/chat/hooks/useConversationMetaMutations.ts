@@ -1,7 +1,10 @@
 import { useCallback, useRef, type MutableRefObject } from 'react'
 import { persistLastChatModelToSettings, saveLastThinkingLevel, saveLastWebSearchMode } from '../composerPreferences'
 import { saveLastModel, type ChatModelBinding } from '../../data/chatModelPreference'
+import { api } from '../../api/tauri'
 import { chatApi } from '../api'
+import { findBotById, getBotsSnapshotSync, refreshBotsSnapshot } from '../bots/botsStore'
+import { conversationBotId } from '../conversationFields'
 import { useAgentSelection } from './useAgentSelection'
 import { withExternalModel, type ExternalModelChangeSource } from '../externalModelEffort'
 import { saveLastAgentRuntime } from '../lastAgentRuntime'
@@ -76,13 +79,16 @@ export function useConversationMetaMutations({
     source: ExternalModelChangeSource = 'user',
   ) => {
     const pick = source === 'user' ? ++latestPick.current : null
-    const id = currentConversationRef.current?.id
+    const currentConv = currentConversationRef.current
+    const id = currentConv?.id
+    const botId = conversationBotId(currentConv)
     const apply = async () => {
+      let updatedConv: Conversation | null = null
       if (id) {
-        const updated = binding
+        updatedConv = binding
           ? await chatApi.updateConversation(id, binding)
           : await chatApi.setAgentRuntime(id, runtime)
-        applyConversationMeta(updated)
+        applyConversationMeta(updatedConv)
       }
       // A catalog result belongs only to the conversation (or welcome draft) it resolved.
       if (pick === null) {
@@ -90,6 +96,26 @@ export function useConversationMetaMutations({
         return
       }
       if (pick !== latestPick.current) return
+      if (botId) {
+        // Switching runtime/model inside a Bot's Home Chat syncs the Bot's saved brain without
+        // mutating the user's global non-Bot chat default model.
+        const bot = findBotById(getBotsSnapshotSync().bots, botId)
+        if (bot && bot.homeConversationId === id && updatedConv) {
+          void api
+            .botsUpdate(botId, {
+              runtime: {
+                followDefault: false,
+                agentRuntime: updatedConv.agent_runtime ?? runtime,
+                providerId: updatedConv.provider_id ?? binding?.providerId ?? null,
+                model: updatedConv.model ?? binding?.model ?? null,
+                thinkingLevel: updatedConv.thinking_level ?? null,
+              },
+            })
+            .then(() => refreshBotsSnapshot())
+            .catch(() => {})
+        }
+        return
+      }
       draft.setAgentRuntime(runtime)
       saveLastAgentRuntime(runtime)
       if (binding) {
@@ -110,10 +136,28 @@ export function useConversationMetaMutations({
     changeSelection(activeAgentRuntime, { providerId, model }), [activeAgentRuntime, changeSelection])
 
   const changeThinkingLevel = useCallback(async (level: ThinkingLevel | null) => {
-    draft.setThinkingLevel(level)
-    saveLastThinkingLevel(level) // 记住为全局默认，不再回落到 high
+    const currentConv = currentConversationRef.current
+    const botId = conversationBotId(currentConv)
+    if (!botId) {
+      draft.setThinkingLevel(level)
+      saveLastThinkingLevel(level) // 记住为全局默认，不再回落到 high
+    }
     await updateMeta({ thinkingLevel: level }, 'change thinking level', '思考等级切换失败')
-  }, [draft, updateMeta])
+    if (botId && currentConv) {
+      const bot = findBotById(getBotsSnapshotSync().bots, botId)
+      if (bot && bot.homeConversationId === currentConv.id && !bot.runtime.followDefault) {
+        void api
+          .botsUpdate(botId, {
+            runtime: {
+              ...bot.runtime,
+              thinkingLevel: level,
+            },
+          })
+          .then(() => refreshBotsSnapshot())
+          .catch(() => {})
+      }
+    }
+  }, [currentConversationRef, draft, updateMeta])
 
   // 会话级三态联网搜索：持久化到会话（欢迎页先存草稿），并记住为全局默认——之后所有
   // 新会话 / 未显式设置的会话自动沿用（与思考等级同款）。

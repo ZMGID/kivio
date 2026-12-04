@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, History, RefreshCw, RotateCcw, Save, Sparkles } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type {
@@ -10,7 +10,7 @@ import { Button, IconButton } from '../../components/Button'
 import { TextArea } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
-import { botErrorMessage, refreshBotsSnapshot } from './botsStore'
+import { botErrorMessage, findBotById, refreshBotsSnapshot, useBotsSnapshot } from './botsStore'
 
 type SubTab = 'soul' | 'memory' | 'history'
 
@@ -18,12 +18,16 @@ function actorLabel(actorKind: string, zh: boolean): string {
   switch (actorKind) {
     case 'tidy_up':
       return zh ? '夜间整理 (Tidy-Up)' : 'Tidy-Up'
+    case 'bot_forget':
     case 'forget':
-      return zh ? '显式遗忘' : 'Explicit forget'
+      return zh ? '显式遗忘 (bot_memory_forget)' : 'Explicit forget'
     case 'owner':
       return zh ? '手动编辑' : 'Owner edit'
     case 'undo':
       return zh ? '撤销恢复' : 'Undo restore'
+    case 'chat_kept':
+      return zh ? '防误删守卫自动保留' : 'Guard restored'
+    case 'chat_added':
     case 'bot_turn':
     default:
       return zh ? '对话回合自动记录' : 'Bot turn'
@@ -40,6 +44,9 @@ export function BotSoulMemoryPanel({
   lang: Lang
 }) {
   const zh = lang === 'zh'
+  const { bots } = useBotsSnapshot()
+  const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
+
   const [subTab, setSubTab] = useState<SubTab>('soul')
   const [doc, setDoc] = useState<BotHomeDocument | null>(null)
   const [draft, setDraft] = useState('')
@@ -52,6 +59,9 @@ export function BotSoulMemoryPanel({
 
   const [history, setHistory] = useState<BotMemoryHistoryEntry[]>([])
   const [undoingId, setUndoingId] = useState<string | null>(null)
+
+  const dirty = doc !== null && draft !== doc.content
+  const currentLineCount = draft ? draft.split('\n').length : 0
 
   const loadCurrentDoc = useCallback(
     async (kind: 'soul' | 'memory') => {
@@ -94,8 +104,27 @@ export function BotSoulMemoryPanel({
     }
   }, [active, botId, subTab, loadCurrentDoc, loadHistory])
 
-  const dirty = doc !== null && draft !== doc.content
-  const currentLineCount = draft ? draft.split('\n').length : 0
+  // Real-time live sync when a Bot conversation turn updates SOUL.md or MEMORY.md on disk!
+  const externalSignature =
+    subTab === 'soul'
+      ? bot?.soulSignature
+      : subTab === 'memory' || subTab === 'history'
+        ? bot?.memorySignature
+        : undefined
+
+  useEffect(() => {
+    if (!active || !botId || !externalSignature) return
+    if (subTab === 'history') {
+      void loadHistory()
+      return
+    }
+    if (!doc || doc.signature === externalSignature) return
+    if (!dirty) {
+      void loadCurrentDoc(subTab)
+    } else {
+      setConflict(true)
+    }
+  }, [active, botId, dirty, doc, externalSignature, loadCurrentDoc, loadHistory, subTab])
 
   const handleSave = async () => {
     if (!doc || subTab === 'history' || saving) return
@@ -132,6 +161,7 @@ export function BotSoulMemoryPanel({
       } else if (subTab === 'history') {
         await loadHistory()
       }
+      await refreshBotsSnapshot()
     } catch (err) {
       notifyError(botErrorMessage(err))
     } finally {
@@ -143,8 +173,10 @@ export function BotSoulMemoryPanel({
     if (undoingId) return
     setUndoingId(historyId)
     try {
-      await api.botsUndoMemoryChange(botId, historyId)
-      await loadHistory()
+      const restored = await api.botsUndoMemoryChange(botId, historyId)
+      setDoc(restored)
+      setDraft(restored.content)
+      await Promise.all([loadHistory(), refreshBotsSnapshot()])
     } catch (err) {
       notifyError(botErrorMessage(err))
     } finally {
@@ -155,8 +187,8 @@ export function BotSoulMemoryPanel({
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* 顶部三段切换 */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-neutral-200/80 px-3 py-2 dark:border-neutral-800">
-        <div className="flex items-center gap-1 rounded-lg bg-neutral-100 p-0.5 text-[12px] dark:bg-neutral-800/80">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--theme-surface-border)] px-3 py-2">
+        <div className="flex items-center gap-1 rounded-lg bg-[var(--theme-surface-soft)] p-0.5 text-[12px]">
           {(
             [
               ['soul', zh ? '灵魂 SOUL' : 'SOUL.md'],
@@ -170,8 +202,8 @@ export function BotSoulMemoryPanel({
               onClick={() => setSubTab(key)}
               className={`rounded-md px-2.5 py-1 transition-colors ${
                 subTab === key
-                  ? 'bg-white font-medium text-neutral-900 shadow-2xs dark:bg-neutral-900 dark:text-neutral-100'
-                  : 'text-neutral-600 hover:text-neutral-900 dark:text-neutral-400'
+                  ? 'bg-[var(--theme-surface)] font-medium text-[var(--text)] shadow-2xs'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text)]'
               }`}
             >
               {label}
@@ -194,14 +226,14 @@ export function BotSoulMemoryPanel({
       {subTab === 'history' ? (
         <div className="custom-scrollbar min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
           {history.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-neutral-200/90 bg-neutral-50/50 px-4 py-10 text-center dark:border-neutral-800 dark:bg-neutral-900/30">
-              <History size={24} strokeWidth={1.5} className="mb-2 text-neutral-400" />
-              <p className="text-[12.5px] font-medium text-neutral-700 dark:text-neutral-200">
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] px-4 py-10 text-center">
+              <History size={24} strokeWidth={1.5} className="mb-2 text-[var(--text-muted)]" />
+              <p className="text-[12.5px] font-medium text-[var(--text)]">
                 {zh ? '暂无记忆变更记录' : 'No memory history yet'}
               </p>
-              <p className="mt-1 text-[11.5px] text-neutral-500">
+              <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
                 {zh
-                  ? '每次对话写入、显式遗忘与夜间 Tidy-Up 都会在此留痕，支持 90 天内一键撤销。'
+                  ? '每次对话写入、手动编辑、显式遗忘与夜间 Tidy-Up 都会在此留痕，支持 90 天内一键撤销。'
                   : 'All memory edits and Tidy-Up runs are tracked here with 1-click Undo.'}
               </p>
             </div>
@@ -209,19 +241,19 @@ export function BotSoulMemoryPanel({
             history.map((entry) => (
               <div
                 key={entry.id}
-                className="space-y-2 rounded-xl border border-neutral-200/85 bg-white p-3 text-[12px] dark:border-neutral-800 dark:bg-neutral-900/70"
+                className="space-y-2 rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3 text-[12px]"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-neutral-800 dark:text-neutral-200">
+                  <span className="font-medium text-[var(--text)]">
                     {actorLabel(entry.actorKind, zh)}
                   </span>
-                  <span className="tabular-nums text-[11px] text-neutral-400">
+                  <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
                     {new Date(entry.createdAt * 1000).toLocaleString()}
                   </span>
                 </div>
 
                 {entry.removed.length > 0 && (
-                  <div className="space-y-0.5 rounded-lg bg-red-50/80 p-2 font-mono text-[11px] text-red-700 dark:bg-red-950/30 dark:text-red-300">
+                  <div className="select-text space-y-0.5 rounded-lg bg-red-50/80 p-2 font-mono text-[11px] text-red-700 dark:bg-red-950/30 dark:text-red-300">
                     {entry.removed.slice(0, 6).map((diff, i) => (
                       <div key={i} className="truncate">
                         - {diff.line}
@@ -231,7 +263,7 @@ export function BotSoulMemoryPanel({
                 )}
 
                 {entry.added.length > 0 && (
-                  <div className="space-y-0.5 rounded-lg bg-emerald-50/80 p-2 font-mono text-[11px] text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300">
+                  <div className="select-text space-y-0.5 rounded-lg bg-emerald-50/80 p-2 font-mono text-[11px] text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300">
                     {entry.added.slice(0, 6).map((diff, i) => (
                       <div key={i} className="truncate">
                         + {diff.line}
@@ -242,7 +274,7 @@ export function BotSoulMemoryPanel({
 
                 <div className="flex items-center justify-end">
                   {entry.undoneBy ? (
-                    <span className="text-[11px] text-neutral-400">
+                    <span className="text-[11px] text-[var(--text-muted)]">
                       {zh ? '已撤销' : 'Undone'}
                     </span>
                   ) : entry.undoable ? (
@@ -263,7 +295,7 @@ export function BotSoulMemoryPanel({
       ) : (
         <div className="flex min-h-0 flex-1 flex-col gap-2.5 p-3">
           {/* 说明与预算提示栏 */}
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-neutral-500">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
             <span>
               {subTab === 'soul'
                 ? zh
@@ -305,8 +337,8 @@ export function BotSoulMemoryPanel({
                 <AlertTriangle size={14} className="shrink-0" />
                 <span>
                   {zh
-                    ? '磁盘文件已被新一轮对话更新，为防覆盖已拦截保存。'
-                    : 'File changed on disk. Reload before saving.'}
+                    ? '磁盘文件已由最新对话回合更新，可点击加载最新内容。'
+                    : 'File updated on disk. Reload latest version.'}
                 </span>
               </span>
               <Button size="sm" onClick={() => void loadCurrentDoc(subTab)}>
@@ -318,7 +350,7 @@ export function BotSoulMemoryPanel({
           <div className="flex min-h-0 flex-1 flex-col">
             <TextArea
               rows={16}
-              className="min-h-[260px] flex-1 font-mono text-[12.5px]"
+              className="min-h-[260px] flex-1 font-mono"
               value={draft}
               onChange={setDraft}
               placeholder={

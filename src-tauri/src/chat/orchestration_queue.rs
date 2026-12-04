@@ -1808,6 +1808,20 @@ impl OrchestrationQueue {
             .reported(&state.snapshot.threads[&thread].messages[index]))
     }
 
+    pub(crate) fn is_delegation_ref_active(&self, owner: &str, target_ref: &str) -> bool {
+        if let Ok(msg) = self.get(owner, target_ref) {
+            if msg.status.is_pending() {
+                return true;
+            }
+        }
+        if let Ok(msgs) = self.list(owner, target_ref) {
+            if msgs.iter().any(|m| m.status.is_pending()) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) async fn wait(
         &self,
         owner: &str,

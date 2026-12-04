@@ -1478,10 +1478,17 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         if (payload.snapshotPendingInteractions) {
           interactionInbox.reconcileRun(payload.conversationId, payload.runId, payload.snapshotPendingInteractions)
         }
+        if (
+          result.external
+          && payload.conversationId === currentConversationIdRef.current
+          && resumingIdRef.current !== payload.conversationId
+        ) {
+          void reloadConversation(payload.conversationId)
+        }
       }
       if (terminal || result.kind === 'started') syncGeneratingConversationIds()
       if (result.kind === 'ready') finishExternalStreamingRun(result)
-  }, [finishExternalStreamingRun, interactionInbox, popoutOwner, streamLifecycleOwner, syncGeneratingConversationIds])
+  }, [finishExternalStreamingRun, interactionInbox, popoutOwner, reloadConversation, streamLifecycleOwner, syncGeneratingConversationIds])
 
   useTauriEvent(api.onChatTodo, (payload) => {
     const currentConversationId = currentConversationIdRef.current
@@ -2364,9 +2371,12 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     currentConversation?.messages ?? [],
   )
 
+  const activeBotId = currentConversation?.bot_id ?? currentConversation?.botId ?? null
+
   const showEmptyHero = chatView === 'conversation'
     && !conversationOccupied
     && !goalDraft && !goalActive
+    && !activeBotId
     && !(currentConversation?.forked_from ?? currentConversation?.forkedFrom)
     && isEmptyChatPresentation(displayMessages.length, streamCoarse)
 
@@ -2808,13 +2818,14 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     projectId: selectedProject?.id ?? conversationProject?.id,
     selectedSet,
     onSelectSet: handleSidebarSelectSet,
-    currentAssistant: composerCurrentAssistant,
-    onOpenAssistantCenter: openAssistantCenter,
-    onSelectAssistant: handleSelectAssistant,
+    currentAssistant: activeBotId ? null : composerCurrentAssistant,
+    onOpenAssistantCenter: activeBotId ? undefined : openAssistantCenter,
+    onSelectAssistant: activeBotId ? undefined : handleSelectAssistant,
     autoFocus: true,
     usesExternalRuntime,
     externalAgentName: activeAgentRuntime.externalAgentId ?? null,
     conversationId: currentConversation?.id ?? null,
+    botId: activeBotId,
     inputHistory: currentConversation?.messages
       .filter((message) => message.role === 'user' && !isBotKickoffMessage(message.content))
       .map((message) => message.content),
@@ -2831,8 +2842,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     webSearchMode: activeWebSearchMode,
     onSetWebSearchMode: handleSetWebSearchMode,
     builtinWebSearchSupported: activeBuiltinWebSearchSupported,
-    replyModels: activeReplyModels,
-    onChangeReplyModels: handleChangeReplyModels,
+    replyModels: activeBotId ? [] : activeReplyModels,
+    onChangeReplyModels: activeBotId ? undefined : handleChangeReplyModels,
     contextSlot: composerContextSlot,
     modeOptions: composerModes.options,
     modeValue: composerModes.current,
@@ -2844,6 +2855,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     presetLockedReason: i18n[uiLang].chatAgentPresetLocked,
   }), [
     resuming,
+    activeBotId,
     activeAgentRuntime.externalAgentId,
     activeBuiltinWebSearchSupported,
     activeReplyModels,
@@ -2934,7 +2946,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       onUpdateMessage: handleUpdateMessage,
       onRegenerateMessage: handleRegenerateMessage,
       onReplyWithModel: (
-        usesExternalRuntime || activeAgentPlanMode !== 'act'
+        usesExternalRuntime || activeAgentPlanMode !== 'act' || Boolean(activeBotId)
           ? undefined
           : handleReplyWithModel
       ),
@@ -2981,6 +2993,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     usesExternalRuntime,
     activeAgentRuntime.externalAgentId,
     activeAgentPlanMode,
+    activeBotId,
   ])
 
   const cancellingInteractions = currentConversation ? executionOwner.isCancellationRequested(currentConversation.id) : false
@@ -3291,7 +3304,13 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
               openTabRequest={dock.openTabRequest}
               workdir={dockWorkdir}
               lang={uiLang}
-              botId={currentConversation?.bot_id ?? currentConversation?.botId ?? null}
+              botId={activeBotId}
+              onBotUpdated={() => {
+                refreshSidebar()
+                if (currentConversationIdRef.current) {
+                  void reloadConversation(currentConversationIdRef.current)
+                }
+              }}
               onBotDeleted={() => {
                 handleSidebarConversationDeleted()
                 refreshSidebar()

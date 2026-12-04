@@ -33,6 +33,7 @@ struct BotHotCache {
     bots_in_order: Vec<Bot>,
     by_id: HashMap<String, usize>,
     files: HashMap<(String, &'static str), CachedHomeFile>,
+    verified_owners: HashMap<String, (u128, String)>,
 }
 
 impl BotHotCache {
@@ -40,6 +41,8 @@ impl BotHotCache {
         let valid_ids: HashSet<&str> = bots.iter().map(|b| b.id.as_str()).collect();
         self.files
             .retain(|(id, _), _| valid_ids.contains(id.as_str()));
+        self.verified_owners
+            .retain(|id, _| valid_ids.contains(id.as_str()));
         self.by_id = bots
             .iter()
             .enumerate()
@@ -195,13 +198,28 @@ impl BotStore {
         let mut summaries = Vec::with_capacity(bots.len());
         for bot in bots {
             let home_path = self.bot_home_dir(&bot);
-            let soul_summary = self.read_soul_summary_cached(&bot);
+            let soul_entry = self
+                .read_cached_entry(&bot, "SOUL.md", || default_blank_soul(&bot.name))
+                .ok();
+            let soul_summary = soul_entry.as_ref().and_then(|e| e.summary.clone());
+            let soul_signature = soul_entry
+                .as_ref()
+                .map(|e| e.signature.clone())
+                .unwrap_or_default();
+            let memory_signature = self
+                .read_cached_entry(&bot, "MEMORY.md", || DEFAULT_MEMORY_MD.to_string())
+                .ok()
+                .map(|e| e.signature)
+                .unwrap_or_default();
             let (needs_you_count, working_count, waiting_count, max_event_id) =
                 item_stats.get(&bot.id).copied().unwrap_or((0, 0, 0, 0));
             let unseen_item_activity = max_event_id > bot.items_seen_event_id;
             summaries.push(BotSummary {
                 home_path: home_path.to_string_lossy().into_owned(),
                 soul_summary,
+                soul_signature,
+                memory_signature,
+                items_last_event_id: max_event_id,
                 needs_you_count,
                 working_count,
                 waiting_count,
@@ -247,11 +265,34 @@ impl BotStore {
         let runtime = input.runtime.unwrap_or_default();
         let inherit_global_l1 = input.inherit_global_l1.unwrap_or(true);
 
-        // Step 1: Reserve unique name, slug, and top sort_order inside DB lock.
-        let bot = self.with_conn(|conn| {
+        // Step 1: Reserve unique name, atomically claim an exclusive home directory, and insert inside DB lock
+        // so concurrent `create_bot` calls can never collide or delete another Bot's directory on rollback.
+        let (bot, home_dir) = self.with_conn(|conn| {
             let existing = load_all_bots_from_conn(conn)?;
             ensure_unique_bot_name(&existing, &name, None)?;
-            let slug = allocate_unique_slug(&self.root, &existing, &name, template.as_ref());
+            let mut slug = allocate_unique_slug(&self.root, &existing, &name, template.as_ref());
+            let mut claimed_dir = None;
+            for attempt in 0..32 {
+                let candidate_dir = self.root.join(&slug);
+                match fs::create_dir(&candidate_dir) {
+                    Ok(()) => {
+                        claimed_dir = Some(candidate_dir);
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        slug = format!(
+                            "{}-{}",
+                            slugify_bot_name(&name),
+                            &Uuid::new_v4().simple().to_string()[..6]
+                        );
+                        if attempt == 31 {
+                            return Err("无法分配唯一的 Bot 家目录".to_string());
+                        }
+                    }
+                    Err(err) => return Err(format!("创建 Bot 家目录失败: {err}")),
+                }
+            }
+            let home_dir = claimed_dir.ok_or_else(|| "无法分配唯一的 Bot 家目录".to_string())?;
             // ADR-0004: newly created bots go to the very top of the manual order.
             let min_order = existing.iter().map(|b| b.sort_order).min().unwrap_or(1);
             let bot = Bot {
@@ -274,30 +315,27 @@ impl BotStore {
                 created_at: now,
                 updated_at: now,
             };
-            Ok(bot)
-        })?;
-
-        // Step 2: Initialize isolated home directory & initial files atomically before committing DB row.
-        let home_dir = self.bot_home_dir(&bot);
-        initialize_bot_home_directory(
-            &home_dir,
-            &bot,
-            input.purpose.as_deref(),
-            template.as_ref(),
-            input.selected_skills.as_deref(),
-        )?;
-
-        // Step 3: Commit row to SQLite and refresh hot cache; roll back newly created folder if DB insert fails.
-        let insert_res = self.with_conn(|conn| {
-            insert_bot_row(conn, &bot)?;
+            if let Err(err) = initialize_bot_home_directory(
+                &home_dir,
+                &bot,
+                input.purpose.as_deref(),
+                template.as_ref(),
+                input.selected_skills.as_deref(),
+            ) {
+                let _ = fs::remove_dir_all(&home_dir);
+                return Err(err);
+            }
+            if let Err(err) = insert_bot_row(conn, &bot) {
+                if verify_home_ownership_strict(&home_dir, &bot.id).is_ok() {
+                    let _ = fs::remove_dir_all(&home_dir);
+                }
+                return Err(err);
+            }
             let all = load_all_bots_from_conn(conn)?;
             self.cache.write().rebuild_from(all);
-            Ok(())
-        });
-        if let Err(err) = insert_res {
-            let _ = fs::remove_dir_all(&home_dir);
-            return Err(err);
-        }
+            Ok((bot, home_dir))
+        })?;
+        let _ = home_dir;
 
         Ok((bot, template))
     }
@@ -472,9 +510,12 @@ impl BotStore {
 
     pub fn delete_bot(&self, bot_id: &str, delete_home_folder: bool) -> Result<Bot, String> {
         let bot = self.get_bot(bot_id)?;
+        if !is_safe_slug(&bot.slug) {
+            return Err(format!("非法 Bot 目录标识: {}", bot.slug));
+        }
         let home_dir = self.bot_home_dir(&bot);
         if delete_home_folder && home_dir.exists() {
-            verify_home_ownership(&home_dir, &bot.id)?;
+            verify_home_ownership_strict(&home_dir, &bot.id)?;
         }
         self.with_conn(|conn| {
             conn.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])
@@ -522,6 +563,36 @@ impl BotStore {
         })
     }
 
+    fn verify_home_ownership_cached(
+        &self,
+        home: &Path,
+        expected_bot_id: &str,
+    ) -> Result<(), String> {
+        let lock_file = home.join("bot.json");
+        let Ok(meta) = fs::metadata(&lock_file) else {
+            return Ok(());
+        };
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        if let Some((cached_mtime, cached_owner)) =
+            self.cache.read().verified_owners.get(expected_bot_id)
+        {
+            if *cached_mtime == mtime_ns && cached_owner == expected_bot_id {
+                return Ok(());
+            }
+        }
+        verify_home_ownership(home, expected_bot_id)?;
+        self.cache.write().verified_owners.insert(
+            expected_bot_id.to_string(),
+            (mtime_ns, expected_bot_id.to_string()),
+        );
+        Ok(())
+    }
+
     fn read_cached_entry(
         &self,
         bot: &Bot,
@@ -529,7 +600,7 @@ impl BotStore {
         fallback: impl FnOnce() -> String,
     ) -> Result<CachedHomeFile, String> {
         let home = self.bot_home_dir(bot);
-        verify_home_ownership(&home, &bot.id)?;
+        self.verify_home_ownership_cached(&home, &bot.id)?;
         let path = home.join(file_name);
         let meta = fs::metadata(&path).ok();
         let (mtime_ns, len) = meta
@@ -848,6 +919,27 @@ fn allocate_unique_slug(
     format!("bot-{}", &Uuid::new_v4().simple().to_string()[..8])
 }
 
+pub fn is_safe_slug(slug: &str) -> bool {
+    if slug.is_empty() || slug.len() > 64 || is_windows_reserved_slug(slug) {
+        return false;
+    }
+    if slug.starts_with('-') || slug.ends_with('-') || slug.contains("--") {
+        return false;
+    }
+    slug.chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+pub fn verify_home_ownership_strict(home_dir: &Path, expected_bot_id: &str) -> Result<(), String> {
+    let lock_file = home_dir.join("bot.json");
+    if !lock_file.is_file() {
+        return Err(
+            "bot_folder_not_owned: 家目录缺少所有权锁文件 bot.json，拒绝执行破坏性操作".to_string(),
+        );
+    }
+    verify_home_ownership(home_dir, expected_bot_id)
+}
+
 pub fn verify_home_ownership(home_dir: &Path, expected_bot_id: &str) -> Result<(), String> {
     let lock_file = home_dir.join("bot.json");
     if !lock_file.exists() {
@@ -995,6 +1087,8 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             created_at            INTEGER NOT NULL,
             updated_at            INTEGER NOT NULL
         );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_name_nocase
+            ON bots(name COLLATE NOCASE);
 
         CREATE TABLE IF NOT EXISTS bot_items (
             uid              TEXT PRIMARY KEY,
@@ -1200,9 +1294,16 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok());
 
+            let raw_slug: String = row.get(1)?;
+            let slug = if is_safe_slug(&raw_slug) {
+                raw_slug
+            } else {
+                slugify_bot_name(&raw_slug)
+            };
+
             Ok(Bot {
                 id: row.get(0)?,
-                slug: row.get(1)?,
+                slug,
                 name: row.get(2)?,
                 avatar,
                 color: row.get(4)?,

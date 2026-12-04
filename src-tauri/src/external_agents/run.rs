@@ -125,7 +125,16 @@ pub async fn run_external_cli_slash_command(
     if !is_cli_slash_input(slash_command) {
         return Err("外部 CLI slash 命令必须以 / 开头".to_string());
     }
-    run_external_cli_reply(
+    let bot_guard = conversation
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| (id.to_string(), conversation.id.clone()));
+    if let Some((ref bot_id, ref conv_id)) = bot_guard {
+        crate::bots::runtime::on_bot_turn_started(app, bot_id, conv_id);
+    }
+    let res = run_external_cli_reply(
         app,
         state,
         conversation,
@@ -136,7 +145,12 @@ pub async fn run_external_cli_slash_command(
         None,
         AgentRunEntry::Send,
     )
-    .await
+    .await;
+    if let Some((bot_id, conv_id)) = bot_guard {
+        let ok = matches!(res, Ok(ExternalCliTurnOutcome::Completed));
+        crate::bots::runtime::on_bot_turn_finished(app, &bot_id, &conv_id, None, None, None, ok);
+    }
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -422,7 +436,11 @@ async fn run_external_cli_reply_owned(
             daemon_instructions.push_str("\n\n");
             daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
         }
-        if conversation.bot_id.is_some() {
+        if conversation.bot_id.is_some()
+            && !prepared_bot_prompts
+                .as_ref()
+                .is_some_and(|p| p.is_kickoff_turn)
+        {
             daemon_instructions.push_str("\n\n");
             daemon_instructions.push_str(crate::bots::tools::CLI_BOT_TOOLS_HINT);
         }

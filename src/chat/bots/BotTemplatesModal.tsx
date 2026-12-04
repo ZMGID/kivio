@@ -85,10 +85,10 @@ export function BotTemplatesModal({
       }}
     >
       {/* 左侧栏：搜索 + 分类 + 模板列表 */}
-      <div className="flex min-h-0 flex-col border-r border-neutral-200/80 bg-neutral-50/60 dark:border-neutral-800 dark:bg-neutral-900/50">
-        <div className="space-y-2.5 border-b border-neutral-200/70 p-3 dark:border-neutral-800">
+      <div className="flex min-h-0 flex-col border-r border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)]">
+        <div className="space-y-2.5 border-b border-[var(--theme-surface-border)] p-3">
           <div className="flex items-center justify-between">
-            <span className="text-[13px] font-semibold text-neutral-900 dark:text-neutral-100">
+            <span className="text-[13px] font-semibold text-[var(--text)]">
               选择数字员工模板
             </span>
           </div>
@@ -154,8 +154,8 @@ export function BotTemplatesModal({
                   onDoubleClick={() => onSelectTemplate(tpl)}
                   className={`group flex cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 transition-colors ${
                     selected
-                      ? 'bg-white shadow-2xs ring-1 ring-neutral-200/90 dark:bg-neutral-800 dark:ring-neutral-700'
-                      : 'hover:bg-neutral-200/45 dark:hover:bg-neutral-800/50'
+                      ? 'bg-[var(--theme-surface)] shadow-2xs ring-1 ring-[var(--theme-surface-border)]'
+                      : 'hover:bg-[var(--bg-hover)]'
                   }`}
                 >
                   <BotAvatar
@@ -179,8 +179,8 @@ export function BotTemplatesModal({
       </div>
 
       {/* 右侧详情预览区 */}
-      <div className="flex min-h-0 flex-col bg-white dark:bg-neutral-900">
-        <div className="flex items-start justify-between border-b border-neutral-200/70 px-6 py-4 dark:border-neutral-800">
+      <div className="flex min-h-0 flex-col bg-[var(--theme-surface)]">
+        <div className="flex items-start justify-between border-b border-[var(--theme-surface-border)] px-6 py-4">
           {activeTemplate ? (
             <div className="flex min-w-0 items-center gap-3.5">
               <BotAvatar
@@ -216,7 +216,7 @@ export function BotTemplatesModal({
               </p>
 
               {/* 对话效果预览 */}
-              <section className="rounded-xl border border-neutral-200/80 bg-neutral-50/75 p-3.5 dark:border-neutral-800 dark:bg-neutral-800/40">
+              <section className="rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] p-3.5">
                 <div className="mb-2 flex items-center gap-1.5 text-[11.5px] text-neutral-500">
                   <BotAvatar
                     avatar={{ kind: 'mascot', id: activeTemplate.mascot }}

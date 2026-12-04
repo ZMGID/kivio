@@ -142,7 +142,15 @@ pub fn admit_peer_send(
             conn.query_row(
                 "SELECT root_key, depth FROM bot_requests WHERE message_id = ?1",
                 params![trig_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                |r| {
+                    let raw_root: String = r.get(0)?;
+                    let base_root = raw_root
+                        .split('@')
+                        .next()
+                        .unwrap_or(raw_root.as_str())
+                        .to_string();
+                    Ok((base_root, r.get::<_, i64>(1)?))
+                },
             )
             .optional()
             .map_err(|e| format!("query parent peer request: {e}"))?
@@ -328,19 +336,19 @@ pub fn settle_incoming_peer_turn(
     assistant_reply_text: &str,
 ) {
     let reply_trimmed = assistant_reply_text.trim();
-    if reply_trimmed.is_empty() {
+    if reply_trimmed.is_empty() || super::connector::should_suppress_outbound_reply(reply_trimmed) {
         return;
     }
 
     let pending = store
         .with_conn(|conn| {
-            let row: Option<(String, Option<String>, String)> = conn
+            let row: Option<(String, Option<String>, String, i64)> = conn
                 .query_row(
-                    "SELECT root_key, from_bot_id, to_bot_id
+                    "SELECT root_key, from_bot_id, to_bot_id, depth
                      FROM bot_requests
                      WHERE message_id = ?1 AND purpose = 'question' AND awaiting = 1",
                     params![user_message_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .map_err(|e| format!("query awaiting peer request: {e}"))?;
@@ -355,9 +363,14 @@ pub fn settle_incoming_peer_turn(
         .ok()
         .flatten();
 
-    let Some((stored_root, Some(from_bot_id), responder_bot_id)) = pending else {
+    let Some((stored_root, Some(from_bot_id), responder_bot_id, parent_depth)) = pending else {
         return;
     };
+    let pure_root = stored_root
+        .split('@')
+        .next()
+        .unwrap_or(stored_root.as_str())
+        .to_string();
     let origin_conv_id = stored_root
         .rsplit_once('@')
         .map(|(_, conv)| conv.to_string());
@@ -375,13 +388,18 @@ pub fn settle_incoming_peer_turn(
     let req_key = format!("peer-reply-{user_message_id}");
     tauri::async_runtime::spawn(async move {
         let target_conv = match origin_conv_id {
-            Some(cid) if crate::chat::storage::load_conversation(&app_clone, &cid).is_ok() => cid,
+            Some(cid)
+                if crate::chat::storage::load_conversation(&app_clone, &cid)
+                    .is_ok_and(|c| !c.archived) =>
+            {
+                cid
+            }
             _ => match super::ensure_home_conversation(&app_clone, &from_bot_id).await {
                 Ok(home) => home.id,
                 Err(_) => return,
             },
         };
-        let _ = crate::chat::orchestration::enqueue_bot_event(
+        if let Ok(reply_msg_id) = crate::chat::orchestration::enqueue_bot_event(
             &app_clone,
             &from_bot_id,
             &target_conv,
@@ -389,7 +407,31 @@ pub fn settle_incoming_peer_turn(
             &req_key,
             false,
         )
-        .await;
+        .await
+        {
+            // Record the reply's queued message ID so any follow-up `bot_send` triggered by this
+            // answer inherits `pure_root` and `parent_depth` instead of resetting depth to 1!
+            if let Some(bots) = super::try_service(&app_clone) {
+                let now = now_secs();
+                let _ = bots.store.with_conn(|conn| {
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO bot_requests (
+                            message_id, root_key, from_bot_id, to_bot_id, purpose, depth,
+                            send_key, awaiting, outcome, created_at
+                         ) VALUES (?1, ?2, ?3, ?4, 'status', ?5, NULL, 0, 'delivered', ?6)",
+                        params![
+                            reply_msg_id,
+                            pure_root,
+                            responder_bot_id,
+                            from_bot_id,
+                            parent_depth,
+                            now,
+                        ],
+                    );
+                    Ok(())
+                });
+            }
+        }
     });
 }
 

@@ -163,17 +163,25 @@ pub(super) async fn complete_assistant_reply(
         );
     }
     if let Some((bot_id, conv_id, user_msg_id, user_content)) = bot_turn_meta {
-        let completed_ok = outcome.as_ref().is_ok_and(|reply| reply.error.is_none());
-        let assistant_text = conversation
-            .messages
-            .iter()
-            .rev()
-            .find(|m| {
+        let user_pos = user_msg_id
+            .as_deref()
+            .and_then(|uid| conversation.messages.iter().rposition(|m| m.id == uid));
+        let assistant_after_user = match user_pos {
+            Some(pos) => conversation.messages[pos + 1..].iter().rev().find(|m| {
                 m.role == "assistant"
                     && m.irc_message.is_none()
                     && !m.id.starts_with("subagent-result-")
-            })
-            .map(|m| m.content.clone());
+            }),
+            None => None,
+        };
+        let completed_ok = outcome.as_ref().is_ok_and(|reply| reply.error.is_none())
+            && assistant_after_user.is_some_and(|m| {
+                !matches!(
+                    m.stream_outcome.as_deref(),
+                    Some("cancelled" | "error" | "failed")
+                )
+            });
+        let assistant_text = assistant_after_user.map(|m| m.content.clone());
         crate::bots::runtime::on_bot_turn_finished(
             app,
             &bot_id,
@@ -856,10 +864,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             && arm.is_none()
             && !last_user_api_content.is_some_and(crate::bots::types::is_bot_kickoff_message)
         {
-            crate::bots::tools::append_tools(app, &conversation.id, &mut tools);
-            if plan_mode {
-                // In plan mode, only read-only actions (`list`/`get`) remain permitted via native_registry.
-            }
+            crate::bots::tools::append_tools(app, &conversation.id, plan_mode, &mut tools);
         }
         let goal_tools_available = if !chat_mode && !plan_mode && arm.is_none() {
             append_goal_tools(&mut tools, conversation.goal_state.as_ref())
@@ -1047,10 +1052,10 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             skill_id.as_deref(),
             active_skill_detail.as_ref(),
             conversation.assistant_snapshot.as_ref(),
-            set_system_prompt.as_deref(),
+            effective_set_or_bot_prompt.as_deref(),
             runtime_prompts.custom_system_prompt.as_str(),
             runtime_prompts.is_chat_runtime,
-            memory_prompt.as_deref(),
+            effective_memory_prompt,
             fallback_plan_prompt.as_deref(),
             Some(&crate::chat::ask_user::format_prompt(false)),
             project_prompt_context.as_ref(),

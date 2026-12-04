@@ -38,6 +38,7 @@ import type { ModeOption, ModeTone } from './permissionModes'
 import { isTauriRuntime } from './utils'
 import { isVideoFile } from './attachmentType'
 import { usePopoverMenu } from './usePopoverMenu'
+import { useBotsSnapshot } from './bots/botsStore'
 
 const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tiff', 'tif', 'heic', 'heif']
 type AttachmentOperationScope = ReturnType<typeof beginComposerAttachmentOperation>
@@ -311,6 +312,7 @@ export interface InputBarProps {
   usesChatRuntime?: boolean
   externalAgentName?: string | null
   conversationId?: string | null
+  botId?: string | null
   /** 当前会话的用户消息，按发送时间从旧到新排列。 */
   inputHistory?: readonly string[]
   /** Load older prompts only when the reader starts browsing input history. */
@@ -389,6 +391,7 @@ export const InputBar = memo(function InputBar({
   usesChatRuntime = false,
   externalAgentName = null,
   conversationId = null,
+  botId = null,
   inputHistory = [],
   onLoadInputHistory,
   knowledgeBaseIds = [],
@@ -701,14 +704,27 @@ export const InputBar = memo(function InputBar({
       cancelled = true
     }
   }, [suggestionsOpen, trigger, conversationId, externalAgentName, usesExternalRuntime])
+  const { bots: allBots } = useBotsSnapshot()
   const fileQuery = suggestionsOpen && activeToken?.trigger === '@' ? activeToken.query : null
   const fileResult = useComposerFiles(fileQuery, conversationId, projectId)
   const suggestions = useMemo(() => {
     if (!suggestionsOpen) return []
     if (trigger === '@') {
-      return (fileResult?.paths ?? []).map(path => ({
+      const q = (activeToken?.query ?? '').trim().toLowerCase()
+      const botItems = allBots
+        .filter((b) => b.id !== botId && (!q || b.name.toLowerCase().includes(q) || b.slug.toLowerCase().includes(q)))
+        .slice(0, 6)
+        .map((b) => ({
+          id: `bot:${b.id}`,
+          label: `@${b.name}`,
+          insert: `@${b.name}`,
+          description: b.soulSummary || (b.paused ? '数字员工（已暂停）' : '数字员工'),
+          argumentHint: '',
+        }))
+      const fileItems = (fileResult?.paths ?? []).map(path => ({
         id: path, label: path, insert: formatComposerFileMention(path), description: '', argumentHint: '',
       }))
+      return [...botItems, ...fileItems]
     }
     const query = activeToken?.query ?? ''
     const reservedActions = trigger === '$'
@@ -724,7 +740,7 @@ export const InputBar = memo(function InputBar({
       description: command.description,
       argumentHint: command.argumentHint,
     }))
-  }, [suggestionsOpen, trigger, fileResult, activeToken?.query, allSlashCommands])
+  }, [suggestionsOpen, trigger, allBots, botId, fileResult, activeToken?.query, allSlashCommands])
   const completeSuggestion = useCallback((insert: string) => {
     const token = activeToken
     const editor = editorRef.current

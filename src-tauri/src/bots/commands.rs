@@ -108,17 +108,22 @@ pub fn bots_write_home_doc(
     content: String,
     expected_signature: Option<String>,
 ) -> Result<BotHomeDocument, String> {
-    let target: &'static str = match file_name.trim() {
-        "SOUL.md" => "SOUL.md",
-        "MEMORY.md" => "MEMORY.md",
+    let bots = service(&app);
+    let doc = match file_name.trim() {
+        "SOUL.md" => bots.store.write_home_doc_cas(
+            &bot_id,
+            "SOUL.md",
+            &content,
+            expected_signature.as_deref(),
+        )?,
+        "MEMORY.md" => bots.memory_turns.write_owner_memory_doc(
+            &bots.store,
+            &bot_id,
+            &content,
+            expected_signature.as_deref(),
+        )?,
         other => return Err(format!("不支持写入该文档: {other}")),
     };
-    let doc = service(&app).store.write_home_doc_cas(
-        &bot_id,
-        target,
-        &content,
-        expected_signature.as_deref(),
-    )?;
     emit_changed(&app);
     Ok(doc)
 }
@@ -204,9 +209,13 @@ pub async fn bots_save_item(
             expected_version: input.expected_version,
             conversation_id: None,
             actor: json!({ "kind": "owner" }),
+            wake_on_working: true,
         },
     )?;
     emit_changed(&app);
+    if item.status == BotItemStatus::Working {
+        items::drain_owed_item_mail(&app).await;
+    }
     Ok(item)
 }
 
@@ -273,8 +282,21 @@ pub fn bots_undo_memory_change(
     bot_id: String,
     history_id: String,
 ) -> Result<BotHomeDocument, String> {
-    memory::undo_memory_change(&service(&app).store, &bot_id, &history_id)?;
-    let doc = service(&app).store.read_memory_document(&bot_id)?;
+    let bots = service(&app);
+    let doc = {
+        let mutex = bots.memory_turns.bot_mutex(&bot_id);
+        let _serial = mutex.lock();
+        let prev_doc = bots.store.read_memory_document(&bot_id)?;
+        memory::undo_memory_change(&bots.store, &bot_id, &history_id)?;
+        let updated = bots.store.read_memory_document(&bot_id)?;
+        bots.memory_turns.reconcile_external_change(
+            &bot_id,
+            None,
+            &prev_doc.content,
+            &updated.content,
+        );
+        updated
+    };
     emit_changed(&app);
     Ok(doc)
 }

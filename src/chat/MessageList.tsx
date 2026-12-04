@@ -2939,6 +2939,8 @@ function MessageListBase({
               turnWork={workByMessageId.get(msg.id)}
               readingAnchor={readingAnchor}
               revealReasoning={reasoningReveal?.messageId === msg.id ? reasoningReveal.generation : undefined}
+              isTrailingUserTurn={msg.role === 'user' && tail[tail.length - 1]?.id === msg.id}
+              conversationStreaming={streaming || streamFrozen}
               onUpdateMessage={msg.role === 'assistant' ? onUpdateMessage : undefined}
               // 编辑/重生成入口在任何 run 在飞时都不可用（AC3）。streamFrozen 也算在飞：
               // 本地取消后 send invoke 尚未返回，此窗口内触发只会被 in-flight 兜底静默吞掉

@@ -2,6 +2,8 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
 import { isBotKickoffMessage, type BotItem, type BotSummary } from '../../api/botContracts'
+import { hasEstablishedRuntime, isPlainBlankConversation } from '../conversationFields'
+import type { Conversation } from '../types'
 import { BotItemsPanel } from './BotItemsPanel'
 import { BotSoulMemoryPanel } from './BotSoulMemoryPanel'
 import { NewBotModal } from './NewBotModal'
@@ -121,6 +123,19 @@ describe('BotsWorkbench', () => {
     expect(isBotKickoffMessage('[Kivio Bot: first-run setup]\nBot 刚创建完成。')).toBe(true)
     expect(isBotKickoffMessage('普通用户消息')).toBe(false)
     expect(isBotKickoffMessage('')).toBe(false)
+  })
+
+  it('treats blank Bot Topic Chats as established runtime conversations so bot_id is never stripped on first send', () => {
+    const blankBotTopic = {
+      id: 'conv_topic_1',
+      title: '新对话',
+      bot_id: 'bot_1',
+      messages: [],
+      created_at: 1700000000,
+      updated_at: 1700000000,
+    } as unknown as Conversation
+    expect(hasEstablishedRuntime(blankBotTopic)).toBe(true)
+    expect(isPlainBlankConversation(blankBotTopic)).toBe(false)
   })
 
   it('applies template in NewBotModal and submits botsCreate with skills & default-off schedules', async () => {
@@ -277,5 +292,78 @@ describe('BotsWorkbench', () => {
     })
 
     expect(api.botsUndoMemoryChange).toHaveBeenCalledWith('bot_1', 'hist_1')
+  })
+
+  it('auto-reloads SOUL.md live when soulSignature advances and renders aligned item event kinds', async () => {
+    vi.mocked(api.botsReadHomeDoc)
+      .mockResolvedValueOnce({
+        content: '# 小管家\n\n初始占位。\n',
+        signature: 'sig_1',
+        lineCount: 2,
+      })
+      .mockResolvedValueOnce({
+        content: '# 小管家\n\n首轮建档自动更新后的正式职责。\n',
+        signature: 'sig_2',
+        lineCount: 2,
+      })
+
+    render(<BotSoulMemoryPanel botId="bot_1" active lang="zh" />)
+    expect(await screen.findByDisplayValue(/初始占位/)).toBeInTheDocument()
+
+    act(() => {
+      setBotsSnapshotLocal({
+        bots: [{ ...sampleBot, soulSignature: 'sig_2' }],
+      })
+    })
+    expect(await screen.findByDisplayValue(/首轮建档自动更新后的正式职责/)).toBeInTheDocument()
+
+    const workingItem: BotItem = {
+      uid: 'item_uid_2',
+      number: 7,
+      ownerBotId: 'bot_1',
+      conversationId: 'conv_home_1',
+      title: '生成月度汇总报表',
+      description: '读取 CSV 并输出图表',
+      doneMeans: '生成 reports/monthly.png',
+      status: 'working',
+      version: 2,
+      lastEventId: 12,
+      lastActivityAt: 1700000300,
+      createdAt: 1700000100,
+      updatedAt: 1700000300,
+      links: [{ kind: 'file', ref: 'reports/monthly.png', label: '月度图表', addedEventId: 11 }],
+    }
+    vi.mocked(api.botsListItems).mockResolvedValue([workingItem])
+    vi.mocked(api.botsGetItemDetail).mockResolvedValue({
+      item: workingItem,
+      events: [
+        {
+          id: 12,
+          itemUid: 'item_uid_2',
+          actionGroupId: 12,
+          kind: 'commented',
+          actor: { kind: 'owner' },
+          data: { resolvedLines: ['- 图表主题 -> 亮色清爽卡片'] },
+          createdAt: 1700000300,
+        },
+        {
+          id: 10,
+          itemUid: 'item_uid_2',
+          actionGroupId: 10,
+          kind: 'made',
+          actor: { kind: 'bot', name: '小管家' },
+          data: { status: 'working' },
+          createdAt: 1700000100,
+        },
+      ],
+    })
+
+    render(<BotItemsPanel botId="bot_1" active lang="zh" />)
+    fireEvent.click(await screen.findByText('生成月度汇总报表'))
+    expect(await screen.findByText(/你已完成拍板：- 图表主题 -> 亮色清爽卡片/)).toBeInTheDocument()
+    expect(screen.getByText(/小管家创建事项（进行中）/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '月度图表' }))
+    expect(api.openLocalFile).toHaveBeenCalledWith('/tmp/bots/chief/reports/monthly.png')
   })
 })

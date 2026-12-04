@@ -140,6 +140,9 @@ interface MessageBubbleProps {
   onSaveMessageToNote?: (messageId: string) => Promise<boolean>
   agentPlanOverride?: AgentPlanState | null
   onExecuteAgentPlan?: (messageId: string) => Promise<void> | void
+  /** 仅当该 user 消息位于时间线最末尾且尚无后续回复时为 true（用于区分 Bot 首轮建档态）。 */
+  isTrailingUserTurn?: boolean
+  conversationStreaming?: boolean
   /** 仅已落库助手消息注册标题来源；live 行必须保持目录静默到 twin 提交。 */
   outlineEligible?: boolean
   onOutlineSourceChange?: (update: MarkdownOutlineSourceUpdate) => void
@@ -1467,6 +1470,8 @@ function MessageBubbleComponent({
   onSaveMessageToNote,
   agentPlanOverride = null,
   onExecuteAgentPlan,
+  isTrailingUserTurn = false,
+  conversationStreaming = false,
   outlineEligible = false,
   onOutlineSourceChange,
   onSendPrompt,
@@ -1740,14 +1745,57 @@ function MessageBubbleComponent({
     window.setTimeout(() => setCopied(false), 2000)
   }
 
+  const [kickoffGraceExpired, setKickoffGraceExpired] = useState(false)
+  const isKickoff = isUser && isBotKickoffMessage(message.content)
+  useEffect(() => {
+    if (!isKickoff || !isTrailingUserTurn || conversationStreaming) {
+      setKickoffGraceExpired(false)
+      return
+    }
+    const ageMs = Math.max(0, Date.now() - (message.timestamp || 0) * 1000)
+    if (ageMs >= 4000) {
+      setKickoffGraceExpired(true)
+      return
+    }
+    const timer = window.setTimeout(() => setKickoffGraceExpired(true), 4000 - ageMs)
+    return () => window.clearTimeout(timer)
+  }, [conversationStreaming, isKickoff, isTrailingUserTurn, message.timestamp])
+
   if (isUser) {
-    if (isBotKickoffMessage(message.content)) {
+    if (isKickoff) {
+      if (!isTrailingUserTurn) {
+        return (
+          <div
+            className="flex items-center gap-2 py-1.5 text-[11.5px] text-[var(--text-muted)]"
+            role="status"
+          >
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-neutral-300 dark:bg-neutral-600" aria-hidden="true" />
+            <span>{zh ? '已完成初始建档引导' : 'Initial setup'}</span>
+          </div>
+        )
+      }
+      if (!conversationStreaming && kickoffGraceExpired) {
+        return (
+          <div
+            className="flex flex-wrap items-center gap-2 py-2 text-[12px] text-amber-700 dark:text-amber-300"
+            role="status"
+          >
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+            <span>{zh ? '首轮招呼未完成，请检查智能体或模型配置' : 'Initial setup greeting did not complete'}</span>
+            {onRegenerateMessage && (
+              <Button size="sm" variant="ghost" onClick={() => void onRegenerateMessage(message.id)}>
+                {zh ? '重试' : 'Retry'}
+              </Button>
+            )}
+          </div>
+        )
+      }
       return (
         <div
-          className="flex items-center gap-2 py-2 text-[12px] text-neutral-400 dark:text-neutral-500"
+          className="flex items-center gap-2 py-2 text-[12px] text-[var(--text-muted)]"
           role="status"
         >
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500/80" aria-hidden="true" />
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500/85 animate-pulse" aria-hidden="true" />
           <span>{zh ? '正在准备就绪…' : 'Getting set up…'}</span>
         </div>
       )

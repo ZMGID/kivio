@@ -3,10 +3,12 @@ import { createPortal } from 'react-dom'
 import {
   Brain,
   ChevronRight,
+  Clock,
   FolderOpen,
   ListTodo,
   MoreHorizontal,
   Pause,
+  Pencil,
   Play,
   Plus,
   Settings2,
@@ -72,6 +74,7 @@ function BotContextMenu({
   anchor,
   lang,
   onOpenHome,
+  onRename,
   onNewTopic,
   onOpenDockTab,
   onTogglePause,
@@ -83,6 +86,7 @@ function BotContextMenu({
   anchor: ConversationMenuAnchor
   lang: Lang
   onOpenHome: () => void
+  onRename: () => void
   onNewTopic: () => void
   onOpenDockTab: (tab: DockTab) => void
   onTogglePause: () => void
@@ -138,6 +142,18 @@ function BotContextMenu({
         role="menuitem"
         className="kv-menu-item"
         onClick={() => {
+          onRename()
+          onClose()
+        }}
+      >
+        <Pencil strokeWidth={1.75} />
+        {zh ? '重命名' : 'Rename'}
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="kv-menu-item"
+        onClick={() => {
           onNewTopic()
           onClose()
         }}
@@ -145,7 +161,7 @@ function BotContextMenu({
         <Plus strokeWidth={1.75} />
         {zh ? '新建子话题' : 'New Topic Chat'}
       </button>
-      <div className="my-1 border-t border-neutral-200/80 dark:border-neutral-800" />
+      <div className="my-1 border-t border-[var(--theme-surface-border)]" />
       <button
         type="button"
         role="menuitem"
@@ -211,7 +227,7 @@ function BotContextMenu({
         <FolderOpen strokeWidth={1.75} />
         {zh ? '打开家目录' : 'Open Home Folder'}
       </button>
-      <div className="my-1 border-t border-neutral-200/80 dark:border-neutral-800" />
+      <div className="my-1 border-t border-[var(--theme-surface-border)]" />
       <button
         type="button"
         role="menuitem"
@@ -286,6 +302,9 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   const [showAllTopicBotIds, setShowAllTopicBotIds] = useState<Set<string>>(() => new Set())
   const [newBotOpen, setNewBotOpen] = useState(false)
   const [menuState, setMenuState] = useState<{ botId: string; anchor: ConversationMenuAnchor } | null>(null)
+  const [renamingBotId, setRenamingBotId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const renameInputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
 
   const botIds = useMemo(() => bots.map((b) => b.id), [bots])
@@ -338,7 +357,6 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     return map
   }, [bots, conversationPins, conversations])
 
-  // 当当前选中的对话是某个 Bot 的子话题时，自动展开该 Bot 的子话题列表。
   useEffect(() => {
     if (!currentConversationId) return
     const activeConv = conversations.find((c) => c.id === currentConversationId)
@@ -355,9 +373,39 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     }
   }, [bots, conversations, currentConversationId])
 
+  useEffect(() => {
+    if (renamingBotId) {
+      window.setTimeout(() => {
+        renameInputRef.current?.focus()
+        renameInputRef.current?.select()
+      }, 15)
+    }
+  }, [renamingBotId])
+
   const totalNeedsYou = useMemo(
     () => bots.reduce((sum, b) => sum + (b.needsYouCount || 0), 0),
     [bots],
+  )
+
+  const startRenameBot = useCallback((bot: BotSummary) => {
+    setRenamingBotId(bot.id)
+    setRenameDraft(bot.name)
+  }, [])
+
+  const commitRenameBot = useCallback(
+    async (bot: BotSummary) => {
+      const trimmed = renameDraft.trim()
+      setRenamingBotId(null)
+      if (!trimmed || trimmed === bot.name) return
+      try {
+        await api.botsUpdate(bot.id, { name: trimmed })
+        await refreshBotsSnapshot()
+        onSidebarMutated()
+      } catch (err) {
+        notifyError(botErrorMessage(err))
+      }
+    },
+    [onSidebarMutated, renameDraft],
   )
 
   const openBotHome = useCallback(
@@ -397,12 +445,16 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
 
   const openBotDockSurface = useCallback(
     async (bot: BotSummary, tab: DockTab) => {
-      await openBotHome(bot)
-      window.setTimeout(() => {
-        showDockTab?.(tab)
-      }, 0)
+      const activeConv = conversations.find((c) => c.id === currentConversationId)
+      const alreadyInBot =
+        (Boolean(bot.homeConversationId) && currentConversationId === bot.homeConversationId)
+        || (activeConv?.bot_id ?? activeConv?.botId) === bot.id
+      if (!alreadyInBot) {
+        await openBotHome(bot)
+      }
+      showDockTab?.(tab)
     },
-    [openBotHome, showDockTab],
+    [conversations, currentConversationId, openBotHome, showDockTab],
   )
 
   const toggleBotPaused = useCallback(async (bot: BotSummary) => {
@@ -473,7 +525,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   return (
     <>
       <section
-        className="shrink-0 border-b border-neutral-200/80 px-2 pb-1.5 pt-2 dark:border-neutral-800/80"
+        className="shrink-0 border-b border-[var(--theme-surface-border)] px-2 pb-1.5 pt-2"
         aria-label="Bots"
         data-tauri-drag-region="false"
       >
@@ -485,19 +537,19 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
               setSectionCollapsed(next)
               rememberBotsCollapsed(next)
             }}
-            className="flex min-w-0 items-center gap-1 rounded-md px-1 py-0.5 text-[13px] font-semibold text-neutral-800 transition-colors hover:text-neutral-950 dark:text-neutral-200"
+            className="flex min-w-0 items-center gap-1 rounded-md px-1 py-0.5 text-[13px] font-semibold text-[var(--text)] transition-colors hover:opacity-90"
             aria-expanded={!sectionCollapsed}
           >
             <ChevronRight
               size={13}
               strokeWidth={2}
-              className={`shrink-0 text-neutral-400 transition-transform dark:text-neutral-500 ${
+              className={`shrink-0 text-[var(--text-muted)] transition-transform ${
                 sectionCollapsed ? '' : 'rotate-90'
               }`}
             />
             <span>Bots</span>
             {sectionCollapsed && totalNeedsYou > 0 && (
-              <span className="ml-1 rounded-full bg-amber-500/15 px-1.5 py-0.2 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+              <span className="ml-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
                 {totalNeedsYou}
               </span>
             )}
@@ -513,10 +565,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
         </div>
 
         {!sectionCollapsed && (
-          <div
-            ref={listRef}
-            className="custom-scrollbar kv-scrollbar-autohide relative mt-1 max-h-[36vh] space-y-0.5 overflow-y-auto"
-          >
+          <div ref={listRef} className="relative mt-1 space-y-0.5">
             {(botDrag.lineTop ?? topicDrag.lineTop) !== null && (
               <div
                 className="kv-reorder-line"
@@ -538,9 +587,9 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
               <button
                 type="button"
                 onClick={() => setNewBotOpen(true)}
-                className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-neutral-500 transition-colors hover:bg-neutral-900/[0.04] hover:text-neutral-800 dark:text-neutral-400"
+                className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
               >
-                <Plus size={14} strokeWidth={2} className="shrink-0 text-neutral-400" />
+                <Plus size={14} strokeWidth={2} className="shrink-0 text-[var(--text-muted)]" />
                 <span>{zh ? '创建第一位数字员工' : 'Create your first Bot'}</span>
               </button>
             ) : (
@@ -549,28 +598,46 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                 const expandedTopics = expandedBotIds.has(bot.id)
                 const showAllTopics = showAllTopicBotIds.has(bot.id)
                 const previewTopics = showAllTopics ? topics : topics.slice(0, TOPIC_PREVIEW_LIMIT)
-                const isHomeActive =
-                  Boolean(bot.homeConversationId) && currentConversationId === bot.homeConversationId
+                const homeId = bot.homeConversationId ?? undefined
+                const isHomeActive = Boolean(homeId) && currentConversationId === homeId
                 const isTopicActive = topics.some((c) => c.id === currentConversationId)
                 const isBotGenerating =
-                  (Boolean(bot.homeConversationId) && generatingConversationIds.has(bot.homeConversationId!))
+                  (Boolean(homeId) && generatingConversationIds.has(homeId!))
                   || topics.some((c) => generatingConversationIds.has(c.id))
+                const homeWait =
+                  (homeId ? waitingConversations?.get(homeId) : undefined)
+                  ?? (!expandedTopics
+                    ? topics.map((t) => waitingConversations?.get(t.id)).find(Boolean)
+                    : undefined)
+                const homeRunMark = homeId ? conversationRunMarks?.get(homeId) : undefined
+                const homeScheduleNames = homeId ? scheduledTaskNamesByConversation?.get(homeId) : undefined
                 const isDragging = botDrag.draggingId === bot.id
+                const isRenaming = renamingBotId === bot.id
 
                 return (
                   <div
                     key={bot.id}
                     data-reorder-id={bot.id}
-                    onPointerDown={(e) => botDrag.startDrag(e, bot.id)}
+                    onPointerDown={(e) => {
+                      if (!isRenaming) botDrag.startDrag(e, bot.id)
+                    }}
                     className={`kv-bot-sidebar-group kv-sidebar-group${isDragging ? ' is-dragging' : ''}`}
                   >
                     <div
+                      onContextMenu={(e) => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setMenuState({
+                          botId: bot.id,
+                          anchor: { left: e.clientX, top: e.clientY },
+                        })
+                      }}
                       className={`kv-sidebar-group-row group flex min-w-0 items-center rounded-lg pr-0.5 transition-colors ${
                         isHomeActive
-                          ? 'bg-neutral-900/[0.065]'
+                          ? 'bg-[var(--bg-active)]'
                           : isTopicActive
-                            ? 'bg-neutral-900/[0.03]'
-                            : 'hover:bg-neutral-900/[0.04]'
+                            ? 'bg-[var(--bg-hover)]'
+                            : 'hover:bg-[var(--bg-hover)]'
                       }`}
                     >
                       {topics.length > 0 ? (
@@ -588,7 +655,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                           }}
                           aria-label={expandedTopics ? (zh ? '收起子话题' : 'Collapse topics') : (zh ? '展开子话题' : 'Expand topics')}
                           aria-expanded={expandedTopics}
-                          className="ml-1 flex h-5 w-4 shrink-0 items-center justify-center rounded text-neutral-400 hover:text-neutral-700 dark:text-neutral-500"
+                          className="ml-1 flex h-5 w-4 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text)]"
                         >
                           <ChevronRight
                             size={12}
@@ -597,88 +664,134 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                           />
                         </button>
                       ) : (
-                        <span className="w-1.5 shrink-0" />
+                        <span className="ml-1 h-5 w-4 shrink-0" aria-hidden="true" />
                       )}
 
-                      <button
-                        type="button"
-                        onClick={() => void openBotHome(bot)}
-                        title={bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name}
-                        className={`flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-1 pr-1 text-left text-[13px] ${
-                          isHomeActive
-                            ? 'font-semibold text-neutral-950 dark:text-neutral-100'
-                            : 'font-medium text-neutral-800 dark:text-neutral-200'
-                        }`}
-                      >
-                        <span className="relative shrink-0">
+                      {isRenaming ? (
+                        <div className="flex min-w-0 flex-1 items-center gap-2 py-1 pl-1 pr-1" data-no-drag>
                           <BotAvatar avatar={bot.avatar} color={bot.color} size={22} paused={bot.paused} />
-                          {isBotGenerating && (
-                            <span
-                              className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-white bg-emerald-500 animate-pulse dark:border-neutral-900"
-                              aria-label={zh ? '运行中' : 'Running'}
-                            />
-                          )}
-                        </span>
-                        <span className="min-w-0 flex-1 truncate">{bot.name}</span>
-
-                        {bot.paused ? (
-                          <span className="shrink-0 rounded bg-neutral-200/80 px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400">
-                            {zh ? '暂停' : 'Paused'}
+                          <input
+                            ref={renameInputRef}
+                            type="text"
+                            maxLength={64}
+                            value={renameDraft}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onBlur={() => void commitRenameBot(bot)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                void commitRenameBot(bot)
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault()
+                                setRenamingBotId(null)
+                              }
+                            }}
+                            className="min-w-0 flex-1 rounded border border-[var(--accent)] bg-[var(--theme-surface)] px-1.5 py-0.5 text-[12.5px] font-medium text-[var(--text)] outline-none"
+                          />
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void openBotHome(bot)}
+                          onDoubleClick={() => startRenameBot(bot)}
+                          title={bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name}
+                          className={`flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-1 pr-1 text-left text-[13px] ${
+                            isHomeActive ? 'font-semibold text-[var(--text)]' : 'font-medium text-[var(--text)]'
+                          }`}
+                        >
+                          <span className="relative shrink-0">
+                            <BotAvatar avatar={bot.avatar} color={bot.color} size={22} paused={bot.paused} />
+                            {homeWait ? (
+                              <span
+                                className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border border-[var(--theme-surface)] bg-amber-500 animate-pulse"
+                                title={zh ? '等待你的权限确认或回答' : 'Waiting for approval'}
+                              />
+                            ) : isBotGenerating ? (
+                              <span
+                                className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-[var(--theme-surface)] bg-emerald-500 animate-pulse"
+                                aria-label={zh ? '运行中' : 'Running'}
+                              />
+                            ) : null}
                           </span>
-                        ) : bot.needsYouCount > 0 ? (
-                          <span
+                          <span className="min-w-0 flex-1 truncate">{bot.name}</span>
+
+                          {homeScheduleNames && homeScheduleNames.length > 0 && !bot.paused && (
+                            <span
+                              title={homeScheduleNames.join(' · ')}
+                              className="shrink-0 text-[var(--text-muted)]"
+                            >
+                              <Clock size={11} strokeWidth={1.9} />
+                            </span>
+                          )}
+
+                          {bot.paused ? (
+                            <span className="shrink-0 rounded bg-[var(--bg-active)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
+                              {zh ? '暂停' : 'Paused'}
+                            </span>
+                          ) : bot.needsYouCount > 0 ? (
+                            <span
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void openBotDockSurface(bot, 'bot_items')
+                              }}
+                              title={zh ? '有事项等待你拍板' : 'Items need your input'}
+                              className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+                            >
+                              {bot.needsYouCount}
+                            </span>
+                          ) : bot.workingCount > 0 ? (
+                            <span
+                              title={zh ? `${bot.workingCount} 项推进中` : `${bot.workingCount} working`}
+                              className="shrink-0 rounded-full bg-sky-500/12 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-sky-700 dark:text-sky-300"
+                            >
+                              {bot.workingCount}
+                            </span>
+                          ) : homeRunMark === 'failed' ? (
+                            <span
+                              title={zh ? '主对话上一轮执行异常' : 'Last run failed'}
+                              className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
+                            />
+                          ) : homeRunMark === 'unread' || bot.unseenItemActivity ? (
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      )}
+
+                      {!isRenaming && (
+                        <>
+                          <IconButton
+                            size="xs"
+                            data-no-drag
                             onClick={(e) => {
                               e.stopPropagation()
-                              void openBotDockSurface(bot, 'bot_items')
+                              const rect = e.currentTarget.getBoundingClientRect()
+                              setMenuState({
+                                botId: bot.id,
+                                anchor: { left: Math.max(8, rect.right - 180), top: rect.bottom + 4 },
+                              })
                             }}
-                            title={zh ? '有事项等待你拍板' : 'Items need your input'}
-                            className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+                            className={`shrink-0 transition-opacity ${
+                              menuState?.botId === bot.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                            }`}
+                            label={zh ? 'Bot 菜单' : 'Bot actions'}
                           >
-                            {bot.needsYouCount}
-                          </span>
-                        ) : bot.workingCount > 0 ? (
-                          <span
-                            title={zh ? `${bot.workingCount} 项推进中` : `${bot.workingCount} working`}
-                            className="shrink-0 rounded-full bg-sky-500/12 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-sky-700 dark:text-sky-300"
+                            <MoreHorizontal size={14} />
+                          </IconButton>
+
+                          <IconButton
+                            size="xs"
+                            data-no-drag
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void createBotTopic(bot)
+                            }}
+                            className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
+                            label={zh ? '新建子话题' : 'New topic'}
                           >
-                            {bot.workingCount}
-                          </span>
-                        ) : bot.unseenItemActivity ? (
-                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500" aria-hidden="true" />
-                        ) : null}
-                      </button>
-
-                      <IconButton
-                        size="xs"
-                        data-no-drag
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          const rect = e.currentTarget.getBoundingClientRect()
-                          setMenuState({
-                            botId: bot.id,
-                            anchor: { left: Math.max(8, rect.right - 180), top: rect.bottom + 4 },
-                          })
-                        }}
-                        className={`shrink-0 transition-opacity ${
-                          menuState?.botId === bot.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-                        }`}
-                        label={zh ? 'Bot 菜单' : 'Bot actions'}
-                      >
-                        <MoreHorizontal size={14} />
-                      </IconButton>
-
-                      <IconButton
-                        size="xs"
-                        data-no-drag
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void createBotTopic(bot)
-                        }}
-                        className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
-                        label={zh ? '新建子话题' : 'New topic'}
-                      >
-                        <SquarePen size={13} strokeWidth={1.75} />
-                      </IconButton>
+                            <SquarePen size={13} strokeWidth={1.75} />
+                          </IconButton>
+                        </>
+                      )}
                     </div>
 
                     {expandedTopics && previewTopics.length > 0 && (
@@ -721,7 +834,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                 return next
                               })
                             }}
-                            className="ml-4 rounded-md px-1.5 py-0.5 text-left text-[12px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
+                            className="ml-4 rounded-md px-1.5 py-0.5 text-left text-[12px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
                           >
                             {showAllTopics ? (zh ? '收起' : 'Show less') : zh ? `展开全部 (${topics.length})` : `Show all (${topics.length})`}
                           </button>
@@ -748,6 +861,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
           anchor={menuState.anchor}
           lang={lang}
           onOpenHome={() => void openBotHome(menuBot)}
+          onRename={() => startRenameBot(menuBot)}
           onNewTopic={() => void createBotTopic(menuBot)}
           onOpenDockTab={(tab) => void openBotDockSurface(menuBot, tab)}
           onTogglePause={() => void toggleBotPaused(menuBot)}

@@ -1,65 +1,28 @@
 import { useEffect, useMemo, useState } from 'react'
-import { FolderOpen, Plug, Save, Trash2 } from 'lucide-react'
+import { Check, Copy, FolderOpen, Plug, Save, Trash2 } from 'lucide-react'
 import { api } from '../../api/tauri'
-import {
-  externalCliSettingsApi,
-  type DetectedExternalAgent,
-} from '../../api/externalCliSettings'
-import type {
-  BotRuntimeSelection,
-  TidyUpFrequency,
-} from '../../api/botContracts'
+import type { TidyUpFrequency } from '../../api/botContracts'
 import { Button } from '../../components/Button'
 import { Checkbox, Input, Select, Toggle } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
 import { confirmDialog } from '../../components/dialogQueue'
 import type { Lang } from '../../components/i18n'
+import { copyToClipboard } from '../../utils/clipboard'
 import { BotAvatarEditor } from './BotAvatar'
+import { BotRuntimeFields } from './BotRuntimeFields'
 import { botErrorMessage, findBotById, refreshBotsSnapshot, useBotsSnapshot } from './botsStore'
-
-function runtimeSelectionToChoice(runtime: BotRuntimeSelection | undefined): string {
-  if (!runtime || runtime.followDefault) return 'default'
-  if (runtime.agentRuntime.kind === 'external') {
-    const cliId =
-      runtime.agentRuntime.externalAgentId ?? runtime.agentRuntime.external_agent_id ?? ''
-    if (cliId) return `cli:${cliId}`
-  }
-  return 'builtin'
-}
-
-function choiceToRuntimeSelection(choice: string): BotRuntimeSelection {
-  if (choice === 'default') {
-    return {
-      followDefault: true,
-      agentRuntime: { kind: 'builtin' },
-    }
-  }
-  if (choice === 'builtin') {
-    return {
-      followDefault: false,
-      agentRuntime: { kind: 'builtin' },
-    }
-  }
-  const cliId = choice.replace(/^cli:/, '')
-  return {
-    followDefault: false,
-    agentRuntime: {
-      kind: 'external',
-      externalAgentId: cliId,
-      external_agent_id: cliId,
-    },
-  }
-}
 
 export function BotSettingsPanel({
   botId,
   active,
   lang,
+  onBotUpdated,
   onBotDeleted,
 }: {
   botId: string
   active: boolean
   lang: Lang
+  onBotUpdated?: (botId: string) => void
   onBotDeleted?: (botId: string) => void
 }) {
   const zh = lang === 'zh'
@@ -67,36 +30,21 @@ export function BotSettingsPanel({
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
 
   const [nameDraft, setNameDraft] = useState(bot?.name ?? '')
-  const [cliAgents, setCliAgents] = useState<DetectedExternalAgent[]>([])
   const [deleteHomeFiles, setDeleteHomeFiles] = useState(false)
   const [savingName, setSavingName] = useState(false)
+  const [copiedPath, setCopiedPath] = useState(false)
+
+  useEffect(() => {
+    if (active) void refreshBotsSnapshot()
+  }, [active, botId])
 
   useEffect(() => {
     if (bot) setNameDraft(bot.name)
   }, [bot])
 
-  useEffect(() => {
-    if (!active) return
-    void externalCliSettingsApi
-      .detectExternalAgents(false)
-      .then((list) => setCliAgents(list.filter((a) => a.available && !a.disabled)))
-      .catch(() => {})
-  }, [active])
-
-  const runtimeOptions = useMemo(() => {
-    const base = [
-      { value: 'default', label: zh ? '跟随聊天默认' : 'Follow chat default' },
-      { value: 'builtin', label: zh ? 'Kivio Agent（内置运行时）' : 'Kivio Agent (Built-in)' },
-    ]
-    for (const cli of cliAgents) {
-      base.push({ value: `cli:${cli.id}`, label: cli.name })
-    }
-    return base
-  }, [cliAgents, zh])
-
   if (!bot) {
     return (
-      <div className="p-4 text-[12.5px] text-neutral-500">
+      <div className="p-4 text-[12.5px] text-[var(--text-muted)]">
         {zh ? '正在读取 Bot 配置…' : 'Loading bot settings…'}
       </div>
     )
@@ -106,6 +54,7 @@ export function BotSettingsPanel({
     try {
       await api.botsUpdate(bot.id, patch)
       await refreshBotsSnapshot()
+      onBotUpdated?.(bot.id)
     } catch (err) {
       notifyError(botErrorMessage(err))
     }
@@ -118,11 +67,19 @@ export function BotSettingsPanel({
     try {
       await api.botsUpdate(bot.id, { name: trimmed })
       await refreshBotsSnapshot()
+      onBotUpdated?.(bot.id)
     } catch (err) {
       notifyError(botErrorMessage(err))
     } finally {
       setSavingName(false)
     }
+  }
+
+  const handleCopyPath = async () => {
+    const ok = await copyToClipboard(bot.homePath)
+    if (!ok) return
+    setCopiedPath(true)
+    window.setTimeout(() => setCopiedPath(false), 1800)
   }
 
   const handleDelete = async () => {
@@ -150,8 +107,8 @@ export function BotSettingsPanel({
   return (
     <div className="custom-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto p-3.5 text-[12.5px]">
       {/* 形象与名称 */}
-      <section className="space-y-3 rounded-xl border border-neutral-200/85 bg-white p-3 dark:border-neutral-800 dark:bg-neutral-900/70">
-        <p className="text-[12px] font-semibold text-neutral-800 dark:text-neutral-100">
+      <section className="space-y-3 rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3">
+        <p className="text-[12px] font-semibold text-[var(--text)]">
           {zh ? '身份与形象' : 'Identity'}
         </p>
         <div className="flex items-center gap-3">
@@ -180,36 +137,34 @@ export function BotSettingsPanel({
         </div>
       </section>
 
-      {/* 底层智能体 */}
-      <section className="space-y-2 rounded-xl border border-neutral-200/85 bg-white p-3 dark:border-neutral-800 dark:bg-neutral-900/70">
-        <p className="text-[12px] font-semibold text-neutral-800 dark:text-neutral-100">
-          {zh ? '底层大脑（智能体运行时）' : 'Agent Brain'}
+      {/* 底层智能体与常驻模型 */}
+      <section className="space-y-2 rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3">
+        <p className="text-[12px] font-semibold text-[var(--text)]">
+          {zh ? '底层大脑（智能体与模型）' : 'Agent Brain & Model'}
         </p>
-        <Select
-          ariaLabel={zh ? '选择智能体运行时' : 'Select agent runtime'}
-          value={runtimeSelectionToChoice(bot.runtime)}
-          onChange={(choice) => void savePatch({ runtime: choiceToRuntimeSelection(choice) })}
-          options={runtimeOptions}
+        <BotRuntimeFields
+          value={bot.runtime}
+          onChange={(nextRuntime) => void savePatch({ runtime: nextRuntime })}
         />
-        <p className="text-[11px] leading-relaxed text-neutral-500">
+        <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
           {zh
-            ? '切换智能体时，家目录里的 SOUL.md、MEMORY.md、专属 Skills 与事项看板全部原样保留。'
-            : 'Switching brains preserves SOUL.md, MEMORY.md, private skills, and Items.'}
+            ? '切换智能体或模型会同步到该 Bot 的主对话与全部活跃子话题；家目录里的 SOUL.md、MEMORY.md、专属 Skills 与事项看板原样保留。'
+            : 'Switching brains syncs Home & Topic chats while preserving SOUL.md, MEMORY.md, private skills, and Items.'}
         </p>
       </section>
 
       {/* 记忆与自治 */}
-      <section className="space-y-3 rounded-xl border border-neutral-200/85 bg-white p-3 dark:border-neutral-800 dark:bg-neutral-900/70">
-        <p className="text-[12px] font-semibold text-neutral-800 dark:text-neutral-100">
+      <section className="space-y-3 rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3">
+        <p className="text-[12px] font-semibold text-[var(--text)]">
           {zh ? '记忆边界与夜间整理' : 'Memory & Autonomy'}
         </p>
 
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <div className="font-medium text-neutral-800 dark:text-neutral-200">
+            <div className="font-medium text-[var(--text)]">
               {zh ? '继承全局个人偏好（L1 只读）' : 'Inherit Global Preferences (Read-only)'}
             </div>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-neutral-500">
+            <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
               {zh
                 ? '开启后可读取你的全局称呼与界面偏好，但绝不反向修改全局记忆。'
                 : 'Reads your global L1 preferences without ever mutating global memory.'}
@@ -222,13 +177,13 @@ export function BotSettingsPanel({
           />
         </div>
 
-        <div className="border-t border-neutral-100 pt-2.5 dark:border-neutral-800">
+        <div className="border-t border-[var(--theme-surface-border)] pt-2.5">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <div className="font-medium text-neutral-800 dark:text-neutral-200">
+              <div className="font-medium text-[var(--text)]">
                 {zh ? '夜间无工具记忆整理（Tidy-Up）' : 'Nightly Memory Tidy-Up'}
               </div>
-              <p className="mt-0.5 text-[11px] leading-relaxed text-neutral-500">
+              <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
                 {zh
                   ? '凌晨空闲时自动合并重复项、归档过期笔记并下沉专题；长期规则硬锁保护。'
                   : 'Merges duplicates and archives stale dated notes overnight with standing-rule locks.'}
@@ -263,13 +218,13 @@ export function BotSettingsPanel({
       </section>
 
       {/* 运行控制与家目录 */}
-      <section className="space-y-3 rounded-xl border border-neutral-200/85 bg-white p-3 dark:border-neutral-800 dark:bg-neutral-900/70">
+      <section className="space-y-3 rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <div className="font-medium text-neutral-800 dark:text-neutral-200">
+            <div className="font-medium text-[var(--text)]">
               {zh ? '暂停此数字员工' : 'Pause Bot'}
             </div>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-neutral-500">
+            <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
               {zh
                 ? '暂停期间不响应定时任务、跨 Bot 唤醒与后台记忆整理。'
                 : 'Suspends scheduled runs, peer Bot wakeups, and background Tidy-Up.'}
@@ -282,14 +237,18 @@ export function BotSettingsPanel({
           />
         </div>
 
-        <div className="border-t border-neutral-100 pt-2.5 dark:border-neutral-800">
-          <span className="block text-[11px] font-medium text-neutral-500">
+        <div className="border-t border-[var(--theme-surface-border)] pt-2.5">
+          <span className="block text-[11px] font-medium text-[var(--text-muted)]">
             {zh ? '独立家目录' : 'Isolated Home Directory'}
           </span>
-          <p className="mt-1 break-all rounded-lg bg-neutral-50 px-2.5 py-1.5 font-mono text-[11px] text-neutral-600 dark:bg-neutral-800/60 dark:text-neutral-300">
+          <code className="mt-1 block select-text break-all rounded-lg bg-[var(--theme-surface-soft)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text)]">
             {bot.homePath}
-          </p>
-          <div className="mt-2 flex justify-end">
+          </code>
+          <div className="mt-2 flex flex-wrap justify-end gap-1.5">
+            <Button size="sm" variant="ghost" onClick={() => void handleCopyPath()}>
+              {copiedPath ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
+              <span>{copiedPath ? (zh ? '已复制' : 'Copied') : zh ? '复制路径' : 'Copy Path'}</span>
+            </Button>
             <Button
               size="sm"
               onClick={() => void api.openLocalFile(bot.homePath).catch((err) => notifyError(botErrorMessage(err)))}
@@ -302,17 +261,17 @@ export function BotSettingsPanel({
       </section>
 
       {/* 单连接器预留槽位卡片 */}
-      <section className="space-y-1.5 rounded-xl border border-dashed border-neutral-200 bg-neutral-50/70 p-3 dark:border-neutral-800 dark:bg-neutral-900/40">
+      <section className="space-y-1.5 rounded-xl border border-dashed border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)] p-3">
         <div className="flex items-center justify-between gap-2">
-          <span className="flex items-center gap-1.5 text-[12px] font-semibold text-neutral-800 dark:text-neutral-200">
+          <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text)]">
             <Plug size={13} className="text-blue-500" />
             <span>{zh ? '外部渠道连接器（单槽位）' : 'External IM Connector (Single Slot)'}</span>
           </span>
-          <span className="rounded-full bg-neutral-200/75 px-2 py-0.5 text-[10.5px] font-medium text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400">
+          <span className="rounded-full bg-[var(--bg-active)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
             {zh ? '即将推出' : 'Coming soon'}
           </span>
         </div>
-        <p className="text-[11px] leading-relaxed text-neutral-500">
+        <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
           {zh
             ? '每个数字员工预留 1 个独立外部 IM 接入位（飞书长连接 / 微信 / Telegram 等），入站安全围栏与静默 NO_REPLY 协议已就绪。'
             : 'Each Bot reserves 1 dedicated IM connector slot with inbound untrusted-message fencing.'}

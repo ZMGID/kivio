@@ -80,6 +80,9 @@ export interface BotSummary {
   updatedAt: number
   homePath: string
   soulSummary?: string | null
+  soulSignature?: string
+  memorySignature?: string
+  itemsLastEventId?: number
   needsYouCount: number
   workingCount: number
   waitingCount: number

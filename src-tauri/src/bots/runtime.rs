@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -8,17 +8,54 @@ use super::memory::format_memory_prompt_block;
 use super::store::{hex_prefix, BotStore};
 use super::types::{is_bot_kickoff_message, Bot};
 
+const MAX_CONTEXT_CACHE_SESSIONS: usize = 500;
+
+#[derive(Default, Clone)]
+pub struct PendingContextCommit {
+    next_live_hash: Option<Option<String>>,
+    next_seen_nudges: Option<Option<HashMap<i64, i64>>>,
+}
+
 #[derive(Default)]
 pub struct BotTurnContextCache {
-    /// Per-conversation SHA-256 of the last injected Live Work snapshot so unchanged snapshots
+    /// Per-conversation SHA-256 of the last delivered Live Work snapshot so unchanged snapshots
     /// emit 0 tokens and preserve prompt prefix cache.
     last_live_work_hash: Mutex<HashMap<String, String>>,
     /// Per-conversation `(item_number -> last_event_id)` of already-nudged idle `working` items.
     nudged_idle_items: Mutex<HashMap<String, HashMap<i64, i64>>>,
+    /// Staged context state computed during prompt preparation; committed ONLY when the turn finishes
+    /// cleanly (`completed_ok == true`) so cancelled/failed turns never swallow diffs or nudges.
+    pending_commits: Mutex<HashMap<String, PendingContextCommit>>,
 }
 
 impl BotTurnContextCache {
     pub fn diff_live_work(&self, conversation_id: &str, snapshot: &str) -> Option<String> {
+        let (prompt, next_hash) = self.prepare_live_work_diff(conversation_id, snapshot);
+        if let Some(update) = next_hash {
+            let mut map = self.last_live_work_hash.lock();
+            match update {
+                Some(h) => {
+                    if map.len() >= MAX_CONTEXT_CACHE_SESSIONS && !map.contains_key(conversation_id)
+                    {
+                        if let Some(any_key) = map.keys().next().cloned() {
+                            map.remove(&any_key);
+                        }
+                    }
+                    map.insert(conversation_id.to_string(), h);
+                }
+                None => {
+                    map.remove(conversation_id);
+                }
+            }
+        }
+        prompt
+    }
+
+    pub fn prepare_live_work_diff(
+        &self,
+        conversation_id: &str,
+        snapshot: &str,
+    ) -> (Option<String>, Option<Option<String>>) {
         let trimmed = snapshot.trim();
         let hash = if trimmed.is_empty() {
             String::new()
@@ -26,19 +63,23 @@ impl BotTurnContextCache {
             let digest = Sha256::digest(trimmed.as_bytes());
             hex_prefix(&digest, 12)
         };
-        let mut map = self.last_live_work_hash.lock();
+        let map = self.last_live_work_hash.lock();
         if map.get(conversation_id).map(String::as_str) == Some(hash.as_str()) {
-            return None;
+            return (None, None);
         }
         if hash.is_empty() {
-            // Only emit an explicit "all clear" note if previously non-empty on this session.
             let had_prev = map
-                .remove(conversation_id)
+                .get(conversation_id)
                 .is_some_and(|prev| !prev.is_empty());
-            return had_prev.then(|| "[当前活跃事项看板已全部结项清空。]".to_string());
+            if had_prev {
+                return (
+                    Some("[当前活跃事项看板已全部结项清空。]".to_string()),
+                    Some(None),
+                );
+            }
+            return (None, None);
         }
-        map.insert(conversation_id.to_string(), hash);
-        Some(trimmed.to_string())
+        (Some(trimmed.to_string()), Some(Some(hash)))
     }
 
     pub fn take_unseen_idle_nudges(
@@ -46,29 +87,126 @@ impl BotTurnContextCache {
         conversation_id: &str,
         idle_working: &[(i64, i64)],
     ) -> Option<String> {
-        if idle_working.is_empty() {
-            self.nudged_idle_items.lock().remove(conversation_id);
-            return None;
+        let (prompt, next_seen) = self.prepare_idle_nudges(conversation_id, idle_working);
+        if let Some(update) = next_seen {
+            let mut guard = self.nudged_idle_items.lock();
+            match update {
+                Some(seen) => {
+                    guard.insert(conversation_id.to_string(), seen);
+                }
+                None => {
+                    guard.remove(conversation_id);
+                }
+            }
         }
-        let mut guard = self.nudged_idle_items.lock();
-        let seen = guard.entry(conversation_id.to_string()).or_default();
+        prompt
+    }
+
+    pub fn prepare_idle_nudges(
+        &self,
+        conversation_id: &str,
+        idle_working: &[(i64, i64)],
+    ) -> (Option<String>, Option<Option<HashMap<i64, i64>>>) {
+        if idle_working.is_empty() {
+            let has_prev = self.nudged_idle_items.lock().contains_key(conversation_id);
+            return (None, has_prev.then_some(None));
+        }
+        let guard = self.nudged_idle_items.lock();
+        let seen = guard.get(conversation_id);
         let fresh: Vec<i64> = idle_working
             .iter()
-            .filter(|(num, ev_id)| seen.get(num) != Some(ev_id))
+            .filter(|(num, ev_id)| seen.and_then(|m| m.get(num)) != Some(ev_id))
             .map(|(num, _)| *num)
             .collect();
         if fresh.is_empty() {
-            return None;
+            return (None, None);
         }
-        *seen = idle_working.iter().copied().collect();
+        let next_map: HashMap<i64, i64> = idle_working.iter().copied().collect();
         let label = fresh
             .iter()
             .map(|n| format!("#{n}"))
             .collect::<Vec<_>>()
             .join("、");
-        Some(format!(
-            "[Kivio Bot 提醒：事项 {label} 当前处于「进行中（working）」，但没有任何运行中的后台子代理或定时等待：请继续完成交付、改设为 waiting 说明唤醒条件、或改设为 needs_you 请主人拍板。]"
-        ))
+        (
+            Some(format!(
+                "[Kivio Bot 提醒：事项 {label} 当前处于「进行中（working）」，但没有任何运行中的后台子代理或定时等待：请继续完成交付、改设为 waiting 说明唤醒条件、或改设为 needs_you 请主人拍板。]"
+            )),
+            Some(Some(next_map)),
+        )
+    }
+
+    pub fn stage_turn_commit(
+        &self,
+        conversation_id: &str,
+        next_live_hash: Option<Option<String>>,
+        next_seen_nudges: Option<Option<HashMap<i64, i64>>>,
+    ) {
+        if next_live_hash.is_none() && next_seen_nudges.is_none() {
+            return;
+        }
+        self.pending_commits.lock().insert(
+            conversation_id.to_string(),
+            PendingContextCommit {
+                next_live_hash,
+                next_seen_nudges,
+            },
+        );
+    }
+
+    pub fn finalize_turn_commit(&self, conversation_id: &str, completed_ok: bool) {
+        let Some(pending) = self.pending_commits.lock().remove(conversation_id) else {
+            return;
+        };
+        if !completed_ok {
+            return;
+        }
+        if let Some(live_update) = pending.next_live_hash {
+            let mut map = self.last_live_work_hash.lock();
+            match live_update {
+                Some(hash) => {
+                    if map.len() >= MAX_CONTEXT_CACHE_SESSIONS && !map.contains_key(conversation_id)
+                    {
+                        if let Some(any_key) = map.keys().next().cloned() {
+                            map.remove(&any_key);
+                        }
+                    }
+                    map.insert(conversation_id.to_string(), hash);
+                }
+                None => {
+                    map.remove(conversation_id);
+                }
+            }
+        }
+        if let Some(nudge_update) = pending.next_seen_nudges {
+            let mut guard = self.nudged_idle_items.lock();
+            match nudge_update {
+                Some(seen_map) => {
+                    if guard.len() >= MAX_CONTEXT_CACHE_SESSIONS
+                        && !guard.contains_key(conversation_id)
+                    {
+                        if let Some(any_key) = guard.keys().next().cloned() {
+                            guard.remove(&any_key);
+                        }
+                    }
+                    guard.insert(conversation_id.to_string(), seen_map);
+                }
+                None => {
+                    guard.remove(conversation_id);
+                }
+            }
+        }
+    }
+
+    pub fn evict_conversations(&self, ids: &HashSet<String>) {
+        self.last_live_work_hash
+            .lock()
+            .retain(|cid, _| !ids.contains(cid));
+        self.nudged_idle_items
+            .lock()
+            .retain(|cid, _| !ids.contains(cid));
+        self.pending_commits
+            .lock()
+            .retain(|cid, _| !ids.contains(cid));
     }
 }
 
@@ -140,6 +278,34 @@ pub fn build_bot_standing_instructions(
     sections.join("\n\n")
 }
 
+fn contains_mention_token(lower_input: &str, token_without_at: &str) -> bool {
+    if token_without_at.is_empty() {
+        return false;
+    }
+    let needle = format!("@{token_without_at}");
+    for (byte_idx, _) in lower_input.match_indices(&needle) {
+        // Preceding char must NOT be an email/identifier char (`user@dev.com` != `@dev`).
+        let prev_ok = lower_input[..byte_idx]
+            .chars()
+            .next_back()
+            .map(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '-'))
+            .unwrap_or(true);
+        if !prev_ok {
+            continue;
+        }
+        let after_idx = byte_idx + needle.len();
+        let next_ok = lower_input[after_idx..]
+            .chars()
+            .next()
+            .map(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+            .unwrap_or(true);
+        if next_ok {
+            return true;
+        }
+    }
+    false
+}
+
 /// Resolves `@Bot名称` or `@slug` mentions in the current user input so the Bot immediately knows
 /// peer IDs, summaries, and pause states without extra tool calls.
 pub fn build_mentioned_bots_context(
@@ -157,9 +323,11 @@ pub fn build_mentioned_bots_context(
         if peer.id == current_bot_id {
             continue;
         }
-        let name_tag = format!("@{}", peer.name.to_lowercase());
-        let slug_tag = format!("@{}", peer.slug.to_lowercase());
-        if lower_input.contains(&name_tag) || lower_input.contains(&slug_tag) {
+        let name_lower = peer.name.to_lowercase();
+        let slug_lower = peer.slug.to_lowercase();
+        if contains_mention_token(&lower_input, &name_lower)
+            || contains_mention_token(&lower_input, &slug_lower)
+        {
             let summary = store
                 .read_soul_summary_cached(peer)
                 .unwrap_or_else(|| "暂无职责摘要".to_string());
@@ -206,6 +374,10 @@ pub fn on_bot_turn_finished(
         return;
     };
 
+    // 0. Commit staged Live Work diff & idle-item nudge watermarks ONLY when the turn succeeded.
+    bots.context_cache
+        .finalize_turn_commit(conversation_id, completed_ok);
+
     // 1. Always enforce MEMORY.md turn-end diff & secret guard (even if turn errored mid-way after writing).
     if let Err(err) = bots
         .memory_turns
@@ -233,4 +405,54 @@ pub fn on_bot_turn_finished(
     }
 
     super::emit_changed(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bots::types::BotCreateInput;
+
+    #[test]
+    fn staged_context_cache_discards_on_cancelled_turn_and_commits_on_success() {
+        let cache = BotTurnContextCache::default();
+        let (diff1, next1) = cache.prepare_live_work_diff("conv_1", "- #1 [working] 整理报告");
+        assert!(diff1.is_some());
+        cache.stage_turn_commit("conv_1", next1, None);
+
+        // Cancelled turn must NOT swallow the diff!
+        cache.finalize_turn_commit("conv_1", false);
+        let (diff2, next2) = cache.prepare_live_work_diff("conv_1", "- #1 [working] 整理报告");
+        assert!(diff2.is_some());
+        cache.stage_turn_commit("conv_1", next2, None);
+
+        // Completed turn commits the hash; unchanged next turn emits None (0 tokens).
+        cache.finalize_turn_commit("conv_1", true);
+        let (diff3, _) = cache.prepare_live_work_diff("conv_1", "- #1 [working] 整理报告");
+        assert!(diff3.is_none());
+    }
+
+    #[test]
+    fn mention_parser_ignores_emails_and_matches_exact_bot_mentions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot_a, _) = store
+            .create_bot(BotCreateInput {
+                name: "主控".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let (_bot_dev, _) = store
+            .create_bot(BotCreateInput {
+                name: "Dev".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert!(
+            build_mentioned_bots_context(&store, &bot_a.id, "发邮件给 user@dev.com 确认").is_none()
+        );
+        let hit = build_mentioned_bots_context(&store, &bot_a.id, "请 @Dev 帮忙看下接口")
+            .expect("should match @Dev");
+        assert!(hit.contains("Dev"));
+    }
 }

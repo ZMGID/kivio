@@ -61,7 +61,7 @@
 }
 
 .kv-bot-name-bare-input:focus-visible {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand, #2563eb) 35%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #2563eb) 35%, transparent);
 }
 
 .kv-modal.kv-bot-templates-modal {

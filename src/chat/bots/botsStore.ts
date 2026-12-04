@@ -25,13 +25,30 @@ export const BOT_COLORS = [
   '#cbd5e1',
 ] as const
 
+export const BOT_EMOJIS = [
+  '🤖',
+  '🧠',
+  '⚡',
+  '📊',
+  '🔍',
+  '🛠️',
+  '📋',
+  '✨',
+  '🦉',
+  '🦊',
+  '🐬',
+  '🚀',
+] as const
+
 export function botErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
 let currentSnapshot: BotsSnapshot = { bots: [] }
 let initialized = false
+let snapshotEpoch = 0
 let loadingPromise: Promise<BotsSnapshot> | null = null
+let refreshQueued = false
 const listeners = new Set<() => void>()
 
 function emit() {
@@ -41,6 +58,7 @@ function emit() {
 }
 
 export function setBotsSnapshotLocal(next: BotsSnapshot) {
+  snapshotEpoch += 1
   currentSnapshot = next && Array.isArray(next.bots) ? next : { bots: [] }
   emit()
 }
@@ -50,19 +68,31 @@ export async function refreshBotsSnapshot(): Promise<BotsSnapshot> {
     return currentSnapshot
   }
   if (loadingPromise) {
+    refreshQueued = true
     return loadingPromise
   }
-  loadingPromise = Promise.resolve(api.botsGetSnapshot())
-    .then((snapshot) => {
-      if (snapshot && Array.isArray(snapshot.bots)) {
-        currentSnapshot = snapshot
-        emit()
-      }
-      return currentSnapshot
-    })
-    .finally(() => {
-      loadingPromise = null
-    })
+  const runFetch = (): Promise<BotsSnapshot> => {
+    refreshQueued = false
+    const startEpoch = snapshotEpoch
+    const req = Promise.resolve(api.botsGetSnapshot())
+      .then((snapshot) => {
+        if (snapshot && Array.isArray(snapshot.bots) && snapshotEpoch === startEpoch) {
+          snapshotEpoch += 1
+          currentSnapshot = snapshot
+          emit()
+        }
+        return currentSnapshot
+      })
+      .finally(() => {
+        if (refreshQueued) {
+          loadingPromise = runFetch()
+        } else {
+          loadingPromise = null
+        }
+      })
+    return req
+  }
+  loadingPromise = runFetch()
   return loadingPromise
 }
 
@@ -74,6 +104,7 @@ function ensureInitialized() {
     void Promise.resolve(
       api.onBotsChanged((snapshot) => {
         if (snapshot && Array.isArray(snapshot.bots)) {
+          snapshotEpoch += 1
           currentSnapshot = snapshot
           emit()
         }
@@ -91,6 +122,10 @@ function subscribe(listener: () => void) {
 }
 
 function getSnapshot(): BotsSnapshot {
+  return currentSnapshot
+}
+
+export function getBotsSnapshotSync(): BotsSnapshot {
   return currentSnapshot
 }
 

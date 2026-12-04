@@ -785,6 +785,7 @@ export const ConversationList = memo(function ConversationList({
           conversationFolder={menuConversation.folder}
           conversationProjectId={menuConversation.project_id ?? menuConversation.projectId ?? null}
           conversationSetId={menuConversation.set_id ?? menuConversation.setId ?? null}
+          isBotConversation={Boolean(menuConversation.bot_id ?? menuConversation.botId)}
           projects={projects}
           sets={sets}
           lang={lang}

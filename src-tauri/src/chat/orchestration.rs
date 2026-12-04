@@ -2653,11 +2653,9 @@ async fn launch(
                     thinking_level,
                     cwd,
                     worktree,
-                    bot_id: if changed_workspace {
-                        None
-                    } else {
-                        parent.bot_id.clone()
-                    },
+                    // Delegated worker threads never impersonate the parent Bot (`bot_id` stays None);
+                    // when `!changed_workspace`, `cwd` already points to the Bot's home folder.
+                    bot_id: None,
                 }),
             )
             .await?

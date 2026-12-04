@@ -517,11 +517,12 @@ impl Backend for AppBackend {
                         .then(webhook::definition),
                 )
                 .chain(
-                    writable
+                    readable
                         .then(|| {
                             crate::bots::tools::mcp_definitions_for_conversation(
                                 app,
                                 conversation_id,
+                                writable,
                             )
                         })
                         .into_iter()
@@ -596,11 +597,13 @@ impl Backend for AppBackend {
                         .into());
                 }
                 if crate::bots::tools::is_bot_tool_name(name) {
+                    let require_writable =
+                        !crate::bots::tools::is_read_only_bot_tool_call(name, arguments);
                     crate::chat::orchestration::workspace_source(
                         app,
                         conversation_id,
                         grant,
-                        true,
+                        require_writable,
                     )?;
                     return crate::bots::tools::execute_bot_tool(
                         app,

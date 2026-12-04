@@ -1666,6 +1666,25 @@ async fn delete_conversation_with_delegations(
     state: &AppState,
     conversation_id: &str,
 ) -> Result<(Vec<String>, std::collections::HashSet<String>), String> {
+    if let Ok(target_conv) = crate::chat::storage::load_conversation(app, conversation_id) {
+        if let Some(bot_id) = target_conv
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(bots) = crate::bots::try_service(app) {
+                if let Ok(bot) = bots.store.get_bot(bot_id) {
+                    if bot.home_conversation_id.as_deref() == Some(conversation_id) {
+                        return Err(format!(
+                            "「{}」的主对话随该数字员工常驻保留；如需彻底移除请在 Bot 设置中删除该数字员工",
+                            bot.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
     let root = vec![conversation_id.to_owned()];
     let mut retired = std::collections::HashSet::new();
     let initial = delegated_descendants_for(app, &root);
@@ -2467,6 +2486,15 @@ pub(crate) async fn chat_reply_with_model(
     );
     let _arm_guard = arm.register(&app, &conversation_id, conversation.revision);
     let run_entry = agent_run_entry_label(crate::chat::agent::AgentRunEntry::Send);
+    let bot_guard = arm_conversation
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| (id.to_string(), conversation_id.clone()));
+    if let Some((ref bot_id, ref conv_id)) = bot_guard {
+        crate::bots::runtime::on_bot_turn_started(&app, bot_id, conv_id);
+    }
     let outcome = complete_assistant_reply_inner(
         &app,
         &state,
@@ -2481,6 +2509,10 @@ pub(crate) async fn chat_reply_with_model(
         None,
     )
     .await;
+    if let Some((bot_id, conv_id)) = bot_guard {
+        let ok = outcome.as_ref().is_ok_and(|r| r.error.is_none());
+        crate::bots::runtime::on_bot_turn_finished(&app, &bot_id, &conv_id, None, None, None, ok);
+    }
 
     let outcome = arm.normalize_outcome(outcome, run_entry, user_skill_id.as_deref());
     let history = outcome.history;

@@ -84,6 +84,7 @@ type RightDockProps = {
   lang: Lang
   /** 当前对话归属的 Bot id（非 Bot 对话为 null/undefined）。 */
   botId?: string | null
+  onBotUpdated?: (botId: string) => void
   onBotDeleted?: (botId: string) => void
   /** 当前对话 id（任务页按对话隔离）。null = 还没有对话。 */
   conversationId: string | null
@@ -153,7 +154,7 @@ function BotNeedsYouBadge({ botId }: { botId: string }) {
   const count = findBotById(bots, botId)?.needsYouCount ?? 0
   if (count <= 0) return null
   return (
-    <span className="rounded-full bg-amber-500/15 px-1.5 py-0.2 text-[10.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
+    <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
       {count}
     </span>
   )
@@ -169,6 +170,7 @@ export const RightDock = memo(function RightDock({
   workdir,
   lang,
   botId,
+  onBotUpdated,
   onBotDeleted,
   conversationId,
   conversationMessages,
@@ -322,12 +324,15 @@ export const RightDock = memo(function RightDock({
   }
   useEffect(() => {
     if (!openTabRequest) return
-    if (open && activeTab === openTabRequest.tab) {
-      setOpenTabs((prev) => (prev.includes(activeTab) ? prev : [...prev, activeTab]))
-      setLauncher(false)
+    if (!open) return
+    if (openTabRequest.tab.startsWith('bot_') && !botId) return
+    if (activeTab !== openTabRequest.tab) {
+      onToggleTab(openTabRequest.tab)
     }
+    setOpenTabs((prev) => (prev.includes(openTabRequest.tab) ? prev : [...prev, openTabRequest.tab]))
+    setLauncher(false)
     onOpenTabRequestHandled(openTabRequest)
-  }, [activeTab, open, openTabRequest, onOpenTabRequestHandled])
+  }, [activeTab, botId, open, openTabRequest, onOpenTabRequestHandled, onToggleTab])
   useEffect(() => {
     if (!open || !showLauncher) return
     const onKey = (e: KeyboardEvent) => {
@@ -445,6 +450,7 @@ export const RightDock = memo(function RightDock({
               botId={botId}
               active={open && shown === 'bot_settings'}
               lang={lang}
+              onBotUpdated={onBotUpdated}
               onBotDeleted={onBotDeleted}
             />
           </div>
