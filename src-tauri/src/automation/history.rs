@@ -156,7 +156,7 @@ fn for_display(
     automation_id: &str,
     runs: &AutomationRunState,
 ) -> AutomationRun {
-    if run.status != "running" || runs.is_active(automation_id, &run.id) {
+    if run.status != "running" || runs.has_unfinished_run(automation_id, &run.id) {
         return run;
     }
 
@@ -246,6 +246,18 @@ mod tests {
         assert_eq!(displayed[1].status, "incomplete");
         assert_eq!(displayed[1].finished_at, None);
         assert_eq!(displayed[1].error, None);
+
+        active.status = "success".into();
+        active.finished_at = Some("0003".into());
+        runs.update_history_fallback(&active, Some("disk full"));
+        let displayed = list_for_display(dir.path(), &active.automation_id, &runs).unwrap();
+        assert_eq!(displayed[0].status, "incomplete");
+        assert_eq!(displayed[0].finished_at, None);
+        assert!(runs.is_active(&active.automation_id, &active.id));
+        assert_eq!(
+            read_run_file(&dir.path().join("new.json")).unwrap().status,
+            "running"
+        );
 
         let path = dir.path().join("old.json");
         let stored = read_run_file(&path).unwrap();

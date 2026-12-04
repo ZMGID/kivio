@@ -122,6 +122,16 @@ impl AutomationRunState {
             .is_some_and(|run| run.id == run_id)
     }
 
+    pub(super) fn has_unfinished_run(&self, automation_id: &str, run_id: &str) -> bool {
+        self.active().get(automation_id).is_some_and(|active| {
+            active.id == run_id
+                && active
+                    .history_fallback
+                    .as_ref()
+                    .is_none_or(|fallback| fallback.record.status == "running")
+        })
+    }
+
     pub(crate) fn active_automation_ids(&self) -> Vec<String> {
         self.active().keys().cloned().collect()
     }
