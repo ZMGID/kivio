@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { publishRequest } from './probe-request.mjs'
+import { withProbeRequest } from './probe-request.mjs'
 
 const options = {}
 for (let index = 2; index < process.argv.length; index++) {
@@ -52,9 +52,10 @@ if (options.help) {
 if (options['self-test']) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'kivio-send-self-test-'))
   try {
-    publishRequest(directory, { id: 'first', prompt: 'hello' })
-    assert.throws(() => publishRequest(directory, { id: 'second', prompt: 'other' }), { code: 'EEXIST' })
-    assert.equal(readJson(path.join(directory, 'request.json')).id, 'first')
+    await withProbeRequest(directory, { id: 'first', prompt: 'hello' }, 15_000, async () => {
+      await assert.rejects(withProbeRequest(directory, { id: 'second', prompt: 'other' }, 15_000, async () => {}), { code: 'EEXIST' })
+      assert.equal(readJson(path.join(directory, 'request.json')).id, 'first')
+    })
     const result = { conversationId: 'conversation', streamOutcome: 'completed', answer: 'ok' }
     const conversation = { id: 'conversation', messages: [
       { role: 'user', content: 'hello' },
@@ -109,8 +110,9 @@ async function turn(name, prompt, expectedOutcome, cancelAfterMs) {
     ...(cancelAfterMs === undefined ? {} : { cancelAfterMs }),
   }
   for (const key of ['provider', 'model']) if (options[key]) request[key] = options[key]
-  publishRequest(probeDir, request)
-  await until(() => !fs.existsSync(path.join(probeDir, 'request.json')), 15_000, `request ${id} consumption`)
+  const claimTimeoutMs = 15_000
+  await withProbeRequest(probeDir, request, claimTimeoutMs, (claimed) =>
+    until(claimed, claimTimeoutMs, `request ${id} consumption`))
   const result = await until(() => readJson(path.join(probeDir, `result-${id}.json`)), timeoutSeconds * 1000 + 15_000, `IPC result ${id}`)
   assert.equal(result.id, id)
   assert(!result.error, `Probe failed for ${name}; inspect result-${id}.json`)

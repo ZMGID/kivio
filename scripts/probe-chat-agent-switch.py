@@ -12,6 +12,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from probe_request import probe_request
+
 IDENTIFIER = "com.zmair.kivio.test"
 FIXTURES = Path(__file__).resolve().parents[1] / "tests/fixtures/external-cli"
 PROVIDER = "runtime-switch-fixture"
@@ -100,8 +102,10 @@ def run(binary, home, base, trace):
         app = subprocess.Popen([binary], cwd=workspace, env=env,
             stdin=subprocess.DEVNULL, stdout=log, stderr=log)
 
+    wait_seconds = 45
+
     def wait(read, description):
-        deadline = time.monotonic() + 45
+        deadline = time.monotonic() + wait_seconds
         while app.poll() is None and time.monotonic() < deadline:
             try:
                 value = read()
@@ -128,10 +132,8 @@ def run(binary, home, base, trace):
         if switch:
             request["switchAgentRuntime"] = expected
             handoff_anchors.append(messages[-1][0])
-        temporary = probe / f"{label}.tmp"
-        temporary.write_text(json.dumps(request))
-        temporary.rename(probe / "request.json")
-        result = wait(lambda: read_json(probe / f"result-{label}.json"), f"Waiting for {label} result")
+        with probe_request(probe, request, wait_seconds):
+            result = wait(lambda: read_json(probe / f"result-{label}.json"), f"Waiting for {label} result")
         assert result.get("streamOutcome") == "completed" and not result.get("error"), (label, result)
         assert conversation_id is None or result["conversationId"] == conversation_id, result
         conversation_id = result["conversationId"]

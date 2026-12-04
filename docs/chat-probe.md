@@ -8,7 +8,7 @@ release 构建里整套 probe 被 `#[cfg(debug_assertions)]` 编译掉，不存�
 
 1. `npm run dev` 起 app（debug）。启动日志会打印：
    `[chat-probe] watching <app_data>/chat_probe/request.json (debug-only test channel)`
-2. 确认没有尚未处理的 `request.json`，再写入 `<app_data>/chat_probe/request.json`。默认 Dev 配置在 Windows 使用 `%APPDATA%\com.zmair.kivio.dev\chat_probe\request.json`；自定义配置以启动日志为准。测试不要指向正式版数据目录。
+2. 先在 probe 目录写完一份临时文件，再以硬链接独占发布为 `<app_data>/chat_probe/request.json`。槽位已占用时等待 watcher 消费后重试。默认 Dev 配置在 Windows 使用 `%APPDATA%\com.zmair.kivio.dev\chat_probe\request.json`；自定义配置以启动日志为准。测试不要指向正式版数据目录。
    ```json
    {
      "id": "my-test-1",
@@ -17,7 +17,7 @@ release 构建里整套 probe 被 `#[cfg(debug_assertions)]` 编译掉，不存�
    }
    ```
    可选字段 `provider`、`model` 省略时使用默认聊天模型；`skillId` 选择技能，`cwd` 指定文件工具根目录。`timeoutSeconds` 指定长任务超时（默认 360 秒，限制在 1–3600 秒）。续聊时传回上一次结果的 `conversationId`，并保持相同的测试目录。
-3. watcher（~700ms 轮询，按 mtime 去抖）拾取后，把 `request.json` 重命名为 `request.consumed`。默认经 `commands::run_chat_probe` 和 `complete_assistant_reply_inner` 直接调用生成核心；`sendThroughIpc: true` 则由已打开的聊天或主 WebView 调用 `chat_send_message`，覆盖真实 IPC 包装、发送预留和用户消息落盘。完成后写：
+3. watcher（约 700ms 轮询）先把 `request.json` 原子移动到本次 watcher 专用的认领文件，再从该文件读取请求并清理。读取到的非空原文写入既有 `request.consumed` 归档。默认经 `commands::run_chat_probe` 和 `complete_assistant_reply_inner` 直接调用生成核心；`sendThroughIpc: true` 则由已打开的聊天或主 WebView 调用 `chat_send_message`，覆盖真实 IPC 包装、发送预留和用户消息落盘。完成后写：
    - `<app_data>/chat_probe/result.json`（最新一次）
    - `<app_data>/chat_probe/result-<id>.json`（带 `id` 时）
    ```json
@@ -30,6 +30,16 @@ release 构建里整套 probe 被 `#[cfg(debug_assertions)]` 编译掉，不存�
      "finishedAt": 1730000000
    }
    ```
+
+## 并发发布与撤销
+
+仓库脚本通过 `scripts/probe-request.mjs` 或 `scripts/probe_request.py` 发布。两者都保留指向同一文件的私有硬链接。等待认领失败时，只在自己的请求仍占用槽位时截断该文件。空文件会留在槽位，直到 watcher 认领并清理。这个期间发布者应等待 watcher 消费后重试。脚本用每轮自己的结果文件；已有请求字段和结果文件名规则继续适用。
+
+脚本写入可选的 `claimBeforeMs`（Unix 毫秒）。新 watcher 检查认领后的读取完成时间，到达截止时间即跳过该请求。尚未被认领的请求超时后会由发布脚本撤销，新 watcher 跳过这类空文件；应用重开时只轮询公共槽位，崩溃遗留的私有认领文件不会重放。进程被强制退出后可能留下 `.request-owner-*` 或 `.request-claimed-*`，确认脚本和 watcher 均已退出后可删除这些私有文件。
+
+旧 debug watcher 仍可消费同一格式的请求，忽略 `claimBeforeMs`，并把已撤销的空文件作为无效 JSON 处理。若发布者被强杀，旧 watcher 仍可能执行尚未清空的请求。撤销也无法收回 watcher 已读取并开始的任务。每份 app-data 目录只运行一个 watcher，尤其避免新旧 watcher 同时使用同一个目录。
+
+本地文件系统夹具可用 `node --test scripts/probe-request.test.mjs` 运行，不需要启动 App 或调用模型。
 
 ## 验证真实 IPC 发送
 

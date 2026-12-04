@@ -10,6 +10,8 @@ import time
 import uuid
 from pathlib import Path
 
+from probe_request import probe_request
+
 IDENTIFIER = "com.zmair.kivio.test"
 PEER = Path(__file__).resolve().parents[1] / "tests/fixtures/external-cli/agy.py"
 
@@ -46,6 +48,8 @@ def run(binary, home):
     chat = None
     messages = []
 
+    wait_seconds = 60
+
     def turn(label, prompt):
         nonlocal chat
         logfile = home / f"{label}.log"
@@ -54,7 +58,7 @@ def run(binary, home):
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
         try:
             def wait(predicate, description):
-                deadline = time.monotonic() + 60
+                deadline = time.monotonic() + wait_seconds
                 while app.poll() is None and time.monotonic() < deadline:
                     value = predicate()
                     if value:
@@ -69,9 +73,6 @@ def run(binary, home):
                        "cwd": str(workspace), "webSearchMode": "off", "timeoutSeconds": 30}
             if chat:
                 request["conversationId"] = chat
-            staged = probe / f"{label}.tmp"
-            staged.write_text(json.dumps(request))
-            staged.rename(probe / "request.json")
             result_file = probe / f"result-{label}.json"
 
             def completed_result():
@@ -81,7 +82,8 @@ def run(binary, home):
                 except (FileNotFoundError, json.JSONDecodeError):
                     return None
 
-            result = wait(completed_result, "missing or incomplete turn result")
+            with probe_request(probe, request, wait_seconds):
+                result = wait(completed_result, "missing or incomplete turn result")
             assert result.get("streamOutcome") == "completed" and not result.get("error"), result
             assert chat is None or result["conversationId"] == chat, result
             chat = result["conversationId"]

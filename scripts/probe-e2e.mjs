@@ -27,6 +27,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { parseArgs } from 'node:util'
+import { withProbeRequest } from './probe-request.mjs'
 
 const APP_IDENTIFIER = 'com.zmair.kivio.dev'
 const { values: options, positionals: filters } = parseArgs({
@@ -64,7 +65,6 @@ function resolveProbeDir() {
 }
 
 const PROBE_DIR = resolveProbeDir()
-const REQUEST_PATH = path.join(PROBE_DIR, 'request.json')
 const RUN_ID = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}`
 /**
  * 所有场景共用**同一个** cwd。
@@ -73,7 +73,7 @@ const RUN_ID = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}`
  * 「Chat Probe」项目根是全局共享的、每次请求都会被改写 —— 中途换 cwd 等于把已建立的
  * 常驻会话判成不可复用，"同一个 pid" 这条断言会莫名其妙地红。
  */
-const WORKDIR = path.join(os.tmpdir(), 'kivio-probe-e2e')
+const WORKDIR = path.join(os.tmpdir(), `kivio-probe-e2e-${RUN_ID}`)
 const SENTINEL_NAME = 'sentinel.txt'
 const SENTINEL_TEXT = `KIVIO-PROBE-SENTINEL-${RUN_ID}`
 
@@ -137,13 +137,6 @@ async function waitUntil(predicate, timeoutMs) {
   }
 }
 
-function writeRequest(payload) {
-  // 先写临时文件再 rename：watcher 是「mtime 变了就读」，直接写会被读到半截 JSON。
-  const tmp = `${REQUEST_PATH}.tmp`
-  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2))
-  fs.renameSync(tmp, REQUEST_PATH)
-}
-
 /**
  * 零成本就绪握手：故意发一个**缺 `prompt`** 的请求。
  *
@@ -155,13 +148,9 @@ async function waitForApp() {
   if (!dirReady) {
     throw new AppDownError(`probe 目录不存在：${PROBE_DIR}`)
   }
-  writeRequest({ __readiness_handshake__: true })
-  const consumed = await waitUntil(() => !fs.existsSync(REQUEST_PATH), READY_TIMEOUT_MS)
-  if (!consumed) {
-    // 别把握手请求留在原地：下次 app 起来会消费它并写一条无 id 的错误 result，白添噪音。
-    fs.rmSync(REQUEST_PATH, { force: true })
-    throw new AppDownError('request.json 一直没被消费')
-  }
+  const consumed = await withProbeRequest(PROBE_DIR, { __readiness_handshake__: true }, READY_TIMEOUT_MS,
+    (claimed) => waitUntil(claimed, READY_TIMEOUT_MS))
+  if (!consumed) throw new AppDownError('request.json 一直没被消费')
 }
 
 const ENV_SIGNATURES = [
@@ -203,7 +192,7 @@ let turnSeq = 0
  */
 async function turn(scenario, req) {
   turnSeq += 1
-  const id = `e2e-${scenario}-${turnSeq}`
+  const id = `e2e-${RUN_ID}-${scenario}-${turnSeq}`
   const payload = {
     id,
     cwd: WORKDIR,
@@ -215,9 +204,8 @@ async function turn(scenario, req) {
   fs.rmSync(resultPath, { force: true })
 
   if (VERBOSE) info(`→ ${JSON.stringify(payload)}`)
-  writeRequest(payload)
-
-  const consumed = await waitUntil(() => !fs.existsSync(REQUEST_PATH), CONSUME_TIMEOUT_MS)
+  const consumed = await withProbeRequest(PROBE_DIR, payload, CONSUME_TIMEOUT_MS,
+    (claimed) => waitUntil(claimed, CONSUME_TIMEOUT_MS))
   if (!consumed) throw new AppDownError('request.json 没被消费（app 退出了？）')
 
   const result = await waitUntil(() => {

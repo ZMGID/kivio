@@ -1,13 +1,32 @@
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
-export function publishRequest(directory, request) {
-  const temporary = path.join(directory, `${request.id}.tmp`)
-  fs.writeFileSync(temporary, JSON.stringify(request), { flag: 'wx' })
+export async function withProbeRequest(directory, request, claimTimeoutMs, wait) {
+  const slot = path.join(directory, 'request.json')
+  const owner = path.join(directory, `.request-owner-${randomUUID()}`)
+  const claimBeforeMs = Date.now() + Math.ceil(claimTimeoutMs)
+  const file = fs.openSync(owner, 'wx')
   try {
-    // A hard link publishes a complete file and refuses to replace a pending request.
-    fs.linkSync(temporary, path.join(directory, 'request.json'))
+    try {
+      fs.writeFileSync(file, JSON.stringify({ ...request, claimBeforeMs }))
+    } finally {
+      fs.closeSync(file)
+    }
+    const { dev, ino } = fs.statSync(owner, { bigint: true })
+    // Publish the complete request without overwriting a pending request.
+    fs.linkSync(owner, slot)
+    const claimed = () => {
+      const current = fs.statSync(slot, { bigint: true, throwIfNoEntry: false })
+      return current?.dev !== dev || current.ino !== ino
+    }
+    try {
+      return await wait(claimed)
+    } finally {
+      // Timeout revokes the original inode, even if the slot was reused since the check.
+      if (!claimed()) fs.truncateSync(owner, 0)
+    }
   } finally {
-    fs.unlinkSync(temporary)
+    fs.unlinkSync(owner)
   }
 }

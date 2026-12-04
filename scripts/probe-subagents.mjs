@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { withProbeRequest } from './probe-request.mjs'
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const scenarios = ['batch-scouts', 'idle-auto-result', 'single-event-wait', 'nested-irc', 'task-error', 'cancel-resume', 'eval-shared', 'workpool-reuse', 'settlement-audit', 'implementation-review', 'broadcast-advisor']
@@ -114,18 +115,10 @@ async function turn(name, request) {
   const id = `omp-${runId}-${++sequence}-${name}`
   const payload = { id, cwd: workdir, ...request }
   for (const key of ['provider', 'model']) if (options[key]) payload[key] = options[key]
-  const requestPath = path.join(probeDir, 'request.json')
-  assert(!fs.existsSync(requestPath), 'Another probe request is pending; refusing to overwrite it')
   save(`${id}.request.json`, payload)
-  const temporary = path.join(probeDir, `${id}.tmp`)
-  fs.writeFileSync(temporary, JSON.stringify(payload))
-  fs.renameSync(temporary, requestPath)
-  try {
-    await until(() => !fs.existsSync(requestPath), 15_000, 'the running debug app to consume request.json')
-  } catch (error) {
-    if (json(requestPath)?.id === id) fs.rmSync(requestPath)
-    throw error
-  }
+  const claimTimeoutMs = 15_000
+  await withProbeRequest(probeDir, payload, claimTimeoutMs, (claimed) =>
+    until(claimed, claimTimeoutMs, 'the running debug app to consume request.json'))
   const result = await until(() => json(path.join(probeDir, `result-${id}.json`)), 390_000, `probe ${id}`)
   assert.equal(result.id, id)
   save(`${id}.result.json`, result)

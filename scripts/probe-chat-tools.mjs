@@ -6,7 +6,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { publishRequest } from './probe-request.mjs'
+import { withProbeRequest } from './probe-request.mjs'
 
 const identifier = 'com.zmair.kivio.test'
 const owner = { kind: 'kivio-stack-fixture', identifier, version: 1 }
@@ -229,9 +229,10 @@ async function selfTest() {
     assert.throws(() => claimFixture(path.join(directory, 'com.zmair.kivio.dev')))
     const requests = path.join(fixture, 'chat_probe')
     fs.mkdirSync(requests)
-    publishRequest(requests, { id: 'first' })
-    assert.throws(() => publishRequest(requests, { id: 'second' }), { code: 'EEXIST' })
-    assert.equal(readJson(path.join(requests, 'request.json')).id, 'first')
+    await withProbeRequest(requests, { id: 'first' }, 15_000, async () => {
+      await assert.rejects(withProbeRequest(requests, { id: 'second' }, 15_000, async () => {}), { code: 'EEXIST' })
+      assert.equal(readJson(path.join(requests, 'request.json')).id, 'first')
+    })
     const rpc = async (method, params = {}) => {
       const response = await fetch(`${mocks.base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }) })
       assert.equal(response.status, 200)
@@ -315,8 +316,9 @@ if (options.help) {
     const request = { id, prompt, sendThroughIpc: true, provider: 'stack-fixture', model: 'test-model', cwd: workdir,
       webSearchMode: 'third_party', timeoutSeconds, ...(conversationId ? { conversationId } : {}),
       ...(cancelAfterMs === undefined ? {} : { cancelAfterMs }) }
-    publishRequest(probeDir, request)
-    await until(() => !fs.existsSync(path.join(probeDir, 'request.json')), 15000, 'request consumption')
+    const claimTimeoutMs = 15_000
+    await withProbeRequest(probeDir, request, claimTimeoutMs, (claimed) =>
+      until(claimed, claimTimeoutMs, 'request consumption'))
     const result = await until(() => readJson(path.join(probeDir, `result-${id}.json`)), timeoutSeconds * 1000 + 15000, `${scenario} IPC result`)
     assert.equal(result.id, id)
     assert(!result.error, `Probe ${scenario} failed; inspect result-${id}.json`)
