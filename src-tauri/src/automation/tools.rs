@@ -123,7 +123,7 @@ pub(crate) fn runs(app: &AppHandle, arguments: &Value) -> Result<McpToolCallResu
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if let Some(run_id) = run_id {
-        let run = history::get(app, &id, run_id)?;
+        let run = history::get_for_display(app, &id, run_id)?;
         return ok_json(json!({ "run": clip_run(&run) }));
     }
     let runs = history::list(app, &id)?;

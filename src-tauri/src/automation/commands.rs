@@ -135,7 +135,7 @@ pub async fn automation_run_get(
     id: String,
     run_id: String,
 ) -> Result<AutomationRun, String> {
-    tauri::async_runtime::spawn_blocking(move || history::get(&app, &id, &run_id))
+    tauri::async_runtime::spawn_blocking(move || history::get_for_display(&app, &id, &run_id))
         .await
         .map_err(|error| format!("automation_run_get failed: {error}"))?
 }

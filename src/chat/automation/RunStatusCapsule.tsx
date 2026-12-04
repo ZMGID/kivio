@@ -161,6 +161,7 @@ function statusLabel(t: I18n, status: string) {
   if (status === 'success') return t.chatAutomationStatusSuccess
   if (status === 'error') return t.chatAutomationStatusError
   if (status === 'running') return t.chatAutomationStatusRunning
+  if (status === 'incomplete') return t.chatAutomationHistoryIncomplete
   if (status === 'cancelled') return t.chatAutomationCancelled
   if (status === 'idle') return t.chatAutomationNeverRun
   return status

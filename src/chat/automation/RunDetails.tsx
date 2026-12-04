@@ -40,6 +40,7 @@ export function RunDetails({ automation, runId, onClose, onLocate }: {
     success: t.chatAutomationStatusSuccess,
     error: t.chatAutomationStatusError,
     running: t.chatAutomationStatusRunning,
+    incomplete: t.chatAutomationHistoryIncomplete,
     cancelled: t.chatAutomationCancelled,
     skipped: english ? 'Skipped' : '已跳过',
   })[value] ?? value
