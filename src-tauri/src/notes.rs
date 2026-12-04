@@ -25,7 +25,7 @@ use tauri_plugin_shell::ShellExt;
 use uuid::Uuid;
 
 use crate::{
-    chat::storage::atomic_write, skills::parse::split_frontmatter, utils::rename_no_replace,
+    atomic_file::atomic_write, skills::parse::split_frontmatter, utils::rename_no_replace,
 };
 
 // Preserve serialized note/folder writes after moving IPC work off the UI thread.

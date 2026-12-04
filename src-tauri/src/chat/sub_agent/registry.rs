@@ -122,7 +122,7 @@ impl AgentRegistry {
             id: id.into(),
         })
         .map_err(|error| error.to_string())?;
-        crate::chat::storage::atomic_write(
+        crate::atomic_file::atomic_write(
             &acceptance_path(&record.session_file),
             &accepted,
             "subagent acceptance",

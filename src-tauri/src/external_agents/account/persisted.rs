@@ -153,7 +153,7 @@ impl PersistedQuota {
             windows,
         };
         if let Ok(content) = serde_json::to_string(&reading) {
-            let _ = crate::chat::storage::atomic_write(path, &content, "CLI quota cache");
+            let _ = crate::atomic_file::atomic_write(path, &content, "CLI quota cache");
         }
     }
 

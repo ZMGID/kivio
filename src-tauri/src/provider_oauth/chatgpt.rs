@@ -137,7 +137,7 @@ fn host_id(root: &Path) -> Result<String, String> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
-            crate::chat::storage::atomic_write(&path, &id, "ChatGPT host ID")?;
+            crate::atomic_file::atomic_write(&path, &id, "ChatGPT host ID")?;
             Ok(id)
         }
         _ => Err("Cannot read this host's saved ChatGPT identifier".into()),

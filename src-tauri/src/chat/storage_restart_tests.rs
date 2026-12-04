@@ -1,4 +1,5 @@
 use super::*;
+use crate::atomic_file::atomic_write;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;

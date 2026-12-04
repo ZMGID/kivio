@@ -313,7 +313,7 @@ pub async fn run_probe_watcher(app: AppHandle) {
                 Ok(payload) => serde_json::json!({"id":req.id,"payload":payload}),
                 Err(error) => serde_json::json!({"id":req.id,"error":error}),
             };
-            let _ = crate::chat::storage::atomic_write(
+            let _ = crate::atomic_file::atomic_write(
                 &dir.join("models-result.json"),
                 &value.to_string(),
                 "model probe",

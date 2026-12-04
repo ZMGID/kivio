@@ -274,7 +274,7 @@ fn built_in_state(item: &BuiltIn) -> BuiltInState {
 fn save_built_in_state(item: &BuiltIn, state: &BuiltInState) -> Result<(), String> {
     let path = built_in_state_path(item)?;
     let text = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-    crate::chat::storage::atomic_write(&path, &text, "market state")
+    crate::atomic_file::atomic_write(&path, &text, "market state")
 }
 
 fn skills_root() -> Result<PathBuf, String> {

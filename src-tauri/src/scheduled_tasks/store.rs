@@ -204,7 +204,7 @@ fn fold_into(target: &mut TaskRun, incoming: &TaskRun) {
 
 fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|err| err.to_string())?;
-    crate::chat::storage::atomic_write(path, &text, "scheduled tasks")
+    crate::atomic_file::atomic_write(path, &text, "scheduled tasks")
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use super::commands::send::{
 };
 use super::orchestration::inputs::DeliveryInputs;
 use super::orchestration::VOICE_OWNER;
-use super::storage::atomic_write;
+use crate::atomic_file::atomic_write;
 
 const FILE_NAME: &str = "orchestration-queue.json";
 const MAX_THREADS: usize = 256;

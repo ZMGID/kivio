@@ -523,7 +523,7 @@ pub(crate) async fn webdav_save(
         .map_err(|_| "WebDAV operation in progress")?;
     let path = config_path(&app)?;
     let config = resolve(input, load(&path)?)?;
-    crate::chat::storage::atomic_write(
+    crate::atomic_file::atomic_write(
         &path,
         &serde_json::to_string(&config).map_err(err)?,
         "WebDAV configuration",

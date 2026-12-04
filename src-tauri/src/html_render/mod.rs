@@ -1291,7 +1291,7 @@ pub(crate) async fn call_render_in_directory(
     let reference = tauri::async_runtime::spawn_blocking(move || {
         let html = prepare_render(input, vec![directory.clone()])?;
         let attachment_id = format!("htmlrender-{}", uuid::Uuid::new_v4());
-        crate::chat::storage::atomic_write(
+        crate::atomic_file::atomic_write(
             &directory.join(format!("{attachment_id}.html")),
             &html,
             "HTML render",

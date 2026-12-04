@@ -87,7 +87,7 @@ pub fn load_session(app: &AppHandle, conversation_id: &str) -> Option<ExternalAg
 pub fn save_session(app: &AppHandle, session: &ExternalAgentSession) -> Result<(), String> {
     let path = session_path(app, &session.conversation_id)?;
     let raw = serde_json::to_string_pretty(session).map_err(|e| e.to_string())?;
-    crate::chat::storage::atomic_write(&path, &raw, "external agent session")
+    crate::atomic_file::atomic_write(&path, &raw, "external agent session")
 }
 
 pub fn stable_prompt_hash(instructions: &str) -> String {
@@ -653,7 +653,7 @@ pub fn save_live_handle(
 ) -> Result<(), String> {
     let path = live_handle_path(app, conversation_id)?;
     let raw = serde_json::to_string_pretty(handle).map_err(|e| e.to_string())?;
-    crate::chat::storage::atomic_write(&path, &raw, "external live session handle")
+    crate::atomic_file::atomic_write(&path, &raw, "external live session handle")
 }
 
 /// Called with the conversation storage lease held, before registering the actor.
@@ -667,11 +667,7 @@ pub(super) fn save_live_binding(
     let Some(mut stored) = load_session(app, conversation_id).filter(|stored| {
         stored.agent_id == handle.agent_id && stored.session_id != handle.native_id
     }) else {
-        return crate::chat::storage::atomic_write(
-            &live_path,
-            &live,
-            "external live session handle",
-        );
+        return crate::atomic_file::atomic_write(&live_path, &live, "external live session handle");
     };
 
     stored.session_id.clone_from(&handle.native_id);
@@ -686,7 +682,7 @@ fn commit_live_binding(
     stored_path: &std::path::Path,
     stored: &str,
 ) -> Result<(), String> {
-    use crate::chat::storage::{atomic_write, atomic_write_bytes};
+    use crate::atomic_file::{atomic_write, atomic_write_bytes};
 
     let previous = match fs::read(live_path) {
         Ok(previous) => Some(previous),

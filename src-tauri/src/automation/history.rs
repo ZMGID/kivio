@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tauri::AppHandle;
 
-use crate::chat::storage::atomic_write;
+use crate::atomic_file::atomic_write;
 
 use super::storage::{automations_dir, validate_id};
 use super::types::{AutomationRun, AutomationRunSummary};

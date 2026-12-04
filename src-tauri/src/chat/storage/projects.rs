@@ -1,4 +1,5 @@
 use super::*;
+use crate::atomic_file::atomic_write;
 
 pub fn load_project_index(app: &AppHandle) -> Result<ChatProjectIndex, String> {
     read_project_index(&projects_file_path(app)?)
@@ -585,7 +586,7 @@ mod registration_tests {
         let staged = staging.path().join("repo");
         fs::create_dir(&staged).unwrap();
         fs::write(staged.join("README"), "complete").unwrap();
-        fail_atomic_replace_for_current_test(true);
+        let failure = crate::atomic_file::fail_write_under_for_test(parent.path(), "projects");
         let blank_result =
             register_project(&index, project("blank", &blank), ProjectRoot::NewFolder);
         let clone_result = register_project(
@@ -593,7 +594,7 @@ mod registration_tests {
             project("cloned", &cloned),
             ProjectRoot::Cloned(&staged),
         );
-        fail_atomic_replace_for_current_test(false);
+        drop(failure);
         assert!(blank_result.is_err());
         assert!(!blank.exists());
         assert!(!index.exists());

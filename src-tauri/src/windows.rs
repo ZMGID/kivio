@@ -375,7 +375,7 @@ pub fn chat_remember_last_route(app: AppHandle, route: Option<String>) -> Result
         Some(route) if is_valid_chat_last_route(route) => {
             let content = serde_json::to_string(&json!({ "route": route }))
                 .map_err(|e| format!("serialize last route: {e}"))?;
-            crate::chat::storage::atomic_write(&path, &content, "chat-last-route")
+            crate::atomic_file::atomic_write(&path, &content, "chat-last-route")
         }
         _ => match fs::remove_file(&path) {
             Ok(()) => Ok(()),

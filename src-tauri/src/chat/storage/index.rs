@@ -1,5 +1,6 @@
 use super::conversations::{index_revision, read_conversation_file};
 use super::*;
+use crate::atomic_file::atomic_write;
 
 struct ConversationIndexCacheEntry {
     index: ConversationIndex,

@@ -183,7 +183,7 @@ impl McpRuntimeState {
                 return;
             }
         };
-        if let Err(error) = crate::chat::storage::atomic_write(
+        if let Err(error) = crate::atomic_file::atomic_write(
             &self.tool_snapshot_path,
             &content,
             "MCP tool snapshots",

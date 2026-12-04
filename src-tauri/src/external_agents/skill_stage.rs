@@ -90,7 +90,7 @@ pub fn stage_active_skill(
             return Err(error.to_string());
         }
         if let Err(error) =
-            crate::chat::storage::atomic_write(&marker, &signature, "skill staging revision")
+            crate::atomic_file::atomic_write(&marker, &signature, "skill staging revision")
         {
             fs::remove_dir_all(&staged)
                 .map_err(|rollback| format!("{error}; remove uncommitted copy: {rollback}"))?;

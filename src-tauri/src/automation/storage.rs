@@ -5,7 +5,7 @@ use chrono::{SecondsFormat, Utc};
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
-use crate::chat::storage::atomic_write;
+use crate::atomic_file::atomic_write;
 
 use super::events;
 use super::types::{is_allowed_node_type, Automation, AutomationMeta, SCHEMA_VERSION};

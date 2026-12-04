@@ -69,7 +69,7 @@ pub(crate) fn park_for_switch(
             == Some(&checkpoint.prefix_digest)
     {
         checkpoint.portable_digest = Some(portable_digest(&mut chat.messages)?);
-        crate::chat::storage::atomic_write(
+        crate::atomic_file::atomic_write(
             &path,
             &serde_json::to_string(&checkpoint).map_err(|e| e.to_string())?,
             "provider handoff binding",
@@ -292,7 +292,7 @@ pub(crate) fn remember_answer(
             .map(|clear| clear.id.clone()),
     };
     let path = checkpoint_path(&super::sessions_dir(app)?, &chat.id, def.id);
-    crate::chat::storage::atomic_write(
+    crate::atomic_file::atomic_write(
         &path,
         &serde_json::to_string(&checkpoint).map_err(|e| e.to_string())?,
         "provider handoff binding",

@@ -1,4 +1,5 @@
 use super::*;
+use crate::atomic_file::atomic_write;
 
 pub fn load_assistant_index(app: &AppHandle) -> Result<ChatAssistantIndex, String> {
     let path = assistants_file_path(app)?;

@@ -220,7 +220,7 @@ fn write_layer_locked(
     content: String,
 ) -> Result<MemoryLayerContent, String> {
     let path = memory_file_path_at(dir, layer);
-    crate::chat::storage::atomic_write(&path, &content, layer.write_label())?;
+    crate::atomic_file::atomic_write(&path, &content, layer.write_label())?;
     Ok(layer_content(layer, content))
 }
 

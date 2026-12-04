@@ -91,7 +91,7 @@ fn update_document(document: &PlanDocument, content: &str, previous: &str) -> Re
                 .into(),
         );
     }
-    crate::chat::storage::atomic_write(path, content, "plan document")?;
+    crate::atomic_file::atomic_write(path, content, "plan document")?;
     Ok(())
 }
 

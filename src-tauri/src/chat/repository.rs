@@ -230,7 +230,7 @@ fn commit_html_render(
     if !conversation_file.is_file() {
         return Err("Conversation no longer exists.".into());
     }
-    super::storage::atomic_write(
+    crate::atomic_file::atomic_write(
         &attachments.join(format!("{attachment_id}.html")),
         html,
         "HTML render",
@@ -1446,7 +1446,7 @@ mod tests {
         let error = publish_conversation_index(persisted, &path, || {
             attempts += 1;
             std::future::ready(
-                super::super::storage::atomic_write(&index_path, "{}", "index").map_err(Into::into),
+                crate::atomic_file::atomic_write(&index_path, "{}", "index").map_err(Into::into),
             )
         })
         .await
@@ -1484,7 +1484,7 @@ mod tests {
         let mut attempts = 0;
         let result = publish_conversation_index(persisted, &path, || {
             attempts += 1;
-            let result = super::super::storage::atomic_write(&index_path, &index, "index");
+            let result = crate::atomic_file::atomic_write(&index_path, &index, "index");
             if attempts == 1 {
                 std::fs::remove_dir(&index_path).unwrap();
             }

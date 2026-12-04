@@ -1,4 +1,5 @@
 use super::*;
+use crate::atomic_file::atomic_write;
 
 // ===== Chat 集(Set) 存储：照搬 project 模式，去掉 root_path/folder 迁移，加 system_prompt/默认助手 =====
 

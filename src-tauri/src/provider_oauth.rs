@@ -213,7 +213,7 @@ fn device_id() -> &'static str {
             .unwrap_or(id);
         if std::fs::create_dir_all(&root).is_ok() {
             if let Ok(json) = serde_json::to_string(&saved) {
-                let _ = crate::chat::storage::atomic_write(&path, &json, "OAuth device ID");
+                let _ = crate::atomic_file::atomic_write(&path, &json, "OAuth device ID");
             }
         }
         saved

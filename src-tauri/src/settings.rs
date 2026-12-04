@@ -3685,7 +3685,7 @@ fn write_settings_document(
     document: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
     let data = serde_json::to_string_pretty(document).map_err(|error| error.to_string())?;
-    crate::chat::storage::atomic_write(path, &data, "settings")
+    crate::atomic_file::atomic_write(path, &data, "settings")
 }
 
 pub fn persist_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {

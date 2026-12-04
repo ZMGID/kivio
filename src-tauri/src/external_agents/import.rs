@@ -796,7 +796,7 @@ fn import_record_path(app: &tauri::AppHandle, conversation_id: &str) -> Result<P
 pub fn save_import_record(app: &tauri::AppHandle, record: &ImportRecord) -> Result<(), String> {
     let path = import_record_path(app, &record.conversation_id)?;
     let raw = serde_json::to_string_pretty(record).map_err(|e| e.to_string())?;
-    crate::chat::storage::atomic_write(&path, &raw, "import record")
+    crate::atomic_file::atomic_write(&path, &raw, "import record")
 }
 
 pub(crate) fn has_import_record(app: &tauri::AppHandle, conversation_id: &str) -> bool {
