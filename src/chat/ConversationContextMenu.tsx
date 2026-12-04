@@ -86,7 +86,7 @@ export function ConversationContextMenu({
     const rect = button.getBoundingClientRect()
     setSubmenu({ kind, anchor: { left: rect.right + 4, top: rect.top } })
   }
-  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
+  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp, { cancelOnUnmount: true })
   // 所有内部关闭触发（菜单项动作后 / 外部点击 / Esc）走 startClose，先播退场再卸载
   const onClose = startClose
 

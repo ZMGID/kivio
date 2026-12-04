@@ -30,7 +30,7 @@ export function ProjectContextMenu({
   const t = useT()
   const menuRef = useRef<HTMLDivElement>(null)
   const pos = useClampedMenuPosition(menuRef, anchor)
-  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
+  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp, { cancelOnUnmount: true })
   const onClose = startClose
 
   useMenuDismissal(menuRef, onClose)

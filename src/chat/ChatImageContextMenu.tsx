@@ -41,7 +41,7 @@ export function ChatImageContextMenu({
   const t = useT()
   const menuRef = useRef<HTMLDivElement>(null)
   const pos = useClampedMenuPosition(menuRef, anchor)
-  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
+  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp, { cancelOnUnmount: true })
   const onClose = startClose
   const [copied, setCopied] = useState(false)
   const [fullImageError, setFullImageError] = useState(false)

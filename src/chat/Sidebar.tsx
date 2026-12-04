@@ -36,6 +36,7 @@ import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { chatTitlebarMacInsetClass, isMac, usesNativeTitlebar } from './platform'
 import { clampSidebarWidth, SIDEBAR_DEFAULT_WIDTH, getRememberedRecentHidesProjects, getRememberedRecentHidesSets, getRememberedSidebarView, getRememberedSidebarTab, rememberRecentHidesProjects, rememberRecentHidesSets, rememberSidebarView, rememberSidebarTab } from './persistence'
 import { useChatPerfRenderProbe } from './chatPerformanceProbe'
+import { useMenuOpening } from './usePopoverMenu'
 import type { ConversationMenuAnchor } from './ConversationContextMenu'
 import type { ChatUserProfile } from './types'
 import { UserAvatar } from './UserAvatar'
@@ -241,7 +242,7 @@ function SidebarUserFooter({
   onSelectLang: (lang: Lang) => void
   onOpenUsage: () => void
 }) {
-  const [menuRect, setMenuRect] = useState<{ left: number; top: number; width: number } | null>(null)
+  const [menuRect, setMenuRect, closeAccountMenu] = useMenuOpening<{ left: number; top: number; width: number }>()
   const rowRef = useRef<HTMLDivElement>(null)
   const t = i18n[lang]
 
@@ -337,11 +338,12 @@ function SidebarUserFooter({
 
       {menuRect && (
         <SidebarAccountMenu
+          key={menuRect.openSequence}
           triggerRect={menuRect}
           lang={lang}
           onSelectLang={onSelectLang}
           onOpenUsage={onOpenUsage}
-          onClose={() => setMenuRect(null)}
+          onClose={closeAccountMenu}
         />
       )}
     </div>
@@ -829,19 +831,19 @@ export const Sidebar = memo(function Sidebar({
     () => new Set(),
   )
   const [loading, setLoading] = useState(true)
-  const [sectionMenuAnchor, setSectionMenuAnchor] = useState<ConversationMenuAnchor | null>(null)
-  const [projectMenuState, setProjectMenuState] = useState<{
+  const [sectionMenuAnchor, setSectionMenuAnchor, closeSectionMenu] = useMenuOpening<ConversationMenuAnchor>()
+  const [projectMenuState, setProjectMenuState, closeProjectMenu] = useMenuOpening<{
     projectId: string
     anchor: ConversationMenuAnchor
-  } | null>(null)
+  }>()
   const [dialogProject, setDialogProject] = useState<ChatProject | null | undefined>(undefined)
   const [importProject, setImportProject] = useState<ChatProject | null>(null)
   const [projectSaving, setProjectSaving] = useState(false)
   const [projectError, setProjectError] = useState('')
-  const [setMenuState, setSetMenuState] = useState<{
+  const [setMenuState, setSetMenuState, closeSetMenu] = useMenuOpening<{
     setId: string
     anchor: ConversationMenuAnchor
-  } | null>(null)
+  }>()
   const [dialogSet, setDialogSet] = useState<ChatSet | null | undefined>(undefined)
   const [setDialogSaving, setSetDialogSaving] = useState(false)
   const [setDialogError, setSetDialogError] = useState('')
@@ -1235,10 +1237,7 @@ export const Sidebar = memo(function Sidebar({
 
   const openProjectMenu = (projectId: string, button: HTMLButtonElement) => {
     const rect = button.getBoundingClientRect()
-    setProjectMenuState({
-      projectId,
-      anchor: { left: rect.right - 180, top: rect.bottom + 4 },
-    })
+    setProjectMenuState({ projectId, anchor: { left: rect.right - 180, top: rect.bottom + 4 } })
   }
 
   const handleCreateProject = (request: ProjectCreateRequest) => saveProject(() => request.kind === 'clone'
@@ -2198,6 +2197,7 @@ export const Sidebar = memo(function Sidebar({
             <section key="conversations" className="chat-motion-tab-in group/conversations px-1 pb-5 pt-1">
               {sectionMenuAnchor && (
                 <ChatSectionMenu
+                  key={sectionMenuAnchor.openSequence}
                   anchor={sectionMenuAnchor}
                   hasConversations={clearableConversationCount > 0}
                   flatView={flatView}
@@ -2207,7 +2207,7 @@ export const Sidebar = memo(function Sidebar({
                   recentHidesSets={recentHidesSets}
                   onToggleRecentHidesSets={toggleRecentHidesSets}
                   onClearAll={() => void handleClearAllConversations()}
-                  onClose={() => setSectionMenuAnchor(null)}
+                  onClose={closeSectionMenu}
                   triggerRef={sectionMenuButtonRef}
                 />
               )}
@@ -2269,6 +2269,7 @@ export const Sidebar = memo(function Sidebar({
 
       {projectMenuState && menuProject && (
         <ProjectContextMenu
+          key={projectMenuState.openSequence}
           anchor={projectMenuState.anchor}
           hasRootFolder={Boolean((menuProject.root_path ?? menuProject.rootPath ?? '').trim())}
           onRename={() => {
@@ -2278,7 +2279,7 @@ export const Sidebar = memo(function Sidebar({
           onOpenFolder={() => void handleOpenProjectFolder(menuProject)}
           onImportFromCli={() => setImportProject(menuProject)}
           onDelete={() => void handleDeleteProject(menuProject)}
-          onClose={() => setProjectMenuState(null)}
+          onClose={closeProjectMenu}
         />
       )}
 
@@ -2315,13 +2316,14 @@ export const Sidebar = memo(function Sidebar({
 
       {setMenuState && menuSet && (
         <SetContextMenu
+          key={setMenuState.openSequence}
           anchor={setMenuState.anchor}
           onRename={() => {
             setDialogSet(menuSet)
             setSetDialogError('')
           }}
           onDelete={() => void handleDeleteSet(menuSet)}
-          onClose={() => setSetMenuState(null)}
+          onClose={closeSetMenu}
         />
       )}
 

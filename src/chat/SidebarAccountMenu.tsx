@@ -28,7 +28,7 @@ export function SidebarAccountMenu({
 }: SidebarAccountMenuProps) {
   const t = i18n[lang]
   const menuRef = useRef<HTMLDivElement>(null)
-  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
+  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp, { cancelOnUnmount: true })
   const onClose = startClose
   const [todayTokens, setTodayTokens] = useState<number | null>(null)
   const [petEnabled, setPetEnabled] = useState<boolean | null>(null)

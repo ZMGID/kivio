@@ -38,6 +38,7 @@ import {
 } from './dock/pullRequestCache'
 import { ProjectIcon } from './ProjectIcon'
 import type { ConversationRunMark } from './hooks/useConversationRunMarks'
+import { useMenuOpening } from './usePopoverMenu'
 import type { ConversationWaitKind } from './runInteractionInbox'
 import type { PullRequestItem, PullRequestState } from '../api/dockContracts'
 
@@ -209,10 +210,10 @@ export const ConversationList = memo(function ConversationList({
   onMoveConversationToSet,
   onOpenInPopout,
 }: ConversationListProps) {
-  const [menuState, setMenuState] = useState<{
+  const [menuState, setMenuState, closeMenu] = useMenuOpening<{
     conversationId: string
     anchor: ConversationMenuAnchor
-  } | null>(null)
+  }>()
   const [menuNativeSessionId, setMenuNativeSessionId] = useState<string | null>(null)
   const [menuNativeSessionLoading, setMenuNativeSessionLoading] = useState(false)
   const t = i18n[lang]
@@ -353,10 +354,7 @@ export const ConversationList = memo(function ConversationList({
 
   /** 右键在光标处弹出菜单（不再用行尾 ⋯ / 图钉按钮）。 */
   const openMenuAtPointer = (conversationId: string, clientX: number, clientY: number) => {
-    setMenuState({
-      conversationId,
-      anchor: { left: clientX, top: clientY },
-    })
+    setMenuState({ conversationId, anchor: { left: clientX, top: clientY } })
   }
 
   const startRename = (conv: ConversationListItem) => {
@@ -781,6 +779,7 @@ export const ConversationList = memo(function ConversationList({
 
       {menuState && menuConversation && (
         <ConversationContextMenu
+          key={menuState.openSequence}
           anchor={menuState.anchor}
           conversationFolder={menuConversation.folder}
           conversationProjectId={menuConversation.project_id ?? menuConversation.projectId ?? null}
@@ -803,7 +802,7 @@ export const ConversationList = memo(function ConversationList({
           onMoveToSet={(setId) => void onMoveConversationToSet(menuConversation.id, setId)}
           onOpenInPopout={onOpenInPopout ? () => void onOpenInPopout(menuConversation.id) : undefined}
           onDelete={() => void onDeleteConversation(menuConversation.id)}
-          onClose={() => setMenuState(null)}
+          onClose={closeMenu}
         />
       )}
     </>

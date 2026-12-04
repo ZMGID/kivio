@@ -32,6 +32,7 @@ import type { MarkdownHeadingOutlineItem } from './markdownHeadingOutline'
 import { MessageContextMenu, type MessageMenuAnchor } from './MessageContextMenu'
 import { AddSelectionToChat } from './AddSelectionToChat'
 import { copyToClipboard } from '../utils/clipboard'
+import { useMenuOpening } from './usePopoverMenu'
 import { AgentHandoffDivider, TimelineDivider, TurnModelDivider } from './TimelineDivider'
 import { CompactionDivider } from './CompactionDivider'
 import { CompactionInProgress } from './CompactionInProgress'
@@ -810,9 +811,9 @@ function MessageListBase({
 
 
   // 消息区内置右键菜单（原生菜单被全局屏蔽，见 main.tsx）。
-  const [msgMenu, setMsgMenu] = useState<
-    { anchor: MessageMenuAnchor; selectionText: string; messageText: string | null } | null
-  >(null)
+  const [msgMenu, setMsgMenu, closeMsgMenu] = useMenuOpening<{
+    anchor: MessageMenuAnchor; selectionText: string; messageText: string | null
+  }>()
 
   // 底部跟随：外置 live 时 document-flow 高度变化 → RO contentGrowth 钉底。
   // RO 未投递时由流式行在每次提交后调 notifyContentGrowth 补一枪（jsdom）。
@@ -2194,7 +2195,7 @@ function MessageListBase({
     setActiveOutlineOwnerId(null)
     setActiveOutlineAnchorId(null)
     setMsgMenu(null)
-  }, [clearNavigatorPrepare, conversationId, updateActiveNavigatorNode, updateVisibleNavigatorNodes])
+  }, [clearNavigatorPrepare, conversationId, setMsgMenu, updateActiveNavigatorNode, updateVisibleNavigatorNodes])
 
   const handledFocusRef = useRef<{ conversationId: string; messageId: string } | null>(null)
   const [focusedGroupAnswer, setFocusedGroupAnswer] = useState<{
@@ -2662,9 +2663,7 @@ function MessageListBase({
     const left = Math.min(e.clientX, window.innerWidth - 184)
     const top = Math.min(e.clientY, window.innerHeight - 96)
     setMsgMenu({ anchor: { left, top }, selectionText, messageText })
-  }, [liveMessageId, liveRowActive, liveRowKey, messages])
-
-  const closeMsgMenu = useCallback(() => setMsgMenu(null), [])
+  }, [liveMessageId, liveRowActive, liveRowKey, messages, setMsgMenu])
 
   // 尾部：virtualizer 下方的文档流块。
   // 流式气泡 / 错误 / 状态线 / 发送预留都在这里，历史行不因 token 重测。
@@ -3251,6 +3250,7 @@ function MessageListBase({
       )}
       {msgMenu && (
         <MessageContextMenu
+          key={msgMenu.openSequence}
           anchor={msgMenu.anchor}
           hasSelection={msgMenu.selectionText.length > 0}
           canCopyMessage={msgMenu.messageText != null}

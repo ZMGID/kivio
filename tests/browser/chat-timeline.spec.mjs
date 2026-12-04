@@ -41,6 +41,32 @@ test('dismisses the message context menu without handling the native Escape defa
   await expect(menu).toHaveCount(0)
 })
 
+test('keeps the second message menu open through the first menu’s exit and copies the new target', async ({ page }) => {
+  await page.clock.install()
+  await page.addInitScript(() => {
+    window.menuCopies = []
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async text => { window.menuCopies.push(text) } },
+    })
+  })
+  await open(page)
+  await page.evaluate(() => chatTimeline.showConversation({ id: 'successive-menus', messages: [
+    { id: 'first', role: 'assistant', content: 'First right-click target', timestamp: 1 },
+    { id: 'spacer', role: 'user', content: Array.from({ length: 6 }, (_, i) => `Spacer ${i}`).join('\n\n'), timestamp: 2 },
+    { id: 'second', role: 'assistant', content: 'Second right-click target', timestamp: 3 },
+  ] }))
+  const copy = page.getByRole('menuitem', { name: '复制整条消息' })
+  await page.getByText('First right-click target', { exact: true }).click({ button: 'right' })
+  await expect(copy).toBeVisible()
+  await page.getByText('Second right-click target', { exact: true }).click({ button: 'right' })
+  await page.clock.runFor(400)
+  await expect(copy).toBeVisible()
+  await copy.click()
+  expect(await page.evaluate(() => window.menuCopies)).toEqual(['Second right-click target'])
+  await expect(copy).toHaveCount(0)
+})
+
 test('shows Grok subagents during a live chat reply', async ({ page }) => {
   await page.clock.setFixedTime(new Date('2026-11-30T08:00:00Z'))
   await open(page)

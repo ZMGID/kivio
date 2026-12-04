@@ -205,6 +205,32 @@ describe('ConversationList pin and archive', () => {
     await user.click(screen.getByRole('menuitem', { name: '重新生成标题' }))
     expect(onRegenerate).toHaveBeenCalledWith('conversation-1')
   })
+
+  it.each(['replacement before exit', 'exit before replacement'] as const)('keeps the second conversation menu when React batches %s', (order) => {
+    vi.useFakeTimers()
+    try {
+      const onRegenerate = vi.fn()
+      const second = { ...conversation, id: 'conversation-2', title: '下一条会话' }
+      render(<ConversationList {...listProps} conversations={[conversation, second]} onRegenerateConversationTitle={onRegenerate} />)
+      const firstRow = screen.getByRole('button', { name: conversation.title })
+      const secondRow = screen.getByRole('button', { name: second.title })
+      fireEvent.contextMenu(firstRow, { button: 2 })
+      expect(screen.getByRole('menuitem', { name: '重新生成标题' })).toBeVisible()
+      fireEvent.mouseDown(secondRow, { button: 2 })
+      const replace = () => { fireEvent.contextMenu(secondRow, { button: 2 }) }
+      act(() => {
+        if (order === 'replacement before exit') replace()
+        vi.advanceTimersByTime(400)
+        if (order === 'exit before replacement') replace()
+      })
+      fireEvent.click(screen.getByRole('menuitem', { name: '重新生成标题' }))
+      expect(onRegenerate.mock.calls).toEqual([[second.id]])
+      act(() => { vi.advanceTimersByTime(400) })
+      expect(screen.queryByRole('menuitem', { name: '重新生成标题' })).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('ConversationList generating wave', () => {

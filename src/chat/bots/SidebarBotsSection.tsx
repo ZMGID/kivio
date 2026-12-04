@@ -30,7 +30,7 @@ import type { ConversationRunMark } from '../hooks/useConversationRunMarks'
 import type { ConversationListItem, ConversationSelectionScope } from '../types'
 import { useClampedMenuPosition } from '../useClampedMenuPosition'
 import { useCloseAnimation } from '../useCloseAnimation'
-import { useMenuDismissal } from '../usePopoverMenu'
+import { useMenuDismissal, useMenuOpening } from '../usePopoverMenu'
 import { BotAvatar } from './BotAvatar'
 import { NewBotModal } from './NewBotModal'
 import { botErrorMessage, refreshBotsSnapshot, setBotsSnapshotLocal, useBotsSnapshot } from './botsStore'
@@ -83,7 +83,7 @@ function BotContextMenu({
   const zh = lang === 'zh'
   const menuRef = useRef<HTMLDivElement>(null)
   const pos = useClampedMenuPosition(menuRef, anchor)
-  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
+  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp, { cancelOnUnmount: true })
   const onClose = startClose
 
   useMenuDismissal(menuRef, onClose)
@@ -260,7 +260,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   const [expandedBotIds, setExpandedBotIds] = useState<Set<string>>(() => new Set())
   const [showAllTopicBotIds, setShowAllTopicBotIds] = useState<Set<string>>(() => new Set())
   const [newBotOpen, setNewBotOpen] = useState(false)
-  const [menuState, setMenuState] = useState<{ botId: string; anchor: ConversationMenuAnchor } | null>(null)
+  const [menuState, setMenuState, closeMenu] = useMenuOpening<{ botId: string; anchor: ConversationMenuAnchor }>()
   const listRef = useRef<HTMLDivElement>(null)
 
   const botIds = useMemo(() => bots.map((b) => b.id), [bots])
@@ -719,6 +719,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
 
       {menuState && menuBot && (
         <BotContextMenu
+          key={menuState.openSequence}
           bot={menuBot}
           anchor={menuState.anchor}
           lang={lang}
@@ -728,7 +729,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
           onTogglePause={() => void toggleBotPaused(menuBot)}
           onOpenFolder={() => void api.openLocalFile(menuBot.homePath).catch((err) => notifyError(botErrorMessage(err)))}
           onDelete={() => void deleteBot(menuBot)}
-          onClose={() => setMenuState(null)}
+          onClose={closeMenu}
         />
       )}
     </>
