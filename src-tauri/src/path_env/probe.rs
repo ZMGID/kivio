@@ -190,6 +190,13 @@ mod tests {
                         .spawn()
                         .unwrap(),
                 );
+                // libtest prints its banner before entering the descendant fixture.
+                // Let that write finish while the reader is still open.
+                let directory = std::path::PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+                assert!(wait_for_file(
+                    &directory.join("ready"),
+                    Duration::from_secs(3)
+                ));
                 println!("{LEADER_OUTPUT}");
                 io::stdout().flush().unwrap();
                 if mode == "timeout" {
@@ -198,6 +205,7 @@ mod tests {
             }
             "descendant" => {
                 let directory = std::path::PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+                std::fs::write(directory.join("ready"), b"started").unwrap();
                 if wait_for_file(&directory.join("resume"), Duration::from_secs(6)) {
                     std::fs::write(directory.join("continued"), b"alive").unwrap();
                 }
