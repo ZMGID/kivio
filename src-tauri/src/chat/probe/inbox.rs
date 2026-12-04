@@ -9,6 +9,23 @@ pub(super) struct ClaimedRequest {
 }
 
 pub(super) fn take_request(slot: &Path, claimed: &Path) -> io::Result<Option<ClaimedRequest>> {
+    // Windows can rename the same file through two handles opened on the
+    // source concurrently. Serialize the claim before either watcher opens it.
+    #[cfg(windows)]
+    let _claim_lock = {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(slot.with_file_name(".request-claim-lock"))?;
+        match lock.try_lock() {
+            Ok(()) => lock,
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    };
+
     match fs::rename(slot, claimed) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
