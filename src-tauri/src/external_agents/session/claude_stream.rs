@@ -696,6 +696,9 @@ pub struct ClaudeStreamJsonSession {
     /// 这个进程当前跑的模型（启动时来自 argv 的 `--model`，之后由 `set_model` 更新）。
     /// `None` = 启动时没指定（CLI 用它自己的默认）。用来判断「本轮要不要发 `set_model`」。
     active_model: Option<String>,
+    /// 当前会话实际生效的权限档位（启动来自 `--permission-mode`，后续随 `set_permission_mode`
+    /// 与 `EnterPlanMode` 批准同步），用于会话内切档而无需重启 `claude` 进程。
+    active_permission_mode: String,
     /// stderr 环形尾部（8KB）。**必须**是 `spawn_stderr_tail` 而不是 `drain_stderr`：
     /// 后者读到 EOF 才返回，长活进程下 `await` 会永久挂死（spec 第 4 条）。
     /// 出错路径 `take()` 走它取尾部折进诊断，`close()` 收尾时 join。
@@ -785,6 +788,10 @@ impl ClaudeStreamJsonSession {
                 active_model: crate::external_agents::providers::claude::claude_model_from_args(
                     args,
                 ),
+                active_permission_mode:
+                    crate::external_agents::providers::claude::claude_permission_mode_from_args(
+                        args,
+                    ),
                 stderr_tail: Some(stderr_tail),
                 stale_frames_left: 0,
                 idle_handler: None,
@@ -936,20 +943,92 @@ impl ClaudeStreamJsonSession {
         }
     }
 
+    /// 会话内切换权限档位（`set_permission_mode` 控制请求），等 ack 成功才更新本地状态；
+    /// 超时或 CLI 拒绝时返回 `NEEDS_RECONNECT`，退回带新 `--permission-mode` 换进程续接。
+    async fn apply_permission_mode_change(
+        &mut self,
+        sandbox: Option<&str>,
+        control: &mut mpsc::Receiver<SessionCommand>,
+    ) -> Result<(), String> {
+        let desired =
+            crate::external_agents::providers::claude::normalize_claude_permission_mode(sandbox);
+        if desired == self.active_permission_mode {
+            return Ok(());
+        }
+        let request_id = format!("kivio-set-mode-{}", Uuid::new_v4());
+        let line = set_permission_mode_request_line(&request_id, desired);
+        if self.stdin.write_all(line.as_bytes()).await.is_err() || self.stdin.flush().await.is_err()
+        {
+            return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
+        }
+
+        let deadline = tokio::time::Instant::now() + SET_MODEL_ACK_TIMEOUT;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
+            }
+            match control.try_recv() {
+                Ok(SessionCommand::Cancel) => return Err("cancelled".to_string()),
+                Ok(SessionCommand::Close) => return Err("closed".to_string()),
+                Ok(SessionCommand::Steer { accepted, .. }) => {
+                    let _ = accepted.send(false);
+                }
+                Ok(SessionCommand::RunTurn { done, .. }) => {
+                    let _ = done.send(Err("session busy".to_string()));
+                }
+                Ok(SessionCommand::StopTask { .. }) | Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return Err("control channel closed".to_string())
+                }
+            }
+            match self.next_line().await {
+                ReadStep::Line(line) => {
+                    let Some(frame) = crate::external_agents::spawn::parse_json_line(&line) else {
+                        continue;
+                    };
+                    match control_response_verdict(&frame, &request_id) {
+                        Some(true) => {
+                            self.active_permission_mode = desired.to_string();
+                            return Ok(());
+                        }
+                        Some(false) => {
+                            return Err(
+                                crate::external_agents::session::acp::NEEDS_RECONNECT.to_string()
+                            )
+                        }
+                        None => {
+                            if let InboundFrame::Reply(line) = classify_inbound_frame(&frame, false)
+                            {
+                                let _ = self.stdin.write_all(line.as_bytes()).await;
+                                let _ = self.stdin.flush().await;
+                            }
+                        }
+                    }
+                }
+                ReadStep::Idle => continue,
+                ReadStep::Eof | ReadStep::Fatal(_) => {
+                    return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string())
+                }
+            }
+        }
+    }
+
     pub async fn run_turn(
         &mut self,
         delivery: &TurnDelivery,
         prompt: &str,
         model: Option<&str>,
+        sandbox: Option<&str>,
         images: &[ImageBlock],
         events: &mpsc::Sender<UnifiedAgentEvent>,
         control: &mut mpsc::Receiver<SessionCommand>,
         approvals: Option<ApprovalBridge>,
         turn_cancelled: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<(), String> {
-        // 换模型：先在**会话内**试一次 `set_model`，不行才退回换进程。
-        // 必须排在写 prompt 之前 —— 否则这一轮的问题已经喂给旧模型了。
+        // 换模型与权限档位：先在**会话内**试控制请求，不行才退回换进程。
+        // 必须排在写 prompt 之前 —— 否则这一轮的问题已经按旧配置跑起来了。
         self.apply_model_change(model, control).await?;
+        self.apply_permission_mode_change(sandbox, control).await?;
 
         if turn_cancelled.is_some_and(|token| token.is_cancelled()) {
             return Err("cancelled".into());
@@ -1173,6 +1252,9 @@ impl ClaudeStreamJsonSession {
                         // 失败了要让用户看见，而不是留他对着一个「批准了却还在计划档」的会话。
                         pending_mode_switch = Some((request_id, mode.to_string()));
                     }
+                    if is_enter_plan_mode(&entry.tool_name) && decision.approved {
+                        self.active_permission_mode = "plan".to_string();
+                    }
                     let line = approval_response_line_with_permissions(
                         &entry.request_id,
                         decision.approved,
@@ -1305,7 +1387,9 @@ impl ClaudeStreamJsonSession {
             // 计划档里，它接下来每一次编辑都会被挡回去，界面上却什么都看不出来。
             if let Some((request_id, mode)) = pending_mode_switch.as_ref() {
                 if let Some(ok) = control_response_verdict(&value, request_id) {
-                    if !ok {
+                    if ok {
+                        self.active_permission_mode = mode.clone();
+                    } else {
                         let _ = events
                             .send(UnifiedAgentEvent::TextDelta {
                                 delta: format!(
@@ -1774,6 +1858,7 @@ pub fn spawn_claude_stream_session_actor_with_sink(
                     cancelled,
                     prompt,
                     model,
+                    sandbox,
                     images,
                     events,
                     done,
@@ -1795,6 +1880,7 @@ pub fn spawn_claude_stream_session_actor_with_sink(
                             &delivery,
                             &prompt,
                             model.as_deref(),
+                            sandbox.as_deref(),
                             &images,
                             &events,
                             &mut rx,
@@ -1802,7 +1888,16 @@ pub fn spawn_claude_stream_session_actor_with_sink(
                             cancelled.as_ref(),
                         )
                         .await;
+                    let lost = result.as_ref().err().is_some_and(|error| {
+                        error == "closed"
+                            || error
+                                == crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                    });
                     let _ = done.send(result);
+                    if lost {
+                        session.close().await;
+                        return;
+                    }
                 }
                 // 轮次之间没有可注入的对象：回 false 让前端把这条留在队列里、
                 // 轮末按普通消息发出去（绝不静默吞掉）。
@@ -1991,6 +2086,7 @@ mod tests {
                 prompt: "first".into(),
                 model: None,
                 reasoning: None,
+                sandbox: None,
                 images: vec![],
                 extra_writable_roots: vec![],
                 events: events.clone(),
@@ -2072,6 +2168,7 @@ mod tests {
                 prompt: "next".into(),
                 model: None,
                 reasoning: None,
+                sandbox: None,
                 images: vec![],
                 extra_writable_roots: vec![],
                 events,
@@ -2152,6 +2249,111 @@ mod tests {
             assert_eq!(session.active_model.as_deref(), Some("model-after"));
             session.close().await;
         }
+    }
+
+    #[test]
+    fn permission_mode_ack_peer() {
+        let Some(mode) = std::env::var("KIVIO_PERMISSION_MODE_PEER").ok() else {
+            return;
+        };
+        use std::io::{BufRead, Write};
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["request"]["subtype"], "set_permission_mode");
+            let reply = if mode == "error" {
+                serde_json::json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "error",
+                        "request_id": request["request_id"],
+                        "error": "unsupported permission mode"
+                    }
+                })
+            } else {
+                serde_json::json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": request["request_id"],
+                        "response": { "mode": request["request"]["mode"] }
+                    }
+                })
+            };
+            println!("{reply}");
+            std::io::stdout().flush().unwrap();
+            if mode == "error" {
+                break;
+            }
+        }
+        std::process::exit(0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permission_mode_switches_in_session_and_falls_back_to_reconnect_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = std::env::current_exe().unwrap();
+        let exe_escaped = exe.to_string_lossy().replace('\'', "'\\''");
+        let dir = tempfile::tempdir().unwrap();
+
+        let ok_bin = dir.path().join("claude-perm-ok");
+        std::fs::write(
+            &ok_bin,
+            format!(
+                "#!/bin/sh\nKIVIO_PERMISSION_MODE_PEER=ok exec '{exe_escaped}' --exact external_agents::session::claude_stream::tests::permission_mode_ack_peer --nocapture\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut session = ClaudeStreamJsonSession::connect(&ok_bin, &[], dir.path())
+            .await
+            .unwrap();
+        assert_eq!(session.active_permission_mode, "bypassPermissions");
+        let (_tx, mut control) = mpsc::channel(8);
+        // Matching default ("bypassPermissions" when sandbox is None) sends no RPC.
+        session
+            .apply_permission_mode_change(None, &mut control)
+            .await
+            .unwrap();
+        assert_eq!(session.active_permission_mode, "bypassPermissions");
+        // Switch bypassPermissions -> plan -> default -> bypassPermissions in-session.
+        for (target, expected) in [
+            (Some("plan"), "plan"),
+            (Some("default"), "default"),
+            (None, "bypassPermissions"),
+        ] {
+            session
+                .apply_permission_mode_change(target, &mut control)
+                .await
+                .unwrap();
+            assert_eq!(session.active_permission_mode, expected);
+        }
+        session.close().await;
+
+        let err_bin = dir.path().join("claude-perm-err");
+        std::fs::write(
+            &err_bin,
+            format!(
+                "#!/bin/sh\nKIVIO_PERMISSION_MODE_PEER=error exec '{exe_escaped}' --exact external_agents::session::claude_stream::tests::permission_mode_ack_peer --nocapture\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&err_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut failing = ClaudeStreamJsonSession::connect(&err_bin, &[], dir.path())
+            .await
+            .unwrap();
+        let err = failing
+            .apply_permission_mode_change(Some("plan"), &mut control)
+            .await
+            .expect_err("error control_response must trigger reconnect");
+        assert_eq!(err, crate::external_agents::session::acp::NEEDS_RECONNECT);
+        failing.close().await;
     }
 
     // ---- 取消后的两道防御（纯函数 + 单测，spec 第 13 条）----
@@ -2941,6 +3143,7 @@ mod live_tests {
                 prompt: prompt.to_string(),
                 model: None,
                 reasoning: None,
+                sandbox: None,
                 images: vec![],
                 extra_writable_roots: vec![],
                 events: etx,
@@ -3039,6 +3242,7 @@ mod live_tests {
                 prompt: prompt.to_string(),
                 model: Some(model.to_string()),
                 reasoning: None,
+                sandbox: None,
                 images: vec![],
                 extra_writable_roots: vec![],
                 events: etx,

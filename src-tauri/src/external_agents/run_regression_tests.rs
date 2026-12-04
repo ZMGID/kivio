@@ -2432,7 +2432,7 @@ fn subagent_completion_waits_for_the_parent_message_to_be_saved() {
                     agent_id: "claude".into(),
                     cwd: String::new(),
                     launch_config: LaunchConfig::default(),
-                    last_activity: Instant::now(),
+                    last_activity: crate::external_agents::session::live::ActivityStamp::now(),
                     child_pid: None,
                     turns_served: 1,
                     busy: Arc::new(AtomicBool::new(false)),

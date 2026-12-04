@@ -254,7 +254,7 @@ pub(crate) fn normalize_codex_sandbox(sandbox: Option<&str>) -> &'static str {
 pub(crate) const CODEX_PLAN_MODE: &str = "plan";
 
 /// 线程握手用的真实沙盒档：计划档只读。
-fn codex_thread_sandbox(tier: &str) -> &'static str {
+pub(crate) fn codex_thread_sandbox(tier: &str) -> &'static str {
     match tier {
         CODEX_PLAN_MODE => "read-only",
         "danger-full-access" => "danger-full-access",
@@ -2471,6 +2471,12 @@ impl CodexAppServerSession {
         self.child.id()
     }
 
+    pub(crate) fn apply_turn_sandbox(&mut self, sandbox: Option<&str>) {
+        if let Some(sandbox) = sandbox {
+            self.plan_mode = normalize_codex_sandbox(Some(sandbox)) == CODEX_PLAN_MODE;
+        }
+    }
+
     /// Run one turn over the live thread. Emits events into `events`; polls `control` so an
     /// incoming `Cancel` sends `turn/interrupt` (without killing the process). Does NOT close stdin.
     pub async fn run_turn(
@@ -2504,7 +2510,9 @@ impl CodexAppServerSession {
                         break result.map_err(|_| "加载 Codex Skill 超时，请重试。".to_string())??;
                     }
                     command = control.recv() => match command {
-                        Some(SessionCommand::Cancel) => return Err("cancelled".into()),
+                        Some(SessionCommand::Cancel) => {
+                            return Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.into());
+                        }
                         Some(SessionCommand::Close) | None => return Err("closed".into()),
                         Some(SessionCommand::Steer { accepted, .. }) => { let _ = accepted.send(false); }
                         Some(SessionCommand::RunTurn { done, .. }) => { let _ = done.send(Err("session busy".into())); }
@@ -2568,19 +2576,35 @@ impl CodexAppServerSession {
             (String, String, oneshot::Sender<bool>),
         > = std::collections::HashMap::new();
         let mut pending_requests = std::collections::HashMap::<String, CodexPendingRequest>::new();
+        let mut cancel_deadline: Option<tokio::time::Instant> = None;
+        let mut interrupt_rpc_id: Option<u64> = None;
+        let mut interrupt_acked = false;
+        let mut turn_settled = false;
+        let mut turn_rpc_settled = false;
         loop {
             match control.try_recv() {
                 Ok(SessionCommand::Cancel) => {
-                    let iid = self.next_id;
-                    self.next_id += 1;
-                    let _ = write_rpc(
-                        &mut self.stdin,
-                        iid,
-                        "turn/interrupt",
-                        turn_interrupt_params(&self.thread_id, self.active_turn_id.as_deref()),
-                    )
-                    .await;
-                    return Err("cancelled".to_string());
+                    for (_, (_, _, accepted)) in pending_steers.drain() {
+                        let _ = accepted.send(false);
+                    }
+                    for (interaction_id, request) in pending_requests.drain() {
+                        if answer_pending_codex_request(&mut self.stdin, &request, None)
+                            .await
+                            .is_err()
+                        {
+                            return Err(
+                                crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                    .to_string(),
+                            );
+                        }
+                        let _ = events
+                            .send(UnifiedAgentEvent::InteractionResolved { interaction_id })
+                            .await;
+                    }
+                    if cancel_deadline.is_none() {
+                        cancel_deadline =
+                            Some(tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT);
+                    }
                 }
                 Ok(SessionCommand::Close) => return Err("closed".to_string()),
                 Ok(SessionCommand::Steer {
@@ -2595,8 +2619,8 @@ impl CodexAppServerSession {
                     // turn id —— 那是服务端给的字符串，不是我们的 JSON-RPC 请求 id，所以只能
                     // 从通知里抓（每条通知的 params 都带 turnId）。还没抓到就说明这一轮还没
                     // 真正开始，此时无从注入，回 false 让调用方按普通消息在轮末发。
-                    match self.active_turn_id.clone() {
-                        Some(expected_turn_id) => {
+                    match (cancel_deadline, self.active_turn_id.clone()) {
+                        (None, Some(expected_turn_id)) => {
                             let rpc_id = self.next_id;
                             self.next_id += 1;
                             let mut input = vec![json!({ "type": "text", "text": text })];
@@ -2617,7 +2641,7 @@ impl CodexAppServerSession {
                                 }
                             }
                         }
-                        None => {
+                        _ => {
                             let _ = accepted.send(false);
                         }
                     }
@@ -2692,24 +2716,95 @@ impl CodexAppServerSession {
                 }
             }
 
-            let line = match timeout(Duration::from_millis(200), self.reader.next_line()).await {
+            if let Some(deadline) = cancel_deadline {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(
+                        crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string(),
+                    );
+                }
+                if interrupt_rpc_id.is_none() && !turn_settled {
+                    if let Some(active_turn) = self.active_turn_id.clone() {
+                        let iid = self.next_id;
+                        self.next_id += 1;
+                        if write_rpc(
+                            &mut self.stdin,
+                            iid,
+                            "turn/interrupt",
+                            turn_interrupt_params(&self.thread_id, Some(active_turn.as_str())),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return Err(
+                                crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                    .to_string(),
+                            );
+                        }
+                        interrupt_rpc_id = Some(iid);
+                    }
+                }
+            }
+
+            let read_window = cancel_deadline.map_or(Duration::from_millis(200), |deadline| {
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(Duration::from_millis(200))
+            });
+            let line = match timeout(read_window, self.reader.next_line()).await {
                 Ok(Ok(Some(l))) => l,
                 Ok(Ok(None)) => {
+                    if cancel_deadline.is_some() {
+                        return Err(
+                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                .to_string(),
+                        );
+                    }
                     return Err(turn_state
                         .terminal_error
                         .take()
-                        .unwrap_or_else(|| "codex app-server exited mid-turn".to_string()))
+                        .unwrap_or_else(|| "codex app-server exited mid-turn".to_string()));
                 }
-                Ok(Err(e)) => return Err(e.to_string()),
+                Ok(Err(e)) => {
+                    if cancel_deadline.is_some() {
+                        return Err(
+                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                .to_string(),
+                        );
+                    }
+                    return Err(e.to_string());
+                }
                 Err(_) => continue,
             };
             if line.trim().is_empty() {
                 continue;
             }
-            let value: Value = serde_json::from_str(line.trim())
-                .map_err(|error| format!("invalid Codex JSON: {error}"))?;
-            let frame = decode_codex_frame(&value)?;
+            let value: Value = serde_json::from_str(line.trim()).map_err(|error| {
+                if cancel_deadline.is_some() {
+                    crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string()
+                } else {
+                    format!("invalid Codex JSON: {error}")
+                }
+            })?;
+            let frame = decode_codex_frame(&value).map_err(|error| {
+                if cancel_deadline.is_some() {
+                    crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string()
+                } else {
+                    error
+                }
+            })?;
             if let CodexFrame::Request { method, id, params } = frame {
+                if cancel_deadline.is_some() {
+                    if decline_codex_server_request(&mut self.stdin, method, id, params)
+                        .await
+                        .is_err()
+                    {
+                        return Err(
+                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                .to_string(),
+                        );
+                    }
+                    continue;
+                }
                 queue_codex_server_request(
                     &mut self.stdin,
                     method,
@@ -2819,11 +2914,27 @@ impl CodexAppServerSession {
                     CodexMapResult::Continue => {}
                     CodexMapResult::TurnEnded => {
                         self.active_turn_id = None;
-                        return Ok(());
+                        if cancel_deadline.is_some() {
+                            turn_settled = true;
+                            if turn_rpc_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked)
+                            {
+                                return Err("cancelled".to_string());
+                            }
+                        } else {
+                            return Ok(());
+                        }
                     }
                     CodexMapResult::TurnFailed(message) => {
                         self.active_turn_id = None;
-                        return Err(message);
+                        if cancel_deadline.is_some() {
+                            turn_settled = true;
+                            if turn_rpc_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked)
+                            {
+                                return Err("cancelled".to_string());
+                            }
+                        } else {
+                            return Err(message);
+                        }
                     }
                 }
                 continue;
@@ -2832,8 +2943,15 @@ impl CodexAppServerSession {
                 unreachable!()
             };
             if let Some(rpc_id) = id.as_u64() {
+                if interrupt_rpc_id == Some(rpc_id) {
+                    interrupt_acked = true;
+                    if turn_settled && turn_rpc_settled {
+                        return Err("cancelled".to_string());
+                    }
+                    continue;
+                }
                 if let Some((steer_id, steer_text, accepted)) = pending_steers.remove(&rpc_id) {
-                    let ok = outcome.is_ok();
+                    let ok = cancel_deadline.is_none() && outcome.is_ok();
                     let _ = accepted.send(ok);
                     if ok {
                         let _ = events
@@ -2847,6 +2965,30 @@ impl CodexAppServerSession {
                 }
             }
             if id != &json!(turn_id) {
+                continue;
+            }
+            turn_rpc_settled = true;
+            if cancel_deadline.is_some() {
+                if let Ok(result) = outcome {
+                    if let Some(turn) = result
+                        .pointer("/turn/id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        if self.active_turn_id.is_none() {
+                            self.seen_turn_ids.insert(turn.to_string());
+                            self.active_turn_id = Some(turn.to_string());
+                        }
+                    }
+                    if turn_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked) {
+                        return Err("cancelled".to_string());
+                    }
+                } else {
+                    turn_settled = true;
+                    if interrupt_rpc_id.is_none_or(|_| interrupt_acked) {
+                        return Err("cancelled".to_string());
+                    }
+                }
                 continue;
             }
             let result = outcome.map_err(|error| codex_error_message(error))?;
@@ -2888,11 +3030,38 @@ impl CodexAppServerSession {
     }
 }
 
+const CODEX_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_200);
+
 struct CodexPendingRequest {
     id: Value,
     method: String,
     params: Value,
     deadline: Option<tokio::time::Instant>,
+}
+
+async fn decline_codex_server_request(
+    stdin: &mut (impl AsyncWrite + Unpin),
+    method: &str,
+    id: &Value,
+    params: &Value,
+) -> Result<(), String> {
+    let interaction = method == "item/tool/requestUserInput" || is_codex_elicitation(method);
+    let approval = is_codex_tool_approval(method);
+    if !interaction && !approval {
+        return write_rpc_result(
+            stdin,
+            id,
+            approval_deny_response(method, false).unwrap_or_else(unknown_server_request_result),
+        )
+        .await;
+    }
+    let request = CodexPendingRequest {
+        id: id.clone(),
+        method: method.to_string(),
+        params: params.clone(),
+        deadline: None,
+    };
+    answer_pending_codex_request(stdin, &request, None).await
 }
 
 async fn queue_codex_server_request(
@@ -3901,6 +4070,7 @@ pub fn spawn_codex_session_actor(
                     prompt,
                     model,
                     reasoning,
+                    sandbox,
                     images,
                     extra_writable_roots,
                     events,
@@ -3913,6 +4083,7 @@ pub fn spawn_codex_session_actor(
                         let _ = done.send(Err("cancelled".into()));
                         continue;
                     }
+                    session.apply_turn_sandbox(sandbox.as_deref());
                     // Invariant (A4): `run_turn` sends every `event` before returning, and mpsc
                     // preserves order, so the caller's post-`done` drain sees them all. `done.send`
                     // stays LAST.
@@ -3930,7 +4101,11 @@ pub fn spawn_codex_session_actor(
                             cancelled.as_ref(),
                         )
                         .await;
-                    let closed = result.as_ref().err().is_some_and(|error| error == "closed");
+                    let closed = result.as_ref().err().is_some_and(|error| {
+                        error == "closed"
+                            || error
+                                == crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                    });
                     let _ = done.send(result);
                     if closed {
                         session.close().await;
@@ -4269,6 +4444,7 @@ mod tests {
                     prompt: "SECRET-prompt".into(),
                     model: None,
                     reasoning: None,
+                    sandbox: None,
                     images: vec![],
                     extra_writable_roots: vec![],
                     events,
@@ -5395,6 +5571,7 @@ mod tests {
                     prompt: prompt.to_string(),
                     model: None,
                     reasoning: None,
+                    sandbox: None,
                     images: vec![],
                     extra_writable_roots: vec![],
                     events: etx,
@@ -6022,6 +6199,7 @@ mod tests {
                 prompt: prompt.to_string(),
                 model: None,
                 reasoning: None,
+                sandbox: None,
                 images: Vec::new(),
                 extra_writable_roots: Vec::new(),
                 events: events_tx,
@@ -6098,6 +6276,7 @@ mod tests {
                     .to_string(),
                 model: None,
                 reasoning: None,
+                sandbox: None,
                 images: Vec::new(),
                 extra_writable_roots: Vec::new(),
                 events: events_tx,
@@ -7473,6 +7652,236 @@ mod tests {
                 ("thr_1", "completed", Some("continued subagent response")),
             ]
         );
+    }
+
+    #[test]
+    fn codex_cancel_mock_peer() {
+        if std::env::var_os("KIVIO_CODEX_CANCEL_PEER").is_none() {
+            return;
+        }
+        use std::io::{BufRead, Write};
+        println!("KIVIO_REPLAY_READY");
+        std::io::stdout().flush().unwrap();
+        let stdin = std::io::stdin();
+        let mut lines = stdin.lock().lines();
+
+        // Turn 1: client sends turn/start and immediately cancels before turn/started arrives.
+        let start1: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(start1["method"], "turn/start");
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "turn/started",
+                "params": { "threadId": "thr_live", "turn": { "id": "turn_1", "status": "inProgress" } }
+            })
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": start1["id"],
+                "result": { "turn": { "id": "turn_1" } }
+            })
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "srv_perm_1",
+                "method": "item/commandExecution/requestApproval",
+                "params": { "threadId": "thr_live", "turnId": "turn_1", "itemId": "cmd_1", "command": "rm -rf tmp" }
+            })
+        );
+        std::io::stdout().flush().unwrap();
+
+        // Expect both the declined server request and `turn/interrupt` carrying `turnId: "turn_1"`.
+        let mut interrupt_id = None;
+        let mut declined_perm = false;
+        while interrupt_id.is_none() || !declined_perm {
+            let frame: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            if frame.get("method").and_then(Value::as_str) == Some("turn/interrupt") {
+                assert_eq!(frame["params"]["threadId"], "thr_live");
+                assert_eq!(frame["params"]["turnId"], "turn_1");
+                interrupt_id = Some(frame["id"].clone());
+            } else if frame.get("id") == Some(&json!("srv_perm_1")) {
+                assert_eq!(frame["result"]["decision"], "decline");
+                declined_perm = true;
+            }
+        }
+        println!(
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": interrupt_id.unwrap(), "result": {} })
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": { "threadId": "thr_live", "turn": { "id": "turn_1", "status": "interrupted" } }
+            })
+        );
+        std::io::stdout().flush().unwrap();
+
+        // Turn 2 on the same live session: verifies no leftover frames corrupt the next turn,
+        // and verifies collaborationMode switches from plan -> default when sandbox changes.
+        let start2: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(start2["method"], "turn/start");
+        assert_eq!(start2["params"]["collaborationMode"]["mode"], "default");
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": start2["id"],
+                "result": { "turn": { "id": "turn_2" } }
+            })
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "turn/started",
+                "params": { "threadId": "thr_live", "turn": { "id": "turn_2", "status": "inProgress" } }
+            })
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "thr_live", "turnId": "turn_2", "itemId": "msg_2", "delta": "reused ok" }
+            })
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": { "threadId": "thr_live", "turn": { "id": "turn_2", "status": "completed" } }
+            })
+        );
+        std::io::stdout().flush().unwrap();
+
+        // Turn 3: cancel followed by EOF without turn/completed -> CANCELLED_SESSION_LOST.
+        let start3: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(start3["method"], "turn/start");
+        std::process::exit(0);
+    }
+
+    #[tokio::test]
+    async fn codex_cancel_waits_for_turn_id_drains_cleanly_and_marks_lost_on_eof() {
+        use crate::proc::NoConsoleWindow;
+        let exe = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = crate::external_agents::spawn::AgentChild::spawn(
+            tokio::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "external_agents::session::codex_app_server::tests::codex_cancel_mock_peer",
+                    "--nocapture",
+                ])
+                .env("KIVIO_CODEX_CANCEL_PEER", "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .no_console_window()
+                .kill_on_drop(true),
+        )
+        .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+        crate::external_agents::replay_tests::ready(&mut reader).await;
+
+        let mut session = CodexAppServerSession {
+            stdin,
+            reader,
+            stderr_tail: crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take()),
+            child,
+            thread_id: "thr_live".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            cli_bin: exe,
+            next_id: 10,
+            emitted_tools: HashSet::new(),
+            active_turn_id: None,
+            seen_turn_ids: HashSet::new(),
+            child_threads: CodexChildThreads::default(),
+            approval_policy: "on-request",
+            sandbox_policy: json!({"type": "readOnly"}),
+            plan_mode: true,
+            thread_model: Some("gpt-5.5".into()),
+            service_tier: None,
+        };
+
+        let (commands, mut control) = mpsc::channel(8);
+        let _keep = commands.clone();
+        let (events, mut output) = mpsc::channel(32);
+
+        // Turn 1: queue Cancel before turn/started arrives; must wait for turn_1, send
+        // turn/interrupt, decline srv_perm_1, drain turn/completed, and return "cancelled".
+        commands.send(SessionCommand::Cancel).await.unwrap();
+        let res1 = session
+            .run_turn(
+                &TurnDelivery::default(),
+                "plan something",
+                None,
+                None,
+                &[],
+                &[],
+                &events,
+                &mut control,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(res1, Err("cancelled".to_string()));
+
+        // Turn 2: switch from plan -> read-only in-session and reuse the exact same session.
+        session.apply_turn_sandbox(Some("read-only"));
+        assert!(!session.plan_mode);
+        let res2 = session
+            .run_turn(
+                &TurnDelivery::default(),
+                "continue",
+                None,
+                None,
+                &[],
+                &[],
+                &events,
+                &mut control,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(res2, Ok(()));
+        let mut text = String::new();
+        while let Ok(ev) = output.try_recv() {
+            if let UnifiedAgentEvent::TextItemDelta { delta, .. } = ev {
+                text.push_str(&delta);
+            }
+        }
+        assert_eq!(text, "reused ok");
+
+        // Turn 3: cancel when peer exits before turn/completed -> CANCELLED_SESSION_LOST.
+        commands.send(SessionCommand::Cancel).await.unwrap();
+        let res3 = session
+            .run_turn(
+                &TurnDelivery::default(),
+                "broken cancel",
+                None,
+                None,
+                &[],
+                &[],
+                &events,
+                &mut control,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            res3,
+            Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string())
+        );
+        session.close().await;
     }
 }
 

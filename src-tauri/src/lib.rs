@@ -351,9 +351,7 @@ pub fn run() {
                         let Some(state) = sweeper.try_state::<AppState>() else {
                             continue;
                         };
-                        state.external_live_sessions().sweep_idle(
-                            crate::external_agents::session::live::LIVE_SESSION_IDLE_TTL,
-                        );
+                        state.external_live_sessions().sweep_default_idle();
                     }
                 });
             }

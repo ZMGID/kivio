@@ -973,7 +973,10 @@ fn extract_acp_current(value: &Value) -> (Option<String>, Option<String>) {
                 }
                 if current_reasoning.is_none() {
                     current_reasoning = meta
-                        .and_then(|m| m.get("reasoningEffort"))
+                        .and_then(|m| {
+                            m.get("reasoningEffort")
+                                .or_else(|| m.get("defaultReasoningEffort"))
+                        })
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
@@ -2485,6 +2488,7 @@ pub struct AcpSession {
     child: Child,
     stdin: AgentStdin,
     reader: Lines<BufReader<AgentStdout>>,
+    agent_id: String,
     session_id: String,
     prompt_tail: AcpPromptTail,
     grok_subagents: Option<GrokSubagents>,
@@ -2511,12 +2515,17 @@ pub struct AcpSession {
     /// selector (such as Orchestrator), omit the option rather than reconnecting in a loop.
     reasoning_via_config_only: bool,
     /// Normalized model/reasoning the live session currently reflects, for mid-turn change
-    /// detection (N3). `None` = agent default.
+    /// detection (N3). `None` = agent default when the CLI did not advertise an initial model id.
     current_model: Option<String>,
+    /// Model id advertised by the CLI at handshake before any explicit override — used to avoid
+    /// redundant `set_config_option` after catalog backfill and to restore CLI default on `"default"`.
+    default_model: Option<String>,
     current_reasoning: Option<String>,
     /// Reasoning level advertised by the CLI at handshake or model switch, before any
     /// explicit override — used to restore CLI default when `"default"` is not offered.
     default_reasoning: Option<String>,
+    mode_state: Value,
+    current_mode: Option<String>,
     model_catalog: AcpModelCatalog,
     terminals: Option<AcpTerminalHost>,
     pending_fallback_instructions: Option<String>,
@@ -2525,6 +2534,9 @@ pub struct AcpSession {
 /// Sentinel returned by `run_turn` when a config change (reasoning without a config option) can
 /// only take effect by relaunching the CLI with new args — `run_persistent_turn` reconnects fresh.
 pub const NEEDS_RECONNECT: &str = "__needs_reconnect__";
+/// Sentinel returned by `connect` when an ACP agent does not support resuming a prior session
+/// (`loadSession` not advertised or `session/load` rejected with `-32601 Method not found`).
+pub const UNSUPPORTED_ACP_RESUME: &str = "__acp_resume_unsupported__";
 
 fn normalize_opt(value: Option<&str>) -> Option<String> {
     value
@@ -2663,6 +2675,70 @@ fn mode_set_rpc(
     )))
 }
 
+fn acp_current_mode(result: &Value) -> Option<String> {
+    if let Some(current) = result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options.iter().find(|option| {
+                option.get("category").and_then(Value::as_str) == Some("mode")
+                    && option
+                        .get("type")
+                        .map_or(true, |kind| kind.as_str() == Some("select"))
+            })
+        })
+        .and_then(|option| option.get("currentValue"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        return Some(current.to_string());
+    }
+    result
+        .get("modes")
+        .and_then(|modes| modes.get("currentModeId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+}
+
+fn refresh_acp_mode_state(state: &mut Value, response: &Value, applied_mode: Option<&str>) {
+    if !state.is_object() {
+        *state = json!({});
+    }
+    if let Some(options) = response.get("configOptions") {
+        state["configOptions"] = options.clone();
+    } else if let Some(mode) = applied_mode {
+        if let Some(options) = state.get_mut("configOptions").and_then(Value::as_array_mut) {
+            for option in options {
+                if option.get("category").and_then(Value::as_str) == Some("mode") {
+                    option["currentValue"] = json!(mode);
+                }
+            }
+        }
+    }
+    if let Some(modes) = response.get("modes") {
+        state["modes"] = modes.clone();
+    } else if let Some(mode) = applied_mode {
+        if let Some(modes) = state.get_mut("modes").and_then(Value::as_object_mut) {
+            modes.insert("currentModeId".to_string(), json!(mode));
+        }
+    }
+}
+
+fn desired_acp_session_mode<'a>(agent_id: &str, mode: Option<&'a str>) -> Option<&'a str> {
+    match agent_id {
+        "opencode" => {
+            mode.map(|m| crate::external_agents::providers::opencode::session_mode(Some(m)))
+        }
+        "antigravity" => mode
+            .map(str::trim)
+            .filter(|m| matches!(*m, "plan" | "accept-edits")),
+        _ => None,
+    }
+}
+
 fn acp_reasoning_state(value: &Value) -> (Option<String>, bool) {
     let (options, current) = extract_acp_reasoning(value);
     let supports_default = options
@@ -2711,6 +2787,7 @@ fn reasoning_action(
             _ => ReasoningAction::NoChange,
         },
         (None, _) if via_config_only => ReasoningAction::NoChange,
+        (None, None) if current == default_reasoning => ReasoningAction::NoChange,
         (None, _) => ReasoningAction::Reconnect,
     }
 }
@@ -2846,17 +2923,25 @@ impl AcpSession {
             // One Kivio conversation ↔ one native session id: load failure must
             // surface (caller only starts fresh when the CLI says the id is gone).
             let resume_session = resume_session.filter(|id| !id.is_empty());
+            let supports_antigravity_resume = antigravity
+                && init_result
+                    .pointer("/agentCapabilities/sessionCapabilities/resume")
+                    .is_some_and(Value::is_object);
+            let supports_load = init_result
+                .pointer("/agentCapabilities/loadSession")
+                .and_then(Value::as_bool)
+                == Some(true)
+                || supports_antigravity_resume;
             let mut model_catalog =
                 AcpModelCatalog::from_initialize(&init_result, resume_session.is_some());
             let mut next_id: u64 = 2;
             let (result, session_id, pending_fallback_instructions) = match resume_session {
                 Some(sid) => {
+                    if !antigravity && !supports_load {
+                        return Err(UNSUPPORTED_ACP_RESUME.to_string());
+                    }
                     let mut attempts = Vec::new();
-                    if antigravity
-                        && init_result
-                            .pointer("/agentCapabilities/sessionCapabilities/resume")
-                            .is_some_and(Value::is_object)
-                    {
+                    if supports_antigravity_resume {
                         attempts.push(("session/resume", cli_protocol_cwd(resolved_bin, cwd)));
                     }
                     attempts.extend(
@@ -2907,6 +2992,13 @@ impl AcpSession {
                                 }
                                 loaded = Some(result);
                                 break;
+                            }
+                            Err(err)
+                                if method == "session/load"
+                                    && (err.to_ascii_lowercase().contains("method not found")
+                                        || err.contains("-32601")) =>
+                            {
+                                return Err(UNSUPPORTED_ACP_RESUME.to_string());
                             }
                             Err(err) if is_missing_acp_session_error(&err)
                                 || (method == "session/resume" && err == format!("Failed to read session {sid}; retry, or load it with session/load")) =>
@@ -2965,11 +3057,16 @@ impl AcpSession {
             if let Some(host) = &mut terminals {
                 host.set_session_id(session_id.clone());
             }
+            let mut mode_state = result.clone();
+            let mut current_mode = acp_current_mode(&mode_state);
+            let mut advertised_model_reasoning =
+                normalize_opt(extract_acp_current(&result).1.as_deref());
             let (mut model_config_id, mut reasoning_config_id) = find_config_ids(&result);
             let (mut current_reasoning, mut reasoning_supports_default) =
                 acp_reasoning_state(&result);
 
             // Optional model selection (set_config_option / set_model), mirroring run_acp_session.
+            let default_model = model_catalog.current_model.clone();
             let chosen_model = normalize_opt(model);
             if let Some(chosen) = chosen_model.as_deref() {
                 let (set_method, set_params) =
@@ -2987,10 +3084,18 @@ impl AcpSession {
                 )
                 .await?
                 .into_result()?;
+                if selected.get("configOptions").is_some() || selected.get("modes").is_some() {
+                    refresh_acp_mode_state(&mut mode_state, &selected, None);
+                    current_mode = acp_current_mode(&mode_state).or(current_mode);
+                }
                 if selected.get("configOptions").is_some() {
                     (model_config_id, reasoning_config_id) = find_config_ids(&selected);
                     (current_reasoning, reasoning_supports_default) =
                         acp_reasoning_state(&selected);
+                }
+                if selected.get("models").is_some() {
+                    advertised_model_reasoning =
+                        normalize_opt(extract_acp_current(&selected).1.as_deref());
                 }
                 next_id += 1;
             }
@@ -3002,7 +3107,8 @@ impl AcpSession {
             };
             let required_mode = antigravity && matches!(mode, Some("plan" | "accept-edits"))
                 || opencode && (mode == Some("plan") || resume_session.is_some());
-            let selected = mode_set_rpc(&session_id, &result, mode);
+            let selected = mode_set_rpc(&session_id, &mode_state, mode);
+            let already_in_mode = matches!(selected, Ok(None)) && mode.is_some();
             let rpc = if required_mode {
                 selected?
             } else {
@@ -3022,9 +3128,16 @@ impl AcpSession {
                 )
                 .await?;
                 if required_mode || opencode {
-                    selected.into_result()?;
+                    let applied = selected.into_result()?;
+                    refresh_acp_mode_state(&mut mode_state, &applied, mode);
+                    current_mode = mode.map(str::to_string);
+                } else if let Ok(applied) = selected.into_result() {
+                    refresh_acp_mode_state(&mut mode_state, &applied, mode);
+                    current_mode = mode.map(str::to_string);
                 }
                 next_id += 1;
+            } else if already_in_mode {
+                current_mode = mode.map(str::to_string);
             }
 
             Ok::<_, String>((
@@ -3033,16 +3146,17 @@ impl AcpSession {
                     .pointer("/agentInfo/name")
                     .and_then(Value::as_str)
                     == Some("Kimi Code CLI"),
-                init_result
-                    .pointer("/agentCapabilities/loadSession")
-                    .and_then(Value::as_bool)
-                    == Some(true),
+                supports_load,
                 next_id,
                 model_config_id,
                 reasoning_config_id,
                 reasoning_supports_default,
-                chosen_model,
+                chosen_model.or_else(|| default_model.clone()),
+                default_model,
                 current_reasoning,
+                advertised_model_reasoning,
+                mode_state,
+                current_mode,
                 model_catalog,
                 pending_fallback_instructions,
             ))
@@ -3059,27 +3173,34 @@ impl AcpSession {
                 reasoning_config_id,
                 reasoning_supports_default,
                 current_model,
+                default_model,
                 current_reasoning,
+                advertised_model_reasoning,
+                mode_state,
+                current_mode,
                 model_catalog,
                 pending_fallback_instructions,
             )) => {
-                // Config options report the applied level; launch-flag effort is already in argv.
+                // Only Grok passes reasoning effort via CLI launch flags when `configOptions` has
+                // no reasoning selector; all other ACP agents configure reasoning solely via ACP.
+                let reasoning_via_config_only = agent_id != "grok";
                 let default_reasoning = if reasoning_config_id.is_some() {
                     current_reasoning.clone()
                 } else {
-                    None
+                    advertised_model_reasoning.clone()
                 };
                 let current_reasoning = if reasoning_config_id.is_some() {
                     current_reasoning
-                } else if antigravity {
+                } else if reasoning_via_config_only {
                     None
                 } else {
-                    normalize_opt(reasoning)
+                    normalize_opt(reasoning).or(advertised_model_reasoning)
                 };
                 Ok(Self {
                     child,
                     stdin,
                     reader,
+                    agent_id: agent_id.to_string(),
                     session_id,
                     prompt_tail: if antigravity {
                         AcpPromptTail::AntigravityWake
@@ -3098,10 +3219,13 @@ impl AcpSession {
                     model_config_id,
                     reasoning_config_id,
                     reasoning_supports_default,
-                    reasoning_via_config_only: antigravity,
+                    reasoning_via_config_only,
                     current_model,
+                    default_model,
                     current_reasoning,
                     default_reasoning,
+                    mode_state,
+                    current_mode,
                     model_catalog,
                     terminals,
                     pending_fallback_instructions,
@@ -3109,8 +3233,10 @@ impl AcpSession {
             }
             Err(msg) => {
                 let tail = join_tail(&mut child, stderr_tail).await;
-                if antigravity
-                    && msg == crate::external_agents::providers::antigravity::MISSING_RESUME_TARGET
+                if msg == UNSUPPORTED_ACP_RESUME
+                    || (antigravity
+                        && msg
+                            == crate::external_agents::providers::antigravity::MISSING_RESUME_TARGET)
                 {
                     return Err(msg);
                 }
@@ -3149,11 +3275,42 @@ impl AcpSession {
         turn_cancelled: Option<&tokio_util::sync::CancellationToken>,
         delivery: &TurnDelivery,
     ) -> Result<(), String> {
+        self.run_turn_with_mode(
+            prompt,
+            model,
+            reasoning,
+            None,
+            images,
+            extra_writable_roots,
+            events,
+            control,
+            approvals,
+            turn_cancelled,
+            delivery,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_with_mode(
+        &mut self,
+        prompt: &str,
+        model: Option<&str>,
+        reasoning: Option<&str>,
+        mode: Option<&str>,
+        images: &[crate::external_agents::attachments::ImageBlock],
+        extra_writable_roots: &[String],
+        events: &mpsc::Sender<UnifiedAgentEvent>,
+        control: &mut mpsc::Receiver<SessionCommand>,
+        approvals: &mut Option<ApprovalBridge>,
+        turn_cancelled: Option<&tokio_util::sync::CancellationToken>,
+        delivery: &TurnDelivery,
+    ) -> Result<(), String> {
         if let Some(host) = &mut self.terminals {
             host.set_extra_roots(extra_writable_roots);
         }
         // Apply mid-session config changes before sending the prompt (N3).
-        let desired_model = normalize_opt(model);
+        let desired_model = normalize_opt(model).or_else(|| self.default_model.clone());
         if desired_model != self.current_model {
             if let Some(chosen) = desired_model.as_deref() {
                 let id = self.next_id;
@@ -3172,6 +3329,11 @@ impl AcpSession {
                 )
                 .await?
                 .into_result()?;
+                if selected.get("configOptions").is_some() || selected.get("modes").is_some() {
+                    refresh_acp_mode_state(&mut self.mode_state, &selected, None);
+                    self.current_mode =
+                        acp_current_mode(&self.mode_state).or(self.current_mode.take());
+                }
                 if selected.get("configOptions").is_some() {
                     (self.model_config_id, self.reasoning_config_id) = find_config_ids(&selected);
                     (self.current_reasoning, self.reasoning_supports_default) =
@@ -3180,6 +3342,40 @@ impl AcpSession {
                 }
             }
             self.current_model = desired_model;
+        }
+
+        if let Some(desired_mode) = desired_acp_session_mode(&self.agent_id, mode) {
+            if self.current_mode.as_deref() != Some(desired_mode) {
+                match mode_set_rpc(&self.session_id, &self.mode_state, Some(desired_mode)) {
+                    Ok(Some((method, params))) => {
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        if write_rpc(&mut self.stdin, id, method, params)
+                            .await
+                            .is_err()
+                        {
+                            return Err(NEEDS_RECONNECT.to_string());
+                        }
+                        let selected = acp_read_until_id(
+                            &mut self.reader,
+                            &mut self.stdin,
+                            self.terminals.as_mut(),
+                            self.model_catalog.handshake(Some(&self.session_id), None),
+                            id,
+                            Duration::from_secs(10),
+                        )
+                        .await
+                        .and_then(AcpHandshakeReply::into_result)
+                        .map_err(|_| NEEDS_RECONNECT.to_string())?;
+                        refresh_acp_mode_state(&mut self.mode_state, &selected, Some(desired_mode));
+                        self.current_mode = Some(desired_mode.to_string());
+                    }
+                    Ok(None) => {
+                        self.current_mode = Some(desired_mode.to_string());
+                    }
+                    Err(_) => return Err(NEEDS_RECONNECT.to_string()),
+                }
+            }
         }
 
         let desired_reasoning = normalize_opt(reasoning);
@@ -3293,6 +3489,61 @@ enum AcpPromptTail {
 
 const ANTIGRAVITY_WAKE_QUIET_LIMIT: Duration = Duration::from_secs(120);
 const ANTIGRAVITY_WAKE_SETTLE: Duration = Duration::from_secs(3);
+const ACP_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_200);
+
+async fn drain_cancelled_acp_prompt(
+    reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    stdin: &mut (impl AsyncWrite + Unpin),
+    mut terminals: Option<&mut AcpTerminalHost>,
+    prompt_id: u64,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + ACP_CANCEL_DRAIN_TIMEOUT;
+    loop {
+        if let Some(host) = terminals.as_deref_mut() {
+            if flush_terminal_side_effects(stdin, host).await.is_err() {
+                return Err(
+                    crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string(),
+                );
+            }
+        }
+        match tokio::time::timeout_at(deadline, acp_next_message(reader)).await {
+            Ok(Ok(AcpNext::Frame(AcpFrame::Response { id, .. })))
+                if id.as_u64() == Some(prompt_id) =>
+            {
+                return Err("cancelled".to_string());
+            }
+            Ok(Ok(AcpNext::Frame(AcpFrame::Request { id, method, params }))) => {
+                if method.starts_with("terminal/") {
+                    if method == "terminal/create" {
+                        let _ = write_rpc_error(stdin, &id, -32000, "Prompt cancelled").await;
+                    } else if let Some(host) = terminals.as_deref_mut() {
+                        match host.handle(&method, &params, &id).await {
+                            TerminalReply::Result(result) => {
+                                let _ = write_rpc_result(stdin, &id, result).await;
+                            }
+                            TerminalReply::Pending => {}
+                            TerminalReply::Error { code, message } => {
+                                let _ = write_rpc_error(stdin, &id, code, &message).await;
+                            }
+                        }
+                        let _ = flush_terminal_side_effects(stdin, host).await;
+                    } else {
+                        let _ = write_rpc_error(stdin, &id, -32601, "Method not found").await;
+                    }
+                } else {
+                    let _ =
+                        write_rpc_result(stdin, &id, host_request_cancelled_result(&method)).await;
+                }
+            }
+            Ok(Ok(AcpNext::Frame(_) | AcpNext::Idle)) => {}
+            Ok(Ok(AcpNext::Eof) | Err(_)) | Err(_) => {
+                return Err(
+                    crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string(),
+                );
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct AntigravityWake {
@@ -3412,12 +3663,17 @@ impl AntigravityWake {
                     structured_content: None,
                     is_error: false,
                 },
-                Err(err) if err == "cancelled" => UnifiedAgentEvent::SubagentProgress {
-                    task_id: id,
-                    status: "cancelled".to_string(),
-                    preview: String::new(),
-                    steps: Vec::new(),
-                },
+                Err(err)
+                    if err == "cancelled"
+                        || err == crate::external_agents::session::live::CANCELLED_SESSION_LOST =>
+                {
+                    UnifiedAgentEvent::SubagentProgress {
+                        task_id: id,
+                        status: "cancelled".to_string(),
+                        preview: String::new(),
+                        steps: Vec::new(),
+                    }
+                }
                 Err(_) => UnifiedAgentEvent::ToolResult {
                     tool_use_id: id,
                     content: "Started".to_string(),
@@ -3533,6 +3789,19 @@ async fn acp_read_prompt(
             match control.try_recv() {
                 Ok(SessionCommand::Cancel) => {
                     let _ = write_session_cancel(stdin, session_id).await;
+                    if usage_deadline.is_none()
+                        && scheduled_wake
+                            .as_ref()
+                            .is_none_or(|wake| wake.settle_at.is_none())
+                    {
+                        return drain_cancelled_acp_prompt(
+                            reader,
+                            stdin,
+                            terminals.as_deref_mut(),
+                            prompt_id,
+                        )
+                        .await;
+                    }
                     return Err("cancelled".to_string());
                 }
                 Ok(SessionCommand::Close) => return Err("closed".to_string()),
@@ -3619,7 +3888,7 @@ async fn acp_read_prompt(
                         || method.starts_with("cursor/")
                         || (approvals.is_some() && cursor_extension_is_blocking(&method))
                     {
-                        handle_cursor_extension(
+                        if let Err(err) = handle_cursor_extension(
                             stdin,
                             &id,
                             &method,
@@ -3630,7 +3899,24 @@ async fn acp_read_prompt(
                             session_id,
                             question,
                         )
-                        .await?;
+                        .await
+                        {
+                            if err == "cancelled"
+                                && usage_deadline.is_none()
+                                && scheduled_wake
+                                    .as_ref()
+                                    .is_none_or(|wake| wake.settle_at.is_none())
+                            {
+                                return drain_cancelled_acp_prompt(
+                                    reader,
+                                    stdin,
+                                    terminals.as_deref_mut(),
+                                    prompt_id,
+                                )
+                                .await;
+                            }
+                            return Err(err);
+                        }
                     } else {
                         handle_agent_to_client_request(
                             stdin,
@@ -4572,6 +4858,7 @@ pub fn spawn_acp_session_actor(
                     prompt,
                     model,
                     reasoning,
+                    sandbox,
                     images,
                     events,
                     done,
@@ -4592,10 +4879,11 @@ pub fn spawn_acp_session_actor(
                     // preserves order, so every event is already queued when `done` fires — the
                     // caller's post-`done` `try_recv` drain sees them all. Keep `done.send` LAST.
                     let result = session
-                        .run_turn(
+                        .run_turn_with_mode(
                             &prompt,
                             model.as_deref(),
                             reasoning.as_deref(),
+                            sandbox.as_deref(),
                             &images,
                             &extra_writable_roots,
                             &events,
@@ -4605,7 +4893,16 @@ pub fn spawn_acp_session_actor(
                             &delivery,
                         )
                         .await;
+                    let lost = result.as_ref().err().is_some_and(|error| {
+                        error == "closed"
+                            || error
+                                == crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                    });
                     let _ = done.send(result);
+                    if lost {
+                        session.close().await;
+                        return;
+                    }
                 }
                 // 轮次之间没有可注入的对象：回 false 让前端把这条留在队列里、
                 // 轮末按普通消息发出去（绝不静默吞掉）。
@@ -5183,8 +5480,22 @@ mod tests {
         let mut reader = BufReader::new(host_read).lines();
         let mut terminals = AcpTerminalHost::new(std::env::temp_dir());
         let (commands, mut control) = mpsc::channel(1);
+        let _keep_commands = commands.clone();
         let (events, _output) = mpsc::channel(1);
         commands.send(SessionCommand::Cancel).await.unwrap();
+        let peer = tokio::spawn(async move {
+            let (peer_read, mut peer_write) = tokio::io::split(agent);
+            let mut wire = BufReader::new(peer_read).lines();
+            let frame = read_peer_frame(&mut wire).await;
+            write_rpc_result(
+                &mut peer_write,
+                &json!(7),
+                json!({"stopReason": "cancelled"}),
+            )
+            .await
+            .unwrap();
+            frame
+        });
         let kivio_tools = ManagedAcpTools::default();
         assert_eq!(
             acp_read_prompt(
@@ -5205,9 +5516,8 @@ mod tests {
             .await,
             Err("cancelled".to_string())
         );
-        let mut wire = BufReader::new(agent).lines();
         assert_eq!(
-            read_peer_frame(&mut wire).await,
+            peer.await.unwrap(),
             json!({
                 "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "ours"}
             })
@@ -5465,6 +5775,13 @@ mod tests {
                                     read_peer_frame(&mut responses).await["method"],
                                     "session/cancel"
                                 );
+                                write_rpc_result(
+                                    &mut peer_write,
+                                    &json!(9),
+                                    json!({"stopReason": "cancelled"}),
+                                )
+                                .await
+                                .unwrap();
                             }
                             Mode::Disconnect => {
                                 drop(peer_write);
@@ -6964,6 +7281,7 @@ mod tests {
                     prompt: prompt.to_string(),
                     model: None,
                     reasoning: None,
+                    sandbox: None,
                     images: vec![],
                     extra_writable_roots: vec![],
                     events: etx,
@@ -8884,6 +9202,412 @@ rl.on('line', (line) => {
             "gemini-pro-orchestrator-neon:none"
         );
         session.close().await;
+
+        // Default-launched session: catalog backfill matching advertised default sends no extra
+        // set_config_option, and resetting model to None restores the advertised default model.
+        let mut default_session = AcpSession::connect(
+            "antigravity",
+            &node,
+            &args,
+            dir.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("connect default mock antigravity ACP");
+        assert_eq!(
+            run(
+                &mut default_session,
+                &mut control,
+                &mut approvals,
+                "gemini-4-neon",
+                Some("high")
+            )
+            .await,
+            "gemini-4-neon:high"
+        );
+        assert_eq!(
+            run(
+                &mut default_session,
+                &mut control,
+                &mut approvals,
+                "gemini-4-carbon",
+                Some("low")
+            )
+            .await,
+            "gemini-4-carbon:low"
+        );
+        let (etx, mut erx) = mpsc::channel(16);
+        default_session
+            .run_turn(
+                "hi",
+                None,
+                None,
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect("resetting to default model must succeed");
+        drop(etx);
+        let mut restored = String::new();
+        while let Some(ev) = erx.recv().await {
+            if let UnifiedAgentEvent::TextDelta { delta } = ev {
+                restored.push_str(&delta);
+            }
+        }
+        assert_eq!(restored, "gemini-4-neon:high");
+        default_session.close().await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_cancel_drains_prompt_response_for_reuse_or_marks_lost_on_eof() {
+        let kivio_tools = ManagedAcpTools::default();
+
+        // Clean cancel: peer replies with stopReason=cancelled, leaving the stream aligned for the next turn.
+        let (host, agent) = tokio::io::duplex(4096);
+        let (host_read, mut host_write) = tokio::io::split(host);
+        let mut reader = BufReader::new(host_read).lines();
+        let (commands, mut control) = mpsc::channel(4);
+        let _keep_commands = commands.clone();
+        let (events, mut output) = mpsc::channel(16);
+        let mut catalog = AcpModelCatalog::default();
+        let peer = tokio::spawn(async move {
+            let (peer_read, mut peer_write) = tokio::io::split(agent);
+            let mut incoming = BufReader::new(peer_read).lines();
+            commands.send(SessionCommand::Cancel).await.unwrap();
+            assert_eq!(
+                read_peer_frame(&mut incoming).await["method"],
+                "session/cancel"
+            );
+            write_rpc_result(
+                &mut peer_write,
+                &json!(11),
+                json!({"stopReason": "cancelled"}),
+            )
+            .await
+            .unwrap();
+            write_rpc_line(
+                &mut peer_write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "ours",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "next turn clean"}
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            write_rpc_result(
+                &mut peer_write,
+                &json!(12),
+                json!({"stopReason": "end_turn"}),
+            )
+            .await
+            .unwrap();
+        });
+        assert_eq!(
+            acp_read_prompt(
+                &mut reader,
+                &mut host_write,
+                None,
+                11,
+                "ours",
+                AcpPromptTail::AntigravityWake,
+                None,
+                &kivio_tools,
+                &mut catalog,
+                None,
+                &events,
+                &mut control,
+                None,
+            )
+            .await,
+            Err("cancelled".to_string())
+        );
+        assert_eq!(
+            acp_read_prompt(
+                &mut reader,
+                &mut host_write,
+                None,
+                12,
+                "ours",
+                AcpPromptTail::AntigravityWake,
+                None,
+                &kivio_tools,
+                &mut catalog,
+                None,
+                &events,
+                &mut control,
+                None,
+            )
+            .await,
+            Ok(())
+        );
+        peer.await.unwrap();
+        let next_turn_text: String = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|event| match event {
+                UnifiedAgentEvent::TextDelta { delta } => Some(delta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(next_turn_text, "next turn clean");
+
+        // Broken cancel: peer closes stdout without answering prompt_id → CANCELLED_SESSION_LOST.
+        let (host2, agent2) = tokio::io::duplex(4096);
+        let (host2_read, mut host2_write) = tokio::io::split(host2);
+        let mut reader2 = BufReader::new(host2_read).lines();
+        let (commands2, mut control2) = mpsc::channel(4);
+        commands2.send(SessionCommand::Cancel).await.unwrap();
+        drop(agent2);
+        assert_eq!(
+            acp_read_prompt(
+                &mut reader2,
+                &mut host2_write,
+                None,
+                13,
+                "ours",
+                AcpPromptTail::AntigravityWake,
+                None,
+                &kivio_tools,
+                &mut catalog,
+                None,
+                &events,
+                &mut control2,
+                None,
+            )
+            .await,
+            Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_in_session_mode_switch_grok_default_reasoning_and_unsupported_resume() {
+        let Some(node) = which_bin("node") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("mock-acp-multi.js");
+        let script = r#"
+const readline = require("readline");
+const flavor = process.argv[2] || "opencode";
+let mode = "build";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    const loadSession = flavor === "method-not-found";
+    send({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: flavor },
+        agentCapabilities: { loadSession }
+      }
+    });
+  } else if (req.method === "session/load") {
+    send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "Method not found" } });
+  } else if (req.method === "session/new") {
+    if (flavor === "grok") {
+      send({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          sessionId: "sess-grok",
+          models: {
+            currentModelId: "grok-4",
+            availableModels: [{
+              modelId: "grok-4",
+              name: "Grok 4",
+              _meta: {
+                reasoningEfforts: [
+                  { id: "low", default: false },
+                  { id: "medium", default: true },
+                  { id: "high", default: false }
+                ]
+              }
+            }]
+          }
+        }
+      });
+    } else {
+      send({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          sessionId: "sess-mode",
+          modes: {
+            currentModeId: mode,
+            availableModes: [{ id: "build", name: "Build" }, { id: "plan", name: "Plan" }]
+          }
+        }
+      });
+    }
+  } else if (req.method === "session/set_mode") {
+    mode = req.params.modeId;
+    send({ jsonrpc: "2.0", id: req.id, result: {} });
+  } else if (req.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: req.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "mode=" + mode }
+        }
+      }
+    });
+    send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
+  }
+});
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let script_arg = script_path.to_string_lossy().into_owned();
+
+        // 1. Non-resumable ACP agent (`loadSession: false` and `-32601 Method not found` fallback)
+        // must surface UNSUPPORTED_ACP_RESUME so `run.rs` falls back to visible-history replay.
+        for flavor in ["gemini", "method-not-found"] {
+            let args = vec![script_arg.clone(), flavor.to_string()];
+            let err = match AcpSession::connect(
+                "gemini",
+                &node,
+                &args,
+                dir.path(),
+                None,
+                None,
+                None,
+                None,
+                Some("stale-session-id"),
+                &[],
+            )
+            .await
+            {
+                Ok(_) => panic!("resume on {flavor} must return UNSUPPORTED_ACP_RESUME"),
+                Err(err) => err,
+            };
+            assert_eq!(err, UNSUPPORTED_ACP_RESUME);
+        }
+
+        // 2. OpenCode switches `build <-> plan` in-session via `session/set_mode` without restarting.
+        let opencode_args = vec![script_arg.clone(), "opencode".to_string()];
+        let mut opencode = AcpSession::connect(
+            "opencode",
+            &node,
+            &opencode_args,
+            dir.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("connect mock opencode");
+        let (_tx, mut control) = mpsc::channel(4);
+        let mut approvals = None;
+        for (sandbox, expected) in [
+            (None, "mode=build"),
+            (Some("plan"), "mode=plan"),
+            (Some("full"), "mode=build"),
+        ] {
+            let (etx, mut erx) = mpsc::channel(16);
+            opencode
+                .run_turn_with_mode(
+                    "check",
+                    None,
+                    Some("high"), // OpenCode has no thought_level config option here -> must NOT reconnect!
+                    sandbox,
+                    &[],
+                    &[],
+                    &etx,
+                    &mut control,
+                    &mut approvals,
+                    None,
+                    &TurnDelivery::default(),
+                )
+                .await
+                .expect("in-session mode turn must succeed");
+            drop(etx);
+            let mut text = String::new();
+            while let Some(ev) = erx.recv().await {
+                if let UnifiedAgentEvent::TextDelta { delta } = ev {
+                    text.push_str(&delta);
+                }
+            }
+            assert_eq!(text, expected);
+        }
+        opencode.close().await;
+
+        // 3. Grok advertised default reasoning ("medium"): Turn 1 `None` and Turn 2 backfill
+        // `Some("medium")` stay in-session; explicit `Some("high")` returns NEEDS_RECONNECT.
+        let grok_args = vec![script_arg, "grok".to_string()];
+        let mut grok = AcpSession::connect(
+            "grok",
+            &node,
+            &grok_args,
+            dir.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("connect mock grok");
+        for effort in [None, Some("medium")] {
+            let (etx, _erx) = mpsc::channel(16);
+            grok.run_turn(
+                "hi",
+                Some("grok-4"),
+                effort,
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect("matching default effort must not reconnect");
+        }
+        let (etx, _erx) = mpsc::channel(16);
+        let err = grok
+            .run_turn(
+                "hi",
+                Some("grok-4"),
+                Some("high"),
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect_err("changing launch-flag effort on grok must request reconnect");
+        assert_eq!(err, NEEDS_RECONNECT);
+        grok.close().await;
     }
 
     #[test]
@@ -9092,6 +9816,7 @@ rl.on('line', (line) => {
                 prompt: prompt.to_string(),
                 model: None,
                 reasoning: None,
+                sandbox: None,
                 images: Vec::new(),
                 extra_writable_roots: Vec::new(),
                 events: events_tx,
@@ -9203,6 +9928,7 @@ rl.on('line', (line) => {
                 prompt: "Reply with exactly the token USAGE_OK and nothing else.".to_string(),
                 model: None,
                 reasoning: None,
+                sandbox: None,
                 images: Vec::new(),
                 extra_writable_roots: Vec::new(),
                 events: events_tx,

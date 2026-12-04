@@ -703,7 +703,7 @@ mod command_injection_tests {
                     agent_id: agent.into(),
                     cwd: "/tmp".into(),
                     launch_config: LaunchConfig::default(),
-                    last_activity: std::time::Instant::now(),
+                    last_activity: crate::external_agents::session::live::ActivityStamp::now(),
                     child_pid: None,
                     turns_served: 1,
                     busy: Arc::new(AtomicBool::new(true)),

@@ -69,6 +69,27 @@ pub fn claude_thinking_args(reasoning: &str) -> Vec<String> {
     }
 }
 
+/// 归一化 Claude 思考强度指纹：未显式指定（空 / `default`）时对齐 `claude_config_effort()`，
+/// 避免首轮启动后模型目录把 `settings.json` 里的 `effortLevel` 回填进会话导致第 2 轮误判重启。
+pub fn claude_effective_reasoning(reasoning: Option<&str>) -> String {
+    match reasoning.map(str::trim).unwrap_or_default() {
+        "" => {
+            crate::external_agents::session::claude_init::claude_config_effort().unwrap_or_default()
+        }
+        value if value.eq_ignore_ascii_case("default") => {
+            crate::external_agents::session::claude_init::claude_config_effort().unwrap_or_default()
+        }
+        value => value.to_ascii_lowercase(),
+    }
+}
+
+pub fn normalize_claude_permission_mode(sandbox: Option<&str>) -> &str {
+    sandbox
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PERMISSION_MODE)
+}
+
 /// 把探测用的启动参数改成「不落盘会话」：追加 `--no-session-persistence`。
 ///
 /// **为什么必须有**：查模型列表 / 斜杠命令时我们会起一个一次性 claude 子进程，只为读它的
@@ -435,6 +456,15 @@ pub fn claude_model_from_args(args: &[String]) -> Option<String> {
         .find(|pair| pair[0] == "--model")
         .map(|pair| pair[1].clone())
         .filter(|model| !model.is_empty())
+}
+
+pub fn claude_permission_mode_from_args(args: &[String]) -> String {
+    args.windows(2)
+        .find(|pair| pair[0] == "--permission-mode")
+        .map(|pair| pair[1].as_str())
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or(DEFAULT_PERMISSION_MODE)
+        .to_string()
 }
 
 pub const CLAUDE_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {

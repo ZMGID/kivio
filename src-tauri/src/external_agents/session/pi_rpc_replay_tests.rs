@@ -25,6 +25,7 @@ async fn offline_replay_recorded_pi_turn_emits_text_usage_and_delivery() {
                 session_id: "replay-session".into(),
                 resumed: false,
                 selection: PiSelection::default(),
+                default_selection: PiSelection::default(),
                 stderr_tail: Arc::new(Mutex::new(String::new())),
                 _stderr_task: tokio::spawn(async move {
                     let _ = stderr.await;
@@ -45,6 +46,7 @@ async fn offline_replay_recorded_pi_turn_emits_text_usage_and_delivery() {
             prompt: "Respond with the following text: fixture simple ok".into(),
             model: None,
             reasoning: None,
+            sandbox: None,
             images: vec![],
             extra_writable_roots: vec![],
             events,
