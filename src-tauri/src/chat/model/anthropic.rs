@@ -1,16 +1,13 @@
-use super::{ModelTransport, ProviderConfig};
+use super::{request_label, ModelTransport, ProviderConfig};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING};
 use serde_json::Value;
 
 use crate::api::{send_model_with_failover, with_chat_request_timeout};
 use crate::settings::CacheRetention;
-use crate::usage::{
-    chat_usage_source_for_label, error_kind_from_message, operation_from_label, UsageRecordInput,
-};
 
 use super::{
     FirstTokenStreamSink, GenerateOutput, GenerateRequest, LanguageModelProvider, ModelError,
-    ModelFuture, ModelTool, ModelUsage, StreamSink,
+    ModelFuture, ModelTool, StreamSink,
 };
 #[cfg(test)]
 use kivio_agent_sdk::model::anthropic::EXTENDED_CACHE_TTL_BETA;
@@ -164,8 +161,9 @@ impl AnthropicMessagesProvider<'_> {
     async fn generate_inner(&self, request: GenerateRequest) -> Result<GenerateOutput, ModelError> {
         crate::chat::video::reject_unimplemented_transport(&request, "Anthropic Messages")?;
         let label = request_label(&request, "Anthropic Messages API");
-        let started_at = chrono::Local::now().timestamp();
-        let started = std::time::Instant::now();
+        let call = self
+            .transport
+            .start_call(self.config.source, &request, &label);
         let body = self.request_body(&request, false);
         let response = send_model_with_failover(
             self.transport.runtime,
@@ -193,34 +191,28 @@ impl AnthropicMessagesProvider<'_> {
         )
         .await
         .map_err(|err| {
-            self.record_usage_failure(
-                &request,
-                &label,
-                started_at,
-                started.elapsed(),
-                &err.message,
-            );
+            call.failed(&err.message);
             self.record_debug_failure(
                 &request,
                 &label,
                 false,
                 &err.message,
-                started_at,
-                started.elapsed(),
+                call.started_at,
+                call.started.elapsed(),
             );
             err
         })?;
 
         let raw = response.text().await.map_err(|err| {
             let message = format!("{label} read body: {err}");
-            self.record_usage_failure(&request, &label, started_at, started.elapsed(), &message);
+            call.failed(&message);
             self.record_debug_failure(
                 &request,
                 &label,
                 false,
                 &message,
-                started_at,
-                started.elapsed(),
+                call.started_at,
+                call.started.elapsed(),
             );
             ModelError::new(message)
         })?;
@@ -233,38 +225,25 @@ impl AnthropicMessagesProvider<'_> {
             Some(&map_tool_name),
         )
         .map_err(|error| {
-            self.record_usage_failure(
-                &request,
-                &label,
-                started_at,
-                started.elapsed(),
-                &error.message,
-            );
+            call.failed(&error.message);
             self.record_debug_failure(
                 &request,
                 &label,
                 false,
                 &error.message,
-                started_at,
-                started.elapsed(),
+                call.started_at,
+                call.started.elapsed(),
             );
             error
         })?;
-        self.record_usage_success(
-            &request,
-            &label,
-            started_at,
-            started.elapsed(),
-            output.usage.clone(),
-            None,
-        );
+        call.succeeded(&output, None);
         self.record_debug_success(
             &request,
             &label,
             false,
             &output,
-            started_at,
-            started.elapsed(),
+            call.started_at,
+            call.started.elapsed(),
         );
         Ok(output)
     }
@@ -276,9 +255,10 @@ impl AnthropicMessagesProvider<'_> {
     ) -> Result<GenerateOutput, ModelError> {
         let label = request_label(&request, "Anthropic stream");
         crate::chat::video::reject_unimplemented_transport(&request, "Anthropic Messages")?;
-        let started_at = chrono::Local::now().timestamp();
-        let started = std::time::Instant::now();
-        let mut measured_sink = FirstTokenStreamSink::new(sink, started);
+        let call = self
+            .transport
+            .start_call(self.config.source, &request, &label);
+        let mut measured_sink = FirstTokenStreamSink::new(sink, call.started);
         let sink = &mut measured_sink;
         let body = self.request_body(&request, true);
         let response = send_model_with_failover(
@@ -307,20 +287,14 @@ impl AnthropicMessagesProvider<'_> {
         )
         .await
         .map_err(|err| {
-            self.record_usage_failure(
-                &request,
-                &label,
-                started_at,
-                started.elapsed(),
-                &err.message,
-            );
+            call.failed(&err.message);
             self.record_debug_failure(
                 &request,
                 &label,
                 true,
                 &err.message,
-                started_at,
-                started.elapsed(),
+                call.started_at,
+                call.started.elapsed(),
             );
             err
         })?;
@@ -336,38 +310,25 @@ impl AnthropicMessagesProvider<'_> {
         )
         .await
         .map_err(|error| {
-            self.record_usage_failure(
-                &request,
-                &label,
-                started_at,
-                started.elapsed(),
-                &error.message,
-            );
+            call.failed(&error.message);
             self.record_debug_failure(
                 &request,
                 &label,
                 true,
                 &error.message,
-                started_at,
-                started.elapsed(),
+                call.started_at,
+                call.started.elapsed(),
             );
             error
         })?;
-        self.record_usage_success(
-            &request,
-            &label,
-            started_at,
-            started.elapsed(),
-            output.usage.clone(),
-            sink.first_token_ms(),
-        );
+        call.succeeded(&output, sink.first_token_ms());
         self.record_debug_success(
             &request,
             &label,
             true,
             &output,
-            started_at,
-            started.elapsed(),
+            call.started_at,
+            call.started.elapsed(),
         );
         Ok(output)
     }
@@ -634,81 +595,6 @@ impl AnthropicMessagesProvider<'_> {
         );
         debug.record(record);
     }
-
-    fn record_usage_success(
-        &self,
-        request: &GenerateRequest,
-        label: &str,
-        started_at: i64,
-        duration: std::time::Duration,
-        usage: Option<ModelUsage>,
-        first_token_ms: Option<u64>,
-    ) {
-        let source = request
-            .metadata
-            .usage_source
-            .clone()
-            .unwrap_or_else(|| chat_usage_source_for_label(label));
-        let operation = request
-            .metadata
-            .usage_operation
-            .clone()
-            .unwrap_or_else(|| operation_from_label(label));
-        (self.transport.record_usage)(UsageRecordInput {
-            provider: self.config.source,
-            model: &request.model,
-            source: &source,
-            operation: &operation,
-            status: "success",
-            status_code: Some(200),
-            usage,
-            usage_source: "provider_reported",
-            started_at,
-            duration_ms: duration.as_millis() as u64,
-            first_token_ms,
-            reasoning_effort: crate::usage::reasoning_effort_for_request(request),
-            conversation_id: request.metadata.conversation_id.clone(),
-            message_id: request.metadata.message_id.clone(),
-            error_kind: None,
-        });
-    }
-
-    fn record_usage_failure(
-        &self,
-        request: &GenerateRequest,
-        label: &str,
-        started_at: i64,
-        duration: std::time::Duration,
-        error: &str,
-    ) {
-        let source = request
-            .metadata
-            .usage_source
-            .clone()
-            .unwrap_or_else(|| chat_usage_source_for_label(label));
-        let operation = request
-            .metadata
-            .usage_operation
-            .clone()
-            .unwrap_or_else(|| operation_from_label(label));
-        (self.transport.record_usage)(UsageRecordInput {
-            provider: self.config.source,
-            model: &request.model,
-            source: &source,
-            operation: &operation,
-            status: crate::usage::failure_status_from_message(error),
-            status_code: crate::api::extract_status_code(error),
-            usage: None,
-            usage_source: "missing",
-            started_at,
-            duration_ms: duration.as_millis() as u64,
-            first_token_ms: None,
-            reasoning_effort: crate::usage::reasoning_effort_for_request(request),
-            conversation_id: request.metadata.conversation_id.clone(),
-            message_id: request.metadata.message_id.clone(),
-            error_kind: Some(error_kind_from_message(error)),
-        });
-    }
 }
 
 fn anthropic_headers(api_key: &str) -> Result<HeaderMap, String> {
@@ -729,16 +615,6 @@ fn anthropic_headers(api_key: &str) -> Result<HeaderMap, String> {
 
 fn anthropic_messages_url(base_url: &str) -> String {
     format!("{}/messages", base_url.trim_end_matches('/'))
-}
-
-fn request_label(request: &GenerateRequest, fallback: &str) -> String {
-    request
-        .metadata
-        .label
-        .trim()
-        .is_empty()
-        .then(|| fallback.to_string())
-        .unwrap_or_else(|| request.metadata.label.clone())
 }
 
 #[cfg(test)]
