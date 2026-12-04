@@ -52,7 +52,7 @@ fn read_child_stdout(
                     output.extend_from_slice(&buffer[..count]);
                     continue;
                 }
-                Err(error) if pipe_is_empty(&error) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::BrokenPipe => closed = true,
                 Err(_) => return None,
@@ -69,14 +69,6 @@ fn read_child_stdout(
     None
 }
 
-fn pipe_is_empty(error: &io::Error) -> bool {
-    #[cfg(windows)]
-    if error.raw_os_error() == Some(windows::Win32::Foundation::ERROR_NO_DATA.0 as i32) {
-        return true;
-    }
-    error.kind() == io::ErrorKind::WouldBlock
-}
-
 #[cfg(unix)]
 fn probe_pipe() -> io::Result<(impl Read, Stdio)> {
     use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
@@ -88,52 +80,46 @@ fn probe_pipe() -> io::Result<(impl Read, Stdio)> {
 
 #[cfg(windows)]
 fn probe_pipe() -> io::Result<(impl Read, Stdio)> {
-    use std::fs::File;
-    use std::os::windows::io::FromRawHandle;
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::GENERIC_WRITE;
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_MODE,
-        OPEN_EXISTING, PIPE_ACCESS_INBOUND,
-    };
-    use windows::Win32::System::Pipes::{
-        CreateNamedPipeW, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS,
-    };
+    use std::io::PipeReader;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::PeekNamedPipe;
 
-    // Create a local byte pipe with a nonblocking read end. Opening the other
-    // end connects the pair and gives the child a standard blocking writer.
-    let name = HSTRING::from(format!(r"\\.\pipe\kivio-path-{}", uuid::Uuid::new_v4()));
-    let handle = unsafe {
-        CreateNamedPipeW(
-            &name,
-            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
-            0,
-            8192,
-            0,
-            None,
-        )
-    };
-    if handle.is_invalid() {
-        return Err(io::Error::last_os_error());
+    struct NonblockingReader(PipeReader);
+
+    impl Read for NonblockingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            let mut available = 0;
+            // This is the only reader. Read at most the bytes already queued
+            // so a descendant holding stdout open cannot extend the deadline.
+            if let Err(error) = unsafe {
+                PeekNamedPipe(
+                    HANDLE(self.0.as_raw_handle()),
+                    None,
+                    0,
+                    None,
+                    Some(&mut available),
+                    None,
+                )
+            } {
+                if error.code() == windows::Win32::Foundation::ERROR_BROKEN_PIPE.to_hresult() {
+                    return Ok(0);
+                }
+                return Err(io::Error::other(error));
+            }
+            if available == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let count = buffer.len().min(available as usize);
+            self.0.read(&mut buffer[..count])
+        }
     }
-    // The returned handle is uniquely owned by the reader.
-    let reader = unsafe { File::from_raw_handle(handle.0) };
-    let writer = unsafe {
-        CreateFileW(
-            &name,
-            GENERIC_WRITE.0,
-            FILE_SHARE_MODE(0),
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            None,
-        )
-    }
-    .map_err(io::Error::other)?;
-    let writer = unsafe { File::from_raw_handle(writer.0) };
-    Ok((reader, writer.into()))
+
+    let (reader, writer) = io::pipe()?;
+    Ok((NonblockingReader(reader), writer.into()))
 }
 
 #[cfg(test)]
