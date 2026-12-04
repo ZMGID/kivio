@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use tauri::AppHandle;
 
+use crate::chat::storage::atomic_write;
+
 use super::storage::{automations_dir, validate_id};
 use super::types::{AutomationRun, AutomationRunSummary};
 
@@ -38,9 +40,7 @@ pub(super) fn write_run_in(dir: &Path, run: &AutomationRun) -> Result<(), String
     let path = dir.join(format!("{}.json", run.id));
     let new_run = !path.exists();
     let json = serde_json::to_string_pretty(run).map_err(|err| err.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|err| format!("write run failed: {err}"))?;
-    fs::rename(&tmp, path).map_err(|err| format!("commit run failed: {err}"))?;
+    atomic_write(&path, &json, "automation run")?;
     if new_run {
         prune(dir)?;
     }
@@ -122,6 +122,36 @@ pub(super) fn read_run_file(path: &PathBuf) -> Result<AutomationRun, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_run_replacement_leaves_no_uncommitted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = AutomationRun {
+            id: "run".into(),
+            automation_id: "automation".into(),
+            origin: "manual".into(),
+            status: "running".into(),
+            started_at: "0000".into(),
+            finished_at: None,
+            error: None,
+            nodes: vec![],
+        };
+        let blocked = dir.path().join("run.json");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("keep"), "existing data").unwrap();
+
+        assert!(write_run_in(dir.path(), &run).is_err());
+        assert_eq!(
+            fs::read_to_string(blocked.join("keep")).unwrap(),
+            "existing data"
+        );
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries, [blocked]);
+    }
+
     #[test]
     fn checkpoints_do_not_prune_and_new_runs_keep_the_retention_limit() {
         let dir = tempfile::tempdir().unwrap();
