@@ -50,6 +50,8 @@ export interface ConversationTitlebarControlsProps {
   projectName: string | null
   onOpenGitPanel: () => void
   onOpenTasks: () => void
+  /** 工作区卡片开合：展开时让 Chat 收起右侧 dock。 */
+  onWorkspacePanelChange?: (open: boolean) => void
   onOpenConversation?: (id: string) => void
   historyBranches?: HistoryBranchActions | null
   environment?: WorkspaceEnvironment | null
@@ -87,6 +89,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
   projectName,
   onOpenGitPanel,
   onOpenTasks,
+  onWorkspacePanelChange,
   onOpenConversation,
   historyBranches,
   environment,
@@ -195,7 +198,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
         {showWorkspace && (
           <WorkspaceActionsMenu workdir={workdir} projectName={projectName} conversationId={conversationId}
             conversationMessages={conversation?.messages} externalAgentId={activeAgentRuntime.kind === 'external' ? activeAgentRuntime.externalAgentId ?? undefined : undefined}
-            dockOpen={dockOpen} lang={uiLang} readOnly={readOnly || workspaceReadOnly} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} onOpenConversation={onOpenConversation} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState} />
+            dockOpen={dockOpen} lang={uiLang} readOnly={readOnly || workspaceReadOnly} onOpenGitPanel={onOpenGitPanel} onOpenTasks={onOpenTasks} onExpandedChange={onWorkspacePanelChange} onOpenConversation={onOpenConversation} historyBranches={historyBranches} environment={environment} usage={usage} contextState={contextState} />
         )}
         {usesNativeTitlebar && !usesChatRuntime && !dockOpen && (
           <div className="shrink-0" data-tauri-drag-region="false">

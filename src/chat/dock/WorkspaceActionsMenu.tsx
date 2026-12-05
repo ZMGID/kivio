@@ -65,6 +65,8 @@ type WorkspaceActionsMenuProps = {
   readOnly?: boolean
   onOpenGitPanel?: () => void
   onOpenTasks?: () => void
+  /** 卡片开合变化：Chat 用它把右侧 dock 收起来，避免「卡片 + 竖栏」同时出现。 */
+  onExpandedChange?: (open: boolean) => void
   onOpenConversation?: (id: string) => void
   historyBranches?: HistoryBranchActions | null
   environment?: WorkspaceEnvironment | null
@@ -199,6 +201,7 @@ function WorkspaceActionsPanel({
   readOnly = false,
   onOpenGitPanel,
   onOpenTasks,
+  onExpandedChange,
   onOpenConversation,
   historyBranches,
   environment,
@@ -542,8 +545,11 @@ function WorkspaceActionsPanel({
         variant="ghost"
         disabled={readOnly}
         onClick={() => {
-          rememberWorkspacePanelOpen(!open)
-          if (!inline) setPopoverOpen(!open)
+          const next = !open
+          rememberWorkspacePanelOpen(next)
+          if (!inline) setPopoverOpen(next)
+          // 展开卡片时让右侧 dock 让位：用户要的是浮层压在对话上，不是再加一条竖栏。
+          if (next) onExpandedChange?.(true)
         }}
         aria-expanded={open}
         aria-haspopup="dialog"
