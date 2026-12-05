@@ -49,7 +49,8 @@ export interface ConversationTitlebarControlsProps {
   /** 关联项目名；无项目对话不显示 Git。 */
   projectName: string | null
   onOpenGitPanel: () => void
-  onOpenTasks: () => void
+  /** 卡片不再提供「在面板中打开」：后台任务/子代理只在卡片里看（用户要求卡片不单开侧栏）。 */
+  onOpenTasks?: () => void
   onOpenConversation?: (id: string) => void
   historyBranches?: HistoryBranchActions | null
   environment?: WorkspaceEnvironment | null
