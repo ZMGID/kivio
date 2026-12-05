@@ -1129,15 +1129,16 @@ button.chat-composer-status-item:hover {
 .chat-window-host--native-effect .chat-sidebar-shell,
 .chat-window-host--native-effect .chat-titlebar-panel-bg,
 .chat-window-host--native-effect .chat-dock-shell {
-  background: color-mix(in srgb, var(--theme-surface-soft) 72%, transparent);
+  background: color-mix(in srgb, var(--theme-surface-soft) 55%, transparent);
 }
 
-/* 暗色 scrim 更薄：深底 Mica 本身偏暗，66% 实色会把壁纸取色吃没，读成「没开半透明」。 */
+/* 暗色 scrim 再压薄：48% 在深色壁纸上几乎读不出材质（实测 DWM backdrop=2 已生效，但肉眼看像实色）。
+   26% 能明显透出壁纸取色，同时仍压住正文对比度。 */
 .dark .chat-window-host--native-effect .settings-embedded-nav,
 .dark .chat-window-host--native-effect .chat-sidebar-shell,
 .dark .chat-window-host--native-effect .chat-titlebar-panel-bg,
 .dark .chat-window-host--native-effect .chat-dock-shell {
-  background: color-mix(in srgb, var(--theme-surface-soft) 48%, transparent);
+  background: color-mix(in srgb, var(--theme-surface-soft) 26%, transparent);
 }
 
 /* Menu 材质比 Mica 更容易透出窗口后的亮色；macOS 用更厚的主题底色稳定对比度。 */
