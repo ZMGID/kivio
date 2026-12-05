@@ -166,14 +166,17 @@ pub(crate) async fn chat_compress_context(
         result = compress_conversation_context(&app, &state, &mut conversation) => result?,
         _ = super::interaction::wait_for_chat_cancel(state.inner(), &conversation_id, generation) => return Err("压缩已停止".into()),
     };
-    if !compacted {
-        return Err("近期上下文仍在保留预算内，没有可安全压缩的旧历史".into());
-    }
     if !state
         .chat_runtime()
         .is_generation_active(&conversation_id, generation)
     {
         return Err("压缩已停止".into());
+    }
+    if !compacted {
+        return Ok(serde_json::json!({
+            "success": true,
+            "skipped": "本次没有缩短上下文，已保留原有历史",
+        }));
     }
     finalize_local_context_change(
         &app,
@@ -711,8 +714,8 @@ pub(super) fn compute_context_state(
     }
 }
 
-/// Manual compaction of the whole live history. Returns `false` when there is too little
-/// history to summarize. The summary and exact remaining body are persisted together by
+/// Manual compaction of the whole live history. Returns `false` when no shorter context
+/// can be produced. The summary and exact remaining body are persisted together by
 /// the conversation CAS.
 pub(super) async fn compress_conversation_context(
     app: &AppHandle,
@@ -731,15 +734,18 @@ pub(super) async fn compress_conversation_context(
         .ok_or("Compression provider not found")?;
     // Do not reopen historical videos for a summary. Image projection happens
     // only on the summary request copy, leaving retained recent images intact.
-    let messages =
-        build_chat_api_messages_with_video(Some(app), "", conversation, None, None, &[], false)?;
+    // Plan indices must address canonical entries even when one entry expands into
+    // multiple wire messages.
+    let mut history = crate::chat::session_history::history(conversation)?;
+    history.set_system_prompt("");
+    let runtime_messages =
+        project_canonical_history(Some(app), &conversation.id, history.context(), false)?;
     let until = conversation
         .messages
         .last()
         .ok_or("没有足够的历史可以压缩")?
         .id
         .clone();
-    let runtime_messages = crate::chat::agent::history::import_history(messages.clone());
     let outcome = summarize_runtime_history(
         state.inner(),
         provider,
@@ -754,9 +760,8 @@ pub(super) async fn compress_conversation_context(
         None,
     )
     .await;
-    let (compacted, text) = match outcome {
+    let (before, after, text) = match outcome {
         kivio_agent_sdk::context::CompactOutcome::Compacted(plan, text) => {
-            let mut history = crate::chat::session_history::history(conversation)?;
             history.compact(plan.clone())?;
             conversation
                 .builtin_history
@@ -764,11 +769,12 @@ pub(super) async fn compress_conversation_context(
                 .expect("Migrated history")
                 .snapshot = history.snapshot()?;
             let mut projected = runtime_messages;
+            let before =
+                estimate_messages_tokens(&crate::chat::agent::history::export_history(&projected));
             projected.splice(plan.covered, plan.replacement);
-            (
-                crate::chat::agent::history::export_history(&projected),
-                text,
-            )
+            let after =
+                estimate_messages_tokens(&crate::chat::agent::history::export_history(&projected));
+            (before, after, text)
         }
         kivio_agent_sdk::context::CompactOutcome::Skipped => return Ok(false),
         kivio_agent_sdk::context::CompactOutcome::Cancelled
@@ -777,8 +783,6 @@ pub(super) async fn compress_conversation_context(
         }
     };
     let created_at = chrono::Local::now().timestamp();
-    let before = estimate_messages_tokens(&messages);
-    let after = estimate_messages_tokens(&compacted);
     let source_ids = accumulate_source_ids(conversation, &until);
     let ledger = crate::chat::file_ledger::build_for_boundary(conversation, &until);
     conversation.context_state.summary = Some(ConversationContextSummary {

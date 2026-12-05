@@ -6065,7 +6065,7 @@ async fn automatic_compaction_uses_configured_summary_model_and_resumes_chat_mod
 }
 
 #[tokio::test]
-async fn compaction_rejects_expansion_without_replacing_history() {
+async fn manual_compaction_skips_expansion_without_replacing_history() {
     let server = MockModelServer::start(vec![MockResponse::Sse(vec![
         serde_json::json!({"choices":[{"delta":{"content":format!("<summary>{}</summary>", "x".repeat(250_000))}}]}).to_string(),
         "[DONE]".into(),
@@ -6087,7 +6087,8 @@ async fn compaction_rejects_expansion_without_replacing_history() {
         None,
     )
     .await;
-    assert!(matches!(outcome, compaction::CompactOutcome::Failed));
+    assert!(matches!(outcome, compaction::CompactOutcome::Skipped));
+    assert_eq!(server.captured_bodies().len(), 1);
 }
 
 #[tokio::test]

@@ -36,6 +36,10 @@ import type { ThinkingLevel, WebSearchMode, ModelRef, AdditionalDirectory } from
 import { assistantToolPolicy, type CliImportResult, type ImportableCliSession } from './types'
 
 export type { AgentRuntimeConfig }
+
+type CompressContextResponse =
+  | { status: 'completed'; contextState: ConversationContextState; conversation: Conversation }
+  | { status: 'skipped'; message: string }
 export interface ConversationBranch {
   id: string
   label: string
@@ -1128,7 +1132,7 @@ const mockChatApi = {
     return { contextState: conversation.context_state ?? {} }
   },
 
-  async compressContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
+  async compressContext(conversationId: string): Promise<CompressContextResponse> {
     const conversations = loadMockConversations()
     const index = conversations.findIndex((item) => item.id === conversationId)
     if (index < 0) throw new Error('Conversation not found')
@@ -1136,7 +1140,7 @@ const mockChatApi = {
     const cutoff = Math.max(0, conversation.messages.length - 8)
     const source = conversation.messages.slice(0, cutoff)
     if (source.length < 2) {
-      throw new Error('没有足够的旧消息可以压缩')
+      return { status: 'skipped', message: '本次没有缩短上下文，已保留原有历史' }
     }
     const summary = {
       id: `ctxsum_dev_${crypto.randomUUID()}`,
@@ -1182,7 +1186,7 @@ const mockChatApi = {
     conversation.contextState = conversation.context_state
     conversations[index] = conversation
     saveMockConversations(conversations)
-    return { contextState: conversation.context_state, conversation }
+    return { status: 'completed', contextState: conversation.context_state, conversation }
   },
 
   async clearContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
@@ -2146,18 +2150,22 @@ export const chatApi = {
     return { contextState: result.contextState }
   },
 
-  async compressContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
+  async compressContext(conversationId: string): Promise<CompressContextResponse> {
     if (!isTauriRuntime()) return mockChatApi.compressContext(conversationId)
     const result = await invoke<{
       success: boolean
       contextState?: ConversationContextState
       conversation?: Conversation
+      skipped?: string
       error?: string
     }>('chat_compress_context', { conversationId })
+    if (result.success && result.skipped) {
+      return { status: 'skipped', message: result.skipped }
+    }
     if (!result.success || !result.contextState || !result.conversation) {
       throw new Error(result.error || 'Failed to compress context')
     }
-    return { contextState: result.contextState, conversation: result.conversation }
+    return { status: 'completed', contextState: result.contextState, conversation: result.conversation }
   },
 
   async clearContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {

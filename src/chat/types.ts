@@ -779,5 +779,6 @@ export type ChatUserProfile = {
 /** Outcome of a manual compaction; cancellation consumes its queue entry. */
 export type ContextCompactionResult =
   | { status: 'completed'; conversation: Conversation }
+  | { status: 'skipped' }
   | { status: 'cancelled' }
   | { status: 'failed' }

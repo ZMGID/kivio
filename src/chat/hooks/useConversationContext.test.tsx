@@ -1,7 +1,8 @@
-import { act, renderHook } from '@testing-library/react'
+import { act, fireEvent, render, renderHook, screen } from '@testing-library/react'
 import { useState } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
+import { AppNoticeHost } from '../../components/AppNotice'
 import { chatApi } from '../api'
 import type { Conversation, ConversationContextState } from '../types'
 import { useConversationContext } from './useConversationContext'
@@ -143,8 +144,26 @@ describe('useConversationContext: stats', () => {
 })
 
 describe('useConversationContext: compaction', () => {
+  it('reports a skipped compaction as a status and keeps the current snapshot', async () => {
+    const message = '本次没有缩短上下文，已保留原有历史'
+    mockCompress.mockResolvedValue({ status: 'skipped', message })
+    const current = { ...conversation(), context_state: state() }
+    const { result, refreshSidebar } = setup(current)
+    render(<AppNoticeHost />)
+
+    await act(async () => {
+      expect(await result.current.ctx.compressConversation('c1')).toEqual({ status: 'skipped' })
+    })
+
+    expect(screen.getByRole('status')).toHaveTextContent(message)
+    expect(result.current.ctx.contextError).toBe('')
+    expect(result.current.current).toBe(current)
+    expect(refreshSidebar).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '关闭提示' }))
+  })
+
   it('marks the conversation compacting until the boundary arrives and refreshes the sidebar', async () => {
-    let resolveCompress: (value: { contextState: ConversationContextState; conversation: Conversation }) => void = () => {}
+    let resolveCompress: (value: Awaited<ReturnType<typeof chatApi.compressContext>>) => void = () => {}
     mockCompress.mockImplementation(() => new Promise((resolve) => { resolveCompress = resolve }))
     const { result, refreshSidebar } = setup()
     let pending: Promise<void> = Promise.resolve()
@@ -153,6 +172,7 @@ describe('useConversationContext: compaction', () => {
 
     await act(async () => {
       resolveCompress({
+        status: 'completed',
         contextState: state({ compaction_boundaries: [{ id: 'b1', created_at: 1 }] } as Partial<ConversationContextState>),
         conversation: conversation(),
       })
