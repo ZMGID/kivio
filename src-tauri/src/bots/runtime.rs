@@ -232,7 +232,11 @@ pub fn on_bot_turn_finished(
             app,
             &bots.store,
             msg_id,
-            if completed_ok { assistant_reply_text } else { None },
+            if completed_ok {
+                assistant_reply_text
+            } else {
+                None
+            },
         );
     }
 

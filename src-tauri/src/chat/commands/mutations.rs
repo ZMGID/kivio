@@ -1962,13 +1962,12 @@ pub(crate) async fn chat_update_conversation(
                     provider: clean(overrides.provider),
                     fetch_provider: clean(overrides.fetch_provider),
                 };
-                conversation.web_search_providers = if next.provider.is_some()
-                    || next.fetch_provider.is_some()
-                {
-                    Some(next)
-                } else {
-                    None
-                };
+                conversation.web_search_providers =
+                    if next.provider.is_some() || next.fetch_provider.is_some() {
+                        Some(next)
+                    } else {
+                        None
+                    };
             }
             if let Some(reply_models) = reply_models {
                 // 多模型一问多答（决策 D2/D4）：持久化会话级多答模型集。去重（provider+model）、

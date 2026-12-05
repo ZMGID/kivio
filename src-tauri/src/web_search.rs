@@ -24,9 +24,8 @@ pub fn with_conversation_override(
     let Some(overrides) = overrides else {
         return base.clone();
     };
-    let usable = |provider: WebSearchProvider| {
-        (provider != WebSearchProvider::Unknown).then_some(provider)
-    };
+    let usable =
+        |provider: WebSearchProvider| (provider != WebSearchProvider::Unknown).then_some(provider);
     let mut next = base.clone();
     if let Some(provider) = overrides.provider.and_then(usable) {
         next.provider = provider;
