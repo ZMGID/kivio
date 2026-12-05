@@ -970,6 +970,46 @@ pub async fn save_task(
     service(app).save(input, source, now)
 }
 
+/// Repoints every task that delivers into `from` so it delivers into `to` instead.
+///
+/// Template schedules created for a bot are bound to its Home Chat with a one-shot
+/// `Conversation { id }` target. When that Home Chat is archived or deleted,
+/// `ensure_home_conversation` creates a new one — without this the tasks keep posting into a
+/// hidden conversation (looks like "the schedule stopped working") or fail with
+/// "选择的对话不存在" until they are disabled.
+///
+/// In-place mutation on purpose: going through `save` would re-validate the schedule and reject
+/// `Once` tasks whose time already passed.
+pub fn rebind_conversation_targets<R: Runtime>(app: &AppHandle<R>, from: &str, to: &str) -> usize {
+    let from = from.trim();
+    let to = to.trim();
+    if from.is_empty() || to.is_empty() || from == to {
+        return 0;
+    }
+    let svc = service(app);
+    let now = now_secs();
+    let rebound: Vec<String> = svc
+        .mutate_tasks(None, |tasks| {
+            let mut rebound = Vec::new();
+            for task in tasks.iter_mut().filter(|task| task.conversation_id == from) {
+                task.conversation_id = to.to_string();
+                task.updated_at = now;
+                task.revision = task.revision.wrapping_add(1);
+                task.last_error = None;
+                rebound.push(task.id.clone());
+            }
+            Ok(rebound)
+        })
+        .unwrap_or_default();
+    for id in &rebound {
+        emit_changed(app, id, None);
+    }
+    if !rebound.is_empty() {
+        svc.wake.notify_one();
+    }
+    rebound.len()
+}
+
 fn normalize_schedule(schedule: ScheduleRule, now: i64) -> Result<ScheduleRule, String> {
     rule::validate(&schedule)?;
     Ok(match schedule {

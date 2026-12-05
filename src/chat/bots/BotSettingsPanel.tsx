@@ -71,9 +71,13 @@ export function BotSettingsPanel({
   const [deleteHomeFiles, setDeleteHomeFiles] = useState(false)
   const [savingName, setSavingName] = useState(false)
 
+  // 只在切换 Bot（身份变化）时复位草稿：快照刷新会重建 bot 对象，
+  // 若依赖 [bot] 会把用户正在编辑的名称重置掉；「同时彻底删除家目录」也需随 Bot 复位。
   useEffect(() => {
-    if (bot) setNameDraft(bot.name)
-  }, [bot])
+    setNameDraft(bot?.name ?? '')
+    setDeleteHomeFiles(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bot?.id])
 
   useEffect(() => {
     if (!active) return
@@ -158,6 +162,7 @@ export function BotSettingsPanel({
           <BotAvatarEditor
             avatar={bot.avatar}
             color={bot.color}
+            lang={lang}
             onChange={(nextAvatar, nextColor) => {
               void savePatch({ avatar: nextAvatar, color: nextColor })
             }}

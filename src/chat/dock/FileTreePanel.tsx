@@ -801,6 +801,8 @@ export function FileTreePanel({
             ref={vlistRef}
             count={rows.length}
             rowHeight={ROW_HEIGHT}
+            // 编辑行的错误文案会让行变高，开启真实高度测量，避免被固定行高裁掉。
+            measure
             getItemKey={(index) => {
               const row = rows[index]
               return row.kind === 'edit' ? `edit-${index}` : `${row.kind}-${row.path}`
@@ -809,7 +811,10 @@ export function FileTreePanel({
             renderRow={(index) => {
               const row = rows[index]
               return (
-                <div style={{ height: row.kind === 'edit' && editing?.error ? undefined : ROW_HEIGHT }}>
+                <div style={{
+                  minHeight: ROW_HEIGHT,
+                  height: row.kind === 'edit' && editing?.error ? undefined : ROW_HEIGHT,
+                }}>
                   {row.kind === 'node' ? (
                     renderNodeRow(row.path, row.depth)
                   ) : row.kind === 'error' ? (

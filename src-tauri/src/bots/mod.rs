@@ -242,6 +242,11 @@ pub async fn ensure_home_conversation(
     service(app)
         .store
         .set_home_conversation_id(&bot.id, &conv.id)?;
+    // 模板定时任务一次性绑在旧 Home Chat 上：旧会话被归档/删除后重建，必须把任务一并重绑，
+    // 否则它们会继续投递到已归档（用户看不到）或已删除（每次都报错）的会话。
+    if let Some(previous) = bot.home_conversation_id.as_deref() {
+        let _ = crate::scheduled_tasks::rebind_conversation_targets(app, previous, &conv.id);
+    }
     emit_changed(app);
     Ok(conv)
 }

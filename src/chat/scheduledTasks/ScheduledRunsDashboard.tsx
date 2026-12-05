@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { History, RefreshCw } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type { ScheduledTaskDashboardRun, ScheduledTasksRunsDashboard } from '../../api/scheduledTaskContracts'
@@ -34,17 +34,22 @@ export function ScheduledRunsDashboard({
   const [error, setError] = useState('')
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<DashboardStatusFilter>('all')
+  // 请求代际序号：并发刷新时只应用最新一次响应，避免后到者覆盖先到者
+  const requestSeq = useRef(0)
 
   const reload = useCallback(async () => {
+    const seq = ++requestSeq.current
     setLoading(true)
     try {
       const result = await api.scheduledTasksRunsDashboard(200)
+      if (seq !== requestSeq.current) return
       setData(result)
       setError('')
     } catch (err) {
+      if (seq !== requestSeq.current) return
       setError(String(err))
     } finally {
-      setLoading(false)
+      if (seq === requestSeq.current) setLoading(false)
     }
   }, [])
 

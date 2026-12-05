@@ -100,6 +100,16 @@ pub fn bots_read_home_doc(
     }
 }
 
+/// 主人侧的 `MEMORY.md` 写入（编辑器保存 / 撤销 / 整理）都可能发生在某个回合进行中。
+/// 把这些内容写进活跃回合的 baseline，否则回合结束的守卫会把它当成“模型私自删除”而全部回填。
+fn absorb_memory_after_owner_write(app: &AppHandle, bot_id: &str) {
+    let svc = service(app);
+    if let Ok(doc) = svc.store.read_memory_document(bot_id) {
+        svc.memory_turns
+            .absorb_external_write(bot_id, &doc.content, None);
+    }
+}
+
 #[tauri::command]
 pub fn bots_write_home_doc(
     app: AppHandle,
@@ -119,6 +129,9 @@ pub fn bots_write_home_doc(
         &content,
         expected_signature.as_deref(),
     )?;
+    if target == "MEMORY.md" {
+        absorb_memory_after_owner_write(&app, &bot_id);
+    }
     emit_changed(&app);
     Ok(doc)
 }
@@ -274,6 +287,7 @@ pub fn bots_undo_memory_change(
     history_id: String,
 ) -> Result<BotHomeDocument, String> {
     memory::undo_memory_change(&service(&app).store, &bot_id, &history_id)?;
+    absorb_memory_after_owner_write(&app, &bot_id);
     let doc = service(&app).store.read_memory_document(&bot_id)?;
     emit_changed(&app);
     Ok(doc)
@@ -281,5 +295,7 @@ pub fn bots_undo_memory_change(
 
 #[tauri::command]
 pub async fn bots_run_tidy_up_now(app: AppHandle, bot_id: String) -> Result<TidyUpOutcome, String> {
-    tidy_up::run_tidy_up_now(&app, &bot_id).await
+    let outcome = tidy_up::run_tidy_up_now(&app, &bot_id).await?;
+    absorb_memory_after_owner_write(&app, &bot_id);
+    Ok(outcome)
 }

@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { api } from '../../api/tauri'
 import type { BotsSnapshot, BotSummary } from '../../api/botContracts'
+import { notifyError } from '../../components/appNoticeStore'
 import { isTauriRuntime } from '../utils'
 
 export const BOT_MASCOTS = [
@@ -30,7 +31,10 @@ export function botErrorMessage(err: unknown): string {
 }
 
 let currentSnapshot: BotsSnapshot = { bots: [] }
+// 事件订阅只注册一次
 let initialized = false
+// 首次快照是否已成功加载；失败后保持 false，让后续订阅能重试（不因一次失败永久不刷新）
+let snapshotReady = false
 let loadingPromise: Promise<BotsSnapshot> | null = null
 const listeners = new Set<() => void>()
 
@@ -67,18 +71,31 @@ export async function refreshBotsSnapshot(): Promise<BotsSnapshot> {
 }
 
 function ensureInitialized() {
-  if (initialized || !isTauriRuntime()) return
+  if (!isTauriRuntime()) return
+  if (!snapshotReady) {
+    void refreshBotsSnapshot()
+      .then(() => {
+        snapshotReady = true
+      })
+      .catch((err) => {
+        // 首次加载失败不能静默：否则侧栏会错误地渲染成「创建第一位数字员工」
+        notifyError(botErrorMessage(err))
+      })
+  }
+  if (initialized) return
   initialized = true
-  void refreshBotsSnapshot().catch(() => {})
   if (typeof api.onBotsChanged === 'function') {
     void Promise.resolve(
       api.onBotsChanged((snapshot) => {
         if (snapshot && Array.isArray(snapshot.bots)) {
           currentSnapshot = snapshot
+          snapshotReady = true
           emit()
         }
       }),
-    ).catch(() => {})
+    ).catch((err) => {
+      notifyError(botErrorMessage(err))
+    })
   }
 }
 

@@ -192,7 +192,9 @@ export function HtmlFrame({
       >
         {inlineSrc ? frame(frameRef, inlineSrc, 'block w-full border-0 bg-transparent', false, height) : <div style={{ height }} />}
         <div className="absolute right-0 top-0 flex gap-0.5 rounded-md bg-[var(--theme-surface)] opacity-0 shadow-sm transition-opacity focus-within:opacity-100 group-hover/html:opacity-100">
-          <IconButton size="sm" onClick={() => { setDialogPreviewUrl(null); setDialogFailed(false); setFullscreen(true) }} label={t.chatMsgFullscreen} disabled={!src}>
+          {/* 流式实时预览（liveHtml）只往 inline iframe patch DOM：src 是空占位文档，
+              调用方也不传 fullscreenHtml，全屏只能拿到空白页，所以此期间禁用全屏按钮。 */}
+          <IconButton size="sm" onClick={() => { setDialogPreviewUrl(null); setDialogFailed(false); setFullscreen(true) }} label={t.chatMsgFullscreen} disabled={!src || liveHtml !== undefined}>
             <Maximize2 size={14} strokeWidth={2} />
           </IconButton>
           {onSource && <IconButton size="sm" onClick={onSource} label={t.chatMsgViewSource}>

@@ -1806,7 +1806,10 @@ fn check_grant(app: &AppHandle, thread: &Conversation, grant: Option<&str>) -> R
         return Err("The current thread is read-only".into());
     }
     if Some(credential_stamp(app, thread)?.as_str()) != grant {
-        return Err("The thread's orchestration scope changed. Reopen the CLI session".into());
+        return Err(
+            "The thread's orchestration scope changed (workspace, runtime, or permission mode). Reopen the CLI session"
+                .into(),
+        );
     }
     let queue = app
         .try_state::<OrchestrationQueue>()
@@ -1910,7 +1913,9 @@ fn verify_workspace(
     let runtime_grant = match workspace_grant {
         Some((bound, runtime)) => {
             if target_scope_stamp(app, target)? != bound {
-                return Err("The approved child workspace or runtime has changed".into());
+                return Err(
+                    "The approved child workspace, runtime, or permission mode has changed".into(),
+                );
             }
             (!runtime.is_empty()).then_some(runtime)
         }

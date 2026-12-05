@@ -321,16 +321,21 @@ pub async fn dispatch_peer_send(
 
 /// When Bot B finishes a turn whose user message was a queued `question` from Bot A,
 /// automatically route Bot B's answer back to Bot A's originating conversation!
+///
+/// `assistant_reply_text` is `None` (or blank) when that turn failed, was stopped, or produced
+/// no visible text. Those cases must settle too: `awaiting` is only cleared here, so leaving it
+/// at 1 means the asking bot waits for a receipt that never arrives.
 pub fn settle_incoming_peer_turn(
     app: &AppHandle,
     store: &BotStore,
     user_message_id: &str,
-    assistant_reply_text: &str,
+    assistant_reply_text: Option<&str>,
 ) {
-    let reply_trimmed = assistant_reply_text.trim();
-    if reply_trimmed.is_empty() {
-        return;
-    }
+    let reply_trimmed = assistant_reply_text.map(str::trim).unwrap_or("");
+    let answered = !reply_trimmed.is_empty();
+    // Schema allows only ('answered','delivered','dropped'); 'dropped' also re-opens the
+    // 120s duplicate-send guard, so the owner can simply ask again.
+    let outcome = if answered { "answered" } else { "dropped" };
 
     let pending = store
         .with_conn(|conn| {
@@ -346,8 +351,8 @@ pub fn settle_incoming_peer_turn(
                 .map_err(|e| format!("query awaiting peer request: {e}"))?;
             if row.is_some() {
                 let _ = conn.execute(
-                    "UPDATE bot_requests SET awaiting = 0, outcome = 'answered' WHERE message_id = ?1",
-                    params![user_message_id],
+                    "UPDATE bot_requests SET awaiting = 0, outcome = ?2 WHERE message_id = ?1",
+                    params![user_message_id, outcome],
                 );
             }
             Ok(row)
@@ -366,11 +371,19 @@ pub fn settle_incoming_peer_turn(
         .map(|b| b.name)
         .unwrap_or_else(|_| responder_bot_id.clone());
 
-    let answer_prompt = format!(
-        "[跨数字员工问题回执 · 来自「{responder_name}」]\n\
-         对方已答复你之前的提问（注意：收到此回执后请直接推进你的工作或向主人汇报，不要再向对方回复“收到/谢谢”）：\n\
-         <peer_bot_reply from=\"{responder_name}\">\n{reply_trimmed}\n</peer_bot_reply>"
-    );
+    let answer_prompt = if answered {
+        format!(
+            "[跨数字员工问题回执 · 来自「{responder_name}」]\n\
+             对方已答复你之前的提问（注意：收到此回执后请直接推进你的工作或向主人汇报，不要再向对方回复“收到/谢谢”）：\n\
+             <peer_bot_reply from=\"{responder_name}\">\n{reply_trimmed}\n</peer_bot_reply>"
+        )
+    } else {
+        format!(
+            "[跨数字员工问题回执 · 来自「{responder_name}」]\n\
+             对方这一轮没有给出答复（回合被中断、出错，或只调用了工具而没有输出正文）。\n\
+             请不要再等待对方：按你已掌握的信息继续推进，或直接向主人说明这条提问未获答复。"
+        )
+    };
     let app_clone = app.clone();
     let req_key = format!("peer-reply-{user_message_id}");
     tauri::async_runtime::spawn(async move {

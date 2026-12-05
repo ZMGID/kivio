@@ -85,6 +85,9 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
         }),
       }),
     }), '*')
+    // 未实现 updateModelContext 就不能在能力里宣告它，否则 app 会以为上下文会被采纳。
+    const initReply = post.mock.calls[0][0] as { result: { hostCapabilities: Record<string, unknown> } }
+    expect(initReply.result.hostCapabilities).not.toHaveProperty('updateModelContext')
 
     post.mockClear()
     dispatchFrom(iframe.contentWindow, { jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} })
@@ -190,6 +193,26 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
     expect(api.openExternal).toHaveBeenCalledWith('https://example.com/weather')
   })
 
+  it('rejects ui/update-model-context with method-not-found instead of faking success', async () => {
+    render(<McpAppFrame reference={reference} />)
+    await act(async () => { await Promise.resolve() })
+    const iframe = screen.getByTitle('Weather Dashboard') as HTMLIFrameElement
+    const post = vi.spyOn(iframe.contentWindow!, 'postMessage')
+
+    dispatchFrom(iframe.contentWindow, {
+      jsonrpc: '2.0',
+      id: 'ctx-1',
+      method: 'ui/update-model-context',
+      params: { context: { city: 'Beijing' } },
+    })
+    expect(post).toHaveBeenCalledWith({
+      jsonrpc: '2.0',
+      id: 'ctx-1',
+      error: { code: -32601, message: 'Method not found: ui/update-model-context' },
+    }, '*')
+    expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ id: 'ctx-1', result: {} }), '*')
+  })
+
   it('switches display mode on ui/request-display-mode and falls back cleanly on load error', async () => {
     const { rerender } = render(<McpAppFrame reference={reference} fallback={<div>Tool fallback</div>} />)
     await act(async () => { await Promise.resolve() })
@@ -204,6 +227,12 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
     })
     expect(post).toHaveBeenCalledWith({ jsonrpc: '2.0', id: 'mode-1', result: { mode: 'fullscreen' } }, '*')
     expect(screen.getAllByTitle('Weather Dashboard')).toHaveLength(2)
+    // inline 实例始终收到 inline 的 host context，不会被误报成 fullscreen（全屏由 dialog 实例承担）。
+    const contexts = post.mock.calls
+      .map(([message]) => message as { method?: string; params?: { displayMode?: string } })
+      .filter((message) => message.method === 'ui/notifications/host-context-changed')
+    expect(contexts.length).toBeGreaterThan(0)
+    expect(contexts.every((message) => message.params?.displayMode === 'inline')).toBe(true)
     fireEvent.click(screen.getByRole('button', { name: '关闭' }))
 
     vi.mocked(api.loadMcpAppResource).mockRejectedValueOnce(new Error('offline'))

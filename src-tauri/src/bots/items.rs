@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -16,6 +17,10 @@ use super::types::{
 
 const MAX_LIVE_WORK_ITEMS: usize = 12;
 const MAX_LIVE_WORK_BYTES: usize = 1500;
+
+/// 月度流水是「读文件 → 拼一行 → 原子覆盖」，且在事务提交后才执行（已不在 DB 锁内）：
+/// 同一 Bot 的两个会话几乎同时结项时，后写者会覆盖前者的行。该操作很少，一把进程级锁就够。
+static JOURNAL_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Default, Clone)]
 pub struct SaveBotItemArgs {
@@ -832,6 +837,9 @@ fn append_monthly_journal_entry(
     bot: &super::types::Bot,
     item: &BotItem,
 ) -> Result<(), String> {
+    let _journal_guard = JOURNAL_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = store.bot_home_dir(bot);
     verify_home_ownership(&home, &bot.id)?;
     let now_dt = chrono::Local::now();

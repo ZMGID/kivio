@@ -40,6 +40,27 @@ impl MemoryTurnRegistry {
         );
     }
 
+    /// 主人在回合进行中直接编辑 `MEMORY.md`（右栏编辑器），或同一 Bot 的另一个会话合法删除了事实：
+    /// 把磁盘当前内容写进所有活跃回合的 baseline。否则回合结束的守卫会把这些删除判成“未授权”
+    /// 并原样塞回文件（还会挤到末尾，破坏“最新在前”）。
+    pub fn absorb_external_write(
+        &self,
+        bot_id: &str,
+        content: &str,
+        except_conversation: Option<&str>,
+    ) {
+        let mut guard = self.active_turns.lock();
+        for (conversation_id, entry) in guard.iter_mut() {
+            if entry.bot_id != bot_id {
+                continue;
+            }
+            if Some(conversation_id.as_str()) == except_conversation {
+                continue;
+            }
+            entry.baseline_text = content.to_string();
+        }
+    }
+
     /// Explicitly removes matching fact lines from `MEMORY.md` immediately AND authorizes their
     /// absence at turn-end guard time (so whether the model edits `MEMORY.md` afterwards or relies
     /// on `bot_memory_forget` directly, the removal succeeds in a single step).
@@ -111,12 +132,9 @@ impl MemoryTurnRegistry {
                 &removed_diffs,
                 true,
             )?;
-            // Update active turn baseline so finish_turn_guard doesn't double-log this removal.
-            if let Some(conv_id) = conversation_id {
-                if let Some(entry) = self.active_turns.lock().get_mut(conv_id) {
-                    entry.baseline_text = rebuilt;
-                }
-            }
+            // Update active turn baselines so finish_turn_guard doesn't double-log this removal,
+            // and so a sibling conversation's in-flight turn doesn't restore the lines.
+            self.absorb_external_write(bot_id, &rebuilt, conversation_id);
         }
 
         Ok(removed_diffs.len())

@@ -17,6 +17,12 @@ type FixedVirtualListProps = {
   overscan?: number
   /** 允许单视口内同时横向滚动（如不换行代码查看器），避免嵌套滚动容器冲突。 */
   horizontalScroll?: boolean
+  /**
+   * 按真实 DOM 高度测量行（默认 false：所有行固定为 rowHeight）。
+   * 用于内容可能高于 rowHeight 的行（例如文件树编辑行的错误文案），
+   * 开启后行容器不再写死 height，由 react-virtual 的 ResizeObserver 测量。
+   */
+  measure?: boolean
 }
 
 /**
@@ -35,6 +41,7 @@ export const FixedVirtualList = forwardRef<FixedVirtualListHandle, FixedVirtualL
       className = 'custom-scrollbar h-full',
       overscan = 8,
       horizontalScroll = false,
+      measure = false,
     },
     ref,
   ) {
@@ -85,13 +92,15 @@ export const FixedVirtualList = forwardRef<FixedVirtualListHandle, FixedVirtualL
               <div
                 key={item.key}
                 data-index={item.index}
+                // measure 时交给 react-virtual 按 data-index 测量真实高度；固定行高模式下仍写死 height。
+                ref={measure ? virtualizer.measureElement : undefined}
                 style={{
                   position: 'absolute',
                   top: 0,
                   left: 0,
                   width: horizontalScroll ? 'max-content' : '100%',
                   minWidth: '100%',
-                  height: `${item.size}px`,
+                  ...(measure ? null : { height: `${item.size}px` }),
                   transform: `translateY(${item.start}px)`,
                 }}
               >

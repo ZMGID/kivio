@@ -223,6 +223,11 @@ describe('HtmlFrame', () => {
     expect(onSendPrompt).toHaveBeenCalledWith('Compare Q3 vs Q4')
   })
 
+  it('disables fullscreen while liveHtml streams because only the inline frame is patched', () => {
+    render(<HtmlFrame src={src} title="Live" liveHtml="<p>step 1</p>" onOpenInBrowser={openBrowser} />)
+    expect(screen.getByRole('button', { name: '全屏查看' })).toBeDisabled()
+  })
+
   it('streams liveHtml DOM patches into the mounted iframe without reloading it', () => {
     vi.useFakeTimers()
     try {

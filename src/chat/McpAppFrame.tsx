@@ -122,7 +122,6 @@ export function McpAppFrame({
   const frameRef = useRef<HTMLIFrameElement>(null)
   const dialogFrameRef = useRef<HTMLIFrameElement>(null)
   const dialogRef = useRef<HTMLDialogElement>(null)
-  const modelContextRef = useRef<Record<string, unknown> | null>(null)
 
   const activeInlineWindowRef = useRef<Window | null>(null)
   /** Once an MCP App reports its own height via SEP-1865 size-changed, ignore fallback bootstrap height pings to prevent feedback loops. */
@@ -177,7 +176,8 @@ export function McpAppFrame({
   }, [reference.toolName, toolCallId])
 
   useEffect(() => {
-    syncThemeAndContext(frameRef.current?.contentWindow, fullscreen ? 'fullscreen' : 'inline')
+    // inline 实例始终是 inline（全屏由 dialog 里的独立实例承担），否则切全屏后 inline 会误报 fullscreen。
+    syncThemeAndContext(frameRef.current?.contentWindow, 'inline')
     if (fullscreen) {
       syncThemeAndContext(dialogFrameRef.current?.contentWindow, 'fullscreen')
     }
@@ -251,7 +251,6 @@ export function McpAppFrame({
             openLinks: {},
             serverTools: {},
             message: {},
-            updateModelContext: {},
             displayModes: ['inline', 'fullscreen'],
           },
           hostContext: buildHostContext(fromDialog ? 'fullscreen' : 'inline', reference.toolName, toolCallId),
@@ -313,8 +312,8 @@ export function McpAppFrame({
       }
 
       if (method === 'ui/update-model-context') {
-        modelContextRef.current = params ?? {}
-        postJsonRpcResult(target, requestId, {})
+        // 未声明 updateModelContext 能力：如实报错，而不是假成功地吞掉上下文。
+        postJsonRpcError(target, requestId, -32601, `Method not found: ${method}`)
         return
       }
 

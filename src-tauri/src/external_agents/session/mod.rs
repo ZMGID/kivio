@@ -562,13 +562,23 @@ impl LiveSessionHandle {
     /// requiring a byte-identical cwd string (Windows `E:\` vs `E:/`, WSL `/mnt/e/...`)
     /// dropped the id, started a blank thread, and overwrote the binding — so reopening
     /// the conversation could not continue the original native session.
+    ///
+    /// ACP (`acp_json_rpc`) handles additionally require `supports_load`: for agents that never
+    /// advertised `loadSession`, `connect_with_instructions` rejects the resume and the run
+    /// downgrades to a fresh session. Resuming such a handle again on every turn would spawn an
+    /// extra CLI process, replay the whole visible history and re-print the "cannot resume"
+    /// notice forever. Antigravity is exempt: it negotiates resume through
+    /// `sessionCapabilities.resume` instead of `loadSession`.
     pub fn can_resume(&self, agent_id: &str, protocol: &str) -> bool {
+        let protocol_matches = self.protocol == protocol
+            || (agent_id == "antigravity"
+                && self.protocol == "antigravity_stream_json"
+                && protocol == "antigravity_acp");
+        let resumable_protocol = protocol != "acp_json_rpc" || self.supports_load;
         self.agent_id == agent_id
             && !self.native_id.trim().is_empty()
-            && (self.protocol == protocol
-                || (agent_id == "antigravity"
-                    && self.protocol == "antigravity_stream_json"
-                    && protocol == "antigravity_acp"))
+            && protocol_matches
+            && resumable_protocol
     }
 }
 
@@ -826,6 +836,22 @@ mod live_handle_tests {
         assert!(!stored.can_resume("codex", "acp_json_rpc"));
         stored.native_id.clear();
         assert!(!stored.can_resume("codex", "codex_app_server"));
+    }
+
+    #[test]
+    fn resume_rejects_acp_handle_that_never_advertised_load_session() {
+        let mut stored = handle("project");
+        stored.agent_id = "grok".into();
+        stored.protocol = "acp_json_rpc".into();
+        stored.supports_load = false;
+        assert!(!stored.can_resume("grok", "acp_json_rpc"));
+        stored.supports_load = true;
+        assert!(stored.can_resume("grok", "acp_json_rpc"));
+
+        // Non-ACP protocols ignore the flag (codex resumes by thread id).
+        let mut codex = handle("project");
+        codex.supports_load = false;
+        assert!(codex.can_resume("codex", "codex_app_server"));
     }
 
     #[test]

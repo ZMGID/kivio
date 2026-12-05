@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   CheckCircle2,
@@ -268,17 +268,37 @@ export function BotItemsPanel({
   const [detailCache, setDetailCache] = useState<Record<number, BotItemDetail>>({})
   const [commentDraft, setCommentDraft] = useState('')
   const [sendingComment, setSendingComment] = useState(false)
+  // 请求序号：只有最新一次 list 请求的结果才允许写入状态，避免旧响应覆盖新 Bot 的数据
+  const itemsRequestSeq = useRef(0)
+
+  // 切换 Bot 时统一复位所有按 Bot 作用域的状态，避免上一个 Bot 的事项/详情/草稿串到新 Bot。
+  // 这里刻意不依赖 active：切换 dock 标签不应丢弃正在编辑的内容。
+  useEffect(() => {
+    itemsRequestSeq.current += 1
+    setItems([])
+    setLoading(false)
+    setExpandedNumber(null)
+    setDetailCache({})
+    setCommentDraft('')
+    setCreating(false)
+    setNewTitle('')
+    setNewDoneMeans('')
+    setNewDescription('')
+  }, [botId])
 
   const loadItems = useCallback(async () => {
     if (!botId) return
+    const seq = ++itemsRequestSeq.current
     setLoading(true)
     try {
       const list = await api.botsListItems(botId, showClosed)
+      if (seq !== itemsRequestSeq.current) return
       setItems(list)
     } catch (err) {
+      if (seq !== itemsRequestSeq.current) return
       notifyError(botErrorMessage(err))
     } finally {
-      setLoading(false)
+      if (seq === itemsRequestSeq.current) setLoading(false)
     }
   }, [botId, showClosed])
 
@@ -584,31 +604,52 @@ export function BotItemsPanel({
                             {zh ? '关联委派与产物' : 'Links'}
                           </span>
                           <div className="flex flex-wrap gap-1.5">
-                            {item.links.map((link, idx) => (
-                              <button
-                                key={`${link.kind}-${link.ref}-${idx}`}
-                                type="button"
-                                onClick={() => {
-                                  if (link.kind === 'delegation') {
-                                    onOpenConversation?.(link.ref)
-                                  } else if (link.kind === 'file') {
-                                    void api.openLocalFile(link.ref).catch((err) => notifyError(botErrorMessage(err)))
-                                  } else if (link.kind === 'url') {
-                                    window.open(link.ref, '_blank', 'noopener,noreferrer')
-                                  }
-                                }}
-                                className="inline-flex max-w-full items-center gap-1 rounded-md border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-[11.5px] text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200"
-                              >
-                                {link.kind === 'delegation' ? (
-                                  <GitFork size={11} className="shrink-0 text-blue-500" />
-                                ) : link.kind === 'file' ? (
-                                  <FileText size={11} className="shrink-0 text-emerald-600" />
-                                ) : (
-                                  <ExternalLink size={11} className="shrink-0 text-neutral-500" />
-                                )}
-                                <span className="truncate">{link.label || link.ref}</span>
-                              </button>
-                            ))}
+                            {item.links.map((link, idx) => {
+                              const chipKey = `${link.kind}-${link.ref}-${idx}`
+                              const chipBody = (
+                                <>
+                                  {link.kind === 'delegation' ? (
+                                    <GitFork size={11} className="shrink-0 text-blue-500" />
+                                  ) : link.kind === 'file' ? (
+                                    <FileText size={11} className="shrink-0 text-emerald-600" />
+                                  ) : link.kind === 'schedule' ? (
+                                    <Clock size={11} className="shrink-0 text-amber-600" />
+                                  ) : (
+                                    <ExternalLink size={11} className="shrink-0 text-neutral-500" />
+                                  )}
+                                  <span className="truncate">{link.label || link.ref}</span>
+                                </>
+                              )
+                              // 定时任务关联（ref 是定时任务 id）没有可跳转目标，渲染为不可点的 chip，避免死按钮
+                              if (link.kind === 'schedule') {
+                                return (
+                                  <span
+                                    key={chipKey}
+                                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-[11.5px] text-neutral-500 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-400"
+                                  >
+                                    {chipBody}
+                                  </span>
+                                )
+                              }
+                              return (
+                                <button
+                                  key={chipKey}
+                                  type="button"
+                                  onClick={() => {
+                                    if (link.kind === 'delegation') {
+                                      onOpenConversation?.(link.ref)
+                                    } else if (link.kind === 'file') {
+                                      void api.openLocalFile(link.ref).catch((err) => notifyError(botErrorMessage(err)))
+                                    } else if (link.kind === 'url') {
+                                      window.open(link.ref, '_blank', 'noopener,noreferrer')
+                                    }
+                                  }}
+                                  className="inline-flex max-w-full items-center gap-1 rounded-md border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-[11.5px] text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200"
+                                >
+                                  {chipBody}
+                                </button>
+                              )
+                            })}
                           </div>
                         </div>
                       )}
