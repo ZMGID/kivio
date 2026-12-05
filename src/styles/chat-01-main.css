@@ -1120,6 +1120,13 @@ button.chat-composer-status-item:hover {
    所以两端都要留，不能像纯透明那样把字直接放到壁纸上。
    主区卡片刻意不透：那是长文本阅读面，正文压在壁纸取色上会掉可读性。
    模糊由系统合成器负责，这里绝不加 backdrop-filter。 */
+/* 聊天路由下 .chat-themed-surface 原本始终是实色 var(--theme-surface)：侧栏 26% 的 scrim
+   落在这层实色上，于是「颜色变了但没有壁纸透出」。主区阅读面 .chat-main-pane 自带实底，
+   把外壳层透明掉，侧栏 / dock / 标题栏的 scrim 就直接落在 Mica 上了。 */
+.chat-window-host--native-effect .chat-themed-surface {
+  background: transparent;
+}
+
 .chat-window-host--native-effect .chat-window-shell,
 .dark .chat-window-host--native-effect .chat-window-shell {
   background: transparent;
