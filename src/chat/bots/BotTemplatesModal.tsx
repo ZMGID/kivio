@@ -94,7 +94,7 @@ export function BotTemplatesModal({
       }}
     >
       {/* 左侧栏：搜索 + 分类 + 模板列表 */}
-      <div className="flex min-h-0 flex-col border-r border-neutral-200/80 bg-neutral-50/60 dark:border-neutral-800 dark:bg-neutral-900/50">
+      <div className="kv-tpl-nav flex min-h-0 flex-col border-r border-[var(--divider)]">
         <div className="space-y-2.5 border-b border-neutral-200/70 p-3 dark:border-neutral-800">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-neutral-900 dark:text-neutral-100">
@@ -165,7 +165,7 @@ export function BotTemplatesModal({
                   onDoubleClick={() => onSelectTemplate(tpl)}
                   className={`group flex cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 transition-colors ${
                     selected
-                      ? 'bg-white shadow-2xs ring-1 ring-neutral-200/90 dark:bg-neutral-800 dark:ring-neutral-700'
+                      ? 'kv-tpl-card kv-tpl-card--active shadow-2xs'
                       : 'hover:bg-neutral-200/45 dark:hover:bg-neutral-800/50'
                   }`}
                 >
@@ -190,7 +190,7 @@ export function BotTemplatesModal({
       </div>
 
       {/* 右侧详情预览区 */}
-      <div className="flex min-h-0 flex-col bg-white dark:bg-neutral-900">
+      <div className="kv-tpl-detail flex min-h-0 flex-col">
         <div className="flex items-start justify-between border-b border-neutral-200/70 px-6 py-4 dark:border-neutral-800">
           {activeTemplate ? (
             <div className="flex min-w-0 items-center gap-3.5">

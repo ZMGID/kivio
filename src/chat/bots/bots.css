@@ -19,19 +19,34 @@
   display: flex;
 }
 
+/* 顶部彩带：跟 bot 主题色走的柔和渐变。用 color-mix + 主题变量，深浅色共用一套，
+   不再写 .dark 分支（本项目的 dark: 变体没有生成，分支永远不生效）。 */
 .kv-bot-create-band {
   pointer-events: none;
   position: absolute;
   inset: 0 0 auto 0;
-  /* 以前是 84px 高的整块彩带：暗色下和深色底混成一片脏黄绿，标题区被染色。
-     现在只留顶部一条细彩饰，颜色跟 bot 主题走，主题切换不需要额外分支。 */
-  height: 3px;
+  height: 76px;
   z-index: 0;
-  background: color-mix(in srgb, var(--new-bot-band, #bae6fd) 70%, transparent);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--new-bot-band, #bae6fd) 30%, transparent),
+    transparent
+  );
 }
 
-.dark .kv-bot-create-band {
-  background: color-mix(in srgb, var(--new-bot-band, #bae6fd) 55%, transparent);
+/* 模板弹窗的表面：原先三者都是 bg-white / bg-neutral-*/ + dark: 变体，暗色下会整块发白。 */
+.kv-tpl-nav {
+  background: color-mix(in srgb, var(--text) 3%, var(--theme-surface));
+}
+.kv-tpl-detail {
+  background: var(--theme-surface);
+}
+.kv-tpl-card {
+  background: color-mix(in srgb, var(--text) 4%, var(--theme-surface));
+  border: 1px solid var(--divider);
+}
+.kv-tpl-card--active {
+  background: color-mix(in srgb, var(--text) 8%, var(--theme-surface));
 }
 
 .kv-bot-name-bare-input {
