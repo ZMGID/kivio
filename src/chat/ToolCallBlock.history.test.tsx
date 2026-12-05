@@ -37,7 +37,7 @@ it('reads only an open result, ignores late reads after navigation, and retries 
   let resolveOld!: (text: string) => void
   ipc.mockReturnValueOnce(new Promise<string>(resolve => { resolveOld = resolve }))
   // 命令现在是折叠行里独立的按钮，展开折叠行要点工具名那一行。
-  await user.click(screen.getByRole('button', { name: 'Run' }))
+  await user.click(screen.getByRole('button', { name: /^Run( |$)/ }))
   expect(ipc).toHaveBeenLastCalledWith('chat_get_tool_result', {
     conversationId: 'first', messageId: 'message', toolCallId: 'call', expectedHash: 'old-hash',
   })
@@ -59,7 +59,7 @@ it('reads only an open result, ignores late reads after navigation, and retries 
     conversationId: 'second', messageId: 'message', toolCallId: 'call', expectedHash: 'new-hash',
   })
   expect(screen.queryByRole('alert')).toBeNull()
-  const tool = screen.getByRole('button', { name: 'Run' })
+  const tool = screen.getByRole('button', { name: /^Run( |$)/ })
   await user.click(tool)
   await user.click(tool)
   expect(await screen.findByText('答: latest output')).toBeVisible()

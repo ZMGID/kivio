@@ -394,12 +394,12 @@ test('shows Antigravity scheduled wakes as waiting and keeps the prompt readable
   const argumentsPreview = JSON.stringify({ title: name, rawInput: input, args: input })
   await page.evaluate(tool => chatTimeline.beginTool(tool), { name, argumentsPreview })
 
-  const waiting = page.getByRole('button', { name: 'Waiting for scheduled wake', exact: true })
+  const waiting = page.getByRole('button', { name: '等待定时唤醒', exact: true })
   await expect(waiting).toBeInViewport()
-  await expect(page.getByText('In 90s', { exact: false })).toBeInViewport()
+  await expect(page.getByText('90 秒后', { exact: false })).toBeInViewport()
   await expect(page.getByText('DurationSeconds', { exact: false })).toHaveCount(0)
   await page.locator('[data-tool-call-cluster] > button').click()
-  await page.getByRole('button', { name: /Scheduled wake In 90s/ }).click()
+  await page.getByRole('button', { name: /定时唤醒 90 秒后/ }).click()
   await expect(page.getByText(prompt, { exact: true })).toBeVisible()
 
   await page.evaluate(() => chatTimeline.updateTool({ status: 'success' }))
@@ -427,9 +427,9 @@ test('reopens a stopped Antigravity timer without showing it as running', async 
   if (await work.getAttribute('aria-expanded') === 'false') await work.click()
   const activity = page.locator('[data-tool-call-cluster] > button')
   if (await activity.getAttribute('aria-expanded') === 'false') await activity.click()
-  const timer = page.getByRole('button', { name: /Scheduled wake In 60s/ })
+  const timer = page.getByRole('button', { name: /定时唤醒 60 秒后/ })
   await expect(timer.locator('svg.lucide-circle-x')).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Waiting for scheduled wake', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '等待定时唤醒', exact: true })).toHaveCount(0)
 })
 
 test('renders saved web searches at the same height as command rows', async ({ page }) => {

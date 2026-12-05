@@ -1,8 +1,11 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { expect, test } from '@playwright/test'
 
-const SCREENSHOT_DIR =
-  '/Users/zmair/.gemini/antigravity-cli/brain/f09a0e3c-c774-4b1a-a231-a8a5a89096b0/scratch'
+// 截图目录改成仓库内可写路径（原先写死在作者机器的绝对路径下，CI 上必然 ENOENT）。
+// 需要留档时用 KIVIO_SCREENSHOT_DIR 覆盖。
+const SCREENSHOT_DIR = process.env.KIVIO_SCREENSHOT_DIR ?? path.join('output', 'browser-tests', 'screenshots')
+fs.mkdirSync(SCREENSHOT_DIR, { recursive: true })
 
 test('full Bot lifecycle in real browser: create from template, kickoff folding, Needs You wakeup, Soul/Memory CAS & Undo, and Settings', async ({
   page,

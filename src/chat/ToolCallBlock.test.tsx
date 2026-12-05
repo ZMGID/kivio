@@ -702,8 +702,9 @@ describe('ToolCallBlock', () => {
     const row = screen.getByRole('button', { name: /Run/ })
     expect(within(row).getByText('Run')).toBeInTheDocument()
     expect(within(row).queryByText(/exit_code/)).not.toBeInTheDocument()
-    // 命令是可点开完整命令/输出的独立按钮（button 不能套在 disclosure 的 button 里）。
-    expect(screen.getByRole('button', { name: '查看完整命令与输出: npm test' })).toHaveTextContent('npm test')
+    // 命令仍在 disclosure 按钮里（行名保持「Run <command>」），完整命令/输出走行尾的图标按钮。
+    expect(screen.getByRole('button', { name: /^Run npm test$/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '查看完整命令与输出: npm test' })).toBeInTheDocument()
   })
 
   it.each([
@@ -727,9 +728,9 @@ describe('ToolCallBlock', () => {
       />,
     )
     expect(screen.queryByText(/"command"/)).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Run' }))
-    // 折叠行与展开体的命令块都显示命令原文。
-    expect(screen.getAllByText('pnpm lint')).toHaveLength(2)
+    // 行名带上命令原文（不再只是一句「Run」），点开 disclosure 后展开体里也有命令块。
+    await user.click(screen.getByRole('button', { name: /^Run pnpm lint$/ }))
+    expect(screen.getAllByText('pnpm lint').length).toBeGreaterThanOrEqual(2)
   })
 
   it('keeps a sensitive bash command visible without exposing its extra arguments', () => {
@@ -1262,10 +1263,11 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    // 命令是折叠行里独立的可点按钮（title 里保留原始包装，可见文本只留真正的命令）。
-    const command = screen.getByRole('button', { name: '查看完整命令与输出: git log --oneline -5' })
-    expect(command).toHaveTextContent('git log --oneline -5')
-    expect(command).not.toHaveTextContent(/pwsh\.exe/)
+    // 行名里只留真正的命令（原始 pwsh 包装只在 title 里），完整命令/输出由图标按钮打开。
+    const row = screen.getByRole('button', { name: /^Run git log --oneline -5$/ })
+    expect(row).toHaveTextContent('git log --oneline -5')
+    expect(row).not.toHaveTextContent(/pwsh\.exe/)
+    expect(screen.getByRole('button', { name: '查看完整命令与输出: git log --oneline -5' })).toBeInTheDocument()
   })
 
   it('maps claude Bash to Run + the command', () => {

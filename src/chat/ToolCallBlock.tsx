@@ -5,7 +5,7 @@ import { Button } from '../components/Button'
 import { ExternalSubagentEvents, SubagentTimelineEvents } from './SubagentTimelineEvents'
 import { McpActionReceipt, ScheduledTasksLink } from './McpActionReceipt'
 import { mcpActionReceipt, scheduleCallLabel, type McpActionReceiptData, type ScheduleCall } from './mcpActionReceipts'
-import { AlertCircle, Brain, ChevronDown, CircleSlash, ExternalLink, ImageOff, XCircle, type LucideIcon } from 'lucide-react'
+import { AlertCircle, Brain, ChevronDown, CircleSlash, ExternalLink, ImageOff, SquareTerminal, XCircle, type LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
 import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import { normalizeToolCallStatus } from './toolStatus'
@@ -2224,8 +2224,8 @@ function DefaultToolCallBlock({
   }, [otherDetails, mcp, mcpArgEntries.length, args, argumentSummary, t, toolCall])
   const hasDetails = otherDetails || mcpArgEntries.length > 0 || Boolean(soleArgumentPreview)
   const canPreview = Boolean((previewPath && target) || (hasDiff && (target || inlineStats)))
-  // 折叠行里显示的正是命令本身时，才把这段文本做成可点按钮：有 description 时行内显示的是人话，
-  // 命令只在展开体里出现（否则同一行里会同时挂两段文字）。
+  // 命令行不再把命令文本拆成独立按钮：disclosure 按钮的 accessible name 仍是「Run <command>」，
+  // 完整命令/输出改由行尾的小按钮入口（button 不能嵌套 button）。
   const rowCommand = command && !canPreview && target === compactText(unwrapShellCommand(command), 160) ? command : ''
   const stats = inlineStats && <InlineDiffStats {...inlineStats} />
 
@@ -2246,20 +2246,21 @@ function DefaultToolCallBlock({
             <span className={`font-medium text-neutral-700${status === 'running' ? ' chat-motion-tool-shimmer' : ''}`}>
               {toolName || t.toolCardFallbackName}
             </span>
-            {target && !canPreview && !rowCommand && <span className="ms-1.5 text-neutral-400 dark:text-neutral-500">{' '}{target}</span>}
+            {target && !canPreview && <span className="ms-1.5 text-neutral-400 dark:text-neutral-500">{' '}{target}</span>}
           </span>
           {hasDetails && <ChevronDown aria-hidden size={12} className={`shrink-0 text-neutral-400 transition-transform ${open ? 'rotate-180' : ''}`} />}
         </button>
         {rowCommand && (
-          // 同行内的命令可点开（button 不能在 disclosure 的 button 里，故做成兄弟节点，间距与 ms-1.5 等价）。
+          // 完整命令/输出入口：行内只留一个图标按钮，命令文本本身仍在 disclosure 按钮里，
+          // 这样屏幕阅读器读到的行名仍是「Run <command>」。
           <button
             type="button"
             title={rowCommand}
             aria-label={`${commandActionLabel}: ${target}`}
             onClick={() => setCommandDialogOpen(true)}
-            className="min-w-0 truncate rounded-md font-mono text-[13px]/5 text-neutral-400 transition-colors hover:text-neutral-700 focus-visible:text-neutral-700 dark:text-neutral-500 dark:hover:text-neutral-300"
+            className="inline-flex shrink-0 items-center rounded-md p-0.5 text-neutral-400 transition-colors hover:text-neutral-700 focus-visible:text-neutral-700 dark:text-neutral-500 dark:hover:text-neutral-300"
           >
-            {target}
+            <SquareTerminal size={13} strokeWidth={1.75} />
           </button>
         )}
         {canPreview ? (

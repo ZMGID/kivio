@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type Re
 import { Check, Globe, Search } from 'lucide-react'
 import type { WebSearchConfig, WebSearchProviderId } from '../api/tauri'
 import { useT } from '../components/i18n'
-import { isProviderConfigured, providerSupportsFetch } from '../settings/webSearch'
+import { isProviderConfigured, providerSupportsFetch } from '../settings/public/webSearch'
 import type { WebSearchProviderOverride } from './types'
 import { usePopoverMaxHeight } from './usePopoverMaxHeight'
 import { usePopoverMenu } from './usePopoverMenu'
