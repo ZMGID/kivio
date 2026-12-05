@@ -3054,11 +3054,13 @@ function MessageListBase({
           )
         case 'error': {
           const { degraded, retryMessageId } = item
+          // A failed reply can leave a frozen preview. The run command, not
+          // the preview state, guards against concurrent regeneration.
           return (
             <div className="chat-motion-fade-up flex w-full min-w-0 flex-col items-start gap-2 py-3">
               <DegradedAnswerCard degraded={degraded} />
               {retryMessageId && onRegenerateMessage && (
-                <Button size="sm" disabled={streaming || streamFrozen} onClick={() => void onRegenerateMessage(retryMessageId)}>
+                <Button size="sm" onClick={() => void onRegenerateMessage(retryMessageId)}>
                   <RotateCcw size={13} strokeWidth={2} />
                   {i18n[lang].chatRetry}
                 </Button>
