@@ -1244,7 +1244,7 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    const button = screen.getByRole('button')
+    const button = screen.getByRole('button', { name: /^Run/ })
     expect(within(button).getByText('Run')).toBeInTheDocument()
     expect(within(button).getByText('Show sheet structure of three Excel files')).toBeInTheDocument()
     expect(within(button).queryByText(/pwsh/)).not.toBeInTheDocument()
@@ -1280,7 +1280,8 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    const button = screen.getByRole('button')
+    // 现在命令行尾还有「完整命令/输出」图标按钮，按名字限定到折叠行那个。
+    const button = screen.getByRole('button', { name: /^Run/ })
     expect(within(button).getByText('Run')).toBeInTheDocument()
     expect(within(button).getByText('Typecheck')).toBeInTheDocument()
   })

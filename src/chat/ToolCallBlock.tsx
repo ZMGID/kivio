@@ -2069,7 +2069,7 @@ function CommandDialog({ title, command, output, deferred, onClose }: {
 
   // 用主题变量而不是 neutral 色号 + dark: 变体：这两块 <pre> 在 `<dialog>` 顶层里，
   // 暗色下曾出现「浅底浅字 / 深底深字」的对比失效。
-  const mono = 'whitespace-pre-wrap break-words rounded-md p-2 font-mono text-[12px] leading-[1.5]'
+  const mono = 'whitespace-pre-wrap break-words rounded-md p-2 text-[12px] leading-[1.55]'
   const monoStyle = { background: 'color-mix(in srgb, var(--text) 6%, transparent)', color: 'var(--text)' } as const
 
   return (
@@ -2229,7 +2229,9 @@ function DefaultToolCallBlock({
   const canPreview = Boolean((previewPath && target) || (hasDiff && (target || inlineStats)))
   // 命令行不再把命令文本拆成独立按钮：disclosure 按钮的 accessible name 仍是「Run <command>」，
   // 完整命令/输出改由行尾的小按钮入口（button 不能嵌套 button）。
-  const rowCommand = command && !canPreview && target === compactText(unwrapShellCommand(command), 160) ? command : ''
+  // 只要这一轮拿到了命令文本，就给「完整命令 + 输出」入口：以前要求折叠行显示的恰好是命令
+  // （target === compactText(...)），于是带 description 的调用、被判定成非标准 shell 的调用都没有入口。
+  const rowCommand = command && !canPreview ? command : ''
   const stats = inlineStats && <InlineDiffStats {...inlineStats} />
 
   return (
