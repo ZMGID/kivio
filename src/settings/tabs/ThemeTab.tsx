@@ -8,6 +8,7 @@ import { SettingRow, SettingsGroup } from '../components'
 import type { Settings } from '../../api/tauri'
 import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
+import { updateSettingsCached } from '../../api/settingsCache'
 import { BUILTIN_THEMES, exportThemeJson, paletteVariables, parseThemeJson, resolveTheme } from '../../theme/theme'
 import { THEME_FIELDS, type ThemeDefinition, type ThemePalette } from '../../theme/types'
 import { themeDisplayName } from '../themeLabels'
@@ -155,7 +156,12 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
         </SettingRow>
         <SettingRow label={zh ? '半透明侧边栏' : 'Translucent sidebar'} description={zh ? '侧边栏透出桌面背景。' : 'Lets the desktop show through the sidebar.'}>
           <Toggle checked={settings.translucentSidebar} disabled={Boolean(busy)} ariaLabel={zh ? '半透明侧边栏' : 'Translucent sidebar'}
-            onChange={value => void run('settings', () => onCommit(current => ({ ...current, translucentSidebar: value })))} />
+            // 直接走设置缓存写这一位布尔：主题编辑器那条 draft/flush 路径失败时会把
+            // theme/themeColor/customThemes/translucentSidebar 一起回滚，用户看到的就是
+            // 「打开后半透明闪一下又恢复」。
+            onChange={value => void run('settings', async () => {
+              await updateSettingsCached(current => ({ ...current, translucentSidebar: value }))
+            })} />
         </SettingRow>
       </SettingsGroup>}
 
