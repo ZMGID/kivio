@@ -1175,7 +1175,7 @@ button.chat-composer-status-item:hover {
    WebView2 会给 color-scheme:dark 的根节点铺一层不透明深色 canvas，挡住 Mica。 */
 .chat-main-pane,
 .chat-center-page,
-.settings-embedded,
+.settings-embedded-main,
 .onboarding-shell,
 .window-frosted {
   color-scheme: light;
@@ -1183,7 +1183,7 @@ button.chat-composer-status-item:hover {
 
 .dark .chat-main-pane,
 .dark .chat-center-page,
-.dark .settings-embedded,
+.dark .settings-embedded-main,
 .dark .onboarding-shell,
 .dark .window-frosted {
   color-scheme: dark;
