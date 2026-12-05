@@ -192,8 +192,29 @@ fn apply_windows_chat_window_frame(window: &WebviewWindow) {
 pub fn chat_window_apply_mica(window: WebviewWindow, dark: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
+        // 便携版从资源管理器启动没有控制台，stderr 看不到；把结果写进用户目录下的日志，
+        // 方便确认「Mica 到底有没有上、上的哪一种」，而不是靠肉眼看侧栏颜色猜。
+        let log = |line: &str| {
+            use std::io::Write;
+            let path = window
+                .app_handle()
+                .path()
+                .app_data_dir()
+                .map(|dir| dir.join("window-effect.log"));
+            if let Ok(path) = path {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = writeln!(file, "{line}");
+                }
+            }
+        };
         match window_vibrancy::apply_mica(&window, Some(dark)) {
-            Ok(()) => true,
+            Ok(()) => {
+                log(&format!("mica ok (dark={dark})"));
+                true
+            }
             Err(error) => {
                 // Mica 在部分 Win11 机器/显卡驱动/远程会话上会被 DWM 拒绝，但 Acrylic 常常还能上。
                 // 以前这里只打一行 stderr（便携版没控制台＝完全不可见），用户侧表现就是
@@ -201,8 +222,12 @@ pub fn chat_window_apply_mica(window: WebviewWindow, dark: bool) -> bool {
                 eprintln!("[chat-window] failed to apply Mica: {error}; trying Acrylic");
                 let tint = if dark { (18u8, 18u8, 18u8, 170u8) } else { (240u8, 240u8, 240u8, 170u8) };
                 match window_vibrancy::apply_acrylic(&window, Some(tint)) {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        log(&format!("acrylic ok (dark={dark})"));
+                        true
+                    }
                     Err(fallback) => {
+                        log(&format!("acrylic failed: {fallback}"));
                         eprintln!("[chat-window] failed to apply Acrylic: {fallback}");
                         false
                     }
