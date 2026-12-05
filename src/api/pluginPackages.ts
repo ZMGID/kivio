@@ -19,7 +19,7 @@ export type PluginDetails = {
   version: string | null
   homepage: string | null
   license: string | null
-  groups: { kind: 'mcp' | 'skills' | 'commands' | 'agents' | 'hooks'; items: { name: string; description: string }[] }[]
+  groups: { kind: 'mcp' | 'skills' | 'cli' | 'commands' | 'agents' | 'hooks'; items: { name: string; description: string }[] }[]
   diagnostics: string[]
 }
 

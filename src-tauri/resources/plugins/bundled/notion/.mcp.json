@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "notion": {
+      "type": "http",
+      "url": "https://mcp.notion.com/mcp",
+      "description": "Notion 官方 MCP"
+    }
+  }
+}

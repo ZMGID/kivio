@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "name": "notebooklm",
+  "version": "1.0.0",
+  "description": "通过 Google 官方 Gemini Notebook MCP 管理笔记本和来源。",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Kivio",
+    "homepage": "https://developers.google.com/notebook/docs/mcp"
+  }
+}

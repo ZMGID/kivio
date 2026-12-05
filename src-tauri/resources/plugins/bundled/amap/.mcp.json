@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "amap": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_DATA}/cli/node_modules/@amap/amap-maps-mcp-server/build/index.js"
+      ],
+      "description": "高德地图官方 MCP",
+      "env": {
+        "AMAP_MAPS_API_KEY": ""
+      }
+    }
+  }
+}

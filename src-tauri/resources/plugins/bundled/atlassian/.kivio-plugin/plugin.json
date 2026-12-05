@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "name": "atlassian",
+  "version": "1.0.0",
+  "description": "官方 Atlassian MCP v2、Skills 和 Teamwork Graph CLI，覆盖 Jira、Confluence 与 Bitbucket。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Kivio",
+    "homepage": "https://github.com/atlassian/atlassian-mcp-server",
+    "license": "Apache-2.0",
+    "upstreamRevision": "e7b96a35085bcfcf1f7e62368b2069caee492fa4"
+  }
+}

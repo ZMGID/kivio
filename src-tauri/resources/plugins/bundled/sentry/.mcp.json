@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "sentry": {
+      "type": "http",
+      "url": "https://mcp.sentry.dev/mcp?utm_source=plugin",
+      "description": "Sentry 官方 MCP"
+    }
+  }
+}

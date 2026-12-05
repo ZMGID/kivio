@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "name": "canva",
+  "version": "1.0.0",
+  "description": "Canva 官方远程 MCP、15 个原版 Skills 和 CLI，支持搜索、生成、编辑和导出设计。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Kivio",
+    "homepage": "https://github.com/canva-sdks/canva-skills",
+    "license": "Apache-2.0",
+    "upstreamRevision": "1a38799a1a736fdee7452f512ac7d85bbf21bd75"
+  }
+}

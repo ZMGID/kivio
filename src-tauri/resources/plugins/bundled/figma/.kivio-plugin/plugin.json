@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "name": "figma",
+  "version": "1.0.0",
+  "description": "官方 Figma 设计工作流、远程 MCP 和 Code Connect CLI，支持设计转代码及写入画布。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Figma",
+    "homepage": "https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/",
+    "upstreamRevision": "32148902b8b40873145127839ed5bd8df8d48e4f"
+  }
+}

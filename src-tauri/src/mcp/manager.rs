@@ -1128,6 +1128,7 @@ mod tests {
             client_id: Some("client".to_string()),
             client_secret: None,
             scopes: Vec::new(),
+            redirect_uri: None,
             account: None,
         };
         let mut settings = Settings::default();
@@ -1167,6 +1168,7 @@ mod tests {
             client_id: Some("client".to_string()),
             client_secret: None,
             scopes: Vec::new(),
+            redirect_uri: None,
             account: None,
         });
 
@@ -1228,6 +1230,7 @@ mod tests {
             client_id: Some("c".to_string()),
             client_secret: None,
             scopes: Vec::new(),
+            redirect_uri: None,
             account: None,
         });
         incoming.chat_tools.servers.push(server.clone());

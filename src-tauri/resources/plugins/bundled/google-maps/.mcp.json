@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "maps-experience": {
+      "type": "http",
+      "url": "https://mapstools.googleapis.com/mcp",
+      "description": "Google Maps Experience 官方 MCP",
+      "auth": {
+        "scopes": [
+          "https://www.googleapis.com/auth/maps-platform.mapstools"
+        ]
+      }
+    },
+    "maps-code-assist": {
+      "type": "http",
+      "url": "https://mapscodeassist.googleapis.com/mcp",
+      "description": "Google Maps Code Assist 官方 MCP"
+    }
+  }
+}

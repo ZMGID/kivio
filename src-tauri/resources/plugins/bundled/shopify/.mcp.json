@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "shopify": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_DATA}/cli/node_modules/@shopify/dev-mcp/dist/index.js"
+      ],
+      "description": "Shopify 官方 MCP"
+    }
+  }
+}

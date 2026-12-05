@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "stripe": {
+      "type": "http",
+      "url": "https://mcp.stripe.com",
+      "description": "Stripe 官方远程 MCP",
+      "auth": {
+        "scopes": [
+          "mcp"
+        ]
+      }
+    }
+  }
+}

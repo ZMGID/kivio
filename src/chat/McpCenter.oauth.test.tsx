@@ -136,6 +136,44 @@ it('offers app configuration after missing-DCR failure and uses it for browser a
   expect(mocks.test).toHaveBeenCalledWith(mocks.settings.chatTools.servers[0], undefined)
 })
 
+it('keeps OAuth credentials for a plugin’s managed MCP server', async () => {
+  const server = {
+    ...mocks.settings.chatTools.servers[0],
+    id: 'plugin-package-notion', connectorId: 'plugin:package:notion',
+    name: 'notion / notion', url: 'https://mcp.notion.com/mcp',
+  }
+  mocks.settings.chatTools.servers = [server]
+  const auth = { kind: 'oauth', accessToken: 'test-token', clientId: 'test-client' }
+  const headers = { 'X-Custom': 'keep', Authorization: 'Bearer test-token' }
+  mocks.oauth.mockResolvedValueOnce({ headers: { Authorization: headers.Authorization }, auth })
+  render(<LangContext.Provider value="zh"><McpCenter /></LangContext.Provider>)
+  fireEvent.click(await screen.findByRole('button', { name: /notion \/ notion/ }))
+  fireEvent.click(screen.getByRole('button', { name: 'OAuth 授权' }))
+  await waitFor(() => expect(mocks.test).toHaveBeenCalledWith({ ...server, auth, headers }, undefined))
+  expect(mocks.settings.chatTools.servers).toEqual([{ ...server, auth, headers }])
+})
+
+it('saves request headers for a managed MCP without changing its address or exposing its OAuth token', async () => {
+  const server = {
+    ...mocks.settings.chatTools.servers[0],
+    id: 'plugin-package-example', connectorId: 'plugin:package:example',
+    name: 'example / maps', url: 'https://example.com/mcp',
+    headers: { Authorization: 'Bearer test-token' },
+    auth: { kind: 'oauth', accessToken: 'test-token' },
+  }
+  mocks.settings.chatTools.servers = [server]
+  render(<LangContext.Provider value="zh"><McpCenter /></LangContext.Provider>)
+  fireEvent.click(await screen.findByRole('button', { name: /example \/ maps/ }))
+  const headers = screen.getByRole('textbox', { name: /请求头/ })
+  expect(headers).toHaveValue('')
+  fireEvent.change(headers, { target: { value: 'X-Goog-Api-Key=test-key' } })
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  await waitFor(() => expect(mocks.settings.chatTools.servers).toEqual([{
+    ...server, headers: { Authorization: 'Bearer test-token', 'X-Goog-Api-Key': 'test-key' },
+  }]))
+  expect(headers).toHaveValue('X-Goog-Api-Key=test-key')
+})
+
 it('uses built-in GitHub authorization without reusing the maintainers app secret', async () => {
   mocks.settings.chatTools.servers[0].auth = { kind: 'oauth', accessToken: 'old-token', clientId: 'legacy-app', clientSecret: 'legacy-secret' }
   let finish!: (value: unknown) => void

@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "cloudbase-remote": {
+      "type": "http",
+      "url": "https://tcb-api.cloud.tencent.com/mcp/v1",
+      "description": "腾讯云 CloudBase 官方远程 MCP"
+    },
+    "cloudbase-local": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_DATA}/cli/node_modules/@cloudbase/cloudbase-mcp/dist/cli.cjs"
+      ],
+      "description": "腾讯云 CloudBase 官方本地 MCP"
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "name": "hubspot",
+  "version": "1.0.0",
+  "description": "HubSpot 官方 CRM 与开发 MCP、Agent CLI、开发 CLI 和 CRM Skills。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Kivio",
+    "homepage": "https://developers.hubspot.com/ai-tools/mcp",
+    "license": "MIT",
+    "upstreamRevision": "b310eb544776345b512163e1db99badf712068d0"
+  }
+}

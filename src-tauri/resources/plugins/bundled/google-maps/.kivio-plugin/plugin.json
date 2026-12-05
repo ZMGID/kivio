@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "name": "google-maps",
+  "version": "1.0.0",
+  "description": "Google 官方地图体验与 Code Assist MCP、地图开发 Skills。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Kivio",
+    "homepage": "https://developers.google.com/maps/ai/maps-experience-agent-tools",
+    "license": "Apache-2.0",
+    "upstreamRevision": "e7538f369afc18acbd9bde2cdcb9b7a7be6d7978"
+  }
+}

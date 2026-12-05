@@ -1,0 +1,110 @@
+{
+  "mcpServers": {
+    "workspace-gmail": {
+      "type": "http",
+      "url": "https://gmailmcp.googleapis.com/mcp/v1self",
+      "description": "Google Workspace 官方 Gmail MCP",
+      "auth": {
+        "scopes": [
+          "https://www.googleapis.com/auth/gmail.modify",
+          "https://www.googleapis.com/auth/gmail.send.self",
+          "https://www.googleapis.com/auth/gmail.settings.basic",
+          "offline_access"
+        ]
+      }
+    },
+    "workspace-drive": {
+      "type": "http",
+      "url": "https://drivemcp.googleapis.com/mcp/v1self",
+      "description": "Google Workspace 官方 Drive MCP",
+      "auth": {
+        "scopes": [
+          "https://www.googleapis.com/auth/drive",
+          "offline_access"
+        ]
+      }
+    },
+    "workspace-docs": {
+      "type": "http",
+      "url": "https://docsmcp.googleapis.com/mcp/v1self",
+      "description": "Google Workspace 官方 Docs MCP",
+      "auth": {
+        "scopes": [
+          "https://www.googleapis.com/auth/documents",
+          "offline_access"
+        ]
+      }
+    },
+    "workspace-sheets": {
+      "type": "http",
+      "url": "https://sheetsmcp.googleapis.com/mcp/v1self",
+      "description": "Google Workspace 官方 Sheets MCP",
+      "auth": {
+        "scopes": [
+          "https://www.googleapis.com/auth/spreadsheets",
+          "offline_access"
+        ]
+      }
+    },
+    "workspace-slides": {
+      "type": "http",
+      "url": "https://slidesmcp.googleapis.com/mcp/v1self",
+      "description": "Google Workspace 官方 Slides MCP",
+      "auth": {
+        "scopes": [
+          "https://www.googleapis.com/auth/presentations",
+          "offline_access"
+        ]
+      }
+    },
+    "workspace-calendar": {
+      "type": "http",
+      "url": "https://calendarmcp.googleapis.com/mcp/v1self",
+      "description": "Google Workspace 官方 Calendar MCP",
+      "auth": {
+        "scopes": [
+          "https://www.googleapis.com/auth/calendar",
+          "offline_access"
+        ]
+      }
+    },
+    "workspace-chat": {
+      "type": "http",
+      "url": "https://chatmcp.googleapis.com/mcp/v1self",
+      "description": "Google Workspace 官方 Chat MCP",
+      "auth": {
+        "scopes": [
+          "https://www.googleapis.com/auth/chat.spaces",
+          "https://www.googleapis.com/auth/chat.memberships",
+          "https://www.googleapis.com/auth/chat.messages",
+          "https://www.googleapis.com/auth/chat.users.readstate",
+          "offline_access"
+        ]
+      }
+    },
+    "workspace-tasks": {
+      "type": "http",
+      "url": "https://tasksmcp.googleapis.com/mcp/v1self",
+      "description": "Google Workspace 官方 Tasks MCP",
+      "auth": {
+        "scopes": [
+          "https://www.googleapis.com/auth/tasks",
+          "offline_access"
+        ]
+      }
+    },
+    "workspace-people": {
+      "type": "http",
+      "url": "https://people.googleapis.com/mcp/v1",
+      "description": "Google Workspace 官方 People MCP",
+      "auth": {
+        "scopes": [
+          "https://www.googleapis.com/auth/userinfo.profile",
+          "https://www.googleapis.com/auth/contacts.readonly",
+          "https://www.googleapis.com/auth/directory.readonly",
+          "offline_access"
+        ]
+      }
+    }
+  }
+}

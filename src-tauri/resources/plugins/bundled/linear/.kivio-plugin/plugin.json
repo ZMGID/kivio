@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "name": "linear",
+  "version": "1.0.0",
+  "description": "Linear 官方远程 MCP，用于查询和管理工单、项目和评论。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Kivio",
+    "homepage": "https://linear.app/docs/mcp"
+  }
+}

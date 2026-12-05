@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "chrome-devtools": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_DATA}/cli/node_modules/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js"
+      ],
+      "description": "Chrome DevTools 官方 MCP"
+    }
+  }
+}

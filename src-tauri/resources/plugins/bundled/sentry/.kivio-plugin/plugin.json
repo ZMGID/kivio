@@ -1,12 +1,16 @@
 {
   "schemaVersion": 1,
   "name": "sentry",
-  "version": "1.0.0",
-  "description": "管理 Sentry Release、Source Map 与部署记录；需要组织和项目权限。",
-  "skills": "./skills/",
+  "version": "1.1.0",
+  "description": "官方 Sentry Skills、远程 MCP 和 CLI，用于接入监控、排查错误、管理发布及 Source Map。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
   "metadata": {
-    "author": "Kivio",
-    "license": "GPL-3.0-or-later",
-    "homepage": "https://docs.sentry.io/cli/"
+    "author": "Sentry",
+    "homepage": "https://github.com/getsentry/agent-plugin",
+    "upstreamRevision": "a6b5dffbe228a87593c4678864f1c6e5a2bef085",
+    "license": "MIT"
   }
 }

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "gemini-notebook-api": {
+      "type": "http",
+      "url": "https://notebook.googleapis.com/mcp",
+      "description": "Google 官方 Gemini Notebook MCP（公开预览）",
+      "auth": {
+        "scopes": ["https://www.googleapis.com/auth/notebook"]
+      }
+    }
+  }
+}

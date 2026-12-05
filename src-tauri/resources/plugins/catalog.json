@@ -69,17 +69,121 @@
     {
       "id": "github",
       "name": "GitHub",
-      "summary": "通过 gh 处理 Pull Request、Issue 和 Actions；需要 GitHub 账号授权。",
+      "summary": "GitHub 官方远程 MCP、原版 Skills、gh 和本地 MCP 二进制，覆盖 Pull Request、Issue 与 Actions。",
       "welcome": "帮我检查这个仓库的待审 PR 和失败的 CI。",
       "inputHint": "帮我检查这个仓库的待审 PR 和失败的 CI。",
-      "startPrompt": "使用 GitHub 插件。先按需要加载 github:setup 检查环境，再介绍已安装的具体能力；暂不执行业务写操作。",
+      "startPrompt": "使用 GitHub。需要检查连接时先加载 github:setup，再按任务使用官方工具。",
       "icon": "icons/github.png",
-      "repository": "cli/cli",
-      "revision": "1.0.0",
+      "repository": "github/github-mcp-server",
+      "revision": "1.1.0",
       "categoryIds": [
         "developer-tools"
       ],
-      "bundled": "bundled/github"
+      "bundled": "bundled/github",
+      "official": {
+        "archive": {
+          "commit": "0f01201313c2858dd127010aa04262747054463c",
+          "paths": [
+            "pkg/skills/catalog/skills",
+            "agent-plugin",
+            "LICENSE",
+            "README.md"
+          ],
+          "skillRoots": [
+            "pkg/skills/catalog/skills"
+          ],
+          "skillCount": 18
+        },
+        "binaries": [
+          {
+            "name": "gh",
+            "version": "2.106.1",
+            "platforms": {
+              "macos-aarch64": {
+                "url": "https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_macOS_arm64.zip",
+                "sha256": "629e8b6ea3d0e915091e65ef6477515c839885eba7c188383dc8773702c746d1",
+                "entry": "gh_2.106.1_macOS_arm64/bin/gh"
+              },
+              "macos-x86_64": {
+                "url": "https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_macOS_amd64.zip",
+                "sha256": "58e9120d5a62718d5e9f467478e58177fe27a5764c421181742bcd10d961a5ba",
+                "entry": "gh_2.106.1_macOS_amd64/bin/gh"
+              },
+              "linux-aarch64": {
+                "url": "https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_linux_arm64.tar.gz",
+                "sha256": "b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024",
+                "entry": "gh_2.106.1_linux_arm64/bin/gh"
+              },
+              "linux-x86_64": {
+                "url": "https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_linux_amd64.tar.gz",
+                "sha256": "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d",
+                "entry": "gh_2.106.1_linux_amd64/bin/gh"
+              },
+              "windows-aarch64": {
+                "url": "https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_windows_arm64.zip",
+                "sha256": "b52787c41fe94a0b38b33c703e24214fc74b05181f9f64d3c628e720e6867396",
+                "entry": "bin/gh.exe"
+              },
+              "windows-x86_64": {
+                "url": "https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_windows_amd64.zip",
+                "sha256": "13a7ffb0aee8d0a172a6749916dd6d7b6b5013d4c3b08ef0533c6be769f61425",
+                "entry": "bin/gh.exe"
+              }
+            }
+          },
+          {
+            "name": "github-mcp-server",
+            "version": "2.3.0",
+            "platforms": {
+              "macos-aarch64": {
+                "url": "https://github.com/github/github-mcp-server/releases/download/v2.3.0/github-mcp-server_Darwin_arm64.tar.gz",
+                "sha256": "dbe8322b27ab50af8e378e0ceebabb98512ac481e498bd5d239d95a8c2a8a93e",
+                "entry": "github-mcp-server"
+              },
+              "macos-x86_64": {
+                "url": "https://github.com/github/github-mcp-server/releases/download/v2.3.0/github-mcp-server_Darwin_x86_64.tar.gz",
+                "sha256": "38acb7d9794fde8e0bfe808ac2e6e3c99cd5d8191b7704758da7f9e6a476edf4",
+                "entry": "github-mcp-server"
+              },
+              "linux-aarch64": {
+                "url": "https://github.com/github/github-mcp-server/releases/download/v2.3.0/github-mcp-server_Linux_arm64.tar.gz",
+                "sha256": "6f79d97406ab6ac5a19f418f25ad5eca2a739f8d651d3b59595cbb90c0b8b648",
+                "entry": "github-mcp-server"
+              },
+              "linux-x86_64": {
+                "url": "https://github.com/github/github-mcp-server/releases/download/v2.3.0/github-mcp-server_Linux_x86_64.tar.gz",
+                "sha256": "c420926e6a59bf29b18eb80c36f0f48fafb733c3c008bb1d487c294f4d3c6fd7",
+                "entry": "github-mcp-server"
+              },
+              "windows-aarch64": {
+                "url": "https://github.com/github/github-mcp-server/releases/download/v2.3.0/github-mcp-server_Windows_arm64.zip",
+                "sha256": "0476af53024a9d9256737592b1e4b70cfb7bd815fd9d43cec4213b6b74856abf",
+                "entry": "github-mcp-server.exe"
+              },
+              "windows-x86_64": {
+                "url": "https://github.com/github/github-mcp-server/releases/download/v2.3.0/github-mcp-server_Windows_x86_64.zip",
+                "sha256": "15b658171f82622975f9d72037c7ad1ce8a5124cd1d516925c19c908a5b646d8",
+                "entry": "github-mcp-server.exe"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "stitch",
+      "name": "Google Stitch",
+      "summary": "包含 Google Labs 官方的 16 个 Stitch Skill，覆盖界面设计、前端实现与设计工具。在线操作需要配置 Stitch MCP。",
+      "welcome": "描述你想设计的界面，也可以给我一个 Stitch 项目链接。",
+      "inputHint": "用 Stitch 设计一个浅色的个人作品集首页。",
+      "startPrompt": "使用 Google Stitch 插件。先加载 stitch:setup 检查 MCP 连接，再介绍此插件包含的 Google 官方 Skill。",
+      "icon": "icons/stitch.png",
+      "repository": "google-labs-code/stitch-skills",
+      "revision": "1.1.0",
+      "categoryIds": [
+        "developer-tools"
+      ],
+      "bundled": "bundled/stitch"
     },
     {
       "id": "gitlab",
@@ -248,33 +352,88 @@
     },
     {
       "id": "cloudflare",
-      "name": "Cloudflare Wrangler",
-      "summary": "开发与部署 Cloudflare Workers，检查 KV/R2；需要目标账户权限。",
-      "welcome": "帮我检查 Worker 的绑定配置并准备预览部署。",
-      "inputHint": "帮我检查 Worker 的绑定配置并准备预览部署。",
-      "startPrompt": "使用 Cloudflare Wrangler 插件。先按需要加载 cloudflare:setup 检查环境，再介绍已安装的具体能力；暂不执行业务写操作。",
+      "name": "Cloudflare",
+      "summary": "官方 Cloudflare Skills 和远程 MCP，随插件安装 Wrangler 与 Cloudflare CLI。",
+      "welcome": "查看指定 Cloudflare Workers 项目的部署配置。",
+      "inputHint": "查看指定 Cloudflare Workers 项目的部署配置。",
+      "startPrompt": "使用 Cloudflare 插件。需要检查连接时先加载 cloudflare:setup，再按任务选用厂商官方工具和技能。",
       "icon": "icons/cloudflare.svg",
-      "repository": "cloudflare/workers-sdk",
-      "revision": "1.0.0",
+      "repository": "cloudflare/skills",
+      "revision": "1.1.0",
       "categoryIds": [
         "cloud"
       ],
-      "bundled": "bundled/cloudflare"
+      "bundled": "bundled/cloudflare",
+      "official": {
+        "archive": {
+          "commit": "47dfc2ce969bf62acf8bc231198ade4bb02712e0",
+          "paths": [
+            "skills",
+            "LICENSE",
+            "README.md",
+            ".mcp.json"
+          ],
+          "skillRoots": [
+            "skills"
+          ],
+          "skillCount": 24
+        },
+        "npm": [
+          {
+            "name": "wrangler",
+            "version": "4.171.0",
+            "bins": [
+              "wrangler"
+            ]
+          },
+          {
+            "name": "cf",
+            "version": "1.0.0-beta.19",
+            "bins": [
+              "cf",
+              "cloudflare"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "supabase",
       "name": "Supabase",
-      "summary": "管理 Supabase 本地开发、迁移和 Edge Functions；本地栈需要 Docker。",
-      "welcome": "帮我检查 Supabase 迁移文件是否会影响现有数据。",
-      "inputHint": "帮我检查 Supabase 迁移文件是否会影响现有数据。",
-      "startPrompt": "使用 Supabase 插件。先按需要加载 supabase:setup 检查环境，再介绍已安装的具体能力；暂不执行业务写操作。",
+      "summary": "官方 Supabase Skills、远程 MCP 和 CLI，用于数据库、迁移、认证与 Edge Functions。",
+      "welcome": "检查这个 Supabase 项目的迁移和数据库策略。",
+      "inputHint": "检查这个 Supabase 项目的迁移和数据库策略。",
+      "startPrompt": "使用 Supabase 插件。需要检查连接时先加载 supabase:setup，再按任务选用厂商官方工具和技能。",
       "icon": "icons/supabase.svg",
-      "repository": "supabase/cli",
-      "revision": "1.0.0",
+      "repository": "supabase-community/supabase-plugin",
+      "revision": "1.1.0",
       "categoryIds": [
         "cloud"
       ],
-      "bundled": "bundled/supabase"
+      "bundled": "bundled/supabase",
+      "official": {
+        "archive": {
+          "commit": "016bf5b36670f7ad189ca90223513bd10406392d",
+          "paths": [
+            "skills",
+            "README.md",
+            "agents/open-plugin/.mcp.json"
+          ],
+          "skillRoots": [
+            "skills"
+          ],
+          "skillCount": 2
+        },
+        "npm": [
+          {
+            "name": "supabase",
+            "version": "3.5.0",
+            "bins": [
+              "supabase"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "firebase",
@@ -293,33 +452,116 @@
     },
     {
       "id": "sentry",
-      "name": "Sentry CLI",
-      "summary": "管理 Sentry Release、Source Map 与部署记录；需要组织和项目权限。",
-      "welcome": "检查这个版本的 Sentry Source Map 上传配置。",
-      "inputHint": "检查这个版本的 Sentry Source Map 上传配置。",
-      "startPrompt": "使用 Sentry CLI 插件。先按需要加载 sentry:setup 检查环境，再介绍已安装的具体能力；暂不执行业务写操作。",
+      "name": "Sentry",
+      "summary": "官方 Sentry Skills、远程 MCP 和 CLI，用于接入监控、排查错误、管理发布及 Source Map。",
+      "welcome": "查看这个 Sentry 项目最近出现的错误。",
+      "inputHint": "查看这个 Sentry 项目最近出现的错误。",
+      "startPrompt": "使用 Sentry 插件。需要检查连接时先加载 sentry:setup，再按任务选用厂商官方工具和技能。",
       "icon": "icons/sentry.svg",
-      "repository": "getsentry/sentry-cli",
-      "revision": "1.0.0",
+      "repository": "getsentry/agent-plugin",
+      "revision": "1.1.0",
       "categoryIds": [
-        "developer-tools"
+        "cloud"
       ],
-      "bundled": "bundled/sentry"
+      "bundled": "bundled/sentry",
+      "official": {
+        "archive": {
+          "commit": "a6b5dffbe228a87593c4678864f1c6e5a2bef085",
+          "paths": [
+            "skills",
+            "LICENSE",
+            "README.md",
+            "mcp.json"
+          ],
+          "skillRoots": [
+            "skills"
+          ],
+          "skillCount": 8
+        },
+        "npm": [
+          {
+            "name": "sentry",
+            "version": "4.2.0",
+            "bins": [
+              "sentry"
+            ]
+          },
+          {
+            "name": "@sentry/cli",
+            "version": "3.4.0",
+            "bins": [
+              "sentry-cli"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "stripe",
-      "name": "Stripe CLI",
-      "summary": "调试 Stripe 测试事件和 Webhook；需要 Stripe 登录，默认使用测试环境。",
+      "name": "Stripe",
+      "summary": "Stripe 官方远程 MCP、Agent Skills 和 Stripe CLI，用于支付集成与 Webhook 调试。",
       "welcome": "帮我检查本地 Stripe Webhook 的测试流程。",
       "inputHint": "帮我检查本地 Stripe Webhook 的测试流程。",
-      "startPrompt": "使用 Stripe CLI 插件。先按需要加载 stripe:setup 检查环境，再介绍已安装的具体能力；暂不执行业务写操作。",
+      "startPrompt": "使用 Stripe。需要检查连接时先加载 stripe:setup，再按任务使用官方工具。",
       "icon": "icons/stripe.svg",
-      "repository": "stripe/stripe-cli",
-      "revision": "1.0.0",
+      "repository": "stripe/ai",
+      "revision": "1.1.0",
       "categoryIds": [
         "developer-tools"
       ],
-      "bundled": "bundled/stripe"
+      "bundled": "bundled/stripe",
+      "official": {
+        "archive": {
+          "commit": "6a71a48307fbae89b1b8dc414c2e040a9e633606",
+          "paths": [
+            "providers/agent-plugins/plugin",
+            "LICENSE",
+            "README.md"
+          ],
+          "skillRoots": [
+            "providers/agent-plugins/plugin/skills"
+          ],
+          "skillCount": 11
+        },
+        "binaries": [
+          {
+            "name": "stripe",
+            "version": "1.56.0",
+            "platforms": {
+              "macos-aarch64": {
+                "url": "https://github.com/stripe/stripe-cli/releases/download/v1.56.0/stripe_1.56.0_mac-os_arm64.tar.gz",
+                "sha256": "655c4cf90b99c4aa79175c3ee1a9b59f478b7b74cb57052a5b0c829db7c7e9e7",
+                "entry": "stripe"
+              },
+              "macos-x86_64": {
+                "url": "https://github.com/stripe/stripe-cli/releases/download/v1.56.0/stripe_1.56.0_mac-os_x86_64.tar.gz",
+                "sha256": "f89fb33079f55775c4b36540cf487a6adc5726c463b3c84f7dfda88af61a99b7",
+                "entry": "stripe"
+              },
+              "linux-aarch64": {
+                "url": "https://github.com/stripe/stripe-cli/releases/download/v1.56.0/stripe_1.56.0_linux_arm64.tar.gz",
+                "sha256": "a79edc6544a4fc22cd67cd1934ef6c6dc1b17f661d40e7284fa4f18dbdfdeb43",
+                "entry": "stripe"
+              },
+              "linux-x86_64": {
+                "url": "https://github.com/stripe/stripe-cli/releases/download/v1.56.0/stripe_1.56.0_linux_x86_64.tar.gz",
+                "sha256": "85c1508970251f7d0e99938e3d76a05fb85c6cf7d81237c2e7eb4f13cf2cc367",
+                "entry": "stripe"
+              },
+              "windows-aarch64": {
+                "url": "https://github.com/stripe/stripe-cli/releases/download/v1.56.0/stripe_1.56.0_windows_x86_64.zip",
+                "sha256": "b38efb3d90eb4f2856092ee31e713e0496cc49425f0fc14f9a93c888e40d80bb",
+                "entry": "stripe.exe"
+              },
+              "windows-x86_64": {
+                "url": "https://github.com/stripe/stripe-cli/releases/download/v1.56.0/stripe_1.56.0_windows_x86_64.zip",
+                "sha256": "b38efb3d90eb4f2856092ee31e713e0496cc49425f0fc14f9a93c888e40d80bb",
+                "entry": "stripe.exe"
+              }
+            }
+          }
+        ]
+      }
     },
     {
       "id": "dingtalk",
@@ -353,18 +595,62 @@
     },
     {
       "id": "google-workspace",
-      "name": "Google Workspace CLI",
-      "summary": "通过 gws 处理 Drive、Gmail 与 Calendar；需 OAuth 项目，非 Google 官方支持产品。",
+      "name": "Google Workspace",
+      "summary": "Google 官方 gwscli、原版 Skill 和 9 个远程 MCP，覆盖 Gmail、Drive、Docs、日历等。",
       "welcome": "找出我 Google Drive 最近更新的几份文档。",
       "inputHint": "找出我 Google Drive 最近更新的几份文档。",
-      "startPrompt": "使用 Google Workspace CLI 插件。先按需要加载 google-workspace:setup 检查环境，再介绍已安装的具体能力；暂不执行业务写操作。",
+      "startPrompt": "使用 Google Workspace。需要检查连接时先加载 google-workspace:setup，再按任务使用官方工具。",
       "icon": "icons/google-workspace.svg",
-      "repository": "googleworkspace/cli",
+      "repository": "",
+      "revision": "1.1.0",
+      "categoryIds": [
+        "productivity"
+      ],
+      "bundled": "bundled/google-workspace",
+      "official": {
+        "binaries": [
+          {
+            "name": "gwscli",
+            "version": "Google 官方发行版",
+            "platforms": {
+              "macos-aarch64": {
+                "url": "https://dl.google.com/workspace-cli/macos_silicon/gwscli"
+              },
+              "macos-x86_64": {
+                "url": "https://dl.google.com/workspace-cli/macos_intel/gwscli"
+              },
+              "linux-aarch64": {
+                "url": "https://dl.google.com/workspace-cli/linux_arm64/gwscli"
+              },
+              "linux-x86_64": {
+                "url": "https://dl.google.com/workspace-cli/linux/gwscli"
+              },
+              "windows-aarch64": {
+                "url": "https://dl.google.com/workspace-cli/windows_arm64/gwscli.exe"
+              },
+              "windows-x86_64": {
+                "url": "https://dl.google.com/workspace-cli/windows/gwscli.exe"
+              }
+            },
+            "gwscliSkills": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "notebooklm",
+      "name": "Google NotebookLM（Gemini Notebook）",
+      "summary": "通过 Google 官方 MCP 管理笔记本和来源。当前为公开预览，需个人 Google 账号授权。",
+      "welcome": "列出我的 Gemini Notebook 笔记本。",
+      "inputHint": "列出我的 Gemini Notebook 笔记本。",
+      "startPrompt": "加载 notebooklm:setup，检查 Gemini Notebook 的授权并尝试列出笔记本。",
+      "icon": "icons/notebooklm.png",
+      "repository": "",
       "revision": "1.0.0",
       "categoryIds": [
         "productivity"
       ],
-      "bundled": "bundled/google-workspace"
+      "bundled": "bundled/notebooklm"
     },
     {
       "id": "obsidian",
@@ -515,6 +801,739 @@
         "developer-tools"
       ],
       "bundled": "bundled/httpie"
+    },
+    {
+      "id": "chrome-devtools",
+      "name": "Chrome DevTools",
+      "summary": "官方 Chrome DevTools Skills、MCP 和 CLI，用于查看控制台、网络请求与页面性能。",
+      "welcome": "查看本地开发页面的控制台错误和失败请求。",
+      "inputHint": "查看本地开发页面的控制台错误和失败请求。",
+      "startPrompt": "使用 Chrome DevTools 插件。需要检查连接时先加载 chrome-devtools:setup，再按任务选用厂商官方工具和技能。",
+      "icon": "icons/chrome-devtools.png",
+      "repository": "ChromeDevTools/chrome-devtools-mcp",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "developer-tools"
+      ],
+      "bundled": "bundled/chrome-devtools",
+      "official": {
+        "archive": {
+          "commit": "dff6128a7aca57ad2b8655285adeacd00a1b4d5f",
+          "paths": [
+            "skills",
+            "LICENSE",
+            "README.md",
+            ".codex-plugin",
+            "mcp.json"
+          ],
+          "skillRoots": [
+            "skills"
+          ],
+          "skillCount": 8
+        },
+        "npm": [
+          {
+            "name": "chrome-devtools-mcp",
+            "version": "1.15.0",
+            "bins": [
+              "chrome-devtools",
+              "chrome-devtools-mcp"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "figma",
+      "name": "Figma",
+      "summary": "官方 Figma 设计工作流、远程 MCP 和 Code Connect CLI，支持设计转代码及写入画布。",
+      "welcome": "读取这个 Figma 设计的组件与变量。",
+      "inputHint": "读取这个 Figma 设计的组件与变量。",
+      "startPrompt": "使用 Figma 插件。需要检查连接时先加载 figma:setup，再按任务选用厂商官方工具和技能。",
+      "icon": "icons/figma.png",
+      "repository": "figma/mcp-server-guide",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "developer-tools"
+      ],
+      "bundled": "bundled/figma",
+      "official": {
+        "archive": {
+          "commit": "32148902b8b40873145127839ed5bd8df8d48e4f",
+          "paths": [
+            "skills",
+            "workflow-skills",
+            "README.md",
+            ".claude-plugin",
+            ".mcp.json"
+          ],
+          "skillRoots": [
+            "skills",
+            "workflow-skills"
+          ],
+          "skillCount": 20
+        },
+        "npm": [
+          {
+            "name": "@figma/code-connect",
+            "version": "2.1.1",
+            "bins": [
+              "figma"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "notion",
+      "name": "Notion",
+      "summary": "官方 Notion Skills、远程 MCP 和 Notion CLI，可查询工作区并处理文档与项目。",
+      "welcome": "从 Notion 找出这个项目最近的计划与决策。",
+      "inputHint": "从 Notion 找出这个项目最近的计划与决策。",
+      "startPrompt": "使用 Notion 插件。需要检查连接时先加载 notion:setup，再按任务选用厂商官方工具和技能。",
+      "icon": "icons/notion.png",
+      "repository": "makenotion/claude-code-notion-plugin",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "productivity"
+      ],
+      "bundled": "bundled/notion",
+      "official": {
+        "archive": {
+          "commit": "8d1057e90ecb0cc69e2ac48b1680093b3dbe7f6f",
+          "paths": [
+            "skills",
+            "README.md",
+            ".claude-plugin",
+            ".mcp.json"
+          ],
+          "skillRoots": [
+            "skills/notion"
+          ],
+          "skillCount": 13
+        },
+        "npm": [
+          {
+            "name": "ntn",
+            "version": "0.23.36",
+            "bins": [
+              "ntn"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "shopify",
+      "name": "Shopify",
+      "summary": "官方 Shopify AI Toolkit Skills、Dev MCP 和 Shopify CLI，支持开发文档、API schema 与代码验证。",
+      "welcome": "核对这个 Shopify 应用使用的 API 和字段。",
+      "inputHint": "核对这个 Shopify 应用使用的 API 和字段。",
+      "startPrompt": "使用 Shopify 插件。需要检查连接时先加载 shopify:setup，再按任务选用厂商官方工具和技能。",
+      "icon": "icons/shopify.png",
+      "repository": "Shopify/shopify-ai-toolkit",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "developer-tools"
+      ],
+      "bundled": "bundled/shopify",
+      "official": {
+        "archive": {
+          "commit": "11ec2fffa6381d9b9e0c0a33ef0d4f6a311e665d",
+          "paths": [
+            "skills",
+            "LICENSE",
+            "README.md"
+          ],
+          "skillRoots": [
+            "skills"
+          ],
+          "skillCount": 2
+        },
+        "npm": [
+          {
+            "name": "@shopify/cli",
+            "version": "5.2.1",
+            "bins": [
+              "shopify"
+            ]
+          },
+          {
+            "name": "@shopify/dev-mcp",
+            "version": "1.19.3",
+            "bins": [
+              "shopify-dev-mcp"
+            ]
+          },
+          {
+            "name": "@shopify/ucp-cli",
+            "version": "0.9.1",
+            "bins": [
+              "ucp"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "posthog",
+      "name": "PostHog",
+      "summary": "官方 PostHog MCP 和 CLI。分析事件、功能开关与实验时，可通过 MCP 加载官方 Skill。",
+      "welcome": "用 PostHog 查看这个项目已有的分析看板。",
+      "inputHint": "用 PostHog 查看这个项目已有的分析看板。",
+      "startPrompt": "使用 PostHog 插件。需要检查连接时先加载 posthog:setup，再按任务选用厂商官方工具和技能。",
+      "icon": "icons/posthog.png",
+      "repository": "PostHog/ai-plugin",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "data"
+      ],
+      "bundled": "bundled/posthog",
+      "official": {
+        "archive": {
+          "commit": "842f2039191de99c5bd03818d7a12094dc2bb379",
+          "paths": [
+            "LICENSE",
+            "README.md",
+            ".mcp.json",
+            "codex-mcp.json",
+            "mcp.json"
+          ],
+          "skillRoots": [],
+          "skillCount": 0
+        },
+        "npm": [
+          {
+            "name": "@posthog/cli",
+            "version": "0.20.2",
+            "bins": [
+              "posthog-cli"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "atlassian",
+      "name": "Atlassian Rovo",
+      "summary": "官方 Atlassian MCP v2、Skills 和 Teamwork Graph CLI，覆盖 Jira、Confluence 与 Bitbucket。",
+      "welcome": "总结这个 Jira 项目最近的工单和相关 Confluence 页面。",
+      "inputHint": "总结这个 Jira 项目最近的工单和相关 Confluence 页面。",
+      "startPrompt": "使用 Atlassian Rovo。需要检查连接时先加载 atlassian:setup，再按任务使用官方工具。",
+      "icon": "icons/atlassian.png",
+      "repository": "atlassian/atlassian-mcp-server",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "productivity"
+      ],
+      "bundled": "bundled/atlassian",
+      "official": {
+        "archive": {
+          "commit": "e7b96a35085bcfcf1f7e62368b2069caee492fa4",
+          "paths": [
+            "skills/assess-release",
+            "skills/atlassian-design",
+            "skills/atlassian-mcp-code-search",
+            "skills/before-you-start",
+            "skills/capture-tasks-from-meeting-notes",
+            "skills/catch-up",
+            "skills/decision-trace",
+            "skills/dependency-map",
+            "skills/generate-status-report",
+            "skills/how-it-works",
+            "skills/jira-sprint-dashboard",
+            "skills/search-company-knowledge",
+            "skills/spec-to-backlog",
+            "skills/teamwork-graph-context",
+            "skills/triage-issue",
+            "skills/README.md",
+            ".mcp.json",
+            "mcp.json",
+            "plugin.json",
+            "LICENSE",
+            "README.md"
+          ],
+          "skillRoots": [
+            "skills/assess-release",
+            "skills/atlassian-design",
+            "skills/atlassian-mcp-code-search",
+            "skills/before-you-start",
+            "skills/capture-tasks-from-meeting-notes",
+            "skills/catch-up",
+            "skills/decision-trace",
+            "skills/dependency-map",
+            "skills/generate-status-report",
+            "skills/how-it-works",
+            "skills/jira-sprint-dashboard",
+            "skills/search-company-knowledge",
+            "skills/spec-to-backlog",
+            "skills/teamwork-graph-context",
+            "skills/triage-issue"
+          ],
+          "skillCount": 15
+        },
+        "binaries": [
+          {
+            "name": "twg",
+            "version": "1.5.0",
+            "platforms": {
+              "macos-aarch64": {
+                "url": "https://teamwork-graph.atlassian.com/cli/twg-darwin-arm64-v1.5.0",
+                "sha256": "2f08a68b2a1b4bf9b825727cab1bcd426cb3249ad1fcd368a7dc397ec16f1bad"
+              },
+              "macos-x86_64": {
+                "url": "https://teamwork-graph.atlassian.com/cli/twg-darwin-x64-v1.5.0",
+                "sha256": "d689ee5e24d476268a6a3e45cdf227562349f84682891ebd360df7d7fee00ec1"
+              },
+              "linux-aarch64": {
+                "url": "https://teamwork-graph.atlassian.com/cli/twg-linux-arm64-v1.5.0",
+                "sha256": "588060e5cbae56b658e9aeecea0cb53a99bdd6ededfb088d33691c494d049a1a"
+              },
+              "linux-x86_64": {
+                "url": "https://teamwork-graph.atlassian.com/cli/twg-linux-x64-v1.5.0",
+                "sha256": "e3e2c8df73cc8f94c6a30f640acc668e7e0a201e5ad75ce4b9150985fe1173be"
+              },
+              "windows-aarch64": {
+                "url": "https://teamwork-graph.atlassian.com/cli/twg-windows-arm64-v1.5.0.exe",
+                "sha256": "40ed13641c035f4d2fc4c2d6e9ed3173be751826d38035167a7a5bf983629229"
+              },
+              "windows-x86_64": {
+                "url": "https://teamwork-graph.atlassian.com/cli/twg-windows-x64-v1.5.0.exe",
+                "sha256": "05f3997e596c7d8baa71c107db2dfa91eb693e075bd5476ff23aa7dc2cafabbd"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "playwright",
+      "name": "Microsoft Playwright",
+      "summary": "微软官方 Playwright MCP、CLI 和 Skill，用于操作浏览器与网页测试。",
+      "welcome": "打开这个测试页面，检查登录表单和布局。",
+      "inputHint": "打开这个测试页面，检查登录表单和布局。",
+      "startPrompt": "使用 Microsoft Playwright。需要检查连接时先加载 playwright:setup，再按任务使用官方工具。",
+      "icon": "icons/playwright.svg",
+      "repository": "microsoft/playwright-cli",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "developer-tools"
+      ],
+      "bundled": "bundled/playwright",
+      "official": {
+        "archive": {
+          "commit": "c872a33cec77fa03c28fa7c6d1ad99d15d04ce42",
+          "paths": [
+            "skills",
+            "LICENSE",
+            "README.md"
+          ],
+          "skillRoots": [
+            "skills"
+          ],
+          "skillCount": 1
+        },
+        "npm": [
+          {
+            "name": "@playwright/cli",
+            "version": "0.1.25",
+            "bins": [
+              "playwright-cli"
+            ]
+          },
+          {
+            "name": "@playwright/mcp",
+            "version": "0.0.86",
+            "bins": [
+              "playwright-mcp"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "cloudbase",
+      "name": "腾讯云 CloudBase",
+      "summary": "腾讯云开发官方 Skills、本地与远程 MCP，以及 CloudBase CLI。",
+      "welcome": "检查指定 CloudBase 环境中的云函数和服务状态。",
+      "inputHint": "检查指定 CloudBase 环境中的云函数和服务状态。",
+      "startPrompt": "使用 腾讯云 CloudBase。需要检查连接时先加载 cloudbase:setup，再按任务使用官方工具。",
+      "icon": "icons/cloudbase.png",
+      "repository": "TencentCloudBase/cloudbase-plugin",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "cloud"
+      ],
+      "bundled": "bundled/cloudbase",
+      "official": {
+        "archive": {
+          "commit": "47630cf79f9f10e18418fc90b83d67c85b0ca2cb",
+          "paths": [
+            "skills",
+            "README.md",
+            "plugin.json",
+            "mcp.json",
+            ".mcp.json",
+            "cloudbase-session.md"
+          ],
+          "skillRoots": [
+            "skills"
+          ],
+          "skillCount": 31
+        },
+        "npm": [
+          {
+            "name": "@cloudbase/cli",
+            "version": "3.9.5",
+            "bins": [
+              "tcb",
+              "cloudbase"
+            ]
+          },
+          {
+            "name": "@cloudbase/cloudbase-mcp",
+            "version": "2.38.3",
+            "bins": [
+              "cloudbase-mcp"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "hubspot",
+      "name": "HubSpot",
+      "summary": "HubSpot 官方 CRM 与开发 MCP、Agent CLI、开发 CLI 和 CRM Skills。",
+      "welcome": "列出 HubSpot 中本周到期且缺少下一步的商机。",
+      "inputHint": "列出 HubSpot 中本周到期且缺少下一步的商机。",
+      "startPrompt": "使用 HubSpot。需要检查连接时先加载 hubspot:setup，再按任务使用官方工具。",
+      "icon": "icons/hubspot.png",
+      "repository": "hubspot/agent-cli-skills",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "productivity"
+      ],
+      "bundled": "bundled/hubspot",
+      "official": {
+        "archive": {
+          "commit": "b310eb544776345b512163e1db99badf712068d0",
+          "paths": [
+            "audience-targeting",
+            "bulk-operations",
+            "communication-history",
+            "conversation-history-brief",
+            "conversation-inbox-triage",
+            "crm-data-quality",
+            "crm-lookup",
+            "custom-object-management",
+            "customer-retention",
+            "data-enrichment",
+            "deal-management",
+            "quote-to-cash",
+            "sales-execution",
+            "sales-reporting",
+            "team-ownership",
+            "ticket-resolution",
+            "visitor-identification",
+            "work",
+            "workflow-automation",
+            "LICENSE",
+            "README.md"
+          ],
+          "skillRoots": [
+            "audience-targeting",
+            "bulk-operations",
+            "communication-history",
+            "conversation-history-brief",
+            "conversation-inbox-triage",
+            "crm-data-quality",
+            "crm-lookup",
+            "custom-object-management",
+            "customer-retention",
+            "data-enrichment",
+            "deal-management",
+            "quote-to-cash",
+            "sales-execution",
+            "sales-reporting",
+            "team-ownership",
+            "ticket-resolution",
+            "visitor-identification",
+            "work",
+            "workflow-automation"
+          ],
+          "skillCount": 19
+        },
+        "npm": [
+          {
+            "name": "@hubspot/cli",
+            "version": "8.20.0",
+            "bins": [
+              "hs",
+              "hscms"
+            ]
+          }
+        ],
+        "binaries": [
+          {
+            "name": "hubspot",
+            "version": "HubSpot 官方发行版",
+            "platforms": {
+              "macos-aarch64": {
+                "url": "https://api.hubapi.com/hub/cli/backend/hub-cli/latest/hubspot-darwin-arm64.bin",
+                "checksumUrl": "https://api.hubapi.com/hub/cli/backend/hub-cli/latest/hubspot-darwin-arm64.sha256"
+              },
+              "macos-x86_64": {
+                "url": "https://api.hubapi.com/hub/cli/backend/hub-cli/latest/hubspot-darwin-x64.bin",
+                "checksumUrl": "https://api.hubapi.com/hub/cli/backend/hub-cli/latest/hubspot-darwin-x64.sha256"
+              },
+              "linux-aarch64": {
+                "url": "https://api.hubapi.com/hub/cli/backend/hub-cli/latest/hubspot-linux-arm64.bin",
+                "checksumUrl": "https://api.hubapi.com/hub/cli/backend/hub-cli/latest/hubspot-linux-arm64.sha256"
+              },
+              "linux-x86_64": {
+                "url": "https://api.hubapi.com/hub/cli/backend/hub-cli/latest/hubspot-linux-x64.bin",
+                "checksumUrl": "https://api.hubapi.com/hub/cli/backend/hub-cli/latest/hubspot-linux-x64.sha256"
+              },
+              "windows-aarch64": {
+                "url": "https://api.hubapi.com/hub/cli/backend/hub-cli/latest/hubspot-windows-x64.exe",
+                "checksumUrl": "https://api.hubapi.com/hub/cli/backend/hub-cli/latest/hubspot-windows-x64.sha256"
+              },
+              "windows-x86_64": {
+                "url": "https://api.hubapi.com/hub/cli/backend/hub-cli/latest/hubspot-windows-x64.exe",
+                "checksumUrl": "https://api.hubapi.com/hub/cli/backend/hub-cli/latest/hubspot-windows-x64.sha256"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "amap",
+      "name": "高德地图",
+      "summary": "高德官方地图 MCP、地图界面 CLI 和 Skill，支持地点搜索、路线规划和地图可视化。",
+      "welcome": "规划北京站到中关村的公交路线。",
+      "inputHint": "规划北京站到中关村的公交路线。",
+      "startPrompt": "使用 高德地图。需要检查连接时先加载 amap:setup，再按任务使用官方工具。",
+      "icon": "icons/amap.png",
+      "repository": "",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "data"
+      ],
+      "bundled": "bundled/amap",
+      "official": {
+        "npm": [
+          {
+            "name": "@amap/amap-maps-mcp-server",
+            "version": "0.0.8",
+            "bins": [
+              "mcp-amap"
+            ]
+          },
+          {
+            "name": "@amap-lbs/amap-gui",
+            "version": "1.0.3",
+            "bins": [
+              "amap-gui"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "slack",
+      "name": "Slack",
+      "summary": "Slack 官方远程 MCP、开发 Skills 与 Slack CLI。",
+      "welcome": "搜索 Slack 最近提及这个项目的线程并总结决策。",
+      "inputHint": "搜索 Slack 最近提及这个项目的线程并总结决策。",
+      "startPrompt": "使用 Slack。需要检查连接时先加载 slack:setup，再按任务使用官方工具。",
+      "icon": "icons/slack.png",
+      "repository": "slackapi/slack-skills-plugin",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "productivity"
+      ],
+      "bundled": "bundled/slack",
+      "official": {
+        "archive": {
+          "commit": "e69bc3b82dc4e5c943e23bc64d83012708acaf1c",
+          "paths": [
+            "skills",
+            "LICENSE",
+            "README.md",
+            ".mcp.json"
+          ],
+          "skillRoots": [
+            "skills"
+          ],
+          "skillCount": 9
+        },
+        "binaries": [
+          {
+            "name": "slack",
+            "version": "4.15.0",
+            "platforms": {
+              "macos-aarch64": {
+                "url": "https://downloads.slack-edge.com/slack-cli/slack_cli_4.15.0_macOS_arm64.tar.gz",
+                "sha256": "a1e9d60ed087d86710aeff2b184064b1509f699c4638ddc616ea5195e150b97a",
+                "entry": "bin/slack"
+              },
+              "macos-x86_64": {
+                "url": "https://downloads.slack-edge.com/slack-cli/slack_cli_4.15.0_macOS_amd64.tar.gz",
+                "sha256": "f6c6e8fe0b5b04fd5b974b8c80cc50f1f5e41b7ed0c794291488f2e5b0d2b96b",
+                "entry": "bin/slack"
+              },
+              "linux-aarch64": {
+                "url": "https://downloads.slack-edge.com/slack-cli/slack_cli_4.15.0_linux_arm64.tar.gz",
+                "sha256": "cb798885aa6b075484c6e67efef47838aec506936c6e748d492e426e0e0a9915",
+                "entry": "bin/slack"
+              },
+              "linux-x86_64": {
+                "url": "https://downloads.slack-edge.com/slack-cli/slack_cli_4.15.0_linux_amd64.tar.gz",
+                "sha256": "42577facb7d43ef2988843defee7ccb080502eebe463508e5d91ced9f1fac122",
+                "entry": "bin/slack"
+              },
+              "windows-aarch64": {
+                "url": "https://downloads.slack-edge.com/slack-cli/slack_cli_4.15.0_windows_64-bit.zip",
+                "sha256": "6e042b599fc73b955d2e4cc1ebee60bca90c5bcc407417108210bad8de19ea39",
+                "entry": "bin/slack.exe"
+              },
+              "windows-x86_64": {
+                "url": "https://downloads.slack-edge.com/slack-cli/slack_cli_4.15.0_windows_64-bit.zip",
+                "sha256": "6e042b599fc73b955d2e4cc1ebee60bca90c5bcc407417108210bad8de19ea39",
+                "entry": "bin/slack.exe"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "google-maps",
+      "name": "Google Maps",
+      "summary": "Google 官方地图体验与 Code Assist MCP、地图开发 Skills。",
+      "welcome": "查找附近的咖啡馆并规划步行路线。",
+      "inputHint": "查找附近的咖啡馆并规划步行路线。",
+      "startPrompt": "使用 Google Maps。需要检查连接时先加载 google-maps:setup，再按任务使用官方工具。",
+      "icon": "icons/google-maps.png",
+      "repository": "googlemaps/agent-skills",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "data"
+      ],
+      "bundled": "bundled/google-maps",
+      "official": {
+        "archive": {
+          "commit": "e7538f369afc18acbd9bde2cdcb9b7a7be6d7978",
+          "paths": [
+            "skills",
+            "LICENSE",
+            "README.md",
+            "gemini-extension.json",
+            "plugin.json"
+          ],
+          "skillRoots": [
+            "skills"
+          ],
+          "skillCount": 2
+        }
+      }
+    },
+    {
+      "id": "canva",
+      "name": "Canva",
+      "summary": "Canva 官方远程 MCP、15 个原版 Skills 和 CLI，支持搜索、生成、编辑和导出设计。",
+      "welcome": "从我的 Canva 设计中查找最近编辑的品牌演示文稿。",
+      "inputHint": "从我的 Canva 设计中查找最近编辑的品牌演示文稿。",
+      "startPrompt": "使用 Canva。需要检查连接时先加载 canva:setup，再按任务使用官方工具。",
+      "icon": "icons/canva.png",
+      "repository": "canva-sdks/canva-skills",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "documents"
+      ],
+      "bundled": "bundled/canva",
+      "official": {
+        "npm": [
+          {
+            "name": "@canva/cli",
+            "version": "2.20.1",
+            "bins": [
+              "canva"
+            ]
+          }
+        ],
+        "archive": {
+          "commit": "1a38799a1a736fdee7452f512ac7d85bbf21bd75",
+          "paths": [
+            "plugins/canva/skills",
+            "plugins/canva/.mcp.json",
+            "plugins/canva/plugin.json",
+            "LICENSE",
+            "README.md"
+          ],
+          "skillRoots": [
+            "plugins/canva/skills"
+          ],
+          "skillCount": 15
+        }
+      }
+    },
+    {
+      "id": "linear",
+      "name": "Linear",
+      "summary": "Linear 官方远程 MCP，用于查询和管理工单、项目和评论。",
+      "welcome": "列出我当前负责的 Linear 工单。",
+      "inputHint": "列出我当前负责的 Linear 工单。",
+      "startPrompt": "使用 Linear。需要检查连接时先加载 linear:setup，再按任务使用官方工具。",
+      "icon": "icons/linear.png",
+      "repository": "",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "productivity"
+      ],
+      "bundled": "bundled/linear"
+    },
+    {
+      "id": "asana",
+      "name": "Asana",
+      "summary": "Asana 官方 MCP v2 和 CLI，可管理任务、项目和工作区。",
+      "welcome": "列出我在 Asana 中本周待办的任务。",
+      "inputHint": "列出我在 Asana 中本周待办的任务。",
+      "startPrompt": "使用 Asana。需要检查连接时先加载 asana:setup，再按任务使用官方工具。",
+      "icon": "icons/asana.png",
+      "repository": "",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "productivity"
+      ],
+      "bundled": "bundled/asana",
+      "official": {
+        "npm": [
+          {
+            "name": "@asana-api/cli",
+            "version": "1.0.1",
+            "bins": [
+              "asana-cli"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "airtable",
+      "name": "Airtable",
+      "summary": "Airtable 官方远程 MCP，可搜索数据表、读取和更新记录。",
+      "welcome": "列出我的 Airtable 数据库和各自的表。",
+      "inputHint": "列出我的 Airtable 数据库和各自的表。",
+      "startPrompt": "使用 Airtable。需要检查连接时先加载 airtable:setup，再按任务使用官方工具。",
+      "icon": "icons/airtable.png",
+      "repository": "",
+      "revision": "1.0.0",
+      "categoryIds": [
+        "productivity"
+      ],
+      "bundled": "bundled/airtable"
     }
   ]
 }

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "name": "slack",
+  "version": "1.0.0",
+  "description": "Slack 官方远程 MCP、开发 Skills 与 Slack CLI。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Kivio",
+    "homepage": "https://docs.slack.dev/ai/slack-mcp-server/",
+    "license": "MIT",
+    "upstreamRevision": "e69bc3b82dc4e5c943e23bc64d83012708acaf1c"
+  }
+}

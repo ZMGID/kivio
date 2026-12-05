@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "name": "posthog",
+  "version": "1.0.0",
+  "description": "官方 PostHog MCP 和 CLI。分析事件、功能开关与实验时，可通过 MCP 加载官方 Skill。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "PostHog",
+    "homepage": "https://posthog.com/docs/model-context-protocol",
+    "upstreamRevision": "842f2039191de99c5bd03818d7a12094dc2bb379",
+    "license": "MIT"
+  }
+}

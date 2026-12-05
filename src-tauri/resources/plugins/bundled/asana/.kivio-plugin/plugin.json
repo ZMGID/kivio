@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "name": "asana",
+  "version": "1.0.0",
+  "description": "Asana 官方 MCP v2 和 CLI，可管理任务、项目和工作区。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Kivio",
+    "homepage": "https://developers.asana.com/docs/connecting-mcp-clients-to-asanas-v2-server"
+  }
+}

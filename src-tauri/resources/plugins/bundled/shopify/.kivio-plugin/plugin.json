@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "name": "shopify",
+  "version": "1.0.0",
+  "description": "官方 Shopify AI Toolkit Skills、Dev MCP 和 Shopify CLI，支持开发文档、API schema 与代码验证。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Shopify",
+    "homepage": "https://shopify.dev/docs/api/ai-toolkit",
+    "upstreamRevision": "11ec2fffa6381d9b9e0c0a33ef0d4f6a311e665d",
+    "license": "MIT",
+    "ignoreUpstreamSkillHooks": true
+  }
+}

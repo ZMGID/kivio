@@ -453,6 +453,7 @@ export type McpOAuthClient = {
   clientId: string
   clientSecret?: string
   scopes?: string[]
+  redirectUri?: string
 }
 
 export type ConnectorOAuthArgs = { catalogId?: string; url?: string; name?: string; client?: McpOAuthClient }
@@ -482,6 +483,7 @@ export type ChatMcpServer = {
     clientId?: string
     clientSecret?: string
     scopes?: string[]
+    redirectUri?: string
     /** 真实账户标识（邮箱 / 工作区名 / 用户名）。授权时尽力提取，拿不到则缺省。 */
     account?: string
   }

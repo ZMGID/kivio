@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "hubspot-crm": {
+      "type": "http",
+      "url": "https://mcp.hubspot.com",
+      "description": "HubSpot CRM 官方远程 MCP",
+      "auth": {
+        "redirectUri": "http://localhost:3336/oauth/callback"
+      }
+    },
+    "hubspot-developer": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_DATA}/cli/node_modules/@hubspot/cli/mcp-server/server.js"
+      ],
+      "description": "HubSpot 官方本地开发 MCP",
+      "env": {
+        "HUBSPOT_MCP_AI_AGENT": "kivio"
+      }
+    }
+  }
+}
