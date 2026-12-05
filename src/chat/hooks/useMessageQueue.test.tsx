@@ -2,9 +2,10 @@ import { renderHook, act } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { useMessageQueue } from './useMessageQueue'
 import { chatApi } from '../api'
-import type { Conversation } from '../types'
+import type { Conversation, PendingAttachment } from '../types'
 
-vi.mock('../api', () => ({
+vi.mock('../api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../api')>(),
   chatApi: { steerMessage: vi.fn(), followUpMessage: vi.fn() },
 }))
 
@@ -35,6 +36,41 @@ beforeEach(() => {
 })
 
 describe('useMessageQueue', () => {
+  it.each(['/goal pause', ' /GOAL\tClear ', '/goal resume', '/goal pause deployment'])('offers %j to Codex and delivers it once ahead of regular pending messages', async (input) => {
+    const codex: Conversation = { ...conversation, agent_runtime: { kind: 'external', external_agent_id: 'codex' } }
+    const { result, onSendMessage } = setup()
+    mockSteer.mockResolvedValue(false)
+    await act(async () => {
+      result.current.commands.sendWhileRunning(codex, '待发送的消息', [])
+      result.current.commands.sendWhileRunning(codex, input, [])
+    })
+    const [queued] = result.current.queued[codex.id]
+    expect(mockSteer.mock.calls).toEqual([[codex.id, queued.id, input.trim(), []]])
+    expect(queued.steering).toBe(false)
+    expect(queued.steerRejected).toBeUndefined()
+    expect(onSendMessage).not.toHaveBeenCalled()
+    await act(async () => { await result.current.settleAfterRun(codex.id, codex) })
+    expect(onSendMessage.mock.calls).toEqual([[input.trim(), [], { conversationOverride: codex }]])
+    expect(result.current.queued[codex.id].map(message => message.content)).toEqual(['待发送的消息'])
+  })
+
+  it('limits immediate goal interruption to standalone, attachment-free Codex controls', () => {
+    const { result } = setup()
+    const image: PendingAttachment = { id: 'pic', type: 'image', name: 'pic.png', path: '/pic.png' }
+    const codex: Conversation = { ...conversation, agentRuntime: { kind: 'external', externalAgentId: 'codex' } }
+    act(() => {
+      for (const text of ['/goal', '/goal edit', 'Explain /goal clear', 'hello']) {
+        result.current.commands.sendWhileRunning(codex, text, [])
+      }
+      result.current.commands.sendWhileRunning(codex, '/goal pause', [image])
+      result.current.commands.sendWhileRunning(conversation, '/goal clear', [])
+      result.current.commands.sendWhileRunning({
+        ...conversation, agent_runtime: { kind: 'external', external_agent_id: 'pi' },
+      }, '/goal pause', [])
+    })
+    expect(mockSteer).not.toHaveBeenCalled()
+  })
+
   it('running send queues without injecting; promotion retries without losing or duplicating the message', async () => {
     const { result, onSendMessage } = setup()
     await act(async () => {

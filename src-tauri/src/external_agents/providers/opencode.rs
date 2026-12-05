@@ -1,7 +1,7 @@
 use super::super::types::{
-    AgentErrorPolicy, AgentImportPolicy, AgentInstallSpec, LatestVersionStrategy,
-    ModelProbeStrategy, PostInstallStrategy, ProviderProfileStrategy, RuntimeAgentDef,
-    UpdateStrategy,
+    AgentErrorPolicy, AgentImportPolicy, AgentInstallSpec, ExternalCliSlashCommand,
+    LatestVersionStrategy, ModelProbeStrategy, PostInstallStrategy, ProviderProfileStrategy,
+    RuntimeAgentDef, UpdateStrategy,
 };
 use super::acp::{acp_def, build_acp_args};
 use std::collections::{BTreeMap, HashSet};
@@ -13,6 +13,25 @@ mod permissions;
 
 const INLINE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
 const CONFIG_FILE: &str = "OPENCODE_CONFIG";
+
+/// OpenCode can end a prompt without output even when the slash command does not exist.
+pub(crate) fn silent_command_error(
+    prompt: &str,
+    commands: Option<&[ExternalCliSlashCommand]>,
+) -> Option<String> {
+    let command = prompt.split_whitespace().next()?;
+    if OPENCODE_AGENT_DEF.compact_prompt == Some(command)
+        || commands.is_some_and(|items| items.iter().any(|item| item.slash == command))
+    {
+        return None;
+    }
+    Some(match commands {
+        Some(_) => format!(
+            "OpenCode 当前会话未列出命令 {command}，也没有返回执行结果。请输入 / 查看可用命令。"
+        ),
+        None => format!("OpenCode 没有返回执行结果，无法确认 {command} 是否已执行。"),
+    })
+}
 
 pub(crate) fn session_mode(sandbox: Option<&str>) -> &str {
     match sandbox.map(str::trim) {

@@ -81,6 +81,26 @@ describe('InputBar with real command editor', () => {
     await waitFor(() => expect(send).toHaveBeenCalledWith('/review src/main.rs', [], expect.anything()))
   })
 
+  it('keeps ACP dollar skills in the skill menu and sends their native spelling', async () => {
+    cli.commands = [
+      { name: '$review', slash: '$review', isSkill: true },
+      { name: 'review', slash: '/review' },
+    ]
+    const send = vi.fn().mockResolvedValue(true)
+    const props = { onSend: send, usesExternalRuntime: true, externalAgentName: 'kimi' }
+    const { rerender } = render(<InputBar {...props} conversationId="acp-slash-menu" />)
+    paste('/rev')
+    expect(await screen.findByRole('option', { name: /^\/review / })).toBeInTheDocument()
+    expect(screen.getAllByRole('option')).toHaveLength(1)
+
+    rerender(<InputBar {...props} conversationId="acp-dollar-menu" />)
+    paste('请使用$rev')
+    fireEvent.click(await screen.findByRole('option', { name: /^\$review / }))
+    paste('检查代码')
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    await waitFor(() => expect(send).toHaveBeenCalledWith('请使用$review 检查代码', [], expect.anything()))
+  })
+
   it('completes a workspace file without accepting a late result for the previous query', async () => {
     const cwd = vi.spyOn(dockApi, 'resolveCwd').mockResolvedValue('/project')
     let finishSearch!: (result: Awaited<ReturnType<typeof dockApi.fsSearch>>) => void
@@ -223,6 +243,34 @@ describe('InputBar with real command editor', () => {
     expect(screen.getByRole('textbox')).toHaveTextContent('/plan')
   })
 
+  it('loads CLI commands when the command menu opens', async () => {
+    let finish!: (result: { commands: ExternalCliSlashCommandDto[] }) => void
+    cli.list.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const send = vi.fn().mockResolvedValue(true)
+    render(<InputBar onSend={send} usesExternalRuntime externalAgentName="kimi" conversationId="lazy-cli-commands" />)
+    paste('请检查这个任务')
+    expect(cli.list).not.toHaveBeenCalled()
+    paste(' /')
+    expect(screen.getByText(/正在加载 CLI 命令|Loading CLI commands/)).toBeInTheDocument()
+    paste('comp')
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    expect(send).not.toHaveBeenCalled()
+    await act(async () => finish({ commands: cli.commands }))
+    expect(await screen.findByRole('option', { name: /\/compact/ })).toBeInTheDocument()
+  })
+
+  it('completes a native command prefix before a match in another command’s description', async () => {
+    cli.commands = [
+      { name: 'help', slash: '/help', description: 'Learn how to compact history' },
+      { name: 'compact', slash: '/compact', description: 'Summarize history' },
+    ]
+    render(<InputBar onSend={vi.fn()} usesExternalRuntime externalAgentName="opencode" conversationId="prefix-native-command" />)
+    paste('/comp')
+    await screen.findByRole('option', { name: /\/compact/ })
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    expect(screen.getByRole('textbox')).toHaveTextContent('/compact')
+  })
+
   it('sends a typed native command on Enter when its catalog is unavailable, without running the host action', async () => {
     cli.list.mockRejectedValue(new Error('probe unavailable'))
     const send = vi.fn().mockResolvedValue(true)
@@ -254,6 +302,24 @@ describe('InputBar with real command editor', () => {
     expect(screen.getByRole('textbox')).toHaveTextContent('goal.png/goal 按截图修复')
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(send).toHaveBeenCalledWith(input, [image], expect.anything()))
+  })
+
+  it('offers the Codex goal at the start and preserves slash text in its objective', async () => {
+    cli.commands = [{ name: 'goal', slash: '/goal', argumentHint: 'objective | pause | resume | clear' }]
+    const send = vi.fn().mockResolvedValue(true)
+    const reload = vi.fn()
+    render(<InputBar onSend={send} onReloadSkills={reload} conversationId="codex-native-goal" usesExternalRuntime externalAgentName="codex" />)
+    paste('Explain /goal')
+    await waitFor(() => expect(cli.list).toHaveBeenCalled())
+    expect(screen.queryByRole('option', { name: /\/goal/ })).not.toBeInTheDocument()
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    await waitFor(() => expect(send).toHaveBeenCalledWith('Explain /goal', [], expect.anything()))
+    paste('/go')
+    fireEvent.click(await screen.findByRole('option', { name: /\/goal/ }))
+    paste('check the /kivio:reload handler')
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => expect(send).toHaveBeenLastCalledWith('/goal check the /kivio:reload handler', [], expect.anything()))
+    expect(reload).not.toHaveBeenCalled()
   })
 
   it.each(['compact', 'reload'] as const)('restores a failed %s action to its original draft even after navigation', async (command) => {

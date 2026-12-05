@@ -16,6 +16,7 @@ pub mod claude_init;
 /// 常驻 `claude` 会话（B1）：一个会话一个进程。
 pub mod claude_stream;
 pub mod codex_app_server;
+mod codex_goal;
 pub mod dsh_jsonrpc;
 pub(crate) mod handoff;
 pub mod live;

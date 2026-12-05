@@ -456,6 +456,7 @@ fn flatten_config_select_options(option: &Value) -> Vec<&Value> {
 /// A session may send picker names, its selected id, and model metadata in separate frames.
 #[derive(Default)]
 struct AcpModelCatalog {
+    grok: bool,
     slash_commands: super::live::SessionSlashCommands,
     models: Vec<RuntimeModelOption>,
     indices: HashMap<String, usize>,
@@ -463,8 +464,14 @@ struct AcpModelCatalog {
 }
 
 impl AcpModelCatalog {
-    fn from_initialize(initialize: &Value, resumed: bool) -> Self {
-        let mut catalog = Self::default();
+    fn from_initialize(agent_id: &str, initialize: &Value, resumed: bool) -> Self {
+        let mut catalog = Self {
+            grok: agent_id == "grok",
+            ..Self::default()
+        };
+        if let Some(commands) = grok_initialize_commands(catalog.grok, initialize) {
+            catalog.slash_commands.replace(commands);
+        }
         if let Some(models) = initialize.pointer("/_meta/modelState") {
             catalog.merge_model_state(models, true, true);
             // Initialize describes the launch default. A loaded conversation may use another model.
@@ -697,7 +704,7 @@ impl<'a> AcpModelNotice<'a> {
         match self {
             // The unscoped catalog includes a launch default, distinct from a loaded session.
             Self::Commands(id, update) if Some(id) == session_id => {
-                if let Some(commands) = parse_available_commands(update) {
+                if let Some(commands) = parse_available_commands(update, catalog.grok) {
                     catalog.slash_commands.replace(commands);
                 }
             }
@@ -1489,13 +1496,26 @@ pub async fn detect_antigravity_acp_models(
     probe
 }
 
+fn grok_initialize_commands(
+    grok: bool,
+    initialize: &Value,
+) -> Option<Vec<ExternalCliSlashCommand>> {
+    if grok {
+        parse_available_commands(initialize.get("_meta")?.as_object()?, true)
+    } else {
+        None
+    }
+}
+
 fn parse_available_commands(
     update: &serde_json::Map<String, Value>,
+    grok: bool,
 ) -> Option<Vec<ExternalCliSlashCommand>> {
     let list = update
         .get("availableCommands")
         .or_else(|| update.get("available_commands"))?
         .as_array()?;
+    let mut seen = HashSet::new();
     let mut commands = Vec::new();
     for raw in list {
         let Some(name) = raw
@@ -1507,9 +1527,23 @@ fn parse_available_commands(
         else {
             continue;
         };
+        // /always-approve changes permissions, and /context returns no output over Grok ACP.
+        if grok
+            && (name.eq_ignore_ascii_case("always-approve") || name.eq_ignore_ascii_case("context"))
+        {
+            continue;
+        }
+        let is_skill = name.starts_with('$');
+        if name == "$" || !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
         commands.push(ExternalCliSlashCommand {
             name: name.into(),
-            slash: format!("/{name}"),
+            slash: if is_skill {
+                name.into()
+            } else {
+                format!("/{name}")
+            },
             description: raw
                 .get("description")
                 .and_then(Value::as_str)
@@ -1520,11 +1554,10 @@ fn parse_available_commands(
                 .pointer("/input/hint")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            is_skill: false,
+            is_skill,
         });
     }
     commands.sort_by(|a, b| a.name.cmp(&b.name));
-    commands.dedup_by(|a, b| a.name == b.name);
     Some(commands)
 }
 
@@ -1575,7 +1608,7 @@ pub async fn detect_acp_commands(
                 if is_acp_child_update(update) {
                     continue;
                 }
-                if let Some(commands) = parse_available_commands(update) {
+                if let Some(commands) = parse_available_commands(update, def.id == "grok") {
                     let source = params["sessionId"].as_str().unwrap_or_default();
                     if let Some(id) = session_id.as_deref() {
                         if source == id || source.is_empty() {
@@ -1588,6 +1621,11 @@ pub async fn detect_acp_commands(
             } else if frame["id"].as_u64() == Some(expected_id) {
                 let result = frame.get("result")?.as_object()?;
                 if expected_id == 1 {
+                    if let Some(commands) =
+                        grok_initialize_commands(def.id == "grok", &frame["result"])
+                    {
+                        return Some(commands);
+                    }
                     write_rpc(
                         &mut stdin,
                         2,
@@ -1600,7 +1638,7 @@ pub async fn detect_acp_commands(
                 } else {
                     let id = result.get("sessionId")?.as_str()?;
                     session_id = Some(id.to_owned());
-                    if let Some(commands) = parse_available_commands(result)
+                    if let Some(commands) = parse_available_commands(result, def.id == "grok")
                         .or_else(|| early.remove(id))
                         .or_else(|| early.remove(""))
                     {
@@ -2935,7 +2973,7 @@ impl AcpSession {
                 == Some(true)
                 || supports_antigravity_resume;
             let mut model_catalog =
-                AcpModelCatalog::from_initialize(&init_result, resume_session.is_some());
+                AcpModelCatalog::from_initialize(agent_id, &init_result, resume_session.is_some());
             let mut next_id: u64 = 2;
             let (result, session_id, pending_fallback_instructions) = match resume_session {
                 Some(sid) => {
@@ -3423,6 +3461,25 @@ impl AcpSession {
         if turn_cancelled.is_some_and(|token| token.is_cancelled()) {
             return Err("cancelled".into());
         }
+        let advertised_compact = if prompt.trim().eq_ignore_ascii_case("/compact")
+            && crate::external_agents::registry::get_agent_def(&self.agent_id)
+                .is_some_and(crate::external_agents::compact::requires_advertised_compact)
+        {
+            Some(
+                acp_wait_for_advertised_compact(
+                    &mut self.reader,
+                    &mut self.stdin,
+                    self.terminals.as_mut(),
+                    &mut self.model_catalog,
+                    &self.session_id,
+                    turn_cancelled,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let prompt = advertised_compact.as_deref().unwrap_or(prompt);
         let effective_prompt = match self.pending_fallback_instructions.take() {
             Some(instructions) => std::borrow::Cow::Owned(
                 crate::external_agents::prompt::prepend_fallback_instructions(
@@ -4152,7 +4209,8 @@ async fn acp_read_until_id(
                         }
                     }
                     if let Some(reply) = reply.as_object() {
-                        if let Some(commands) = parse_available_commands(reply) {
+                        if let Some(commands) = parse_available_commands(reply, models.catalog.grok)
+                        {
                             models.catalog.slash_commands.replace(commands);
                         }
                         models.catalog.merge(reply);
@@ -4161,6 +4219,61 @@ async fn acp_read_until_id(
                 return Ok(AcpHandshakeReply::Response(result));
             }
             AcpNext::Eof => return Err("ACP agent exited during handshake".to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// The session can publish its command catalog just after `session/new` or `session/load`.
+async fn acp_wait_for_advertised_compact(
+    reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    stdin: &mut (impl AsyncWrite + Unpin),
+    mut terminals: Option<&mut AcpTerminalHost>,
+    catalog: &mut AcpModelCatalog,
+    session_id: &str,
+    cancelled: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<String, String> {
+    use crate::external_agents::errors::ACP_COMPACT_NOT_ADVERTISED;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if cancelled.is_some_and(|token| token.is_cancelled()) {
+            return Err("cancelled".into());
+        }
+        if let Some(commands) = catalog.slash_commands.snapshot() {
+            return commands
+                .into_iter()
+                .find(|command| command.slash.eq_ignore_ascii_case("/compact"))
+                .map(|command| command.slash)
+                .ok_or_else(|| ACP_COMPACT_NOT_ADVERTISED.into());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ACP_COMPACT_NOT_ADVERTISED.into());
+        }
+        if let Some(terminals) = terminals.as_deref_mut() {
+            flush_terminal_side_effects(stdin, terminals).await?;
+        }
+        match tokio::time::timeout_at(deadline, acp_next_message(reader)).await {
+            Ok(Ok(AcpNext::Frame(AcpFrame::Notification { method, params }))) => {
+                if let Some(notice) = AcpModelNotice::parse(&method, &params) {
+                    notice.apply(catalog, Some(session_id));
+                }
+            }
+            Ok(Ok(AcpNext::Frame(AcpFrame::Request { id, method, params }))) => {
+                handle_agent_to_client_request(
+                    stdin,
+                    terminals.as_deref_mut(),
+                    &id,
+                    &method,
+                    &params,
+                )
+                .await?;
+            }
+            Ok(Ok(AcpNext::Eof)) => {
+                return Err("ACP agent exited while waiting for commands".into())
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(ACP_COMPACT_NOT_ADVERTISED.into()),
             _ => {}
         }
     }
@@ -4931,6 +5044,65 @@ pub fn spawn_acp_session_actor(
 mod tests {
     use super::*;
 
+    #[test]
+    fn acp_advertisements_preserve_dollar_skills_and_deduplicate_names() {
+        let update = json!({"availableCommands": [
+            {"name": "$review", "input": {"hint": "path"}},
+            {"name": "$Review"},
+            {"name": "/review"},
+            {"name": "Review"}
+        ]});
+        let commands = parse_available_commands(update.as_object().unwrap(), false).unwrap();
+        let tokens: Vec<_> = commands
+            .iter()
+            .map(|command| {
+                (
+                    command.slash.as_str(),
+                    command.is_skill,
+                    command.argument_hint.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tokens,
+            [("$review", true, Some("path")), ("/review", false, None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_requires_the_activated_sessions_slash_command() {
+        for (advertised, expected) in [
+            (
+                "$compact",
+                Err(crate::external_agents::errors::ACP_COMPACT_NOT_ADVERTISED.to_owned()),
+            ),
+            ("Compact", Ok("/Compact".to_owned())),
+        ] {
+            let (host, mut peer) = tokio::io::duplex(4096);
+            let (read, mut write) = tokio::io::split(host);
+            for (session_id, name) in [("other", "compact"), ("active", advertised)] {
+                write_rpc_line(&mut peer, json!({"jsonrpc":"2.0","method":"session/update",
+                    "params":{"sessionId":session_id,"update":{
+                        "sessionUpdate":"available_commands_update","availableCommands":[{"name":name}]
+                    }}
+                })).await.unwrap();
+            }
+            let mut catalog = AcpModelCatalog::default();
+            assert_eq!(
+                acp_wait_for_advertised_compact(
+                    &mut BufReader::new(read).lines(),
+                    &mut write,
+                    None,
+                    &mut catalog,
+                    "active",
+                    None,
+                )
+                .await,
+                expected
+            );
+        }
+    }
+
     fn session_update_frame(session_id: &str, text: &str) -> Value {
         json!({
             "jsonrpc": "2.0",
@@ -5094,6 +5266,41 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_command_probe_uses_initialize_metadata_or_legacy_session_updates() {
+        let script = r#"
+          read -r init
+          case "$init" in *'"method":"initialize"'*) ;; *) exit 1 ;; esac
+          entries='[{"name":"goal","input":{"hint":"<task>"}},{"name":"context"},{"name":"always-approve"}]'
+          if [ "$1" = current ]; then
+            echo "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"availableCommands\":$entries}}}"
+            exit 0
+          fi
+          echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+          read -r new
+          case "$new" in *'"method":"session/new"'*) ;; *) exit 1 ;; esac
+          echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ours\",\"update\":{\"availableCommands\":$entries}}}"
+          echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ours"}}'
+        "#;
+        let def = crate::external_agents::registry::get_agent_def("grok").unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        for version in ["current", "legacy"] {
+            let commands = detect_acp_commands(
+                def,
+                Path::new("/bin/sh"),
+                &["-c", script, "grok", version],
+                cwd.path(),
+                3,
+            )
+            .await
+            .unwrap();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].slash, "/goal");
+            assert_eq!(commands[0].argument_hint.as_deref(), Some("<task>"));
+        }
+    }
+
     #[tokio::test]
     async fn antigravity_command_snapshot_during_handshake_belongs_to_its_session() {
         let (host, mut peer) = tokio::io::duplex(4096);
@@ -5179,7 +5386,7 @@ mod tests {
                 None,
             ),
         ] {
-            let mut catalog = AcpModelCatalog::from_initialize(&initialize, true);
+            let mut catalog = AcpModelCatalog::from_initialize("grok", &initialize, true);
             catalog.merge(setup.as_object().unwrap());
             let (host, mut peer) = tokio::io::duplex(4096);
             let (read, mut write) = tokio::io::split(host);

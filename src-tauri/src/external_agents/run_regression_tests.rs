@@ -60,6 +60,8 @@ for line in sys.stdin:
         if mode in ('peer-output', 'user-message'): mcp = next(iter(request['params']['mcpServers']), None)
         result = dict(sessionId=native, configOptions=[dict(id='effort', category='reasoning')],
             models=dict(currentModelId='fixture-model', availableModels=[dict(modelId='fixture-model', name='Fixture')]))
+        if mode == 'opencode-slash':
+            result['availableCommands'] = [dict(name='listed')]
         send(dict(id=rid, result=result))
     elif method == 'session/set_config_option':
         marker = root / 'config-failed'
@@ -68,6 +70,9 @@ for line in sys.stdin:
             sys.exit(0)
         send(dict(id=rid, result={}))
     elif method == 'session/prompt':
+        if mode == 'opencode-slash' and request['params']['prompt'][0]['text'] != '/unlisted-alias':
+            send(dict(id=rid, result=dict(stopReason='end_turn')))
+            continue
         if mode == 'peer-output' and 'Return the typed peer fixture result' in json.dumps(request) and 'this JSON Schema using kivio_submit_output' in json.dumps(request):
             submit_peer_result(mcp)
         if mode == 'user-message':
@@ -203,6 +208,14 @@ fn with_acp_peer_at(mode: &str, directory: &Path, test: impl FnOnce(&AppHandle, 
                     ..Default::default()
                 },
             );
+        }
+        if mode == "opencode-slash" {
+            settings
+                .chat
+                .external_cli_agents
+                .entry("opencode".into())
+                .or_default()
+                .path = binary.to_string_lossy().into_owned();
         }
         if matches!(mode, "delegation-catalog" | "schedule-discovery") {
             for def in crate::external_agents::registry::AGENT_DEFS {
@@ -2723,6 +2736,51 @@ fn failed_or_cancelled_external_turn_preserves_partial_answer() {
             })
         });
     }
+}
+
+#[test]
+fn silent_opencode_commands_settle_against_the_session_catalog() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("opencode-slash", |app, _| {
+        run_peer(async {
+            let mut chat = conversation("conv_opencode_slash");
+            chat.agent_runtime.external_agent_id = Some("opencode".into());
+            let state = app.state::<AppState>();
+            let mut chat = repository(app).create(app, chat).await.unwrap();
+            for (prompt, expected_outcome, expected_text) in [
+                ("/kivio-audit-unknown-slash", "error", "未列出命令"),
+                ("/listed argument", "completed", "命令已执行"),
+                ("/compact", "completed", "命令已执行"),
+                ("/unlisted-alias", "completed", "partial answer"),
+            ] {
+                let result = run_external_cli_slash_command(app, &state, &mut chat, prompt)
+                    .await
+                    .unwrap();
+                let saved = repository(app).get(app, &chat.id).await.unwrap();
+                let reply = saved.messages.last().unwrap();
+                assert_eq!(
+                    reply.stream_outcome.as_deref(),
+                    Some(expected_outcome),
+                    "{prompt}"
+                );
+                assert!(
+                    reply.content.contains(expected_text),
+                    "{prompt}: {}",
+                    reply.content
+                );
+                match result {
+                    ExternalCliTurnOutcome::Failed(message) => assert_eq!(reply.content, message),
+                    ExternalCliTurnOutcome::Completed => assert_eq!(expected_outcome, "completed"),
+                    ExternalCliTurnOutcome::Cancelled => {
+                        panic!("unexpected cancellation for {prompt}")
+                    }
+                }
+            }
+            state.external_live_sessions().close_all().await;
+        });
+    });
 }
 
 #[test]

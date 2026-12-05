@@ -1,3 +1,4 @@
+use super::codex_goal::{decode_goal, GoalCommand, MAX_OBJECTIVE_CHARS};
 use crate::external_agents::session::live::TurnDelivery;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2312,6 +2313,9 @@ impl CodexAppServerSession {
                 mcp,
                 developer_instructions,
             );
+            if let Some(thread_id) = params.get("threadId").and_then(Value::as_str) {
+                pause_goal_before_resume(&mut reader, &mut stdin, &mut next_id, thread_id).await?;
+            }
             let thread_rpc_id = next_id;
             next_id += 1;
             write_rpc(&mut stdin, thread_rpc_id, method, params.clone())
@@ -2332,8 +2336,7 @@ impl CodexAppServerSession {
                         && crate::external_agents::errors::is_archived_codex_thread_error(&err) =>
                 {
                     let unarchive_id = next_id;
-                    let retry_id = next_id + 1;
-                    next_id += 2;
+                    next_id += 1;
                     let unarchive = json!({ "threadId": params["threadId"] });
                     write_rpc(&mut stdin, unarchive_id, "thread/unarchive", unarchive)
                         .await
@@ -2341,6 +2344,12 @@ impl CodexAppServerSession {
                     read_until_response(&mut reader, &mut stdin, unarchive_id, thread_timeout)
                         .await
                         .map_err(|e| format!("thread-unarchive: {e}"))?;
+                    if let Some(thread_id) = params.get("threadId").and_then(Value::as_str) {
+                        pause_goal_before_resume(&mut reader, &mut stdin, &mut next_id, thread_id)
+                            .await?;
+                    }
+                    let retry_id = next_id;
+                    next_id += 1;
                     write_rpc(&mut stdin, retry_id, method, params)
                         .await
                         .map_err(|e| format!("thread-start: {e}"))?;
@@ -2677,6 +2686,95 @@ impl CodexAppServerSession {
 
     /// Run one turn over the live thread. Emits events into `events`; polls `control` so an
     /// incoming `Cancel` sends `turn/interrupt` (without killing the process). Does NOT close stdin.
+    async fn goal_request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        timeout(CODEX_GOAL_RPC_TIMEOUT, self.request(method, params))
+            .await
+            .map_err(|_| format!("{method} 超时"))?
+            .map_err(|error| {
+                format!("无法使用 Codex 原生目标，请确认本机 CLI 支持目标功能。{error}")
+            })
+    }
+
+    async fn prepare_goal(
+        &mut self,
+        command: GoalCommand<'_>,
+        delivery: &TurnDelivery,
+    ) -> Result<PreparedGoal, String> {
+        if let GoalCommand::Set(objective) = command {
+            if objective.chars().count() > MAX_OBJECTIVE_CHARS {
+                return Ok(PreparedGoal::Reply(format!(
+                    "目标最多 {MAX_OBJECTIVE_CHARS} 个字符。"
+                )));
+            }
+        }
+        let result = self
+            .goal_request("thread/goal/get", json!({"threadId": self.thread_id}))
+            .await?;
+        let goal = decode_goal(&result)?;
+        if command == GoalCommand::Clear || matches!(command, GoalCommand::Set(_)) {
+            if goal.is_some() {
+                delivery.mark_possibly_sent();
+                let cleared = self
+                    .goal_request(
+                        "thread/goal/clear",
+                        json!({"threadId": self.thread_id, "origin": "user"}),
+                    )
+                    .await?;
+                if cleared.get("cleared").and_then(Value::as_bool).is_none() {
+                    return Err("Codex 未确认清除目标".into());
+                }
+            }
+        }
+        match command {
+            GoalCommand::Set(objective) => {
+                delivery.mark_possibly_sent();
+                let result = self
+                    .goal_request(
+                        "thread/goal/set",
+                        json!({
+                            "threadId": self.thread_id, "objective": objective,
+                            "status": "paused", "origin": "user",
+                        }),
+                    )
+                    .await?;
+                decode_goal(&result)?.ok_or("Codex 未保存目标")?;
+                let text = format!(
+                    "This thread's goal is already set. Do not call create_goal. Start working on it now: {objective}"
+                );
+                Ok(PreparedGoal::Start(vec![
+                    json!({"type": "text", "text": text}),
+                ]))
+            }
+            GoalCommand::Clear if goal.is_some() => {
+                Ok(PreparedGoal::Reply("已清除当前目标。".into()))
+            }
+            _ => {
+                let Some(goal) = goal else {
+                    return Ok(PreparedGoal::Reply(
+                        "当前会话暂无目标。用 `/goal 目标内容` 设置。".into(),
+                    ));
+                };
+                match command {
+                    GoalCommand::Pause if goal.is_active() => {
+                        delivery.mark_possibly_sent();
+                        let result = self
+                            .goal_request(
+                                "thread/goal/set",
+                                json!({"threadId": self.thread_id, "status": "paused", "origin": "user"}),
+                            )
+                            .await?;
+                        let goal = decode_goal(&result)?.ok_or("Codex 未返回当前目标")?;
+                        Ok(PreparedGoal::Reply(goal.summary()))
+                    }
+                    GoalCommand::Resume if !goal.is_active() && !goal.is_complete() => {
+                        Ok(PreparedGoal::Start(Vec::new()))
+                    }
+                    _ => Ok(PreparedGoal::Reply(goal.summary())),
+                }
+            }
+        }
+    }
+
     pub async fn run_turn(
         &mut self,
         delivery: &TurnDelivery,
@@ -2692,9 +2790,8 @@ impl CodexAppServerSession {
     ) -> Result<(), String> {
         self.active_turn_id = None;
         if let Some(command) = codex_terminal_command(prompt) {
-            return Err(format!(
-                "Codex 的 /{command} 尚未接入 Kivio，请在 Codex 交互式终端中使用。"
-            ));
+            let prefix = crate::external_agents::errors::CODEX_TERMINAL_COMMAND_PREFIX;
+            return Err(format!("{prefix}{command}"));
         }
         if let Some(tier) = self.pending_service_tier.take() {
             self.service_tier = tier;
@@ -2711,7 +2808,19 @@ impl CodexAppServerSession {
         let chosen_effort = normalize_codex_effort(reasoning);
         // 本轮计费基线：由本轮第一条 tokenUsage 定下，轮次之间不复用。
         let mut turn_state = CodexTurnState::default();
-        let mut input = if codex_skill_command(prompt).is_some() {
+        let mut goal = GoalRun::default();
+        let mut input = if let Some(command) = GoalCommand::parse(prompt) {
+            match self.prepare_goal(command, delivery).await? {
+                PreparedGoal::Reply(delta) => {
+                    let _ = events.send(UnifiedAgentEvent::TextDelta { delta }).await;
+                    return Ok(());
+                }
+                PreparedGoal::Start(input) => {
+                    goal.activate_on_start = true;
+                    input
+                }
+            }
+        } else if codex_skill_command(prompt).is_some() {
             // Resolve against this live session's working directory. The picker cache
             // is presentation data; only the runtime can authorize the skill path.
             let params = json!({"cwds":[self.cwd], "forceReload":true});
@@ -2796,34 +2905,25 @@ impl CodexAppServerSession {
         let mut cancel_deadline: Option<tokio::time::Instant> = None;
         let mut interrupt_rpc_id: Option<u64> = None;
         let mut interrupt_acked = false;
-        let mut turn_settled = false;
+        let mut terminal_result = None;
         let mut turn_rpc_settled = false;
         loop {
             match control.try_recv() {
                 Ok(SessionCommand::Cancel) => {
-                    for (_, (_, _, accepted)) in pending_steers.drain() {
-                        let _ = accepted.send(false);
-                    }
-                    for (interaction_id, request) in pending_requests.drain() {
-                        if answer_pending_codex_request(&mut self.stdin, &request, None)
-                            .await
-                            .is_err()
-                        {
-                            return Err(
-                                crate::external_agents::session::live::CANCELLED_SESSION_LOST
-                                    .to_string(),
-                            );
-                        }
-                        let _ = events
-                            .send(UnifiedAgentEvent::InteractionResolved { interaction_id })
-                            .await;
-                    }
-                    if cancel_deadline.is_none() {
-                        cancel_deadline =
-                            Some(tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT);
-                    }
+                    goal.stop_result = Some(Err("cancelled".into()));
+                    cancel_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT
+                    });
                 }
-                Ok(SessionCommand::Close) => return Err("closed".to_string()),
+                Ok(SessionCommand::Close) => {
+                    if !goal.owns_work() {
+                        return Err("closed".into());
+                    }
+                    goal.stop_result = Some(Err("closed".into()));
+                    cancel_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT
+                    });
+                }
                 Ok(SessionCommand::Steer {
                     id,
                     text,
@@ -2831,6 +2931,18 @@ impl CodexAppServerSession {
                     kind: crate::external_agents::session::live::MessageInjectionKind::Steer,
                     accepted,
                 }) => {
+                    if let Some(command) =
+                        GoalCommand::parse(&text).filter(|_| steer_images.is_empty())
+                    {
+                        let _ = accepted.send(false);
+                        if command.interrupts_turn(goal.owns_work()) {
+                            goal.stop_result.get_or_insert(Err("cancelled".into()));
+                            cancel_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT
+                            });
+                        }
+                        continue;
+                    }
                     // `turn/steer` 往**在飞的**这一轮追加用户输入（不新起一轮、不发
                     // turn/started）。`expectedTurnId` 是前置条件，必须等于服务端当前活跃的
                     // turn id —— 那是服务端给的字符串，不是我们的 JSON-RPC 请求 id，所以只能
@@ -2892,6 +3004,23 @@ impl CodexAppServerSession {
                 }
             }
 
+            if cancel_deadline.is_some() {
+                for (_, (_, _, accepted)) in pending_steers.drain() {
+                    let _ = accepted.send(false);
+                }
+                for (interaction_id, request) in pending_requests.drain() {
+                    answer_pending_codex_request(&mut self.stdin, &request, None)
+                        .await
+                        .map_err(|_| {
+                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                .to_string()
+                        })?;
+                    let _ = events
+                        .send(UnifiedAgentEvent::InteractionResolved { interaction_id })
+                        .await;
+                }
+            }
+
             // User answers may arrive out of order; only a still-pending request can write
             // a response. Never hold the stdout reader while a card awaits user input.
             if let Some(bridge) = approvals.as_deref_mut() {
@@ -2942,13 +3071,41 @@ impl CodexAppServerSession {
                 }
             }
 
+            let now = tokio::time::Instant::now();
+            if goal.activation.is_some_and(|(_, deadline)| now >= deadline) {
+                return Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.into());
+            }
+            if goal.hold_until.is_some_and(|deadline| now >= deadline) {
+                goal.hold_until = None;
+                goal.stop_result.get_or_insert(Ok(()));
+                cancel_deadline.get_or_insert(now + CODEX_CANCEL_DRAIN_TIMEOUT);
+            }
             if let Some(deadline) = cancel_deadline {
-                if tokio::time::Instant::now() >= deadline {
+                if now >= deadline {
                     return Err(
                         crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string(),
                     );
                 }
-                if interrupt_rpc_id.is_none() && !turn_settled {
+                goal.activate_on_start = false;
+                if goal.active && goal.activation.is_none() && goal.pause_rpc_id.is_none() {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    write_rpc(
+                        &mut self.stdin,
+                        id,
+                        "thread/goal/set",
+                        json!({
+                            "threadId": self.thread_id, "status": "paused",
+                            "origin": "automatic",
+                        }),
+                    )
+                    .await
+                    .map_err(|_| {
+                        crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string()
+                    })?;
+                    goal.pause_rpc_id = Some(id);
+                }
+                if !goal.owns_work() && interrupt_rpc_id.is_none() {
                     if let Some(active_turn) = self.active_turn_id.clone() {
                         let iid = self.next_id;
                         self.next_id += 1;
@@ -2968,6 +3125,16 @@ impl CodexAppServerSession {
                         }
                         interrupt_rpc_id = Some(iid);
                     }
+                }
+            }
+
+            if terminal_result.is_some() && turn_rpc_settled {
+                if cancel_deadline.is_some() {
+                    if !goal.owns_work() && interrupt_rpc_id.is_none_or(|_| interrupt_acked) {
+                        return goal.stop_result.unwrap_or_else(|| Err("cancelled".into()));
+                    }
+                } else if !goal.owns_work() {
+                    return terminal_result.take().unwrap();
                 }
             }
 
@@ -3089,6 +3256,21 @@ impl CodexAppServerSession {
                     }
                     continue;
                 }
+                match method {
+                    "thread/goal/updated" => {
+                        goal.active = decode_goal(&params)?.is_some_and(|goal| goal.is_active());
+                        if !goal.active {
+                            goal.hold_until = None;
+                        }
+                        continue;
+                    }
+                    "thread/goal/cleared" => {
+                        goal.active = false;
+                        goal.hold_until = None;
+                        continue;
+                    }
+                    _ => {}
+                }
                 if method == "turn/completed"
                     && (params
                         .pointer("/turn/id")
@@ -3111,6 +3293,16 @@ impl CodexAppServerSession {
                         .ok_or("Codex turn/started is missing turn identity")?;
                     if !self.seen_turn_ids.insert(turn.to_string()) {
                         continue;
+                    }
+                    if terminal_result.is_some() {
+                        terminal_result = None;
+                        goal.hold_until = None;
+                        interrupt_rpc_id = None;
+                        interrupt_acked = false;
+                        turn_state = CodexTurnState {
+                            billing_base: turn_state.billing_base.take(),
+                            ..CodexTurnState::default()
+                        };
                     }
                     self.active_turn_id = Some(turn.to_string());
                 }
@@ -3140,27 +3332,23 @@ impl CodexAppServerSession {
                     CodexMapResult::Continue => {}
                     CodexMapResult::TurnEnded => {
                         self.active_turn_id = None;
-                        if cancel_deadline.is_some() {
-                            turn_settled = true;
-                            if turn_rpc_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked)
-                            {
-                                return Err("cancelled".to_string());
-                            }
-                        } else {
-                            return Ok(());
+                        terminal_result = Some(Ok(()));
+                        if cancel_deadline.is_none() && goal.active {
+                            goal.hold_until =
+                                Some(tokio::time::Instant::now() + CODEX_GOAL_CONTINUATION_WAIT);
                         }
                     }
                     CodexMapResult::TurnFailed(message) => {
-                        self.active_turn_id = None;
-                        if cancel_deadline.is_some() {
-                            turn_settled = true;
-                            if turn_rpc_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked)
-                            {
-                                return Err("cancelled".to_string());
-                            }
-                        } else {
-                            return Err(message);
+                        if cancel_deadline.is_none() && goal.owns_work() {
+                            goal.stop_result = Some(Err(message.clone()));
+                            cancel_deadline =
+                                Some(tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT);
                         }
+                        if cancel_deadline.is_some() && method != "turn/completed" {
+                            continue;
+                        }
+                        self.active_turn_id = None;
+                        terminal_result = Some(Err(message));
                     }
                 }
                 continue;
@@ -3169,11 +3357,47 @@ impl CodexAppServerSession {
                 unreachable!()
             };
             if let Some(rpc_id) = id.as_u64() {
+                if goal.activation.is_some_and(|(id, _)| id == rpc_id) {
+                    goal.activation = None;
+                    match outcome.map_err(codex_error_message).and_then(decode_goal) {
+                        Ok(Some(native)) => {
+                            goal.active = native.is_active();
+                            if goal.active && terminal_result.is_some() && cancel_deadline.is_none()
+                            {
+                                goal.hold_until = Some(
+                                    tokio::time::Instant::now() + CODEX_GOAL_CONTINUATION_WAIT,
+                                );
+                            }
+                        }
+                        Ok(None) => {
+                            goal.stop_result = Some(Err("Codex 未激活目标".into()));
+                            cancel_deadline.get_or_insert(
+                                tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT,
+                            );
+                        }
+                        Err(error) => {
+                            goal.stop_result = Some(Err(format!("Codex 目标激活失败：{error}")));
+                            cancel_deadline.get_or_insert(
+                                tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if goal.pause_rpc_id == Some(rpc_id) {
+                    goal.pause_rpc_id = None;
+                    if !matches!(outcome.ok().and_then(|result| decode_goal(result).ok()), Some(Some(native)) if !native.is_active())
+                    {
+                        return Err(
+                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                .to_string(),
+                        );
+                    }
+                    goal.active = false;
+                    continue;
+                }
                 if interrupt_rpc_id == Some(rpc_id) {
                     interrupt_acked = true;
-                    if turn_settled && turn_rpc_settled {
-                        return Err("cancelled".to_string());
-                    }
                     continue;
                 }
                 if let Some((steer_id, steer_text, accepted)) = pending_steers.remove(&rpc_id) {
@@ -3201,19 +3425,14 @@ impl CodexAppServerSession {
                         .and_then(Value::as_str)
                         .filter(|id| !id.is_empty())
                     {
-                        if self.active_turn_id.is_none() {
-                            self.seen_turn_ids.insert(turn.to_string());
+                        if self.active_turn_id.is_none()
+                            && self.seen_turn_ids.insert(turn.to_string())
+                        {
                             self.active_turn_id = Some(turn.to_string());
                         }
                     }
-                    if turn_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked) {
-                        return Err("cancelled".to_string());
-                    }
                 } else {
-                    turn_settled = true;
-                    if interrupt_rpc_id.is_none_or(|_| interrupt_acked) {
-                        return Err("cancelled".to_string());
-                    }
+                    terminal_result = Some(Err("cancelled".into()));
                 }
                 continue;
             }
@@ -3228,6 +3447,7 @@ impl CodexAppServerSession {
                         return Err("Codex turn/start returned a different active turn".into())
                     }
                     Some(_) => {}
+                    None if terminal_result.is_some() && self.seen_turn_ids.contains(turn) => {}
                     None => {
                         if !self.seen_turn_ids.insert(turn.to_string()) {
                             return Err("Codex turn/start reused an earlier turn id".into());
@@ -3237,6 +3457,19 @@ impl CodexAppServerSession {
                 }
             } else if !is_compact_slash(prompt) || !result.is_object() {
                 return Err("Codex turn/start response is missing turn identity".into());
+            }
+            if goal.activate_on_start {
+                goal.activate_on_start = false;
+                let id = self.next_id;
+                self.next_id += 1;
+                write_rpc(
+                    &mut self.stdin,
+                    id,
+                    "thread/goal/set",
+                    json!({"threadId": self.thread_id, "status": "active", "origin": "user"}),
+                )
+                .await?;
+                goal.activation = Some((id, tokio::time::Instant::now() + CODEX_GOAL_RPC_TIMEOUT));
             }
             // Response to turn/start (or a stale id): the turn is now running — keep reading.
         }
@@ -3257,6 +3490,32 @@ impl CodexAppServerSession {
 }
 
 const CODEX_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_200);
+const CODEX_GOAL_CONTINUATION_WAIT: Duration = Duration::from_secs(5);
+const CODEX_GOAL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum PreparedGoal {
+    Reply(String),
+    Start(Vec<Value>),
+}
+
+#[derive(Default)]
+struct GoalRun {
+    activate_on_start: bool,
+    activation: Option<(u64, tokio::time::Instant)>,
+    active: bool,
+    hold_until: Option<tokio::time::Instant>,
+    pause_rpc_id: Option<u64>,
+    stop_result: Option<Result<(), String>>,
+}
+
+impl GoalRun {
+    fn owns_work(&self) -> bool {
+        self.activate_on_start
+            || self.activation.is_some()
+            || self.active
+            || self.pause_rpc_id.is_some()
+    }
+}
 
 struct CodexPendingRequest {
     id: Value,
@@ -3528,6 +3787,66 @@ async fn read_until_response(
     }
 }
 
+async fn pause_goal_before_resume(
+    reader: &mut Lines<BufReader<AgentStdout>>,
+    stdin: &mut AgentStdin,
+    next_id: &mut u64,
+    thread_id: &str,
+) -> Result<(), String> {
+    // Native goal RPCs require a persisted UUID. Non-native IDs are handled by
+    // the existing thread/resume recovery path.
+    if uuid::Uuid::parse_str(thread_id).is_err() {
+        return Ok(());
+    }
+    let get_id = *next_id;
+    *next_id += 1;
+    write_rpc(
+        stdin,
+        get_id,
+        "thread/goal/get",
+        json!({"threadId": thread_id}),
+    )
+    .await?;
+    let response = match read_until_response(reader, stdin, get_id, CODEX_GOAL_RPC_TIMEOUT).await {
+        Ok(response) => response,
+        Err(error) => {
+            let lower = error.to_ascii_lowercase();
+            // Older binaries and missing threads use the normal resume path.
+            if lower.contains("unknown variant `thread/goal/get`")
+                || lower.contains("method not found")
+                || lower.contains("unknown method")
+                || lower.contains("goals feature is disabled")
+                || lower.contains("thread not found:")
+                || lower.contains("ephemeral thread does not support goals")
+                || crate::external_agents::errors::is_archived_codex_thread_error(&error)
+            {
+                return Ok(());
+            }
+            return Err(format!("Codex 恢复前读取目标失败：{error}"));
+        }
+    };
+    if decode_goal(&response)?.is_none_or(|goal| !goal.is_active()) {
+        return Ok(());
+    }
+    // An active persisted goal can start a turn during thread/resume, before a
+    // Kivio run exists to apply the selected settings or own its output.
+    let pause_id = *next_id;
+    *next_id += 1;
+    write_rpc(
+        stdin,
+        pause_id,
+        "thread/goal/set",
+        json!({"threadId": thread_id, "status": "paused", "origin": "automatic"}),
+    )
+    .await?;
+    let result = read_until_response(reader, stdin, pause_id, CODEX_GOAL_RPC_TIMEOUT).await?;
+    if decode_goal(&result)?.is_some_and(|goal| !goal.is_active()) {
+        Ok(())
+    } else {
+        Err("Codex 恢复前未确认暂停目标".into())
+    }
+}
+
 async fn reject_unattended_request(
     stdin: &mut AgentStdin,
     method: &str,
@@ -3631,7 +3950,6 @@ async fn ensure_windows_sandbox_inner(
 const CODEX_TERMINAL_COMMANDS: &[&str] = &[
     "approvals",
     "diff",
-    "goal",
     "init",
     "mcp",
     "model",
@@ -3660,8 +3978,19 @@ fn codex_terminal_command(prompt: &str) -> Option<&str> {
 }
 
 pub(crate) fn codex_skill_command(prompt: &str) -> Option<&str> {
-    codex_command_name(prompt)
-        .filter(|name| !name.eq_ignore_ascii_case("compact") && !is_codex_terminal_command(name))
+    codex_command_name(prompt).filter(|name| {
+        !name.eq_ignore_ascii_case("compact")
+            && !name.eq_ignore_ascii_case("goal")
+            && !is_codex_terminal_command(name)
+    })
+}
+
+pub(crate) fn is_codex_goal_command(prompt: &str) -> bool {
+    GoalCommand::parse(prompt).is_some()
+}
+
+pub(crate) fn is_codex_goal_control(prompt: &str) -> bool {
+    GoalCommand::parse(prompt).is_some_and(|command| command.interrupts_turn(true))
 }
 
 fn available_codex_skills(catalog: &Value) -> impl Iterator<Item = (&str, &str, &Value)> {
@@ -4210,13 +4539,22 @@ pub async fn detect_codex_commands(
     cwd: &Path,
     timeout_secs: u64,
 ) -> Option<Vec<ExternalCliSlashCommand>> {
-    let mut out = vec![ExternalCliSlashCommand {
-        is_skill: false,
-        slash: "/compact".into(),
-        name: "compact".into(),
-        description: Some("压缩对话历史".into()),
-        argument_hint: None,
-    }];
+    let mut out = vec![
+        ExternalCliSlashCommand {
+            is_skill: false,
+            slash: "/compact".into(),
+            name: "compact".into(),
+            description: Some("压缩对话历史".into()),
+            argument_hint: None,
+        },
+        ExternalCliSlashCommand {
+            is_skill: false,
+            slash: "/goal".into(),
+            name: "goal".into(),
+            description: Some("查看或设置 Codex 持续执行的目标".into()),
+            argument_hint: Some("目标内容 | pause | resume | clear".into()),
+        },
+    ];
 
     // Best-effort: pull skills via the app-server. Failure leaves just the built-ins.
     if let Ok(mut child) = crate::external_agents::spawn::AgentChild::spawn(
@@ -6788,11 +7126,17 @@ mod tests {
 
     #[test]
     fn codex_terminal_commands_are_not_treated_as_skills() {
-        for prompt in ["/goal finish", "/MODEL", "/diff", "/new"] {
+        for prompt in ["/MODEL", "/diff", "/new"] {
             assert!(codex_terminal_command(prompt).is_some(), "{prompt}");
             assert_eq!(codex_skill_command(prompt), None, "{prompt}");
         }
-        for prompt in ["/compact", "/wizard", "`/goal`", "/goal/file"] {
+        for prompt in [
+            "/compact",
+            "/goal finish",
+            "/wizard",
+            "`/goal`",
+            "/goal/file",
+        ] {
             assert_eq!(codex_terminal_command(prompt), None, "{prompt}");
         }
     }
@@ -6802,6 +7146,7 @@ mod tests {
         for prompt in [
             "normal task",
             "/compact",
+            "/goal objective",
             "`/wizard`",
             "/wizard/file",
             "https://host/wizard",

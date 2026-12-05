@@ -33,7 +33,7 @@ import {
   type SlashSkill,
 } from './slashCommands'
 import { useComposerFiles } from './useComposerFiles'
-import { mapExternalCliSlashCommands } from './externalCliSlashCommands'
+import { isCodexGoalDraft, mapExternalCliSlashCommands } from './externalCliSlashCommands'
 import type { ModeOption, ModeTone } from './permissionModes'
 import { isTauriRuntime } from './utils'
 import { isVideoFile } from './attachmentType'
@@ -660,9 +660,9 @@ export const InputBar = memo(function InputBar({
   )
 
   const trigger = activeToken?.trigger
-  const cliPickerOpen = suggestionsOpen && trigger !== '@'
+  const cliPickerOpen = suggestionsOpen && (trigger === '/' || trigger === '$')
   useEffect(() => {
-    if (!slashScope || !externalAgentName) return
+    if (!cliPickerOpen || !slashScope || !externalAgentName) return
     let cancelled = false
     void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId, projectId)
       .then((result) => {
@@ -685,6 +685,7 @@ export const InputBar = memo(function InputBar({
   const { bots: allBots } = useBotsSnapshot()
   const fileQuery = suggestionsOpen && activeToken?.trigger === '@' ? activeToken.query : null
   const fileResult = useComposerFiles(fileQuery, conversationId, projectId)
+  const leadingSlash = trigger === '/' && !input.slice(0, activeToken?.start).trim()
   const suggestions = useMemo(() => {
     if (!suggestionsOpen) return []
     if (trigger === '@') {
@@ -709,13 +710,21 @@ export const InputBar = memo(function InputBar({
     const reservedActions = trigger === '$'
       ? new Set(allSlashCommands.filter(command => command.kind === 'action').map(command => command.slash))
       : null
-    const exactCommand = `/${normalizedQuery}`
+    const rank = (command: SlashCommandDefinition) => {
+      const name = command.slash.slice(1).toLowerCase()
+      if (name === normalizedQuery) return 0
+      if (!usesExternalRuntime) return 1
+      if (name.startsWith(normalizedQuery)) return 1
+      return name.includes(normalizedQuery) ? 2 : 3
+    }
     return allSlashCommands.filter(command => {
+      if (trigger === '/' && command.slash.startsWith('$')) return false
+      if (command.agentId === 'codex' && command.slash === '/goal' && !leadingSlash) return false
       if (reservedActions && (command.kind !== 'skill' || reservedActions.has(command.slash))) return false
       // A fuzzy match must not turn a typed native /reload into a host action.
       if (usesExternalRuntime && command.kind === 'action') return command.slash.slice(1).startsWith(normalizedQuery)
       return commandMatches(command, query)
-    }).sort((a, b) => Number(b.slash.toLowerCase() === exactCommand) - Number(a.slash.toLowerCase() === exactCommand))
+    }).sort((a, b) => rank(a) - rank(b))
       .map(command => ({
       id: command.id,
       label: trigger === '$' ? `$${command.slash.slice(1)}` : command.slash,
@@ -723,7 +732,7 @@ export const InputBar = memo(function InputBar({
       description: command.description,
       argumentHint: command.argumentHint,
     }))
-  }, [suggestionsOpen, trigger, allBots, botId, fileResult, activeToken?.query, allSlashCommands, usesExternalRuntime])
+  }, [suggestionsOpen, trigger, allBots, botId, fileResult, activeToken?.query, allSlashCommands, usesExternalRuntime, leadingSlash])
   const completeSuggestion = useCallback((insert: string) => {
     const token = activeToken
     const editor = editorRef.current
@@ -1011,7 +1020,10 @@ export const InputBar = memo(function InputBar({
   const handleSend = async () => {
     const trimmed = input.trim()
     if (sendPending || (!trimmed && quotes.length === 0 && attachments.length === 0)) return
-    const action = findComposerCommands(input, allSlashCommands).find(item => item.command.kind === 'action' && item.command.id !== 'goal')
+    const codexGoal = usesExternalRuntime && externalAgentName === 'codex' && isCodexGoalDraft(trimmed)
+    const action = codexGoal
+      ? undefined
+      : findComposerCommands(input, allSlashCommands).find(item => item.command.kind === 'action' && item.command.id !== 'goal')
     if (sendDisabledReason && action?.command.id !== 'reload') return
     if (action) {
       if (disabled) return
@@ -1141,7 +1153,7 @@ export const InputBar = memo(function InputBar({
         }
         return
       }
-      const keepSlashMenuOpen = trigger === '/' && (!usesExternalRuntime || !activeToken?.query)
+      const keepSlashMenuOpen = trigger === '/' && (!usesExternalRuntime || externalCliSlashLoading || !activeToken?.query)
       if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || keepSlashMenuOpen || (trigger === '@' && !fileResult))) {
         e.preventDefault()
         if (selectedSuggestion) {
@@ -1709,7 +1721,7 @@ export const InputBar = memo(function InputBar({
             data-tauri-drag-region="false"
           >
             <div role="listbox" className="chat-popover-scroll max-h-[min(184px,34vh)] overflow-x-hidden overflow-y-auto">
-              {suggestions.length > 0 ? (
+              {suggestions.length > 0 && (
                 suggestions.map((item, index) => {
                   const selected = index === suggestionIndex
                   return (
@@ -1741,7 +1753,8 @@ export const InputBar = memo(function InputBar({
                     </button>
                   )
                 })
-              ) : (
+              )}
+              {(suggestions.length === 0 || (cliPickerOpen && externalCliSlashLoading)) && (
                 <div className="flex min-h-[26px] items-center px-2 py-1 text-[11px] font-medium text-neutral-400 [overflow-wrap:anywhere] dark:text-neutral-500">
                   {trigger === '@' ? (fileResult ? fileResult.error || t.dockSearchEmpty : t.dockLoading)
                     : trigger === '$' && !externalCliSlashLoading ? t.chatNoMatchingSkill

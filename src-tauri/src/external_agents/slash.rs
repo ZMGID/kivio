@@ -4,14 +4,14 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tauri::{AppHandle, State};
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::external_agents::detection::detect_availability_single;
 use crate::external_agents::registry::get_agent_def;
 use crate::external_agents::session::acp::detect_acp_commands;
 use crate::external_agents::spawn::{
-    parse_json_line, resolve_binary, spawn_agent, write_probe_stdin,
+    parse_json_line, resolve_binary, spawn_agent, spawn_stderr_tail,
 };
 use crate::external_agents::types::{
     ExternalCliSlashCommand, RuntimeBuildOptions, RuntimeContext, SlashStrategy,
@@ -82,14 +82,24 @@ pub fn parse_slash_commands_from_init(value: &Value) -> Vec<ExternalCliSlashComm
     let Some(items) = value.get("slash_commands").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
+    claude_command_catalog(items, value.get("skills"))
+}
+
+fn claude_command_catalog(items: &[Value], skills: Option<&Value>) -> Vec<ExternalCliSlashCommand> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let skills: std::collections::HashSet<&str> = value
-        .get("skills")
+    let skills: std::collections::HashSet<&str> = skills
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(Value::as_str)
+        .flat_map(|skill| {
+            [
+                skill.as_str(),
+                skill["name"].as_str(),
+                skill["display_name"].as_str(),
+            ]
+        })
+        .flatten()
         .collect();
     for item in items {
         let parsed = parse_slash_command_item(item);
@@ -105,33 +115,23 @@ pub fn parse_slash_commands_from_init(value: &Value) -> Vec<ExternalCliSlashComm
 }
 
 fn parse_slash_command_item(item: &Value) -> Option<ExternalCliSlashCommand> {
-    if let Some(name) = item.as_str().filter(|s| !s.trim().is_empty()) {
-        return Some(ExternalCliSlashCommand {
-            is_skill: false,
-            slash: format!("/{name}"),
-            name: name.to_string(),
-            description: None,
-            argument_hint: None,
-        });
+    let name = item.as_str().or_else(|| item["name"].as_str())?.trim();
+    if name.is_empty() {
+        return None;
     }
-    let obj = item.as_object()?;
-    let name = obj
-        .get("name")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())?;
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     Some(ExternalCliSlashCommand {
         is_skill: false,
         slash: format!("/{name}"),
         name: name.to_string(),
-        description: obj
-            .get("description")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        argument_hint: obj
-            .get("argument_hint")
-            .or_else(|| obj.get("argumentHint"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
+        description: text(&item["description"]),
+        argument_hint: text(&item["argumentHint"]).or_else(|| text(&item["argument_hint"])),
     })
 }
 
@@ -148,39 +148,66 @@ pub async fn probe_claude_slash_commands(
     let def = get_agent_def("claude").ok_or_else(|| "Claude agent def missing".to_string())?;
     let extra_env = HashMap::new();
     let mut spawned = spawn_agent(def, resolved_bin, args, cwd, &extra_env).await?;
-    write_probe_stdin(&mut spawned.child).await?;
-
-    let mut init_value: Option<Value> = None;
-    let stdout = spawned
-        .child
-        .stdout
-        .take()
-        .ok_or_else(|| "stdout unavailable".to_string())?;
+    let _stderr = spawn_stderr_tail(spawned.child.stderr.take());
+    let mut stdin = spawned.child.stdin.take().ok_or("stdin unavailable")?;
+    let stdout = spawned.child.stdout.take().ok_or("stdout unavailable")?;
+    // Both requests only read metadata. Closing stdin lets older CLIs finish even
+    // when they don't implement the optional get_skills_dialog request.
+    for subtype in ["initialize", "get_skills_dialog"] {
+        let request = serde_json::json!({
+            "type": "control_request", "request_id": subtype, "request": { "subtype": subtype }
+        });
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    drop(stdin);
     let mut reader = tokio::io::BufReader::new(stdout).lines();
+    let mut commands = None;
+    let mut skills = None;
+    let mut live_init = None;
+    let mut received_skill_reply = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_millis(500), reader.next_line()).await {
-            Ok(Ok(Some(line))) => {
-                if line.trim().is_empty() {
-                    continue;
+    while let Ok(line) = tokio::time::timeout_at(deadline, reader.next_line()).await {
+        let Some(line) = line.map_err(|e| e.to_string())? else {
+            break;
+        };
+        let Some(frame) = parse_json_line(&line) else {
+            continue;
+        };
+        if is_claude_init(&frame) {
+            live_init = Some(frame);
+        } else if frame["type"] == "control_response" {
+            let reply = &frame["response"];
+            let data = (reply["subtype"] == "success").then_some(&reply["response"]);
+            match reply["request_id"].as_str() {
+                Some("initialize") => {
+                    commands = data.and_then(|v| v["commands"].as_array()).cloned()
                 }
-                if let Some(value) = parse_json_line(&line) {
-                    if is_claude_init(&value) {
-                        init_value = Some(value);
-                        break;
-                    }
+                Some("get_skills_dialog") => {
+                    skills = data.and_then(|v| v.get("skills")).cloned();
+                    received_skill_reply = true;
                 }
+                _ => {}
             }
-            Ok(Ok(None)) => break,
-            Ok(Err(e)) => return Err(e.to_string()),
-            Err(_) => continue,
+            if commands.is_some() && received_skill_reply {
+                break;
+            }
         }
     }
     let _ = spawned.child.start_kill();
     let _ = spawned.child.wait().await;
-
-    let value = init_value.ok_or_else(|| "Claude slash 探测未收到 init".to_string())?;
-    Ok(parse_slash_commands_from_init(&value))
+    if let Some(commands) = commands {
+        let skills = skills
+            .as_ref()
+            .or_else(|| live_init.as_ref()?.get("skills"));
+        return Ok(claude_command_catalog(&commands, skills));
+    }
+    live_init
+        .as_ref()
+        .map(parse_slash_commands_from_init)
+        .ok_or_else(|| "Claude 未上报斜杠命令列表".to_string())
 }
 
 pub(super) fn picker_cwd(
@@ -234,17 +261,54 @@ pub(super) async fn list_external_cli_slash_commands(
         )
     };
     let live = || {
-        state.external_live_sessions().slash_commands(
+        let mut commands = state.external_live_sessions().slash_commands(
             conversation_id?,
             agent_id,
             &cwd_text,
             revision,
-        )
+        )?;
+        // A live Claude session owns the list and skill flags. Its system/init
+        // names can reuse descriptions already probed in this exact workspace.
+        if def.slash_strategy == SlashStrategy::ClaudeInit {
+            if let Some(metadata) = cached(&key) {
+                for command in &mut commands {
+                    if let Some(other) = metadata.iter().find(|other| other.name == command.name) {
+                        command.description = command
+                            .description
+                            .take()
+                            .or_else(|| other.description.clone());
+                        command.argument_hint = command
+                            .argument_hint
+                            .take()
+                            .or_else(|| other.argument_hint.clone());
+                    }
+                }
+            }
+        }
+        Some(commands)
     };
-    let present = |commands: Vec<ExternalCliSlashCommand>| {
+    let present = |mut commands: Vec<ExternalCliSlashCommand>| {
         let commands = if def.slash_strategy == SlashStrategy::Antigravity {
             super::antigravity_slash::command_catalog(commands)
         } else {
+            // Older OpenCode ACP versions execute /compact but omit it from the catalog.
+            if let Some(slash) = def.compact_prompt.filter(|slash| {
+                def.id == "opencode"
+                    && !commands
+                        .iter()
+                        .any(|command| command.slash.eq_ignore_ascii_case(slash))
+            }) {
+                commands.insert(
+                    0,
+                    ExternalCliSlashCommand {
+                        name: slash.trim_start_matches('/').into(),
+                        slash: slash.into(),
+                        description: Some("压缩对话历史".into()),
+                        argument_hint: None,
+                        is_skill: false,
+                    },
+                );
+            }
             commands
         };
         let message = commands
@@ -364,7 +428,7 @@ pub(super) async fn list_external_cli_slash_commands(
     if super::overrides::launch_revision(agent_id) != Some(revision) {
         return Err("外部 CLI 配置已更改，请重试。".into());
     }
-    discovery.set_cached_external_slash_commands(key, commands.clone());
+    discovery.set_cached_external_slash_commands(key.clone(), commands.clone());
     // The requested session may have published a more precise catalog while
     // the workspace probe was running. Never overwrite it with probe output.
     Ok(present(live().unwrap_or(commands)))
@@ -456,6 +520,40 @@ mod tests {
         assert!(commands
             .iter()
             .any(|c| c.slash == "/frontend-design:frontend-design" && c.is_skill));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_slash_probe_reads_commands_and_optional_skills_without_a_user_turn() {
+        let script = r#"
+          while IFS= read -r frame; do
+            case "$frame" in *'"type":"control_request"'*) ;; *) exit 1 ;; esac
+            id=$(echo "$frame" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            case "$frame" in
+              *'"subtype":"initialize"'*) data='{"commands":[{"name":"review","description":"Review changes","argumentHint":"<path>"}]}' ;;
+              *'"subtype":"get_skills_dialog"'*)
+                if [ "$1" = legacy ]; then
+                  echo "{\"type\":\"control_response\",\"response\":{\"request_id\":\"$id\",\"subtype\":\"error\"}}"
+                  continue
+                fi
+                data='{"skills":[{"name":"review"}]}' ;;
+              *) exit 1 ;;
+            esac
+            echo "{\"type\":\"control_response\",\"response\":{\"request_id\":\"$id\",\"subtype\":\"success\",\"response\":$data}}"
+          done
+        "#;
+        let cwd = tempfile::tempdir().unwrap();
+        for version in ["current", "legacy"] {
+            let args = ["-c", script, "claude", version].map(str::to_owned);
+            let commands = probe_claude_slash_commands(Path::new("/bin/sh"), cwd.path(), &args)
+                .await
+                .unwrap();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].slash, "/review");
+            assert_eq!(commands[0].description.as_deref(), Some("Review changes"));
+            assert_eq!(commands[0].argument_hint.as_deref(), Some("<path>"));
+            assert_eq!(commands[0].is_skill, version == "current");
+        }
     }
 
     #[test]

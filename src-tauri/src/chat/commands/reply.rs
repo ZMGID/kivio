@@ -343,11 +343,21 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 .map(|m| {
                     let text_attachments = text_attachments_from_attachments(&m.attachments);
                     if text_attachments.is_empty() {
-                        m.content.clone()
-                    } else {
-                        compose_text_attachments_for_api(&m.content, &text_attachments)
+                        return Ok(m.content.clone());
                     }
+                    if conversation.agent_runtime.external_agent_id.as_deref() == Some("codex")
+                        && crate::external_agents::session::codex_app_server::is_codex_goal_command(
+                            &m.content,
+                        )
+                    {
+                        return Err("请单独发送 Codex /goal 命令，附件可以另发。".to_string());
+                    }
+                    Ok(compose_text_attachments_for_api(
+                        &m.content,
+                        &text_attachments,
+                    ))
                 })
+                .transpose()?
                 .unwrap_or_default();
             // 外部 CLI 也要带附件：图片走各协议原生块 / 降级，文件走路径说明。图片路径已由调用方
             // 算好（last_user_image_paths）；文件路径从最后一条 user 消息现解析（best-effort）。

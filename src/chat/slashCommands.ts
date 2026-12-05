@@ -14,7 +14,7 @@ export type SlashCommandKind = 'action' | 'skill' | 'cli'
 
 export interface SlashCommandDefinition {
   id: string
-  slash: `/${string}`
+  slash: `/${string}` | `$${string}`
   title: string
   description: string
   category: string
@@ -79,8 +79,8 @@ export function findActiveComposerToken(value: string, cursor: number): Composer
 
 export function findComposerCommands<T extends { slash: string }>(value: string, commands: readonly T[]) {
   return composerTokens(value).flatMap(token => {
-    if (token.trigger !== '/') return []
-    const command = commands.find(item => item.slash.toLowerCase() === `/${token.query.toLowerCase()}`)
+    if (token.trigger === '@') return []
+    const command = commands.find(item => item.slash.toLowerCase() === `${token.trigger}${token.query.toLowerCase()}`)
     return command ? [{ start: token.start, end: token.end, command }] : []
   })
 }

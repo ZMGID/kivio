@@ -326,20 +326,38 @@ async fn run_external_cli_reply_owned(
         );
     }
 
-    let slash_catalog =
-        if crate::chat::slash_commands::command_ranges(latest_user_message).is_empty() {
-            Vec::new()
-        } else {
-            // Discovery only helps move a known inline command to the front. An
-            // unavailable catalog must not prevent the live CLI from resolving input.
-            slash::list_external_cli_slash_commands(state, &agent_id, Some(&conversation.id), &cwd)
-                .await
-                .map(|(_, commands, _)| commands)
-                .unwrap_or_default()
-        };
-    let inline_prompt = slash::inline_command_prompt(latest_user_message, &slash_catalog)?;
+    let codex_goal = def.stream_format == StreamFormat::CodexAppServer
+        && super::session::codex_app_server::is_codex_goal_command(latest_user_message);
+    if codex_goal && (!image_paths.is_empty() || !file_paths.is_empty()) {
+        return Err("请单独发送 Codex /goal 命令，附件可以另发。".into());
+    }
+    let slash_catalog = if codex_goal
+        || (latest_user_message.trim().eq_ignore_ascii_case("/compact")
+            && super::compact::requires_advertised_compact(def))
+        || crate::chat::slash_commands::command_ranges(latest_user_message).is_empty()
+    {
+        Vec::new()
+    } else {
+        // Discovery only helps move a known inline command to the front. An
+        // unavailable catalog must not prevent the live CLI from resolving input.
+        slash::list_external_cli_slash_commands(state, &agent_id, Some(&conversation.id), &cwd)
+            .await
+            .map(|(_, commands, _)| commands)
+            .unwrap_or_default()
+    };
+    let inline_prompt = if def.stream_format == StreamFormat::CodexAppServer {
+        // A native objective is only created by a leading /goal.
+        let inline_catalog: Vec<_> = slash_catalog
+            .iter()
+            .filter(|command| !command.name.eq_ignore_ascii_case("goal"))
+            .cloned()
+            .collect();
+        slash::inline_command_prompt(latest_user_message, &inline_catalog)?
+    } else {
+        slash::inline_command_prompt(latest_user_message, &slash_catalog)?
+    };
     let latest_user_message = inline_prompt.as_deref().unwrap_or(latest_user_message);
-    let is_slash = is_cli_slash_input(latest_user_message);
+    let is_slash = codex_goal || is_cli_slash_input(latest_user_message);
 
     // Kivio-attached skills share the conversation catalog; native CLI command
     // discovery and native session history remain owned by the CLI.
@@ -1092,7 +1110,7 @@ async fn run_external_cli_reply_owned(
                 // 更新 `developerInstructions`，不再因记忆或提示词微调杀掉 `app-server`。
                 let launch_instructions_hash = (!is_slash && system_prompt_file.is_some())
                     .then(|| stable_prompt_hash(daemon_instructions.trim()));
-                let session_instructions = (!is_slash
+                let session_instructions = ((!is_slash || codex_goal)
                     && (def.stream_format == StreamFormat::CodexAppServer
                         || matches!(agent_id.as_str(), "grok" | "antigravity")))
                     .then_some(daemon_instructions.trim());
@@ -1319,7 +1337,30 @@ async fn run_external_cli_reply_owned(
             )
         } else if stream_outcome == "completed" {
             if is_slash && tool_calls.is_empty() {
-                format!("{} 命令已执行", def.name)
+                let error = if def.id == "opencode"
+                    && reasoning.trim().is_empty()
+                    && cli_compactions.is_empty()
+                {
+                    let commands = state.external_live_sessions().slash_commands(
+                        &conversation_id,
+                        def.id,
+                        &cwd.to_string_lossy(),
+                        launch_revision,
+                    );
+                    super::providers::opencode::silent_command_error(
+                        latest_user_message,
+                        commands.as_deref(),
+                    )
+                } else {
+                    None
+                };
+                if let Some(message) = error {
+                    stream_outcome = "error".to_string();
+                    failure_message = Some(message.clone());
+                    message
+                } else {
+                    format!("{} 命令已执行", def.name)
+                }
             } else if is_slash {
                 String::new()
             } else {
@@ -2383,6 +2424,12 @@ where
             Err(e) => e,
         };
 
+        if !delivery.possibly_sent()
+            && super::errors::command_rejection(&err, def.name).is_some()
+            && !cancel()
+        {
+            return Err(err);
+        }
         if !cancel_keeps_live_session(&err, protocol) {
             state
                 .external_live_sessions()
