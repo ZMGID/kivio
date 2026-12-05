@@ -485,13 +485,13 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
               setSectionCollapsed(next)
               rememberBotsCollapsed(next)
             }}
-            className="flex min-w-0 items-center gap-1 rounded-md px-1 py-0.5 text-[13px] font-semibold text-neutral-800 transition-colors hover:text-neutral-950 dark:text-neutral-200"
+            className="flex min-w-0 items-center gap-1 rounded-md px-1 py-0.5 text-[13px] font-semibold text-[var(--text)] transition-colors hover:text-[var(--text)]"
             aria-expanded={!sectionCollapsed}
           >
             <ChevronRight
               size={13}
               strokeWidth={2}
-              className={`shrink-0 text-neutral-400 transition-transform dark:text-neutral-500 ${
+              className={`shrink-0 text-[var(--text-muted)] transition-transform ${
                 sectionCollapsed ? '' : 'rotate-90'
               }`}
             />
