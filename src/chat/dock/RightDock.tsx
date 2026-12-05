@@ -351,7 +351,8 @@ export const RightDock = memo(function RightDock({
         <IconButton label={t.dockNewTab} size="sm" variant="ghost" onClick={() => setLauncher(true)}>
           <Plus size={14} />
         </IconButton>
-        <div className="custom-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+        {/* data-dock-tabs：工具栏在 Windows/Linux 会 portal 到标题栏带，测试与自动化按这个钩子定位页签。 */}
+        <div data-dock-tabs className="custom-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
         {visibleOpenTabs.map((tab) => {
           const entry = dockEntries.find((x) => x.tab === tab)
           if (!entry) return null
