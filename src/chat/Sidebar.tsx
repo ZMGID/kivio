@@ -7,7 +7,7 @@ import { save } from '@tauri-apps/plugin-dialog'
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Search, Settings, SquarePen } from 'lucide-react'
 import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
 import { HighlightText } from './searchHighlight'
-import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, PluginIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
+import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
 import { ConversationList, type SidebarWaitKind } from './ConversationList'
 import { watchPendingDelegationParents } from './delegation'
 import { useTauriEvent } from './hooks/useTauriEvent'
@@ -1725,12 +1725,6 @@ export const Sidebar = memo(function Sidebar({
           </IconButton>
         </div>
         <NavRow
-          icon={<PluginIcon size={18} strokeWidth={1.75} />}
-          label={t.chatNavPlugins}
-          onClick={() => onOpenExtensionsItem('plugins')}
-          active={extensionsActive === 'plugins'}
-        />
-        <NavRow
           icon={<TasksIcon size={18} strokeWidth={1.75} />}
           label={t.chatNavTasks}
           onClick={() => onOpenExtensionsItem('tasks')}
@@ -1738,7 +1732,7 @@ export const Sidebar = memo(function Sidebar({
         />
         <ExtensionsNav
           entries={extensionEntries}
-          activeItem={extensionsActive === 'plugins' || extensionsActive === 'tasks' ? null : extensionsActive}
+          activeItem={extensionsActive === 'tasks' ? null : extensionsActive}
           onSelectItem={onOpenExtensionsItem}
         />
       </nav>

@@ -715,11 +715,11 @@ describe('Sidebar refresh lifecycle', () => {
     }
   })
 
-  it('keeps Plugins and Tasks navigation without the removed Works entry', async () => {
+  it('keeps Tasks navigation without Plugins or the removed Works entry', async () => {
     const { props } = setup()
     render(<Sidebar {...props} />)
     await act(async () => {})
-    expect(screen.getByRole('button', { name: '插件' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '插件' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: '任务' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '作品' })).not.toBeInTheDocument()
   })

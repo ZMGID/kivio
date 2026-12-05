@@ -41,6 +41,9 @@ const SECTION_PREVIEW = 6
 
 export type MarketPageProps = {
   heading?: ReactNode
+  /** 嵌入设置页时由宿主管理详情选中态（不改写 window.location.hash）。 */
+  selectedId?: string | null
+  onSelectId?: (id: string | null) => void
   /** 用插件的主 Skill 开一个新对话。 */
   onUse: (plugin: MarketPlugin) => Promise<void>
   /** 安装、卸载、加载切换后刷新对话里的 Skill 列表。 */
@@ -58,7 +61,7 @@ function PluginIcon({ plugin, src, size = 'md' }: { plugin?: MarketPlugin; src?:
   )
 }
 
-export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps) {
+export function MarketPage({ onUse, onSkillsChanged, heading, selectedId, onSelectId }: MarketPageProps) {
   const zh = useLang() === 'zh'
   const text = (cn: string, en: string) => (zh ? cn : en)
   const [state] = useWindowStore(marketWindow)
@@ -67,16 +70,33 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
   const [scope, setScope] = useState<'public' | 'personal'>('public')
   const [importKind, setImportKind] = useState<ImportKind | null>(null)
   const [query, setQuery] = useState(viewState.query)
-  const [selected, setSelected] = useState(marketPluginIdFromHash)
+  const [hashSelected, setHashSelected] = useState(marketPluginIdFromHash)
+  const controlledSelection = onSelectId !== undefined
+  const selected = controlledSelection ? (selectedId ?? null) : hashSelected
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const scroller = useRef<HTMLDivElement>(null)
-  const surface = useRef({ marketDialog, importKind, onUse, onSkillsChanged })
-  surface.current = { marketDialog, importKind, onUse, onSkillsChanged }
+  const selectPlugin = (id: string | null) => {
+    if (onSelectId) {
+      onSelectId(id)
+      return
+    }
+    window.location.hash = id ? marketDetailHash(id) : marketHash()
+  }
+  const surface = useRef({ marketDialog, importKind, onUse, onSkillsChanged, controlledSelection, selected, onSelectId })
+  surface.current = { marketDialog, importKind, onUse, onSkillsChanged, controlledSelection, selected, onSelectId }
 
   useEffect(() => {
     const onSkills = () => { surface.current.onSkillsChanged() }
     const onIntent = (intent: MarketIntent): void | Promise<void> => {
       const current = surface.current
+      const activeId = () => (current.controlledSelection ? current.selected : marketPluginIdFromHash())
+      const navigateTo = (id: string | null) => {
+        if (current.onSelectId) {
+          current.onSelectId(id)
+          return
+        }
+        window.location.hash = id ? marketDetailHash(id) : marketHash()
+      }
       if (intent.type === 'market-added') {
         if (current.marketDialog !== 'add') return
         setScope('personal')
@@ -89,23 +109,24 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
         setImportKind(null)
         setScope('personal')
         setQuery('')
-        window.location.hash = marketDetailHash(packageKey(intent.plugin))
+        navigateTo(packageKey(intent.plugin))
         return
       }
       if (intent.type === 'open-package') {
-        const hashId = marketPluginIdFromHash()
-        if (hashId === intent.entryKey || window.location.hash === marketHash()) {
-          window.location.hash = marketDetailHash(packageKey({ id: intent.packageId }))
+        const currentId = activeId()
+        const onList = current.controlledSelection ? currentId === null : window.location.hash === marketHash()
+        if (currentId === intent.entryKey || onList) {
+          navigateTo(packageKey({ id: intent.packageId }))
         }
         return
       }
       if (intent.type === 'leave-package') {
-        if (marketPluginIdFromHash() !== intent.packageKey) return
+        if (activeId() !== intent.packageKey) return
         setScope('personal')
-        window.location.hash = marketHash()
+        navigateTo(null)
         return
       }
-      if (intent.type === 'use-plugin' && marketPluginIdFromHash() === intent.plugin.manifest.id) {
+      if (intent.type === 'use-plugin' && activeId() === intent.plugin.manifest.id) {
         return current.onUse(intent.plugin)
       }
     }
@@ -120,10 +141,11 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
   }, [])
 
   useEffect(() => {
-    const onHash = () => { setSelected(marketPluginIdFromHash()) }
+    if (controlledSelection) return
+    const onHash = () => { setHashSelected(marketPluginIdFromHash()) }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
-  }, [])
+  }, [controlledSelection])
   useEffect(() => { viewState.query = query }, [query])
   useEffect(() => {
     if (!selected && scroller.current) scroller.current.scrollTop = viewState.scroll
@@ -163,7 +185,7 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
   const chosenEntry = markets.flatMap(market => market.plugins.map(entry => ({ market, entry }))).find(({ market, entry }) => entryKey(market, entry) === selected)
   const catalogSections = markets.map(market => ({ market, entries: market.plugins.filter(entry => `${entry.name} ${entry.displayName} ${entry.description} ${entry.category}`.toLowerCase().includes(query.trim().toLowerCase())) })).filter(section => section.entries.length > 0)
   const standalone = personal.filter(p => !markets.some(market => market.source === p.marketplace?.source && market.plugins.some(entry => entry.name === p.marketplace?.plugin)))
-  const openPackage = (plugin: PluginPackage) => { window.location.hash = marketDetailHash(packageKey(plugin)) }
+  const openPackage = (plugin: PluginPackage) => { selectPlugin(packageKey(plugin)) }
   const removePackage = async (plugin: PluginPackage) => {
     const ok = await confirmDialog({ title: text('移除插件', 'Remove plugin'),
       message: text(`移除「${plugin.name}」？导入的插件及其能力将被移除。`, `Remove "${plugin.name}" and its imported capabilities?`),
@@ -246,7 +268,7 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
   const detail = chosen && (
     <div className="kv-market-detail">
       <nav className="kv-market-crumbs" aria-label={text('位置', 'Breadcrumb')}>
-        <button type="button" onClick={() => { window.location.hash = marketHash() }}>
+        <button type="button" onClick={() => { selectPlugin(null) }}>
           <ArrowLeft size={14} />{text('插件', 'Plugins')}
         </button>
         <span>/</span>
@@ -333,7 +355,7 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
   const packageDetail = chosenPackage && (
     <div className="kv-market-detail">
       <nav className="kv-market-crumbs" aria-label={text('位置', 'Breadcrumb')}>
-        <button type="button" onClick={() => { window.location.hash = marketHash() }}><ArrowLeft size={14} />{text('插件市场', 'Plugin marketplace')}</button>
+        <button type="button" onClick={() => { selectPlugin(null) }}><ArrowLeft size={14} />{text('插件市场', 'Plugin marketplace')}</button>
         <span>/</span><span>{chosenPackage.name}</span>
       </nav>
       <div className="kv-market-detail-hero">
@@ -371,7 +393,7 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
 
   const catalogDetail = chosenEntry && <div className="kv-market-detail">
     <nav className="kv-market-crumbs" aria-label={text('位置', 'Breadcrumb')}>
-      <button type="button" onClick={() => { window.location.hash = marketHash() }}><ArrowLeft size={14} />{text('插件市场', 'Plugin marketplace')}</button>
+      <button type="button" onClick={() => { selectPlugin(null) }}><ArrowLeft size={14} />{text('插件市场', 'Plugin marketplace')}</button>
       <span>/</span><span>{chosenEntry.entry.displayName}</span>
     </nav>
     <div className="kv-market-detail-hero">
@@ -405,7 +427,7 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
           packageDetail || catalogDetail || detail || (
             <div className="kv-market-empty">
               <p>{loading ? text('正在读取插件…', 'Loading plugin…') : text('找不到这个插件', 'Plugin not found')}</p>
-              <Button size="sm" onClick={() => { window.location.hash = marketHash() }}>{text('返回插件', 'Back to plugins')}</Button>
+              <Button size="sm" onClick={() => { selectPlugin(null) }}>{text('返回插件', 'Back to plugins')}</Button>
             </div>
           )
         ) : (
@@ -433,7 +455,7 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
                 <h2>{text('已安装', 'Installed')}</h2>
                 {installed.map((plugin) => (
                   <button type="button" key={plugin.manifest.id} className="kv-market-installed-item" title={plugin.manifest.name} aria-label={plugin.manifest.name}
-                    onClick={() => { window.location.hash = marketDetailHash(plugin.manifest.id) }}>
+                    onClick={() => { selectPlugin(plugin.manifest.id) }}>
                     <PluginIcon plugin={plugin} /><span>{plugin.manifest.name}</span>
                   </button>
                 ))}
@@ -473,9 +495,9 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
                 const installedPackage = entryPackage(market, entry)
                 const key = entryKey(market, entry)
                 return marketRow(entry.name, <PluginIcon src={claudeMarketplaceIcon(market.source, entry.name)} />, entry.displayName, entry.description || entry.unavailableReason,
-                  () => { if (installedPackage) openPackage(installedPackage); else window.location.hash = marketDetailHash(key) },
+                  () => { if (installedPackage) openPackage(installedPackage); else selectPlugin(key) },
                   installedPackage ? moreButton(entry.displayName, () => openPackage(installedPackage))
-                    : entry.unavailableReason ? <Button size="sm" onClick={() => { window.location.hash = marketDetailHash(key) }}>{text('查看原因', 'Details')}</Button>
+                    : entry.unavailableReason ? <Button size="sm" onClick={() => { selectPlugin(key) }}>{text('查看原因', 'Details')}</Button>
                     : installButton(busyIds.has(key), () => void runInstallEntry(market, entry)))
               })))}
               {standalone.length > 0 && renderSection('standalone', text('个人插件', 'Personal plugins'), standalone.map(plugin =>
@@ -494,7 +516,7 @@ export function MarketPage({ onUse, onSkillsChanged, heading }: MarketPageProps)
                 {query.trim() && <Button size="sm" onClick={() => setQuery('')}>{text('查看全部', 'Show all')}</Button>}
               </div>
             ) : sections.map((section) => renderSection(section.id, section.name, section.items.map((plugin) => {
-              const open = () => { window.location.hash = marketDetailHash(plugin.manifest.id) }
+              const open = () => { selectPlugin(plugin.manifest.id) }
               const status = statusText(plugin)
               return marketRow(plugin.manifest.id, <PluginIcon plugin={plugin} />, plugin.manifest.name, plugin.manifest.summary, open, <>
                 {status && <span className="kv-market-status">{status}</span>}

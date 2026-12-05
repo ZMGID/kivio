@@ -23,7 +23,8 @@ import {
 import { getRememberedTasksTab, rememberTasksTab } from '../persistence'
 
 import type { ChatView } from '../routeCodec'
-import { pathFromHash } from '../routeCodec'
+import { decodeChatRouteId, pathFromHash } from '../routeCodec'
+import type { PluginSection } from '../market/PluginCenterHeading'
 
 interface UseChatRoutingParams {
   onViewChange: (view: ChatView) => void
@@ -37,6 +38,8 @@ interface UseChatRoutingParams {
   currentConversationIdRef: React.MutableRefObject<string | null>
   /** 旧 `#chat/sessions` 入口：对话库已迁入设置，重定向到设置 → 对话库。 */
   onOpenSessionsSettings?: () => void
+  /** 插件中心（插件 / Skill / MCP / 扩展管理）已迁入设置 → 插件。 */
+  onOpenPluginsSettings?: (section: PluginSection, pluginId?: string | null) => void
   /** 设置页初始 tab；openEmbeddedSettings 写入。 */
   setSettingsInitialTab: (tab: SettingsOpenTab) => void
   /** 扩展 nav 选中项；openExtensionsItem 写入。 */
@@ -46,7 +49,7 @@ interface UseChatRoutingParams {
   requestTasksLeave?: () => Promise<boolean>
 }
 
-type SettingsOpenTab = 'chat' | 'sessions' | 'usage' | 'about'
+type SettingsOpenTab = 'chat' | 'plugins' | 'sessions' | 'usage' | 'about'
 
 /**
  * 聊天窗口的 hash 路由。
@@ -63,6 +66,7 @@ export function useChatRouting({
   onLeaveConversation,
   currentConversationIdRef,
   onOpenSessionsSettings,
+  onOpenPluginsSettings,
   setSettingsInitialTab,
   setExtensionsNavItem,
   tasksLeaveGuardRef,
@@ -107,12 +111,12 @@ export function useChatRouting({
       }
       if (isChatSkillCenterPath(path)) {
         onLeaveConversation()
-        onViewChange('skill')
+        onOpenPluginsSettings?.('skill', null)
         return
       }
       if (isChatMcpCenterPath(path)) {
         onLeaveConversation()
-        onViewChange('mcp')
+        onOpenPluginsSettings?.('mcp', null)
         return
       }
       if (isChatKnowledgeCenterPath(path)) {
@@ -120,7 +124,12 @@ export function useChatRouting({
         onViewChange('knowledge')
         return
       }
-      if (isChatReadingPath(path) || path === 'chat/extensions' || path.startsWith('chat/extensions/')) {
+      if (path === 'chat/extensions') {
+        onLeaveConversation()
+        onOpenPluginsSettings?.('extensions', null)
+        return
+      }
+      if (isChatReadingPath(path) || path.startsWith('chat/extensions/')) {
         onLeaveConversation()
         onViewChange('extensions')
         return
@@ -155,7 +164,7 @@ export function useChatRouting({
       }
       if (isChatPluginCenterPath(path)) {
         onLeaveConversation()
-        onViewChange('plugins')
+        onOpenPluginsSettings?.('plugins', decodeChatRouteId('chat/plugins/', path))
         return
       }
       const conversationId = getRouteConversationId()
@@ -224,6 +233,7 @@ export function useChatRouting({
     onLoadConversation,
     onLeaveConversation,
     onOpenSessionsSettings,
+    onOpenPluginsSettings,
     onResetConversation,
     onViewChange,
     requestTasksLeave,
@@ -246,14 +256,12 @@ export function useChatRouting({
   }, [onViewChange, syncAssistantCenterRoute])
 
   const openSkillCenter = useCallback(() => {
-    onViewChange('skill')
-    syncSkillCenterRoute()
-  }, [onViewChange, syncSkillCenterRoute])
+    onOpenPluginsSettings?.('skill', null)
+  }, [onOpenPluginsSettings])
 
   const openMcpCenter = useCallback(() => {
-    onViewChange('mcp')
-    syncMcpCenterRoute()
-  }, [onViewChange, syncMcpCenterRoute])
+    onOpenPluginsSettings?.('mcp', null)
+  }, [onOpenPluginsSettings])
 
   const openKnowledgeCenter = useCallback(() => {
     onViewChange('knowledge')
@@ -277,9 +285,13 @@ export function useChatRouting({
       openTasksCenter()
       return
     }
-    if (item === 'extensions' || item.startsWith('extension:')) {
+    if (item === 'extensions') {
+      onOpenPluginsSettings?.('extensions', null)
+      return
+    }
+    if (item.startsWith('extension:')) {
       onViewChange('extensions')
-      syncNonConversationRoute(item === 'extensions' ? '#chat/extensions' : `#chat/extensions/${item.slice('extension:'.length)}`)
+      syncNonConversationRoute(`#chat/extensions/${item.slice('extension:'.length)}`)
       return
     }
     if (item === 'reading') {
@@ -293,8 +305,7 @@ export function useChatRouting({
       return
     }
     if (item === 'plugins') {
-      onViewChange('plugins')
-      syncNonConversationRoute('#chat/plugins')
+      onOpenPluginsSettings?.('plugins', null)
       return
     }
     if (item === 'assistants') {
@@ -319,7 +330,7 @@ export function useChatRouting({
     }
   }, [
     openAssistantCenter, openSkillCenter, openMcpCenter, openKnowledgeCenter,
-    openNotesCenter, openTasksCenter, setExtensionsNavItem, onViewChange, syncNonConversationRoute,
+    openNotesCenter, openTasksCenter, onOpenPluginsSettings, setExtensionsNavItem, onViewChange, syncNonConversationRoute,
   ])
 
   return {

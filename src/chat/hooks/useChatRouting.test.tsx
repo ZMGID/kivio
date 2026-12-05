@@ -24,6 +24,7 @@ afterEach(() => { vi.useRealTimers() })
  */
 function setup(initialHash = '#chat', opts?: {
   onOpenSessionsSettings?: () => void
+  onOpenPluginsSettings?: (section: 'plugins' | 'skill' | 'mcp' | 'extensions', pluginId?: string | null) => void
   onLoadConversation?: (conversationId: string) => void
   onLeaveConversation?: () => void
   requestTasksLeave?: () => Promise<boolean>
@@ -34,6 +35,7 @@ function setup(initialHash = '#chat', opts?: {
   const onResetConversation = vi.fn()
   const onLeaveConversation = vi.fn(opts?.onLeaveConversation)
   const onOpenSessionsSettings = opts?.onOpenSessionsSettings ?? vi.fn()
+  const onOpenPluginsSettings = vi.fn(opts?.onOpenPluginsSettings)
   const setSettingsInitialTab = vi.fn()
   const setExtensionsNavItem = vi.fn()
 
@@ -45,6 +47,7 @@ function setup(initialHash = '#chat', opts?: {
       onResetConversation,
       currentConversationIdRef,
       onOpenSessionsSettings,
+      onOpenPluginsSettings,
       onLeaveConversation,
       setSettingsInitialTab,
       setExtensionsNavItem,
@@ -60,6 +63,7 @@ function setup(initialHash = '#chat', opts?: {
     onLoadConversation,
     onResetConversation,
     onOpenSessionsSettings,
+    onOpenPluginsSettings,
     onLeaveConversation,
     setSettingsInitialTab,
     setExtensionsNavItem,
@@ -95,14 +99,14 @@ describe('useChatRouting 分支顺序', () => {
   const centerRoutes: Array<[string, string]> = [
     ['#chat/settings', 'settings'],
     ['#chat/assistants', 'assistants'],
-    ['#chat/skill', 'skill'],
-    ['#chat/mcp', 'mcp'],
     ['#chat/knowledge', 'knowledge'],
     ['#chat/notes', 'notes'],
     ['#chat/media', 'media'],
     ['#chat/automations', 'automations'],
     ['#chat/automations/a%2Fb', 'automations'],
     ['#chat/schedules', 'schedules'],
+    ['#chat/extensions/study', 'extensions'],
+    ['#chat/reading', 'extensions'],
     ['#chat/onboarding', 'onboarding'],
   ]
 
@@ -129,25 +133,37 @@ describe('useChatRouting 分支顺序', () => {
     expect(onLoadConversation).not.toHaveBeenCalled()
   })
 
-  it('#chat/plugins → 插件市场页，不当作会话加载', () => {
-    const { onViewChange, onLoadConversation, onLeaveConversation } = setup('#chat/plugins')
-    expect(onViewChange).toHaveBeenCalledWith('plugins')
+  it('#chat/plugins → 走设置插件重定向，不当作会话加载', () => {
+    const { onViewChange, onLoadConversation, onLeaveConversation, onOpenPluginsSettings } = setup('#chat/plugins')
+    expect(onOpenPluginsSettings).toHaveBeenCalledWith('plugins', null)
+    expect(onViewChange).not.toHaveBeenCalled()
     expect(onLeaveConversation).toHaveBeenCalled()
     expect(onLoadConversation).not.toHaveBeenCalled()
   })
 
-  it('#chat/plugins/{id} → 插件详情仍属插件市场页', () => {
-    const { onViewChange, onLoadConversation } = setup('#chat/plugins/feishu-cli')
-    expect(onViewChange).toHaveBeenCalledWith('plugins')
+  it('#chat/plugins/{id} → 走设置插件重定向并保留插件 id', () => {
+    const { onViewChange, onLoadConversation, onOpenPluginsSettings } = setup('#chat/plugins/feishu-cli')
+    expect(onOpenPluginsSettings).toHaveBeenCalledWith('plugins', 'feishu-cli')
+    expect(onViewChange).not.toHaveBeenCalled()
     expect(onLoadConversation).not.toHaveBeenCalled()
   })
 
-  it('openExtensionsItem(plugins) → 切到插件市场并写路由', () => {
-    const { result, onViewChange, setExtensionsNavItem } = setup('#chat')
+  it.each([
+    ['#chat/skill', 'skill'],
+    ['#chat/mcp', 'mcp'],
+    ['#chat/extensions', 'extensions'],
+  ] as const)('%s → 走设置插件(%s)重定向，不当作会话加载', (hash, section) => {
+    const { onViewChange, onLoadConversation, onOpenPluginsSettings } = setup(hash)
+    expect(onOpenPluginsSettings).toHaveBeenCalledWith(section, null)
+    expect(onViewChange).not.toHaveBeenCalled()
+    expect(onLoadConversation).not.toHaveBeenCalled()
+  })
+
+  it('openExtensionsItem(plugins) → 打开设置插件页', () => {
+    const { result, onOpenPluginsSettings, setExtensionsNavItem } = setup('#chat')
     act(() => result.current.routing.openExtensionsItem('plugins'))
     expect(setExtensionsNavItem).toHaveBeenCalledWith('plugins')
-    expect(onViewChange).toHaveBeenLastCalledWith('plugins')
-    expect(window.location.hash).toBe('#chat/plugins')
+    expect(onOpenPluginsSettings).toHaveBeenCalledWith('plugins', null)
   })
 
   it('#chat/sessions → 走设置对话库重定向，不当作会话加载', () => {
@@ -165,24 +181,24 @@ describe('useChatRouting hashchange', () => {
   })
 
   it('hash 变化后重新解析', () => {
-    const { onViewChange } = setup('#chat')
-    onViewChange.mockClear()
+    const { onOpenPluginsSettings } = setup('#chat')
+    onOpenPluginsSettings.mockClear()
     act(() => {
       window.location.hash = '#chat/skill'
       window.dispatchEvent(new HashChangeEvent('hashchange'))
     })
-    expect(onViewChange).toHaveBeenCalledWith('skill')
+    expect(onOpenPluginsSettings).toHaveBeenCalledWith('skill', null)
   })
 
   it('卸载后不再响应 hash 变化', () => {
-    const { onViewChange, unmount } = setup('#chat')
+    const { onOpenPluginsSettings, unmount } = setup('#chat')
     unmount()
-    onViewChange.mockClear()
+    onOpenPluginsSettings.mockClear()
     act(() => {
       window.location.hash = '#chat/mcp'
       window.dispatchEvent(new HashChangeEvent('hashchange'))
     })
-    expect(onViewChange).not.toHaveBeenCalled()
+    expect(onOpenPluginsSettings).not.toHaveBeenCalled()
   })
 
   it('已是当前会话时跳过重载（防双读）', () => {

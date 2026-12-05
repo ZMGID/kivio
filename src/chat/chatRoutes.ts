@@ -24,11 +24,12 @@ export function isChatOnboardingRoute(path: string): boolean {
   return chatRouteKind(path) === 'onboarding'
 }
 
+/** @deprecated 技能页已迁入设置 → 插件；保留判定用于旧 `#chat/skill` 重定向。 */
 export function isChatSkillCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'skill'
 }
 
-/** 插件市场：`#chat/plugins`，详情页 `#chat/plugins/{id}`。 */
+/** @deprecated 插件市场已迁入设置 → 插件；保留判定用于旧 `#chat/plugins` 与 `#chat/plugins/{id}` 重定向。 */
 export function isChatPluginCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'plugins'
 }
@@ -114,12 +115,8 @@ export type ChatExtensionsNavItem = 'extensions' | `extension:${string}` | 'assi
 
 export function extensionsNavItemForView(chatView: string): ChatExtensionsNavItem | null {
   if (chatView === 'media') return 'media'
-  if (chatView === 'plugins') return 'plugins'
   if (chatView === 'assistants') return 'assistants'
-  if (chatView === 'skill') return 'plugins'
-  if (chatView === 'mcp') return 'plugins'
   if (chatView === 'knowledge') return 'knowledge'
-  if (chatView === 'extensions') return 'plugins'
   if (chatView === 'reading') return 'reading'
   if (chatView === 'notes') return 'notes'
   if (chatView === 'automations' || chatView === 'schedules') return 'tasks'

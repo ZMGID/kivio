@@ -1,10 +1,10 @@
 import { ExtensionCenter, catalog, initializeExtensions, extensionIdForPath, useExtensions, useExtensionPath } from '../extensions/public/host'
-import { PluginCenterHeading } from './market/PluginCenterHeading'
+import { PluginCenterHeading, type PluginSection } from './market/PluginCenterHeading'
 import { lazy, memo, Profiler, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ProfilerOnRenderCallback, type ReactNode, type Ref } from 'react'
 import { flushSync } from 'react-dom'
 import { SettingsNavFooter, type ConversationSelectionScope, type ExtensionsNavItem } from './Sidebar'
 import { ChatSidebarPane } from './ChatSidebarPane'
-import { marketUsePrompt } from './market/marketModel'
+import { marketPluginIdFromHash, marketUsePrompt } from './market/marketModel'
 import type { MarketPlugin } from '../api/market'
 import { useChatRouting } from './hooks/useChatRouting'
 import { useSettingsExit } from './hooks/useSettingsExit'
@@ -244,6 +244,7 @@ const ChatSettingsPane = memo(function ChatSettingsPane({
   onSettingsChange,
   onReady,
   renderSessionCenter,
+  renderPluginCenter,
   lang,
   onOpenSettings,
   onSelectLang,
@@ -258,6 +259,7 @@ const ChatSettingsPane = memo(function ChatSettingsPane({
   onSettingsChange: () => void
   onReady: () => void
   renderSessionCenter: (lang: Lang) => ReactNode
+  renderPluginCenter: (lang: Lang) => ReactNode
   lang: Lang
   onOpenSettings: (tab?: 'about') => void
   onSelectLang: (lang: Lang) => void
@@ -290,6 +292,7 @@ const ChatSettingsPane = memo(function ChatSettingsPane({
             onSettingsChange={onSettingsChange}
             onReady={onReady}
             renderSessionCenter={renderSessionCenter}
+            renderPluginCenter={renderPluginCenter}
             navFooter={<SettingsNavFooter lang={lang} onOpenSettings={onOpenSettings} onSelectLang={onSelectLang} onOpenUsage={onOpenUsage} />}
             renderReleaseNotes={(markdown) => (
               <Suspense fallback={<p>{markdown}</p>}>
@@ -340,17 +343,15 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     if (isChatOnboardingRoute(path)) return 'onboarding'
     if (isChatSettingsPath(path)) return 'settings'
     if (isChatAssistantCenterPath(path)) return 'assistants'
-    if (isChatSkillCenterPath(path)) return 'skill'
-    if (isChatMcpCenterPath(path)) return 'mcp'
+    if (isChatSkillCenterPath(path) || isChatMcpCenterPath(path) || isChatPluginCenterPath(path) || path === 'chat/extensions') return 'settings'
     if (isChatKnowledgeCenterPath(path)) return 'knowledge'
-    if (isChatReadingPath(path) || path === 'chat/extensions' || path.startsWith('chat/extensions/')) return 'extensions'
+    if (isChatReadingPath(path) || path.startsWith('chat/extensions/')) return 'extensions'
     if (isChatNotesPath(path)) return 'notes'
     if (isChatMediaPath(path)) return 'media'
     if (isChatAutomationsPath(path)) return 'automations'
     if (isChatSchedulesPath(path)) return 'schedules'
     // 旧 `#chat/sessions`：对话库已迁设置
     if (isChatSessionCenterPath(path)) return 'settings'
-    if (isChatPluginCenterPath(path)) return 'plugins'
     return 'conversation'
   })
   const tasksLeaveGuardRef = useRef<(() => Promise<boolean>) | null>(null)
@@ -459,8 +460,17 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>(() => {
     const path = hashPath()
     if (isChatSessionCenterPath(path)) return 'sessions'
+    if (isChatPluginCenterPath(path) || isChatSkillCenterPath(path) || isChatMcpCenterPath(path) || path === 'chat/extensions') return 'plugins'
     return 'chat'
   })
+  const [pluginSection, setPluginSection] = useState<PluginSection>(() => {
+    const path = hashPath()
+    if (isChatSkillCenterPath(path)) return 'skill'
+    if (isChatMcpCenterPath(path)) return 'mcp'
+    if (path === 'chat/extensions') return 'extensions'
+    return 'plugins'
+  })
+  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(() => marketPluginIdFromHash())
   const [uiLang, setUiLang] = useState<Lang>('zh')
   // 给只建一次的 controller 回调读当前语言用，免得把 uiLang 塞进它们的依赖而重建。
   const uiLangRef = useRef(uiLang)
@@ -1118,9 +1128,24 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   ])
 
   const openEmbeddedSettingsForSessions = useCallback(() => {
+    setExtensionsNavItem(null)
     setSettingsInitialTab('sessions')
     setChatView('settings')
     setHash('#chat/settings')
+  }, [])
+
+  const openEmbeddedSettingsForPlugins = useCallback((section: PluginSection = 'plugins', pluginId: string | null = null) => {
+    setExtensionsNavItem(null)
+    setPluginSection(section)
+    setSelectedPluginId(section === 'plugins' ? pluginId : null)
+    setSettingsInitialTab('plugins')
+    setChatView('settings')
+    setHash('#chat/settings')
+  }, [])
+
+  const handlePluginSectionChange = useCallback((section: PluginSection) => {
+    setPluginSection(section)
+    if (section !== 'plugins') setSelectedPluginId(null)
   }, [])
 
   const {
@@ -1138,6 +1163,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     onLeaveConversation: navigation.leaveConversation,
     currentConversationIdRef,
     onOpenSessionsSettings: openEmbeddedSettingsForSessions,
+    onOpenPluginsSettings: openEmbeddedSettingsForPlugins,
     setSettingsInitialTab,
     setExtensionsNavItem,
     tasksLeaveGuardRef,
@@ -2587,6 +2613,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     }
     runAfterLeavingEditors(() => {
       setExtensionsNavItem(null)
+      setSelectedPluginId(null)
       openEmbeddedSettings(tab ?? 'chat')
     })
   }, [chatView, extensionsNavItem, handleSettingsClose, openEmbeddedSettings, runAfterLeavingEditors])
@@ -3140,6 +3167,36 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
                 />
               </Suspense>
             )}
+            renderPluginCenter={() => (
+              <Suspense fallback={null}>
+                {pluginSection === 'skill' ? (
+                  <SkillCenter
+                    heading={<PluginCenterHeading value="skill" onChange={handlePluginSectionChange} />}
+                    onSkillsChanged={() => void loadSkills()}
+                    projectCwd={dockWorkdir || undefined}
+                  />
+                ) : pluginSection === 'mcp' ? (
+                  <McpCenter
+                    conversationId={currentConversation?.id}
+                    heading={<PluginCenterHeading value="mcp" onChange={handlePluginSectionChange} />}
+                  />
+                ) : pluginSection === 'extensions' ? (
+                  <ExtensionCenter
+                    heading={<PluginCenterHeading value="extensions" onChange={handlePluginSectionChange} />}
+                    id={null}
+                    onOpen={id => handleSidebarOpenExtensionsItem(`extension:${id}`)}
+                  />
+                ) : (
+                  <MarketPage
+                    heading={<PluginCenterHeading value="plugins" onChange={handlePluginSectionChange} />}
+                    selectedId={selectedPluginId}
+                    onSelectId={setSelectedPluginId}
+                    onUse={handleMarketUse}
+                    onSkillsChanged={() => void loadSkills()}
+                  />
+                )}
+              </Suspense>
+            )}
             lang={uiLang}
             onOpenSettings={handleSidebarOpenSettings}
             onSelectLang={handleSidebarSelectLang}
@@ -3212,27 +3269,6 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
                 onCreateByChat={handleCreateTaskByChat}
                 titlebarHost={usesNativeTitlebar ? null : automationToolbarHost}
               />
-            </Suspense>
-          </div>
-        ) : chatView === 'plugins' || chatView === 'skill' || chatView === 'mcp' ? (
-          <div key="center" className={worksPageClass}>
-            {centerPageTopStrip}
-            <Suspense fallback={null}>
-              {chatView === 'skill' ? (
-                <SkillCenter
-                  heading={<PluginCenterHeading value={chatView} onChange={handleSidebarOpenExtensionsItem} />}
-                  onSkillsChanged={() => void loadSkills()}
-                  projectCwd={dockWorkdir || undefined}
-                />
-              ) : chatView === 'mcp' ? (
-                <McpCenter conversationId={currentConversation?.id} heading={<PluginCenterHeading value={chatView} onChange={handleSidebarOpenExtensionsItem} />} />
-              ) : (
-                <MarketPage
-                  heading={<PluginCenterHeading value={chatView} onChange={handleSidebarOpenExtensionsItem} />}
-                  onUse={handleMarketUse}
-                  onSkillsChanged={() => void loadSkills()}
-                />
-              )}
             </Suspense>
           </div>
         ) : conversationOccupied ? (
