@@ -1,0 +1,96 @@
+name: Windows test installer
+
+# 手动打一个 Windows 安装包（NSIS 安装器 + portable zip），只上传 Actions artifact，
+# 不创建 GitHub Release、不改任何版本号。正式发布仍走 release.yml（tag 触发）。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          cache-workspace-crates: false
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Validate bundled model database
+        run: npm run models:check
+
+      - name: Check application icons
+        run: npm run icons:check
+
+      - name: Check desktop package version and resources
+        run: npm run package:check
+
+      - name: Test desktop packaging checks
+        run: npm run test:packaging
+
+      - name: Build Swift sidecar stub
+        run: npm run build:swift
+
+      - name: Build Windows installer
+        run: npx tauri build --bundles nsis
+
+      - name: Verify bundled resources in Windows installer
+        id: installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Get-ChildItem 'src-tauri/target/release/bundle/nsis' -Filter '*.exe' | Select-Object -First 1
+          if (-not $installer) { throw 'NSIS installer missing' }
+          $inspectDir = Join-Path $env:RUNNER_TEMP ('kivio-installer-check-' + [guid]::NewGuid().ToString('n'))
+          & 'C:/Program Files/7-Zip/7z.exe' x $installer.FullName "-o$inspectDir" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot extract NSIS installer' }
+          $skillsDir = Get-ChildItem -LiteralPath $inspectDir -Directory -Recurse -Filter 'skills' |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.Parent.FullName 'licenses') -PathType Container } |
+            Select-Object -First 1
+          if (-not $skillsDir) { throw 'Installer resource directory missing' }
+          & node scripts/check-desktop-package.mjs --resources-dir $skillsDir.Parent.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Installer resources do not match the source.' }
+          "path=$($installer.FullName)" >> $env:GITHUB_OUTPUT
+
+      - name: Package portable zip and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          & ./scripts/package-windows-portable.ps1 -Version $ver
+          $zip = "src-tauri/target/release/bundle/portable/Kivio.Desktop_${ver}_x64-portable.zip"
+          if (-not (Test-Path -LiteralPath $zip)) { throw "portable zip not found: $zip" }
+          $checksum = Join-Path $env:RUNNER_TEMP "Kivio.Desktop_${ver}_x64-setup.exe.sha256"
+          (Get-FileHash -LiteralPath "${{ steps.installer.outputs.path }}" -Algorithm SHA256).Hash.ToLowerInvariant() |
+            Set-Content -LiteralPath $checksum -Encoding ascii
+          "checksum=$checksum" >> $env:GITHUB_OUTPUT
+        id: portable
+
+      - name: Upload Windows test installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-${{ github.run_number }}
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/portable/*.zip
+            ${{ steps.portable.outputs.checksum }}
+          if-no-files-found: error
+          retention-days: 7
