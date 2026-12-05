@@ -23,21 +23,15 @@
   pointer-events: none;
   position: absolute;
   inset: 0 0 auto 0;
-  height: 84px;
+  /* 以前是 84px 高的整块彩带：暗色下和深色底混成一片脏黄绿，标题区被染色。
+     现在只留顶部一条细彩饰，颜色跟 bot 主题走，主题切换不需要额外分支。 */
+  height: 3px;
   z-index: 0;
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--new-bot-band, #bae6fd) 42%, transparent),
-    transparent
-  );
+  background: color-mix(in srgb, var(--new-bot-band, #bae6fd) 70%, transparent);
 }
 
 .dark .kv-bot-create-band {
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--new-bot-band, #bae6fd) 22%, transparent),
-    transparent
-  );
+  background: color-mix(in srgb, var(--new-bot-band, #bae6fd) 55%, transparent);
 }
 
 .kv-bot-name-bare-input {
