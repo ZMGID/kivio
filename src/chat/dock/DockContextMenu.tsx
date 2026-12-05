@@ -50,6 +50,7 @@ export function DockContextMenu({ anchor, items, onClose }: DockContextMenuProps
       className="kv-menu chat-motion-popover fixed z-[250] min-w-[168px]"
       style={{ left: pos.left, top: pos.top }}
       role="menu"
+      data-own-escape
     >
       {items.map((item) => (
         <button
