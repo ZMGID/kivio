@@ -2167,10 +2167,12 @@ fn kivio_server_orchestration_discovers_and_launches_each_local_cli() {
         state.update_settings_for_test(|settings| {
             settings.chat_tools.approval_policy = "auto".into()
         });
-        run_peer(async {
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
-            let cwd = directory.join("workspace").to_string_lossy().into_owned();
-            for def in AGENT_DEFS {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cwd = directory.join("workspace").to_string_lossy().into_owned();
+        // Each source exercises the full target catalog, including approval and persistence.
+        for def in AGENT_DEFS {
+            eprintln!("Checking orchestration from {}", def.id);
+            run_peer(async {
                 let mut parent = conversation(&format!("conv_delegation_catalog_{}", def.id));
                 parent.external_cwd = Some(cwd.clone());
                 parent.agent_runtime.external_agent_id = Some(def.id.into());
@@ -2368,7 +2370,9 @@ fn kivio_server_orchestration_discovers_and_launches_each_local_cli() {
                         );
                     }
                 }
-            }
+            });
+        }
+        run_peer(async {
             let owner = "conv_delegation_catalog_claude";
             let lease = issue_chat_credential(app, owner, ChatMcpClient::Standard)
                 .await
