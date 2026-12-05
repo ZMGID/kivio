@@ -1942,7 +1942,7 @@ export const InputBar = memo(function InputBar({
               onSelect={onSetWebSearchProviders}
               placement={layout === 'inline' ? 'down' : 'up'}
               // 覆盖是按会话存的：欢迎页（无会话）没有落点，别让点击静默丢掉。
-              disabled={disabled || !conversationId}
+              disabled={disabled}
             />
 
             <IconButton

@@ -1,3 +1,4 @@
+import { updateSettingsCached } from '../../api/settingsCache'
 import { useCallback, useRef, type MutableRefObject } from 'react'
 import { persistLastChatModelToSettings, saveLastThinkingLevel, saveLastWebSearchMode } from '../composerPreferences'
 import { saveLastModel, type ChatModelBinding } from '../../data/chatModelPreference'
@@ -127,8 +128,25 @@ export function useConversationMetaMutations({
   // 搜索源覆盖（本对话）：不走草稿——欢迎页还没有会话，选择没有落点，只在有会话时写库。
   // 传空对象＝清除覆盖，回退设置默认。
   const setWebSearchProviders = useCallback(async (next: WebSearchProviderOverride) => {
+    // 欢迎页 / 还没落库的新对话没有会话可以挂覆盖：直接改全局默认。
+    // （否则选择器只能禁用，表现就是「锁死了、换不了」。）
+    if (!currentConversationRef.current) {
+      await updateSettingsCached(current => ({
+        ...current,
+        lens: {
+          ...current.lens,
+          webSearch: {
+            ...current.lens.webSearch,
+            ...(next.provider ? { provider: next.provider } : {}),
+            // undefined = 跟随搜索源 → 全局默认要显式清掉独立的 fetch 源
+            fetchProvider: next.fetchProvider ?? null,
+          } as typeof current.lens.webSearch,
+        },
+      })).catch(() => {})
+      return
+    }
     await updateMeta({ webSearchProviders: next }, 'change search provider', '搜索供应商切换失败')
-  }, [updateMeta])
+  }, [currentConversationRef, updateMeta])
 
   // 多模型一问多答：上限 4 由 UI 侧约束。
   const changeReplyModels = useCallback(async (models: ModelRef[]) => {
