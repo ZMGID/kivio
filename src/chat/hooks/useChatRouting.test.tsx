@@ -227,7 +227,7 @@ describe('useChatRouting hashchange', () => {
     expect(onLoadConversation).toHaveBeenCalledWith('conv-10')
   })
 
-  it.each(['#chat/automations', '#translate'])('取消离开 %s 保留任务路由且不通知 App 模式监听', async (target) => {
+  it.each(['#chat/automations', '#chat/schedules/workspaces', '#translate'])('取消离开 %s 保留任务路由且不通知 App 模式监听', async (target) => {
     const appRouteListener = vi.fn()
     window.addEventListener('hashchange', appRouteListener)
     const requestTasksLeave = vi.fn().mockResolvedValue(false)

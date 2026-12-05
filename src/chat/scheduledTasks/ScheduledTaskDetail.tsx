@@ -52,6 +52,8 @@ import {
 export interface TaskDestinationSummary {
   title: string
   cli: string
+  model?: string
+  botId?: string | null
   projectId?: string | null
   projectName?: string
   agentKey?: string

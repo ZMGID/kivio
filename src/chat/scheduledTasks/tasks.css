@@ -30,6 +30,10 @@ html.macos .kv-tasks-header {
   margin-right: auto;
 }
 
+.kv-tasks[data-task-tab="workspaces"] .kv-tasks-header-inner {
+  max-width: none;
+}
+
 .kv-tasks-heading {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -392,23 +396,118 @@ html.macos .kv-tasks-header {
   line-height: 1.45;
 }
 
-.kv-schedule-details {
+.kv-schedule-prompt-compact {
+  margin: 5px 0 0;
+  -webkit-line-clamp: 1;
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.kv-schedule-facts {
+  display: flex;
   flex-wrap: wrap;
-  gap: 2px 8px;
-  white-space: normal;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
 }
 
-.kv-schedule-details a {
-  color: inherit;
-  text-decoration: underline;
-  text-underline-offset: 2px;
+.kv-schedule-fact-rule {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
 }
 
-.kv-schedule-details > * {
-  max-width: 100%;
+.kv-task-card.is-paused .kv-schedule-fact-rule {
+  color: var(--text-muted);
+}
+
+.kv-schedule-fact-next {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.kv-schedule-fact-next.is-active {
+  background: color-mix(in srgb, var(--accent) 10%, var(--theme-surface));
+  color: var(--accent);
+}
+
+.kv-schedule-fact-next.is-completed {
+  background: color-mix(in srgb, var(--success) 12%, var(--theme-surface));
+  color: var(--success);
+}
+
+.kv-schedule-fact-next.is-muted {
+  background: var(--theme-surface-muted);
+  color: var(--text-muted);
+}
+
+.kv-schedule-fact-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 220px;
+  padding: 1px 8px;
+  border: 1px solid var(--theme-surface-border);
+  border-radius: 999px;
+  background: var(--theme-surface-soft);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-decoration: none;
+  transition:
+    border-color var(--kv-dur-fast) var(--kv-ease-out),
+    background-color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-schedule-fact-target.has-avatar {
+  padding-left: 3px;
+}
+
+.kv-schedule-fact-target:hover {
+  border-color: var(--theme-surface-border-strong);
+  background: var(--theme-surface-muted);
+}
+
+.kv-schedule-fact-target:focus-visible {
+  outline: 2px solid var(--kv-focus-ring);
+  outline-offset: 2px;
+}
+
+.kv-schedule-fact-agent {
+  display: inline-flex;
+  align-items: center;
+  max-width: 240px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--theme-surface-muted);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kv-schedule-fact-muted {
+  max-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text-faint);
 }
 
 .kv-task-card-reveal {

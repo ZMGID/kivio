@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, type Dispatch, type MutableRefObject, t
 import {
   conversationHash,
   getRouteConversationId,
+  getScheduleRoute,
   hashPath,
   isChatAssistantCenterPath,
   isChatAutomationsPath,
@@ -196,7 +197,7 @@ export function useChatRouting({
         tasksLeaveGuardRef?.current
         && requestTasksLeave
         && isChatSchedulesPath(pathFromHash(previousHash))
-        && !isChatSchedulesPath(pathFromHash(nextHash))
+        && (!isChatSchedulesPath(pathFromHash(nextHash)) || getScheduleRoute(pathFromHash(nextHash)).view === 'workspaces')
       ) {
         // Capture runs before App's mode listener. Keep the editor mounted while
         // confirmation is pending, including browser back and external hashes.

@@ -325,6 +325,7 @@ function toListItem(conversation: Conversation): ConversationListItem {
     created_at: conversation.created_at,
     updated_at: conversation.updated_at,
     pinned: conversation.pinned,
+    archived: conversation.archived,
     folder: conversation.folder,
     project_id: conversation.project_id ?? conversation.projectId ?? null,
     projectId: conversation.project_id ?? conversation.projectId ?? null,

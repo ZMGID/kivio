@@ -53,14 +53,16 @@ export function getRouteAutomationId(): string | null {
   return decodeChatRouteId('chat/automations/', path)
 }
 
-/** `#chat/schedules` 子路径解析：列表页 / 全局运行看板 / 某条任务详情。 */
+/** `#chat/schedules` 下的任务列表、运行看板、工作区板和任务详情。 */
 export type ScheduleRoute =
   | { view: 'list' }
   | { view: 'runs' }
+  | { view: 'workspaces' }
   | { view: 'detail'; taskId: string }
 
 export function getScheduleRoute(path = hashPath()): ScheduleRoute {
   if (path === 'chat/schedules/runs') return { view: 'runs' }
+  if (path === 'chat/schedules/workspaces') return { view: 'workspaces' }
   const id = decodeChatRouteId('chat/schedules/', path)
   if (id) return { view: 'detail', taskId: id }
   return { view: 'list' }
@@ -137,4 +139,8 @@ export function scheduleHash(taskId: string): string {
 
 export function scheduleRunsHash(): string {
   return '#chat/schedules/runs'
+}
+
+export function workspaceBoardHash(): string {
+  return '#chat/schedules/workspaces'
 }

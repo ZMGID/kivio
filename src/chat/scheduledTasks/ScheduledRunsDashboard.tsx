@@ -21,11 +21,9 @@ type DashboardStatusFilter = 'all' | 'succeeded' | 'failed' | 'active' | 'skippe
 export function ScheduledRunsDashboard({
   revision,
   onOpenRun,
-  viewToggle,
 }: {
   revision: number
   onOpenRun: (taskId: string, runId: string) => void
-  viewToggle: React.ReactNode
 }) {
   const t = useT()
   const lang = useLang()
@@ -86,17 +84,16 @@ export function ScheduledRunsDashboard({
     <div className="kv-tasks-scroll custom-scrollbar">
       <div className="kv-tasks-body-inner">
         <div className="kv-tasks-toolbar">
-          <div className="kv-tasks-toolbar-left">{viewToggle}</div>
+          <div className="kv-tasks-search-wrap">
+            <SearchInput
+              value={query}
+              onChange={setQuery}
+              placeholder={t.chatSchedulesRunsSearchPlaceholder}
+              clearLabel={t.chatSchedulesClearSearch}
+              aria-label={t.chatSchedulesRunsSearchPlaceholder}
+            />
+          </div>
           <div className="kv-tasks-toolbar-right">
-            <div className="kv-tasks-search-wrap">
-              <SearchInput
-                value={query}
-                onChange={setQuery}
-                placeholder={t.chatSchedulesRunsSearchPlaceholder}
-                clearLabel={t.chatSchedulesClearSearch}
-                aria-label={t.chatSchedulesRunsSearchPlaceholder}
-              />
-            </div>
             <Button size="sm" variant="ghost" disabled={loading} onClick={() => { void reload() }}>
               <RefreshCw size={13} strokeWidth={1.75} />
               {t.chatSchedulesRefresh}

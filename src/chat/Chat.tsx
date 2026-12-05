@@ -33,6 +33,7 @@ import { useComposerDraft } from './hooks/useComposerDraft'
 import { useTauriEvent } from './hooks/useTauriEvent'
 import {
   getRouteConversationId,
+  getScheduleRoute,
   hashPath,
   isChatAssistantCenterPath,
   isChatKnowledgeCenterPath,
@@ -419,6 +420,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   const [assistantStreamStatsByMessageId, setAssistantStreamStatsByMessageId] =
     useState<Record<string, AssistantStreamStats>>({})
   const [sidebarRefreshKey, setSidebarRefreshKey] = useState(0)
+  const [workspaceRefreshKey, setWorkspaceRefreshKey] = useState(0)
   const [optimisticSidebarConversations, setOptimisticSidebarConversations] =
     useState<ConversationListItem[]>([])
   const [generatingConversationIds, setGeneratingConversationIds] = useState<ReadonlySet<string>>(
@@ -2581,6 +2583,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   // 归档/删除（不该再并回）——两种情况都该剪。仍在 generating 的保留（长跑 run 期间
   // 任何无关刷新不得把乐观标题打回「新对话」）。
   const handleSidebarConversationsLoaded = useCallback(() => {
+    if (getScheduleRoute().view === 'workspaces') setWorkspaceRefreshKey(value => value + 1)
     setOptimisticSidebarConversations((prev) =>
       pruneSettledOptimisticItems(prev, generatingConversationIdsRef.current))
   }, [])
@@ -3265,6 +3268,10 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
               <TasksCenter
                 tab={chatView}
                 onOpenConversation={handleSidebarSelectConversation}
+                onNewProjectChat={handleSidebarSelectProject}
+                workspaceRefreshKey={workspaceRefreshKey}
+                activeConversationIds={generatingConversationIds}
+                waitingConversations={interactionSnapshot.waitingConversations}
                 registerLeaveGuard={registerTasksLeaveGuard}
                 onCreateByChat={handleCreateTaskByChat}
                 titlebarHost={usesNativeTitlebar ? null : automationToolbarHost}
