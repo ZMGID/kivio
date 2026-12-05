@@ -65,8 +65,6 @@ type WorkspaceActionsMenuProps = {
   readOnly?: boolean
   onOpenGitPanel?: () => void
   onOpenTasks?: () => void
-  /** 卡片开合变化：Chat 用它把右侧 dock 收起来，避免「卡片 + 竖栏」同时出现。 */
-  onExpandedChange?: (open: boolean) => void
   onOpenConversation?: (id: string) => void
   historyBranches?: HistoryBranchActions | null
   environment?: WorkspaceEnvironment | null
@@ -201,7 +199,6 @@ function WorkspaceActionsPanel({
   readOnly = false,
   onOpenGitPanel,
   onOpenTasks,
-  onExpandedChange,
   onOpenConversation,
   historyBranches,
   environment,
@@ -212,7 +209,6 @@ function WorkspaceActionsPanel({
   const autoOpen = useSyncExternalStore(subscribeWorkspacePanelOpen, getWorkspacePanelOpen)
   const [previousConversationId, setPreviousConversationId] = useState(conversationId)
   const [popoverOpen, setPopoverOpen] = useState(false)
-  // 卡片内的子代理详情：在卡片里弹浮层，不再打开右侧 dock（用户只要求「面板不要单开侧栏」）。
   const [itemsMenu, setItemsMenu] = useState<{ x: number; y: number } | null>(null)
   const [publishing, setPublishing] = useState(false)
   const conversationChanged = previousConversationId !== conversationId
@@ -544,11 +540,8 @@ function WorkspaceActionsPanel({
         variant="ghost"
         disabled={readOnly}
         onClick={() => {
-          const next = !open
-          rememberWorkspacePanelOpen(next)
-          if (!inline) setPopoverOpen(next)
-          // 展开卡片时让右侧 dock 让位：用户要的是浮层压在对话上，不是再加一条竖栏。
-          if (next) onExpandedChange?.(true)
+          rememberWorkspacePanelOpen(!open)
+          if (!inline) setPopoverOpen(!open)
         }}
         aria-expanded={open}
         aria-haspopup="dialog"

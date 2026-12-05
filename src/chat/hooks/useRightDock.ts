@@ -114,10 +114,8 @@ export function useRightDock({
 
   /** 输入栏 Git 胶囊「在 Git 面板中打开」。 */
   const openGit = useCallback(() => showTab('git'), [showTab])
-  /** 标题栏后台任务状态灯（用户主动点击时才开 dock）。 */
+  /** 标题栏后台任务状态灯。 */
   const openTasks = useCallback(() => showTab('tasks'), [showTab])
-  // 子代理点击：恢复原来的行为——打开 dock 的「任务」页签展示 transcript。
-  // （工作区卡片里的子代理行改成在卡片内弹 SubagentDialog，不再借道侧栏。）
   const subagent = useDockSubagent(conversationId, openTasks)
 
   const setWidth = useCallback((nextWidth: number) => {
