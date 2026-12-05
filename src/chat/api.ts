@@ -1783,6 +1783,7 @@ export const chatApi = {
     activeSkillId?: string | null,
     planMessageId?: string,
     userMessageId?: string,
+    botDirectReplyTo?: string,
   ): Promise<Conversation> {
     if (!isTauriRuntime()) {
       return mockChatApi.sendMessage(conversationId, content, attachments, activeSkillId, planMessageId, userMessageId)
@@ -1802,6 +1803,7 @@ export const chatApi = {
         activeSkillId,
         planMessageId,
         userMessageId,
+        ...(botDirectReplyTo && { botDirectReplyTo }),
       }
     )
     if (result.warning) notifyError(result.warning)

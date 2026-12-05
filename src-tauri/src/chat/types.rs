@@ -491,6 +491,20 @@ pub struct ChatMessage {
     /// Task that woke this turn. The original content remains the provider's input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_task_id: Option<String>,
+    /// Link to the original Bot message. Keep the full prompt for provider history.
+    #[serde(
+        default,
+        rename = "botDirectMessage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bot_direct_message: Option<Value>,
+    /// Private message deliberately selected by the human author of this chat turn.
+    #[serde(
+        default,
+        rename = "botDirectReplyTo",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bot_direct_reply_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub irc_message: Option<crate::chat::sub_agent::view::SubagentIrcMessage>,
     #[serde(default)]

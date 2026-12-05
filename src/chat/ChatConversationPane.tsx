@@ -1,5 +1,6 @@
 import { lazy, memo, Profiler, Suspense, useRef, useState, type ProfilerOnRenderCallback, type ReactNode } from 'react'
 import { TriangleAlert, X } from 'lucide-react'
+import { BotDirectHistorySurface, BotDirectHistoryTitlebar } from './bots/BotDirectHistory'
 import { ChatImageViewer } from './ChatImageViewer'
 import { ConversationLoadingState } from './ConversationLoadingState'
 import { DelegationOrigin } from './DelegationConversationStatus'
@@ -189,7 +190,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
               onNewConversation={onNewConversation}
             />
           )}
-          {titlebarControls}
+          <BotDirectHistoryTitlebar>{titlebarControls}</BotDirectHistoryTitlebar>
         </header>
       )}
 
@@ -203,7 +204,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
         </div>
       )}
 
-      <div className="relative flex min-h-0 flex-1 flex-col">
+      <BotDirectHistorySurface>
         <DelegationOrigin conversationId={awaitingConversation ? null : currentConversationId} lang={lang}
           onOpenConversation={messageListProps.onOpenConversation} />
         {showEmptyHero ? (
@@ -280,7 +281,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
           </>
         )}
         {awaitingConversation && <ConversationLoadingState />}
-      </div>
+      </BotDirectHistorySurface>
 
       {imageViewerItem && (
         <div className="absolute inset-0 z-40 flex flex-col">

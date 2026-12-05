@@ -88,6 +88,7 @@ pub(crate) async fn chat_send_message(
     active_skill_id: Option<String>,
     plan_message_id: Option<String>,
     user_message_id: Option<String>,
+    bot_direct_reply_to: Option<String>,
 ) -> Result<serde_json::Value, String> {
     // Busy 拒绝：该会话仍有任意一条 run 在跑（含多模型并发组）时不允许再发新消息。
     #[cfg(all(debug_assertions, target_os = "windows"))]
@@ -113,6 +114,7 @@ pub(crate) async fn chat_send_message(
         plan_message_id,
         user_message_id,
         None,
+        bot_direct_reply_to,
         send_reservation.interruption_epoch(),
         None,
         None,
@@ -319,6 +321,7 @@ async fn send_backend_user_message(
         None,
         Some(user_message_id.to_string()),
         delegation_task_id,
+        None,
         reservation.interruption_epoch(),
         Some(on_user_message_saved),
         check_target,
@@ -934,6 +937,7 @@ async fn send_reserved(
     plan_message_id: Option<String>,
     user_message_id: Option<String>,
     delegation_task_id: Option<String>,
+    bot_direct_reply_to: Option<String>,
     interruption_epoch: u64,
     on_user_message_saved: Option<&(dyn Fn() + Send + Sync)>,
     check_target: Option<SendTargetCheck<'_>>,
@@ -945,6 +949,17 @@ async fn send_reserved(
             if id
                 .strip_prefix("msg_")
                 .is_some_and(|value| Uuid::parse_str(value).is_ok()) =>
+        {
+            id
+        }
+        Some(id)
+            if check_target.is_some()
+                && [crate::bots::direct::PREFIX, "msg_peer_"]
+                    .iter()
+                    .any(|prefix| {
+                        id.strip_prefix(prefix)
+                            .is_some_and(|uuid| Uuid::parse_str(uuid).is_ok())
+                    }) =>
         {
             id
         }
@@ -963,6 +978,19 @@ async fn send_reserved(
         return Err("User message already exists".into());
     }
 
+    if let Some(id) = bot_direct_reply_to.as_deref() {
+        if content.trim().is_empty() {
+            return Err("请填写对该往来的指示".into());
+        }
+        let bot = conversation
+            .bot_id
+            .as_deref()
+            .ok_or("只有参与私聊的 Bot 话题可以引用消息")?;
+        crate::bots::direct::validate_binding(&conversation, bot)?;
+        crate::bots::service(&app)
+            .store
+            .direct_check_quote(id, bot, &conversation_id)?;
+    }
     let recovery = (on_user_message_saved.is_none()
         && !state.sub_agents.user_interrupted(&conversation_id))
     .then(|| main_recovery(&conversation))
@@ -990,7 +1018,8 @@ async fn send_reserved(
         && attachments.is_empty()
         && text_attachments.is_empty()
         && active_skill_id.is_none()
-        && plan_message_id.is_none();
+        && plan_message_id.is_none()
+        && bot_direct_reply_to.is_none();
     if let Some(scope) = recovery.as_ref().filter(|scope| {
         continue_requested
             && scope.user.attachments.is_empty()
@@ -1176,6 +1205,18 @@ async fn send_reserved(
         turn_model: None,
         turn_diff: None,
         delegation_task_id,
+        bot_direct_reply_to: bot_direct_reply_to.clone(),
+        bot_direct_message: if check_target.is_some()
+            && user_message_id.starts_with(crate::bots::direct::PREFIX)
+        {
+            Some(crate::bots::direct::incoming(
+                &app,
+                &conversation,
+                &user_message_id,
+            )?)
+        } else {
+            None
+        },
         irc_message: None,
         id: user_message_id,
         role: "user".to_string(),
@@ -1218,6 +1259,12 @@ async fn send_reserved(
             None
         }
     };
+    let direct_admission =
+        if user_message.bot_direct_message.is_some() || bot_direct_reply_to.is_some() {
+            Some(crate::bots::direct::admission_lock(&app).await)
+        } else {
+            None
+        };
     let saved = crate::chat::repository::repository(&app)
         .mutate(&app, &conversation_id, {
             let app = app.clone();
@@ -1237,6 +1284,14 @@ async fn send_reserved(
                 }
                 if let Some(check) = check_target {
                     check(latest)?;
+                }
+                if user_message.bot_direct_message.is_some() {
+                    crate::bots::direct::incoming(&app,latest,&user_message.id)?;
+                }
+                if let Some(quoted)=user_message.bot_direct_reply_to.as_deref() {
+                    let bot=latest.bot_id.as_deref().ok_or("当前话题不属于 Bot")?;
+                    crate::bots::direct::validate_binding(latest,bot)?;
+                    crate::bots::service(&app).store.direct_check_quote(quoted,bot,&latest.id)?;
                 }
                 if latest
                     .messages
@@ -1304,6 +1359,18 @@ async fn send_reserved(
         }
         Err(error) => return Err(crate::chat::repository::repository_error(error)),
     };
+    if let (Some(id), Some(bot)) = (
+        bot_direct_reply_to.as_deref(),
+        conversation.bot_id.as_deref(),
+    ) {
+        crate::bots::service(&app)
+            .store
+            .direct_reset(id, bot, &conversation_id)?;
+    }
+    if user_message.bot_direct_message.is_some() {
+        crate::bots::direct::input_saved(&app, &user_message.id);
+    }
+    drop(direct_admission);
     if let (Some(queue), Some(transfer)) = (queue, context_transfer) {
         if let Err(error) = queue.consume_transfer(&transfer.id, &user_message.id) {
             eprintln!(

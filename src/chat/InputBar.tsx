@@ -11,7 +11,7 @@ import { ComposerAddMenu } from './ComposerAddMenu'
 import { useComposerContextMenu, type ComposerPasteTarget } from './useComposerContextMenu'
 import { SourcesButton } from './SourcesButton'
 import { onComposerInsert, onComposerTextInsert } from './composerInsert'
-import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type ComposerAttachment } from './composerDraft'
+import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type BotDirectReplyQuote, type ComposerAttachment } from './composerDraft'
 import { ComposerEditor, type AttachmentInsertion, type ComposerEditorHandle } from './ComposerEditor'
 import { canOptimizeComposerText } from './promptOptimize'
 import { AssistantPicker } from './AssistantPicker'
@@ -260,7 +260,7 @@ export interface InputBarProps {
   onSend: (
     content: string,
     attachments: PendingAttachment[],
-    options?: { onAccepted?: () => void },
+    options?: { onAccepted?: () => void; botDirectReplyTo?: string },
   ) => boolean | void | Promise<boolean | void>
   disabled?: boolean
   /** Keep local drafting available while the selected conversation catches up. */
@@ -271,7 +271,7 @@ export interface InputBarProps {
    * 传了它还会放开附件相关的门（选择 / 粘贴 / 拖入）——那些是纯本地状态，运行中做没有风险；
    * 斜杠命令 / 模式 / 知识库仍按 `disabled` 锁住（它们要打后端）。
    */
-  onSendWhileRunning?: (content: string, attachments: PendingAttachment[]) => void
+  onSendWhileRunning?: (content: string, attachments: PendingAttachment[], botDirectReply?: BotDirectReplyQuote) => void
   onCancel?: () => void
   onStopBackgroundWait?: () => void
   cancelVisible?: boolean
@@ -435,6 +435,7 @@ export const InputBar = memo(function InputBar({
     historyCaretRef.current = null
   }, [input])
   const [quotes, setQuotes] = useState<string[]>(() => getComposerDraft(draftKeyValue)?.quotes ?? [])
+  const [botDirectReply, setBotDirectReply] = useState(() => getComposerDraft(draftKeyValue)?.botDirectReply)
   const [attachments, setAttachments] = useState<ComposerAttachment[]>(() => getComposerDraft(draftKeyValue)?.attachments ?? [])
   const [imageThumbnails, setImageThumbnails] = useState<ReadonlyMap<string, string>>(() => new Map())
   const onImageThumbnail = useCallback((id: string, src: string | null) => {
@@ -481,6 +482,12 @@ export const InputBar = memo(function InputBar({
       if (scope.key !== key) return
       setInput(draft.input)
       setQuotes(draft.quotes)
+      setBotDirectReply(prev => {
+        if (draft.botDirectReply && draft.botDirectReply.messageId !== prev?.messageId && !document.querySelector('dialog[open]')) {
+          requestAnimationFrame(() => editorRef.current?.focus({ preventScroll: true }))
+        }
+        return draft.botDirectReply
+      })
       setAttachments(draft.attachments)
       setAttachmentError(draft.attachmentError ?? '')
     })
@@ -506,6 +513,7 @@ export const InputBar = memo(function InputBar({
     const d = getComposerDraft(draftKeyValue)
     setInput(d?.input ?? '')
     setQuotes(d?.quotes ?? [])
+    setBotDirectReply(d?.botDirectReply)
     setAttachments(d?.attachments ?? [])
     setAttachmentError(d?.attachmentError ?? '')
     setOptimizeSnapshot(null)
@@ -516,8 +524,8 @@ export const InputBar = memo(function InputBar({
     optimizeRequestRef.current += 1
   }, [draftKeyValue])
   useEffect(() => {
-    setComposerDraft(draftScopeRef.current.key, { input, quotes, attachments, attachmentError })
-  }, [input, quotes, attachments, attachmentError])
+    setComposerDraft(draftScopeRef.current.key, { input, quotes, attachments, attachmentError, botDirectReply })
+  }, [input, quotes, attachments, attachmentError, botDirectReply])
   useEffect(() => {
     if (optimizeMotion !== 'out') return
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -957,6 +965,7 @@ export const InputBar = memo(function InputBar({
     historyReadRef.current = null
     setInput('')
     setQuotes([])
+    setBotDirectReply(undefined)
     setAttachments([])
     setAttachmentError('')
     setOptimizeSnapshot(null)
@@ -1070,7 +1079,8 @@ export const InputBar = memo(function InputBar({
       return file
     })
     if (disabled && onSendWhileRunning) {
-      onSendWhileRunning(content, files)
+      if (botDirectReply) onSendWhileRunning(content, files, botDirectReply)
+      else onSendWhileRunning(content, files)
       clearSentDraft(draftScopeRef.current.key)
     } else {
       const sendingScope = beginComposerDraftOperation(draftScopeRef.current.key)
@@ -1079,6 +1089,7 @@ export const InputBar = memo(function InputBar({
         input,
         quotes: [...quotes],
         attachments: [...attachments],
+        botDirectReply,
       }
       let acceptedNotified = false
       let clearedDraftKey: string | null = null
@@ -1095,14 +1106,18 @@ export const InputBar = memo(function InputBar({
         if (!acceptedNotified || !clearedDraftKey) return
         const editor = editorRef.current
         const typedAfterAccept = Boolean(editor?.value.trim() || editor?.attachments?.length)
-        if (draftScopeRef.current.key !== clearedDraftKey || typedAfterAccept) return
+        if (draftScopeRef.current.key !== clearedDraftKey || typedAfterAccept || getComposerDraft(clearedDraftKey)?.botDirectReply) return
         setComposerDraft(clearedDraftKey, sentSnapshot)
         setInput(sentSnapshot.input)
         setQuotes(sentSnapshot.quotes)
+        setBotDirectReply(sentSnapshot.botDirectReply)
         setAttachments(sentSnapshot.attachments)
       }
       try {
-        const accepted = await onSend(content, files, { onAccepted: notifyAccepted })
+        const accepted = await onSend(content, files, {
+          onAccepted: notifyAccepted,
+          ...(botDirectReply && { botDirectReplyTo: botDirectReply.messageId }),
+        })
         if (accepted === false) {
           restoreRejectedDraft()
           return
@@ -1837,8 +1852,15 @@ export const InputBar = memo(function InputBar({
           {commandError && (
             <ErrorNotice message={commandError} />
           )}
-          {quotes.length > 0 && (
+          {(botDirectReply || quotes.length > 0) && (
             <div className="chat-motion-fade-up mb-2 flex flex-col gap-1.5">
+              {botDirectReply && <div className="kv-quote-chip">
+                <TextQuote size={14} className="kv-quote-chip-icon" aria-hidden="true" />
+                <span className="kv-quote-chip-text" title={botDirectReply.label}>{botDirectReply.label}</span>
+                <IconButton size="xs" variant="ghost" label={t.chatRemoveQuote} onClick={() => setBotDirectReply(undefined)}>
+                  <X size={13} aria-hidden="true" />
+                </IconButton>
+              </div>}
               {quotes.map((q, i) => (
                 <div key={i} className="kv-quote-chip">
                   <TextQuote size={14} className="kv-quote-chip-icon" />

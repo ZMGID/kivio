@@ -1,4 +1,5 @@
 import type { ExternalModelChange } from '../externalModelEffort'
+import { BotDirectHistoryTitlebar } from '../bots/BotDirectHistory'
 import { ChatTitlebar } from '../ChatTitlebar'
 import { PermissionPicker } from '../PermissionPicker'
 import { ExternalCliAccount } from '../ExternalCliAccount'
@@ -133,7 +134,7 @@ export function PopoutTitlebar(props: PopoutTitlebarProps) {
         onToggleSidebar={() => {}}
         onNewConversation={() => {}}
       >
-        <TitlebarPills {...props} />
+        <BotDirectHistoryTitlebar><TitlebarPills {...props} /></BotDirectHistoryTitlebar>
       </ChatTitlebar>
     )
   }
@@ -143,7 +144,7 @@ export function PopoutTitlebar(props: PopoutTitlebarProps) {
       className={`chat-titlebar-row ${chatTitlebarRowClass} min-w-0 gap-2 ${chatTitlebarMacInsetClass} chat-titlebar-row--collapsed-mac pr-3`}
       data-tauri-drag-region
     >
-      <TitlebarPills {...props} />
+      <BotDirectHistoryTitlebar><TitlebarPills {...props} /></BotDirectHistoryTitlebar>
     </header>
   )
 }

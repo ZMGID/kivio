@@ -13,6 +13,7 @@ import { isPluginManagedServer, preservePluginManagedServers } from '../../setti
 import { i18n, type Lang } from '../../components/i18n'
 import { notifyError, publishNotice } from '../../components/appNoticeStore'
 import { hasEnabledNativeBuiltinTool, hasEnabledSkillRuntime } from '../../api/chatTools'
+import { botDirectMessageRef, isBotSyntheticUserMessage } from '../../api/botContracts'
 import { chatApi, type AgentRuntimeConfig } from '../api'
 import { keepNewerContextMeasurement, mergeContextMeasurement, type ContextMeasurementIncoming } from '../contextPanel'
 import { ContextIndicator } from '../ContextIndicator'
@@ -93,7 +94,7 @@ type UsePopoutComposerArgs = {
   onSend: (
     content: string,
     attachments: PendingAttachment[],
-    options?: { onAccepted?: () => void; attachmentSkillId?: string | null },
+    options?: Parameters<InputBarProps['onSend']>[2] & { attachmentSkillId?: string | null },
   ) => ReturnType<InputBarProps['onSend']>
   onCancel: () => void
   cancelVisible: boolean
@@ -159,6 +160,7 @@ export function usePopoutComposer({
 
   const projectId = conversation?.project_id ?? conversation?.projectId ?? null
   const setId = conversation?.set_id ?? conversation?.setId ?? null
+  const botId = conversation?.bot_id ?? conversation?.botId ?? null
   const storedActiveSkillId = conversation?.active_skill_id ?? conversation?.activeSkillId ?? null
 
   const applyMeasurement = useCallback((id: string, ...updates: ContextMeasurementIncoming[]) => {
@@ -654,7 +656,11 @@ export function usePopoutComposer({
     [conversation?.knowledge_base_ids, conversation?.knowledgeBaseIds],
   )
   const inputHistory = useMemo(
-    () => conversation?.messages.filter((message) => message.role === 'user').map((message) => message.content),
+    () => conversation?.messages
+      .filter((message) => message.role === 'user'
+        && !isBotSyntheticUserMessage(message.content)
+        && !botDirectMessageRef(message.botDirectMessage ?? message.bot_direct_message))
+      .map((message) => message.content),
     [conversation?.messages],
   )
   const replyModels = useMemo(
@@ -686,20 +692,25 @@ export function usePopoutComposer({
     projectId: projectId ?? undefined,
     selectedSet: boundSet,
     onSelectSet: handleSelectSet,
-    currentAssistant,
-    onOpenAssistantCenter: openMainSettings,
-    onSelectAssistant: handleSelectAssistant,
+    currentAssistant: botId ? null : currentAssistant,
+    onOpenAssistantCenter: botId ? undefined : openMainSettings,
+    onSelectAssistant: botId ? undefined : handleSelectAssistant,
     autoFocus: true,
     usesExternalRuntime,
     externalAgentName: runtime.externalAgentId ?? null,
     conversationId,
+    botId,
     knowledgeBaseIds,
     inputHistory,
     onLoadInputHistory: isPartialConversation(conversation) ? async () => {
       const targetId = conversationIdRef.current
       const complete = await chatApi.getConversation(targetId)
       return conversationIdRef.current === targetId
-        ? complete.messages.filter(message => message.role === 'user').map(message => message.content)
+        ? complete.messages
+          .filter(message => message.role === 'user'
+            && !isBotSyntheticUserMessage(message.content)
+            && !botDirectMessageRef(message.botDirectMessage ?? message.bot_direct_message))
+          .map(message => message.content)
         : null
     } : undefined,
     onChangeKnowledgeBaseIds: handleChangeKnowledgeBaseIds,

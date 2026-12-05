@@ -15,7 +15,15 @@ import { Button, IconButton } from '../components/Button'
 import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
 import { api } from '../api/tauri'
-import { isBotKickoffMessage, parseBotSystemTurnMessage, type ParsedBotSystemTurn } from '../api/botContracts'
+import {
+  botDirectMessageRef,
+  isBotKickoffMessage,
+  parseBotAvatarValue,
+  parseBotDirectPromptHeader,
+  parseBotDirectPromptMessageId,
+  parseBotSystemTurnMessage,
+  type ParsedBotSystemTurn,
+} from '../api/botContracts'
 import { BotAvatar } from './bots/BotAvatar'
 import { resolveBotByRef, useBotsSnapshot } from './bots/botsStore'
 import { record } from '../api/subagents'
@@ -51,7 +59,8 @@ import { SubagentLifecycleEvent, ExternalSubagentEvents } from './SubagentTimeli
 import { asRemoteSubagentMember, asSubagentMember, delegationForMessage, DelegationProjectionContext, OpenDelegatedConversation } from './delegation'
 import { SharedSubagentGroup } from './SharedSubagentGroup'
 import { DelegationCompletion } from './DelegationConversationStatus'
-import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
+import { BotDirectReceiptOwners, directMessageReceipt, mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
+import { BotDirectReceipt } from './bots/BotDirectHistory'
 import { ModelIcon } from '../components/ModelIcon'
 import { ToolCallBlock, ToolCallCluster, ImageReadCluster } from './ToolCallBlock'
 import { ToolCallErrorBoundary } from './ToolCallErrorBoundary'
@@ -1441,7 +1450,7 @@ export function BotSystemTurnCard({
 }: {
   turn: Exclude<ParsedBotSystemTurn, { kind: 'kickoff' }>
   zh: boolean
-  onOpenSourceConversation?: ((conversationId: string) => void) | null
+  onOpenSourceConversation?: ((conversationId: string, focusMessageId?: string) => void) | null
 }) {
   const t = useT()
   const { bots } = useBotsSnapshot()
@@ -1498,8 +1507,10 @@ export function BotSystemTurnCard({
   const badgeLabel =
     turn.kind === 'peer_reply'
       ? zh
-        ? `${senderPrefix}的协同答复`
-        : `Reply · ${senderPrefix}`
+        ? turn.replyKind === 'needs_input' ? `${senderPrefix}的补充请求`
+          : turn.replyKind === 'failed' ? `${senderPrefix}的协作失败回执` : `${senderPrefix}的协同答复`
+        : turn.replyKind === 'needs_input' ? `Needs input · ${senderPrefix}`
+          : turn.replyKind === 'failed' ? `Failed · ${senderPrefix}` : `Reply · ${senderPrefix}`
       : turn.purpose === 'handoff'
         ? zh
           ? `${senderPrefix}的任务移交${turn.subject ? ` · ${turn.subject}` : ''}`
@@ -1507,31 +1518,39 @@ export function BotSystemTurnCard({
         : zh
           ? `${senderPrefix}的协同提问${turn.subject ? ` · ${turn.subject}` : ''}`
           : `Question · ${senderPrefix}`
-  const sourceConvId = turn.kind === 'peer_request' ? turn.sourceConversationId : undefined
+  const sourceConvId = turn.sourceConversationId
   const collapsible = turn.body.length > 240 || estimateSystemCardLines(turn.body) > 5
+  const isFailedReply = turn.kind === 'peer_reply' && turn.replyKind === 'failed'
 
   return (
-    <div className="kv-bot-card-in my-1.5 rounded-xl border border-sky-200/75 bg-sky-50/55 px-3.5 py-2.5 text-[12px] dark:border-sky-800/50 dark:bg-sky-950/25">
-      <div className="flex flex-wrap items-center gap-2 font-medium text-sky-900 dark:text-sky-200">
+    <div className={isFailedReply
+      ? 'kv-bot-card-in my-1.5 rounded-xl border border-[color-mix(in_srgb,var(--danger)_28%,var(--theme-surface-border))] bg-[color-mix(in_srgb,var(--danger-soft)_55%,var(--theme-surface))] px-3.5 py-2.5 text-[12px]'
+      : 'kv-bot-card-in my-1.5 rounded-xl border border-[color-mix(in_srgb,var(--accent)_18%,var(--theme-surface-border))] bg-[color-mix(in_srgb,var(--accent-soft)_38%,var(--theme-surface-soft))] px-3.5 py-2.5 text-[12px]'}>
+      <div className={`flex flex-wrap items-center gap-2 font-medium ${isFailedReply ? 'text-[var(--danger)]' : 'text-[var(--text)]'}`}>
         {senderBot ? (
-          <BotAvatar avatar={senderBot.avatar} color={senderBot.color} size={20} paused={senderBot.paused} />
+          <BotAvatar avatar={senderBot.avatar} color={senderBot.color} size={20} />
         ) : (
           <span
             data-testid="bot-system-fallback-icon"
-            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-700 dark:text-sky-300"
+            className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md ${
+              isFailedReply
+                ? 'bg-[color-mix(in_srgb,var(--danger)_14%,transparent)] text-[var(--danger)]'
+                : 'bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] text-[var(--accent)]'
+            }`}
             aria-hidden="true"
           >
             <GitBranch size={11.5} />
           </span>
         )}
-        <span className="min-w-0 flex-1">{badgeLabel}</span>
+        <span className="min-w-0 flex-1 basis-40 [overflow-wrap:anywhere]">{badgeLabel}</span>
         {sourceConvId && onOpenSourceConversation && (
           <Button
             size="sm"
             variant="ghost"
-            onClick={() => onOpenSourceConversation(sourceConvId)}
+            className="shrink-0"
+            onClick={() => onOpenSourceConversation(sourceConvId, turn.sourceMessageId)}
           >
-            <ArrowUpRight size={13} aria-hidden />
+            <ArrowUpRight size={13} className="shrink-0" aria-hidden />
             {zh ? '查看来源对话' : 'Open source chat'}
           </Button>
         )}
@@ -1540,7 +1559,7 @@ export function BotSystemTurnCard({
         <>
           <div
             id={bodyId}
-            className={`chat-bot-system-body mt-1.5 select-text whitespace-pre-wrap [overflow-wrap:anywhere] pl-7 text-[12px] leading-relaxed text-[var(--text)]${collapsible && !expanded ? ' is-collapsed' : ''}`}
+            className={`chat-bot-system-body mt-1.5 select-text whitespace-pre-wrap [overflow-wrap:anywhere] pl-0 sm:pl-7 text-[12px] leading-relaxed text-[var(--text)]${collapsible && !expanded ? ' is-collapsed' : ''}`}
           >
             {turn.body}
           </div>
@@ -1631,6 +1650,7 @@ function MessageBubbleComponent({
   const zh = useLang() === 'zh'
   const { children: delegations } = useContext(DelegationProjectionContext)
   const openDelegatedConversation = useContext(OpenDelegatedConversation)
+  const botDirectReceiptOwners = useContext(BotDirectReceiptOwners)
   const externalAgentId = useContext(ExternalSubagentRuntimeContext)
   const inheritedSendPrompt = useContext(MessagePromptSenderContext)
   const effectiveSendPrompt = readOnly ? undefined : (onSendPrompt ?? inheritedSendPrompt)
@@ -1662,9 +1682,23 @@ function MessageBubbleComponent({
   const prepared = useMemo(() => {
     const attachments = message.attachments ?? []
     const deliveredMessageIds = new Set(recordedCalls.filter(messageFromKivioTool).map(toolRecordId))
+    const directMessageIds = new Set<string>()
+    const hiddenBotReceipt = (tool: ToolCallRecord) => {
+      const receipt = directMessageReceipt(tool)
+      if (receipt) {
+        if (receipt.silent) return true
+        const id = receipt.reference.messageId
+        const owner = botDirectReceiptOwners.get(id)
+        if ((owner && (owner.messageId !== message.id || owner.toolId !== toolRecordId(tool))) || directMessageIds.has(id)) return true
+        directMessageIds.add(id)
+        return false
+      }
+      const action = mcpActionReceipt(tool)
+      return action?.resource === 'bot-call' && Boolean(action.silent)
+    }
     const hiddenCalls = new Set(recordedCalls.filter(tool => delegated.represented.has(tool)
       || (deliveredMessageIds.size > 0 && deliveredMessageIds.has(kivioMessageReceiptId(tool) ?? ''))
-      || isNativeWaitToolCall(tool) || isNativeIrcToolCall(tool) || isExternalChildToolCall(tool)))
+      || isNativeWaitToolCall(tool) || isNativeIrcToolCall(tool) || isExternalChildToolCall(tool) || hiddenBotReceipt(tool)))
     const hiddenCallIds = new Set([...hiddenCalls].map(toolRecordId).filter(Boolean))
     const visibleCalls = hiddenCalls.size ? recordedCalls.filter(tool => !hiddenCalls.has(tool)) : recordedCalls
     const lifecycleAgentsByCall = new Map<string, string[]>()
@@ -1795,7 +1829,7 @@ function MessageBubbleComponent({
       hasGeneratedImages,
       hasGeneratedFiles,
     }
-  }, [bodyText, cancelled, conversationArtifactsById, delegated, externalAgentId, isUser, message, messageStreaming, recordedCalls])
+  }, [bodyText, botDirectReceiptOwners, cancelled, conversationArtifactsById, delegated, externalAgentId, isUser, message, messageStreaming, recordedCalls])
   const {
     delegationAnchorId,
     delegationHostAnchorId,
@@ -1955,6 +1989,31 @@ function MessageBubbleComponent({
       )
     }
 
+    const rawDirect = message.botDirectMessage ?? message.bot_direct_message
+    const directMessage = botDirectMessageRef(rawDirect)
+    const directHeader = parseBotDirectPromptHeader(message.content)
+    const legacyDirectId = !directMessage && directHeader ? parseBotDirectPromptMessageId(message.content) : undefined
+    if (directMessage || legacyDirectId) {
+      const rawObj = record(rawDirect)
+      const msgRecord = message as unknown as Record<string, unknown>
+      const embeddedAvatar = parseBotAvatarValue(
+        rawObj.fromBotAvatar ?? rawObj.senderAvatar ?? rawObj.peerAvatar ?? rawObj.avatar
+        ?? msgRecord.fromBotAvatar ?? msgRecord.senderAvatar ?? msgRecord.avatar,
+      )
+      const embeddedColor = typeof rawObj.fromBotColor === 'string' ? rawObj.fromBotColor
+        : typeof rawObj.senderColor === 'string' ? rawObj.senderColor
+          : typeof rawObj.color === 'string' ? rawObj.color : undefined
+      return <BotDirectReceipt
+        reference={directMessage}
+        fallbackMessageId={legacyDirectId}
+        incoming
+        standalone
+        peerName={directHeader?.senderName ?? (typeof rawObj.fromBotName === 'string' ? rawObj.fromBotName : undefined)}
+        subject={directHeader?.subject || (typeof rawObj.subject === 'string' ? rawObj.subject : undefined)}
+        embeddedAvatar={embeddedAvatar}
+        embeddedColor={embeddedColor}
+      />
+    }
     if (parsedBotSystemTurn && parsedBotSystemTurn.kind !== 'kickoff') {
       return (
         <BotSystemTurnCard
@@ -1997,6 +2056,9 @@ function MessageBubbleComponent({
               variant="user"
             />
           )}
+          {message.botDirectReplyTo && <span className="text-xs text-[var(--text-muted)]">
+            {zh ? '引用了私聊消息' : 'Quoted a private message'}
+          </span>}
           {hasText && (
             <UserMessageText key={message.id} text={message.content} />
           )}

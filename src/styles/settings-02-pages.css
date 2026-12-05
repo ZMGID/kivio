@@ -1282,6 +1282,30 @@ input[type="search"]::-webkit-search-decoration {
 .kv-btn.full { width: 100%; }
 .kv-btn svg { width: 12px; height: 12px; flex-shrink: 0; }
 
+.kv-btn.chat-return {
+  min-height: 38px;
+  padding: 4px 9px 4px 14px;
+  gap: 8px;
+  border-radius: 999px;
+  background: var(--theme-surface);
+  border-color: var(--theme-surface-border);
+  box-shadow: var(--shadow-sm);
+  font-size: 13px;
+}
+.kv-btn.chat-return svg { width: 16px; height: 16px; color: var(--accent); }
+.kv-btn.chat-return kbd {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--theme-surface-muted);
+  color: var(--text-muted);
+  font: 500 11px/1.4 ui-monospace, monospace;
+}
+.kv-btn.chat-return:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--theme-surface-border));
+}
+.kv-btn.chat-return:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
 .kv-path-row {
   display: flex;
   gap: 6px;

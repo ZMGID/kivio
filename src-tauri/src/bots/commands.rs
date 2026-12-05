@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use super::items::{self, SaveBotItemArgs};
 use super::memory;
@@ -18,6 +18,129 @@ use super::{
 #[tauri::command]
 pub fn bots_get_snapshot(app: AppHandle) -> Result<BotsSnapshot, String> {
     service(&app).store.snapshot()
+}
+
+#[tauri::command]
+pub fn bots_get_peer_request(
+    app: AppHandle,
+    request_id: String,
+) -> Result<Option<super::peer::PeerRequestStatus>, String> {
+    super::peer::peer_request_status(&service(&app).store, &request_id)
+}
+
+use super::store::direct::{
+    DirectContact, DirectDelivery, DirectMessage, DirectPage, DirectPageQuery,
+};
+
+#[tauri::command]
+pub(crate) fn bot_dm_contacts(
+    app: AppHandle,
+    bot_id: String,
+) -> Result<Vec<DirectContact>, String> {
+    service(&app).store.direct_contacts(&bot_id)
+}
+
+#[tauri::command]
+pub(crate) fn bot_dm_page(
+    app: AppHandle,
+    bot_id: String,
+    peer_bot_id: String,
+    thread_id: Option<String>,
+    message_id: Option<String>,
+    before: Option<i64>,
+    after: Option<i64>,
+    limit: Option<u32>,
+) -> Result<DirectPage, String> {
+    service(&app).store.direct_page(&DirectPageQuery {
+        bot_id,
+        peer_bot_id,
+        thread_id,
+        message_id,
+        before,
+        after,
+        limit,
+    })
+}
+
+fn participant_message(app: &AppHandle, bot_id: &str, id: &str) -> Result<DirectMessage, String> {
+    service(app)
+        .store
+        .direct_message(id)?
+        .filter(|m| m.from_bot_id == bot_id || m.to_bot_id == bot_id)
+        .ok_or_else(|| "此 Bot 无法访问该私聊消息".into())
+}
+
+#[tauri::command]
+pub(crate) async fn bot_dm_retry(
+    app: AppHandle,
+    bot_id: String,
+    message_id: String,
+) -> Result<(), String> {
+    let bots = service(&app);
+    let _lock = bots.peer_send_lock.lock().await;
+    let m = participant_message(&app, &bot_id, &message_id)?;
+    if m.delivery == DirectDelivery::Failed {
+        app.state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+            .release_finished_direct_attempt(&message_id)?;
+        bots.store.direct_retry(&message_id, m.binding_version)?;
+        super::direct::changed(&app, &message_id);
+        bots.peer_mail_changed.notify_one();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn bot_dm_rebind(
+    app: AppHandle,
+    bot_id: String,
+    message_id: String,
+    conversation_id: String,
+    binding_version: i64,
+) -> Result<(), String> {
+    let bots = service(&app);
+    let _lock = bots.peer_send_lock.lock().await;
+    let m = participant_message(&app, &bot_id, &message_id)?;
+    if m.target_conversation_id == conversation_id && m.binding_version > binding_version {
+        return Ok(());
+    }
+    if m.delivery != DirectDelivery::NeedsTopic || m.binding_version != binding_version {
+        return Err("接收话题已变更，请刷新往来后重试".into());
+    }
+    let target = crate::chat::storage::load_conversation(&app, &conversation_id)?;
+    super::direct::validate_binding(&target, &m.to_bot_id)?;
+    // A rebind also retargets siblings in this direction. Settle inputs committed just
+    // before a crash and fence a queued send's final chat write while switching the binding.
+    if crate::chat::storage::conversation_file_path(&app, &m.target_conversation_id)?
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        let old = crate::chat::storage::load_conversation(&app, &m.target_conversation_id)?;
+        for received in old.messages.iter().filter(|entry| {
+            entry.role == "user"
+                && entry.bot_direct_message.as_ref().is_some_and(|r| {
+                    r["threadId"] == m.thread_id && r["recipientBotId"] == m.to_bot_id
+                })
+        }) {
+            if bots.store.direct_set_delivery(
+                &received.id,
+                binding_version,
+                DirectDelivery::Delivered,
+                None,
+                0,
+            )? {
+                super::direct::changed(&app, &received.id);
+            }
+        }
+    }
+    if !bots
+        .store
+        .direct_rebind(&message_id, binding_version, &conversation_id)?
+    {
+        return Err("接收话题已变更，请刷新往来后重试".into());
+    }
+    super::direct::changed(&app, &message_id);
+    bots.peer_mail_changed.notify_one();
+    Ok(())
 }
 
 #[tauri::command]

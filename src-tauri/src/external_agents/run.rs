@@ -5321,6 +5321,7 @@ fn apply_unified_event(
                     attach_external_html_render(record, conversation_id, &result_content, is_error);
                     if !is_error {
                         preserve_kivio_mcp_result(record, &result_content, structured_content);
+                        restore_bot_send_receipt(app, conversation_id, record);
                     }
                     // 问用户答完时留下的 `askUser` 载荷（问题 + 用户选的答案）在这里落进记录，
                     // 覆盖流解析层塞的原始入参 —— 否则消息流里那块刷新一次就只剩一行灰字。
@@ -5808,6 +5809,65 @@ fn render_attachment_id(result: &str) -> Option<&str> {
     })
 }
 
+/// Antigravity reports the original MCP arguments even when ACP omits the result.
+fn antigravity_mcp_arguments<'a>(
+    name: &str,
+    input: &'a serde_json::Value,
+    tool: &str,
+) -> Option<&'a serde_json::Value> {
+    if !matches!(
+        input["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    ) {
+        return None;
+    }
+    let name = name.strip_prefix("Run ").unwrap_or(name);
+    let server = crate::app_mcp::SERVER_NAME;
+    let args = input.get("rawInput")?;
+    if name == format!("mcp_{server}_{tool}") {
+        Some(args)
+    } else if name == format!("mcp_{server}_tool_call") && args["name"] == tool {
+        args.get("arguments")
+    } else {
+        None
+    }
+}
+
+fn restore_bot_send_receipt(app: &AppHandle, conversation_id: &str, record: &mut ToolCallRecord) {
+    let Some(input) = record.structured_content.as_mut() else {
+        return;
+    };
+    if input.pointer("/kivioMcpResult/botDirectMessage").is_some() {
+        return;
+    }
+    let Some(args) = antigravity_mcp_arguments(&record.name, input, "bot_send") else {
+        return;
+    };
+    let Some(key) = args["operation_key"].as_str() else {
+        return;
+    };
+    if !matches!(args["action"].as_str(), Some("send" | "reply")) {
+        return;
+    }
+    let Some(bots) = crate::bots::try_service(app) else {
+        return;
+    };
+    let Some(bot_id) = crate::chat::storage::load_conversation(app, conversation_id)
+        .ok()
+        .and_then(|chat| chat.bot_id)
+    else {
+        return;
+    };
+    if let Ok(Some(message)) = bots
+        .store
+        .direct_operation_receipt(conversation_id, &bot_id, key)
+    {
+        if let Ok(receipt) = crate::bots::direct::receipt(&bots.store, &message) {
+            input["kivioMcpResult"] = receipt;
+        }
+    }
+}
+
 fn attach_external_html_render(
     record: &mut ToolCallRecord,
     conversation_id: &str,
@@ -5868,21 +5928,7 @@ fn attach_external_html_render(
                 })
         })
         .flatten();
-    // agy omits the MCP result body from ACP tool updates, but includes the original arguments.
-    let antigravity_arguments = acp
-        .then(|| {
-            let name = record.name.strip_prefix("Run ").unwrap_or(&record.name);
-            let server = crate::app_mcp::SERVER_NAME;
-            let args = input.get("rawInput")?;
-            if name == format!("mcp_{server}_html_render") {
-                Some(args)
-            } else if name == format!("mcp_{server}_tool_call") && args["name"] == "html_render" {
-                args.get("arguments")
-            } else {
-                None
-            }
-        })
-        .flatten();
+    let antigravity_arguments = antigravity_mcp_arguments(&record.name, input, "html_render");
     if antigravity_arguments.is_none()
         && grok_arguments.is_none()
         && !gemini_render_id
@@ -6071,6 +6117,7 @@ fn preserve_kivio_mcp_result(
             name,
             Some(
                 "delegate_task"
+                    | "bot_send"
                     | "kivio_thread_launch"
                     | "create_threads"
                     | "kivio_thread_transfer"

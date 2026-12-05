@@ -91,10 +91,12 @@ function readingBodyRevision(message: ChatMessage): string {
   const agentPlan = message.agent_plan ?? message.agentPlan
   const turnDiff = message.turn_diff ?? message.turnDiff
   const degraded = message.degraded
+  const botDirect = message.botDirectMessage ?? message.bot_direct_message
   // Timeline segments replace top-level content/reasoning; degraded answers may fall back to them.
   const hasTimeline = (message.segments?.length ?? 0) > 0 && !degraded
   const revision = [
     hasTimeline ? 'seg' : contentRevision(message.content),
+    botDirect && typeof botDirect === 'object' && 'messageId' in botDirect ? String(botDirect.messageId ?? '') : '',
     hasTimeline ? 'seg' : contentRevision(message.reasoning),
     message.segments?.map((segment) => [
       segment.id,

@@ -106,7 +106,7 @@ export function BotAvatar({
           boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${inkColor} 22%, var(--theme-surface-border))`,
         }}
       >
-        <span style={{ fontSize: `${Math.round(size * 0.56)}px`, lineHeight: 1 }}>{avatar.emoji}</span>
+        <span style={{ fontSize: `${size <= 20 ? Math.max(10, Math.round(size * 0.58)) : Math.round(size * 0.56)}px`, lineHeight: 1 }}>{avatar.emoji}</span>
       </span>
     )
   }

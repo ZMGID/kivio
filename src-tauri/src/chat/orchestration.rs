@@ -57,6 +57,7 @@ pub(crate) enum Tool {
 pub(crate) const VOICE_OWNER: &str = "@voice-orchestration";
 pub(super) const WORKSPACE_EVENT_OWNER: &str = "@workspace-event";
 pub(crate) const BOT_EVENT_OWNER: &str = "@bot-event";
+pub(super) const BOT_PEER_REQUEST_PREFIX: &str = "bot-peer:";
 pub(crate) const SUBMIT_OUTPUT_TOOL_NAME: &str = "kivio_submit_output";
 pub(crate) const SUBMIT_OUTPUT_DESCRIPTION: &str = "Submit this turn's structured JSON result in `value` when the prompt requested an output_schema. Validation errors explain what did not match so you can fix `value` and call again; the parent reads the accepted output via task_status.";
 
@@ -229,81 +230,59 @@ pub(crate) async fn enqueue_bot_event(
     request_id: &str,
     allow_when_paused: bool,
 ) -> Result<String, String> {
-    let bots = crate::bots::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
-    let bot = bots.store.get_bot(bot_id)?;
-    if bot.paused && !allow_when_paused {
-        return Err(format!("Bot「{}」当前已暂停", bot.name));
-    }
-    let target = load_conversation(app, conversation_id)?;
-    if target.bot_id.as_deref() != Some(bot_id) {
-        return Err("目标对话不属于该 Bot".into());
-    }
-    let queue = app.state::<OrchestrationQueue>();
-    if !queue.contains_thread(conversation_id) {
-        queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
-    }
     let request = format!(
         "bot-event:{:x}",
         Sha256::digest(
             serde_json::to_vec(&[bot_id, conversation_id, request_id]).map_err(|e| e.to_string())?
         )
     );
-    let voice_grant = if allow_when_paused {
+    let grant = if allow_when_paused {
         format!("bot_owner:{bot_id}")
     } else {
         format!("bot:{bot_id}")
     };
-    let (queued, _) = queue.save_with_inputs(
-        BOT_EVENT_OWNER,
-        conversation_id,
-        text,
-        Some(&request),
-        Some(voice_grant),
-        QueueStatus::Queued,
-        false,
-        None,
-        None,
-        Default::default(),
-    )?;
-    queue.start_worker(app, conversation_id);
-    Ok(queued.id)
+    enqueue_bot_message(app, conversation_id, text, &request, grant).await
 }
 
-pub(crate) async fn enqueue_bot_reply_to_conversation(
+pub(crate) async fn enqueue_peer_bot_message(
+    app: &AppHandle,
+    bot_id: Option<&str>,
+    conversation_id: &str,
+    text: &str,
+    message_id: &str,
+) -> Result<String, String> {
+    let request = format!("{BOT_PEER_REQUEST_PREFIX}{message_id}");
+    let grant = match bot_id {
+        Some(bot_id) => format!("bot:{bot_id}"),
+        None => format!("bot_reply:{conversation_id}"),
+    };
+    enqueue_bot_message(app, conversation_id, text, &request, grant).await
+}
+
+async fn enqueue_bot_message(
     app: &AppHandle,
     conversation_id: &str,
     text: &str,
-    request_id: &str,
+    request: &str,
+    grant: String,
 ) -> Result<String, String> {
     let target = load_conversation(app, conversation_id)?;
     if target.archived {
-        return Err("目标会话已归档，无法投递回执".into());
+        return Err("目标会话已归档，无法投递".into());
     }
-    if target.agent_plan_state.mode == AgentPlanMode::Plan
-        || matches!(
-            target.agent_runtime.external_sandbox.as_deref(),
-            Some("plan" | "read-only" | "readonly" | "read_only")
-        )
-    {
-        return Err("目标会话处于只读模式，无法自动唤醒".into());
-    }
-    let queue = app.state::<OrchestrationQueue>();
+    authorize_delivery_target(app, BOT_EVENT_OWNER, "", None, Some(&grant), &target)?;
+    let queue = app
+        .try_state::<OrchestrationQueue>()
+        .ok_or("协作队列不可用")?;
     if !queue.contains_thread(conversation_id) {
         queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
     }
-    let request = format!(
-        "bot-reply:{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&[conversation_id, request_id]).map_err(|e| e.to_string())?
-        )
-    );
-    let voice_grant = format!("bot_reply:{conversation_id}");
     let (queued, _) = queue.save_with_inputs(
         BOT_EVENT_OWNER,
         conversation_id,
         text,
-        Some(&request),
-        Some(voice_grant),
+        Some(request),
+        Some(grant),
         QueueStatus::Queued,
         false,
         None,
@@ -1813,7 +1792,7 @@ pub(crate) fn credential_grant(app: &AppHandle, id: &str) -> Option<String> {
     credential_stamp(app, &thread).ok()
 }
 
-pub(super) fn credential_stamp(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
+pub(crate) fn credential_stamp(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
     let scope = json!([
         target_scope_stamp(app, thread)?,
         thread.folder,

@@ -50,6 +50,7 @@ type PreparedRunIntent = {
   attachments: PendingAttachment[]
   attachmentSkillId: string | null
   planMessageId?: string
+  botDirectReplyTo?: string
 }
 
 type PreparedRunEffects = SettlementPorts & {
@@ -408,6 +409,7 @@ export function createChatExecutionOwner(
           intent.attachmentSkillId,
           intent.planMessageId,
           active.get(intent.lease.conversationId)?.userMessageId ?? undefined,
+          ...(intent.botDirectReplyTo ? [intent.botDirectReplyTo] : []),
         )
         persistedForSettlement = conversation
         outcome = { kind: 'persisted', conversation }

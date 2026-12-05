@@ -104,11 +104,11 @@ export function BotSettingsPanel({
     const confirmed = await confirmDialog({
       message: deleteHomeFiles
         ? zh
-          ? `确定永久删除「${bot.name}」并彻底清除家目录（含 SOUL.md、MEMORY.md 与所有产出文件）吗？此操作不可恢复。`
-          : `Permanently delete "${bot.name}" AND its entire home directory on disk?`
+          ? `确定永久删除「${bot.name}」及其家目录吗？它的对话、事项以及双方的私聊记录都会被删除。此操作不可恢复。`
+          : `Permanently delete "${bot.name}" and its home folder? Its chats, items, and both sides of its private chat history will be deleted.`
         : zh
-          ? `确定删除数字员工「${bot.name}」吗？家目录文件将保留在磁盘上。`
-          : `Delete bot "${bot.name}"? Its home directory files will remain on disk.`,
+          ? `确定删除数字员工「${bot.name}」吗？它的对话、事项以及双方的私聊记录都会被删除。家目录文件将保留在磁盘上。`
+          : `Delete bot "${bot.name}"? Its chats, items, and both sides of its private chat history will be deleted. Its home folder stays on disk.`,
       confirmLabel: zh ? '删除' : 'Delete',
       danger: true,
     })

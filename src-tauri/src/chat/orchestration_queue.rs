@@ -41,7 +41,7 @@ pub(crate) enum QueueStatus {
 }
 
 impl QueueStatus {
-    pub(super) fn is_pending(self) -> bool {
+    pub(crate) fn is_pending(self) -> bool {
         matches!(
             self,
             Self::Queued | Self::Steering | Self::Running | Self::WaitingForChildren
@@ -143,7 +143,14 @@ impl QueuedMessage {
     ) -> Self {
         let now = now_ms();
         Self {
-            id: format!("msg_{}", Uuid::new_v4()),
+            id: if owner == super::orchestration::BOT_EVENT_OWNER {
+                request_id
+                    .and_then(|id| id.strip_prefix(super::orchestration::BOT_PEER_REQUEST_PREFIX))
+                    .map(str::to_owned)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| format!("msg_{}", Uuid::new_v4())),
             owner: owner.into(),
             thread_id: thread.into(),
             text: text.into(),
@@ -1627,6 +1634,33 @@ impl OrchestrationQueue {
             .clone()
     }
 
+    /// A restarted/deferred direct delivery may reuse its message ID after its previous
+    /// execution has terminated. Active jobs retain exclusive ownership of the ID.
+    pub(crate) fn release_finished_direct_attempt(&self, id: &str) -> Result<(), String> {
+        if !id.starts_with(crate::bots::direct::PREFIX) {
+            return Err("Invalid direct message id".into());
+        }
+        let mut state = self.state.lock().unwrap();
+        let Some(job) = state.snapshot.request(
+            super::orchestration::BOT_EVENT_OWNER,
+            &format!("bot-peer:{id}"),
+        ) else {
+            return Ok(());
+        };
+        if job.status.is_pending() {
+            return Err("上一次投递仍在执行".into());
+        }
+        let thread = job.thread_id.clone();
+        self.commit(&mut state, |snapshot| {
+            snapshot
+                .threads
+                .get_mut(&thread)
+                .unwrap()
+                .messages
+                .retain(|m| m.id != id);
+        })
+    }
+
     pub(crate) fn lookup_request(&self, owner: &str, request_id: &str) -> Option<QueuedMessage> {
         self.state
             .lock()
@@ -2322,6 +2356,7 @@ impl OrchestrationQueue {
             .await?;
             if let Some((id, outcome)) = sent {
                 self.finish_turn(thread, &id, outcome)?;
+                crate::bots::peer::notify_queue_settled(app, &id);
             }
             self.wake_parents(app);
         }
@@ -2485,6 +2520,17 @@ impl OrchestrationQueue {
                 message.voice_scope.clone(),
             )
         };
+        if owner == super::orchestration::BOT_EVENT_OWNER
+            && id.starts_with(crate::bots::direct::PREFIX)
+        {
+            // This check is also called by the external CLI launcher after the input
+            // is durable. Mailbox admission belongs to the chat append transaction.
+            let bot_id = voice_scope
+                .as_deref()
+                .and_then(|grant| grant.strip_prefix("bot:"))
+                .ok_or("Missing direct message recipient grant")?;
+            crate::bots::direct::validate_binding(target, bot_id)?;
+        }
         super::orchestration::authorize_delivery_target(
             app,
             &owner,
@@ -2763,6 +2809,53 @@ mod tests {
         let origin = queue.delegation_projection(&resumed.id).0.unwrap();
         assert_eq!(origin.thread_id, "parent");
         assert_eq!(origin.agent_id.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn direct_attempt_resumes_with_its_original_message_id_only_after_termination() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = format!("{}{}", crate::bots::direct::PREFIX, Uuid::new_v4());
+        let request = format!("bot-peer:{id}");
+        let enqueue = |queue: &OrchestrationQueue, target: &str| {
+            queue
+                .save_submission(
+                    super::super::orchestration::BOT_EVENT_OWNER,
+                    target,
+                    "A private message",
+                    Some(&request),
+                    Some("bot:recipient".into()),
+                    QueueStatus::Queued,
+                    false,
+                    None,
+                )
+                .unwrap()
+        };
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        assert_eq!(enqueue(&queue, "topic").0.id, id);
+        drop(queue);
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        assert!(!enqueue(&queue, "topic").1);
+        assert!(queue.release_finished_direct_attempt(&id).is_err());
+        assert!(queue
+            .claim_next("topic", Some(&id), Ok(()))
+            .unwrap()
+            .is_some());
+        assert!(queue.release_finished_direct_attempt(&id).is_err());
+        drop(queue);
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        assert_eq!(
+            queue
+                .lookup_request(super::super::orchestration::BOT_EVENT_OWNER, &request)
+                .unwrap()
+                .status,
+            QueueStatus::Interrupted
+        );
+        queue.release_finished_direct_attempt(&id).unwrap();
+        let (attempt, created) = enqueue(&queue, "rebound-topic");
+        assert!(created);
+        assert_eq!(attempt.id, id);
+        assert_eq!(attempt.thread_id, "rebound-topic");
+        assert!(!enqueue(&queue, "rebound-topic").1);
     }
 
     fn queue_at(directory: &Path) -> OrchestrationQueue {
@@ -3841,3 +3934,8 @@ mod tests {
         );
     }
 }
+
+// Wry requires the main thread on macOS. The desktop live check covers this path there.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "orchestration_queue_direct_tests.rs"]
+mod direct_tests;

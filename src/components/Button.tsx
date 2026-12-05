@@ -9,7 +9,7 @@ import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from 'react'
  * 是各自独立的交互模式，不适用本组件。
  */
 
-type ButtonVariant = 'default' | 'primary' | 'ghost' | 'danger'
+type ButtonVariant = 'default' | 'primary' | 'ghost' | 'danger' | 'chat-return'
 type ButtonSize = 'md' | 'sm'
 
 type ButtonProps = {

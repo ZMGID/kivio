@@ -34,7 +34,11 @@ import type {
   BotHomeDocument,
   BotItem,
   BotItemDetail,
+  BotDirectContact,
+  BotDirectMessagePage,
+  BotDirectMessageQuery,
   BotMemoryHistoryEntry,
+  BotPeerRequestStatus,
   BotsSnapshot,
   BotSummary,
   BotTemplate,
@@ -2828,6 +2832,17 @@ export const api = {
 
   // ========== Bots（全能数字员工） ==========
   botsGetSnapshot: () => invoke<BotsSnapshot>('bots_get_snapshot'),
+  botsGetPeerRequest: (requestId: string) =>
+    invoke<BotPeerRequestStatus | null>('bots_get_peer_request', { requestId }),
+  onBotPeerChanged: (listener: (requestId: string) => void) =>
+    on<string>('bot-peer-changed', listener),
+  botDirectContacts: (botId: string) => invoke<BotDirectContact[]>('bot_dm_contacts', { botId }),
+  botDirectPage: (query: BotDirectMessageQuery) => invoke<BotDirectMessagePage>('bot_dm_page', { ...query }),
+  botDirectRetry: (botId: string, messageId: string) => invoke('bot_dm_retry', { botId, messageId }),
+  botDirectRebind: (botId: string, messageId: string, conversationId: string, bindingVersion: number) =>
+    invoke('bot_dm_rebind', { botId, messageId, conversationId, bindingVersion }),
+  onBotDirectMessageChanged: (listener: (messageId: string) => void) =>
+    on<string>('bot-direct-message-changed', listener),
   botsListTemplates: () => invoke<BotTemplate[]>('bots_list_templates'),
   botsCreate: (input: BotCreateInput) => invoke<BotCreatedResult>('bots_create', { input }),
   botsOpenHomeChat: (botId: string) =>

@@ -7,6 +7,7 @@
 
 pub mod commands;
 pub mod connector;
+pub(crate) mod direct;
 pub mod items;
 pub mod memory;
 pub mod peer;
@@ -39,6 +40,8 @@ pub struct Bots {
     pub store: BotStore,
     pub memory_turns: memory::MemoryTurnRegistry,
     pub context_cache: runtime::BotTurnContextCache,
+    peer_send_lock: tokio::sync::Mutex<()>,
+    peer_mail_changed: tokio::sync::Notify,
     home_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -49,6 +52,8 @@ impl Bots {
             store,
             memory_turns: memory::MemoryTurnRegistry::default(),
             context_cache: runtime::BotTurnContextCache::default(),
+            peer_send_lock: tokio::sync::Mutex::new(()),
+            peer_mail_changed: tokio::sync::Notify::new(),
             home_locks: parking_lot::Mutex::new(HashMap::new()),
         })
     }
@@ -103,6 +108,15 @@ pub fn prepare_bot_turn_prompts(
     }
 
     let mut dynamic_parts = Vec::new();
+    if let Some(id) = conversation
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .and_then(|m| m.bot_direct_reply_to.as_deref())
+    {
+        dynamic_parts.push(format!("主人引用了私聊消息 {id}。跟进此往来时用 bot_send(action=reply, reply_to={id}, kind=…, body=…)。"));
+    }
     if let Some(onboarding) = onboarding {
         dynamic_parts.push(onboarding.to_string());
     }
@@ -498,7 +512,20 @@ pub async fn update_bot_and_sync(
     let runtime_changed = patch.runtime.is_some();
     let name_changed = patch.name.is_some();
     let unpaused = patch.paused == Some(false);
-    let updated = service(app).store.update_bot(bot_id, patch)?;
+    let updated = {
+        let _admission = if patch.paused.is_some() {
+            Some(direct::admission_lock(app).await)
+        } else {
+            None
+        };
+        let bots = service(app);
+        let bot = bots.store.update_bot(bot_id, patch)?;
+        if unpaused {
+            bots.store.direct_resume(bot_id)?;
+        }
+        bots.peer_mail_changed.notify_one();
+        bot
+    };
 
     // Synchronize Home Chat + Topic Chats through `agent_handoff::update_selection` (parking live CLI
     // processes, preserving/suspending history, and resetting context meters cleanly).
@@ -661,7 +688,10 @@ pub async fn delete_bot_and_cleanup(
     crate::chat::orchestration::forget_deleted_conversations(app, &all_conv_ids);
 
     // 4. Delete Bot row (cascades items/events/links/requests/history) & optional home folder.
-    let _deleted = service(app).store.delete_bot(bot_id, delete_home_folder)?;
+    {
+        let _admission = direct::admission_lock(app).await;
+        service(app).store.delete_bot(bot_id, delete_home_folder)?;
+    }
     service(app).memory_turns.evict_bot(bot_id);
     service(app)
         .context_cache

@@ -88,6 +88,95 @@ describe('Select', () => {
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
     expect(onChange).not.toHaveBeenCalled()
   })
+
+  it('clamps menu geometry within an open native dialog and closes only the menu on Escape even when dialog stops propagation', () => {
+    vi.stubGlobal('innerWidth', 1280)
+    vi.stubGlobal('innerHeight', 1080)
+    const onDialogCancel = vi.fn()
+    try {
+      render(
+        <dialog
+          open
+          aria-label="Host dialog"
+          onKeyDown={(event) => {
+            if (!event.currentTarget.querySelector('[data-own-escape]')) event.stopPropagation()
+          }}
+          onCancel={onDialogCancel}
+        >
+          <Select
+            ariaLabel="Receiving topic"
+            menuMinWidth={240}
+            value=""
+            placeholder="Choose topic"
+            onChange={() => undefined}
+            options={[
+              { value: '1', label: 'Topic One' },
+              { value: '2', label: 'Topic Two' },
+              { value: '3', label: 'Topic Three' },
+            ]}
+          />
+        </dialog>,
+      )
+      const dialog = screen.getByRole('dialog', { name: 'Host dialog' })
+      const trigger = screen.getByRole('button', { name: 'Receiving topic' })
+      vi.spyOn(dialog, 'getBoundingClientRect').mockReturnValue(new DOMRect(320, 200, 640, 680))
+      // Trigger near bottom of 680px dialog (y=836..864), while outer viewport still has 216px below.
+      vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(new DOMRect(760, 836, 110, 28))
+
+      fireEvent.click(trigger)
+      const menu = screen.getByRole('listbox')
+      const left = Number.parseFloat(menu.style.left)
+      const width = Number.parseFloat(menu.style.width)
+      const bottom = Number.parseFloat(menu.style.bottom)
+      const maxHeight = Number.parseFloat(menu.style.maxHeight)
+
+      expect(width).toBe(240)
+      expect(left).toBeGreaterThanOrEqual(328)
+      expect(left + width).toBeLessThanOrEqual(952)
+      // Flips upward because space below inside dialog (872 - 864 - 6 = 2px) < desiredHeight.
+      expect(Number.isFinite(bottom)).toBe(true)
+      expect(1080 - bottom - maxHeight).toBeGreaterThanOrEqual(208)
+
+      const firstOption = screen.getByRole('option', { name: 'Topic One' })
+      expect(firstOption).toHaveFocus()
+      const escapeEvent = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      act(() => { firstOption.dispatchEvent(escapeEvent) })
+      expect(escapeEvent.defaultPrevented).toBe(true)
+      expect(onDialogCancel).not.toHaveBeenCalled()
+      expect(trigger).toHaveAttribute('aria-expanded', 'false')
+      expect(trigger).toHaveFocus()
+    } finally {
+      vi.unstubAllGlobals()
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('closes the open menu and preserves trigger focus when an ancestor scroll container scrolls it out of view', () => {
+    render(
+      <div data-testid="scroller">
+        <Select
+          ariaLabel="Topic"
+          value="a"
+          onChange={() => undefined}
+          options={[{ value: 'a', label: 'Option A' }]}
+        />
+      </div>,
+    )
+    const scroller = screen.getByTestId('scroller')
+    const trigger = screen.getByRole('button', { name: 'Topic' })
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 100, 400, 300))
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 200, 180, 28))
+
+    fireEvent.click(trigger)
+    expect(screen.getByRole('option', { name: 'Option A' })).toHaveFocus()
+
+    // Trigger scrolls above scroller top (bottom=95 <= top=100)
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 67, 180, 28))
+    fireEvent.scroll(scroller)
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(trigger).toHaveFocus()
+    vi.restoreAllMocks()
+  })
 })
 
 describe('TextArea', () => {

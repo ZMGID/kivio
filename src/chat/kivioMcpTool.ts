@@ -28,6 +28,8 @@ const nativeOrchestrationTools = new Set([
   'bot_send',
   'bot_items',
   'bot_memory_forget',
+  'schedule',
+  'kivio_schedule_webhook',
 ])
 
 type Invocation = { name: string; args: Record<string, unknown>; nestedStatus?: 'running' | 'completed' | 'error' }
@@ -49,7 +51,7 @@ function codeModeSchedule(structured: Record<string, unknown>): Invocation | nul
     if (name === 'tool_search') continue
     if (!name || schedule || (status !== 'running' && status !== 'completed' && status !== 'error')) return null
     const call = invocation(name, record(input))
-    if (call?.name !== 'schedule') return null
+    if (call?.name !== 'schedule' && call?.name !== 'kivio_schedule_webhook') return null
     schedule = { ...call, nestedStatus: status }
   }
   return schedule
@@ -164,6 +166,14 @@ const actionLabels: Record<string, Record<string, string>> = {
     cancel: 'Cancel queued message', promote_to_steer: 'Send queued message as steer', reorder: 'Reorder queued messages',
   },
   kivio_pending_request: { list: 'List pending interactions', respond: 'Respond to pending interaction' },
+  schedule: { list: 'List scheduled tasks' },
+  kivio_schedule_webhook: {
+    status: 'Check schedule webhook',
+    create: 'Enable schedule webhook',
+    revoke: 'Revoke schedule webhook',
+  },
+  bot_send: { list: 'List bots', items: 'List bot items' },
+  bot_items: { list: 'List items', get: 'Read item' },
 }
 
 const suffixAction = /^(.+)_(list|read|search|create|update|delete|clone|launch|configure|organize|transfer|send|wait|interrupt|cancel|status|stop|open|close|screenshot|discard|link|unlink|handoff|review|respond|merge|rerun)$/

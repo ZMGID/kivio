@@ -244,11 +244,15 @@ impl ScheduledTasks {
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
-        self.delete_checked(id, None)
+        self.delete_checked(id, None).map(|_| ())
     }
 
-    fn delete_checked(&self, id: &str, conversation_id: Option<&str>) -> Result<(), String> {
-        self.mutate_tasks(Some(id), |tasks| {
+    fn delete_checked(
+        &self,
+        id: &str,
+        conversation_id: Option<&str>,
+    ) -> Result<ScheduledTask, String> {
+        let removed = self.mutate_tasks(Some(id), |tasks| {
             let index = tasks
                 .iter()
                 .position(|task| {
@@ -260,12 +264,11 @@ impl ScheduledTasks {
                 } else {
                     "定时任务不存在"
                 })?;
-            tasks.remove(index);
-            Ok(())
+            Ok(tasks.remove(index))
         })?;
         let _runs = self.lock_runs();
         self.store.delete_runs(id);
-        Ok(())
+        Ok(removed)
     }
 
     /// Re-enabling reschedules from now so a paused task never fires a stale slot.

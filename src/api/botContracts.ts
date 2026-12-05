@@ -28,6 +28,7 @@ export type ParsedBotSystemTurn =
       senderBotId?: string
       senderKind?: 'bot' | 'conversation'
       sourceConversationId?: string
+      sourceMessageId?: string
       purpose: string
       subject: string
       body: string
@@ -36,6 +37,9 @@ export type ParsedBotSystemTurn =
       kind: 'peer_reply'
       senderName: string
       senderBotId?: string
+      sourceConversationId?: string
+      sourceMessageId?: string
+      replyKind?: 'needs_input' | 'completed' | 'failed'
       body: string
     }
 
@@ -72,6 +76,7 @@ export function parseBotSystemTurnMessage(
       (isWorkConvRequest ? '当前工作会话' : '其他数字员工')
     const senderBotId = head.match(/\(id:\s*`([^`]+)`\)/)?.[1]?.trim()
     const sourceConversationId = head.match(/\(conv:\s*`([^`]+)`\)/)?.[1]?.trim()
+    const sourceMessageId = head.match(/\(message:\s*`([^`]+)`\)/)?.[1]?.trim()
     const purpose = head.match(/类型：([a-z_]+)/i)?.[1]?.trim() || 'question'
     const subject = head.match(/主题：([^\]]+)/)?.[1]?.trim() || ''
     const xmlBody = trimmed.match(/<peer_bot_message[^>]*>([\s\S]*?)<\/peer_bot_message>/)?.[1]?.trim()
@@ -82,6 +87,7 @@ export function parseBotSystemTurnMessage(
       ...(senderBotId ? { senderBotId } : {}),
       ...(isWorkConvRequest ? { senderKind: 'conversation' as const } : {}),
       ...(sourceConversationId ? { sourceConversationId } : {}),
+      ...(sourceMessageId ? { sourceMessageId } : {}),
       purpose,
       subject,
       body,
@@ -92,23 +98,52 @@ export function parseBotSystemTurnMessage(
     const head = nl >= 0 ? trimmed.slice(0, nl) : trimmed
     const senderName = head.match(/来自「([^」]+)」/)?.[1]?.trim() || '其他数字员工'
     const senderBotId = head.match(/\(id:\s*`([^`]+)`\)/)?.[1]?.trim()
+    const sourceConversationId = head.match(/\(conv:\s*`([^`]+)`\)/)?.[1]?.trim()
+    const sourceMessageId = head.match(/\(message:\s*`([^`]+)`\)/)?.[1]?.trim()
+    const replyKind = head.match(/类型：([a-z_]+)/)?.[1]
     const xmlBody = trimmed.match(/<peer_bot_reply[^>]*>([\s\S]*?)<\/peer_bot_reply>/)?.[1]?.trim()
     const body = xmlBody ?? (nl >= 0 ? trimmed.slice(nl + 1).trim() : '')
     return {
       kind: 'peer_reply',
       senderName,
       ...(senderBotId ? { senderBotId } : {}),
+      ...(sourceConversationId ? { sourceConversationId } : {}),
+      ...(sourceMessageId ? { sourceMessageId } : {}),
+      ...(replyKind === 'needs_input' || replyKind === 'completed' || replyKind === 'failed' ? { replyKind } : {}),
       body,
     }
   }
   return null
 }
 
+export function parseBotDirectPromptHeader(
+  content: string | undefined | null,
+): { senderName: string; subject: string } | null {
+  if (!content) return null
+  const match = /^\[Bot 私聊\]\r?\n>\s*来自「([^」\r\n]+)」(?:\s*·\s*([^\r\n]*))?/.exec(content.trimStart())
+  if (!match) return null
+  return {
+    senderName: match[1]?.trim() || '数字员工',
+    subject: match[2]?.trim() || '',
+  }
+}
+
+export function parseBotDirectPromptMessageId(content: string | undefined | null): string | undefined {
+  if (!content) return undefined
+  return /^本条消息 ID：(msg_dm_[A-Za-z0-9_-]+)(?=。|\s|$)/m.exec(content)?.[1]
+}
+
 export function isBotSyntheticUserMessage(content: string | undefined | null): boolean {
-  return parseBotSystemTurnMessage(content) !== null
+  return parseBotSystemTurnMessage(content) !== null || parseBotDirectPromptHeader(content) !== null
 }
 
 export function summarizeBotSystemTurnPreview(content: string | undefined | null): string | null {
+  const direct = parseBotDirectPromptHeader(content)
+  if (direct) {
+    return direct.subject
+      ? `来自「${direct.senderName}」的私聊：${direct.subject}`
+      : `来自「${direct.senderName}」的私聊`
+  }
   const parsed = parseBotSystemTurnMessage(content)
   if (!parsed) return null
   switch (parsed.kind) {
@@ -133,6 +168,44 @@ export type BotAvatar =
   | { kind: 'mascot'; id: string }
   | { kind: 'emoji'; emoji: string }
   | { kind: 'image'; dataUrl: string }
+
+export function parseBotAvatarValue(value: unknown): BotAvatar | undefined {
+  if (!value) return undefined
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return undefined
+    if (/^(?:data:image\/|https?:\/\/|blob:|\/)/i.test(trimmed)) {
+      return { kind: 'image', dataUrl: trimmed }
+    }
+    if ([...trimmed].length <= 4 && /\p{Extended_Pictographic}/u.test(trimmed)) {
+      return { kind: 'emoji', emoji: trimmed }
+    }
+    return undefined
+  }
+  if (typeof value !== 'object') return undefined
+  const obj = value as Record<string, unknown>
+  if (obj.kind === 'mascot' && typeof obj.id === 'string' && obj.id.trim()) {
+    return { kind: 'mascot', id: obj.id.trim() }
+  }
+  if (obj.kind === 'emoji' && typeof obj.emoji === 'string' && obj.emoji.trim()) {
+    return { kind: 'emoji', emoji: obj.emoji.trim() }
+  }
+  if (obj.kind === 'image') {
+    const url = typeof obj.dataUrl === 'string' ? obj.dataUrl.trim()
+      : typeof obj.url === 'string' ? obj.url.trim() : ''
+    if (url) return { kind: 'image', dataUrl: url }
+  }
+  if (typeof obj.mascot === 'string' && obj.mascot.trim()) {
+    return { kind: 'mascot', id: obj.mascot.trim() }
+  }
+  if (typeof obj.emoji === 'string' && obj.emoji.trim()) {
+    return { kind: 'emoji', emoji: obj.emoji.trim() }
+  }
+  if (typeof obj.dataUrl === 'string' && obj.dataUrl.trim()) {
+    return { kind: 'image', dataUrl: obj.dataUrl.trim() }
+  }
+  return undefined
+}
 
 export interface BotRuntimeSelection {
   followDefault: boolean
@@ -201,6 +274,66 @@ export interface BotSummary {
   workingCount: number
   waitingCount: number
   unseenItemActivity: boolean
+}
+
+export interface BotPeerRequestStatus {
+  phase: 'queued' | 'working' | 'waiting' | 'reply_pending' | 'needs_input' | 'completed' | 'failed' | 'reply_failed'
+  detail?: string | null
+}
+
+export interface BotDirectMessageRef {
+  messageId: string
+  threadId: string
+  senderBotId: string
+  recipientBotId: string
+}
+
+export type BotDirectDeliveryState = 'pending' | 'waiting_paused' | 'needs_topic' | 'failed' | 'delivered' | 'silent' | 'needs_human'
+
+export interface BotDirectMessage extends BotDirectMessageRef {
+  replyTo?: string | null
+  body: string
+  subject: string
+  kind: string
+  sequence: number
+  createdAt: number
+  deliveryState: BotDirectDeliveryState
+  error?: string | null
+  bindingVersion: number
+  targetConversationId: string
+  roundFinished?: boolean
+  hasReply?: boolean
+}
+
+export interface BotDirectContact {
+  botId: string
+  name: string
+}
+
+export interface BotDirectMessageQuery {
+  botId: string
+  peerBotId: string
+  threadId?: string
+  messageId?: string
+  before?: number
+  after?: number
+  limit?: number
+}
+
+export interface BotDirectMessagePage {
+  messages: BotDirectMessage[]
+  hasEarlier: boolean
+  hasLater: boolean
+}
+
+export function botDirectMessageRef(value: unknown): BotDirectMessageRef | undefined {
+  if (!value || typeof value !== 'object') return
+  if (!('messageId' in value) || !('threadId' in value) || !('senderBotId' in value) || !('recipientBotId' in value)) return
+  const { messageId, threadId, senderBotId, recipientBotId } = value
+  if (typeof messageId === 'string' && messageId && typeof threadId === 'string' && threadId
+    && typeof senderBotId === 'string' && senderBotId && typeof recipientBotId === 'string' && recipientBotId) {
+    return { messageId, threadId, senderBotId, recipientBotId }
+  }
 }
 
 export interface BotsSnapshot {

@@ -459,6 +459,7 @@ pub fn run() {
                 queue.resume(app.handle());
                 app.state::<app_mcp::KivioServer>().resume_developer(app.handle());
             }
+            crate::bots::peer::spawn_delivery_worker(app.handle().clone());
             if let Err(err) = setup_tray(&app.handle()) {
                 eprintln!("Failed to setup tray: {err}");
             }
@@ -965,6 +966,11 @@ pub fn run() {
             dock::terminal::dock_terminal_resize,
             dock::terminal::dock_terminal_close,
             bots::commands::bots_get_snapshot,
+            bots::commands::bots_get_peer_request,
+            bots::commands::bot_dm_contacts,
+            bots::commands::bot_dm_page,
+            bots::commands::bot_dm_retry,
+            bots::commands::bot_dm_rebind,
             bots::commands::bots_list_templates,
             bots::commands::bots_create,
             bots::commands::bots_open_home_chat,

@@ -28,6 +28,7 @@ import { getPopoutConversationId } from './popoutRoutes'
 import { PopoutTitlebar } from './PopoutTitlebar'
 import { usePopoutSession } from './usePopoutSession'
 import { AppDialogHost } from '../../components/AppDialog'
+import { BotDirectHistoryProvider, BotDirectHistorySurface } from '../bots/BotDirectHistory'
 
 const popoutConversationId = getPopoutConversationId()
 if (popoutConversationId) configureChatProtocolFilter(popoutConversationId)
@@ -215,18 +216,20 @@ function ChatPopoutBody({
   )
 
   return (
+    <BotDirectHistoryProvider botId={session.conversation?.bot_id ?? session.conversation?.botId ?? null} conversationId={conversationId}>
     <div className={`chat-window-shell${usesNativeTitlebar ? ' chat-window-shell--native-titlebar' : ''}`}>
       {!usesNativeTitlebar && titlebar}
       <div className="flex min-h-0 w-full flex-1">
         <div className="chat-motion-pane-in chat-main-pane chat-main-pane--lone relative flex min-w-0 flex-1 flex-col">
           {usesNativeTitlebar && titlebar}
-          {pane}
+          <BotDirectHistorySurface>{pane}</BotDirectHistorySurface>
         </div>
         {subagent.selection && <aside className="flex min-h-0 w-[min(48%,24rem)] shrink-0 flex-col border-l border-[var(--color-border)]">
           <SubagentSidebar key={subagent.selection.agentId} target={subagent.selection} conversationTitle={session.conversation?.title} onBack={subagent.close} />
         </aside>}
       </div>
     </div>
+    </BotDirectHistoryProvider>
   )
 }
 

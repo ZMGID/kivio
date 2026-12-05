@@ -1,6 +1,7 @@
 import type { PendingAttachment } from './types'
 
 export type ComposerAttachment = PendingAttachment & { offset?: number }
+export type BotDirectReplyQuote = { messageId: string; label: string }
 
 /**
  * 输入框草稿的内存暂存：切换对话/页面导致 InputBar 卸载重挂时，保住已打的字、引用与附件。
@@ -12,6 +13,7 @@ export interface ComposerDraft {
   quotes: string[]
   attachments: ComposerAttachment[]
   attachmentError?: string
+  botDirectReply?: BotDirectReplyQuote
 }
 
 const NEW_CHAT_KEY = '__new__'
@@ -55,7 +57,7 @@ export function getComposerDraft(key: string): ComposerDraft | undefined {
 }
 
 export function setComposerDraft(key: string, draft: ComposerDraft): void {
-  if (!draft.input && draft.quotes.length === 0 && draft.attachments.length === 0 && !draft.attachmentError) {
+  if (!draft.input && draft.quotes.length === 0 && draft.attachments.length === 0 && !draft.attachmentError && !draft.botDirectReply) {
     drafts.delete(key)
   } else {
     drafts.set(key, draft)

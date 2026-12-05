@@ -489,6 +489,9 @@ impl Backend for AppBackend {
                     })
                     .ok();
                 let readable = source.is_some();
+                let workflow_bot = !readable
+                    && active_workflow_bot_grant(app, conversation_id)
+                        .is_some_and(|stamp| Some(&stamp) == orchestration_grant.as_ref());
                 let can_link = writable
                     && app
                         .state::<crate::chat::orchestration_queue::OrchestrationQueue>()
@@ -525,16 +528,19 @@ impl Backend for AppBackend {
                     .then(|| crate::automation::tools::mcp_definition(writable)),
                 )
                 .chain(
-                    readable
+                    (readable || workflow_bot)
                         .then(|| {
                             crate::bots::tools::mcp_definitions_for_conversation(
                                 app,
                                 conversation_id,
-                                writable,
+                                writable || workflow_bot,
                             )
                         })
                         .into_iter()
-                        .flatten(),
+                        .flatten()
+                        .filter(|tool| {
+                            !workflow_bot || tool["name"] == crate::bots::tools::BOT_SEND_TOOL
+                        }),
                 )
                 .collect()
             }
@@ -558,7 +564,7 @@ impl Backend for AppBackend {
                 files,
                 links,
                 previews,
-                ..
+                client,
             } => {
                 let grant = orchestration_grant.as_deref();
                 if peers::handles(name, arguments) {
@@ -626,12 +632,37 @@ impl Backend for AppBackend {
                 if crate::bots::tools::is_bot_tool_name(name) {
                     let require_writable =
                         !crate::bots::tools::is_read_only_bot_tool_call(name, arguments);
-                    crate::chat::orchestration::workspace_source(
+                    let source = crate::chat::orchestration::workspace_source(
                         app,
                         conversation_id,
                         grant,
                         require_writable,
-                    )?;
+                    )
+                    .or_else(|error| {
+                        if name == crate::bots::tools::BOT_SEND_TOOL
+                            && active_workflow_bot_grant(app, conversation_id)
+                                .is_some_and(|stamp| Some(stamp.as_str()) == grant)
+                        {
+                            crate::chat::storage::load_conversation(app, conversation_id)
+                        } else {
+                            Err(error)
+                        }
+                    })?;
+                    if matches!(client, ChatMcpClient::Antigravity)
+                        && source.bot_id.is_some()
+                        && name == crate::bots::tools::BOT_SEND_TOOL
+                        && ((arguments["action"] == "send" && arguments["purpose"] != "status")
+                            || (arguments["action"] == "reply"
+                                && (arguments["reply_to"].is_string()
+                                    || arguments["request_id"].as_str().is_some_and(|id| {
+                                        id.starts_with(crate::bots::direct::PREFIX)
+                                    }))))
+                        && arguments["operation_key"]
+                            .as_str()
+                            .is_none_or(|key| key.trim().is_empty())
+                    {
+                        return Err("此客户端的收发回执需要 operation_key。为本次发送指定唯一键，重试时沿用同一个键。".into());
+                    }
                     return crate::bots::tools::execute_bot_tool(
                         app,
                         conversation_id,
@@ -910,6 +941,26 @@ impl KivioServer {
     }
 }
 
+/// Only the archived conversation of a currently running workflow Bot can use this grant.
+/// The ordinary workspace grant deliberately rejects archived conversations.
+fn active_workflow_bot_grant(app: &AppHandle, id: &str) -> Option<String> {
+    if !id.starts_with("conv_auto_") {
+        return None;
+    }
+    let conversation = crate::chat::storage::load_conversation(app, id).ok()?;
+    let bot_id = conversation.bot_id.as_deref()?;
+    if !conversation.archived
+        || crate::chat::orchestration::is_read_only(&conversation)
+        || !crate::bots::try_service(app)?
+            .memory_turns
+            .is_active_bot_turn(bot_id, id)
+    {
+        return None;
+    }
+    let stamp = crate::chat::orchestration::credential_stamp(app, &conversation).ok()?;
+    Some(format!("workflow-bot:{bot_id}:{stamp}"))
+}
+
 pub(crate) async fn issue_chat_credential(
     app: &AppHandle,
     conversation_id: &str,
@@ -923,7 +974,8 @@ pub(crate) async fn issue_chat_credential(
             files: client::SessionFiles::default(),
             links: peers::Outgoing::default(),
             previews: html_render::live::PreviewBook::default(),
-            orchestration_grant: crate::chat::orchestration::credential_grant(app, conversation_id),
+            orchestration_grant: crate::chat::orchestration::credential_grant(app, conversation_id)
+                .or_else(|| active_workflow_bot_grant(app, conversation_id)),
         })
         .await
 }

@@ -25,6 +25,7 @@ import { createChatStreamLifecycleOwner, type StreamLifecycleResult } from './ch
 import { createChatPopoutOwnershipOwner } from './chatPopoutOwnershipOwner'
 import { createRunInteractionInbox } from './runInteractionInbox'
 import { createChatSendController, type SendPresentationEvent } from './chatSendController'
+import { BotDirectHistoryProvider, BotDirectHistoryTitlebar } from './bots/BotDirectHistory'
 import { createChatRunCommands, type RunCommandPresentationEvent } from './chatRunCommands'
 import { createStreamPreviewOwner } from './streamPreviewOwner'
 import { useExternalSendQueue } from './hooks/useExternalSendQueue'
@@ -139,7 +140,7 @@ import {
 import { RightDock } from './dock/RightDock'
 import { useRightDock } from './hooks/useRightDock'
 import { insertTextIntoComposer } from './composerInsert'
-import { draftKey, updateComposerDraft } from './composerDraft'
+import { draftKey, updateComposerDraft, type BotDirectReplyQuote } from './composerDraft'
 import { ChatDockTabContext, requestDockMarkdownPreview } from './dock/dockPreview'
 import { isTauriRuntime } from './utils'
 import { onChatImageViewerOpen, type ChatImageViewerItem } from './imageViewer'
@@ -167,7 +168,7 @@ import {
 } from './streamApply'
 import { isPlanApproval } from './toolApproval'
 import { PendingInteractionSlot } from './PendingInteractionSlot'
-import { isBotSyntheticUserMessage } from '../api/botContracts'
+import { botDirectMessageRef, isBotSyntheticUserMessage } from '../api/botContracts'
 
 const AssistantCenter = lazy(() => import('./AssistantCenter').then((module) => ({
   default: module.AssistantCenter,
@@ -316,6 +317,7 @@ function setStreamError(error: string): void {
 type SendMessageOptions = {
   embedded?: boolean
   planMessageId?: string
+  botDirectReplyTo?: string
   forceNewConversation?: boolean
   conversationOverride?: Conversation | null
   /** 外部队列可记录已创建/已 patch 的会话，失败重试继续该会话。 */
@@ -578,11 +580,16 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   // used by earlier lifecycle handlers without a second Chat-level ref bridge.
   const messageQueue = useMessageQueue({
     onCompactContext: (conversation) => compressConversation(conversation.id),
-    onSendMessage: async (content, attachments, { conversationOverride }) => {
-      const result = await sendController.send({ content, attachments, queuedConversation: conversationOverride })
+    onSendMessage: async (content, attachments, { conversationOverride, botDirectReplyTo }) => {
+      const result = await sendController.send({ content, attachments, queuedConversation: conversationOverride, botDirectReplyTo })
       return result.composerAccepted
     },
-    onRestoreToComposer: (message) => insertTextIntoComposer(message.content, message.attachments),
+    onRestoreToComposer: (message) => {
+      insertTextIntoComposer(message.content, message.attachments)
+      if (message.botDirectReply && currentConversationIdRef.current) {
+        updateComposerDraft(draftKey(currentConversationIdRef.current), draft => ({ ...draft, botDirectReply: message.botDirectReply }))
+      }
+    },
     onPendingChange: (conversationId, pending) => {
       void chatApi.setGoalUserQueuePending(conversationId, pending)
     },
@@ -699,7 +706,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       const complete = await chatApi.getConversation(current.id)
       if (!isCurrentConversationNavigation(lease) || currentConversationIdRef.current !== current.id) return null
       return complete.messages
-        .filter(message => message.role === 'user' && !isBotSyntheticUserMessage(message.content))
+        .filter(message => message.role === 'user' && !isBotSyntheticUserMessage(message.content)
+          && !botDirectMessageRef(message.botDirectMessage ?? message.bot_direct_message))
         .map(message => message.content)
     } catch (error) {
       if (isCurrentConversationNavigation(lease) && currentConversationIdRef.current === current.id) {
@@ -1998,6 +2006,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       attachmentSkillId,
       disabledReason: options.embedded ? '' : sendDisabledReason,
       planMessageId: options.planMessageId,
+      botDirectReplyTo: options.botDirectReplyTo,
       onPartialConversation: options.onPartialConversation,
       onAccepted: options.onAccepted,
     })
@@ -2092,9 +2101,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   const canSteerCurrentConversation =
     (!usesExternalRuntime || activeExternalAgent?.capabilities.steering === 'native')
     && activeReplyModels.length < 2
-  const handleSendWhileRunning = useCallback((content: string, attachments: PendingAttachment[]) => {
+  const handleSendWhileRunning = useCallback((content: string, attachments: PendingAttachment[], botDirectReply?: BotDirectReplyQuote) => {
     const conversation = currentConversationRef.current
-    if (conversation) queueCommands.sendWhileRunning(conversation, content, attachments)
+    if (conversation) queueCommands.sendWhileRunning(conversation, content, attachments, botDirectReply)
   }, [queueCommands])
 
   const handleInsertQueuedMessage = useCallback(async (messageId: string) => {
@@ -2507,6 +2516,16 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     }, { restoreCurrentRoute: false })
   }, [handleSelectConversation, occupyConversationInMain, popoutOwner, runAfterLeavingEditors])
 
+  const handleTimelineOpenConversation = useCallback((id: string, focusMessageId?: string) => {
+    if (!focusMessageId) {
+      handleSidebarSelectConversation(id)
+      return
+    }
+    runAfterLeavingEditors(() => {
+      void handleSelectConversation(id, { focusMessageId })
+    }, { restoreCurrentRoute: false })
+  }, [handleSidebarSelectConversation, handleSelectConversation, runAfterLeavingEditors])
+
   const voiceCall = useVoiceCall({
     providerId: activeProviderId || '',
     model: activeModel || '',
@@ -2815,7 +2834,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     conversationId: currentConversation?.id ?? null,
     botId: activeBotId,
     inputHistory: currentConversation?.messages
-      .filter((message) => message.role === 'user' && !isBotSyntheticUserMessage(message.content))
+      .filter((message) => message.role === 'user' && !isBotSyntheticUserMessage(message.content)
+        && !botDirectMessageRef(message.botDirectMessage ?? message.bot_direct_message))
       .map((message) => message.content),
     onLoadInputHistory: isPartialConversation(currentConversation) ? loadInputHistory : undefined,
     knowledgeBaseIds: composerKnowledgeBaseIds,
@@ -2906,7 +2926,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       agentHandoffs: conversation?.agent_handoffs,
       externalHistory: conversation?.external_history,
       forkOrigin: conversation?.forked_from ?? conversation?.forkedFrom,
-      onOpenConversation: handleSidebarSelectConversation,
+      onOpenConversation: handleTimelineOpenConversation,
       historyGap: conversation?.history_gap,
       historyStart: conversation?.history_start ?? 0,
       historyTurnCount: conversation?.history_turn_count,
@@ -2966,7 +2986,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     navigation.focusHistoryMessage,
     navigation.loadHistoryPage,
     handleConversationFirstCommit,
-    handleSidebarSelectConversation,
+    handleTimelineOpenConversation,
     handleDeleteMessage,
     handleExecuteAgentPlan,
     handleSendInteractivePrompt,
@@ -3018,6 +3038,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     <Profiler id="ChatShell" onRender={onChatPerfProfiler}>
     <ChatDockTabContext.Provider value={dock.showTab}>
     <VoiceCallContext.Provider value={voiceCall}>
+    <BotDirectHistoryProvider botId={chatView === 'conversation' ? activeBotId : null} conversationId={currentConversation?.id ?? null}
+      onOpen={dockOpen ? dock.close : undefined}>
       <div
         className={`chat-window-shell${usesNativeTitlebar ? ' chat-window-shell--native-titlebar' : ''}`}
       >
@@ -3039,7 +3061,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           {chatView === 'conversation'
             ? (activeImageViewerItem
               ? <div ref={setImageViewerToolbarHost} className="flex min-w-0 flex-1 items-center gap-2 pr-2" data-tauri-drag-region />
-              : conversationTitlebarControls)
+              : <BotDirectHistoryTitlebar>{conversationTitlebarControls}</BotDirectHistoryTitlebar>)
             : chatView === 'automations'
               ? <div ref={setAutomationToolbarHost} className="flex min-w-0 flex-1 items-center pr-2" data-tauri-drag-region />
               : null}
@@ -3355,6 +3377,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         </Suspense>
       )}
       </div>
+    </BotDirectHistoryProvider>
     </VoiceCallContext.Provider>
     </ChatDockTabContext.Provider>
     </Profiler>

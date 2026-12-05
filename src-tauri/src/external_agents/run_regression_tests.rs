@@ -2827,6 +2827,7 @@ fn external_slash_input_reaches_the_cli_even_with_an_empty_catalog() {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -2899,6 +2900,7 @@ fn cold_no_load_slash_keeps_the_binding_for_ordinary_history_recovery() {
                     id.into(),
                     content.to_owned(),
                     vec![],
+                    None,
                     None,
                     None,
                     None,

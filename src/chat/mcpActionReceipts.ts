@@ -1,8 +1,18 @@
+import { createContext } from 'react'
 import { parsedRecord, record } from '../api/subagents'
-import type { I18n } from '../components/i18n'
-import { kivioMcpInvocation, kivioMcpResult, kivioMcpResultFailed } from './kivioMcpTool'
+import {
+  botDirectMessageRef,
+  parseBotAvatarValue,
+  type BotAvatar,
+  type BotDirectMessageRef,
+} from '../api/botContracts'
+import { kivioMcpInvocation, kivioMcpResult, kivioMcpResultFailed, kivioMcpResultText } from './kivioMcpTool'
 import { normalizeToolCallStatus } from './toolStatus'
-import type { ToolCallRecord, ToolCallStatus } from './types'
+import type { ToolCallRecord } from './types'
+
+export const BotDirectReceiptOwners = createContext<ReadonlyMap<string, { messageId: string; toolId: string }>>(new Map())
+
+export const BotDirectReplyTargets = createContext<ReadonlyMap<string, { peerBotId?: string; peerName?: string }>>(new Map())
 
 type ConversationReceiptRow = {
   index: number
@@ -13,44 +23,75 @@ type ConversationReceiptRow = {
   | { kind: 'failed'; error: string }
 )
 
-export type ScheduleCall = {
-  resource: 'schedule-call'
-  action: keyof typeof scheduleLabels
-  status: ToolCallStatus
-  target: string
+export type ScheduleTimelineAction =
+  | 'create'
+  | 'pause'
+  | 'resume'
+  | 'update'
+  | 'delete'
+  | 'run_now'
+  | 'webhook_enable'
+  | 'webhook_disable'
+  | 'manage'
+
+export type ScheduleReceiptPhase = 'running' | 'confirmed' | 'unconfirmed' | 'failed' | 'cancelled'
+
+export type ScheduleReceiptData = {
+  resource: 'schedule'
+  action: ScheduleTimelineAction
+  phase: ScheduleReceiptPhase
+  taskId?: string
+  runId?: string
+  runStatus?: string
+  title?: string
+  fallbackTarget?: string
+  nextRunAt?: string
+  error?: string
+}
+
+export type BotCallReceiptData = {
+  resource: 'bot-call'
+  phase: 'running' | 'failed'
+  action: 'send' | 'reply'
+  peerRef?: string
+  peerName?: string
+  replyTo?: string
+  subject?: string
+  embeddedAvatar?: BotAvatar
+  embeddedColor?: string
+  error?: string
+  silent?: boolean
 }
 
 export type McpActionReceiptData =
   | { resource: 'conversation'; rows: ConversationReceiptRow[] }
-  | { resource: 'schedule'; action: 'create' | 'update' | 'run_now'; taskId?: string; title?: string; nextRunAt?: string }
-  | { resource: 'bot-send'; toBotId?: string; toBotName: string; purpose: 'handoff' | 'question' | 'status'; subject?: string; targetConversationId?: string }
-  | ScheduleCall
-
-const scheduleLabels = {
-  manage: ['chatToolScheduleManage', 'chatToolScheduleManaging'],
-  create: ['chatToolScheduleCreate', 'chatToolScheduling'],
-  list: ['chatToolScheduleList', 'chatToolScheduleListing'],
-  update: ['chatToolScheduleUpdate', 'chatToolScheduleUpdating'],
-  delete: ['chatToolScheduleDelete', 'chatToolScheduleDeleting'],
-  run_now: ['chatToolScheduleRun', 'chatToolScheduleRequestingRun'],
-} as const
-
-export function scheduleCallLabel(t: I18n, call: ScheduleCall) {
-  const [label, active] = scheduleLabels[call.action]
-  if (call.status === 'running') return t[active]
-  const status = {
-    pending: t.chatSchedulesQueued,
-    skipped: t.chatSchedulesSkipped,
-    cancelled: t.toolCardCancelled,
-    error: t.chatSchedulesFailed,
-    completed: t.chatToolCallCompleted,
-    success: t.chatToolCallCompleted,
-  }
-  return `${t[label]} · ${status[call.status]}`
-}
+  | ScheduleReceiptData
+  | {
+      resource: 'bot-direct-message'
+      reference: BotDirectMessageRef
+      peerName?: string
+      subject?: string
+      targetConversationId?: string
+      embeddedAvatar?: BotAvatar
+      embeddedColor?: string
+      silent?: boolean
+    }
+  | {
+      resource: 'bot-send'
+      toBotId?: string
+      toBotName: string
+      purpose: 'handoff' | 'question' | 'status'
+      delivery?: 'queued' | 'deduplicated' | 'recorded_quietly'
+      requestId?: string
+      subject?: string
+      targetConversationId?: string
+      embeddedAvatar?: BotAvatar
+      embeddedColor?: string
+    }
+  | BotCallReceiptData
 
 function nonempty(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value : undefined
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
 }
 
 function localConversationId(value: unknown): string | undefined {
@@ -58,58 +99,477 @@ function localConversationId(value: unknown): string | undefined {
   return id && !id.startsWith('peer:') ? id : undefined
 }
 
+function extractEmbeddedBotVisual(
+  sources: ReadonlyArray<Record<string, unknown> | undefined>,
+  incoming = false,
+): { embeddedAvatar?: BotAvatar; embeddedColor?: string } {
+  const avatarKeys = incoming
+    ? ['fromBotAvatar', 'senderAvatar', 'peerAvatar', 'avatar']
+    : ['toBotAvatar', 'recipientAvatar', 'peerAvatar', 'avatar']
+  const colorKeys = incoming
+    ? ['fromBotColor', 'senderColor', 'peerColor', 'color']
+    : ['toBotColor', 'recipientColor', 'peerColor', 'color']
+  let embeddedAvatar: BotAvatar | undefined
+  let embeddedColor: string | undefined
+  for (const src of sources) {
+    if (!src) continue
+    if (!embeddedAvatar) {
+      for (const key of avatarKeys) {
+        const parsed = parseBotAvatarValue(src[key])
+        if (parsed) {
+          embeddedAvatar = parsed
+          break
+        }
+      }
+    }
+    if (!embeddedColor) {
+      for (const key of colorKeys) {
+        const c = nonempty(src[key])
+        if (c) {
+          embeddedColor = c
+          break
+        }
+      }
+    }
+  }
+  return { embeddedAvatar, embeddedColor }
+}
+
+function extractToolErrorText(tool: ToolCallRecord, result?: Record<string, unknown>): string | undefined {
+  const fromResult = nonempty(result?.error)
+  if (fromResult) return fromResult
+  const fromTool = nonempty(tool.error)
+  if (fromTool) return fromTool
+  const wireText = nonempty(kivioMcpResultText(tool))
+  if (wireText) {
+    const parsed = parsedRecord(wireText)
+    const nestedErr = nonempty(parsed.error) ?? nonempty(parsed.message)
+    if (nestedErr) return nestedErr
+    if (!wireText.startsWith('{')) return wireText
+  }
+  return undefined
+}
+
+function isSilentBotReplyArgs(args: Record<string, unknown>): boolean {
+  const kind = nonempty(args.kind) ?? nonempty(args.reply_kind)
+  return kind === 'progress' || kind === 'acknowledged' || kind === 'accepted'
+}
+
+export function directMessageReceipt(tool: ToolCallRecord, call?: ReturnType<typeof kivioMcpInvocation>) {
+  const structured = record(tool.structured_content ?? tool.structuredContent)
+  const hostResult = record(structured.kivioMcpResult)
+  // Imported tool calls can be numerous. Only inspect payloads from Bot tooling,
+  // or the host's explicit receipt attached when a CLI omitted its result.
+  const name = tool.tool_name || tool.toolName || tool.name || ''
+  if (!structured.botDirectMessage && !hostResult.botDirectMessage) {
+    if (!call && !/bot_send|tool_call|use_tool|write/i.test(name)) return null
+    call ??= kivioMcpInvocation(tool)
+    if (call?.name !== 'bot_send') return null
+  }
+  const result = kivioMcpResult(tool) ?? hostResult
+  const reference = botDirectMessageRef(structured.botDirectMessage ?? result.botDirectMessage)
+  if (!reference || kivioMcpResultFailed(tool)) return null
+  const { embeddedAvatar, embeddedColor } = extractEmbeddedBotVisual([result, structured, call?.args], false)
+  const targetConversationId = localConversationId(result.targetConversationId ?? structured.targetConversationId)
+  const peerName = nonempty(result.toBotName) ?? nonempty(structured.toBotName) ?? nonempty(call?.args.to)
+  const subject = nonempty(result.subject) ?? nonempty(structured.subject) ?? nonempty(call?.args.subject)
+  return {
+    resource: 'bot-direct-message' as const,
+    reference,
+    ...(peerName ? { peerName } : {}),
+    ...(subject ? { subject } : {}),
+    ...(targetConversationId ? { targetConversationId } : {}),
+    ...(embeddedAvatar ? { embeddedAvatar } : {}),
+    ...(embeddedColor ? { embeddedColor } : {}),
+    silent: (result.deliveryState ?? structured.deliveryState) === 'silent'
+      || Boolean(call && isSilentBotReplyArgs(call.args)),
+  }
+}
+
+const PURE_SCHEDULE_QUERY_ACTIONS = new Set(['list', 'get', 'runs', 'preview', 'view', 'status'])
+
+const SUPPORTED_SCHEDULE_ACTIONS = new Set([
+  'create',
+  'update',
+  'delete',
+  'run_now',
+  'pause',
+  'disable',
+  'resume',
+  'enable',
+  'set_enabled',
+  'manage',
+])
+
+function hasNonEnableSchedulePatch(args: Record<string, unknown>): boolean {
+  return Boolean(
+    nonempty(args.name)
+    || nonempty(args.prompt)
+    || args.schedule != null
+    || args.delay_minutes != null
+    || args.missed_run_grace_minutes != null
+    || args.missedRunGraceMinutes != null
+    || args.precheck != null,
+  )
+}
+
+function classifyScheduleIntent(rawAction: string, args: Record<string, unknown>): ScheduleTimelineAction {
+  if (rawAction === 'pause' || rawAction === 'disable') return 'pause'
+  if (rawAction === 'resume' || rawAction === 'enable') return 'resume'
+  if (rawAction === 'set_enabled') {
+    if (args.enabled === false) return 'pause'
+    if (args.enabled === true) return 'resume'
+    return 'update'
+  }
+  if (rawAction === 'update') {
+    if (args.enabled === false) return 'pause'
+    if (args.enabled === true && !hasNonEnableSchedulePatch(args)) return 'resume'
+    return 'update'
+  }
+  if (rawAction === 'create' || rawAction === 'delete' || rawAction === 'run_now') return rawAction
+  return 'manage'
+}
+
+function resolveWebhookScheduleReceipt(
+  tool: ToolCallRecord,
+  call: NonNullable<ReturnType<typeof kivioMcpInvocation>>,
+): ScheduleReceiptData | null {
+  const args = call.args
+  const rawAction = nonempty(args.action)
+  if (!rawAction || rawAction === 'status') return null
+  if (rawAction !== 'create' && rawAction !== 'issue' && rawAction !== 'revoke') return null
+  const action: ScheduleTimelineAction = rawAction === 'revoke' ? 'webhook_disable' : 'webhook_enable'
+  const rawStatus = normalizeToolCallStatus(tool.status)
+  const effectiveStatus = rawStatus === 'running' || rawStatus === 'completed' ? call.nestedStatus ?? rawStatus : rawStatus
+  const taskId = nonempty(args.id) ?? nonempty(args.task_id)
+  const argTitle = nonempty(args.name) ?? nonempty(args.task)
+  const fallbackTarget = !argTitle ? taskId : undefined
+
+  if (effectiveStatus === 'running' || effectiveStatus === 'pending') {
+    return { resource: 'schedule', action, phase: 'running', taskId, title: argTitle, fallbackTarget }
+  }
+  if (effectiveStatus === 'cancelled' || effectiveStatus === 'skipped') {
+    return { resource: 'schedule', action, phase: 'cancelled', taskId, title: argTitle, fallbackTarget }
+  }
+  if (call.nestedStatus) {
+    return {
+      resource: 'schedule',
+      action,
+      phase: effectiveStatus === 'error' ? 'failed' : 'unconfirmed',
+      taskId,
+      title: argTitle,
+      fallbackTarget,
+    }
+  }
+  const result = kivioMcpResult(tool) ?? record(tool.structured_content ?? tool.structuredContent)
+  if (effectiveStatus === 'error' || Boolean(nonempty(result.error)) || kivioMcpResultFailed(tool)) {
+    return {
+      resource: 'schedule',
+      action,
+      phase: 'failed',
+      taskId,
+      title: argTitle,
+      fallbackTarget,
+      error: extractToolErrorText(tool, result),
+    }
+  }
+  const title = nonempty(result.taskName) ?? argTitle
+  const confirmed = action === 'webhook_enable'
+    ? Boolean(nonempty(result.webhook_url) || nonempty(result.url) || result.active === true)
+    : ('revoked' in result || result.active === false)
+  return {
+    resource: 'schedule',
+    action,
+    phase: confirmed ? 'confirmed' : 'unconfirmed',
+    taskId,
+    title,
+    fallbackTarget: !title ? taskId : undefined,
+  }
+}
+
+function resolveScheduleReceipt(
+  tool: ToolCallRecord,
+  call: ReturnType<typeof kivioMcpInvocation>,
+  nativeSchedule: RegExpExecArray | null,
+): ScheduleReceiptData | null {
+  const args = call?.args ?? parsedRecord(tool.arguments ?? tool.args ?? tool.input)
+  const rawAction = nativeSchedule?.[1] ?? (typeof args.action === 'string' ? args.action.trim() : call?.name === 'schedule' ? 'manage' : undefined)
+  if (!rawAction || PURE_SCHEDULE_QUERY_ACTIONS.has(rawAction)) return null
+  if (!SUPPORTED_SCHEDULE_ACTIONS.has(rawAction)) return null
+
+  const intentAction = classifyScheduleIntent(rawAction, args)
+  const rawStatus = normalizeToolCallStatus(tool.status)
+  const effectiveStatus = rawStatus === 'running' || rawStatus === 'completed' ? call?.nestedStatus ?? rawStatus : rawStatus
+  const argTaskId = nonempty(args.id) ?? nonempty(args.task_id)
+  const argTitle = nonempty(args.name)
+  const fallbackTarget = !argTitle ? argTaskId : undefined
+
+  if (effectiveStatus === 'running' || effectiveStatus === 'pending') {
+    return {
+      resource: 'schedule',
+      action: intentAction,
+      phase: 'running',
+      taskId: argTaskId,
+      title: argTitle,
+      fallbackTarget,
+    }
+  }
+  if (effectiveStatus === 'cancelled' || effectiveStatus === 'skipped') {
+    return {
+      resource: 'schedule',
+      action: intentAction,
+      phase: 'cancelled',
+      taskId: argTaskId,
+      title: argTitle,
+      fallbackTarget,
+    }
+  }
+  // Code Mode lets the script replace the outer result. Only the nested status belongs to the scheduled task call.
+  if (call?.nestedStatus) {
+    return {
+      resource: 'schedule',
+      action: intentAction,
+      phase: effectiveStatus === 'error' ? 'failed' : 'unconfirmed',
+      taskId: argTaskId,
+      title: argTitle,
+      fallbackTarget,
+    }
+  }
+
+  const result = kivioMcpResult(tool) ?? record(tool.structured_content ?? tool.structuredContent)
+  if (intentAction === 'manage' && Array.isArray(result.tasks) && !result.created && !result.updated && !result.deleted && !result.run) {
+    return null
+  }
+  if (effectiveStatus === 'error' || Boolean(nonempty(result.error)) || kivioMcpResultFailed(tool)) {
+    return {
+      resource: 'schedule',
+      action: intentAction,
+      phase: 'failed',
+      taskId: argTaskId,
+      title: argTitle,
+      fallbackTarget,
+      error: extractToolErrorText(tool, result),
+    }
+  }
+
+  if (intentAction === 'create' || intentAction === 'manage') {
+    const created = record(result.created)
+    const createdId = nonempty(created.id)
+    if (createdId) {
+      const title = nonempty(created.name) ?? argTitle
+      return {
+        resource: 'schedule',
+        action: 'create',
+        phase: 'confirmed',
+        taskId: createdId,
+        title,
+        nextRunAt: nonempty(created.nextRunAt),
+      }
+    }
+  }
+
+  if (intentAction === 'update' || intentAction === 'pause' || intentAction === 'resume' || intentAction === 'manage') {
+    const updated = record(result.updated)
+    const updatedId = nonempty(updated.id)
+    if (updatedId) {
+      let confirmedAction: 'pause' | 'resume' | 'update' = 'update'
+      if (updated.enabled === false && (result.previousEnabled === true || args.enabled === false || intentAction === 'pause')) {
+        confirmedAction = 'pause'
+      } else if (
+        updated.enabled === true && (
+          result.previousEnabled === false
+          || (result.previousEnabled === undefined && intentAction === 'resume')
+        )
+      ) {
+        confirmedAction = 'resume'
+      }
+      const title = nonempty(updated.name) ?? argTitle
+      return {
+        resource: 'schedule',
+        action: confirmedAction,
+        phase: 'confirmed',
+        taskId: updatedId,
+        title,
+        nextRunAt: confirmedAction === 'pause' ? undefined : nonempty(updated.nextRunAt),
+      }
+    }
+  }
+
+  if (intentAction === 'delete' || intentAction === 'manage') {
+    const deletedObj = record(result.deleted)
+    const deletedId = nonempty(result.deleted) ?? nonempty(deletedObj.id)
+    if (deletedId || result.deleted === true) {
+      const taskId = deletedId ?? argTaskId
+      const title = nonempty(result.taskName) ?? nonempty(deletedObj.name) ?? argTitle
+      return {
+        resource: 'schedule',
+        action: 'delete',
+        phase: 'confirmed',
+        taskId,
+        title,
+        fallbackTarget: !title ? taskId : undefined,
+      }
+    }
+  }
+
+  if (intentAction === 'run_now' || intentAction === 'manage') {
+    const runObj = record(result.run)
+    const runTaskId = nonempty(runObj.taskId) ?? nonempty(runObj.task_id)
+    if (runTaskId) {
+      const runStatus = nonempty(runObj.status)
+      const runError = nonempty(runObj.error)
+      const title = nonempty(result.taskName) ?? nonempty(runObj.taskName) ?? argTitle
+      const fallback = !title ? runTaskId : undefined
+      if (runStatus === 'failed') {
+        return {
+          resource: 'schedule',
+          action: 'run_now',
+          phase: 'failed',
+          taskId: runTaskId,
+          runId: nonempty(runObj.id),
+          runStatus,
+          title,
+          fallbackTarget: fallback,
+          error: runError,
+        }
+      }
+      if (runStatus === 'cancelled' || runStatus === 'skipped' || runStatus === 'interrupted') {
+        return {
+          resource: 'schedule',
+          action: 'run_now',
+          phase: 'cancelled',
+          taskId: runTaskId,
+          runId: nonempty(runObj.id),
+          runStatus,
+          title,
+          fallbackTarget: fallback,
+          error: runError,
+        }
+      }
+      return {
+        resource: 'schedule',
+        action: 'run_now',
+        phase: 'confirmed',
+        taskId: runTaskId,
+        runId: nonempty(runObj.id),
+        runStatus,
+        title,
+        fallbackTarget: fallback,
+      }
+    }
+  }
+
+  return {
+    resource: 'schedule',
+    action: intentAction,
+    phase: 'unconfirmed',
+    taskId: argTaskId,
+    title: argTitle,
+    fallbackTarget,
+  }
+}
+
 export function mcpActionReceipt(tool: ToolCallRecord): McpActionReceiptData | null {
   const call = kivioMcpInvocation(tool)
   const name = tool.tool_name || tool.toolName || tool.name || ''
   const nativeSchedule = tool.source === 'native' ? /^(?:native__)?schedule(?:_(\w+))?$/.exec(name) : null
+  const direct = directMessageReceipt(tool, call)
+  if (direct) return direct
+
+  if (call?.name === 'kivio_schedule_webhook') {
+    return resolveWebhookScheduleReceipt(tool, call)
+  }
   if (call?.name === 'schedule' || nativeSchedule) {
-    const args = call?.args ?? parsedRecord(tool.arguments ?? tool.args ?? tool.input)
-    const action = nativeSchedule?.[1] ?? args.action ?? (call?.name === 'schedule' ? 'manage' : undefined)
-    if (typeof action !== 'string' || !Object.hasOwn(scheduleLabels, action)) return null
+    return resolveScheduleReceipt(tool, call, nativeSchedule)
+  }
+
+  if (call?.name === 'bot_send') {
+    const botAction = nonempty(call.args.action)
+    if (!botAction || botAction === 'list' || botAction === 'items') return null
+    if (botAction !== 'send' && botAction !== 'reply') return null
+
     const status = normalizeToolCallStatus(tool.status)
-    const activity: ScheduleCall = {
-      resource: 'schedule-call',
-      action: action as ScheduleCall['action'],
-      status: status === 'running' || status === 'completed' ? call?.nestedStatus ?? status : status,
-      target: nonempty(args.name) ?? nonempty(args.id) ?? '',
-    }
-    // Code Mode lets the script replace the result. Only the nested status belongs to the scheduled task call.
-    if (activity.status !== 'completed' || call?.nestedStatus) return activity
-    const result = kivioMcpResult(tool) ?? (nativeSchedule ? record(tool.structured_content ?? tool.structuredContent) : {})
-    if (result.error || kivioMcpResultFailed(tool)) return { ...activity, status: 'error' }
-    for (const confirmed of ['create', 'update'] as const) {
-      if (action !== confirmed && action !== 'manage') continue
-      const task = record(confirmed === 'create' ? result.created : result.updated)
-      const taskId = nonempty(task.id)
-      if (taskId) {
-        return { resource: 'schedule', action: confirmed, taskId, title: nonempty(task.name) ?? nonempty(args.name), nextRunAt: nonempty(task.nextRunAt) }
+    const silent = isSilentBotReplyArgs(call.args)
+    const structured = record(tool.structured_content ?? tool.structuredContent)
+    const result = kivioMcpResult(tool) ?? structured
+    const { embeddedAvatar, embeddedColor } = extractEmbeddedBotVisual([result, structured, call.args], false)
+    const replyTo = nonempty(call.args.reply_to) ?? nonempty(call.args.request_id)
+
+    if (status === 'running' || status === 'pending') {
+      return {
+        resource: 'bot-call',
+        phase: 'running',
+        action: botAction,
+        peerRef: nonempty(call.args.to),
+        replyTo,
+        subject: nonempty(call.args.subject),
+        ...(embeddedAvatar ? { embeddedAvatar } : {}),
+        ...(embeddedColor ? { embeddedColor } : {}),
+        ...(silent ? { silent: true } : {}),
       }
     }
-    const runTaskId = nonempty(record(result.run).taskId)
-    if ((action === 'run_now' || action === 'manage') && runTaskId) {
-      return { resource: 'schedule', action: 'run_now', taskId: runTaskId }
+
+    if (status === 'error' || Boolean(nonempty(result.error)) || kivioMcpResultFailed(tool)) {
+      return {
+        resource: 'bot-call',
+        phase: 'failed',
+        action: botAction,
+        peerRef: nonempty(result.toBotId) ?? nonempty(call.args.to),
+        peerName: nonempty(result.toBotName),
+        replyTo,
+        subject: nonempty(call.args.subject),
+        ...(embeddedAvatar ? { embeddedAvatar } : {}),
+        ...(embeddedColor ? { embeddedColor } : {}),
+        error: extractToolErrorText(tool, result),
+        ...(silent ? { silent: true } : {}),
+      }
     }
-    return activity
-  }
-  if (!call || normalizeToolCallStatus(tool.status) !== 'completed') return null
-  if (call.name === 'bot_send' && call.args.action === 'send') {
-    if (kivioMcpResultFailed(tool)) return null
-    const result = kivioMcpResult(tool) ?? record(tool.structured_content ?? tool.structuredContent)
+
+    if (status !== 'completed') return null
+    if (botAction === 'reply') {
+      if (silent || result.status !== 'saved') return null
+      const peerName = nonempty(result.toBotName)
+      if (!peerName) return null
+      const toBotId = nonempty(result.toBotId)
+      const requestId = nonempty(result.messageId) ?? nonempty(result.requestId)
+      const targetConversationId = localConversationId(result.targetConversationId)
+      return {
+        resource: 'bot-send',
+        ...(requestId ? { requestId } : {}),
+        ...(toBotId ? { toBotId } : {}),
+        toBotName: peerName,
+        purpose: 'question',
+        ...(targetConversationId ? { targetConversationId } : {}),
+        ...(embeddedAvatar ? { embeddedAvatar } : {}),
+        ...(embeddedColor ? { embeddedColor } : {}),
+      }
+    }
+
     const toBotName = nonempty(result.toBotName) ?? nonempty(call.args.to)
     if (!toBotName) return null
     const rawPurpose = nonempty(result.purpose) ?? nonempty(call.args.purpose) ?? 'handoff'
     const purpose: 'handoff' | 'question' | 'status' =
       rawPurpose === 'question' || rawPurpose === 'status' ? rawPurpose : 'handoff'
     const toBotId = nonempty(result.toBotId)
+    const delivery = result.status
+    const requestId = nonempty(result.messageId)
+    const subject = nonempty(call.args.subject)
+    const targetConversationId = localConversationId(result.targetConversationId)
     return {
       resource: 'bot-send',
+      ...(delivery === 'queued' || delivery === 'deduplicated' || delivery === 'recorded_quietly' ? { delivery } : {}),
+      ...(requestId ? { requestId } : {}),
       ...(toBotId ? { toBotId } : {}),
       toBotName,
       purpose,
-      subject: nonempty(call.args.subject),
-      targetConversationId: localConversationId(result.targetConversationId),
+      ...(subject ? { subject } : {}),
+      ...(targetConversationId ? { targetConversationId } : {}),
+      ...(embeddedAvatar ? { embeddedAvatar } : {}),
+      ...(embeddedColor ? { embeddedColor } : {}),
     }
   }
+
+  if (!call || normalizeToolCallStatus(tool.status) !== 'completed') return null
   const fork = call.name === 'kivio_thread_transfer' && call.args.action === 'fork'
   if (!fork && !['kivio_thread_launch', 'create_threads'].includes(call.name)) return null
   const result = kivioMcpResult(tool)

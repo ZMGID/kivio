@@ -9,7 +9,7 @@ import { normalizeToolCallStatus } from './toolStatus'
 import type { ToolCallRecord } from './types'
 import type { SharedSubagentMember } from './SharedSubagentGroup'
 
-export const OpenDelegatedConversation = createContext<((id: string) => void) | undefined>(undefined)
+export const OpenDelegatedConversation = createContext<((id: string, focusMessageId?: string) => void) | undefined>(undefined)
 
 const statuses = {
   queued: ['已排队', 'Queued'],

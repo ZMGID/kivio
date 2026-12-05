@@ -12,6 +12,14 @@ const MENU_MAX_HEIGHT = 260
 /** 退场动画（--kv-dur-fast）播完再卸载；animationend 未触发时的兜底。 */
 const MENU_EXIT_MS = 200
 
+type SelectMenuRect = {
+  left: number
+  top?: number
+  bottom?: number
+  width: number
+  maxHeight: number
+}
+
 function useSelectMenuRect(
   open: boolean,
   value: string,
@@ -20,39 +28,48 @@ function useSelectMenuRect(
   minWidth = 0,
   compact = false,
 ) {
-  const [menuRect, setMenuRect] = useState<{
-    left: number
-    top?: number
-    bottom?: number
-    width: number
-    maxHeight: number
-  }>({ left: 0, top: 0, width: 0, maxHeight: MENU_MAX_HEIGHT })
+  const [menuRect, setMenuRect] = useState<SelectMenuRect | null>(null)
 
   const updateMenuRect = useCallback(() => {
     const trigger = triggerRef.current
     if (!trigger) return
     const rect = trigger.getBoundingClientRect()
-    const width = minWidth ? Math.min(Math.max(rect.width, minWidth), window.innerWidth - MENU_MARGIN * 2) : rect.width
+    const dialog = trigger.closest<HTMLDialogElement>('dialog[open]')
+    const dialogRect = dialog?.getBoundingClientRect()
+    const hasDialogBounds = Boolean(dialogRect && dialogRect.width > 0 && dialogRect.height > 0)
+    const minX = hasDialogBounds ? Math.max(MENU_MARGIN, dialogRect!.left + MENU_MARGIN) : MENU_MARGIN
+    const maxX = hasDialogBounds ? Math.min(window.innerWidth - MENU_MARGIN, dialogRect!.right - MENU_MARGIN) : window.innerWidth - MENU_MARGIN
+    const minY = hasDialogBounds ? Math.max(MENU_MARGIN, dialogRect!.top + MENU_MARGIN) : MENU_MARGIN
+    const maxY = hasDialogBounds ? Math.min(window.innerHeight - MENU_MARGIN, dialogRect!.bottom - MENU_MARGIN) : window.innerHeight - MENU_MARGIN
+    const maxSpanX = Math.max(0, maxX - minX)
+    const width = minWidth ? Math.min(Math.max(rect.width, minWidth), maxSpanX) : (hasDialogBounds ? Math.min(rect.width, maxSpanX) : rect.width)
     const anchorLeft = compact ? rect.right - width : rect.left
-    const left = minWidth ? Math.max(MENU_MARGIN, Math.min(anchorLeft, window.innerWidth - width - MENU_MARGIN)) : rect.left
-    const viewportH = window.innerHeight
-    const spaceBelow = viewportH - rect.bottom - MENU_GAP - MENU_MARGIN
-    const spaceAbove = rect.top - MENU_GAP - MENU_MARGIN
+    const clampLeft = Boolean(minWidth || hasDialogBounds)
+    const viewportLeft = clampLeft ? Math.max(minX, Math.min(anchorLeft, maxX - width)) : rect.left
+    const spaceBelow = maxY - rect.bottom - MENU_GAP
+    const spaceAbove = rect.top - MENU_GAP - minY
     // 默认向下展开；下方空间不足且上方更宽裕时向上翻转。
     const desiredHeight = Math.min(MENU_MAX_HEIGHT, optionsLength * (compact ? 24 : 28) + 10)
     const flipUp = spaceBelow < desiredHeight && spaceAbove > spaceBelow
     const available = Math.max(flipUp ? spaceAbove : spaceBelow, 0)
     const maxHeight = Math.min(MENU_MAX_HEIGHT, available)
+    // dialog 入场动画期间若带有 transform，fixed 子节点会以 dialog padding-box 为包含块。
+    const dialogTransformed = Boolean(dialog && hasDialogBounds && getComputedStyle(dialog).transform !== 'none')
+    const offsetX = dialogTransformed ? dialogRect!.left + dialog!.clientLeft : 0
+    const offsetY = dialogTransformed ? dialogRect!.top + dialog!.clientTop : 0
+    const containingHeight = dialogTransformed ? dialog!.clientHeight : window.innerHeight
+    const left = viewportLeft - offsetX
     if (flipUp) {
       // 用 bottom 定位让菜单底边贴着按钮向上生长，避免 top 计算后恒等于 MENU_MARGIN 导致飞到窗口顶部。
-      setMenuRect({ left, bottom: viewportH - rect.top + MENU_GAP, width, maxHeight })
+      setMenuRect({ left, bottom: containingHeight - (rect.top - offsetY) + MENU_GAP, width, maxHeight })
     } else {
-      setMenuRect({ left, top: rect.bottom + MENU_GAP, width, maxHeight })
+      setMenuRect({ left, top: rect.bottom - offsetY + MENU_GAP, width, maxHeight })
     }
   }, [triggerRef, minWidth, compact, optionsLength])
 
   useLayoutEffect(() => {
     if (open) updateMenuRect()
+    else setMenuRect(null)
   }, [open, value, optionsLength, updateMenuRect])
 
   return { menuRect, updateMenuRect }
@@ -102,16 +119,35 @@ function useSelectMenuOpen(
       }
     }
     const handleLayoutChange = () => updateMenuRect()
+    const handleScroll = (event: Event) => {
+      const target = event.target
+      if (menuRef.current && target instanceof Node && menuRef.current.contains(target)) return
+      const trigger = triggerRef.current
+      if (trigger && target instanceof HTMLElement && target.contains(trigger)) {
+        const triggerBounds = trigger.getBoundingClientRect()
+        const scrollerBounds = target.getBoundingClientRect()
+        if (scrollerBounds.height > 0 && (triggerBounds.bottom <= scrollerBounds.top || triggerBounds.top >= scrollerBounds.bottom)) {
+          const focusWasInMenu = Boolean(menuRef.current && document.activeElement && menuRef.current.contains(document.activeElement))
+          setOpen(false)
+          if (focusWasInMenu) returnFocusRef.current?.focus({ preventScroll: true })
+          return
+        }
+      }
+      updateMenuRect()
+    }
+    const dialog = triggerRef.current?.closest('dialog[open]')
 
     document.addEventListener('pointerdown', handlePointerDown)
     document.addEventListener('keydown', handleKeyDown)
     window.addEventListener('resize', handleLayoutChange)
-    window.addEventListener('scroll', handleLayoutChange, true)
+    window.addEventListener('scroll', handleScroll, true)
+    dialog?.addEventListener('animationend', handleLayoutChange)
     return () => {
       document.removeEventListener('pointerdown', handlePointerDown)
       document.removeEventListener('keydown', handleKeyDown)
       window.removeEventListener('resize', handleLayoutChange)
-      window.removeEventListener('scroll', handleLayoutChange, true)
+      window.removeEventListener('scroll', handleScroll, true)
+      dialog?.removeEventListener('animationend', handleLayoutChange)
     }
   }, [open, setOpen, triggerRef, menuRef, updateMenuRect, returnFocusRef])
 }
@@ -131,7 +167,7 @@ function SelectMenuPortal({
   open: boolean
   triggerRef: RefObject<HTMLElement | null>
   menuRef: RefObject<HTMLDivElement | null>
-  menuRect: { left: number; top?: number; bottom?: number; width: number; maxHeight: number }
+  menuRect: SelectMenuRect | null
   options: SelectOption[]
   value: string
   onPick: (value: string) => void
@@ -140,8 +176,11 @@ function SelectMenuPortal({
   compact?: boolean
 }) {
   // 关闭后保留一个退场动画的挂载期；退场中的菜单不可交互、不进无障碍树。
-  const [mounted, setMounted] = useState(open)
-  if (open && !mounted) setMounted(true)
+  const lastRectRef = useRef<SelectMenuRect | null>(null)
+  if (menuRect) lastRectRef.current = menuRect
+  const activeRect = menuRect ?? lastRectRef.current
+  const [mounted, setMounted] = useState(false)
+  if (open && menuRect && !mounted) setMounted(true)
   const closing = !open && mounted
   useEffect(() => {
     if (!closing) return
@@ -150,23 +189,29 @@ function SelectMenuPortal({
   }, [closing])
 
   useLayoutEffect(() => {
-    if (!open) return
+    if (!open || !activeRect) return
     const menu = menuRef.current
     const selected = menu?.querySelector<HTMLElement>('[aria-selected="true"]')
     if (menu && selected) {
       menu.scrollTop = Math.max(0, selected.offsetTop - (menu.clientHeight - selected.offsetHeight) / 2)
     }
-  }, [open, value, menuRect.maxHeight, menuRef])
+  }, [open, value, activeRect, menuRef])
 
   // 打开即把焦点放到当前项（没有则第一项），方向键可以直接移动，与原生下拉一致。
   useLayoutEffect(() => {
-    if (!open) return
+    if (!open || !menuRect) return
     const menu = menuRef.current
     const target = menu?.querySelector<HTMLElement>('[aria-selected="true"]') ?? menu?.querySelector<HTMLElement>('[role="option"]')
     target?.focus({ preventScroll: true })
-  }, [open, menuRef])
+  }, [open, menuRect, menuRef])
 
   const handleMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      onClose()
+      return
+    }
     if (event.key === 'Tab') {
       event.preventDefault()
       onClose()
@@ -194,8 +239,8 @@ function SelectMenuPortal({
     items[next].scrollIntoView?.({ block: 'nearest' })
   }
 
-  if (!open && !mounted) return null
-  const flipUp = menuRect.bottom !== undefined
+  if ((!open && !mounted) || !activeRect) return null
+  const flipUp = activeRect.bottom !== undefined
   return createPortal(
     <div
       ref={menuRef as React.RefObject<HTMLDivElement>}
@@ -204,11 +249,11 @@ function SelectMenuPortal({
       data-own-escape={open ? '' : undefined}
       className={`kv-select-menu ${compact ? 'sm' : ''} ${closing ? 'chat-motion-popover-out pointer-events-none' : 'chat-motion-popover'} fixed z-[1000] overflow-y-auto custom-scrollbar`}
       style={{
-        left: menuRect.left,
-        top: menuRect.top,
-        bottom: menuRect.bottom,
-        width: menuRect.width,
-        maxHeight: menuRect.maxHeight,
+        left: activeRect.left,
+        top: activeRect.top,
+        bottom: activeRect.bottom,
+        width: activeRect.width,
+        maxHeight: activeRect.maxHeight,
         ['--chat-popover-origin' as string]: flipUp ? 'bottom center' : 'top center',
         ['--chat-popover-start-y' as string]: flipUp ? '3px' : '-3px',
       }}
@@ -246,7 +291,7 @@ function SelectMenuPortal({
 /**
  * 下拉选择 — 自绘菜单，避免 macOS 原生 select 的系统高亮/勾选反馈和受控状态不同步。
  */
-export function Select({ value, onChange, options, className = '', disabled: disabledProp = false, title, ariaLabel, placeholder = '', triggerIcon, triggerLabel, size = 'md' }: {
+export const Select = forwardRef<HTMLButtonElement, {
   value: string
   onChange: (v: string) => void
   options: SelectOption[]
@@ -259,11 +304,13 @@ export function Select({ value, onChange, options, className = '', disabled: dis
   triggerLabel?: string
   /** 文本工具栏触发器及其菜单的尺寸；小号菜单右侧对齐。 */
   size?: 'md' | 'sm'
+  /** 弹层最小宽度；用于紧凑行内的长选项标题。 */
+  menuMinWidth?: number
   /** 覆盖触发按钮的原生 tooltip（默认显示当前选中项）。 */
   title?: string
   /** 无可关联原生 label 时，为触发按钮提供可访问名称。 */
   ariaLabel?: string
-}) {
+}>(function Select({ value, onChange, options, className = '', disabled: disabledProp = false, title, ariaLabel, placeholder = '', triggerIcon, triggerLabel, size = 'md', menuMinWidth }, forwardedRef) {
   const [open, setOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
@@ -272,12 +319,15 @@ export function Select({ value, onChange, options, className = '', disabled: dis
   const displayTitle = selected?.title || displayLabel
   const disabled = disabledProp || options.length === 0
   const compact = size === 'sm'
-  const { menuRect, updateMenuRect } = useSelectMenuRect(open, value, options.length, triggerRef, triggerIcon || triggerLabel !== undefined ? (compact ? 156 : 200) : 0, compact)
+  const effectiveMinWidth = menuMinWidth ?? (triggerIcon || triggerLabel !== undefined ? (compact ? 156 : 200) : 0)
+  const { menuRect, updateMenuRect } = useSelectMenuRect(open, value, options.length, triggerRef, effectiveMinWidth, compact)
   useSelectMenuOpen(open, setOpen, triggerRef, menuRef, updateMenuRect)
 
   const triggerProps = {
     ref: (node: HTMLButtonElement | null) => {
       triggerRef.current = node
+      if (typeof forwardedRef === 'function') forwardedRef(node)
+      else if (forwardedRef) forwardedRef.current = node
       // Recheck after each commit: portalled options bypass a disabled fieldset.
       if (open && node?.matches(':disabled')) setOpen(false)
     },
@@ -286,6 +336,12 @@ export function Select({ value, onChange, options, className = '', disabled: dis
       if (!event.currentTarget.matches(':disabled')) setOpen(v => !v)
     },
     onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (open && event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        setOpen(false)
+        return
+      }
       if (event.currentTarget.matches(':disabled')) return
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Enter' || event.key === ' ') {
         event.preventDefault()
@@ -343,7 +399,7 @@ export function Select({ value, onChange, options, className = '', disabled: dis
       />
     </div>
   )
-}
+})
 
 /**
  * 可输入 + 右侧下拉箭头（获取模型列表后用）。

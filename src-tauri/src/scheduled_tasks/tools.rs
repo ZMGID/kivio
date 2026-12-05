@@ -310,12 +310,12 @@ fn dispatch<R: Runtime>(
                 Some(&task),
             )?;
             emit_changed(app, &saved.id, None);
-            Ok(json!({ "updated": describe(&saved) }))
+            Ok(json!({ "updated": describe(&saved), "previousEnabled": task.enabled }))
         }
         ScheduleAction::Delete(args) => {
-            svc.delete_checked(&args.id, Some(conversation_id))?;
-            emit_changed(app, &args.id, None);
-            Ok(json!({ "deleted": args.id }))
+            let task = svc.delete_checked(&args.id, Some(conversation_id))?;
+            emit_changed(app, &task.id, None);
+            Ok(json!({ "deleted": task.id, "taskName": task.name }))
         }
         ScheduleAction::RunNow(args) => {
             let task = svc
@@ -324,7 +324,8 @@ fn dispatch<R: Runtime>(
                 .filter(|task| task.conversation_id == conversation_id)
                 .ok_or(TASK_NOT_BOUND)?;
             validate_automation_prompt(&task.prompt)?;
-            Ok(json!({ "run": start(task)? }))
+            let name = task.name.clone();
+            Ok(json!({ "run": start(task)?, "taskName": name }))
         }
     }
 }
@@ -535,6 +536,16 @@ mod tests {
 
         let updated = call("caller", false, update).unwrap();
         assert_eq!(updated["updated"]["name"], "Cabinet reminder");
+        for enabled in [false, true] {
+            let changed = call(
+                "caller",
+                false,
+                json!({ "action": "update", "id": id, "enabled": enabled }),
+            )
+            .unwrap();
+            assert_eq!(changed["previousEnabled"], !enabled);
+            assert_eq!(changed["updated"]["enabled"], enabled);
+        }
         let due = svc.get(id).unwrap().next_run_at.unwrap();
         let (fires, missed) = svc.claim_due(due);
         assert!(missed.is_empty());
@@ -557,7 +568,9 @@ mod tests {
             .contains("定时任务触发"));
         assert!(call("caller", false, json!({ "action": "list" })).is_ok());
         svc.end_send(&run.id);
-        assert_eq!(call("caller", false, delete).unwrap()["deleted"], id);
+        let deleted = call("caller", false, delete).unwrap();
+        assert_eq!(deleted["deleted"], id);
+        assert_eq!(deleted["taskName"], "Cabinet reminder");
         assert_eq!(
             call("caller", false, json!({ "action": "list" })).unwrap()["tasks"][0]["id"],
             other_task_id
@@ -619,7 +632,7 @@ mod tests {
             "caller",
             false,
             json!({
-                "action": "create", "prompt": "Check the supply cabinet", "delay_minutes": 20,
+                "action": "create", "name": "Cabinet reminder", "prompt": "Check the supply cabinet", "delay_minutes": 20,
             }),
         )
         .unwrap();
@@ -634,6 +647,8 @@ mod tests {
         )
         .unwrap();
         let run_id = result["run"]["id"].as_str().unwrap();
+        assert_eq!(result["taskName"], "Cabinet reminder");
+        assert_eq!(result["run"]["status"], "queued");
         assert_eq!(service.get(id).unwrap().next_run_at, original.next_run_at);
         let recorded = service
             .runs(id)

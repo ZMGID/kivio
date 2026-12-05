@@ -214,6 +214,9 @@ export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
+  botDirectMessage?: import('../api/botContracts').BotDirectMessageRef | null
+  bot_direct_message?: import('../api/botContracts').BotDirectMessageRef | null
+  botDirectReplyTo?: string | null
   irc_message?: import('../generated/chatProtocol').SubagentIrcMessage | null
   ircMessage?: import('../generated/chatProtocol').SubagentIrcMessage | null
   attachments?: Attachment[]

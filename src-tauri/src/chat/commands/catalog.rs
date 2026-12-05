@@ -1096,6 +1096,8 @@ pub(crate) async fn chat_import_external_conversation(
             turn_model: None,
             turn_diff: None,
             delegation_task_id: None,
+            bot_direct_reply_to: None,
+            bot_direct_message: None,
             irc_message: None,
             id: format!("msg_{}", Uuid::new_v4()),
             role: role.to_string(),

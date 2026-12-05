@@ -36,6 +36,13 @@ impl MemoryTurnRegistry {
             .clone()
     }
 
+    pub(crate) fn is_active_bot_turn(&self, bot_id: &str, conversation_id: &str) -> bool {
+        self.active_turns
+            .lock()
+            .get(conversation_id)
+            .is_some_and(|turn| turn.bot_id == bot_id)
+    }
+
     pub fn has_active_turn_for_bot(&self, bot_id: &str) -> bool {
         self.active_turns
             .lock()

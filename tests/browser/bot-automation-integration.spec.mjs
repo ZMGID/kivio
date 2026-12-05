@@ -1,8 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-test('Bot & Automation live browser E2E: list status badges, run-finished recovery, canvas Bot runtime slot, and RightDock integration', async ({
-  page,
-}, testInfo) => {
+test.beforeEach(async ({ page }) => {
   page.on('pageerror', (err) => console.error('PAGEERROR:', err))
   await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' })
   await page.setViewportSize({ width: 1380, height: 900 })
@@ -25,6 +23,15 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
     const botId = 'bot_chief_1'
     const homeConvId = 'conv_bot_home_1'
     const topicConvId = 'conv_bot_topic_2'
+    const peerId = 'bot_ops_2'
+    const outgoing = { messageId: 'msg_dm_question', threadId: 'msg_dm_question', senderBotId: botId, recipientBotId: peerId }
+    const incoming = { messageId: 'msg_dm_answer', threadId: outgoing.threadId, senderBotId: peerId, recipientBotId: botId }
+    const emails = [
+      { ...outgoing, sequence: 1, subject: '确认注册邮件', body: '今天的注册邮件到了吗？', createdAt: 1700000200, deliveryState: 'delivered', hasReply: true },
+      { ...incoming, sequence: 2, replyTo: outgoing.messageId, subject: '确认注册邮件', body: '工作邮箱十点收到确认信。', createdAt: 1700000201, deliveryState: 'delivered' },
+      { ...outgoing, messageId: 'msg_dm_weekly', threadId: 'msg_dm_weekly', sequence: 3, subject: '核对周报', body: '周报草稿也需要确认。', createdAt: 1700000202, deliveryState: 'failed' },
+      { ...outgoing, messageId: 'msg_dm_archived', threadId: 'msg_dm_archived', sequence: 4, subject: '已归档的话题', body: '请更新这件事的接收话题。', createdAt: 1700000203, deliveryState: 'needs_topic', targetConversationId: 'archived_target', bindingVersion: 1 },
+    ]
 
     const homeConv = {
       id: homeConvId,
@@ -44,6 +51,14 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
           content: '你好枳萌！早间数据抓取流已关联到待办看板，随时可以运行或查看。',
           timestamp: 1700000200,
         },
+        { id: 'human_request', role: 'user', content: '问一下执行跟进专员。', timestamp: 1700000200 },
+        { id: 'outbound', role: 'assistant', content: '我去问问。', timestamp: 1700000200, tool_calls: [{
+          id: 'outbound_call', name: 'bot_send', source: 'native', status: 'completed',
+          arguments: JSON.stringify({ action: 'send', purpose: 'question', to: peerId, subject: '确认注册邮件' }),
+          structured_content: { messageId: outgoing.messageId, botDirectMessage: outgoing, toBotName: '执行跟进专员' },
+        }] },
+        { id: incoming.messageId, role: 'user', content: '工作邮箱十点收到确认信。', botDirectMessage: incoming, timestamp: 1700000201 },
+        { id: 'summary', role: 'assistant', content: '确认信已到。', timestamp: 1700000202 },
       ],
     }
 
@@ -124,6 +139,209 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
       workingCount: 0,
       waitingCount: 0,
       unseenItemActivity: false,
+    }
+
+    const bot3Record = {
+      ...bot2Record,
+      id: 'bot_writer_3',
+      slug: 'x-writer',
+      name: 'X AI 笔杆',
+      avatar: { kind: 'mascot', id: 'seahorse' },
+      color: '#1d6bf0',
+      homeConversationId: 'conv_bot_home_3',
+      paused: true,
+      sortOrder: 2,
+    }
+
+    const bot4Record = {
+      ...bot2Record,
+      id: 'bot_design_4',
+      slug: 'visual-designer',
+      name: '视觉设计师',
+      avatar: {
+        kind: 'image',
+        dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAFElEQVQYV2NkYGD4z4AHMP7//x8AF6gH/e4nS2oAAAAASUVORK5CYII=',
+      },
+      color: '#6d48e5',
+      homeConversationId: 'conv_bot_home_4',
+      paused: false,
+      sortOrder: 3,
+    }
+
+    topicConv.messages = [
+      {
+        id: 'topic_u1',
+        role: 'user',
+        content: '好了，我要去睡觉了，过几天我要查看一下成果。你这几天就搞这个事吧。',
+        timestamp: 1700000300,
+      },
+      {
+        id: 'topic_a1',
+        role: 'assistant',
+        content: '好，你去睡。这几天我自己推进，有实质性进展再短报你。',
+        timestamp: 1700000301,
+        tool_calls: [
+          {
+            id: 'tc_query_sched_list',
+            name: 'schedule',
+            source: 'native',
+            status: 'completed',
+            arguments: JSON.stringify({ action: 'list' }),
+            structured_content: { tasks: [] },
+          },
+          {
+            id: 'tc_query_bot_list',
+            name: 'bot_send',
+            source: 'native',
+            status: 'completed',
+            arguments: JSON.stringify({ action: 'list' }),
+            structured_content: { bots: [] },
+          },
+          {
+            id: 'tc_dm_writer',
+            name: 'bot_send',
+            source: 'native',
+            status: 'completed',
+            arguments: JSON.stringify({ action: 'send', purpose: 'handoff', to: 'bot_writer_3', subject: '晨间样帖' }),
+            structured_content: {
+              messageId: 'msg_dm_topic_writer',
+              botDirectMessage: {
+                messageId: 'msg_dm_topic_writer',
+                threadId: 'msg_dm_topic_writer',
+                senderBotId: botId,
+                recipientBotId: 'bot_writer_3',
+              },
+            },
+          },
+          {
+            id: 'tc_legacy_design',
+            name: 'bot_send',
+            source: 'native',
+            status: 'completed',
+            arguments: JSON.stringify({ action: 'send', purpose: 'question', to: '@visual-designer', subject: '海报尺寸' }),
+            structured_content: {
+              status: 'queued',
+              toBotName: '视觉设计师',
+              purpose: 'question',
+              targetConversationId: 'conv_bot_home_4',
+            },
+          },
+          {
+            id: 'tc_sched_create',
+            name: 'schedule',
+            source: 'native',
+            status: 'completed',
+            arguments: JSON.stringify({ action: 'create', name: 'Kivio 2000星推广跟进', prompt: '推进推广' }),
+            structured_content: {
+              created: { id: 'sched_topic_weekly', name: 'Kivio 2000星推广跟进', nextRunAt: '2026-12-06 10:00' },
+            },
+          },
+        ],
+        segments: [
+          { id: 'seg_q1', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'tc_query_sched_list' },
+          { id: 'seg_q2', kind: 'tool', phase: 'tool_loop', order: 1, tool_call_id: 'tc_query_bot_list' },
+          { id: 'seg_t1', kind: 'text', phase: 'plain', order: 2, text: '好，你去睡。这几天我自己推进，有实质性进展再短报你。' },
+          { id: 'seg_dm_w', kind: 'tool', phase: 'tool_loop', order: 3, tool_call_id: 'tc_dm_writer' },
+          { id: 'seg_dm_d', kind: 'tool', phase: 'tool_loop', order: 4, tool_call_id: 'tc_legacy_design' },
+          { id: 'seg_sc_c', kind: 'tool', phase: 'tool_loop', order: 5, tool_call_id: 'tc_sched_create' },
+        ],
+      },
+      {
+        id: 'msg_dm_topic_incoming',
+        role: 'user',
+        content: '[Bot 私聊]\n> 来自「执行跟进专员」 · 推广排期\n> 已同步排期表。',
+        botDirectMessage: {
+          messageId: 'msg_dm_topic_incoming',
+          threadId: 'msg_dm_topic_writer',
+          senderBotId: peerId,
+          recipientBotId: botId,
+        },
+        timestamp: 1700000302,
+      },
+      {
+        id: 'topic_u2',
+        role: 'user',
+        content: '现在就开工，先暂停旧任务再手动跑一次巡检。',
+        timestamp: 1700000303,
+      },
+      {
+        id: 'topic_a2',
+        role: 'assistant',
+        content: '推广小队和群已经建好，最新代码已拉到本地，正在干。',
+        timestamp: 1700000304,
+        tool_calls: [
+          {
+            id: 'tc_sched_pause',
+            name: 'schedule',
+            source: 'native',
+            status: 'completed',
+            arguments: JSON.stringify({ action: 'update', id: 'sched_topic_weekly', enabled: false }),
+            structured_content: {
+              updated: { id: 'sched_topic_weekly', name: 'Kivio 2000星推广跟进', enabled: false },
+              previousEnabled: true,
+            },
+          },
+          {
+            id: 'tc_sched_resume',
+            name: 'schedule',
+            source: 'native',
+            status: 'completed',
+            arguments: JSON.stringify({ action: 'update', id: 'sched_topic_weekly', enabled: true }),
+            structured_content: {
+              updated: { id: 'sched_topic_weekly', name: 'Kivio 2000星推广跟进', enabled: true },
+              previousEnabled: false,
+            },
+          },
+          {
+            id: 'tc_sched_run',
+            name: 'schedule',
+            source: 'native',
+            status: 'completed',
+            arguments: JSON.stringify({ action: 'run_now', id: 'sched_topic_weekly' }),
+            structured_content: {
+              run: { id: 'run_topic_manual_1', taskId: 'sched_topic_weekly', status: 'queued' },
+              taskName: 'Kivio 2000星推广跟进',
+            },
+          },
+          {
+            id: 'tc_sched_delete',
+            name: 'schedule',
+            source: 'native',
+            status: 'completed',
+            arguments: JSON.stringify({ action: 'delete', id: 'sched_old_daily' }),
+            structured_content: { deleted: 'sched_old_daily', taskName: '旧版晨报提醒' },
+          },
+          {
+            id: 'tc_sched_running',
+            name: 'schedule',
+            source: 'native',
+            status: 'running',
+            arguments: JSON.stringify({ action: 'create', name: '晚间数据复盘', prompt: '复盘数据' }),
+          },
+          {
+            id: 'tc_sched_failed',
+            name: 'schedule',
+            source: 'native',
+            status: 'error',
+            arguments: JSON.stringify({ action: 'create', name: '越权测试任务', prompt: '/compact' }),
+            error: '提示词不能包含斜杠命令',
+          },
+        ],
+        segments: [
+          { id: 'seg_p', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'tc_sched_pause' },
+          { id: 'seg_r', kind: 'tool', phase: 'tool_loop', order: 1, tool_call_id: 'tc_sched_resume' },
+          { id: 'seg_rn', kind: 'tool', phase: 'tool_loop', order: 2, tool_call_id: 'tc_sched_run' },
+          { id: 'seg_del', kind: 'tool', phase: 'tool_loop', order: 3, tool_call_id: 'tc_sched_delete' },
+          { id: 'seg_ing', kind: 'tool', phase: 'tool_loop', order: 4, tool_call_id: 'tc_sched_running' },
+          { id: 'seg_err', kind: 'tool', phase: 'tool_loop', order: 5, tool_call_id: 'tc_sched_failed' },
+          { id: 'seg_t2', kind: 'text', phase: 'plain', order: 6, text: '推广小队和群已经建好，最新代码已拉到本地，正在干。' },
+        ],
+      },
+    ]
+
+    let scheduledLiveRuns = []
+    window.__setScheduledLiveRuns = (runs) => {
+      scheduledLiveRuns = runs
     }
 
     const botItems = [
@@ -332,6 +550,9 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
             }
           case 'chat_sidebar_conversations':
           case 'chat_get_conversations':
+            if (args?.botId === peerId) return { success: true, conversations: [
+              { id: 'peer_inbox', title: '接收新话题', bot_id: peerId, archived: false },
+            ] }
             return {
               success: true,
               conversations: [...conversations.values()].map((c) => ({
@@ -360,6 +581,10 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
           case 'chat_pending_delegation_parents':
           case 'chat_dsh_custom_presets':
             return []
+          case 'scheduled_task_runs':
+            return []
+          case 'scheduled_task_webhook_status':
+            return { active: false, url: null, method: 'POST' }
           case 'scheduled_tasks_snapshot':
             return {
               tasks: [
@@ -381,7 +606,7 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
                   updatedAt: 1700000100,
                 },
               ],
-              liveRuns: [],
+              liveRuns: structuredClone(scheduledLiveRuns),
             }
           case 'chat_detect_external_agents':
             return {
@@ -442,6 +667,7 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
             return { success: true, conversation: conversations.get(args.id || args.conversationId) }
           case 'chat_get_context_stats':
             return { success: true, contextState: { usedTokens: 320, maxTokens: 128000 } }
+          case 'chat_sync_state':
           case 'chat_sync_protocol':
           case 'chat_sync_conversation':
             return { protocolVersion: 1, conversationRevision: 2, missingRunIds: [], runs: [] }
@@ -457,7 +683,37 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
 
           // ===== Bots IPC =====
           case 'bots_get_snapshot':
-            return { bots: [structuredClone(botRecord), structuredClone(bot2Record)] }
+            return {
+              bots: [
+                structuredClone(botRecord),
+                structuredClone(bot2Record),
+                structuredClone(bot3Record),
+                structuredClone(bot4Record),
+              ],
+            }
+          case 'bot_dm_contacts':
+            return [{ botId: peerId, name: '执行跟进专员' }]
+          case 'bot_dm_rebind': {
+            const row = emails.find(m => m.messageId === args.messageId && m.senderBotId === args.botId)
+            if (row?.deliveryState !== 'needs_topic' || row.bindingVersion !== args.bindingVersion || args.conversationId !== 'peer_inbox') {
+              throw new Error('Invalid receiving topic or binding version')
+            }
+            row.targetConversationId = args.conversationId
+            row.bindingVersion++
+            row.deliveryState = 'pending'
+            return null
+          }
+          case 'bot_dm_retry': {
+            const row = emails.find(m => m.messageId === args.messageId && m.senderBotId === args.botId)
+            if (!row || row.deliveryState !== 'failed') throw new Error('No failed message for this sender')
+            row.deliveryState = 'delivered'
+            return null
+          }
+          case 'bot_dm_page': {
+            const rows = args.limit === 1 ? emails.filter(m => m.messageId === args.messageId)
+              : emails.filter(m => !args.threadId || m.threadId === args.threadId)
+            return { messages: rows, hasEarlier: false, hasLater: false }
+          }
           case 'bots_list_templates':
             return []
           case 'bots_list_items':
@@ -518,6 +774,123 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
     }
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
   })
+})
+
+test('Bot chat receipts open the exact original message and preserve the main chat draft', async ({ page }, testInfo) => {
+  await page.goto('/scripts/fixtures/chat-bots.html#chat/automations')
+  await page.getByRole('region', { name: 'Bots' }).getByText('首席日常助理').first().click()
+  const editor = page.locator('.ProseMirror[contenteditable=true]').first()
+  await editor.fill('请顺便查一下明天的安排')
+  const privateChat = page.getByRole('region', { name: '首席日常助理 ⇄ 执行跟进专员' })
+  for (const [direction, text] of [['已发消息给', '今天的注册邮件到了吗？'], ['消息来自', '工作邮箱十点收到确认信。']]) {
+    const receipt = page.getByRole('button', { name: new RegExp(direction + '.*执行跟进专员') })
+    await receipt.scrollIntoViewIfNeeded()
+    const viewport = page.locator('.chat-scroll-viewport').first()
+    const before = await viewport.evaluate(node => node.scrollTop)
+    const route = page.url()
+    await receipt.click()
+    expect(page.url()).toBe(route)
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.getByRole('heading', { name: '首席日常助理 ⇄ 执行跟进专员' })).toBeVisible()
+    expect(await editor.evaluate(node => Boolean(node.closest('[inert]')))).toBe(true)
+    await expect(page.getByRole('region', { name: 'Bots' })).toBeVisible()
+    expect(await privateChat.evaluate(node => Boolean(node.closest('.chat-main-pane')))).toBe(true)
+    await expect(privateChat.locator('article[aria-current=true]')).toContainText(text)
+    await expect(privateChat.getByRole('button', { name: '查看全部往来' })).toHaveCount(0)
+    for (const [body, outgoing] of [['今天的注册邮件到了吗？', true], ['工作邮箱十点收到确认信。', false]]) {
+      const row = privateChat.getByRole('article').filter({ hasText: body })
+      const bounds = await row.evaluate(node => {
+        const bubble = node.querySelector('.kv-bot-direct-bubble').getBoundingClientRect()
+        const avatar = node.querySelector('.kv-bot-direct-avatar').getBoundingClientRect()
+        const name = node.querySelector('.kv-bot-direct-meta > span').getBoundingClientRect()
+        const { left, width } = node.getBoundingClientRect()
+        return {
+          bubbleLeft: bubble.left, bubbleRight: bubble.right, avatarLeft: avatar.left, avatarRight: avatar.right, middle: left + width / 2,
+          avatarCenterY: avatar.top + avatar.height / 2, nameTop: name.top, nameBottom: name.bottom,
+        }
+      })
+      expect(bounds.avatarCenterY).toBeGreaterThanOrEqual(bounds.nameTop)
+      expect(bounds.avatarCenterY).toBeLessThanOrEqual(bounds.nameBottom)
+      if (outgoing) {
+        expect(bounds.avatarLeft).toBeGreaterThan(bounds.bubbleRight)
+        expect(bounds.avatarLeft).toBeGreaterThan(bounds.middle)
+      } else {
+        expect(bounds.avatarRight).toBeLessThan(bounds.bubbleLeft)
+        expect(bounds.avatarRight).toBeLessThan(bounds.middle)
+      }
+    }
+    if (direction === '已发消息给') await page.screenshot({ path: testInfo.outputPath('bot-direct-history.png') })
+    await expect(privateChat.getByText('周报草稿也需要确认。')).toBeVisible()
+    const weekly = privateChat.getByRole('article').filter({ hasText: '周报草稿也需要确认。' })
+    if (direction === '已发消息给') await weekly.getByRole('button', { name: '重试', exact: true }).click()
+    await expect(weekly.getByRole('button', { name: '重试', exact: true })).toHaveCount(0)
+    await expect(weekly).toContainText('已送达')
+    if (direction === '已发消息给') await privateChat.getByRole('button', { name: '关闭聊天' }).click()
+    else await page.keyboard.press('Escape')
+    await expect(editor).toHaveText('请顺便查一下明天的安排')
+    await expect(receipt).toBeFocused()
+    await expect.poll(() => viewport.evaluate(node => node.scrollTop)).toBe(before)
+    await page.setViewportSize({ width: 1041, height: 450 })
+  }
+  await page.getByRole('button', { name: /消息来自.*执行跟进专员/ }).click()
+  await page.getByRole('region', { name: 'Bots' }).getByText('执行跟进专员').first().click()
+  await expect(privateChat).toHaveCount(0)
+  await page.getByRole('region', { name: 'Bots' }).getByText('首席日常助理').first().click()
+  await expect(editor).toHaveText('请顺便查一下明天的安排')
+  await expect(privateChat).toHaveCount(0)
+})
+
+test('An archived receiving topic can be replaced from the original private message', async ({ page }) => {
+  await page.goto('/scripts/fixtures/chat-bots.html#chat/automations')
+  await page.getByRole('region', { name: 'Bots' }).getByText('首席日常助理').first().click()
+
+  // Open RightDock Chats panel and enter All exchanges from the private chat contact entry
+  await page.getByTitle('打开事项看板').click()
+  await page.getByRole('button', { name: '聊天', exact: true }).click()
+  await page.locator('.chat-dock-shell').getByRole('button', { name: '执行跟进专员', exact: true }).click()
+
+  const privateChat = page.getByRole('region', { name: '首席日常助理 ⇄ 执行跟进专员' })
+  const row = privateChat.getByRole('article').filter({ hasText: '请更新这件事的接收话题。' })
+  await expect(row).toContainText('接收话题已失效')
+
+  // Verify narrow viewport responsiveness (no horizontal overflow) and Select menu positioning and Escape in the chat pane
+  await page.setViewportSize({ width: 480, height: 620 })
+  await row.getByRole('button', { name: '选择接收话题' }).click()
+  const topicTrigger = row.getByRole('button', { name: '接收话题', exact: true })
+  await expect(topicTrigger).toBeFocused()
+  await topicTrigger.click()
+
+  const listbox = page.getByRole('listbox')
+  await expect(listbox).toBeVisible()
+  const geometry = await page.evaluate(() => {
+    const dlg = document.querySelector('.kv-bot-direct-chat')
+    const scroller = dlg?.querySelector('.kv-bot-direct-transcript')
+    const menu = document.querySelector('[role="listbox"]')
+    const mr = menu.getBoundingClientRect()
+    return {
+      menuWidth: mr.width,
+      insideWindow: mr.left >= 0 && mr.right <= innerWidth + 1 && mr.top >= 0 && mr.bottom <= innerHeight + 1,
+      noOverflow: dlg.scrollWidth <= dlg.clientWidth && scroller.scrollWidth <= scroller.clientWidth,
+    }
+  })
+  expect(geometry.insideWindow).toBe(true)
+  expect(geometry.noOverflow).toBe(true)
+  expect(geometry.menuWidth).toBeGreaterThanOrEqual(200)
+
+  // First Escape closes only the Select menu and keeps the chat open with focus on the trigger
+  await page.keyboard.press('Escape')
+  await expect(listbox).toHaveCount(0)
+  await expect(privateChat).toBeVisible()
+  await expect(topicTrigger).toBeFocused()
+
+  await topicTrigger.click()
+  await page.getByRole('option', { name: '接收新话题' }).click()
+  await row.getByRole('button', { name: '重新投递' }).click()
+  await expect(row).toContainText('等待投递')
+  await expect(row.getByRole('button', { name: '重新投递' })).toHaveCount(0)
+})
+
+test('Bot & Automation live browser E2E: list status badges, run-finished recovery, canvas Bot runtime slot, and RightDock integration', async ({ page }, testInfo) => {
 
   // 1. 打开「任务 → 自动化」列表：验证「上次成功」与「上次失败」徽标真实渲染（修复 Bug 1）
   await page.goto('/scripts/fixtures/chat-bots.html#chat/automations')
@@ -631,4 +1004,163 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
   await expect(relayRow.getByText('首席日常助理')).toBeVisible()
   await expect(relayRow.getByText('执行跟进专员')).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('05-automation-list-bot-pills.png') })
+})
+
+test('Centered timeline notices verify exact column centering, Bot avatar identities, and scheduled task states', async ({ page }, testInfo) => {
+  await page.goto('/scripts/fixtures/chat-bots.html#chat/automations')
+  await page.getByRole('region', { name: 'Bots' }).getByText('首席日常助理').first().click()
+
+  // Switch to the topic conversation via RightDock -> 聊天 -> 专项周报子话题
+  await page.getByTitle('打开事项看板').click()
+  await page.getByRole('button', { name: '聊天', exact: true }).click()
+  await page.locator('.chat-dock-shell').getByText('专项周报子话题').click()
+  // Close RightDock so main chat column occupies full center stage
+  await page.locator('.chat-dock-shell').getByRole('button', { name: /关闭|收起/ }).first().click().catch(() => {})
+
+  const dmWriterBtn = page.getByRole('button', { name: '已发消息给 X AI 笔杆' })
+  const legacyDesignBtn = page.getByRole('button', { name: '已发消息给 视觉设计师' })
+  const incomingOpsBtn = page.getByRole('button', { name: '消息来自 执行跟进专员' })
+  const createdSchedBtn = page.getByRole('button', { name: '已创建定时任务 Kivio 2000星推广跟进' })
+  const pausedSchedBtn = page.getByRole('button', { name: '已暂停定时任务 Kivio 2000星推广跟进' })
+  const resumedSchedBtn = page.getByRole('button', { name: '已恢复定时任务 Kivio 2000星推广跟进' })
+  const runReqSchedBtn = page.getByRole('button', { name: '已请求运行定时任务 Kivio 2000星推广跟进' })
+  const runningSchedStatus = page.getByRole('status', { name: '正在创建定时任务 晚间数据复盘' })
+  const failedSchedBtn = page.getByRole('button', { name: '创建定时任务失败 越权测试任务' })
+
+  await expect(dmWriterBtn).toBeVisible()
+  await expect(legacyDesignBtn).toBeVisible()
+  await expect(incomingOpsBtn).toBeVisible()
+  await expect(createdSchedBtn).toBeVisible()
+  await expect(pausedSchedBtn).toBeVisible()
+  await expect(resumedSchedBtn).toBeVisible()
+  await expect(runReqSchedBtn).toBeVisible()
+  await expect(page.getByText('已删除定时任务')).toBeVisible()
+  await expect(page.getByText('旧版晨报提醒')).toBeVisible()
+  await expect(runningSchedStatus).toBeVisible()
+  await expect(failedSchedBtn).toBeVisible()
+  await expect(page.getByText('提示词不能包含斜杠命令')).toBeVisible()
+
+  // Pure queries (schedule list, bot_send list) must NOT produce timeline notices; normal notices have no '已送达' clutter
+  await expect(page.locator('.kv-timeline-notice')).toHaveCount(10)
+  await expect(page.locator('.chat-message-list').getByText('已送达')).toHaveCount(0)
+
+  // Verify real browser geometry (horizontal centering across .chat-reading-content & vertical chronological order) + avatar identities
+  const inspection = await page.evaluate(() => {
+    const readingCol = document.querySelector('.chat-message-list .chat-reading-content')
+    const colRect = readingCol.getBoundingClientRect()
+    const colCenterX = colRect.left + colRect.width / 2
+
+    const pills = [...document.querySelectorAll('.kv-timeline-notice .kv-timeline-notice-pill')]
+    const pillOffsets = pills.map((pill) => {
+      const r = pill.getBoundingClientRect()
+      return {
+        text: pill.textContent.trim(),
+        deltaX: Math.abs(r.left + r.width / 2 - colCenterX),
+        top: r.top,
+        bottom: r.bottom,
+      }
+    })
+
+    // Avatar 1: paused mascot Bot (X AI 笔杆) -> real colored SVG (#1d6bf0), NOT greyscale!
+    const writerMomo = [...document.querySelectorAll('[data-timeline-notice="bot-outgoing"] .kv-bot-avatar-momo')][0]
+    const writerFilter = writerMomo ? getComputedStyle(writerMomo).filter : 'missing'
+    const writerBodyFill = writerMomo?.querySelector('.kv-bot-momo-rig > path')?.getAttribute('fill')
+
+    // Avatar 2: emoji Bot (执行跟进专员 -> 🚀)
+    const incomingEmoji = document.querySelector('[data-timeline-notice="bot-incoming"] .kv-bot-avatar-tile')?.textContent?.trim()
+
+    // Avatar 3: custom uploaded image Bot (视觉设计师 -> <img>)
+    const designImg = document.querySelector('[data-timeline-notice="bot-send"] .kv-bot-avatar-tile img')
+    const designImgRect = designImg ? designImg.getBoundingClientRect() : null
+
+    // Chronological vertical order check
+    const findRect = (substr) => {
+      const walker = document.createTreeWalker(document.querySelector('.chat-message-list'), NodeFilter.SHOW_TEXT)
+      while (walker.nextNode()) {
+        if (walker.currentNode.nodeValue?.includes(substr)) {
+          return walker.currentNode.parentElement.getBoundingClientRect()
+        }
+      }
+      return null
+    }
+    const rA1Text = findRect('好，你去睡。这几天我自己推进')
+    const rWriter = pillOffsets.find((p) => p.text.includes('X AI 笔杆'))
+    const rCreated = pillOffsets.find((p) => p.text.includes('已创建定时任务'))
+    const rIncoming = pillOffsets.find((p) => p.text.includes('消息来自'))
+    const rU2Text = findRect('现在就开工，先暂停旧任务')
+    const rPaused = pillOffsets.find((p) => p.text.includes('已暂停定时任务'))
+    const rA2Text = findRect('推广小队和群已经建好')
+
+    return {
+      colWidth: colRect.width,
+      pillOffsets,
+      writerFilter,
+      writerBodyFill,
+      incomingEmoji,
+      designImgSize: designImgRect ? { w: designImgRect.width, h: designImgRect.height } : null,
+      ordered:
+        rA1Text.bottom <= rWriter.top + 2 &&
+        rWriter.bottom <= rCreated.top + 2 &&
+        rCreated.bottom <= rIncoming.top + 2 &&
+        rIncoming.bottom <= rU2Text.top + 2 &&
+        rU2Text.bottom <= rPaused.top + 2 &&
+        rPaused.bottom <= rA2Text.top + 2,
+    }
+  })
+
+  expect(inspection.colWidth).toBeGreaterThan(400)
+  for (const item of inspection.pillOffsets) {
+    expect(item.deltaX, `Pill "${item.text}" should be centered across the chat column`).toBeLessThanOrEqual(2)
+  }
+  expect(inspection.writerFilter).toBe('none')
+  expect(inspection.writerBodyFill).toBe('#1d6bf0')
+  expect(inspection.incomingEmoji).toBe('🚀')
+  expect(inspection.designImgSize?.w).toBeGreaterThanOrEqual(15)
+  expect(inspection.designImgSize?.h).toBeGreaterThanOrEqual(15)
+  expect(inspection.ordered).toBe(true)
+
+  await page.screenshot({ path: testInfo.outputPath('06-centered-timeline-notices-light.png') })
+
+  // Verify live scheduled task run_now state progression via scheduled-tasks-changed IPC events
+  await page.evaluate(() => {
+    const liveRun = {
+      id: 'run_topic_manual_1',
+      taskId: 'sched_topic_weekly',
+      trigger: 'manual',
+      scheduledAt: null,
+      status: 'running',
+      conversationId: 'conv_bot_topic_2',
+      error: null,
+      createdAt: 1700000310,
+      startedAt: 1700000311,
+      finishedAt: null,
+    }
+    window.__setScheduledLiveRuns([liveRun])
+    window.__emitTauriEvent('scheduled-tasks-changed', { taskId: 'sched_topic_weekly', run: liveRun })
+  })
+  await expect(page.getByRole('status', { name: '正在运行定时任务 Kivio 2000星推广跟进' })).toBeVisible()
+
+  await page.evaluate(() => {
+    window.__setScheduledLiveRuns([])
+    window.__emitTauriEvent('scheduled-tasks-changed', {
+      taskId: 'sched_topic_weekly',
+      run: {
+        id: 'run_topic_manual_1',
+        taskId: 'sched_topic_weekly',
+        trigger: 'manual',
+        scheduledAt: null,
+        status: 'succeeded',
+        conversationId: 'conv_bot_topic_2',
+        error: null,
+        createdAt: 1700000310,
+        startedAt: 1700000311,
+        finishedAt: 1700000315,
+      },
+    })
+  })
+  await expect(page.getByRole('button', { name: '已运行定时任务 Kivio 2000星推广跟进' })).toBeVisible()
+
+  // Clicking a confirmed schedule notice navigates to its detail page (#chat/schedules/sched_topic_weekly)
+  await createdSchedBtn.click()
+  await expect(page).toHaveURL(/#chat\/schedules\/sched_topic_weekly$/)
 })

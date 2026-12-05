@@ -3,8 +3,8 @@ import { useWorkDisclosure } from './workDisclosure'
 import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { Button } from '../components/Button'
 import { ExternalSubagentEvents, SubagentTimelineEvents } from './SubagentTimelineEvents'
-import { McpActionReceipt, ScheduledTasksLink } from './McpActionReceipt'
-import { mcpActionReceipt, scheduleCallLabel, type McpActionReceiptData, type ScheduleCall } from './mcpActionReceipts'
+import { McpActionReceipt } from './McpActionReceipt'
+import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
 import { AlertCircle, Brain, ChevronDown, CircleSlash, ExternalLink, ImageOff, XCircle, type LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
 import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
@@ -1123,6 +1123,8 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
   if (raw === 'schedule_list') return t.chatToolScheduleList
   if (raw === 'schedule_update') return t.chatToolScheduleUpdate
   if (raw === 'schedule_delete') return t.chatToolScheduleDelete
+  if (raw === 'schedule_run_now') return t.chatToolScheduleRun
+  if (raw === 'schedule') return t.chatToolScheduleManage
   if (raw === 'schedule_view') return 'View schedule'
   if (raw === 'cron_create') return 'Create cron'
   if (raw === 'cron_delete') return 'Delete cron'
@@ -1976,18 +1978,16 @@ function DefaultToolCallBlock({
   toolCall,
   defaultOpen = false,
   target: automationTarget,
-  scheduleCall,
   extraDetails,
-}: ToolCallBlockProps & { target?: string; extraDetails?: ReactNode; scheduleCall?: ScheduleCall }) {
+}: ToolCallBlockProps & { target?: string; extraDetails?: ReactNode }) {
   const t = useT()
-  const status = scheduleCall?.status ?? normalizeToolCallStatus(toolCall.status)
+  const status = normalizeToolCallStatus(toolCall.status)
   const [open, setOpen] = useWorkDisclosure('tool', toolRecordId(toolCall), defaultOpen)
 
   const webSearch = useMemo(() => webSearchCardView(toolCall), [toolCall])
   const advisor = useMemo(() => structuredAdvisor(toolCall), [toolCall])
   const mcp = useMemo(() => parseMcpToolCall(toolCall), [toolCall])
-  const toolName = scheduleCall ? scheduleCallLabel(t, scheduleCall)
-    : advisor ? 'Advisor' : webSearch?.provider ? `Web search · ${webSearch.provider}` : getToolName(t, toolCall)
+  const toolName = advisor ? 'Advisor' : webSearch?.provider ? `Web search · ${webSearch.provider}` : getToolName(t, toolCall)
   const args = useMemo(() => parsedArguments(toolCall), [toolCall])
   const mcpArgEntries = useMemo(
     () => (mcp && !isKivioToolDraft(toolCall) ? mcpArgumentEntries(args) : []),
@@ -2002,9 +2002,8 @@ function DefaultToolCallBlock({
       : '')
   const argumentSummary = question || searchQuery
   const target = useMemo(
-    () => scheduleCall ? compactText(scheduleCall.target, 140)
-      : automationTarget || compactText(argumentSummary, 140) || getToolTarget(t, toolCall),
-    [scheduleCall, automationTarget, argumentSummary, t, toolCall],
+    () => automationTarget || compactText(argumentSummary, 140) || getToolTarget(t, toolCall),
+    [automationTarget, argumentSummary, t, toolCall],
   )
   const fileMutation = useMemo(() => structuredFileMutation(toolCall), [toolCall])
   const inlineStats = useMemo(
@@ -2099,8 +2098,6 @@ function DefaultToolCallBlock({
             {stats}
           </Button>
         ) : stats}
-        {scheduleCall?.status === 'completed' && (scheduleCall.action === 'create' || scheduleCall.action === 'update')
-          && <ScheduledTasksLink />}
       </div>
 
       {hasDetails && (
@@ -2328,7 +2325,6 @@ export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = fals
 function ToolCallBlockComponent(props: ToolCallBlockProps) {
   const externalAgentId = useContext(ExternalSubagentRuntimeContext)
   const actionReceipt = props.actionReceipt ?? mcpActionReceipt(props.toolCall)
-  if (actionReceipt?.resource === 'schedule-call') return <DefaultToolCallBlock {...props} scheduleCall={actionReceipt} />
   if (actionReceipt) return <McpActionReceipt receipt={actionReceipt} />
   const message = messageFromKivioTool(props.toolCall)
   if (message) {

@@ -33,6 +33,7 @@ export type SendPresentationEvent =
 export type SendIntent = {
   content: string
   attachments: PendingAttachment[]
+  botDirectReplyTo?: string
 } & (
   | { queuedConversation: Conversation }
   | {
@@ -150,6 +151,7 @@ export function createChatSendController({
           lease, content, attachments,
           attachmentSkillId: policy.attachmentSkillId,
           planMessageId: queued ? undefined : intent.planMessageId,
+          botDirectReplyTo: intent.botDirectReplyTo,
         }, {
           ...settlementPorts,
           onOutcome: (outcome) => presentation.present({ kind: 'outcome', conversationId: conversation.id, outcome }),

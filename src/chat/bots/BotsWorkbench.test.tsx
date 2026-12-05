@@ -4,12 +4,15 @@ import { api } from '../../api/tauri'
 import {
   isBotKickoffMessage,
   isBotSyntheticUserMessage,
+  parseBotDirectPromptHeader,
+  parseBotDirectPromptMessageId,
   parseBotSystemTurnMessage,
   summarizeBotSystemTurnPreview,
   type BotItem,
   type BotSummary,
 } from '../../api/botContracts'
 import { mcpActionReceipt } from '../mcpActionReceipts'
+import { McpActionReceipt } from '../McpActionReceipt'
 import { BotSystemTurnCard } from '../MessageBubble'
 import { hasEstablishedRuntime, isPlainBlankConversation } from '../conversationFields'
 import type { Conversation } from '../types'
@@ -23,6 +26,8 @@ vi.mock('../../api/tauri', () => ({
   isTauriRuntime: () => false,
   api: {
     botsGetSnapshot: vi.fn(async () => ({ bots: [] })),
+    botsGetPeerRequest: vi.fn(),
+    onBotPeerChanged: vi.fn(),
     botsListTemplates: vi.fn(async () => [
       {
         id: 'daily_chief',
@@ -209,6 +214,16 @@ describe('BotsWorkbench', () => {
       subject: '整理接口文档与回归验收',
       body: '登录接口已通过自测，请接手整理文档并盯测试验收。',
     })
+
+    const directPromptRaw =
+      '[Bot 私聊]\n> 来自「邮件管家」 · 确认注册邮件\n> 工作邮箱十点收到确认信。\n\n本条消息 ID：msg_dm_1。请用 bot_send(action=reply) 显式发信。'
+    expect(parseBotDirectPromptHeader(directPromptRaw)).toEqual({
+      senderName: '邮件管家',
+      subject: '确认注册邮件',
+    })
+    expect(isBotSyntheticUserMessage(directPromptRaw)).toBe(true)
+    expect(parseBotDirectPromptMessageId(directPromptRaw.replace('> 工作邮箱', '> 本条消息 ID：msg_dm_quoted。\n> 工作邮箱'))).toBe('msg_dm_1')
+    expect(summarizeBotSystemTurnPreview(directPromptRaw)).toBe('来自「邮件管家」的私聊：确认注册邮件')
   })
 
   it('produces bot-send action receipts for both native on-demand and Kivio-server MCP calls', () => {
@@ -237,6 +252,7 @@ describe('BotsWorkbench', () => {
     } as never)
     expect(nativeOnDemandHandoff).toEqual({
       resource: 'bot-send',
+      delivery: 'queued',
       toBotId: 'bot_1',
       toBotName: '日常全能助理',
       purpose: 'handoff',
@@ -265,7 +281,8 @@ describe('BotsWorkbench', () => {
           {
             type: 'text',
             text: JSON.stringify({
-              status: 'queued',
+              status: 'deduplicated',
+              messageId: 'msg_peer_existing',
               toBotId: 'bot_1',
               toBotName: '日常全能助理',
               purpose: 'question',
@@ -277,12 +294,35 @@ describe('BotsWorkbench', () => {
     } as never)
     expect(mcpToolCallQuestion).toEqual({
       resource: 'bot-send',
+      delivery: 'deduplicated',
+      requestId: 'msg_peer_existing',
       toBotId: 'bot_1',
       toBotName: '日常全能助理',
       purpose: 'question',
       subject: '核对客户名单路径',
       targetConversationId: 'conv_bot_home_1',
     })
+  })
+
+  it('updates the original handoff card when its reply status changes', async () => {
+    let changed: ((id: string) => void) | undefined
+    const stopListening = vi.fn()
+    vi.mocked(api.onBotPeerChanged).mockImplementationOnce(async listener => {
+      changed = listener
+      return stopListening
+    })
+    vi.mocked(api.botsGetPeerRequest)
+      .mockResolvedValueOnce({ phase: 'working', detail: 'Review started' })
+      .mockResolvedValueOnce({ phase: 'reply_failed', detail: 'Source conversation is read-only' })
+    const { unmount } = render(<McpActionReceipt receipt={{
+      resource: 'bot-send', toBotName: 'Reviewer', purpose: 'handoff',
+      delivery: 'queued', requestId: 'msg_peer_review', subject: 'Review the draft',
+    }} />)
+    expect(await screen.findByText('Review started')).toBeVisible()
+    act(() => changed?.('msg_peer_review'))
+    expect(await screen.findByText('Source conversation is read-only')).toBeVisible()
+    unmount()
+    expect(stopListening).toHaveBeenCalledOnce()
   })
 
   it('renders Bot avatar when sender Bot exists, falls back to icon for ordinary chats, and collapses long bodies', () => {
@@ -300,12 +340,15 @@ describe('BotsWorkbench', () => {
     })
 
     const shortReply = parseBotSystemTurnMessage(
-      '[跨数字员工问题回执 · 来自「小D」]\n对方已答复：\n<peer_bot_reply from="小D">\nonboarding-template.csv 精确字节数为 25 字节。\n</peer_bot_reply>',
+      '[跨数字员工问题回执 · 来自「小D」 (conv: `conv_xiaod`) (message: `msg_peer_question`)]\n对方已答复：\n<peer_bot_reply from="小D">\nonboarding-template.csv 精确字节数为 25 字节。\n</peer_bot_reply>',
     )!
     expect(shortReply.kind).toBe('peer_reply')
+    const openSource = vi.fn()
     const { container, rerender } = render(
-      <BotSystemTurnCard turn={shortReply as Exclude<typeof shortReply, { kind: 'kickoff' }>} zh />,
+      <BotSystemTurnCard turn={shortReply as Exclude<typeof shortReply, { kind: 'kickoff' }>} zh onOpenSourceConversation={openSource} />,
     )
+    fireEvent.click(screen.getByRole('button', { name: '查看来源对话' }))
+    expect(openSource).toHaveBeenCalledWith('conv_xiaod', 'msg_peer_question')
     expect(container.querySelector('.kv-bot-avatar-momo')).not.toBeNull()
     expect(screen.queryByTestId('bot-system-fallback-icon')).toBeNull()
     expect(screen.queryByRole('button', { name: '展开全文' })).toBeNull()

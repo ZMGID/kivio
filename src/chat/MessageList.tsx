@@ -19,10 +19,12 @@ import type { AgentPlanState, ChatMessage, ChatToolArtifact, Conversation, Conve
 import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import type { QueuedMessage } from './hooks/useMessageQueue'
 import { QueuedMessages } from './QueuedMessages'
-import { isNativeTaskToolCall, isSubagentTimelineSegment, userSteerId, userFollowUpId } from './segments'
+import { isNativeTaskToolCall, isSubagentTimelineSegment, toolRecordId, userSteerId, userFollowUpId } from './segments'
 import { MessageBubble, type TurnWorkDisclosure } from './MessageBubble'
 import { MessagePromptSenderContext } from './messagePromptSender'
 import { DelegationProjectionContext, isDelegationPending, OpenDelegatedConversation, useDelegationProjection } from './delegation'
+import { botDirectMessageRef, parseBotDirectPromptHeader } from '../api/botContracts'
+import { BotDirectReceiptOwners, BotDirectReplyTargets, directMessageReceipt } from './mcpActionReceipts'
 import { DegradedAnswerCard } from './DegradedAnswerCard'
 import { MessageGroup } from './MessageGroup'
 import { useMultiAnswerViewMode } from './multiAnswerViewMode'
@@ -125,7 +127,7 @@ export interface MessageListProps {
   agentHandoffs?: Conversation['agent_handoffs']
   externalHistory?: Conversation['external_history']
   forkOrigin?: Conversation['forked_from']
-  onOpenConversation?: (id: string) => void
+  onOpenConversation?: (id: string, focusMessageId?: string) => void
   historyGap?: Conversation['history_gap']
   historyStart?: number
   historyRevision?: number
@@ -445,10 +447,51 @@ function MessageListBase({
   }, [completeDirectory, conversationId, historyRevision, paged, railInterest])
   // Subagent reports enter model context; their visible results live in task cards.
   // Match the reserved receipt identity, not quoted report text in ordinary messages.
-  const messages = useMemo(() => storedMessages.filter(message => {
-    if (message.role === 'assistant' && message.id.startsWith('subagent-result-')) return false
-    return !(message.irc_message ?? message.ircMessage) || Boolean(message.segments?.some(isSubagentTimelineSegment))
-  }), [storedMessages])
+  const messages = useMemo(() => {
+    const seenIncomingDirectIds = new Set<string>()
+    return storedMessages.filter(message => {
+      if (message.role === 'assistant' && message.id.startsWith('subagent-result-')) return false
+      if (message.role === 'user') {
+        const directId = botDirectMessageRef(message.botDirectMessage ?? message.bot_direct_message)?.messageId
+        if (directId) {
+          if (seenIncomingDirectIds.has(directId)) return false
+          seenIncomingDirectIds.add(directId)
+        }
+      }
+      return !(message.irc_message ?? message.ircMessage) || Boolean(message.segments?.some(isSubagentTimelineSegment))
+    })
+  }, [storedMessages])
+  const { botDirectReceiptOwners, botDirectReplyTargets } = useMemo(() => {
+    const owners = new Map<string, { messageId: string; toolId: string }>()
+    const replyTargets = new Map<string, { peerBotId?: string; peerName?: string }>()
+    for (const message of messages) {
+      if (message.role === 'user') {
+        const incoming = botDirectMessageRef(message.botDirectMessage ?? message.bot_direct_message)
+        if (incoming) {
+          const header = parseBotDirectPromptHeader(message.content)
+          replyTargets.set(incoming.messageId, {
+            peerBotId: incoming.senderBotId,
+            peerName: header?.senderName,
+          })
+        }
+      }
+      for (const tool of message.tool_calls ?? message.toolCalls ?? []) {
+        const receipt = directMessageReceipt(tool)
+        if (!receipt) continue
+        const id = receipt.reference.messageId
+        if (!replyTargets.has(id)) {
+          replyTargets.set(id, {
+            peerBotId: receipt.reference.recipientBotId,
+            peerName: receipt.peerName,
+          })
+        }
+        if (!receipt.silent && !owners.has(id)) {
+          owners.set(id, { messageId: message.id, toolId: toolRecordId(tool) })
+        }
+      }
+    }
+    return { botDirectReceiptOwners: owners, botDirectReplyTargets: replyTargets }
+  }, [messages])
   const conversationArtifactsById = useMemo(() => {
     const artifacts = new Map(historyArtifacts.map(artifact => [artifactId(artifact), artifact]))
     for (const message of messages) {
@@ -3174,7 +3217,7 @@ function MessageListBase({
         )}
         <div className="chat-reading-content">
           <QueuedMessages messages={visibleInjections} conversationId={conversationId} lang={lang}
-            canInsert={canInsertQueuedMessage} onInsert={onInsertQueuedMessage}
+            canInsert={canInsertQueuedMessage} running={streaming} onInsert={onInsertQueuedMessage}
             onRemove={onRemoveQueuedMessage} onRestore={onRestoreQueuedMessage} />
         </div>
         <div ref={tailSpacerRef} aria-hidden="true" style={{ height: LIST_EDGE_PADDING_PX }} />
@@ -3228,6 +3271,8 @@ function MessageListBase({
         <ScrollFollowingContext.Provider value={followContext}>
         <OpenDelegatedConversation.Provider value={onOpenConversation}>
         <DelegationProjectionContext.Provider value={delegationProjection}>
+        <BotDirectReceiptOwners.Provider value={botDirectReceiptOwners}>
+        <BotDirectReplyTargets.Provider value={botDirectReplyTargets}>
         <div ref={setContentEl} className={`chat-message-list-inner mx-auto w-full px-6 ${hasWideGroups ? 'chat-message-list-inner--wide' : 'max-w-4xl'}`}>
           <div data-chat-rows-root className="relative w-full">
             <div ref={historySizerRef} aria-hidden="true" style={{ height: historySize }} />
@@ -3236,6 +3281,8 @@ function MessageListBase({
             </div>
           </div>
         </div>
+        </BotDirectReplyTargets.Provider>
+        </BotDirectReceiptOwners.Provider>
         </DelegationProjectionContext.Provider>
         </OpenDelegatedConversation.Provider>
         </ScrollFollowingContext.Provider>

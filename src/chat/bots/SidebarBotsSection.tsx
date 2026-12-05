@@ -470,8 +470,8 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     async (bot: BotSummary) => {
       const ok = await confirmDialog({
         message: zh
-          ? `确定删除数字员工「${bot.name}」吗？它的对话与事项记录将被清理（家目录默认保留在磁盘上以防误删）。`
-          : `Delete bot "${bot.name}"? Its chats and items will be removed (its home folder is kept on disk).`,
+          ? `确定删除数字员工「${bot.name}」吗？它的对话、事项以及双方的私聊记录都会被删除。家目录文件将保留在磁盘上。`
+          : `Delete bot "${bot.name}"? Its chats, items, and both sides of its private chat history will be deleted. Its home folder stays on disk.`,
         confirmLabel: zh ? '删除' : 'Delete',
         danger: true,
       })

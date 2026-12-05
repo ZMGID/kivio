@@ -16,6 +16,9 @@ use super::types::{
     BotSummary, BotTemplate, BotTidyUpConfig, BotUpdateInput, BotsSnapshot,
 };
 
+#[path = "direct_store.rs"]
+pub(crate) mod direct;
+
 const DEFAULT_MEMORY_MD: &str =
     "# Memory\n\n一行一条事实（带 YYYY-MM-DD 日期），最新在前；长篇专题笔记放入 memory/<topic>.md。\n";
 
@@ -1202,6 +1205,22 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_bot_requests_pair
             ON bot_requests(from_bot_id, to_bot_id, created_at DESC);
 
+        CREATE TABLE IF NOT EXISTS bot_peer_mail (
+            message_id           TEXT PRIMARY KEY,
+            request_id           TEXT NOT NULL REFERENCES bot_requests(message_id) ON DELETE CASCADE,
+            source_conversation  TEXT NOT NULL,
+            target_conversation  TEXT NOT NULL,
+            kind                 TEXT NOT NULL CHECK(kind IN ('request','accepted','progress','needs_input','completed','failed')),
+            body                 TEXT NOT NULL,
+            delivery             TEXT NOT NULL DEFAULT 'pending' CHECK(delivery IN ('pending','queued','running','delivered','failed')),
+            error                TEXT,
+            attempts             INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at      INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_peer_mail_request ON bot_peer_mail(request_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_peer_mail_pending
+            ON bot_peer_mail(next_attempt_at) WHERE delivery IN ('pending','queued','running');
+
         CREATE TABLE IF NOT EXISTS bot_memory_history (
             id               TEXT PRIMARY KEY,
             bot_id           TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -1248,7 +1267,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             .map_err(|e| format!("migrate bot_item_links for automation kind: {e}"))?;
         }
     }
-    Ok(())
+    direct::init_schema(conn)
 }
 
 fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {

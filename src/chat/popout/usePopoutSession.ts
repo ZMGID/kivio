@@ -342,7 +342,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   const handleSend = useCallback(async (
     content: string,
     attachments: PendingAttachment[] = [],
-    options?: { onAccepted?: () => void; attachmentSkillId?: string | null },
+    options?: { onAccepted?: () => void; attachmentSkillId?: string | null; botDirectReplyTo?: string },
   ) => {
     const trimmed = content.trim()
     if (!trimmed && attachments.length === 0) return false
@@ -372,6 +372,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
       options?.onAccepted?.()
       const outcome = await executionOwner.submitPreparedRun({
         lease, content: trimmed, attachments,
+        botDirectReplyTo: options?.botDirectReplyTo,
         attachmentSkillId: options && 'attachmentSkillId' in options
           ? options.attachmentSkillId ?? null
           : conv.active_skill_id ?? conv.activeSkillId ?? null,

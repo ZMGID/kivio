@@ -1,21 +1,30 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { api } from '../api/tauri'
+import type { BotSummary } from '../api/botContracts'
+import type { ScheduledTask, ScheduledTaskRun, ScheduledTasksChangedEvent } from '../api/scheduledTaskContracts'
 import { LangContext } from '../components/i18n'
+import { BotDirectHistoryProvider } from './bots/BotDirectHistory'
+import { setBotsSnapshotLocal } from './bots/botsStore'
 import { MessageList } from './MessageList'
 import type { ChatMessage, ChatMessageSegment, ToolCallRecord } from './types'
 
-function tool(name: string, args: unknown, result: unknown): ToolCallRecord {
+function tool(name: string, args: unknown, result: unknown, status: ToolCallRecord['status'] = 'success'): ToolCallRecord {
   return {
-    id: name,
+    id: `${name}-${Math.random().toString(36).slice(2, 7)}`,
     name: `mcp__Kivio-server__${name}`,
     source: 'external_cli',
-    status: 'success',
+    status,
     arguments: JSON.stringify(args),
-    result_preview: JSON.stringify({ structuredContent: result }),
+    result_preview: result === undefined ? undefined : JSON.stringify({ structuredContent: result }),
   }
 }
 
-function renderHistory(tools: ToolCallRecord[], onOpenConversation = vi.fn()) {
+function renderHistory(
+  tools: ToolCallRecord[],
+  onOpenConversation = vi.fn(),
+  lang: 'en' | 'zh' = 'en',
+) {
   const messages: ChatMessage[] = [{
     id: 'parent-answer', role: 'assistant', timestamp: 1, content: 'Finished processing the request.',
     tool_calls: tools,
@@ -26,15 +35,241 @@ function renderHistory(tools: ToolCallRecord[], onOpenConversation = vi.fn()) {
       { id: 'answer', kind: 'text', phase: 'plain', order: tools.length, text: 'Finished processing the request.' },
     ],
   }]
-  render(<LangContext.Provider value="en">
-    <MessageList conversationId="parent" messages={messages} onOpenConversation={onOpenConversation} />
+  render(<LangContext.Provider value={lang}>
+    <MessageList conversationId="parent" messages={messages} onOpenConversation={onOpenConversation} lang={lang} />
   </LangContext.Provider>)
   return onOpenConversation
 }
 
-afterEach(() => window.history.replaceState(null, '', window.location.pathname + window.location.search))
+const sampleBaseBot: BotSummary = {
+  id: 'source-bot',
+  slug: 'source',
+  name: '小萌',
+  avatar: { kind: 'mascot', id: 'otter' },
+  color: '#1d8f65',
+  homeConversationId: 'parent',
+  runtime: { followDefault: true, agentRuntime: { kind: 'builtin' } },
+  inheritGlobalL1: true,
+  paused: false,
+  firstRun: false,
+  tidyUp: { enabled: true, every: 'night', consecutiveFailures: 0 },
+  itemsStaleDays: 7,
+  itemsSeenEventId: 0,
+  connector: null,
+  sortOrder: 0,
+  createdAt: 1700000000,
+  updatedAt: 1700000100,
+  homePath: '/tmp/bots/source',
+  needsYouCount: 0,
+  workingCount: 0,
+  waitingCount: 0,
+  unseenItemActivity: false,
+}
+
+afterEach(() => {
+  setBotsSnapshotLocal({ bots: [] })
+  vi.restoreAllMocks()
+  window.history.replaceState(null, '', window.location.pathname + window.location.search)
+})
 
 describe('Kivio action receipts in conversation history', () => {
+  it('shows resultless ACP Bot sends once per saved message and keeps silent records (including running ones) out of the main chat', () => {
+    const botId = 'source-bot'
+    const acpSend = (messageId: string, operationKey: string, deliveryState = 'delivered'): ToolCallRecord => ({
+      id: 'acp-tool-1', name: 'Run mcp_Kivio-server_bot_send', source: 'external_cli', status: 'completed',
+      structured_content: {
+        sessionUpdate: 'tool_call_update',
+        rawInput: { action: 'send', body: 'Check the mailbox', operation_key: operationKey },
+        kivioMcpResult: {
+          toBotName: 'Mailbox',
+          deliveryState,
+          botDirectMessage: { messageId, threadId: messageId, senderBotId: botId, recipientBotId: 'mail-bot' },
+        },
+      },
+    })
+    const calls: ToolCallRecord[] = [
+      acpSend('send-1', 'operation-1'),
+      acpSend('send-1', 'operation-1'),
+      acpSend('send-2', 'operation-2'),
+      acpSend('progress', 'operation-3', 'silent'),
+      {
+        id: 'native-silent-running', name: 'write', source: 'native', status: 'running',
+        arguments: { path: 'tool://bot_send', content: JSON.stringify({ action: 'reply', reply_to: 'send-1', kind: 'progress', body: 'Working...' }) },
+      },
+      {
+        id: 'native-tool', name: 'write', source: 'native', status: 'completed',
+        arguments: { path: 'tool://bot_send', content: JSON.stringify({ action: 'reply', kind: 'acknowledged' }) },
+        structuredContent: {
+          toBotName: 'Mailbox', deliveryState: 'silent',
+          botDirectMessage: { messageId: 'acknowledgement', threadId: 'send-1', senderBotId: botId, recipientBotId: 'mail-bot' },
+        },
+      },
+    ]
+    const messages: ChatMessage[] = calls.flatMap((call, index) => [
+      { id: `ask-${index}`, role: 'user', timestamp: index + 1, content: 'Ask Mailbox for me.' },
+      { id: `answer-${index}`, role: 'assistant', timestamp: index + 1, content: 'I asked Mailbox.', tool_calls: [call] },
+    ])
+    render(<LangContext.Provider value="en">
+      <BotDirectHistoryProvider botId={botId} conversationId="parent">
+        <MessageList botId={botId} conversationId="parent" messages={messages} />
+      </BotDirectHistoryProvider>
+    </LangContext.Provider>)
+    expect(screen.getAllByRole('button', { name: 'Message sent to Mailbox' })).toHaveLength(2)
+    expect(screen.queryByRole('status', { name: /Sending/ })).toBeNull()
+    expect(screen.getAllByText('I asked Mailbox.')).toHaveLength(6)
+  })
+
+  it('resolves non-greyscale mascot, emoji, and custom image avatars for Bot send/receive notices and preserves chronological order', () => {
+    const writerBot: BotSummary = {
+      ...sampleBaseBot,
+      id: 'bot_writer',
+      slug: 'x-writer',
+      name: 'X AI 笔杆',
+      avatar: { kind: 'mascot', id: 'seahorse' },
+      color: '#1d6bf0',
+      paused: true, // Even when paused, identity avatar in timeline notice must NOT be greyscaled!
+    }
+    const mailBot: BotSummary = {
+      ...sampleBaseBot,
+      id: 'bot_mail',
+      slug: 'mail-butler',
+      name: '邮件管家',
+      avatar: { kind: 'emoji', emoji: '📬' },
+      color: '#1d8f65',
+    }
+    const customImgBot: BotSummary = {
+      ...sampleBaseBot,
+      id: 'bot_design',
+      slug: 'designer',
+      name: '视觉设计师',
+      avatar: { kind: 'image', dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' },
+    }
+    setBotsSnapshotLocal({ bots: [sampleBaseBot, writerBot, mailBot, customImgBot] })
+
+    const messages: ChatMessage[] = [
+      {
+        id: 'turn-1',
+        role: 'assistant',
+        timestamp: 10,
+        content: '晨间样帖审过了。',
+        tool_calls: [
+          {
+            id: 'dm-out-1',
+            name: 'bot_send',
+            source: 'native',
+            status: 'completed',
+            arguments: JSON.stringify({ action: 'send', to: 'bot_writer', purpose: 'handoff', subject: '晨间样帖' }),
+            structured_content: {
+              botDirectMessage: { messageId: 'msg_dm_out_1', threadId: 'msg_dm_out_1', senderBotId: 'source-bot', recipientBotId: 'bot_writer' },
+            },
+          },
+          {
+            id: 'legacy-out-img',
+            name: 'bot_send',
+            source: 'native',
+            status: 'completed',
+            arguments: JSON.stringify({ action: 'send', to: '@designer', purpose: 'question', subject: '配图' }),
+            structured_content: {
+              status: 'queued',
+              toBotName: '视觉设计师',
+              purpose: 'question',
+              targetConversationId: 'conv_design',
+            },
+          },
+        ],
+        segments: [
+          { id: 'seg-intro', kind: 'text', phase: 'plain', order: 0, text: '先交给笔杆润色。' },
+          { id: 'seg-dm-1', kind: 'tool', phase: 'tool_loop', order: 1, tool_call_id: 'dm-out-1' },
+          { id: 'seg-legacy', kind: 'tool', phase: 'tool_loop', order: 2, tool_call_id: 'legacy-out-img' },
+          { id: 'seg-final', kind: 'text', phase: 'plain', order: 3, text: '晨间样帖审过了。' },
+        ],
+      },
+      // Duplicate incoming rows with same messageId should render only once
+      {
+        id: 'msg_dm_in_1',
+        role: 'user',
+        timestamp: 11,
+        content: '[Bot 私聊]\n> 来自「邮件管家」 · 确认信\n> 已收到邮件。',
+        botDirectMessage: { messageId: 'msg_dm_in_1', threadId: 'msg_dm_out_1', senderBotId: 'bot_mail', recipientBotId: 'source-bot' },
+      },
+      {
+        id: 'msg_dm_in_1_dup',
+        role: 'user',
+        timestamp: 11,
+        content: '重复副本',
+        botDirectMessage: { messageId: 'msg_dm_in_1', threadId: 'msg_dm_out_1', senderBotId: 'bot_mail', recipientBotId: 'source-bot' },
+      },
+      // Imported legacy [Bot 私聊] prompt without structured botDirectMessage field still renders centered notice + avatar
+      {
+        id: 'msg_dm_imported',
+        role: 'user',
+        timestamp: 12,
+        content: '[Bot 私聊]\n> 来自「X AI 笔杆」 · 终稿\n> 已改好。\n\n本条消息 ID：msg_dm_imported_9。请用 bot_send(action=reply) 显式发信。',
+      },
+    ]
+
+    const { container } = render(
+      <LangContext.Provider value="zh">
+        <BotDirectHistoryProvider botId="source-bot" conversationId="parent">
+          <MessageList botId="source-bot" conversationId="parent" messages={messages} onOpenConversation={vi.fn()} lang="zh" />
+        </BotDirectHistoryProvider>
+      </LangContext.Provider>,
+    )
+
+    const outBtn = screen.getByRole('button', { name: '已发消息给 X AI 笔杆' })
+    const legacyImgBtn = screen.getByRole('button', { name: '已发消息给 视觉设计师' })
+    const inMailBtns = screen.getAllByRole('button', { name: '消息来自 邮件管家' })
+    const importedBtn = screen.getByRole('button', { name: '消息来自 X AI 笔杆' })
+    expect(inMailBtns).toHaveLength(1)
+    expect(importedBtn).toBeVisible()
+
+    // Verify paused peer Bot mascot is NOT greyscaled
+    const writerAvatar = outBtn.querySelector('.kv-bot-avatar-momo')!
+    expect(writerAvatar).not.toBeNull()
+    expect(writerAvatar.className).not.toContain('grayscale')
+
+    // Verify emoji and custom image avatars render inside their respective notices
+    expect(inMailBtns[0]).toHaveTextContent('📬')
+    expect(legacyImgBtn.querySelector('img')).not.toBeNull()
+
+    // Verify chronological order: intro text -> dm-out-1 -> legacy-out-img -> final answer -> incoming mail
+    const intro = screen.getByText('先交给笔杆润色。')
+    const finalText = screen.getByText('晨间样帖审过了。')
+    expect(intro.compareDocumentPosition(outBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(outBtn.compareDocumentPosition(legacyImgBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(legacyImgBtn.compareDocumentPosition(finalText) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(finalText.compareDocumentPosition(inMailBtns[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(container.querySelectorAll('.kv-timeline-notice')).toHaveLength(4)
+  })
+
+  it('distinguishes running and failed bot_send calls and keeps bot_send list/items queries out of timeline notices', () => {
+    setBotsSnapshotLocal({
+      bots: [
+        sampleBaseBot,
+        { ...sampleBaseBot, id: 'bot_mail', slug: 'mail', name: '邮件管家', avatar: { kind: 'emoji', emoji: '📬' } },
+      ],
+    })
+    renderHistory([
+      tool('bot_send', { action: 'list' }, { bots: [] }),
+      tool('bot_send', { action: 'items', to: 'mail' }, { items: [] }),
+      tool('bot_send', { action: 'send', to: '@mail', purpose: 'question', subject: '查信' }, undefined, 'running'),
+      {
+        id: 'bot-send-err',
+        name: 'bot_send',
+        source: 'native',
+        status: 'error',
+        arguments: JSON.stringify({ action: 'send', to: '邮件管家', purpose: 'question', subject: '超长信件' }),
+        error: '私聊正文不能为空',
+      },
+    ], vi.fn(), 'zh')
+
+    // Pure queries stay inside Worked group and never produce .kv-timeline-notice
+    expect(document.querySelectorAll('.kv-timeline-notice')).toHaveLength(2)
+    expect(screen.getByRole('status', { name: '正在发消息给 邮件管家' })).toBeVisible()
+    expect(screen.getByRole('status', { name: '未能发消息给 邮件管家' })).toBeVisible()
+    expect(screen.getByText('私聊正文不能为空')).toBeVisible()
+  })
+
   it('opens the conversation created directly and the conversation returned by a wrapped fork', () => {
     const open = renderHistory([
       tool('kivio_thread_launch', { title: 'Write docs' }, { thread_id: 'new-thread' }),
@@ -63,77 +298,191 @@ describe('Kivio action receipts in conversation history', () => {
     expect(open.mock.calls).toEqual([['review'], ['docs']])
   })
 
-  it('routes a schedule creation receipt to the scheduled task detail page', () => {
+  it('routes a schedule creation receipt to the scheduled task detail page with tooltip metadata', () => {
     window.history.replaceState(null, '', '#chat/parent')
     renderHistory([tool('schedule', { action: 'create' },
       { created: { id: 'scheduled-id', name: 'Weekly check', nextRunAt: '2026-12-01 09:00' } })])
-    expect(screen.getByText('Weekly check')).toBeVisible()
-    expect(screen.getByText('Next run 2026-12-01 09:00')).toBeVisible()
-    expect(screen.getByRole('button', { name: 'Run now' })).toBeVisible()
-    fireEvent.click(screen.getByRole('button', { name: 'View scheduled tasks' }))
+    const noticeBtn = screen.getByRole('button', { name: 'Scheduled task created Weekly check' })
+    expect(noticeBtn).toBeVisible()
+    expect(noticeBtn).toHaveAttribute('title', expect.stringContaining('2026-12-01 09:00'))
+    fireEvent.click(noticeBtn)
     expect(window.location.hash).toBe('#chat/schedules/scheduled-id')
   })
 
-  it('shows the native schedule receipt on reopening a conversation', () => {
-    renderHistory([{ id: 'news', name: 'schedule', source: 'native', status: 'success',
-      arguments: JSON.stringify({ action: 'create', name: 'Daily news' }),
-      result_preview: JSON.stringify({ created: { id: 'saved', name: 'Daily news', nextRunAt: '2026-12-01 09:00' } }),
+  it('shows the native and on-demand tool://schedule receipt on reopening a conversation', () => {
+    renderHistory([
+      {
+        id: 'news', name: 'schedule', source: 'native', status: 'success',
+        arguments: JSON.stringify({ action: 'create', name: 'Daily news' }),
+        result_preview: JSON.stringify({ created: { id: 'saved', name: 'Daily news', nextRunAt: '2026-12-01 09:00' } }),
+      },
+      {
+        id: 'ondemand', name: 'write', source: 'native', status: 'success',
+        arguments: JSON.stringify({ path: 'tool://schedule', content: JSON.stringify({ action: 'create', name: 'Kivio 2000星推广跟进' }) }),
+        structured_content: { created: { id: 'saved-2', name: 'Kivio 2000星推广跟进', nextRunAt: '2026-12-06 10:00' } },
+      },
+    ], vi.fn(), 'zh')
+    expect(screen.getByRole('button', { name: '已创建定时任务 Daily news' })).toBeVisible()
+    expect(screen.getByRole('button', { name: '已创建定时任务 Kivio 2000星推广跟进' })).toBeVisible()
+  })
+
+  it('covers create, pause/disable, resume, update, delete, run_now (including live run updates), webhook actions, and excludes pure queries', async () => {
+    let scheduledHandler: ((event: ScheduledTasksChangedEvent) => void) | undefined
+    const taskFixture: ScheduledTask = {
+      id: 'sched-ops',
+      name: '晨间巡检',
+      prompt: '检查服务状态',
+      schedule: { kind: 'daily', hour: 9, minute: 0 },
+      conversationId: 'parent',
+      enabled: true,
+      status: 'active',
+      nextRunAt: 1900000000,
+      lastRunAt: null,
+      runCount: 0,
+      lastError: null,
+      source: 'chat',
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    let currentLiveRuns: ScheduledTaskRun[] = []
+    vi.spyOn(api, 'scheduledTaskRuns').mockResolvedValue([{
+      id: 'run-before-restart', taskId: taskFixture.id, trigger: 'manual', status: 'failed',
+      conversationId: 'parent', error: '上一次运行未能连接', createdAt: 1,
+      scheduledAt: null, startedAt: 2, finishedAt: 3,
     }])
-    expect(screen.getByText('Scheduled task created')).toBeVisible()
-    expect(screen.getByText('Next run 2026-12-01 09:00')).toBeVisible()
+    vi.spyOn(api, 'onScheduledTasksChanged').mockImplementation(async (cb) => {
+      scheduledHandler = cb
+      return () => {}
+    })
+    vi.spyOn(api, 'scheduledTasksSnapshot').mockImplementation(async () => ({
+      tasks: [taskFixture],
+      liveRuns: currentLiveRuns,
+    }))
+
+    renderHistory([
+      // Pure queries must NOT create timeline events
+      tool('schedule', { action: 'list' }, { tasks: [taskFixture] }),
+      tool('kivio_schedule_webhook', { action: 'status', id: 'sched-ops' }, { active: false }),
+      // Pause (enabled: false when previously enabled)
+      tool('schedule', { action: 'update', id: 'sched-ops', enabled: false },
+        { updated: { id: 'sched-ops', name: '晨间巡检', enabled: false }, previousEnabled: true }),
+      // Editing prompt while already paused stays "已更新定时任务", NOT "已暂停定时任务"
+      tool('schedule', { action: 'update', id: 'sched-ops', prompt: '新提示词' },
+        { updated: { id: 'sched-ops', name: '晨间巡检', enabled: false }, previousEnabled: false }),
+      // Resume (enabled: true when previously paused)
+      tool('schedule', { action: 'update', id: 'sched-ops', enabled: true },
+        { updated: { id: 'sched-ops', name: '晨间巡检', enabled: true }, previousEnabled: false }),
+      // Webhook enable & revoke (resolving task name from scheduledTasks store via id!)
+      tool('kivio_schedule_webhook', { action: 'create', id: 'sched-ops' },
+        { webhook_url: 'http://127.0.0.1:9999/hooks/schedule/abc', method: 'POST' }),
+      tool('kivio_schedule_webhook', { action: 'revoke', id: 'sched-ops' }, { revoked: true }),
+      // Manual run with live state progression (queued -> running -> succeeded)
+      tool('schedule', { action: 'run_now', id: 'sched-ops' },
+        { run: { id: 'run-live-9', taskId: 'sched-ops', status: 'queued' }, taskName: '晨间巡检' }),
+      tool('schedule', { action: 'run_now', id: 'sched-ops' },
+        { run: { id: 'run-before-restart', taskId: 'sched-ops', status: 'queued' }, taskName: '晨间巡检' }),
+      // Delete (confirmed via deleted + taskName, non-navigating)
+      tool('schedule', { action: 'delete', id: 'sched-del' },
+        { deleted: 'sched-del', taskName: '旧周报提醒' }),
+    ], vi.fn(), 'zh')
+
+    expect(await screen.findByText('上一次运行未能连接')).toBeVisible()
+    expect(document.querySelectorAll('[data-timeline-notice="schedule"]')).toHaveLength(8)
+    expect(screen.getByRole('button', { name: '已暂停定时任务 晨间巡检' })).toBeVisible()
+    expect(screen.getByRole('button', { name: '已更新定时任务 晨间巡检' })).toBeVisible()
+    expect(screen.getByRole('button', { name: '已恢复定时任务 晨间巡检' })).toBeVisible()
+    expect(await screen.findByRole('button', { name: '已启用定时任务 Webhook 晨间巡检' })).toBeVisible()
+    expect(screen.getByRole('button', { name: '已停用定时任务 Webhook 晨间巡检' })).toBeVisible()
+    expect(screen.getByRole('button', { name: '已请求运行定时任务 晨间巡检' })).toBeVisible()
+    expect(screen.getByText('已删除定时任务')).toBeVisible()
+    expect(screen.getByText('旧周报提醒')).toBeVisible()
+    expect(screen.queryByRole('button', { name: /已删除定时任务/ })).toBeNull()
+
+    // Live run transitions to running, then to completed
+    const liveRunBase: ScheduledTaskRun = {
+      id: 'run-live-9',
+      taskId: 'sched-ops',
+      trigger: 'manual',
+      scheduledAt: null,
+      status: 'running',
+      conversationId: 'parent',
+      error: null,
+      createdAt: 10,
+      startedAt: 11,
+      finishedAt: null,
+    }
+    await act(async () => {
+      currentLiveRuns = [liveRunBase]
+      scheduledHandler?.({ taskId: 'sched-ops', run: liveRunBase })
+    })
+    expect(screen.getByRole('status', { name: '正在运行定时任务 晨间巡检' })).toBeVisible()
+
+    await act(async () => {
+      currentLiveRuns = []
+      scheduledHandler?.({ taskId: 'sched-ops', run: { ...liveRunBase, status: 'succeeded', finishedAt: 15 } })
+    })
+    expect(screen.getByRole('button', { name: '已运行定时任务 晨间巡检' })).toBeVisible()
   })
 
   it('shows the error from a failed MCP result when the provider reports completion', () => {
-    renderHistory([{ id: 'refused', name: 'mcp__Kivio-server__tool_call', source: 'external_cli', status: 'success',
+    renderHistory([{
+      id: 'refused', name: 'mcp__Kivio-server__tool_call', source: 'external_cli', status: 'success',
       arguments: JSON.stringify({ name: 'schedule', arguments: { action: 'create', name: 'Daily news' } }),
       result_preview: JSON.stringify({ isError: true, content: [{ type: 'text', text: 'This thread is read-only.' }] }),
     }])
-    fireEvent.click(screen.getByRole('button', { name: 'Create scheduled task · Failed Daily news' }))
+    expect(screen.getByRole('button', { name: 'Create scheduled task · Failed Daily news' })).toBeVisible()
     expect(screen.getByText('This thread is read-only.')).toBeVisible()
-    expect(screen.queryByRole('button', { name: 'View scheduled tasks' })).toBeNull()
+    expect(screen.queryByText('Scheduled task created')).toBeNull()
   })
 
   it('shows the ACP action when a long argument preview has been truncated', () => {
-    renderHistory([{ id: 'running', name: 'Calling Kivio-server.tool_call (MCP)', source: 'external_cli', status: 'running',
+    renderHistory([{
+      id: 'running', name: 'Calling Kivio-server.tool_call (MCP)', source: 'external_cli', status: 'running',
       arguments: '{"sessionUpdate":"tool_call","rawInput":{"name":"sched…',
       structured_content: { sessionUpdate: 'tool_call', rawInput: { name: 'schedule', arguments: {
         action: 'create', name: 'Daily AI news', schedule: { kind: 'daily', time: '09:00' },
       } } },
     }])
-    expect(screen.getByRole('button', { name: 'Scheduling a task Daily AI news' })).toBeVisible()
+    expect(screen.getByRole('status', { name: 'Scheduling a task Daily AI news' })).toBeVisible()
     expect(screen.queryByText('Scheduled task created')).toBeNull()
   })
 
   it('recognizes Grok’s use_tool wrapper and its confirmed MCP result', () => {
-    const grok = { sessionUpdate: 'tool_call', toolCallId: 'call_2', title: 'use_tool',
+    const grok = {
+      sessionUpdate: 'tool_call', toolCallId: 'call_2', title: 'use_tool',
       _meta: { 'x.ai/tool': { name: 'use_tool', namespace: 'grok_build' } },
       rawInput: { variant: 'UseTool', tool_name: 'Kivio-server__tool_call',
-        tool_input: { name: 'schedule', arguments: { action: 'create', delay_minutes: 5, prompt: 'Collect AI news' } } } }
+        tool_input: { name: 'schedule', arguments: { action: 'create', delay_minutes: 5, prompt: 'Collect AI news' } } },
+    }
     renderHistory([
       { id: 'grok-running', source: 'external_cli', name: 'use_tool', status: 'running', structured_content: grok },
       { id: 'grok-done', source: 'external_cli', name: 'use_tool', status: 'success',
         structured_content: { ...grok, kivioMcpResult: { created: { id: 'fixture-saved', nextRunAt: '09:00' } } } },
     ])
-    expect(screen.getByRole('button', { name: 'Scheduling a task' })).toBeVisible()
-    expect(screen.getByText('Scheduled task created')).toBeVisible()
-    expect(screen.getByText('Next run 09:00')).toBeVisible()
+    expect(screen.getByRole('status', { name: 'Scheduling a task' })).toBeVisible()
+    const createdBtn = screen.getByRole('button', { name: 'Scheduled task created' })
+    expect(createdBtn).toBeVisible()
+    expect(createdBtn).toHaveAttribute('title', expect.stringContaining('09:00'))
   })
 
-  it('uses the Gemini dispatcher ID for an action hint and the receipt for creation', () => {
+  it('uses the Gemini dispatcher ID for an action hint, suppresses list results, and shows the receipt for creation', () => {
     const title = 'tool_call(name: schedule, arguments: (action: create, name: Client protocol check))'
-    const gemini = { sessionUpdate: 'tool_call', title,
-      toolCallId: 'mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1795976487861_0', status: 'pending', content: [] }
+    const gemini = {
+      sessionUpdate: 'tool_call', title,
+      toolCallId: 'mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_1795976487861_0', status: 'pending', content: [],
+    }
     renderHistory([
       { id: 'gemini-active', source: 'external_cli', name: title, status: 'running', structured_content: gemini },
       { id: 'gemini-empty', source: 'external_cli', name: title, status: 'success', structured_content: gemini },
+      { id: 'gemini-list', source: 'external_cli', name: title, status: 'success', structured_content: gemini,
+        result_preview: JSON.stringify({ tasks: [] }) },
       { id: 'gemini-done', source: 'external_cli', name: title, status: 'success', structured_content: gemini,
         result_preview: JSON.stringify({ created: { id: 'fixture-saved', nextRunAt: '09:00' } }) },
     ])
-    expect(screen.getByRole('button', { name: 'Managing scheduled tasks' })).toBeVisible()
+    expect(screen.getByRole('status', { name: 'Managing scheduled tasks' })).toBeVisible()
     expect(screen.getByRole('button', { name: 'Manage scheduled tasks · Call completed' })).toBeVisible()
-    expect(screen.getAllByText('Scheduled task created')).toHaveLength(1)
-    expect(screen.getByText('Next run 09:00')).toBeVisible()
-    expect(screen.getAllByRole('button', { name: 'View scheduled tasks' })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: 'Scheduled task created' })).toHaveLength(1)
+    expect(document.querySelectorAll('[data-timeline-notice="schedule"]')).toHaveLength(3)
   })
 
   it('recognizes Kimi’s pending arguments and the registered Pi and DeepSeek Harness tool names', () => {
@@ -152,9 +501,9 @@ describe('Kivio action receipts in conversation history', () => {
       { id: 'dsh', source: 'external_cli', name, status: 'success', arguments: JSON.stringify(args),
         result_preview: 'Scheduled at 09:00' },
     ])
-    expect(screen.getByRole('button', { name: 'Scheduling a task Client protocol check' })).toBeVisible()
-    expect(screen.getByText('Next run 09:00')).toBeVisible()
-    expect(screen.getByText('Pi schedule')).toBeVisible()
+    expect(screen.getByRole('status', { name: 'Scheduling a task Client protocol check' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Scheduled task created Client protocol check' })).toHaveAttribute('title', expect.stringContaining('09:00'))
+    expect(screen.getByRole('button', { name: 'Scheduled task created Pi schedule' })).toBeVisible()
     expect(screen.getByRole('button', { name: 'Create scheduled task · Call completed Client protocol check' })).toBeVisible()
   })
 
@@ -169,24 +518,32 @@ describe('Kivio action receipts in conversation history', () => {
           rawInput: { tool_name: 'Calendar__tool_call', tool_input: { name: 'schedule', arguments: { action: 'create' } } } } },
     ])
     expect(screen.queryByText('Scheduled task created')).toBeNull()
-    expect(screen.queryByRole('button', { name: 'View scheduled tasks' })).toBeNull()
+    expect(document.querySelectorAll('[data-timeline-notice="schedule"]')).toHaveLength(0)
   })
 
   it.each([
     ['error', 'Create scheduled task · Failed Daily news'],
     ['completed', 'Create scheduled task · Call completed Daily news'],
   ])('uses the inner OpenCode schedule status %s and keeps script output separate from the receipt', (status, label) => {
-    renderHistory([{ id: 'open-code', name: 'execute', source: 'external_cli', status: 'success',
+    window.history.replaceState(null, '', '#chat/parent')
+    renderHistory([{
+      id: 'open-code', name: 'execute', source: 'external_cli', status: 'success',
       structured_content: { sessionUpdate: 'tool_call', name: 'execute', rawOutput: { metadata: { toolCalls: [
         { tool: 'Kivio-server.tool_search', status: 'completed', input: { query: 'schedule' } },
         { tool: 'Kivio-server.tool_call', status, input: { name: 'schedule', arguments: { action: 'create', name: 'Daily news' } } },
       ] } } },
       result_preview: JSON.stringify({ created: { id: 'script-output', name: 'Script output' } }),
     }])
-    expect(screen.getByRole('button', { name: label })).toBeVisible()
     expect(screen.queryByText('Scheduled task created')).toBeNull()
-    if (status === 'completed') expect(screen.getByRole('button', { name: 'View scheduled tasks' })).toBeVisible()
-    else expect(screen.queryByRole('button', { name: 'View scheduled tasks' })).toBeNull()
+    expect(screen.queryByText('Script output')).toBeNull()
+    if (status === 'completed') {
+      const btn = screen.getByRole('button', { name: label })
+      expect(btn).toBeVisible()
+      fireEvent.click(btn)
+      expect(window.location.hash).toBe('#chat/schedules')
+    } else {
+      expect(screen.getByRole('status', { name: label })).toBeVisible()
+    }
   })
 
   it('keeps another MCP server’s schedule tool out of Kivio task receipts', () => {
@@ -194,18 +551,19 @@ describe('Kivio action receipts in conversation history', () => {
     renderHistory([{ ...foreign, name: 'mcp__calendar__schedule' },
       { ...foreign, id: 'bare', name: 'schedule', source: 'mcp', serverId: 'calendar' }])
     expect(screen.queryByText('Scheduled task created')).toBeNull()
-    expect(screen.queryByRole('button', { name: 'View scheduled tasks' })).toBeNull()
+    expect(document.querySelectorAll('[data-timeline-notice="schedule"]')).toHaveLength(0)
   })
 
   it('preserves the execute work row for a script that calls multiple services', () => {
-    renderHistory([{ id: 'mixed', name: 'execute', source: 'external_cli', status: 'success',
+    renderHistory([{
+      id: 'mixed', name: 'execute', source: 'external_cli', status: 'success',
       structured_content: { sessionUpdate: 'tool_call_update', rawOutput: { metadata: { toolCalls: [
         { tool: 'Kivio-server.schedule', status: 'completed', input: { action: 'create', name: 'Daily news' } },
         { tool: 'calendar.schedule', status: 'completed', input: { action: 'create' } },
       ] } } }, result_preview: 'Script output',
     }])
     expect(screen.queryByText('Create scheduled task · Call completed')).toBeNull()
-    expect(screen.queryByRole('button', { name: 'View scheduled tasks' })).toBeNull()
+    expect(document.querySelectorAll('[data-timeline-notice="schedule"]')).toHaveLength(0)
     fireEvent.click(screen.getByRole('button', { name: /Worked/ }))
     fireEvent.click(within(screen.getByRole('region', { name: 'Work groups' })).getByRole('button', { expanded: false }))
     expect(screen.getByRole('button', { name: /execute/i })).toBeVisible()
@@ -216,6 +574,6 @@ describe('Kivio action receipts in conversation history', () => {
     renderHistory([tool('schedule', { action: 'run_now', id: 'scheduled-id' },
       { run: { id: 'scheduled-run', taskId: 'scheduled-id', status: 'queued' } })])
     expect(screen.getByText('Scheduled task run requested')).toBeVisible()
-    expect(screen.queryByRole('button', { name: 'View scheduled tasks' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Scheduled task run requested/ })).toBeNull()
   })
 })

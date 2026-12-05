@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { House, MessageSquare, Plus } from 'lucide-react'
-import { api } from '../../api/tauri'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { House, MessageSquare, MessagesSquare, Plus } from 'lucide-react'
+import { api, isTauriRuntime } from '../../api/tauri'
+import type { BotDirectContact } from '../../api/botContracts'
 import { Button } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
@@ -8,7 +9,9 @@ import { chatApi } from '../api'
 import { displayConversationTitle } from '../conversationTitle'
 import { useTauriEvent } from '../hooks/useTauriEvent'
 import type { ConversationListItem } from '../types'
+import { BotAvatar } from './BotAvatar'
 import { botErrorMessage, findBotById, useBotsSnapshot } from './botsStore'
+import { BotDirectHistoryContext } from './botDirectHistoryContext'
 
 export function BotChatsPanel({
   botId,
@@ -28,6 +31,27 @@ export function BotChatsPanel({
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
   const [conversations, setConversations] = useState<ConversationListItem[]>([])
   const [creating, setCreating] = useState(false)
+  const history = useContext(BotDirectHistoryContext)
+  const [contacts, setContacts] = useState<BotDirectContact[]>([])
+  const contactQuery = useRef(0)
+  const reloadContacts = useCallback(() => {
+    if (!active || !botId || !isTauriRuntime()) return
+    const revision = ++contactQuery.current
+    void api.botDirectContacts(botId).then(rows => {
+      if (revision === contactQuery.current) setContacts(rows)
+    }).catch(() => {})
+  }, [active, botId])
+  useEffect(() => {
+    if (!active || !botId || !isTauriRuntime()) return
+    let disposed = false
+    let cleanup: (() => void) | undefined
+    void api.onBotDirectMessageChanged(() => { if (!disposed) reloadContacts() }).then(dispose => {
+      if (disposed) { dispose(); return }
+      cleanup = dispose
+      reloadContacts()
+    }).catch(() => { if (!disposed) reloadContacts() })
+    return () => { disposed = true; contactQuery.current += 1; cleanup?.() }
+  }, [active, botId, reloadContacts])
 
   const reload = useCallback(async () => {
     try {
@@ -119,6 +143,29 @@ export function BotChatsPanel({
             </div>
           </div>
         </button>
+
+        {history && contacts.length > 0 && <div className="pt-2">
+          <div className="px-2.5 pb-1 text-[11px] font-medium text-[var(--text-muted)]">
+            {zh ? `私聊联系人 (${contacts.length})` : `Private chat contacts (${contacts.length})`}
+          </div>
+          <div className="space-y-0.5">
+            {contacts.map(contact => {
+              const peer = findBotById(bots, contact.botId)
+              const peerLabel = peer?.name ?? contact.name
+              return <button key={contact.botId} type="button"
+                title={zh ? `查看与「${peerLabel}」的私聊记录` : `Open private chat with ${peerLabel}`}
+                className="kv-bot-ghost-hover flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text)]"
+                onClick={event => history.open({ botId, peerBotId: contact.botId, peerName: peerLabel }, event.currentTarget)}>
+                <span className="inline-flex shrink-0 items-center" aria-hidden="true">
+                  {peer ? <BotAvatar avatar={peer.avatar} color={peer.color} size={18} paused={peer.paused} />
+                    : <MessagesSquare size={14} strokeWidth={1.75} className="text-[var(--text-muted)]" />}
+                </span>
+                <span className="min-w-0 flex-1 truncate text-[12.5px]">{peerLabel}</span>
+                {peer && <MessagesSquare size={13} strokeWidth={1.75} className="shrink-0 text-[var(--text-faint)]" aria-hidden="true" />}
+              </button>
+            })}
+          </div>
+        </div>}
 
         {topicChats.length > 0 ? (
           <div className="pt-2">

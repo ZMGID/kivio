@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { chatApi, normalizeAgentRuntime } from '../api'
+import type { BotDirectReplyQuote } from '../composerDraft'
 import { isCodexGoalControl } from '../externalCliSlashCommands'
 import { userFollowUpId, userSteerId } from '../segments'
 import type { Conversation, PendingAttachment, ContextCompactionResult } from '../types'
@@ -10,6 +11,7 @@ export interface QueuedMessage {
   id: string
   content: string
   attachments: PendingAttachment[]
+  botDirectReply?: BotDirectReplyQuote
   /** 已提交「立刻引导」、等下一个轮次边界生效。仍在队列里（见下方自愈规则）。 */
   steering: boolean
   /** 正在提交原生 follow-up；确认前不能撤回或被普通 drain 抢走。 */
@@ -36,7 +38,7 @@ interface UseMessageQueueParams {
   onSendMessage: (
     content: string,
     attachments: PendingAttachment[],
-    options: { conversationOverride: Conversation },
+    options: { conversationOverride: Conversation; botDirectReplyTo?: string },
   ) => Promise<boolean>
   onRestoreToComposer: (message: QueuedMessage) => void
   onPendingChange?: (conversationId: string, pending: boolean) => void
@@ -94,6 +96,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     content: string,
     attachments: PendingAttachment[],
     prioritize = false,
+    botDirectReply?: BotDirectReplyQuote,
   ): QueuedMessage | null => {
     const trimmed = content.trim()
     if (!trimmed && attachments.length === 0) return null
@@ -102,6 +105,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
       content: trimmed,
       attachments,
       steering: false,
+      ...(botDirectReply && { botDirectReply }),
     }
     patch(conversationId, (items) => {
       if (!prioritize) return [...items, message]
@@ -190,7 +194,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
         accepted = await callbacksRef.current.onSendMessage(
           next.content,
           next.attachments,
-          { conversationOverride: conversation },
+          { conversationOverride: conversation, ...(next.botDirectReply && { botDirectReplyTo: next.botDirectReply.messageId }) },
         )
       }
     } catch (err) {
@@ -210,7 +214,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     messageId: string,
   ): Promise<boolean> => {
     const message = find(conversationId, messageId)
-    if (!message || message.kind === 'compact' || isQueuedSubmitted(message)) return false
+    if (!message || message.kind === 'compact' || message.botDirectReply || isQueuedSubmitted(message)) return false
     patch(conversationId, (items) => items.map((item) => (
       item.id === messageId ? { ...item, steering: true, steerRejected: false } : item
     )))
@@ -240,7 +244,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
   ): Promise<boolean> => {
     const conversationId = conversation.id
     const message = find(conversationId, messageId)
-    if (!message || message.kind === 'compact' || isQueuedSubmitted(message)) return false
+    if (!message || message.kind === 'compact' || message.botDirectReply || isQueuedSubmitted(message)) return false
     patch(conversationId, (items) => items.map((item) => (
       item.id === messageId
         ? { ...item, followingUp: true, followUpRejected: false }
@@ -312,11 +316,12 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     conversation: Conversation,
     content: string,
     attachments: PendingAttachment[],
+    botDirectReply?: BotDirectReplyQuote,
   ) => {
-    const goalControl = !attachments.length
+    const goalControl = !botDirectReply && !attachments.length
       && isCodexGoalControl(content)
       && normalizeAgentRuntime(conversation).externalAgentId === 'codex'
-    const message = enqueue(conversation.id, content, attachments, goalControl)
+    const message = enqueue(conversation.id, content, attachments, goalControl, botDirectReply)
     if (message && goalControl) {
       // Let the actor stop the current turn if needed. Settlement sends the queued command.
       void chatApi.steerMessage(conversation.id, message.id, message.content, attachments)
