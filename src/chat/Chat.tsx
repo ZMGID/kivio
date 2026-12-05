@@ -2912,6 +2912,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     const conversation = currentConversation
     const history = {
       conversationId: conversation?.id,
+      botId: activeBotId,
       externalAgentId: usesExternalRuntime ? activeAgentRuntime.externalAgentId ?? undefined : undefined,
       messages: displayMessages,
       agentHandoffs: conversation?.agent_handoffs,

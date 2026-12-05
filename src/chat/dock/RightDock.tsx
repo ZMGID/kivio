@@ -359,7 +359,7 @@ export const RightDock = memo(function RightDock({
   }, [open, showLauncher, chooseEntry, dockEntries])
   const toolbar = botId ? (
       <div
-        className={`flex shrink-0 items-center justify-between gap-1 border-b border-[var(--theme-surface-border)] ${
+        className={`flex shrink-0 items-center justify-between gap-1 border-b border-[color-mix(in_srgb,var(--text)_8%,transparent)] ${
           toolbarInTitlebar ? 'min-h-10 px-2 py-1' : 'h-[52px] pl-2.5 pr-3'
         }`}
         data-tauri-drag-region
@@ -374,10 +374,10 @@ export const RightDock = memo(function RightDock({
                 type="button"
                 aria-pressed={isTabActive}
                 onClick={() => chooseEntry(tab)}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-[9px] px-2.5 py-1.5 text-[12.5px] transition-colors duration-[var(--kv-dur-fast)] ${
+                className={`kv-bot-ghost-hover inline-flex shrink-0 items-center gap-1.5 rounded-[9px] px-2.5 py-1.5 text-[12.5px] ${
                   isTabActive
-                    ? 'bg-[var(--theme-surface-active)] font-medium text-[var(--text)]'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]'
+                    ? 'is-selected font-medium text-[var(--text)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text)]'
                 }`}
               >
                 <Icon size={14} strokeWidth={1.8} />

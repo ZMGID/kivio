@@ -188,3 +188,30 @@ export function findBotById(bots: readonly BotSummary[], botId: string | null | 
   if (!botId) return undefined
   return bots.find((b) => b.id === botId)
 }
+
+export function resolveBotByRef(
+  bots: readonly BotSummary[],
+  ref: {
+    id?: string | null
+    name?: string | null
+    homeConversationId?: string | null
+  },
+): BotSummary | undefined {
+  if (ref.id) {
+    const byId = bots.find((b) => b.id === ref.id)
+    if (byId) return byId
+  }
+  if (ref.homeConversationId) {
+    const byConv = bots.find((b) => b.homeConversationId === ref.homeConversationId)
+    if (byConv) return byConv
+  }
+  const cleanName = ref.name?.trim().replace(/^@+/, '')
+  if (cleanName) {
+    const lower = cleanName.toLowerCase()
+    return (
+      bots.find((b) => b.name === cleanName || b.slug === cleanName)
+      ?? bots.find((b) => b.name.toLowerCase() === lower || b.slug.toLowerCase() === lower)
+    )
+  }
+  return undefined
+}

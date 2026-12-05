@@ -1743,7 +1743,7 @@ export const Sidebar = memo(function Sidebar({
         />
       </nav>
 
-      <div className="mx-2 border-t border-neutral-200/90" />
+      <div className="mx-2 border-t border-[color-mix(in_srgb,var(--text)_8%,transparent)]" />
 
       <SidebarBotsSection
         lang={lang}

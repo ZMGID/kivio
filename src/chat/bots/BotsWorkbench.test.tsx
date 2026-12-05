@@ -10,6 +10,7 @@ import {
   type BotSummary,
 } from '../../api/botContracts'
 import { mcpActionReceipt } from '../mcpActionReceipts'
+import { BotSystemTurnCard } from '../MessageBubble'
 import { chatApi } from '../api'
 import { hasEstablishedRuntime, isPlainBlankConversation } from '../conversationFields'
 import type { Conversation } from '../types'
@@ -82,8 +83,31 @@ vi.mock('../../api/tauri', () => ({
 vi.mock('../../api/externalCliSettings', () => ({
   externalCliSettingsApi: {
     detectExternalAgents: vi.fn(async () => [
-      { id: 'codex', name: 'Codex', available: true, disabled: false },
+      {
+        id: 'codex',
+        name: 'Codex',
+        available: true,
+        disabled: false,
+        models: [],
+        sandboxOptions: [
+          { id: 'plan', label: '计划 (只读)' },
+          { id: 'danger-full-access', label: '完全 (默认)' },
+        ],
+      },
     ]),
+    detectExternalAgentModels: vi.fn(async () => ({
+      source: 'probed' as const,
+      models: [
+        { id: 'gpt-5.4', label: 'GPT-5.4' },
+        { id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini' },
+      ],
+      reasoningOptions: [
+        { id: 'low', label: 'low' },
+        { id: 'high', label: 'high' },
+      ],
+      currentModel: 'gpt-5.4',
+      currentReasoning: 'high',
+    })),
   },
 }))
 
@@ -155,6 +179,7 @@ describe('BotsWorkbench', () => {
     expect(parseBotSystemTurnMessage(peerReqRaw)).toEqual({
       kind: 'peer_request',
       senderName: '数据参谋',
+      senderBotId: 'bot_2',
       purpose: 'question',
       subject: '核对周报时间',
       body: '周五几点汇总？',
@@ -211,6 +236,7 @@ describe('BotsWorkbench', () => {
     } as never)
     expect(nativeOnDemandHandoff).toEqual({
       resource: 'bot-send',
+      toBotId: 'bot_1',
       toBotName: '日常全能助理',
       purpose: 'handoff',
       subject: '跟进发布验收',
@@ -250,11 +276,57 @@ describe('BotsWorkbench', () => {
     } as never)
     expect(mcpToolCallQuestion).toEqual({
       resource: 'bot-send',
+      toBotId: 'bot_1',
       toBotName: '日常全能助理',
       purpose: 'question',
       subject: '核对客户名单路径',
       targetConversationId: 'conv_bot_home_1',
     })
+  })
+
+  it('renders Bot avatar when sender Bot exists, falls back to icon for ordinary chats, and collapses long bodies', () => {
+    setBotsSnapshotLocal({
+      bots: [
+        {
+          ...sampleBot,
+          id: 'bot_xiaod',
+          slug: 'd',
+          name: '小D',
+          avatar: { kind: 'mascot', id: 'otter' },
+          color: '#1d8f65',
+        },
+      ],
+    })
+
+    const shortReply = parseBotSystemTurnMessage(
+      '[跨数字员工问题回执 · 来自「小D」]\n对方已答复：\n<peer_bot_reply from="小D">\nonboarding-template.csv 精确字节数为 25 字节。\n</peer_bot_reply>',
+    )!
+    expect(shortReply.kind).toBe('peer_reply')
+    const { container, rerender } = render(
+      <BotSystemTurnCard turn={shortReply as Exclude<typeof shortReply, { kind: 'kickoff' }>} zh />,
+    )
+    expect(container.querySelector('.kv-bot-avatar-momo')).not.toBeNull()
+    expect(screen.queryByTestId('bot-system-fallback-icon')).toBeNull()
+    expect(screen.queryByRole('button', { name: '展开全文' })).toBeNull()
+
+    const longBody = Array.from(
+      { length: 10 },
+      (_, idx) => `${idx + 1}. 保持一页，保留照片与现有视觉风格基调；不新造经历、公司、数字，原文没有的量化指标一律不加。`,
+    ).join('\n')
+    const convHandoff = parseBotSystemTurnMessage(
+      `[工作会话协同请求 · 来自对话「当前可用bot有哪些」(conv: \`conv_work_1\`) · 类型：handoff · 主题：优化简历]\n正式移交：\n\n<peer_bot_message from="当前可用bot有哪些">\n${longBody}\n</peer_bot_message>`,
+    )!
+    rerender(
+      <BotSystemTurnCard turn={convHandoff as Exclude<typeof convHandoff, { kind: 'kickoff' }>} zh />,
+    )
+    expect(container.querySelector('.kv-bot-avatar-momo')).toBeNull()
+    expect(screen.getByTestId('bot-system-fallback-icon')).toBeVisible()
+    const bodyEl = container.querySelector('.chat-bot-system-body')!
+    expect(bodyEl).toHaveClass('is-collapsed')
+    const expandBtn = screen.getByRole('button', { name: '展开全文' })
+    fireEvent.click(expandBtn)
+    expect(bodyEl).not.toHaveClass('is-collapsed')
+    expect(screen.getByRole('button', { name: '收起' })).toBeVisible()
   })
 
   it('treats blank Bot Topic Chats as established runtime conversations so bot_id is never stripped on first send', () => {
@@ -313,6 +385,74 @@ describe('BotsWorkbench', () => {
       }),
     )
     expect(onCreated).toHaveBeenCalledTimes(1)
+  })
+
+  it('picks external CLI agent, permission, model and resets to chat default via unified popover in NewBotModal', async () => {
+    vi.mocked(api.botsCreate).mockResolvedValueOnce({
+      bot: sampleBot,
+      homeConversation: {
+        id: 'conv_home_1',
+        title: '代码审查员',
+        bot_id: 'bot_1',
+        messages: [],
+        created_at: 1700000000,
+        updated_at: 1700000000,
+        revision: 1,
+      } as never,
+    })
+
+    render(<NewBotModal open onClose={vi.fn()} onCreated={vi.fn()} />)
+
+    fireEvent.change(screen.getByLabelText('Bot 名称'), { target: { value: '代码审查员' } })
+
+    const trigger = screen.getByRole('button', { name: '智能体' })
+    expect(trigger).toHaveTextContent('聊天默认')
+
+    // Open unified picker popover
+    fireEvent.click(trigger)
+    const chatDefaultItem = screen.getByRole('menuitemradio', { name: /聊天默认/ })
+    expect(chatDefaultItem).toHaveAttribute('aria-checked', 'true')
+
+    // Switch to Codex in the left agent rail (popover stays open)
+    const codexTab = await screen.findByRole('radio', { name: 'Codex' })
+    fireEvent.click(codexTab)
+    expect(screen.getByRole('menuitemradio', { name: /聊天默认/ })).toHaveAttribute('aria-checked', 'false')
+
+    // Choose a permission mode in the footer row
+    const permBtn = screen.getByRole('button', { name: '权限' })
+    fireEvent.click(permBtn)
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /计划 \(只读\)/ }))
+
+    // Pick a probed model (closes popover)
+    const miniBtn = await screen.findByRole('button', { name: 'GPT-5.4 Mini' })
+    fireEvent.click(miniBtn)
+
+    await waitFor(() => {
+      expect(screen.queryByRole('menuitemradio', { name: /聊天默认/ })).not.toBeInTheDocument()
+    })
+    expect(trigger).toHaveTextContent('Codex')
+    expect(trigger).toHaveTextContent('GPT-5.4 Mini')
+    expect(trigger).toHaveTextContent('计划 (只读)')
+
+    // Submit and verify runtime payload
+    fireEvent.click(screen.getByRole('button', { name: /创建/ }))
+    await waitFor(() => {
+      expect(api.botsCreate).toHaveBeenCalledTimes(1)
+    })
+    expect(api.botsCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: '代码审查员',
+        runtime: expect.objectContaining({
+          followDefault: false,
+          agentRuntime: expect.objectContaining({
+            kind: 'external',
+            externalAgentId: 'codex',
+            externalModel: 'gpt-5.4-mini',
+            externalSandbox: 'plan',
+          }),
+        }),
+      }),
+    )
   })
 
   it('renders Needs You decision card and submits idempotent answer to wake the Bot', async () => {
@@ -499,7 +639,7 @@ describe('BotsWorkbench', () => {
     fireEvent.click(screen.getByRole('button', { name: '月度图表' }))
     expect(api.openLocalFile).toHaveBeenCalledWith('/tmp/bots/chief/reports/monthly.png')
   })
-}
+
   it('aggregates Topic Chat scheduled tasks, Bot automations, and automation item links in BotItemsPanel', async () => {
     const autoLinkedItem: BotItem = {
       uid: 'item_uid_auto',

@@ -15,7 +15,9 @@ import { Button, IconButton } from '../components/Button'
 import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
 import { api } from '../api/tauri'
-import { isBotKickoffMessage, parseBotSystemTurnMessage } from '../api/botContracts'
+import { isBotKickoffMessage, parseBotSystemTurnMessage, type ParsedBotSystemTurn } from '../api/botContracts'
+import { BotAvatar } from './bots/BotAvatar'
+import { resolveBotByRef, useBotsSnapshot } from './bots/botsStore'
 import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
 import { messageBodySegments, messageBodyText } from './messageBody'
@@ -1417,6 +1419,147 @@ function TimelineSegments({
   )
 }
 
+function estimateSystemCardLines(text: string): number {
+  let lines = 0
+  for (const rawLine of text.split('\n')) {
+    let units = 0
+    for (let i = 0; i < rawLine.length; i++) {
+      units += rawLine.charCodeAt(i) > 0x2e7f ? 2 : 1
+    }
+    lines += Math.max(1, Math.ceil(units / 90))
+  }
+  return lines
+}
+
+export function BotSystemTurnCard({
+  turn,
+  zh,
+  onOpenSourceConversation,
+}: {
+  turn: Exclude<ParsedBotSystemTurn, { kind: 'kickoff' }>
+  zh: boolean
+  onOpenSourceConversation?: ((conversationId: string) => void) | null
+}) {
+  const t = useT()
+  const { bots } = useBotsSnapshot()
+  const [expanded, setExpanded] = useState(false)
+  const bodyId = useId()
+
+  if (turn.kind === 'item_wakeup') {
+    const wakeupBody = turn.lines.join('\n')
+    const collapsible = wakeupBody.length > 240 || estimateSystemCardLines(wakeupBody) > 5
+    return (
+      <div className="kv-bot-card-in my-1.5 rounded-xl border border-amber-200/75 bg-amber-50/55 px-3.5 py-2.5 text-[12px] dark:border-amber-800/50 dark:bg-amber-950/25">
+        <div className="flex items-center gap-2 font-medium text-amber-900 dark:text-amber-200">
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300" aria-hidden="true">
+            <ListChecks size={11.5} />
+          </span>
+          <span>{turn.header}</span>
+        </div>
+        {wakeupBody.length > 0 && (
+          <>
+            <div
+              id={bodyId}
+              className={`chat-bot-system-body mt-1.5 select-text whitespace-pre-wrap [overflow-wrap:anywhere] pl-7 text-[11.5px] leading-relaxed text-[var(--text)]${collapsible && !expanded ? ' is-collapsed' : ''}`}
+            >
+              {wakeupBody}
+            </div>
+            {collapsible && (
+              <div className="mt-1 flex justify-end">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-expanded={expanded}
+                  aria-controls={bodyId}
+                  onClick={() => setExpanded((v) => !v)}
+                >
+                  {expanded ? t.chatShowLess : t.chatMessageExpand}
+                </Button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    )
+  }
+
+  const canMatchBot = turn.kind === 'peer_reply' || turn.senderKind !== 'conversation'
+  const senderBot = canMatchBot
+    ? resolveBotByRef(bots, { id: turn.senderBotId, name: turn.senderName })
+    : undefined
+
+  const senderPrefix =
+    turn.kind === 'peer_request' && turn.senderKind === 'conversation'
+      ? zh ? `来自对话「${turn.senderName}」` : `From chat "${turn.senderName}"`
+      : zh ? `来自「${turn.senderName}」` : `From ${turn.senderName}`
+  const badgeLabel =
+    turn.kind === 'peer_reply'
+      ? zh
+        ? `${senderPrefix}的协同答复`
+        : `Reply · ${senderPrefix}`
+      : turn.purpose === 'handoff'
+        ? zh
+          ? `${senderPrefix}的任务移交${turn.subject ? ` · ${turn.subject}` : ''}`
+          : `Handoff · ${senderPrefix}`
+        : zh
+          ? `${senderPrefix}的协同提问${turn.subject ? ` · ${turn.subject}` : ''}`
+          : `Question · ${senderPrefix}`
+  const sourceConvId = turn.kind === 'peer_request' ? turn.sourceConversationId : undefined
+  const collapsible = turn.body.length > 240 || estimateSystemCardLines(turn.body) > 5
+
+  return (
+    <div className="kv-bot-card-in my-1.5 rounded-xl border border-sky-200/75 bg-sky-50/55 px-3.5 py-2.5 text-[12px] dark:border-sky-800/50 dark:bg-sky-950/25">
+      <div className="flex flex-wrap items-center gap-2 font-medium text-sky-900 dark:text-sky-200">
+        {senderBot ? (
+          <BotAvatar avatar={senderBot.avatar} color={senderBot.color} size={20} paused={senderBot.paused} />
+        ) : (
+          <span
+            data-testid="bot-system-fallback-icon"
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-700 dark:text-sky-300"
+            aria-hidden="true"
+          >
+            <GitBranch size={11.5} />
+          </span>
+        )}
+        <span className="min-w-0 flex-1">{badgeLabel}</span>
+        {sourceConvId && onOpenSourceConversation && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => onOpenSourceConversation(sourceConvId)}
+          >
+            <ArrowUpRight size={13} aria-hidden />
+            {zh ? '查看来源对话' : 'Open source chat'}
+          </Button>
+        )}
+      </div>
+      {turn.body && (
+        <>
+          <div
+            id={bodyId}
+            className={`chat-bot-system-body mt-1.5 select-text whitespace-pre-wrap [overflow-wrap:anywhere] pl-7 text-[12px] leading-relaxed text-[var(--text)]${collapsible && !expanded ? ' is-collapsed' : ''}`}
+          >
+            {turn.body}
+          </div>
+          {collapsible && (
+            <div className="mt-1 flex justify-end">
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-expanded={expanded}
+                aria-controls={bodyId}
+                onClick={() => setExpanded((v) => !v)}
+              >
+                {expanded ? t.chatShowLess : t.chatMessageExpand}
+              </Button>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
 function UserMessageText({ text }: { text: string }) {
   const t = useT()
   const [expanded, setExpanded] = useState(false)
@@ -1810,71 +1953,13 @@ function MessageBubbleComponent({
     }
 
     if (parsedBotSystemTurn && parsedBotSystemTurn.kind !== 'kickoff') {
-      if (parsedBotSystemTurn.kind === 'item_wakeup') {
-        return (
-          <div className="kv-bot-card-in my-1.5 rounded-xl border border-amber-200/75 bg-amber-50/55 px-3.5 py-2.5 text-[12px] dark:border-amber-800/50 dark:bg-amber-950/25">
-            <div className="flex items-center gap-2 font-medium text-amber-900 dark:text-amber-200">
-              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300" aria-hidden="true">
-                <ListChecks size={11.5} />
-              </span>
-              <span>{parsedBotSystemTurn.header}</span>
-            </div>
-            {parsedBotSystemTurn.lines.length > 0 && (
-              <div className="mt-1.5 select-text space-y-0.5 pl-7 text-[11.5px] leading-relaxed text-[var(--text)]">
-                {parsedBotSystemTurn.lines.map((line, i) => (
-                  <p key={i} className="whitespace-pre-wrap">
-                    {line}
-                  </p>
-                ))}
-              </div>
-            )}
-          </div>
-        )
-      }
-
-      const senderPrefix =
-        parsedBotSystemTurn.kind === 'peer_request' && parsedBotSystemTurn.senderKind === 'conversation'
-          ? zh ? `来自对话「${parsedBotSystemTurn.senderName}」` : `From chat "${parsedBotSystemTurn.senderName}"`
-          : zh ? `来自「${parsedBotSystemTurn.senderName}」` : `From ${parsedBotSystemTurn.senderName}`
-      const badgeLabel =
-        parsedBotSystemTurn.kind === 'peer_reply'
-          ? zh
-            ? `${senderPrefix}的协同答复`
-            : `Reply · ${senderPrefix}`
-          : parsedBotSystemTurn.purpose === 'handoff'
-            ? zh
-              ? `${senderPrefix}的任务移交${parsedBotSystemTurn.subject ? ` · ${parsedBotSystemTurn.subject}` : ''}`
-              : `Handoff · ${senderPrefix}`
-            : zh
-              ? `${senderPrefix}的协同提问${parsedBotSystemTurn.subject ? ` · ${parsedBotSystemTurn.subject}` : ''}`
-              : `Question · ${senderPrefix}`
-      const sourceConvId =
-        parsedBotSystemTurn.kind === 'peer_request' ? parsedBotSystemTurn.sourceConversationId : undefined
-
       return (
-        <div className="kv-bot-card-in my-1.5 rounded-xl border border-sky-200/75 bg-sky-50/55 px-3.5 py-2.5 text-[12px] dark:border-sky-800/50 dark:bg-sky-950/25">
-          <div className="flex flex-wrap items-center gap-2 font-medium text-sky-900 dark:text-sky-200">
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-700 dark:text-sky-300" aria-hidden="true">
-              <GitBranch size={11.5} />
-            </span>
-            <span className="min-w-0 flex-1">{badgeLabel}</span>
-            {sourceConvId && openDelegatedConversation && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => openDelegatedConversation(sourceConvId)}
-              >
-                <ArrowUpRight size={13} aria-hidden />
-                {zh ? '查看来源对话' : 'Open source chat'}
-              </Button>
-            )}
-          </div>
-          {parsedBotSystemTurn.body && (
-            <p className="mt-1.5 select-text whitespace-pre-wrap pl-7 text-[12px] leading-relaxed text-[var(--text)]">
-              {parsedBotSystemTurn.body}
-            </p>
-          )}
-        </div>
+        <BotSystemTurnCard
+          key={message.id}
+          turn={parsedBotSystemTurn}
+          zh={zh}
+          onOpenSourceConversation={openDelegatedConversation}
+        />
       )
     }
     const hasText = message.content.trim().length > 0

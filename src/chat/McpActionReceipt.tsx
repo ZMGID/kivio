@@ -7,6 +7,8 @@ import { useLang, useT } from '../components/i18n'
 import { hashPath, isChatPopoutRoute, scheduleHash, setHash } from './chatRoutes'
 import { OpenDelegatedConversation } from './delegation'
 import type { McpActionReceiptData } from './mcpActionReceipts'
+import { BotAvatar } from './bots/BotAvatar'
+import { resolveBotByRef, useBotsSnapshot } from './bots/botsStore'
 import './AgentHub.css'
 
 export function ScheduledTasksLink({ taskId }: { taskId?: string } = {}) {
@@ -21,6 +23,7 @@ export function McpActionReceipt({ receipt }: { receipt: Exclude<McpActionReceip
   const zh = useLang() === 'zh'
   const t = useT()
   const openConversation = useContext(OpenDelegatedConversation)
+  const { bots } = useBotsSnapshot()
   const [running, setRunning] = useState(false)
   if (receipt.resource === 'schedule') {
     const action = receipt.action === 'create' ? (zh ? '已创建定时任务' : 'Scheduled task created')
@@ -51,6 +54,11 @@ export function McpActionReceipt({ receipt }: { receipt: Exclude<McpActionReceip
     </div>
   }
   if (receipt.resource === 'bot-send') {
+    const targetBot = resolveBotByRef(bots, {
+      id: receipt.toBotId,
+      name: receipt.toBotName,
+      homeConversationId: receipt.targetConversationId,
+    })
     const actionLabel =
       receipt.purpose === 'question'
         ? zh ? '已向数字员工提问' : 'Question sent to bot'
@@ -61,7 +69,11 @@ export function McpActionReceipt({ receipt }: { receipt: Exclude<McpActionReceip
       ? `${receipt.toBotName} · ${receipt.subject}`
       : receipt.toBotName
     return <div className="not-prose kv-agent-event flex-wrap">
-      <Bot size={14} className="shrink-0" aria-hidden />
+      {targetBot ? (
+        <BotAvatar avatar={targetBot.avatar} color={targetBot.color} size={17} paused={targetBot.paused} />
+      ) : (
+        <Bot size={14} className="shrink-0" aria-hidden />
+      )}
       <span className="min-w-0 truncate text-sm text-[var(--text)]" title={summaryTitle}>{summaryTitle}</span>
       <span className="text-xs text-[var(--text-muted)]">{actionLabel}</span>
       {receipt.targetConversationId && openConversation && (

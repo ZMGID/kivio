@@ -447,7 +447,7 @@ pub fn settle_incoming_peer_turn(
         .unwrap_or_else(|_| responder_bot_id.clone());
 
     let answer_prompt = format!(
-        "[跨数字员工问题回执 · 来自「{responder_name}」]\n\
+        "[跨数字员工问题回执 · 来自「{responder_name}」(id: `{responder_bot_id}`)]\n\
          对方已答复你之前的提问（注意：收到此回执后请直接推进你的工作或向主人汇报，不要再向对方回复“收到/谢谢”）：\n\
          <peer_bot_reply from=\"{responder_name}\">\n{reply_trimmed}\n</peer_bot_reply>"
     );

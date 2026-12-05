@@ -542,11 +542,11 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   return (
     <>
       <section
-        className="shrink-0 border-b border-[var(--theme-surface-border)] px-2 pb-1.5 pt-2"
+        className="shrink-0 pt-2"
         aria-label="Bots"
         data-tauri-drag-region="false"
       >
-        <div className="flex items-center justify-between gap-1">
+        <div className="flex items-center justify-between gap-1 px-2">
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <button
               type="button"
@@ -555,7 +555,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                 setSectionCollapsed(next)
                 rememberBotsCollapsed(next)
               }}
-              className="flex shrink-0 items-center gap-1 rounded-md px-1 py-0.5 text-[13px] font-semibold text-[var(--text)] transition-colors hover:bg-[var(--bg-hover)]"
+              className="kv-bot-ghost-hover flex shrink-0 items-center gap-1 rounded-md px-1 py-0.5 text-[13px] font-semibold text-[var(--text)]"
               aria-expanded={!sectionCollapsed}
             >
               <ChevronRight
@@ -569,7 +569,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
               {sectionCollapsed && totalNeedsYou > 0 && (
                 <span
                   aria-hidden="true"
-                  className="kv-bot-pop ml-0.5 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300"
+                  className="kv-bot-pop ml-0.5 rounded-full bg-amber-500/16 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300"
                 >
                   {totalNeedsYou}
                 </span>
@@ -577,35 +577,32 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
             </button>
 
             {sectionCollapsed && collapsedPreviewBots.length > 0 && (
-              <div className="flex min-w-0 items-center -space-x-1 overflow-hidden py-0.5 pl-0.5">
+              <div className="flex min-w-0 items-center gap-0.5 overflow-hidden py-0.5 pl-0.5">
                 {collapsedPreviewBots.map((bot) => {
                   const running =
                     (Boolean(bot.homeConversationId) && generatingConversationIds.has(bot.homeConversationId!))
                     || (topicsByBot.get(bot.id) ?? []).some((c) => generatingConversationIds.has(c.id))
+                  const hasDot = bot.needsYouCount > 0 || running
                   return (
                     <button
                       key={bot.id}
                       type="button"
                       title={bot.name}
                       onClick={() => void openBotHome(bot)}
-                      className={`relative inline-flex shrink-0 items-center justify-center rounded-full transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:z-10 hover:scale-110 ${
-                        bot.avatar.kind === 'mascot'
-                          ? ''
-                          : 'ring-[1.5px] ring-[var(--theme-surface-soft)]'
-                      } ${bot.needsYouCount > 0 && bot.avatar.kind !== 'mascot' ? 'ring-amber-500' : ''}`}
+                      className="relative inline-flex shrink-0 items-center justify-center rounded-full transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:z-10 hover:scale-110"
                     >
                       <BotAvatar
                         avatar={bot.avatar}
                         color={bot.color}
                         size={18}
                         paused={bot.paused}
-                        halo={bot.avatar.kind === 'mascot'}
+                        cutout={hasDot}
                         roundedFull
                       />
                       {bot.needsYouCount > 0 ? (
-                        <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-[var(--theme-surface)] bg-amber-500" />
+                        <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full bg-amber-500" />
                       ) : running ? (
-                        <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-[var(--theme-surface)] bg-emerald-500 animate-pulse" />
+                        <span className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
                       ) : null}
                     </button>
                   )
@@ -623,9 +620,9 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
           </IconButton>
         </div>
 
-        <div className={`kv-bot-collapse ${sectionCollapsed ? '' : 'is-open'}`}>
+        <div className={`kv-bot-collapse px-2 ${sectionCollapsed ? '' : 'is-open'}`}>
           <div className="kv-bot-collapse-clip">
-            <div ref={listRef} className="kv-bot-collapse-body relative space-y-0.5 pt-1">
+            <div ref={listRef} className="kv-bot-collapse-body relative space-y-0.5 pb-1.5 pt-1">
               {(botDrag.lineTop ?? topicDrag.lineTop) !== null && (
                 <div
                   className="kv-reorder-line"
@@ -647,17 +644,17 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                 <button
                   type="button"
                   onClick={() => setNewBotOpen(true)}
-                  className="kv-bot-empty-card group flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                  className="kv-bot-empty-card kv-bot-ghost-hover group flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left"
                 >
-                  <span className="flex shrink-0 items-center -space-x-1.5 py-0.5">
+                  <span className="flex shrink-0 items-center -space-x-1 py-0.5">
                     <span className="kv-bot-trio-item kv-bot-trio-left">
-                      <BotAvatar avatar={{ kind: 'mascot', id: 'sunbird' }} color="#e07b18" size={20} halo />
+                      <BotAvatar avatar={{ kind: 'mascot', id: 'sunbird' }} color="#e07b18" size={19} />
                     </span>
-                    <span className="kv-bot-trio-item kv-bot-trio-mid z-10">
-                      <BotAvatar avatar={{ kind: 'mascot', id: 'seahorse' }} color="#1d6bf0" size={22} halo />
+                    <span className="kv-bot-trio-item kv-bot-trio-mid z-10 drop-shadow-[0_1px_1.5px_rgba(15,23,42,0.16)]">
+                      <BotAvatar avatar={{ kind: 'mascot', id: 'seahorse' }} color="#1d6bf0" size={22} />
                     </span>
                     <span className="kv-bot-trio-item kv-bot-trio-right">
-                      <BotAvatar avatar={{ kind: 'mascot', id: 'otter' }} color="#1d8f65" size={20} halo />
+                      <BotAvatar avatar={{ kind: 'mascot', id: 'otter' }} color="#1d8f65" size={19} />
                     </span>
                   </span>
                   <span className="min-w-0 flex-1">
@@ -709,43 +706,12 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                           anchor: { left: e.clientX, top: e.clientY },
                         })
                       }}
-                      className={`kv-sidebar-group-row group flex min-w-0 items-center rounded-lg pr-0.5 transition-colors ${
-                        isHomeActive
-                          ? 'bg-[var(--theme-surface-active)]'
-                          : isTopicActive
-                            ? 'bg-[var(--bg-hover)]'
-                            : 'hover:bg-[var(--bg-hover)]'
-                      }`}
+                      className={`kv-sidebar-group-row kv-bot-sidebar-row group flex min-w-0 items-center rounded-lg ${
+                        isHomeActive ? 'is-active' : isTopicActive ? 'is-topic-active' : ''
+                      }${menuState?.botId === bot.id ? ' is-menu-open' : ''}`}
                     >
-                      {topics.length > 0 ? (
-                        <button
-                          type="button"
-                          data-no-drag
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            setExpandedBotIds((prev) => {
-                              const next = new Set(prev)
-                              if (next.has(bot.id)) next.delete(bot.id)
-                              else next.add(bot.id)
-                              return next
-                            })
-                          }}
-                          aria-label={expandedTopics ? (zh ? '收起子话题' : 'Collapse topics') : (zh ? '展开子话题' : 'Expand topics')}
-                          aria-expanded={expandedTopics}
-                          className="ml-1 flex h-5 w-4 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text)]"
-                        >
-                          <ChevronRight
-                            size={12}
-                            strokeWidth={2}
-                            className={`transition-transform ${expandedTopics ? 'rotate-90' : ''}`}
-                          />
-                        </button>
-                      ) : (
-                        <span className="ml-1 h-5 w-4 shrink-0" aria-hidden="true" />
-                      )}
-
                       {isRenaming ? (
-                        <div className="flex min-w-0 flex-1 items-center gap-2 py-1 pl-1 pr-1" data-no-drag>
+                        <div className="flex min-w-0 flex-1 items-center gap-[9px] py-1 pl-[11px] pr-2" data-no-drag>
                           <BotAvatar avatar={bot.avatar} color={bot.color} size={22} paused={bot.paused} />
                           <input
                             ref={renameInputRef}
@@ -763,117 +729,146 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                 setRenamingBotId(null)
                               }
                             }}
-                            className="min-w-0 flex-1 rounded border border-[var(--accent)] bg-[var(--theme-surface)] px-1.5 py-0.5 text-[12.5px] font-medium text-[var(--text)] outline-none"
+                            className="min-w-0 flex-1 rounded border border-[var(--accent)] bg-transparent px-1.5 py-0.5 text-[12.5px] font-medium text-[var(--text)] outline-none"
                           />
                         </div>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => void openBotHome(bot)}
-                          onDoubleClick={() => startRenameBot(bot)}
-                          title={bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name}
-                          className={`flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-1 pr-1 text-left text-[13px] ${
-                            isHomeActive ? 'font-semibold text-[var(--text)]' : 'font-medium text-[var(--text)]'
-                          }`}
-                        >
-                          <span className="relative shrink-0">
-                            <BotAvatar
-                              avatar={bot.avatar}
-                              color={bot.color}
-                              size={22}
-                              paused={bot.paused}
-                              cutout={Boolean(homeWait)}
-                            />
-                            {homeWait ? (
-                              <span
-                                className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-amber-500 animate-pulse"
-                                title={zh ? '等待你的权限确认或回答' : 'Waiting for approval'}
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void openBotHome(bot)}
+                            onDoubleClick={() => startRenameBot(bot)}
+                            title={bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name}
+                            className={`flex min-w-0 flex-1 items-center gap-[9px] py-[5.5px] pl-[11px] pr-1 text-left text-[13px] ${
+                              isHomeActive ? 'font-medium text-[var(--text)]' : 'font-medium'
+                            }`}
+                          >
+                            <span className="relative shrink-0">
+                              <BotAvatar
+                                avatar={bot.avatar}
+                                color={bot.color}
+                                size={22}
+                                paused={bot.paused}
+                                cutout={Boolean(homeWait)}
                               />
-                            ) : null}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate">{bot.name}</span>
+                              {homeWait ? (
+                                <span
+                                  className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-amber-500 animate-pulse"
+                                  title={zh ? '等待你的权限确认或回答' : 'Waiting for approval'}
+                                />
+                              ) : null}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate">{bot.name}</span>
+                          </button>
 
-                          {bot.paused ? (
-                            <span className="shrink-0 rounded bg-[var(--theme-surface-active)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
-                              {zh ? '暂停' : 'Paused'}
-                            </span>
-                          ) : isBotGenerating ? (
-                            <span
-                              className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
-                              aria-label={zh ? '运行中' : 'Running'}
-                              title={zh ? '数字员工正在处理' : 'Bot is working'}
+                          {topics.length > 0 && (
+                            <button
+                              type="button"
+                              data-no-drag
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setExpandedBotIds((prev) => {
+                                  const next = new Set(prev)
+                                  if (next.has(bot.id)) next.delete(bot.id)
+                                  else next.add(bot.id)
+                                  return next
+                                })
+                              }}
+                              aria-label={expandedTopics ? (zh ? '收起子话题' : 'Collapse topics') : (zh ? '展开子话题' : 'Expand topics')}
+                              aria-expanded={expandedTopics}
+                              className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:text-[var(--text)]"
                             >
-                              <span className="kv-bot-spin h-3 w-3 rounded-full border-[1.75px] border-emerald-500/30 border-t-emerald-500" />
-                            </span>
-                          ) : bot.needsYouCount > 0 ? (
-                            <span
+                              <ChevronRight
+                                size={12}
+                                strokeWidth={2}
+                                className={`transition-transform duration-[var(--kv-dur-fast)] ${expandedTopics ? 'rotate-90' : ''}`}
+                              />
+                            </button>
+                          )}
+
+                          {!bot.paused && !isBotGenerating && bot.needsYouCount > 0 && (
+                            <button
+                              type="button"
+                              data-no-drag
                               onClick={(e) => {
                                 e.stopPropagation()
                                 void openBotDockSurface(bot, 'bot_items')
                               }}
                               title={zh ? '有事项等待你拍板' : 'Items need your input'}
-                              className="kv-bot-pop shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                              className="kv-bot-pop mr-1 shrink-0 rounded-full bg-amber-500/16 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
                             >
                               {bot.needsYouCount}
-                            </span>
-                          ) : bot.workingCount > 0 ? (
-                            <span
-                              title={zh ? `${bot.workingCount} 项推进中` : `${bot.workingCount} working`}
-                              className="kv-bot-pop shrink-0 rounded-full bg-sky-500/12 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-sky-700 dark:text-sky-300"
-                            >
-                              {bot.workingCount}
-                            </span>
-                          ) : homeRunMark === 'failed' ? (
-                            <span
-                              title={zh ? '主对话上一轮执行异常' : 'Last run failed'}
-                              className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
-                            />
-                          ) : !isHomeActive && (homeRunMark === 'unread' || bot.unseenItemActivity) ? (
-                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500" aria-hidden="true" />
-                          ) : homeScheduleNames && homeScheduleNames.length > 0 ? (
-                            <span
-                              title={homeScheduleNames.join(' · ')}
-                              className="shrink-0 text-[var(--text-muted)]"
-                            >
-                              <Clock size={11} strokeWidth={1.9} />
-                            </span>
-                          ) : null}
-                        </button>
-                      )}
+                            </button>
+                          )}
 
-                      {!isRenaming && (
-                        <>
-                          <IconButton
-                            size="xs"
-                            data-no-drag
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              const rect = e.currentTarget.getBoundingClientRect()
-                              setMenuState({
-                                botId: bot.id,
-                                anchor: { left: Math.max(8, rect.right - 180), top: rect.bottom + 4 },
-                              })
-                            }}
-                            className={`shrink-0 transition-opacity duration-[var(--kv-dur-fast)] ${
-                              menuState?.botId === bot.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-                            }`}
-                            label={zh ? 'Bot 菜单' : 'Bot actions'}
-                          >
-                            <MoreHorizontal size={14} />
-                          </IconButton>
+                          <div className="kv-bot-row-trailing">
+                            <span className="kv-bot-row-meta pointer-events-none flex items-center justify-end pr-0.5">
+                              {bot.paused ? (
+                                <span className="kv-bot-count-pill">
+                                  {zh ? '暂停' : 'Paused'}
+                                </span>
+                              ) : isBotGenerating ? (
+                                <span
+                                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center"
+                                  aria-label={zh ? '运行中' : 'Running'}
+                                  title={zh ? '数字员工正在处理' : 'Bot is working'}
+                                >
+                                  <span className="kv-bot-spin h-3 w-3 rounded-full border-[1.75px] border-emerald-500/30 border-t-emerald-500" />
+                                </span>
+                              ) : bot.needsYouCount > 0 ? null : bot.workingCount > 0 ? (
+                                <span
+                                  title={zh ? `${bot.workingCount} 项推进中` : `${bot.workingCount} working`}
+                                  className="kv-bot-pop kv-bot-count-pill"
+                                >
+                                  {bot.workingCount}
+                                </span>
+                              ) : homeRunMark === 'failed' ? (
+                                <span
+                                  title={zh ? '主对话上一轮执行异常' : 'Last run failed'}
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
+                                />
+                              ) : !isHomeActive && (homeRunMark === 'unread' || bot.unseenItemActivity) ? (
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500" aria-hidden="true" />
+                              ) : homeScheduleNames && homeScheduleNames.length > 0 ? (
+                                <span
+                                  title={homeScheduleNames.join(' · ')}
+                                  className="shrink-0 text-[var(--text-muted)]"
+                                >
+                                  <Clock size={11.5} strokeWidth={1.9} />
+                                </span>
+                              ) : null}
+                            </span>
 
-                          <IconButton
-                            size="xs"
-                            data-no-drag
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              void createBotTopic(bot)
-                            }}
-                            className="shrink-0 opacity-0 transition-opacity duration-[var(--kv-dur-fast)] group-hover:opacity-100"
-                            label={zh ? '新建子话题' : 'New topic'}
-                          >
-                            <SquarePen size={13} strokeWidth={1.75} />
-                          </IconButton>
+                            <div className="kv-bot-row-actions">
+                              <IconButton
+                                size="xs"
+                                data-no-drag
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  const rect = e.currentTarget.getBoundingClientRect()
+                                  setMenuState({
+                                    botId: bot.id,
+                                    anchor: { left: Math.max(8, rect.right - 180), top: rect.bottom + 4 },
+                                  })
+                                }}
+                                label={zh ? 'Bot 菜单' : 'Bot actions'}
+                              >
+                                <MoreHorizontal size={14} />
+                              </IconButton>
+
+                              <IconButton
+                                size="xs"
+                                data-no-drag
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  void createBotTopic(bot)
+                                }}
+                                label={zh ? '新建子话题' : 'New topic'}
+                              >
+                                <SquarePen size={13} strokeWidth={1.75} />
+                              </IconButton>
+                            </div>
+                          </div>
                         </>
                       )}
                     </div>
@@ -881,7 +876,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                     {topics.length > 0 && (
                       <div className={`kv-bot-collapse ${expandedTopics ? 'is-open' : ''}`}>
                         <div className="kv-bot-collapse-clip">
-                          <div className="kv-bot-collapse-body ml-3.5 mt-0.5 border-l border-[var(--theme-surface-border)] pl-1.5">
+                          <div className="kv-bot-collapse-body ml-[21px] mt-0.5 border-l border-[color-mix(in_srgb,var(--text)_10%,transparent)] pl-1.5">
                             <ConversationList
                               conversations={previewTopics}
                               reorder={topicReorderFor(bot.id)}
@@ -920,7 +915,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                     return next
                                   })
                                 }}
-                                className="ml-2 mt-0.5 rounded-md px-1.5 py-0.5 text-left text-[11.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
+                                className="kv-bot-ghost-hover ml-2 mt-0.5 rounded-md px-1.5 py-0.5 text-left text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
                               >
                                 {showAllTopics
                                   ? zh
@@ -942,6 +937,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
             </div>
           </div>
         </div>
+        <div className={`kv-bot-sidebar-divider mx-2 ${sectionCollapsed ? 'mt-1.5' : ''}`} />
       </section>
 
       <NewBotModal

@@ -23,7 +23,7 @@ export type ScheduleCall = {
 export type McpActionReceiptData =
   | { resource: 'conversation'; rows: ConversationReceiptRow[] }
   | { resource: 'schedule'; action: 'create' | 'update' | 'run_now'; taskId?: string; title?: string; nextRunAt?: string }
-  | { resource: 'bot-send'; toBotName: string; purpose: 'handoff' | 'question' | 'status'; subject?: string; targetConversationId?: string }
+  | { resource: 'bot-send'; toBotId?: string; toBotName: string; purpose: 'handoff' | 'question' | 'status'; subject?: string; targetConversationId?: string }
   | ScheduleCall
 
 const scheduleLabels = {
@@ -100,8 +100,10 @@ export function mcpActionReceipt(tool: ToolCallRecord): McpActionReceiptData | n
     const rawPurpose = nonempty(result.purpose) ?? nonempty(call.args.purpose) ?? 'handoff'
     const purpose: 'handoff' | 'question' | 'status' =
       rawPurpose === 'question' || rawPurpose === 'status' ? rawPurpose : 'handoff'
+    const toBotId = nonempty(result.toBotId)
     return {
       resource: 'bot-send',
+      ...(toBotId ? { toBotId } : {}),
       toBotName,
       purpose,
       subject: nonempty(call.args.subject),

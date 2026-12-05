@@ -431,8 +431,21 @@ export interface BlobSimDebug {
   pokes: number
 }
 
+export interface BlobCharacterSpec {
+  id: string
+  baseColor: string
+  volumeBase: 'circle' | 'squircle'
+  bodyPts: Pt[]
+  restBodyD: string
+  idleFace: [Pt[], Pt[]]
+  idleBlinks: boolean
+  restGaze: { x: number; y: number }
+  formatBodyD: (pts: Pt[]) => string
+}
+
 export class KivioBlobSim {
   mood: BlobMood = 'idle'
+  private character: BlobCharacterSpec | null = null
   private random: () => number
   private reduced: boolean
   private spin = spring(0)
@@ -486,9 +499,64 @@ export class KivioBlobSim {
     bias: { spin: 0, tx: 0, ty: 0, squash: 1 },
   }
 
-  constructor(opts: { random?: () => number; reducedMotion?: boolean } = {}) {
+  constructor(opts: { random?: () => number; reducedMotion?: boolean; character?: BlobCharacterSpec | null } = {}) {
     this.random = opts.random ?? Math.random
     this.reduced = opts.reducedMotion ?? false
+    if (opts.character) {
+      this.character = opts.character
+      const rg = this.restGaze()
+      this.gazeX = spring(rg.x)
+      this.gazeY = spring(rg.y)
+      const [key, polys] = this.idleFaceTarget()
+      this.face = new PolyMorph(key, polys)
+    }
+  }
+
+  private restGaze(): { x: number; y: number } {
+    return this.character ? this.character.restGaze : REST_GAZE
+  }
+
+  private idleFaceTarget(): [string, [Pt[], Pt[]]] {
+    if (this.character) {
+      return [`idle:${this.character.id}`, this.character.idleFace]
+    }
+    return ['neutral', facePoints('neutral')]
+  }
+
+  private isCurrentFaceBlinkable(): boolean {
+    if (this.character && this.face.key === `idle:${this.character.id}`) {
+      return this.character.idleBlinks
+    }
+    return faceBlinks(this.face.key as FaceName)
+  }
+
+  setCharacter(next: BlobCharacterSpec | null, now = 0) {
+    if (
+      this.character?.id === next?.id
+      && this.character?.baseColor === next?.baseColor
+    ) {
+      return
+    }
+    const shapeChanged = this.character?.id !== next?.id
+    this.character = next
+    if (!this.inited) {
+      const rg = this.restGaze()
+      this.gazeX.x = this.gazeX.t = rg.x
+      this.gazeY.x = this.gazeY.t = rg.y
+      const [key, polys] = this.idleFaceTarget()
+      this.face.snap(key, polys)
+      return
+    }
+    if (shapeChanged && this.mood === 'idle') {
+      const rg = this.restGaze()
+      this.gazeX.x = this.gazeX.t = rg.x
+      this.gazeY.x = this.gazeY.t = rg.y
+      this.gazeX.v = 0
+      this.gazeY.v = 0
+      const [key, polys] = this.idleFaceTarget()
+      this.face.snap(key, polys)
+      this.wake(now)
+    }
   }
 
   setMood(mood: BlobMood, now = 0) {
@@ -500,7 +568,12 @@ export class KivioBlobSim {
     this.bodyIdx = 0
     if (changed) {
       this.bodyList = this.random() < BODY_CHANCE[mood] ? BODY_PLAY[mood] : ['circle']
-      this.face.retarget(faces[0], facePoints(faces[0]))
+      if (mood === 'idle') {
+        const [key, polys] = this.idleFaceTarget()
+        this.face.retarget(key, polys)
+      } else {
+        this.face.retarget(faces[0], facePoints(faces[0]))
+      }
       this.body.retarget(this.bodyList[0], [bodyPoints(this.bodyList[0])])
     }
     this.ambientActive = false
@@ -511,8 +584,9 @@ export class KivioBlobSim {
     this.blinkUntil = idle ? Infinity : now + this.rand(900, 2800)
     this.gazeUntil = idle ? Infinity : now + this.rand(280, 900)
     if (idle) {
-      this.gazeX.t = REST_GAZE.x
-      this.gazeY.t = REST_GAZE.y
+      const rg = this.restGaze()
+      this.gazeX.t = rg.x
+      this.gazeY.t = rg.y
       this.winkUntil = Infinity
     } else if (WINK.has(mood) && (!Number.isFinite(this.winkUntil) || this.winkUntil <= now)) {
       this.winkUntil = now + this.rand(4000, 8000)
@@ -591,7 +665,8 @@ export class KivioBlobSim {
     if (this.ambientActive) {
       this.ctx.bias = { spin: 0, tx: 0, ty: 0, squash: 1 }
       this.ctx.biasUntil = Infinity
-      this.face.retarget('neutral', facePoints('neutral'))
+      const [key, polys] = this.idleFaceTarget()
+      this.face.retarget(key, polys)
       this.faceUntil = Infinity
       this.ambientActive = false
     }
@@ -606,8 +681,9 @@ export class KivioBlobSim {
     if (!this.pointer) return false
     this.pointer = null
     this.ambientAt = this.last + this.rand(6000, 12000)
-    this.gazeX.t = REST_GAZE.x
-    this.gazeY.t = REST_GAZE.y
+    const rg = this.restGaze()
+    this.gazeX.t = rg.x
+    this.gazeY.t = rg.y
     this.gazeUntil = Infinity
     return true
   }
@@ -640,8 +716,13 @@ export class KivioBlobSim {
       this.ctx.bias = { spin: dir * (kind === 4 ? 5 : 2), tx: dir * 1.2,
         ty: kind === 2 ? -1.5 : 0, squash: kind === 4 ? 1.012 : 1 }
       this.ctx.biasUntil = now + hold
-      const face: FaceName = kind === 2 ? 'hmm' : kind === 4 ? 'content' : 'neutral'
-      this.face.retarget(face, facePoints(face))
+      if (kind === 2 || kind === 4) {
+        const face: FaceName = kind === 2 ? 'hmm' : 'content'
+        this.face.retarget(face, facePoints(face))
+      } else {
+        const [key, polys] = this.idleFaceTarget()
+        this.face.retarget(key, polys)
+      }
       this.faceUntil = now + hold
       if (kind === 4) queueBlink(this.blinkQ, now, this.random, 1.4)
     }
@@ -753,7 +834,7 @@ export class KivioBlobSim {
     this.body.retarget(bodyShape, [bodyPoints(bodyShape)])
 
     // 闭着的脸（笑弯 / x_x / 星星 / 一条线）不眨；但节拍照走，否则 nextIdleWakeMs 会拿到过期时间。
-    const blinkable = faceBlinks(this.face.key as FaceName)
+    const blinkable = this.isCurrentFaceBlinkable()
     const cad = BLINK[this.mood]
     if (cad && now >= this.blinkUntil) {
       if (blinkable) queueBlink(this.blinkQ, now, this.random)
@@ -806,8 +887,9 @@ export class KivioBlobSim {
       stepSpring(this.boost, ...spr.boost, step)
     }
     if (this.reduced) {
-      this.gazeX.t = REST_GAZE.x
-      this.gazeY.t = REST_GAZE.y
+      const rg = this.restGaze()
+      this.gazeX.t = rg.x
+      this.gazeY.t = rg.y
       snapSpring(this.gazeX)
       snapSpring(this.gazeY)
       for (const s of [this.spin, this.tx, this.ty]) {
@@ -820,7 +902,12 @@ export class KivioBlobSim {
       }
       snapSpring(this.bounce)
       const faces = FACE_PLAY[this.mood]
-      this.face.snap(faces[0], facePoints(faces[0]))
+      if (this.mood === 'idle') {
+        const [key, polys] = this.idleFaceTarget()
+        this.face.snap(key, polys)
+      } else {
+        this.face.snap(faces[0], facePoints(faces[0]))
+      }
       this.body.snap('circle', [bodyPoints('circle')])
     }
 
@@ -840,21 +927,37 @@ export class KivioBlobSim {
       const centerY = poly.reduce((sum, p) => sum + p[1], 0) / poly.length
       return poly.map(([x, y]): Pt => [x, centerY + (y - centerY) * clamp(lid, 0.04, 1.2)])
     })
-    const volume = this.project(this.body.current()[0], eyes, {
+    const char = this.character
+    const volumeProfile = char ? bodyPoints(char.volumeBase) : this.body.current()[0]
+    const volume = this.project(volumeProfile, eyes, {
       yaw: clamp(this.gazeX.x * 0.045, -1.15, 1.15),
       pitch: clamp(-this.gazeY.x * 0.04, -0.85, 0.85),
       squash: this.squash.x,
     })
+    let bodyD = volume.bodyD
+    if (char) {
+      const sy = clamp(this.squash.x, 0.72, 1.22)
+      if (Math.abs(sy - 1) < 1e-3) {
+        bodyD = char.restBodyD
+      } else {
+        const sx = 1 / Math.sqrt(sy)
+        bodyD = char.formatBodyD(
+          char.bodyPts.map(([px, py]): Pt => [CX + (px - CX) * sx, CY + (py - CY) * sy]),
+        )
+      }
+    }
+    const baseHex =
+      char && /^#[0-9a-fA-F]{6}$/.test(char.baseColor) ? char.baseColor : BLOB_BLUE
     return {
       rig: `translate(${this.tx.x.toFixed(2)} ${(this.ty.x + this.bounce.x).toFixed(2)}) rotate(${this.spin.x.toFixed(2)} ${CX} ${CY}) translate(${CX} ${CY}) scale(${this.boost.x.toFixed(3)}) translate(${-CX} ${-CY})`,
       // Volume already includes deformation; the face and body never separate.
       body: '',
-      bodyD: volume.bodyD,
+      bodyD,
       fill: this.mood === 'error'
         ? BLOB_ERROR
         : this.pokeHeat <= 0
-          ? BLOB_BLUE
-          : mixHex(BLOB_BLUE, BLOB_POKE_RED, this.pokeHeat),
+          ? baseHex
+          : mixHex(baseHex, BLOB_POKE_RED, this.pokeHeat),
       eyes: volume.eyes.map(d => ({ d, transform: '' })) as BlobPaint['eyes'],
     }
   }
@@ -890,13 +993,14 @@ export class KivioBlobSim {
       this.ctx.biasUntil = Infinity
     }
     if (now >= this.gazeUntil) {
-      this.gazeX.t = REST_GAZE.x
-      this.gazeY.t = REST_GAZE.y
+      const rg = this.restGaze()
+      this.gazeX.t = rg.x
+      this.gazeY.t = rg.y
       this.gazeUntil = Infinity
     }
     if (now >= this.faceUntil) {
-      const rest = FACE_PLAY.idle[0]
-      if (this.face.key !== rest) this.face.retarget(rest, facePoints(rest))
+      const [restKey, restPolys] = this.idleFaceTarget()
+      if (this.face.key !== restKey) this.face.retarget(restKey, restPolys)
       this.faceUntil = Infinity
     }
   }

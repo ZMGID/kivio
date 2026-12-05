@@ -206,9 +206,11 @@ function ItemStatusGlyph({ status, className = '' }: { status: BotItemStatus; cl
 
 function EventTimelineNode({ ev }: { ev: BotItemEvent }) {
   const data = ev.data ?? {}
+  const dotBase =
+    'flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--theme-surface-soft)_88%,transparent)] backdrop-blur-[2px]'
   if (ev.kind === 'made') {
     return (
-      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-blue-600 dark:text-blue-400">
+      <span className={`${dotBase} text-blue-600 dark:text-blue-400`}>
         <Plus size={11} strokeWidth={2.3} />
       </span>
     )
@@ -217,20 +219,20 @@ function EventTimelineNode({ ev }: { ev: BotItemEvent }) {
     const to = typeof data.to === 'string' ? data.to : ''
     if (to === 'done') {
       return (
-        <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-emerald-600 dark:text-emerald-400">
+        <span className={`${dotBase} text-emerald-600 dark:text-emerald-400`}>
           <CheckCircle2 size={11} strokeWidth={2.2} />
         </span>
       )
     }
     if (to === 'canceled') {
       return (
-        <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-neutral-400">
+        <span className={`${dotBase} text-neutral-400`}>
           <XCircle size={11} strokeWidth={2} />
         </span>
       )
     }
     return (
-      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-sky-600 dark:text-sky-400">
+      <span className={`${dotBase} text-sky-600 dark:text-sky-400`}>
         <ArrowRight size={11} strokeWidth={2.2} />
       </span>
     )
@@ -239,7 +241,7 @@ function EventTimelineNode({ ev }: { ev: BotItemEvent }) {
     const isDecision = Array.isArray(data.resolvedLines) || Boolean(data.answers)
     return (
       <span
-        className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] ${
+        className={`${dotBase} ${
           isDecision
             ? 'text-amber-600 dark:text-amber-400'
             : 'text-[var(--text-muted)]'
@@ -251,20 +253,20 @@ function EventTimelineNode({ ev }: { ev: BotItemEvent }) {
   }
   if (ev.kind === 'linked') {
     return (
-      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-violet-600 dark:text-violet-400">
+      <span className={`${dotBase} text-violet-600 dark:text-violet-400`}>
         <Link2 size={10.5} strokeWidth={2.1} />
       </span>
     )
   }
   if (ev.kind === 'wait_ended') {
     return (
-      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-emerald-600 dark:text-emerald-400">
+      <span className={`${dotBase} text-emerald-600 dark:text-emerald-400`}>
         <Clock size={10.5} strokeWidth={2.1} />
       </span>
     )
   }
   return (
-    <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface)] text-[var(--text-muted)]">
+    <span className={`${dotBase} text-[var(--text-muted)]`}>
       <Pencil size={10} strokeWidth={2} />
     </span>
   )
@@ -387,7 +389,7 @@ function ItemLinksRow({
               }
             }
           }}
-          className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-[var(--theme-surface-soft)] px-2 py-0.5 text-[11.5px] text-[var(--text)] transition-colors duration-[var(--kv-dur-fast)] hover:bg-[var(--bg-hover)]"
+          className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-[color-mix(in_srgb,var(--text)_5.5%,transparent)] px-2 py-0.5 text-[11.5px] text-[var(--text)] transition-colors duration-[var(--kv-dur-fast)] hover:bg-[color-mix(in_srgb,var(--text)_9%,transparent)]"
         >
           {link.kind === 'delegation' ? (
             <GitFork size={11} className="shrink-0 text-blue-500" />
@@ -1177,7 +1179,7 @@ export function BotItemsPanel({
             <button
               type="button"
               onClick={() => setShowClosed(false)}
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
+              className="kv-bot-ghost-hover inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:text-[var(--text)]"
             >
               <X size={11} />
               <span>{zh ? '返回推进中' : 'Back'}</span>
@@ -1278,8 +1280,8 @@ export function BotItemsPanel({
               return (
                 <div key={item.uid}>
                   <div
-                    className={`group/item flex items-start gap-1 rounded-lg pr-1.5 transition-colors duration-[var(--kv-dur-fast)] ${
-                      expanded ? 'bg-[var(--bg-hover)]/70' : 'hover:bg-[var(--bg-hover)]'
+                    className={`kv-bot-ghost-hover group/item flex items-start gap-1 rounded-lg pr-1.5 ${
+                      expanded ? 'is-selected' : ''
                     }`}
                   >
                     <button
@@ -1514,7 +1516,7 @@ export function BotItemsPanel({
               type="button"
               aria-expanded={automationsOpen}
               onClick={() => setAutomationsOpen((v) => !v)}
-              className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[12.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
+              className="kv-bot-ghost-hover flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[12.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
             >
               <ChevronRight
                 size={13.5}
@@ -1540,7 +1542,7 @@ export function BotItemsPanel({
                     onClick={() => {
                       window.location.hash = `#chat/schedules/${encodeURIComponent(task.id)}`
                     }}
-                    className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                    className="kv-bot-ghost-hover flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left"
                   >
                     <span className="flex min-w-0 items-center gap-1.5">
                       <Clock size={12.5} className="shrink-0 text-[var(--text-muted)]" />
@@ -1559,7 +1561,7 @@ export function BotItemsPanel({
                     onClick={() => {
                       window.location.hash = `#chat/automations/${encodeURIComponent(auto.id)}`
                     }}
-                    className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                    className="kv-bot-ghost-hover flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left"
                   >
                     <span className="flex min-w-0 items-center gap-1.5">
                       <Workflow size={12.5} className="shrink-0 text-[var(--text-muted)]" />
@@ -1578,7 +1580,7 @@ export function BotItemsPanel({
                 <button
                   type="button"
                   onClick={() => onOpenSettings?.()}
-                  className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                  className="kv-bot-ghost-hover flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left"
                 >
                   <span className="flex min-w-0 items-center gap-1.5">
                     <Sparkles size={12.5} className="shrink-0 text-[var(--text-muted)]" />

@@ -292,6 +292,7 @@ export function NewBotModal({
             <div className="space-y-1">
               <TextArea
                 rows={3}
+                maxRows={7}
                 value={purpose}
                 onChange={setPurpose}
                 placeholder="它是谁，负责做什么（留空也可直接创建）"

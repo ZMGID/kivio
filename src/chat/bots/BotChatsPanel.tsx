@@ -115,10 +115,8 @@ export function BotChatsPanel({
         <button
           type="button"
           onClick={() => void handleOpenHome()}
-          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors duration-[var(--kv-dur-fast)] ${
-            isHomeCurrent
-              ? 'bg-[var(--theme-surface-active)] font-medium text-[var(--text)]'
-              : 'text-[var(--text)] hover:bg-[var(--bg-hover)]'
+          className={`kv-bot-ghost-hover flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text)] ${
+            isHomeCurrent ? 'is-selected font-medium' : ''
           }`}
         >
           <House size={14} strokeWidth={1.75} className="shrink-0 text-[var(--text-muted)]" />
@@ -147,10 +145,8 @@ export function BotChatsPanel({
                     key={conv.id}
                     type="button"
                     onClick={() => onOpenConversation?.(conv.id)}
-                    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors duration-[var(--kv-dur-fast)] ${
-                      selected
-                        ? 'bg-[var(--theme-surface-active)] font-medium text-[var(--text)]'
-                        : 'text-[var(--text)] hover:bg-[var(--bg-hover)]'
+                    className={`kv-bot-ghost-hover flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text)] ${
+                      selected ? 'is-selected font-medium' : ''
                     }`}
                   >
                     <MessageSquare

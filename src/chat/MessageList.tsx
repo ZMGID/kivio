@@ -115,6 +115,7 @@ export interface MessageListProps {
   waitingForBackgroundTasks?: boolean
   density?: 'default' | 'compact'
   conversationId?: string | null
+  botId?: string | null
   messages: ChatMessage[]
   pendingInjections?: QueuedMessage[]
   canInsertQueuedMessage?: boolean
@@ -398,6 +399,7 @@ function MessageListBase({
   compactionInProgress = false,
   animateClearBoundaryId = null,
   lang = 'zh',
+  botId = null,
   focusMessageId = null,
   focusReasoning = false,
   onFocusMessageHandled,
@@ -3164,9 +3166,9 @@ function MessageListBase({
       )}
       {/* 墨墨、排队消息和尾部留白一起贴底固定：槽位就是完全滚到底时的位置，排队消息变高也不用另算。 */}
       <div style={pinStatusLine ? { position: 'sticky', bottom: TAIL_BOTTOM_PADDING_PX } : undefined}>
-        {(messages.length > 0 || streaming) && (
+        {(messages.length > 0 || streaming || Boolean(botId)) && (
           <div className="chat-reading-content">
-            <StreamStatusLine conversationId={conversationId} active={streaming && !streamFrozen && !liveGroup}
+            <StreamStatusLine conversationId={conversationId} botId={botId} active={streaming && !streamFrozen && !liveGroup}
               backgroundWait={backgroundWait} lang={lang} />
           </div>
         )}

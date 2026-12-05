@@ -5,11 +5,12 @@ import {
   BLOB_REST,
   KivioBlobSim,
   blobScheduleMs,
+  type BlobCharacterSpec,
   type BlobMood,
 } from './kivioBlobSim'
 import { prefersReducedMotion } from './utils'
 
-export type { BlobMood }
+export type { BlobCharacterSpec, BlobMood }
 
 export interface KivioBlobHandle {
   pokeAt: (clientX?: number) => void
@@ -22,7 +23,19 @@ interface KivioBlobProps {
   paused?: boolean
   /** 变化时眨一眼 + 瞟一下（空态换文案）。连点升温不走这条。 */
   pulse?: string | number | null
+  /** 可选自定义墨团角色（例如 Bot 专属墨团轮廓、墨色与默认表情）。 */
+  character?: BlobCharacterSpec | null
+  label?: string
   onPoke?: (streak: number) => void
+}
+
+function isLightBodyHex(hex?: string | null): boolean {
+  if (!hex || !/^#[0-9a-fA-F]{6}$/.test(hex.trim())) return false
+  const clean = hex.trim()
+  const r = parseInt(clean.slice(1, 3), 16) / 255
+  const g = parseInt(clean.slice(3, 5), 16) / 255
+  const b = parseInt(clean.slice(5, 7), 16) / 255
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.72
 }
 
 function writeAttr(el: Element, name: string, value: string, prev: string): string {
@@ -32,7 +45,7 @@ function writeAttr(el: Element, name: string, value: string, prev: string): stri
 }
 
 export const KivioBlob = memo(forwardRef<KivioBlobHandle, KivioBlobProps>(function KivioBlob(
-  { size = 28, mood = 'idle', paused = false, pulse, onPoke }: KivioBlobProps,
+  { size = 28, mood = 'idle', paused = false, pulse, character, label, onPoke }: KivioBlobProps,
   ref,
 ) {
   const shapeId = useId().replace(/:/g, '')
@@ -43,13 +56,17 @@ export const KivioBlob = memo(forwardRef<KivioBlobHandle, KivioBlobProps>(functi
   const eye1Ref = useRef<SVGPathElement>(null)
   const simRef = useRef<KivioBlobSim | null>(null)
   const armRef = useRef<(now?: number) => void>(() => {})
+  const paintRef = useRef<(now?: number) => void>(() => {})
   const pausedRef = useRef(paused)
   const pulseSkipRef = useRef(true)
   const onPokeRef = useRef(onPoke)
   onPokeRef.current = onPoke
   pausedRef.current = paused
   if (!simRef.current) {
-    simRef.current = new KivioBlobSim({ reducedMotion: prefersReducedMotion() })
+    simRef.current = new KivioBlobSim({
+      reducedMotion: prefersReducedMotion(),
+      character: character ?? null,
+    })
   }
 
   const pokeAt = (clientX?: number, clientY?: number) => {
@@ -70,6 +87,13 @@ export const KivioBlob = memo(forwardRef<KivioBlobHandle, KivioBlobProps>(functi
   const pokeAtRef = useRef(pokeAt)
   pokeAtRef.current = pokeAt
   useImperativeHandle(ref, () => ({ pokeAt: (clientX) => pokeAtRef.current(clientX) }), [])
+
+  useLayoutEffect(() => {
+    const now = performance.now()
+    simRef.current?.setCharacter(character ?? null, now)
+    paintRef.current(now)
+    armRef.current(now)
+  }, [character])
 
   useLayoutEffect(() => {
     simRef.current?.setMood(mood, performance.now())
@@ -224,12 +248,14 @@ export const KivioBlob = memo(forwardRef<KivioBlobHandle, KivioBlobProps>(functi
       if (onScreen) arm()
       else { sim.releaseLook(); clearTimers() }
     })
+    paintRef.current = (now = performance.now()) => apply(now)
     armRef.current = arm
     io.observe(host)
     arm()
 
     return () => {
       stopped = true
+      paintRef.current = () => {}
       armRef.current = () => {}
       clearTimers()
       document.removeEventListener('visibilitychange', onVis)
@@ -242,11 +268,13 @@ export const KivioBlob = memo(forwardRef<KivioBlobHandle, KivioBlobProps>(functi
     }
   }, [size])
 
+  const eyeFill = isLightBodyHex(character?.baseColor) ? '#1e293b' : BLOB_EYE
+
   return (
     <span
       ref={hostRef}
       role="button"
-      aria-label="墨墨 · Momo"
+      aria-label={label || '墨墨 · Momo'}
       tabIndex={0}
       className="inline-flex shrink-0 cursor-pointer select-none"
       style={{ '--kv-stream-logo-size': `${size}px`, width: size, height: size } as CSSProperties}
@@ -275,8 +303,8 @@ export const KivioBlob = memo(forwardRef<KivioBlobHandle, KivioBlobProps>(functi
         <g ref={rigRef} transform={BLOB_REST.rig}>
           <path id={`${shapeId}-body`} ref={bodyRef} d={BLOB_REST.bodyD} fill={BLOB_BLUE} transform={BLOB_REST.body} />
           <g clipPath={`url(#${shapeId}-clip)`}>
-          <path ref={eye0Ref} fill={BLOB_EYE} d={BLOB_REST.eyes[0].d} transform={BLOB_REST.eyes[0].transform} />
-          <path ref={eye1Ref} fill={BLOB_EYE} d={BLOB_REST.eyes[1].d} transform={BLOB_REST.eyes[1].transform} />
+          <path ref={eye0Ref} fill={eyeFill} d={BLOB_REST.eyes[0].d} transform={BLOB_REST.eyes[0].transform} />
+          <path ref={eye1Ref} fill={eyeFill} d={BLOB_REST.eyes[1].d} transform={BLOB_REST.eyes[1].transform} />
           </g>
         </g>
       </svg>

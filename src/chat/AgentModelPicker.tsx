@@ -59,7 +59,7 @@ const CHAT: AgentRuntimeConfig = {
 }
 
 /** Same brand mark as Agent; `variant` only changes color treatment so the shape stays identical. */
-function KivioMark({ size = 18, variant = 'agent' }: { size?: number; variant?: 'agent' | 'chat' }) {
+export function KivioMark({ size = 18, variant = 'agent' }: { size?: number; variant?: 'agent' | 'chat' }) {
   return (
     <img
       src={KIVIO_LOGO_SRC}
@@ -74,7 +74,7 @@ function KivioMark({ size = 18, variant = 'agent' }: { size?: number; variant?: 
 }
 
 /** 双闪电图标（前实心闪电 + 右侧平行描边残影）：用于 Ultrafast。 */
-function DoubleZapIcon({ size = 15, className }: { size?: number; className?: string }) {
+export function DoubleZapIcon({ size = 15, className }: { size?: number; className?: string }) {
   return (
     <svg
       width={size}

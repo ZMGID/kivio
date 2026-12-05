@@ -9,17 +9,53 @@ import { useConversationTransition } from './conversationTransitionStore'
 import { IrcStatus } from './IrcStatus'
 import { i18n, type Lang } from '../components/i18n'
 import type { ChatRetryStatusPayload } from '../generated/chatProtocol'
+import { BotAvatar } from './bots/BotAvatar'
+import { getMomoBlobCharacter } from './bots/botAvatarUtils'
+import { findBotById, resolveBotInkColor, useBotsSnapshot } from './bots/botsStore'
 
 export const StreamStatusLogo = memo(function StreamStatusLogo({
   size = 28,
   mood = 'idle',
   paused = false,
+  botId,
+  conversationId,
 }: {
   size?: number
   mood?: BlobMood
   paused?: boolean
+  botId?: string | null
+  conversationId?: string | null
 }) {
-  return <KivioBlob size={size} mood={mood} paused={paused} />
+  const { bots } = useBotsSnapshot()
+  const bot =
+    findBotById(bots, botId)
+    ?? (conversationId ? bots.find((b) => b.homeConversationId === conversationId) : undefined)
+
+  if (!bot) {
+    return <KivioBlob size={size} mood={mood} paused={paused} />
+  }
+
+  if (bot.avatar.kind !== 'mascot') {
+    return (
+      <BotAvatar
+        avatar={bot.avatar}
+        color={bot.color}
+        size={Math.round(size * 0.86)}
+        paused={bot.paused}
+      />
+    )
+  }
+
+  const inkColor = resolveBotInkColor(bot.color, bot.avatar.id)
+  return (
+    <KivioBlob
+      size={size}
+      mood={mood}
+      paused={paused || bot.paused}
+      character={getMomoBlobCharacter(bot.avatar.id, inkColor)}
+      label={bot.name}
+    />
+  )
 })
 
 function toolName(tool: { tool_name?: string; toolName?: string; name?: string }): string {
@@ -91,6 +127,7 @@ interface StreamStatusLineProps {
   /** 生成中（按检索/干活/说话/思考切脸 + 实时信息）；false = 闲置或出错脸 */
   active: boolean
   conversationId?: string | null
+  botId?: string | null
   backgroundWait?: 'subagent' | 'delegation'
   lang?: Lang
 }
@@ -132,7 +169,7 @@ function readLiveStats(now: number): LiveStats {
  * 读一次，token 从已流出的正文 + 思维链估算 —— 任何运行时（内置 / 外部 CLI）都有数，
  * 且和 Claude 一样随输出平滑上涨；后端的 live 用量事件太稀（每 planning 轮一次）不用。
  */
-export const StreamStatusLine = memo(function StreamStatusLine({ active, conversationId, backgroundWait, lang = 'en' }: StreamStatusLineProps) {
+export const StreamStatusLine = memo(function StreamStatusLine({ active, conversationId, botId, backgroundWait, lang = 'en' }: StreamStatusLineProps) {
   const { loading } = useConversationTransition()
   const hasStreamError = Boolean(useStreamCoarse().streamError)
   const [stats, setStats] = useState<LiveStats | null>(() => active ? readLiveStats(Date.now()) : null)
@@ -193,7 +230,12 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
     >
       {/* 贴行底：状态说明换成多行时墨墨不随行高居中而上下移动（生成中它固定在底部槽位）。 */}
       <span className="flex self-end">
-        <StreamStatusLogo mood={backgroundWait || (active && liveStats?.waitingForWake && liveStats.running === 0) ? 'wait' : mood} paused={loading} />
+        <StreamStatusLogo
+          mood={backgroundWait || (active && liveStats?.waitingForWake && liveStats.running === 0) ? 'wait' : mood}
+          paused={loading}
+          botId={botId}
+          conversationId={conversationId}
+        />
       </span>
       {(backgroundWait || (active && liveStats?.waitingForJobs)) && (
         <span className="sr-only" role="status">

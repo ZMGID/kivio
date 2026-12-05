@@ -25,6 +25,7 @@ export type ParsedBotSystemTurn =
   | {
       kind: 'peer_request'
       senderName: string
+      senderBotId?: string
       senderKind?: 'bot' | 'conversation'
       sourceConversationId?: string
       purpose: string
@@ -34,6 +35,7 @@ export type ParsedBotSystemTurn =
   | {
       kind: 'peer_reply'
       senderName: string
+      senderBotId?: string
       body: string
     }
 
@@ -68,6 +70,7 @@ export function parseBotSystemTurnMessage(
     const senderName =
       head.match(/来自(?:对话)?「([^」]+)」/)?.[1]?.trim() ||
       (isWorkConvRequest ? '当前工作会话' : '其他数字员工')
+    const senderBotId = head.match(/\(id:\s*`([^`]+)`\)/)?.[1]?.trim()
     const sourceConversationId = head.match(/\(conv:\s*`([^`]+)`\)/)?.[1]?.trim()
     const purpose = head.match(/类型：([a-z_]+)/i)?.[1]?.trim() || 'question'
     const subject = head.match(/主题：([^\]]+)/)?.[1]?.trim() || ''
@@ -76,6 +79,7 @@ export function parseBotSystemTurnMessage(
     return {
       kind: 'peer_request',
       senderName,
+      ...(senderBotId ? { senderBotId } : {}),
       ...(isWorkConvRequest ? { senderKind: 'conversation' as const } : {}),
       ...(sourceConversationId ? { sourceConversationId } : {}),
       purpose,
@@ -87,11 +91,13 @@ export function parseBotSystemTurnMessage(
     const nl = trimmed.indexOf('\n')
     const head = nl >= 0 ? trimmed.slice(0, nl) : trimmed
     const senderName = head.match(/来自「([^」]+)」/)?.[1]?.trim() || '其他数字员工'
+    const senderBotId = head.match(/\(id:\s*`([^`]+)`\)/)?.[1]?.trim()
     const xmlBody = trimmed.match(/<peer_bot_reply[^>]*>([\s\S]*?)<\/peer_bot_reply>/)?.[1]?.trim()
     const body = xmlBody ?? (nl >= 0 ? trimmed.slice(nl + 1).trim() : '')
     return {
       kind: 'peer_reply',
       senderName,
+      ...(senderBotId ? { senderBotId } : {}),
       body,
     }
   }
