@@ -1244,6 +1244,20 @@ export const chatApi = {
     return { conversations: result.conversations, delegatedParents: result.delegatedParents ?? {} }
   },
 
+  async getBotConversations(botId: string): Promise<ConversationListItem[]> {
+    if (!isTauriRuntime()) {
+      return loadMockConversations()
+        .filter(c => !c.archived && (c.bot_id ?? c.botId) === botId)
+        .sort((a, b) => b.updated_at - a.updated_at)
+        .map(toListItem)
+    }
+    const result = await invoke<{ success: boolean; conversations: ConversationListItem[] }>(
+      'chat_get_conversations', { offset: 0, limit: Number.MAX_SAFE_INTEGER, botId },
+    )
+    if (!result.success) throw new Error('Failed to get bot conversations')
+    return result.conversations
+  },
+
   // 获取对话列表
   async getConversations(
     offset = 0,

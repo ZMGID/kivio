@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -201,35 +201,46 @@ function HomeDocPreview({
   )
 }
 
-export function BotSoulMemoryPanel({
-  botId,
-  active,
-  lang,
-}: {
-  botId: string
-  active: boolean
-  lang: Lang
-}) {
+type Editor = { doc: BotHomeDocument; draft: string; conflict: boolean; saving: boolean }
+type Editors = Record<string, Editor | undefined>
+type PanelProps = { botId: string; active: boolean; lang: Lang }
+
+export function BotSoulMemoryPanel(props: PanelProps) {
+  const [editors, setEditors] = useState<Editors>({})
+  return <BotMemoryView key={props.botId} {...props} editors={editors} setEditors={setEditors} />
+}
+
+function BotMemoryView({
+  botId, active, lang, editors, setEditors,
+}: PanelProps & { editors: Editors; setEditors: Dispatch<SetStateAction<Editors>> }) {
   const zh = lang === 'zh'
   const { bots } = useBotsSnapshot()
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
 
   const [subTab, setSubTab] = useState<SubTab>('soul')
   const [viewMode, setViewMode] = useState<DocViewMode>('edit')
-  const [doc, setDoc] = useState<BotHomeDocument | null>(null)
-  const [draft, setDraft] = useState('')
+  const key = botId + '/' + subTab
+  const editor = editors[key]
+  const doc = editor?.doc
+  const draft = editor?.draft ?? ''
+  const saving = editor?.saving ?? false
+  const conflict = editor?.conflict ?? false
+  const setDraft = (text: string) => setEditors(prev => {
+    const current = prev[key]
+    return current ? { ...prev, [key]: { ...current, draft: text } } : prev
+  })
   const [quickMemory, setQuickMemory] = useState('')
   const [loading, setLoading] = useState(false)
-  const [saving, setSaving] = useState(false)
-  const [savedFlash, setSavedFlash] = useState(false)
-  const [conflict, setConflict] = useState(false)
+  const [savedKey, setSavedKey] = useState<string | null>(null)
+  const [refresh, setRefresh] = useState(0)
+  const reloadIntent = useRef<{ key: string; draft: string } | null>(null)
   const [tidying, setTidying] = useState(false)
   const [lastTidyOutcome, setLastTidyOutcome] = useState<TidyUpOutcome | null>(null)
 
   const [history, setHistory] = useState<BotMemoryHistoryEntry[]>([])
   const [undoingId, setUndoingId] = useState<string | null>(null)
 
-  const dirty = doc !== null && draft !== doc.content
+  const dirty = Boolean(doc && draft !== doc.content)
   const currentLineCount = draft ? draft.split('\n').length : 0
   const segIndex = Math.max(0, SUB_TABS.indexOf(subTab))
 
@@ -237,104 +248,82 @@ export function BotSoulMemoryPanel({
     setViewMode('edit')
   }, [botId, subTab])
 
-  const loadCurrentDoc = useCallback(
-    async (kind: 'soul' | 'memory') => {
-      if (!botId) return
-      setLoading(true)
-      setConflict(false)
-      try {
-        const fileName = kind === 'soul' ? 'SOUL.md' : 'MEMORY.md'
-        const loaded = await api.botsReadHomeDoc(botId, fileName)
-        setDoc(loaded)
-        setDraft(loaded.content)
-      } catch (err) {
-        notifyError(botErrorMessage(err))
-      } finally {
-        setLoading(false)
-      }
-    },
-    [botId],
-  )
+  const externalSignature = subTab === 'soul' ? bot?.soulSignature : bot?.memorySignature
+  const requestReload = () => setRefresh(version => version + 1)
+  const reloadFromDisk = () => {
+    reloadIntent.current = { key, draft }
+    requestReload()
+  }
 
-  const loadHistory = useCallback(async () => {
-    if (!botId) return
+  useEffect(() => {
+    if (!active || !botId || saving) return
+    let current = true
+    const discard = reloadIntent.current
+    reloadIntent.current = null
     setLoading(true)
-    try {
-      const list = await api.botsListMemoryHistory(botId)
-      setHistory(list)
-    } catch (err) {
-      notifyError(botErrorMessage(err))
-    } finally {
-      setLoading(false)
-    }
-  }, [botId])
-
-  useEffect(() => {
-    if (!active || !botId) return
-    if (subTab === 'history') {
-      void loadHistory()
-    } else {
-      void loadCurrentDoc(subTab)
-    }
-  }, [active, botId, subTab, loadCurrentDoc, loadHistory])
-
-  const externalSignature =
-    subTab === 'soul'
-      ? bot?.soulSignature
-      : subTab === 'memory' || subTab === 'history'
-        ? bot?.memorySignature
-        : undefined
-
-  useEffect(() => {
-    if (!active || !botId || !externalSignature) return
-    if (subTab === 'history') {
-      void loadHistory()
-      return
-    }
-    if (!doc || doc.signature === externalSignature) return
-    if (!dirty) {
-      void loadCurrentDoc(subTab)
-    } else {
-      setConflict(true)
-    }
-  }, [active, botId, dirty, doc, externalSignature, loadCurrentDoc, loadHistory, subTab])
-
-  const persistContent = async (fileName: 'SOUL.md' | 'MEMORY.md', content: string) => {
-    if (!doc || saving) return
-    setSaving(true)
-    try {
-      const updated = await api.botsWriteHomeDoc(botId, fileName, content, doc.signature)
-      setDoc(updated)
-      setDraft(updated.content)
-      setConflict(false)
-      await refreshBotsSnapshot()
-      setSavedFlash(true)
-      window.setTimeout(() => setSavedFlash(false), 2000)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (msg.includes('disk_conflict')) {
-        setConflict(true)
-      } else {
-        notifyError(msg)
+    const read = async () => {
+      if (subTab === 'history') {
+        const entries = await api.botsListMemoryHistory(botId)
+        if (current) setHistory(entries)
+        return
       }
-    } finally {
-      setSaving(false)
+      const loaded = await api.botsReadHomeDoc(botId, subTab === 'soul' ? 'SOUL.md' : 'MEMORY.md')
+      if (!current) return
+      setEditors(prev => {
+        const old = prev[key]
+        if (old?.saving) return prev
+        const preserve = old && old.draft !== old.doc.content
+          && !(discard?.key === key && discard.draft === old.draft)
+        return { ...prev, [key]: preserve
+          ? { ...old, conflict: old.doc.signature !== loaded.signature }
+          : { doc: loaded, draft: loaded.content, conflict: false, saving: false } }
+      })
+    }
+    void read().catch(err => {
+      if (current) notifyError(botErrorMessage(err))
+    }).finally(() => {
+      if (current) setLoading(false)
+    })
+    return () => { current = false }
+  }, [active, botId, key, subTab, externalSignature, refresh, saving, setEditors])
+
+  const persistContent = async (content: string) => {
+    if (!editor || saving || subTab === 'history') return
+    const fileName = subTab === 'soul' ? 'SOUL.md' : 'MEMORY.md'
+    setEditors(prev => ({ ...prev, [key]: { ...editor, draft: content, saving: true } }))
+    try {
+      const updated = await api.botsWriteHomeDoc(botId, fileName, content, editor.doc.signature)
+      setEditors(prev => {
+        const latest = prev[key]
+        if (!latest) return prev
+        return { ...prev, [key]: {
+          doc: updated, draft: latest.draft === content ? updated.content : latest.draft,
+          conflict: false, saving: false,
+        } }
+      })
+      setSavedKey(key)
+      window.setTimeout(() => setSavedKey(null), 2000)
+      await refreshBotsSnapshot()
+    } catch (err) {
+      const message = botErrorMessage(err)
+      const diskConflict = message.includes('disk_conflict')
+      setEditors(prev => {
+        const latest = prev[key]
+        return latest ? { ...prev, [key]: { ...latest, saving: false, conflict: latest.conflict || diskConflict } } : prev
+      })
+      if (!diskConflict) notifyError(message)
     }
   }
 
-  const handleSave = async () => {
-    if (!doc || subTab === 'history' || saving) return
-    const fileName = subTab === 'soul' ? 'SOUL.md' : 'MEMORY.md'
-    await persistContent(fileName, draft)
-  }
+  const handleSave = () => persistContent(draft)
 
   const handleQuickAddMemory = async () => {
     const text = quickMemory.trim()
-    if (!text || subTab !== 'memory' || saving) return
+    if (!text || subTab !== 'memory' || !doc || saving) return
     const nextContent = insertMemoryBullet(draft, text)
     setQuickMemory('')
     if (!dirty && doc) {
-      await persistContent('MEMORY.md', nextContent)
+      await persistContent(nextContent)
     } else {
       setDraft(nextContent)
     }
@@ -346,11 +335,7 @@ export function BotSoulMemoryPanel({
     try {
       const outcome = await api.botsRunTidyUpNow(botId)
       setLastTidyOutcome(outcome)
-      if (subTab === 'memory') {
-        await loadCurrentDoc('memory')
-      } else if (subTab === 'history') {
-        await loadHistory()
-      }
+      requestReload()
       await refreshBotsSnapshot()
     } catch (err) {
       notifyError(botErrorMessage(err))
@@ -363,10 +348,9 @@ export function BotSoulMemoryPanel({
     if (undoingId) return
     setUndoingId(historyId)
     try {
-      const restored = await api.botsUndoMemoryChange(botId, historyId)
-      setDoc(restored)
-      setDraft(restored.content)
-      await Promise.all([loadHistory(), refreshBotsSnapshot()])
+      await api.botsUndoMemoryChange(botId, historyId)
+      requestReload()
+      await refreshBotsSnapshot()
     } catch (err) {
       notifyError(botErrorMessage(err))
     } finally {
@@ -434,10 +418,7 @@ export function BotSoulMemoryPanel({
         <IconButton
           size="xs"
           label={zh ? '重新读取' : 'Reload'}
-          onClick={() => {
-            if (subTab === 'history') void loadHistory()
-            else void loadCurrentDoc(subTab)
-          }}
+          onClick={reloadFromDisk}
         >
           <RefreshCw size={13} className={loading ? 'kv-bot-spin' : ''} />
         </IconButton>
@@ -598,6 +579,7 @@ export function BotSoulMemoryPanel({
               <div className="flex items-center gap-2 border-t border-[var(--theme-surface-border)]/60 px-3.5 py-1.5">
                 <input
                   type="text"
+                  disabled={!doc}
                   value={quickMemory}
                   onChange={(e) => setQuickMemory(e.target.value)}
                   placeholder={
@@ -647,7 +629,7 @@ export function BotSoulMemoryPanel({
                   {zh ? '文件已由最新回合更新' : 'File updated on disk'}
                 </span>
               </span>
-              <Button size="sm" variant="ghost" onClick={() => void loadCurrentDoc(subTab)}>
+              <Button size="sm" variant="ghost" onClick={reloadFromDisk}>
                 {zh ? '加载最新' : 'Reload'}
               </Button>
             </div>
@@ -668,6 +650,7 @@ export function BotSoulMemoryPanel({
                 mono
                 className="min-h-[220px] flex-1 !px-3.5 !py-3 !text-[12.5px] !leading-relaxed"
                 value={draft}
+                disabled={!doc}
                 onChange={setDraft}
                 onKeyDown={(e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
@@ -689,7 +672,7 @@ export function BotSoulMemoryPanel({
               <span>
                 {currentLineCount} {zh ? '行' : 'L'} · {draft.length} {zh ? '字' : 'chars'}
               </span>
-              {savedFlash && !dirty && (
+              {savedKey === key && !dirty && (
                 <span
                   className="kv-bot-pop inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400"
                   role="status"
@@ -712,7 +695,7 @@ export function BotSoulMemoryPanel({
                   variant="ghost"
                   onClick={() => {
                     if (doc) setDraft(doc.content)
-                    setConflict(false)
+                    requestReload()
                   }}
                 >
                   {zh ? '放弃修改' : 'Discard'}

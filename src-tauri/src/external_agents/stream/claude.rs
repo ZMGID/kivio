@@ -1311,9 +1311,10 @@ impl ClaudeStreamState {
                         {
                             self.resolved_model = Some(model.to_string());
                         }
-                        let commands = parse_slash_commands_from_init(value);
-                        if !commands.is_empty() {
-                            sink(UnifiedAgentEvent::SlashCommands { commands });
+                        if obj.get("slash_commands").is_some_and(Value::is_array) {
+                            sink(UnifiedAgentEvent::SlashCommands {
+                                commands: parse_slash_commands_from_init(value),
+                            });
                         }
                         if let Some(text) = mcp_server_errors_note(obj) {
                             if self.last_mcp_errors_note.as_deref() != Some(text.as_str()) {
@@ -2003,6 +2004,21 @@ mod tests {
             UnifiedAgentEvent::SlashCommands { commands }
                 if commands.len() == 2 && commands.iter().any(|c| c.slash == "/compact")
         )));
+        for (init, expected) in [
+            (
+                serde_json::json!({"type":"system", "subtype":"init", "slash_commands":[]}),
+                Some(0),
+            ),
+            (serde_json::json!({"type":"system", "subtype":"init"}), None),
+        ] {
+            let mut received = None;
+            ClaudeStreamState::default().handle_value(&init, &mut |event| {
+                if let UnifiedAgentEvent::SlashCommands { commands } = event {
+                    received = Some(commands.len());
+                }
+            });
+            assert_eq!(received, expected);
+        }
     }
 
     /// 2.1.219：init 上的 `mcp_server_errors` 必须变成状态行，不能 silently drop。

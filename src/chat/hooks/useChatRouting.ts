@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
 import {
   conversationHash,
   getRouteConversationId,
@@ -8,23 +8,21 @@ import {
   isChatAutomationsPath,
   isChatSchedulesPath,
   isChatKnowledgeCenterPath,
-  isChatMcpCenterPath,
   isChatNotesPath,
   isChatReadingPath,
   isChatArtifactsPath,
   isChatMediaPath,
   isChatOnboardingRoute,
-  isChatPluginCenterPath,
-  isChatSessionCenterPath,
   isChatSettingsPath,
-  isChatSkillCenterPath,
   setHash,
   type ChatExtensionsNavItem,
 } from '../chatRoutes'
 import { getRememberedTasksTab, rememberTasksTab } from '../persistence'
 
 import type { ChatView } from '../routeCodec'
-import { decodeChatRouteId, pathFromHash } from '../routeCodec'
+import { pathFromHash } from '../routeCodec'
+import { chatSettingsHash, getChatSettingsRoute, type ChatSettingsRoute } from '../chatSettingsRoute'
+import type { SettingsTab } from '../../settings/public/tabs'
 import type { PluginSection } from '../market/PluginCenterHeading'
 
 interface UseChatRoutingParams {
@@ -37,26 +35,15 @@ interface UseChatRoutingParams {
   onLeaveConversation: () => void
   /** 读当前会话 id，用于跳过「刚 apply 完又被路由重载一遍」的双读。 */
   currentConversationIdRef: React.MutableRefObject<string | null>
-  /** 旧 `#chat/sessions` 入口：对话库已迁入设置，重定向到设置 → 对话库。 */
-  onOpenSessionsSettings?: () => void
-  /** 插件中心（插件 / Skill / MCP / 扩展管理）已迁入设置 → 插件。 */
-  onOpenPluginsSettings?: (section: PluginSection, pluginId?: string | null) => void
-  /** 设置页初始 tab；openEmbeddedSettings 写入。 */
-  setSettingsInitialTab: (tab: SettingsOpenTab) => void
-  /** 扩展 nav 选中项；openExtensionsItem 写入。 */
-  setExtensionsNavItem: Dispatch<SetStateAction<ChatExtensionsNavItem | null>>
   /** Scheduled editor permission; checked before hash listeners can replace or unmount Chat. */
   tasksLeaveGuardRef?: MutableRefObject<(() => Promise<boolean>) | null>
   requestTasksLeave?: () => Promise<boolean>
 }
 
-type SettingsOpenTab = 'chat' | 'plugins' | 'sessions' | 'usage' | 'about'
-
 /**
  * 聊天窗口的 hash 路由。
  *
  * 对外写 view / 会话加载，以及中心页 opener（setView + syncXxxRoute）。
- * 不持有自己的 state；settings tab 与扩展 nav 的 setter 由页面注入。
  *
  * 时序保持与搬迁前一致：挂载时立刻 loadFromRoute() 一次，再订阅 hashchange。
  */
@@ -66,13 +53,11 @@ export function useChatRouting({
   onResetConversation,
   onLeaveConversation,
   currentConversationIdRef,
-  onOpenSessionsSettings,
-  onOpenPluginsSettings,
-  setSettingsInitialTab,
-  setExtensionsNavItem,
   tasksLeaveGuardRef,
   requestTasksLeave,
 }: UseChatRoutingParams) {
+  const [settingsRoute, setSettingsRoute] = useState<ChatSettingsRoute>(() =>
+    getChatSettingsRoute(window.location.hash) ?? { tab: 'chat' })
   const acceptedHashRef = useRef(window.location.hash)
   const syncConversationRoute = useCallback((conversationId: string | null) => {
     if (!conversationId) onLeaveConversation()
@@ -83,11 +68,8 @@ export function useChatRouting({
     onLeaveConversation()
     setHash(hash)
   }, [onLeaveConversation])
-  const syncSettingsRoute = useCallback(() => syncNonConversationRoute('#chat/settings'), [syncNonConversationRoute])
   const syncOnboardingRoute = useCallback(() => syncNonConversationRoute('#chat/onboarding'), [syncNonConversationRoute])
   const syncAssistantCenterRoute = useCallback(() => syncNonConversationRoute('#chat/assistants'), [syncNonConversationRoute])
-  const syncSkillCenterRoute = useCallback(() => syncNonConversationRoute('#chat/skill'), [syncNonConversationRoute])
-  const syncMcpCenterRoute = useCallback(() => syncNonConversationRoute('#chat/mcp'), [syncNonConversationRoute])
   const syncKnowledgeCenterRoute = useCallback(() => syncNonConversationRoute('#chat/knowledge'), [syncNonConversationRoute])
   const syncNotesRoute = useCallback(() => syncNonConversationRoute('#chat/notes'), [syncNonConversationRoute])
 
@@ -100,7 +82,13 @@ export function useChatRouting({
         onViewChange('onboarding')
         return
       }
-      if (isChatSettingsPath(path)) {
+      const settings = getChatSettingsRoute(window.location.hash)
+      if (settings) {
+        if (!isChatSettingsPath(path)) {
+          window.history.replaceState(window.history.state, '', chatSettingsHash(settings))
+          acceptedHashRef.current = window.location.hash
+        }
+        setSettingsRoute(settings)
         onLeaveConversation()
         onViewChange('settings')
         return
@@ -110,24 +98,9 @@ export function useChatRouting({
         onViewChange('assistants')
         return
       }
-      if (isChatSkillCenterPath(path)) {
-        onLeaveConversation()
-        onOpenPluginsSettings?.('skill', null)
-        return
-      }
-      if (isChatMcpCenterPath(path)) {
-        onLeaveConversation()
-        onOpenPluginsSettings?.('mcp', null)
-        return
-      }
       if (isChatKnowledgeCenterPath(path)) {
         onLeaveConversation()
         onViewChange('knowledge')
-        return
-      }
-      if (path === 'chat/extensions') {
-        onLeaveConversation()
-        onOpenPluginsSettings?.('extensions', null)
         return
       }
       if (isChatReadingPath(path) || path.startsWith('chat/extensions/')) {
@@ -157,17 +130,6 @@ export function useChatRouting({
         onViewChange('schedules')
         return
       }
-      // 对话库已迁入设置；旧链接 `#chat/sessions` 重定向
-      if (isChatSessionCenterPath(path)) {
-        onLeaveConversation()
-        onOpenSessionsSettings?.()
-        return
-      }
-      if (isChatPluginCenterPath(path)) {
-        onLeaveConversation()
-        onOpenPluginsSettings?.('plugins', decodeChatRouteId('chat/plugins/', path))
-        return
-      }
       const conversationId = getRouteConversationId()
       if (!conversationId) {
         onLeaveConversation()
@@ -194,7 +156,8 @@ export function useChatRouting({
         return
       }
       if (
-        tasksLeaveGuardRef?.current
+        nextHash !== previousHash
+        && tasksLeaveGuardRef?.current
         && requestTasksLeave
         && isChatSchedulesPath(pathFromHash(previousHash))
         && (!isChatSchedulesPath(pathFromHash(nextHash)) || getScheduleRoute(pathFromHash(nextHash)).view === 'workspaces')
@@ -233,19 +196,23 @@ export function useChatRouting({
     currentConversationIdRef,
     onLoadConversation,
     onLeaveConversation,
-    onOpenSessionsSettings,
-    onOpenPluginsSettings,
     onResetConversation,
     onViewChange,
     requestTasksLeave,
     tasksLeaveGuardRef,
   ])
 
-  const openEmbeddedSettings = useCallback((tab: SettingsOpenTab = 'chat') => {
-    setSettingsInitialTab(tab)
-    onViewChange('settings')
-    syncSettingsRoute()
-  }, [onViewChange, setSettingsInitialTab, syncSettingsRoute])
+  const openSettingsRoute = useCallback((route: ChatSettingsRoute) => {
+    syncNonConversationRoute(chatSettingsHash(route))
+  }, [syncNonConversationRoute])
+
+  const openEmbeddedSettings = useCallback((tab: SettingsTab = 'chat') => {
+    openSettingsRoute({ tab })
+  }, [openSettingsRoute])
+
+  const openPluginsSettings = useCallback((section: PluginSection) => {
+    openSettingsRoute({ tab: 'plugins', section })
+  }, [openSettingsRoute])
 
   const openChatSettings = useCallback(() => {
     openEmbeddedSettings('chat')
@@ -257,12 +224,12 @@ export function useChatRouting({
   }, [onViewChange, syncAssistantCenterRoute])
 
   const openSkillCenter = useCallback(() => {
-    onOpenPluginsSettings?.('skill', null)
-  }, [onOpenPluginsSettings])
+    openPluginsSettings('skill')
+  }, [openPluginsSettings])
 
   const openMcpCenter = useCallback(() => {
-    onOpenPluginsSettings?.('mcp', null)
-  }, [onOpenPluginsSettings])
+    openPluginsSettings('mcp')
+  }, [openPluginsSettings])
 
   const openKnowledgeCenter = useCallback(() => {
     onViewChange('knowledge')
@@ -281,13 +248,12 @@ export function useChatRouting({
   }, [onViewChange, syncNonConversationRoute])
 
   const openExtensionsItem = useCallback((item: ChatExtensionsNavItem) => {
-    setExtensionsNavItem(item)
     if (item === 'tasks') {
       openTasksCenter()
       return
     }
     if (item === 'extensions') {
-      onOpenPluginsSettings?.('extensions', null)
+      openPluginsSettings('extensions')
       return
     }
     if (item.startsWith('extension:')) {
@@ -306,7 +272,7 @@ export function useChatRouting({
       return
     }
     if (item === 'plugins') {
-      onOpenPluginsSettings?.('plugins', null)
+      openPluginsSettings('plugins')
       return
     }
     if (item === 'assistants') {
@@ -331,16 +297,16 @@ export function useChatRouting({
     }
   }, [
     openAssistantCenter, openSkillCenter, openMcpCenter, openKnowledgeCenter,
-    openNotesCenter, openTasksCenter, onOpenPluginsSettings, setExtensionsNavItem, onViewChange, syncNonConversationRoute,
+    openNotesCenter, openTasksCenter, openPluginsSettings, onViewChange, syncNonConversationRoute,
   ])
 
   return {
+    settingsRoute,
+    openSettingsRoute,
+    openPluginsSettings,
     syncConversationRoute,
-    syncSettingsRoute,
     syncOnboardingRoute,
     syncAssistantCenterRoute,
-    syncSkillCenterRoute,
-    syncMcpCenterRoute,
     syncKnowledgeCenterRoute,
     syncNotesRoute,
     openEmbeddedSettings,

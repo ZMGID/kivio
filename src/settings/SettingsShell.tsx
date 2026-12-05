@@ -79,7 +79,7 @@ import {
 } from './components'
 import { WebSearchPanel } from './WebSearchPanel'
 
-export type SettingsTab = 'general' | 'themes' | 'hotkeys' | 'translate' | 'lens' | 'chat' | 'memory' | 'mixer' | 'externalAgents' | 'computerControl' | 'hooks' | 'plugins' | 'webSearch' | 'sessions' | 'usage' | 'providers' | 'backup' | 'about'
+import type { SettingsTab } from './public/tabs'
 
 type SettingsData = SettingsType
 // UI 字号：以 px 展示、以整体缩放（zoom）实现。CSS 全是 px 硬编码，做不了真正的 rem 基准字号，
@@ -94,6 +94,7 @@ export interface SettingsShellProps {
   reserveTrafficLightSpace?: boolean
   /** 打开设置面板时选中的侧栏项（如 Chat 内嵌设置默认 AI 客户端） */
   initialTab?: SettingsTab
+  onTabChange?: (tab: SettingsTab) => void
   /** embedded 单页模式：隐藏左侧设置导航，只显示 initialTab 对应页（如从扩展点「知识库」进入） */
   hideNav?: boolean
   /** embedded 左栏底部槽位（聊天窗口放账号行，与聊天侧栏一致）。 */
@@ -145,7 +146,7 @@ function resolveEffectiveChatMaxOutput(settings: SettingsData, fallbackTokens: n
  * 设置面板主组件（standalone / embedded 双宿主）
  */
 export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>(function SettingsShell(
-  { variant, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, hideNav = false, navFooter, renderSessionCenter, renderPluginCenter, renderReleaseNotes },
+  { variant, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, onTabChange, hideNav = false, navFooter, renderSessionCenter, renderPluginCenter, renderReleaseNotes },
   ref,
 ) {
   const onSettingsChangeRef = useRef(onSettingsChange)
@@ -171,15 +172,17 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     })
   }, [editorController])
   const [appVersion, setAppVersion] = useState('')
-  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'general')
+  const [localTab, setLocalTab] = useState<SettingsTab>(initialTab ?? 'general')
+  const activeTab = onTabChange ? initialTab ?? 'general' : localTab
+  const selectTab = onTabChange ?? setLocalTab
 
   const [themeDraft, setThemeDraft] = useState<ThemeDefinition | null>(null)
   const [customProxyDraft, setCustomProxyDraft] = useState<CustomProxyDraft | null>(null)
   const [usageView, setUsageView] = useState<'app' | 'limits' | 'calls' | 'debug'>('app')
   const [usageHeaderActionsHost, setUsageHeaderActionsHost] = useState<HTMLDivElement | null>(null)
   useEffect(() => {
-    if (initialTab) setActiveTab(initialTab)
-  }, [initialTab])
+    if (initialTab && !onTabChange) setLocalTab(initialTab)
+  }, [initialTab, onTabChange])
   // 热键被占用未能注册的警告（保存已成功，只是提醒，不阻断）。
   const [saveWarning, setSaveWarning] = useState('')
   const hotkeyRecorder = useSettingsHotkeyRecorder((update) => editorController.edit(update))
@@ -1014,7 +1017,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 return (
                   <SidebarNavItem
                     key={item.id}
-                    onClick={() => setActiveTab(item.id)}
+                    onClick={() => selectTab(item.id)}
                     active={activeTab === item.id}
                     icon={<Icon size={18} strokeWidth={1.75} />}
                     label={item.label}
@@ -1037,7 +1040,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setActiveTab(item.id)}
+                    onClick={() => selectTab(item.id)}
                     className={`kv-nav-item ${activeTab === item.id ? 'active' : ''}`}
                     data-tauri-drag-region="false"
                   >

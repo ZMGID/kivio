@@ -31,12 +31,11 @@ export function BotChatsPanel({
 
   const reload = useCallback(async () => {
     try {
-      const res = await chatApi.getSidebarConversations()
-      setConversations(res.conversations)
+      setConversations(await chatApi.getBotConversations(botId))
     } catch {
       // 忽略静默列表读取异常
     }
-  }, [])
+  }, [botId])
 
   useEffect(() => {
     if (!active || !botId) return
@@ -51,16 +50,7 @@ export function BotChatsPanel({
     [active, botId, reload],
   )
 
-  const topicChats = useMemo(() => {
-    return conversations
-      .filter((conv) => {
-        const ownerId = conv.bot_id ?? conv.botId ?? null
-        if (ownerId !== botId) return false
-        if (bot?.homeConversationId && conv.id === bot.homeConversationId) return false
-        return true
-      })
-      .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
-  }, [bot?.homeConversationId, botId, conversations])
+  const topicChats = conversations.filter(conv => conv.id !== bot?.homeConversationId)
 
   const handleCreateTopic = async () => {
     if (creating || !botId) return

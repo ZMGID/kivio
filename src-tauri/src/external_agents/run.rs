@@ -326,18 +326,17 @@ async fn run_external_cli_reply_owned(
         );
     }
 
-    let slash_catalog = if crate::chat::slash_commands::command_ranges(latest_user_message)
-        .is_empty()
-    {
-        Vec::new()
-    } else {
-        // Discovery only helps move a known inline command to the front. An
-        // unavailable catalog must not prevent the live CLI from resolving input.
-        slash::list_external_cli_slash_commands(state, &agent_id, Some(&conversation.id), &cwd)
-            .await
-            .map(|(_, commands, _)| commands)
-            .unwrap_or_default()
-    };
+    let slash_catalog =
+        if crate::chat::slash_commands::command_ranges(latest_user_message).is_empty() {
+            Vec::new()
+        } else {
+            // Discovery only helps move a known inline command to the front. An
+            // unavailable catalog must not prevent the live CLI from resolving input.
+            slash::list_external_cli_slash_commands(state, &agent_id, Some(&conversation.id), &cwd)
+                .await
+                .map(|(_, commands, _)| commands)
+                .unwrap_or_default()
+        };
     let inline_prompt = slash::inline_command_prompt(latest_user_message, &slash_catalog)?;
     let latest_user_message = inline_prompt.as_deref().unwrap_or(latest_user_message);
     let is_slash = is_cli_slash_input(latest_user_message);
@@ -429,9 +428,7 @@ async fn run_external_cli_reply_owned(
             daemon_instructions.push_str("\n\n");
             daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
         }
-        if let Some(bot_cli_instructions) =
-            crate::bots::cli_bots_instructions(app, conversation)
-        {
+        if let Some(bot_cli_instructions) = crate::bots::cli_bots_instructions(app, conversation) {
             daemon_instructions.push_str("\n\n");
             daemon_instructions.push_str(&bot_cli_instructions);
         }
@@ -1022,14 +1019,6 @@ async fn run_external_cli_reply_owned(
                 &run_id,
                 crate::chat::protocol::ChatRunEvent::ContextUsageUpdated { usage },
             );
-        }
-        if let Some(commands) = slash::slash_commands_from_event(&event) {
-            if let Some(actor_id) = actor_id {
-                state.external_discovery().set_cached_external_slash_commands(
-                    slash::session_command_key(actor_id), commands,
-                );
-            }
-            return;
         }
         apply_unified_event(
             app,
@@ -2135,60 +2124,31 @@ where
                                 || (err.contains("session/load")
                                     && err.to_ascii_lowercase().contains("method not found")));
                         dropped_resume = true;
-                        if protocol == StreamFormat::AntigravityAcp {
-                            let recover = recover_acp_prompt.ok_or(
-                                "Antigravity 原生会话已不存在。请先发送一条普通消息恢复上下文，再运行命令。",
-                            )?;
-                            // A parked thread already has a committed handoff. Keep its history
-                            // boundary and let dispatch record the replacement native ID.
-                            recovered_prompt = Some(if history_transition.is_some() {
-                                recover(conversation)?
+                        if protocol == StreamFormat::AntigravityAcp || unsupported_acp_resume {
+                            let reason = if unsupported_acp_resume {
+                                format!("{} 不支持恢复旧会话", def.name)
                             } else {
-                                let recovery = persist_visible_history_replay(
-                                    app,
-                                    conversation,
-                                    run_generation,
-                                )
-                                .await?;
-                                let prompt = recover(&recovery)?;
-                                history_transition = recovery.external_history.map(|h| h.id);
-                                prompt
-                            });
-                            recovered_notice = Some(
-                                "Antigravity 原生会话已不存在，正在用最近的可见文字历史继续。"
-                                    .to_string(),
-                            );
-                        } else if unsupported_acp_resume {
-                            turn_args = drop_resume_for_fresh_session(
-                                app,
-                                conversation_id,
-                                agent_id,
-                                protocol,
-                                &turn_args,
-                            );
-                            if rewind.expected_resume_id.is_none() {
-                                if let Some(recover) = recover_acp_prompt {
-                                    recovered_prompt = Some(if history_transition.is_some() {
-                                        recover(conversation)?
-                                    } else {
-                                        let recovery = persist_visible_history_replay(
-                                            app,
-                                            conversation,
-                                            run_generation,
-                                        )
-                                        .await?;
-                                        let prompt = recover(&recovery)?;
-                                        history_transition =
-                                            recovery.external_history.map(|h| h.id);
-                                        prompt
-                                    });
-                                    recovered_notice = Some(format!(
-                                        "{} 不支持恢复旧会话，正在用最近的可见文字历史继续。",
-                                        def.name
-                                    ));
+                                "Antigravity 原生会话已不存在".to_string()
+                            };
+                            // A slash must never replace the only binding to the old context.
+                            let recover = recover_acp_prompt
+                                .ok_or(crate::external_agents::errors::ACP_SLASH_NEEDS_HISTORY)?;
+                            if !unsupported_acp_resume || rewind.expected_resume_id.is_none() {
+                                recovered_prompt = Some(if history_transition.is_some() {
+                                    recover(conversation)?
                                 } else {
-                                    intended_resume = false;
-                                }
+                                    let recovery = persist_visible_history_replay(
+                                        app,
+                                        conversation,
+                                        run_generation,
+                                    )
+                                    .await?;
+                                    let prompt = recover(&recovery)?;
+                                    history_transition = recovery.external_history.map(|h| h.id);
+                                    prompt
+                                });
+                                recovered_notice =
+                                    Some(format!("{reason}，正在用最近的可见文字历史继续。"));
                             } else {
                                 intended_resume = false;
                             }
@@ -2419,26 +2379,11 @@ where
         .await;
 
         let err = match outcome {
-            Ok(()) => {
-                state.external_live_sessions().refresh_identity_after_turn(
-                    conversation_id,
-                    &control,
-                    def,
-                    resolved_bin,
-                );
-                return Ok(());
-            }
+            Ok(()) => return Ok(()),
             Err(e) => e,
         };
 
-        if cancel_keeps_live_session(&err, protocol) {
-            state.external_live_sessions().refresh_identity_after_turn(
-                conversation_id,
-                &control,
-                def,
-                resolved_bin,
-            );
-        } else {
+        if !cancel_keeps_live_session(&err, protocol) {
             state
                 .external_live_sessions()
                 .remove_exact(conversation_id, &control);
@@ -3322,6 +3267,10 @@ where
             }
         }
         match event {
+            UnifiedAgentEvent::SlashCommands { commands } => {
+                control.slash_commands.replace(commands);
+                return;
+            }
             UnifiedAgentEvent::InteractionResolved { interaction_id } => {
                 resolved.insert(interaction_id.clone());
                 if let Some(host) = approvals {
@@ -4226,11 +4175,6 @@ fn apply_idle_external_event(
                 summary,
                 identity.clone(),
             ));
-        }
-        UnifiedAgentEvent::SlashCommands { commands } => {
-            app.state::<AppState>()
-                .external_discovery()
-                .set_cached_external_slash_commands(slash::session_command_key(actor_id), commands);
         }
         UnifiedAgentEvent::SessionTitle { title } => {
             crate::chat::commands::title::schedule_external_live_title(
@@ -9419,10 +9363,21 @@ mod tests {
             "/skill:wizard task",
             &[]
         ));
-        for command in ["/goal inspect the screenshot", "/plan inspect the screenshot"] {
-            assert!(accepts_prompt_attachments(StreamFormat::DshJsonRpc, command, &[]));
+        for command in [
+            "/goal inspect the screenshot",
+            "/plan inspect the screenshot",
+        ] {
+            assert!(accepts_prompt_attachments(
+                StreamFormat::DshJsonRpc,
+                command,
+                &[]
+            ));
         }
-        assert!(!accepts_prompt_attachments(StreamFormat::DshJsonRpc, "/compact", &[]));
+        assert!(!accepts_prompt_attachments(
+            StreamFormat::DshJsonRpc,
+            "/compact",
+            &[]
+        ));
         assert!(!accepts_prompt_attachments(
             StreamFormat::CodexAppServer,
             "/compact",

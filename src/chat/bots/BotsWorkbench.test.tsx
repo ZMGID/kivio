@@ -11,9 +11,9 @@ import {
 } from '../../api/botContracts'
 import { mcpActionReceipt } from '../mcpActionReceipts'
 import { BotSystemTurnCard } from '../MessageBubble'
-import { chatApi } from '../api'
 import { hasEstablishedRuntime, isPlainBlankConversation } from '../conversationFields'
 import type { Conversation } from '../types'
+import { BotChatsPanel } from './BotChatsPanel'
 import { BotItemsPanel } from './BotItemsPanel'
 import { BotSoulMemoryPanel } from './BotSoulMemoryPanel'
 import { NewBotModal } from './NewBotModal'
@@ -154,6 +154,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  window.localStorage.removeItem('kivio-chat-dev-conversations')
   setBotsSnapshotLocal({ bots: [] })
 })
 
@@ -541,12 +542,19 @@ describe('BotsWorkbench', () => {
       lineCount: 2,
     })
 
-    render(<BotSoulMemoryPanel botId="bot_1" active lang="zh" />)
+    const ui = render(<BotSoulMemoryPanel botId="bot_1" active lang="zh" />)
 
     const editor = await screen.findByDisplayValue(/负责统筹日常工作/)
     fireEvent.change(editor, {
       target: { value: '# 小管家\n\n负责统筹日常工作与周报。\n' },
     })
+    ui.rerender(<BotSoulMemoryPanel botId="bot_1" active={false} lang="zh" />)
+    await act(async () => ui.rerender(<BotSoulMemoryPanel botId="bot_1" active lang="zh" />))
+    expect(editor).toHaveValue('# 小管家\n\n负责统筹日常工作与周报。\n')
+    fireEvent.click(screen.getByRole('button', { name: '记忆 MEMORY' }))
+    await screen.findByDisplayValue(/负责统筹日常工作。/)
+    fireEvent.click(screen.getByRole('button', { name: '灵魂 SOUL' }))
+    expect(await screen.findByDisplayValue(/负责统筹日常工作与周报/)).toBeInTheDocument()
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: '保存' }))
     })
@@ -660,23 +668,16 @@ describe('BotsWorkbench', () => {
     }
     vi.mocked(api.botsListItems).mockResolvedValue([autoLinkedItem])
     vi.mocked(api.botsGetItemDetail).mockResolvedValue({ item: autoLinkedItem, events: [] })
-    const sidebarSpy = vi.spyOn(chatApi, 'getSidebarConversations').mockResolvedValue({
-      conversations: [
-        {
-          id: 'conv_topic_99',
-          title: '专项巡检子话题',
-          bot_id: 'bot_1',
-          revision: 1,
-          provider_id: '',
-          model: '',
-          message_count: 2,
-          preview: '',
-          created_at: 1,
-          updated_at: 2,
-        },
-      ],
-      delegatedParents: {},
-    })
+    const oldTopic: Conversation = {
+      id: 'conv_topic_99', bot_id: 'bot_1', title: '专项巡检子话题', revision: 1,
+      provider_id: '', model: '', messages: [], created_at: 1, updated_at: 2,
+    }
+    window.localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([
+      ...Array.from({ length: 81 }, (_, index) => ({
+        ...oldTopic, id: 'other_' + index, bot_id: 'bot_other', updated_at: index + 3,
+      })),
+      oldTopic,
+    ]))
     vi.mocked(api.scheduledTasksSnapshot).mockResolvedValue({
       tasks: [
         {
@@ -722,6 +723,8 @@ describe('BotsWorkbench', () => {
     fireEvent.click(screen.getByText('等待巡检工作流跑完'))
     fireEvent.click(await screen.findByRole('button', { name: '巡检工作流' }))
     expect(window.location.hash).toBe('#chat/automations/auto_inspect_1')
-    sidebarSpy.mockRestore()
+    render(<BotChatsPanel botId="bot_1" active currentConversationId={null} lang="zh" />)
+    expect(await screen.findByRole('button', { name: '专项巡检子话题' })).toBeInTheDocument()
+    expect(screen.getByText('子话题 (1)')).toBeInTheDocument()
   })
 })

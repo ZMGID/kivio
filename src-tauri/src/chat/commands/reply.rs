@@ -863,7 +863,8 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             && arm.is_none()
             && !(conversation.bot_id.is_some()
                 && (chat_mode
-                    || last_user_api_content.is_some_and(crate::bots::types::is_bot_kickoff_message)))
+                    || last_user_api_content
+                        .is_some_and(crate::bots::types::is_bot_kickoff_message)))
         {
             crate::bots::tools::append_tools(app, &conversation.id, plan_mode, &mut tools);
         }
@@ -980,11 +981,9 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             .iter()
             .any(|tool| tool.source == "native" && tool.name == crate::bots::tools::BOT_SEND_TOOL)
         {
-            if let Some(bots_roster_ctx) = crate::bots::ordinary_chat_bots_context(
-                app,
-                conversation,
-                last_user_api_content,
-            ) {
+            if let Some(bots_roster_ctx) =
+                crate::bots::ordinary_chat_bots_context(app, conversation, last_user_api_content)
+            {
                 conversation_context.push_str(&format!("\n\n{bots_roster_ctx}"));
             }
         }

@@ -98,13 +98,17 @@ function postJsonRpcNotification(target: Window | null | undefined, method: stri
 
 export function McpAppFrame({
   reference,
+  conversationId,
   toolCallId,
+  originToolCallId,
   toolArguments,
   onSendPrompt,
   fallback = null,
 }: {
   reference: McpAppReference
+  conversationId: string
   toolCallId?: string
+  originToolCallId: string
   toolArguments?: unknown
   onSendPrompt?: (prompt: string) => void
   fallback?: ReactNode
@@ -122,13 +126,18 @@ export function McpAppFrame({
   const frameRef = useRef<HTMLIFrameElement>(null)
   const dialogFrameRef = useRef<HTMLIFrameElement>(null)
   const dialogRef = useRef<HTMLDialogElement>(null)
-  const modelContextRef = useRef<Record<string, unknown> | null>(null)
 
   const activeInlineWindowRef = useRef<Window | null>(null)
   /** Once an MCP App reports its own height via SEP-1865 size-changed, ignore fallback bootstrap height pings to prevent feedback loops. */
   const appManagesSizeRef = useRef(false)
 
   const parsedArguments = useMemo(() => parseToolInputArguments(toolArguments), [toolArguments])
+  const origin = useMemo(() => ({
+    conversationId,
+    serverId: reference.serverId,
+    resourceUri: reference.resourceUri,
+    originToolCallId,
+  }), [conversationId, reference.serverId, reference.resourceUri, originToolCallId])
   const inlineSrc = useMemo(() => (previewUrl ? themedFrameUrl(previewUrl) : null), [previewUrl])
   const fullscreenSrc = useMemo(() => (fullscreen && previewUrl ? themedFrameUrl(previewUrl) : null), [fullscreen, previewUrl])
 
@@ -140,7 +149,7 @@ export function McpAppFrame({
     setPreviewUrl(null)
     setMeasured(false)
     appManagesSizeRef.current = false
-    void api.loadMcpAppResource(reference.serverId, reference.resourceUri)
+    void api.loadMcpAppResource(origin)
       .then((loaded) => {
         previewId = loaded.previewId
         if (!active) {
@@ -164,7 +173,7 @@ export function McpAppFrame({
       activeInlineWindowRef.current = null
       if (previewId) void api.releaseHtmlPreview(previewId).catch(() => {})
     }
-  }, [reference.serverId, reference.resourceUri, reloadNonce])
+  }, [origin, reloadNonce])
 
   const syncThemeAndContext = useCallback((target: Window | null | undefined, displayMode: 'inline' | 'fullscreen') => {
     if (!target) return
@@ -251,7 +260,6 @@ export function McpAppFrame({
             openLinks: {},
             serverTools: {},
             message: {},
-            updateModelContext: {},
             displayModes: ['inline', 'fullscreen'],
           },
           hostContext: buildHostContext(fromDialog ? 'fullscreen' : 'inline', reference.toolName, toolCallId),
@@ -273,7 +281,11 @@ export function McpAppFrame({
           postJsonRpcError(target, requestId, -32602, 'Invalid params: missing tool name')
           return
         }
-        void api.callMcpAppTool(reference.serverId, toolName, args)
+        void api.callMcpAppTool({
+          origin,
+          toolName,
+          arguments: args,
+        })
           .then((result) => postJsonRpcResult(target, requestId, result))
           .catch((error) => postJsonRpcError(target, requestId, -32000, String(error)))
         return
@@ -312,18 +324,12 @@ export function McpAppFrame({
         return
       }
 
-      if (method === 'ui/update-model-context') {
-        modelContextRef.current = params ?? {}
-        postJsonRpcResult(target, requestId, {})
-        return
-      }
-
       postJsonRpcError(target, requestId, -32601, `Method not found: ${method}`)
     }
 
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [previewUrl, fullscreen, onSendPrompt, parsedArguments, reference.serverId, reference.toolName, reference.toolResult, t.chatMsgOpenLinkFailed, toolCallId])
+  }, [previewUrl, fullscreen, onSendPrompt, parsedArguments, origin, reference.toolName, reference.toolResult, t.chatMsgOpenLinkFailed, toolCallId])
 
   if (failed) return fallback
 

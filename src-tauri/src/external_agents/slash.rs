@@ -14,7 +14,7 @@ use crate::external_agents::spawn::{
     parse_json_line, resolve_binary, spawn_agent, write_probe_stdin,
 };
 use crate::external_agents::types::{
-    ExternalCliSlashCommand, RuntimeBuildOptions, RuntimeContext, SlashStrategy, UnifiedAgentEvent,
+    ExternalCliSlashCommand, RuntimeBuildOptions, RuntimeContext, SlashStrategy,
 };
 use crate::external_agents::workspace::resolve_detection_cwd;
 use crate::state::AppState;
@@ -26,10 +26,6 @@ pub const SLASH_COMMANDS_EMPTY_CACHE_TTL: Duration = Duration::from_secs(30);
 
 pub fn cache_key(agent_id: &str, cwd: &str) -> String {
     format!("{agent_id}:{cwd}")
-}
-
-pub(super) fn session_command_key(instance: Uuid) -> String {
-    format!("slash-session:{instance}")
 }
 
 pub(super) fn workspace_command_key(agent_id: &str, revision: u64, cwd: &str) -> String {
@@ -216,21 +212,34 @@ pub(super) async fn list_external_cli_slash_commands(
 ) -> Result<(bool, Vec<ExternalCliSlashCommand>, Option<String>), String> {
     let def = get_agent_def(agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
     if def.slash_strategy == SlashStrategy::None {
-        return Ok((false, Vec::new(), Some(format!(
-            "{} 的斜杠命令仅在其交互式终端中可用；这里可以直接输入任务。", def.name,
-        ))));
+        return Ok((
+            false,
+            Vec::new(),
+            Some(format!(
+                "{} 的斜杠命令仅在其交互式终端中可用；这里可以直接输入任务。",
+                def.name,
+            )),
+        ));
     }
-    let revision = super::overrides::launch_revision(agent_id)
-        .ok_or("外部 CLI 配置正在更新，请重试。")?;
+    let revision =
+        super::overrides::launch_revision(agent_id).ok_or("外部 CLI 配置正在更新，请重试。")?;
     let cwd_text = cwd.to_string_lossy();
     let key = workspace_command_key(agent_id, revision, &cwd_text);
     let discovery = state.external_discovery();
-    let cached = |key: &str| discovery.get_cached_external_slash_commands(
-        key, SLASH_COMMANDS_CACHE_TTL, SLASH_COMMANDS_EMPTY_CACHE_TTL,
-    );
+    let cached = |key: &str| {
+        discovery.get_cached_external_slash_commands(
+            key,
+            SLASH_COMMANDS_CACHE_TTL,
+            SLASH_COMMANDS_EMPTY_CACHE_TTL,
+        )
+    };
     let live = || {
-        let owner = state.external_live_sessions().command_owner(conversation_id?, agent_id, &cwd_text, revision)?;
-        cached(&session_command_key(owner))
+        state.external_live_sessions().slash_commands(
+            conversation_id?,
+            agent_id,
+            &cwd_text,
+            revision,
+        )
     };
     let present = |commands: Vec<ExternalCliSlashCommand>| {
         let commands = if def.slash_strategy == SlashStrategy::Antigravity {
@@ -238,7 +247,9 @@ pub(super) async fn list_external_cli_slash_commands(
         } else {
             commands
         };
-        let message = commands.is_empty().then(|| format!("{} 未上报任何斜杠命令。", def.name));
+        let message = commands
+            .is_empty()
+            .then(|| format!("{} 未上报任何斜杠命令。", def.name));
         (true, commands, message)
     };
     if let Some(commands) = live() {
@@ -359,21 +370,12 @@ pub(super) async fn list_external_cli_slash_commands(
     Ok(present(live().unwrap_or(commands)))
 }
 
-pub fn slash_commands_from_event(
-    event: &UnifiedAgentEvent,
-) -> Option<Vec<ExternalCliSlashCommand>> {
-    match event {
-        UnifiedAgentEvent::SlashCommands { commands } => Some(commands.clone()),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn command_keys_separate_all_registered_agents_workspaces_revisions_and_actors() {
+    fn command_keys_separate_all_registered_agents_workspaces_and_revisions() {
         let mut keys = std::collections::HashSet::new();
         for agent in super::super::registry::AGENT_DEFS {
             for cwd in ["/project", "/worktree"] {
@@ -382,8 +384,6 @@ mod tests {
                 }
             }
         }
-        assert!(keys.insert(session_command_key(Uuid::from_u128(1))));
-        assert!(keys.insert(session_command_key(Uuid::from_u128(2))));
     }
 
     #[test]
@@ -402,7 +402,9 @@ mod tests {
             None
         );
         assert_eq!(
-            inline_command_prompt("/COMPACT", &commands).unwrap().as_deref(),
+            inline_command_prompt("/COMPACT", &commands)
+                .unwrap()
+                .as_deref(),
             Some("/compact")
         );
         for text in [

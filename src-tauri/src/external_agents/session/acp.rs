@@ -456,7 +456,7 @@ fn flatten_config_select_options(option: &Value) -> Vec<&Value> {
 /// A session may send picker names, its selected id, and model metadata in separate frames.
 #[derive(Default)]
 struct AcpModelCatalog {
-    pending_commands: Option<Vec<ExternalCliSlashCommand>>,
+    slash_commands: super::live::SessionSlashCommands,
     models: Vec<RuntimeModelOption>,
     indices: HashMap<String, usize>,
     current_model: Option<String>,
@@ -697,7 +697,9 @@ impl<'a> AcpModelNotice<'a> {
         match self {
             // The unscoped catalog includes a launch default, distinct from a loaded session.
             Self::Commands(id, update) if Some(id) == session_id => {
-                catalog.pending_commands = parse_available_commands(update);
+                if let Some(commands) = parse_available_commands(update) {
+                    catalog.slash_commands.replace(commands);
+                }
             }
             Self::Available(models) => catalog.merge_available_models(models),
             Self::Config(id, config) if Some(id) == session_id => catalog.merge(config),
@@ -3772,11 +3774,6 @@ async fn acp_read_prompt(
     control: &mut mpsc::Receiver<SessionCommand>,
     mut approvals: Option<&mut ApprovalBridge>,
 ) -> Result<(), String> {
-    if let Some(commands) = model_catalog.pending_commands.take() {
-        let _ = events
-            .send(UnifiedAgentEvent::SlashCommands { commands })
-            .await;
-    }
     let mut update_state = AcpUpdateState::default();
     let mut managed_calls = HashSet::new();
     let mut hermes_questions = matches!(permission_fallback, Some(PermissionFallback::Hermes))
@@ -3934,11 +3931,6 @@ async fn acp_read_prompt(
                 AcpNext::Frame(AcpFrame::Notification { method, params }) => {
                     if let Some(notice) = AcpModelNotice::parse(&method, &params) {
                         notice.apply(model_catalog, Some(session_id));
-                    }
-                    if let Some(commands) = model_catalog.pending_commands.take() {
-                        let _ = events
-                            .send(UnifiedAgentEvent::SlashCommands { commands })
-                            .await;
                     }
                     if let Some(subagents) = grok_subagents.as_deref_mut() {
                         let mut buffer = Vec::new();
@@ -4160,6 +4152,9 @@ async fn acp_read_until_id(
                         }
                     }
                     if let Some(reply) = reply.as_object() {
+                        if let Some(commands) = parse_available_commands(reply) {
+                            models.catalog.slash_commands.replace(commands);
+                        }
                         models.catalog.merge(reply);
                     }
                 }
@@ -4829,100 +4824,107 @@ pub fn spawn_acp_session_actor(
     mut session: AcpSession,
 ) -> crate::external_agents::session::live::SessionControl {
     let (tx, mut rx) = mpsc::channel::<SessionCommand>(8);
-    crate::external_agents::session::live::SessionControl::spawn(tx, async move {
-        loop {
-            let cmd = tokio::select! {
-                command = rx.recv() => match command { Some(command) => command, None => break },
-                _ = session.child.wait() => break,
-                frame = acp_next_message(&mut session.reader), if session.grok_subagents.is_some() => {
-                    match frame {
-                        Ok(AcpNext::Frame(AcpFrame::Notification { method, params })) => {
-                            if let Some(notice) = AcpModelNotice::parse(&method, &params) {
-                                notice.apply(&mut session.model_catalog, Some(&session.session_id));
+    let commands = session.model_catalog.slash_commands.clone();
+    let mut control = crate::external_agents::session::live::SessionControl::spawn(
+        tx,
+        async move {
+            loop {
+                let cmd = tokio::select! {
+                    command = rx.recv() => match command { Some(command) => command, None => break },
+                    _ = session.child.wait() => break,
+                    frame = acp_next_message(&mut session.reader), if session.grok_subagents.is_some() => {
+                        match frame {
+                            Ok(AcpNext::Frame(AcpFrame::Notification { method, params })) => {
+                                if let Some(notice) = AcpModelNotice::parse(&method, &params) {
+                                    notice.apply(&mut session.model_catalog, Some(&session.session_id));
+                                }
+                                if let Some(subagents) = &mut session.grok_subagents {
+                                    subagents.apply(&method, &params, &session.session_id, None);
+                                }
                             }
-                            if let Some(subagents) = &mut session.grok_subagents {
-                                subagents.apply(&method, &params, &session.session_id, None);
+                            Ok(AcpNext::Frame(AcpFrame::Request { id, method, params })) => {
+                                if handle_agent_to_client_request(&mut session.stdin, None, &id, &method, &params).await.is_err() {
+                                    break;
+                                }
                             }
+                            Ok(AcpNext::Eof) | Err(_) => break,
+                            _ => {}
                         }
-                        Ok(AcpNext::Frame(AcpFrame::Request { id, method, params })) => {
-                            if handle_agent_to_client_request(&mut session.stdin, None, &id, &method, &params).await.is_err() {
-                                break;
-                            }
-                        }
-                        Ok(AcpNext::Eof) | Err(_) => break,
-                        _ => {}
-                    }
-                    continue;
-                }
-            };
-            match cmd {
-                SessionCommand::RunTurn {
-                    cancelled,
-                    prompt,
-                    model,
-                    reasoning,
-                    sandbox,
-                    images,
-                    events,
-                    done,
-                    // cursor-agent 的 `cursor/ask_question` / `cursor/create_plan` 是阻塞
-                    // JSON-RPC：必须回结果，否则这一轮挂死。通道由 `ask_user::needs_host`
-                    // 打开；其它 ACP CLI 仍是 `None`。
-                    mut approvals,
-                    extra_writable_roots,
-                    delivery,
-                } => {
-                    if done.is_closed()
-                        || cancelled.as_ref().is_some_and(|token| token.is_cancelled())
-                    {
-                        let _ = done.send(Err("cancelled".into()));
                         continue;
                     }
-                    // Invariant (A4): `run_turn` sends all its `events` before returning, and mpsc
-                    // preserves order, so every event is already queued when `done` fires — the
-                    // caller's post-`done` `try_recv` drain sees them all. Keep `done.send` LAST.
-                    let result = session
-                        .run_turn_with_mode(
-                            &prompt,
-                            model.as_deref(),
-                            reasoning.as_deref(),
-                            sandbox.as_deref(),
-                            &images,
-                            &extra_writable_roots,
-                            &events,
-                            &mut rx,
-                            &mut approvals,
-                            cancelled.as_ref(),
-                            &delivery,
-                        )
-                        .await;
-                    let lost = result.as_ref().err().is_some_and(|error| {
-                        error == "closed"
-                            || error
-                                == crate::external_agents::session::live::CANCELLED_SESSION_LOST
-                    });
-                    let _ = done.send(result);
-                    if lost {
+                };
+                match cmd {
+                    SessionCommand::RunTurn {
+                        cancelled,
+                        prompt,
+                        model,
+                        reasoning,
+                        sandbox,
+                        images,
+                        events,
+                        done,
+                        // cursor-agent 的 `cursor/ask_question` / `cursor/create_plan` 是阻塞
+                        // JSON-RPC：必须回结果，否则这一轮挂死。通道由 `ask_user::needs_host`
+                        // 打开；其它 ACP CLI 仍是 `None`。
+                        mut approvals,
+                        extra_writable_roots,
+                        delivery,
+                    } => {
+                        if done.is_closed()
+                            || cancelled.as_ref().is_some_and(|token| token.is_cancelled())
+                        {
+                            let _ = done.send(Err("cancelled".into()));
+                            continue;
+                        }
+                        // Invariant (A4): `run_turn` sends all its `events` before returning, and mpsc
+                        // preserves order, so every event is already queued when `done` fires — the
+                        // caller's post-`done` `try_recv` drain sees them all. Keep `done.send` LAST.
+                        let result = session
+                            .run_turn_with_mode(
+                                &prompt,
+                                model.as_deref(),
+                                reasoning.as_deref(),
+                                sandbox.as_deref(),
+                                &images,
+                                &extra_writable_roots,
+                                &events,
+                                &mut rx,
+                                &mut approvals,
+                                cancelled.as_ref(),
+                                &delivery,
+                            )
+                            .await;
+                        let lost = result.as_ref().err().is_some_and(|error| {
+                            error == "closed"
+                                || error
+                                    == crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                        });
+                        let _ = done.send(result);
+                        if lost {
+                            session.close().await;
+                            return;
+                        }
+                    }
+                    // 轮次之间没有可注入的对象：回 false 让前端把这条留在队列里、
+                    // 轮末按普通消息发出去（绝不静默吞掉）。
+                    SessionCommand::Steer { accepted, .. } => {
+                        let _ = accepted.send(false);
+                    }
+                    SessionCommand::Cancel => {}
+                    // ACP 无后台任务协议，忽略。
+                    SessionCommand::StopTask { .. }
+                    | SessionCommand::StageCodexTurnOptions { .. } => {}
+                    SessionCommand::Close => {
                         session.close().await;
                         return;
                     }
                 }
-                // 轮次之间没有可注入的对象：回 false 让前端把这条留在队列里、
-                // 轮末按普通消息发出去（绝不静默吞掉）。
-                SessionCommand::Steer { accepted, .. } => {
-                    let _ = accepted.send(false);
-                }
-                SessionCommand::Cancel => {}
-                // ACP 无后台任务协议，忽略。
-                SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. } => {}
-                SessionCommand::Close => {
-                    session.close().await;
-                    return;
-                }
             }
-        }
-        session.close().await;
-    })
+            session.close().await;
+        },
+    );
+    control.slash_commands = commands;
+    control
 }
 
 #[cfg(test)]
@@ -5124,10 +5126,27 @@ mod tests {
         .unwrap()
         .into_result()
         .unwrap();
-        let commands = catalog.pending_commands.take().unwrap();
+        let commands = catalog.slash_commands.snapshot().unwrap();
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].slash, "/swarm");
         assert_eq!(commands[0].argument_hint.as_deref(), Some("<task>"));
+
+        write_rpc_result(&mut peer, &json!(3), json!({"availableCommands":[]}))
+            .await
+            .unwrap();
+        acp_read_until_id(
+            &mut reader,
+            &mut write,
+            None,
+            catalog.handshake(Some("ours"), None),
+            3,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .into_result()
+        .unwrap();
+        assert!(catalog.slash_commands.snapshot().unwrap().is_empty());
     }
 
     #[tokio::test]

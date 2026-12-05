@@ -1772,7 +1772,7 @@ async fn queue_action(
     }
 }
 
-fn is_read_only(thread: &Conversation) -> bool {
+pub(crate) fn is_read_only(thread: &Conversation) -> bool {
     thread.agent_plan_state.mode == AgentPlanMode::Plan
         || thread.agent_runtime.is_chat()
         || matches!(

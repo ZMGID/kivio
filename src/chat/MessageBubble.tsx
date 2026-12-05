@@ -388,11 +388,14 @@ function ToolPresentationBlock({
       fallback={<div className="my-3 text-[13px] text-[var(--text-muted)]" role="status">{t.chatMsgPageUnavailable}</div>} />
   }
   const mcpApp = mcpAppReferenceFromToolCall(toolCall)
-  if (mcpApp) {
+  if (mcpApp && conversationId && toolCall.id) {
     return (
       <McpAppFrame
+        key={`${conversationId}:${toolCall.id}:${mcpApp.serverId}:${mcpApp.resourceUri}`}
         reference={mcpApp}
+        conversationId={conversationId}
         toolCallId={toolCall.toolCallId ?? toolCall.call_id ?? toolCall.callId ?? toolCall.id}
+        originToolCallId={toolCall.id}
         toolArguments={toolCall.arguments ?? toolCall.args ?? toolCall.input}
         onSendPrompt={onSendPrompt}
         fallback={(

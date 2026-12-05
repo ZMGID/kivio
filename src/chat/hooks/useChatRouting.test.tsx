@@ -23,8 +23,6 @@ afterEach(() => { vi.useRealTimers() })
  *   3. 「已是当前会话则跳过重载」这条防双读逻辑
  */
 function setup(initialHash = '#chat', opts?: {
-  onOpenSessionsSettings?: () => void
-  onOpenPluginsSettings?: (section: 'plugins' | 'skill' | 'mcp' | 'extensions', pluginId?: string | null) => void
   onLoadConversation?: (conversationId: string) => void
   onLeaveConversation?: () => void
   requestTasksLeave?: () => Promise<boolean>
@@ -34,10 +32,6 @@ function setup(initialHash = '#chat', opts?: {
   const onLoadConversation = vi.fn(opts?.onLoadConversation)
   const onResetConversation = vi.fn()
   const onLeaveConversation = vi.fn(opts?.onLeaveConversation)
-  const onOpenSessionsSettings = opts?.onOpenSessionsSettings ?? vi.fn()
-  const onOpenPluginsSettings = vi.fn(opts?.onOpenPluginsSettings)
-  const setSettingsInitialTab = vi.fn()
-  const setExtensionsNavItem = vi.fn()
 
   const rendered = renderHook(() => {
     const currentConversationIdRef = useRef<string | null>(null)
@@ -46,11 +40,7 @@ function setup(initialHash = '#chat', opts?: {
       onLoadConversation,
       onResetConversation,
       currentConversationIdRef,
-      onOpenSessionsSettings,
-      onOpenPluginsSettings,
       onLeaveConversation,
-      setSettingsInitialTab,
-      setExtensionsNavItem,
       tasksLeaveGuardRef: useRef(opts?.requestTasksLeave ?? null),
       requestTasksLeave: opts?.requestTasksLeave,
     })
@@ -62,11 +52,7 @@ function setup(initialHash = '#chat', opts?: {
     onViewChange,
     onLoadConversation,
     onResetConversation,
-    onOpenSessionsSettings,
-    onOpenPluginsSettings,
     onLeaveConversation,
-    setSettingsInitialTab,
-    setExtensionsNavItem,
   }
 }
 
@@ -133,45 +119,27 @@ describe('useChatRouting 分支顺序', () => {
     expect(onLoadConversation).not.toHaveBeenCalled()
   })
 
-  it('#chat/plugins → 走设置插件重定向，不当作会话加载', () => {
-    const { onViewChange, onLoadConversation, onLeaveConversation, onOpenPluginsSettings } = setup('#chat/plugins')
-    expect(onOpenPluginsSettings).toHaveBeenCalledWith('plugins', null)
-    expect(onViewChange).not.toHaveBeenCalled()
-    expect(onLeaveConversation).toHaveBeenCalled()
-    expect(onLoadConversation).not.toHaveBeenCalled()
-  })
-
-  it('#chat/plugins/{id} → 走设置插件重定向并保留插件 id', () => {
-    const { onViewChange, onLoadConversation, onOpenPluginsSettings } = setup('#chat/plugins/feishu-cli')
-    expect(onOpenPluginsSettings).toHaveBeenCalledWith('plugins', 'feishu-cli')
-    expect(onViewChange).not.toHaveBeenCalled()
-    expect(onLoadConversation).not.toHaveBeenCalled()
-  })
-
   it.each([
-    ['#chat/skill', 'skill'],
-    ['#chat/mcp', 'mcp'],
-    ['#chat/extensions', 'extensions'],
-  ] as const)('%s → 走设置插件(%s)重定向，不当作会话加载', (hash, section) => {
-    const { onViewChange, onLoadConversation, onOpenPluginsSettings } = setup(hash)
-    expect(onOpenPluginsSettings).toHaveBeenCalledWith(section, null)
-    expect(onViewChange).not.toHaveBeenCalled()
-    expect(onLoadConversation).not.toHaveBeenCalled()
+    ['#chat/plugins', '#chat/settings?tab=plugins', { tab: 'plugins', pluginId: null }],
+    ['#chat/plugins/market%2Fone', '#chat/settings?tab=plugins&pluginId=market%2Fone', { tab: 'plugins', pluginId: 'market/one' }],
+    ['#chat/skill', '#chat/settings?tab=plugins&section=skill', { tab: 'plugins', section: 'skill' }],
+    ['#chat/mcp', '#chat/settings?tab=plugins&section=mcp', { tab: 'plugins', section: 'mcp' }],
+    ['#chat/extensions', '#chat/settings?tab=plugins&section=extensions', { tab: 'plugins', section: 'extensions' }],
+    ['#chat/sessions', '#chat/settings?tab=sessions', { tab: 'sessions' }],
+  ] as const)('replaces %s in history and restores its selection on remount', (legacy, canonical, selection) => {
+    window.history.replaceState({ retained: true }, '', legacy)
+    const entries = window.history.length
+    const first = setup(legacy)
+    expect(window.location.hash).toBe(canonical)
+    expect(window.history.length).toBe(entries)
+    expect(window.history.state).toEqual({ retained: true })
+    expect(first.onViewChange).toHaveBeenCalledWith('settings')
+    expect(first.onLoadConversation).not.toHaveBeenCalled()
+    expect(first.result.current.routing.settingsRoute).toEqual(selection)
+    first.unmount()
+    expect(setup(canonical).result.current.routing.settingsRoute).toEqual(selection)
   })
 
-  it('openExtensionsItem(plugins) → 打开设置插件页', () => {
-    const { result, onOpenPluginsSettings, setExtensionsNavItem } = setup('#chat')
-    act(() => result.current.routing.openExtensionsItem('plugins'))
-    expect(setExtensionsNavItem).toHaveBeenCalledWith('plugins')
-    expect(onOpenPluginsSettings).toHaveBeenCalledWith('plugins', null)
-  })
-
-  it('#chat/sessions → 走设置对话库重定向，不当作会话加载', () => {
-    const { onViewChange, onLoadConversation, onOpenSessionsSettings } = setup('#chat/sessions')
-    expect(onOpenSessionsSettings).toHaveBeenCalled()
-    expect(onViewChange).not.toHaveBeenCalled()
-    expect(onLoadConversation).not.toHaveBeenCalled()
-  })
 })
 
 describe('useChatRouting hashchange', () => {
@@ -181,24 +149,22 @@ describe('useChatRouting hashchange', () => {
   })
 
   it('hash 变化后重新解析', () => {
-    const { onOpenPluginsSettings } = setup('#chat')
-    onOpenPluginsSettings.mockClear()
+    const { result } = setup('#chat')
     act(() => {
       window.location.hash = '#chat/skill'
       window.dispatchEvent(new HashChangeEvent('hashchange'))
     })
-    expect(onOpenPluginsSettings).toHaveBeenCalledWith('skill', null)
+    expect(result.current.routing.settingsRoute).toEqual({ tab: 'plugins', section: 'skill' })
   })
 
   it('卸载后不再响应 hash 变化', () => {
-    const { onOpenPluginsSettings, unmount } = setup('#chat')
+    const { unmount } = setup('#chat')
     unmount()
-    onOpenPluginsSettings.mockClear()
     act(() => {
       window.location.hash = '#chat/mcp'
       window.dispatchEvent(new HashChangeEvent('hashchange'))
     })
-    expect(onOpenPluginsSettings).not.toHaveBeenCalled()
+    expect(window.location.hash).toBe('#chat/mcp')
   })
 
   it('已是当前会话时跳过重载（防双读）', () => {
@@ -250,7 +216,10 @@ describe('useChatRouting hashchange', () => {
     }
   })
 
-  it('等待确认时保持任务页，确认后只加载一次目标会话并通知模式监听', async () => {
+  it.each([
+    ['#chat/conversation-guarded', 'conversation'],
+    ['#chat/schedules/workspaces', 'schedules'],
+  ])('批准离开后向 %s 只分派一次路由', async (target, view) => {
     let finish!: (allowed: boolean) => void
     const requestTasksLeave = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve }))
     const { onViewChange, onLoadConversation } = setup('#chat/schedules', { requestTasksLeave })
@@ -260,17 +229,17 @@ describe('useChatRouting hashchange', () => {
     onViewChange.mockClear()
     try {
       act(() => {
-        window.history.replaceState(null, '', '#chat/conversation-guarded')
+        window.history.replaceState(null, '', target)
         window.dispatchEvent(new HashChangeEvent('hashchange'))
       })
       expect(window.location.hash).toBe('#chat/schedules')
       expect(onViewChange).not.toHaveBeenCalled()
       expect(appRoutes).toEqual([])
       await act(async () => { finish(true); await Promise.resolve() })
-      expect(window.location.hash).toBe('#chat/conversation-guarded')
-      expect(onViewChange.mock.calls).toEqual([['conversation']])
-      expect(onLoadConversation.mock.calls).toEqual([['conversation-guarded']])
-      expect(appRoutes).toEqual(['#chat/conversation-guarded'])
+      expect(window.location.hash).toBe(target)
+      expect(onViewChange.mock.calls).toEqual([[view]])
+      expect(onLoadConversation.mock.calls).toEqual(view === 'conversation' ? [['conversation-guarded']] : [])
+      expect(appRoutes).toEqual([target])
       expect(requestTasksLeave).toHaveBeenCalledTimes(1)
     } finally {
       window.removeEventListener('hashchange', appRouteListener)
@@ -345,7 +314,7 @@ describe('useChatRouting hashchange', () => {
     await act(async () => { fail?.(new Error('not found')); await Promise.resolve() })
 
     expect(publishError).not.toHaveBeenCalled()
-    expect(window.location.hash).toBe('#chat/plugins')
+    expect(window.location.hash).toBe('#chat/settings?tab=plugins')
   })
 })
 
@@ -354,15 +323,12 @@ describe('useChatRouting sync*Route', () => {
     window.location.hash = '#chat'
   })
 
-  it('九个 sync 各写对应 hash（不串）', () => {
+  it('sync 各写对应 hash（不串）', () => {
     const { result } = setup('#chat')
     const r = result.current.routing
     const cases: Array<[() => void, string]> = [
-      [r.syncSettingsRoute, '#chat/settings'],
       [r.syncOnboardingRoute, '#chat/onboarding'],
       [r.syncAssistantCenterRoute, '#chat/assistants'],
-      [r.syncSkillCenterRoute, '#chat/skill'],
-      [r.syncMcpCenterRoute, '#chat/mcp'],
       [r.syncKnowledgeCenterRoute, '#chat/knowledge'],
       [r.syncNotesRoute, '#chat/notes'],
     ]
@@ -382,19 +348,16 @@ describe('useChatRouting center openers', () => {
     window.location.hash = '#chat'
   })
 
-  it('openEmbeddedSettings writes the tab, view, and settings hash', () => {
-    const { result, onViewChange, setSettingsInitialTab } = setup('#chat')
+  it('opens settings tabs and plugin sections with one history entry per selection', () => {
+    const { result } = setup('#chat')
+    const entries = window.history.length
     act(() => { result.current.routing.openEmbeddedSettings('usage') })
-    expect(setSettingsInitialTab).toHaveBeenCalledWith('usage')
-    expect(onViewChange).toHaveBeenCalledWith('settings')
-    expect(window.location.hash).toBe('#chat/settings')
-  })
-
-  it('openChatSettings is openEmbeddedSettings(chat)', () => {
-    const { result, setSettingsInitialTab } = setup('#chat')
+    expect(window.location.hash).toBe('#chat/settings?tab=usage')
+    act(() => { result.current.routing.openExtensionsItem('mcp') })
+    expect(window.location.hash).toBe('#chat/settings?tab=plugins&section=mcp')
     act(() => { result.current.routing.openChatSettings() })
-    expect(setSettingsInitialTab).toHaveBeenCalledWith('chat')
     expect(window.location.hash).toBe('#chat/settings')
+    expect(window.history.length).toBe(entries + 3)
   })
 
   it('opens Tasks on scheduled tasks when no tab has been used', () => {

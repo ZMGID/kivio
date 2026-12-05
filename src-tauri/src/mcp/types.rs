@@ -313,18 +313,20 @@ pub fn mcp_app_resource_uri_from_meta(meta: Option<&serde_json::Value>) -> Optio
 /// `"model"` (for example `["app"]`), hide the tool from the LLM catalog while still
 /// allowing same-server MCP App iframes to invoke it through the host proxy.
 pub fn is_mcp_app_only_tool(tool: &McpTool) -> bool {
-    let Some(visibility) = tool
+    !mcp_tool_visible_to(tool, "model")
+}
+
+pub(crate) fn mcp_tool_visible_to(tool: &McpTool, audience: &str) -> bool {
+    let visibility = tool
         .meta
         .as_ref()
         .and_then(|meta| meta.get("ui"))
-        .and_then(|ui| ui.get("visibility"))
-        .and_then(serde_json::Value::as_array)
-    else {
-        return false;
-    };
-    !visibility
-        .iter()
-        .any(|entry| entry.as_str() == Some("model"))
+        .and_then(|ui| ui.get("visibility"));
+    visibility.is_none_or(|value| {
+        value
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry.as_str() == Some(audience)))
+    })
 }
 
 pub fn tool_definition_from_mcp(server: &ChatMcpServer, tool: McpTool) -> ChatToolDefinition {

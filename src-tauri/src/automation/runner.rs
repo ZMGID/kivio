@@ -148,15 +148,9 @@ fn enqueue_graph(
             single_node_id,
         ))
         .catch_unwind()
-        .await;
-        if outcome.is_err() {
-            let _ = finish_run(
-                &app_run,
-                &mut record,
-                "error",
-                Some("automation execution panicked".into()),
-            );
-        }
+        .await
+        .unwrap_or_else(|_| GraphOutcome::Failed("automation execution panicked".into()));
+        finish_run(&app_run, &mut record, outcome);
     });
     Ok(AutomationRunStarted { run_id })
 }
@@ -258,6 +252,13 @@ fn execution_start<'a>(
     }
 }
 
+enum GraphOutcome {
+    WorkflowCompleted,
+    PreviewCompleted,
+    Failed(String),
+    Cancelled(String),
+}
+
 async fn execute_graph(
     app: &AppHandle,
     automation: Automation,
@@ -267,12 +268,12 @@ async fn execute_graph(
     input: Option<NodeOutput>,
     record: &mut AutomationRun,
     single_node_id: Option<String>,
-) -> Result<(), String> {
+) -> GraphOutcome {
     events::run_started(app, &automation.id, run_id);
 
     let trigger = match execution_start(&automation, origin, single_node_id.as_deref()) {
         Ok(node) => node,
-        Err(error) => return finish_run(app, record, "error", Some(error)),
+        Err(error) => return GraphOutcome::Failed(error),
     };
 
     let mut incoming = if single_node_id.is_some() {
@@ -290,10 +291,10 @@ async fn execute_graph(
             continue;
         }
         if is_cancelled(app, run_id) {
-            return finish_run(app, record, "cancelled", Some("cancelled".into()));
+            return GraphOutcome::Cancelled("cancelled".into());
         }
         let Some(node) = automation.nodes.iter().find(|n| n.id == current_id) else {
-            return finish_run(app, record, "error", Some("missing node".into()));
+            return GraphOutcome::Failed("missing node".into());
         };
 
         let handle_hint = if visited.len() <= recovered {
@@ -302,7 +303,7 @@ async fn execute_graph(
                     incoming = output;
                     handle
                 }
-                Err(error) => return finish_run(app, record, "error", Some(error)),
+                Err(error) => return GraphOutcome::Failed(error),
             }
         } else {
             record.nodes.push(AutomationRunNode {
@@ -363,7 +364,11 @@ async fn execute_graph(
                         None,
                         Some(err.clone()),
                     );
-                    return finish_run(app, record, status, Some(err));
+                    return if cancelled {
+                        GraphOutcome::Cancelled(err)
+                    } else {
+                        GraphOutcome::Failed(err)
+                    };
                 }
             }
         };
@@ -383,23 +388,17 @@ async fn execute_graph(
     }
 
     if visited.len() < recovered {
-        return finish_run(
-            app,
-            record,
-            "error",
-            Some("Workflow history does not match the saved graph".into()),
-        );
+        return GraphOutcome::Failed("Workflow history does not match the saved graph".into());
     }
     if !hit_until {
-        return finish_run(
-            app,
-            record,
-            "error",
-            Some("that step is not on this run's path".into()),
-        );
+        return GraphOutcome::Failed("that step is not on this run's path".into());
     }
 
-    finish_run(app, record, "success", None)
+    if single_node_id.is_none() && until_node_id.is_none() {
+        GraphOutcome::WorkflowCompleted
+    } else {
+        GraphOutcome::PreviewCompleted
+    }
 }
 
 fn restore_checkpoint(
@@ -462,12 +461,13 @@ pub(super) fn finish_run_record(record: &mut AutomationRun, status: &str, error:
     record.error = error;
 }
 
-fn finish_run(
-    app: &AppHandle,
-    record: &mut AutomationRun,
-    status: &str,
-    error: Option<String>,
-) -> Result<(), String> {
+fn finish_run(app: &AppHandle, record: &mut AutomationRun, outcome: GraphOutcome) {
+    let full_workflow = matches!(outcome, GraphOutcome::WorkflowCompleted);
+    let (status, error) = match outcome {
+        GraphOutcome::WorkflowCompleted | GraphOutcome::PreviewCompleted => ("success", None),
+        GraphOutcome::Failed(error) => ("error", Some(error)),
+        GraphOutcome::Cancelled(error) => ("cancelled", Some(error)),
+    };
     finish_run_record(record, status, error.clone());
     for node in &mut record.nodes {
         if node.status == "running" {
@@ -486,10 +486,16 @@ fn finish_run(
     }
     if let Ok(saved) = storage::get(app, &record.automation_id) {
         let _ = history::write_run(app, record);
-        crate::bots::items::on_automation_settled(app, &record.automation_id, &saved.name, status);
+        if full_workflow {
+            crate::bots::items::on_automation_settled(
+                app,
+                &record.automation_id,
+                &saved.name,
+                status,
+            );
+        }
     }
     events::run_finished(app, &record.automation_id, &record.id, status, error);
-    Ok(())
 }
 
 async fn execute_node(

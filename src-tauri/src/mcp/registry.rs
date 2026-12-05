@@ -5,16 +5,17 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
 use crate::{
+    chat::types::ToolCallStatus,
     native_tools::{
         resolve_tool_write_path, FileMutationResult, NativeToolWorkspace, ReadFileResult,
     },
-    settings::{ChatMcpServer, WebSearchProvider},
+    settings::{ChatMcpServer, Settings, WebSearchProvider},
     state::AppState,
 };
 
 use super::types::{
-    list_native_builtin_tool_defs, mixer_generate_image_tool_for, native_skill_tools,
-    tool_definition_from_mcp, ChatToolDefinition, McpToolCallResult,
+    list_native_builtin_tool_defs, mcp_tool_visible_to, mixer_generate_image_tool_for,
+    native_skill_tools, tool_definition_from_mcp, ChatToolDefinition, McpToolCallResult,
 };
 
 #[derive(Clone)]
@@ -396,19 +397,18 @@ pub(crate) fn tools_from_mcp(
     server: &ChatMcpServer,
     tools: Vec<crate::mcp::types::McpTool>,
 ) -> Vec<ChatToolDefinition> {
-    let allowed = server
-        .enabled_tools
-        .iter()
-        .map(|tool| tool.as_str())
-        .collect::<Vec<_>>();
     tools
         .into_iter()
         .filter(|tool| {
             !crate::mcp::types::is_mcp_app_only_tool(tool)
-                && (allowed.is_empty() || allowed.contains(&tool.name.as_str()))
+                && mcp_server_tool_enabled(server, &tool.name)
         })
         .map(|tool| tool_definition_from_mcp(server, tool))
         .collect()
+}
+
+fn mcp_server_tool_enabled(server: &ChatMcpServer, tool_name: &str) -> bool {
+    server.enabled_tools.is_empty() || server.enabled_tools.iter().any(|name| name == tool_name)
 }
 
 #[tauri::command]
@@ -832,8 +832,7 @@ pub struct McpAppLoadedResource {
     pub prefers_border: bool,
 }
 
-fn find_runtime_mcp_server(state: &AppState, server_id: &str) -> Result<ChatMcpServer, String> {
-    let settings = state.settings_read().clone();
+fn find_runtime_mcp_server(settings: &Settings, server_id: &str) -> Result<ChatMcpServer, String> {
     settings
         .chat_tools
         .servers
@@ -922,20 +921,90 @@ pub(crate) fn extract_mcp_app_resource(
     Ok((html, mime_type, csp, prefers_border))
 }
 
-/// SEP-1865 Host resource loader: fetches a `ui://` HTML resource from the owning MCP server
-/// and serves it through Kivio's isolated `kivio-preview` sandbox with strict per-resource CSP.
-#[tauri::command]
-pub async fn mcp_app_load_resource(
-    app: AppHandle,
-    state: State<'_, AppState>,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpAppOrigin {
+    conversation_id: String,
     server_id: String,
     resource_uri: String,
+    origin_tool_call_id: String,
+}
+
+async fn resolve_mcp_app_origin(
+    app: &AppHandle,
+    state: &AppState,
+    origin: &McpAppOrigin,
+) -> Result<(ChatMcpServer, String, bool), String> {
+    let conversation = crate::chat::repository::repository(app)
+        .get(app, &origin.conversation_id)
+        .await
+        .map_err(crate::chat::repository::repository_error)?;
+    let matches_call = |call: &&crate::chat::types::ToolCallRecord| {
+        call.id == origin.origin_tool_call_id
+            && call.source == "mcp"
+            && call.status == ToolCallStatus::Success
+            && call.server_id.as_deref() == Some(origin.server_id.as_str())
+            && call.structured_content.as_ref().is_some_and(|result| {
+                result["type"] == "mcp_app"
+                    && result["serverId"] == origin.server_id.as_str()
+                    && result["resourceUri"] == origin.resource_uri.as_str()
+            })
+    };
+    let tool_name = conversation
+        .messages
+        .iter()
+        .flat_map(|message| &message.tool_calls)
+        .find(matches_call)
+        .map(|call| call.name.clone())
+        .or_else(|| {
+            if !state
+                .chat_runtime()
+                .has_active_reply(&origin.conversation_id)
+            {
+                return None;
+            }
+            crate::chat::draft_journal::latest_drafts_for(app, &origin.conversation_id)
+                .iter()
+                .flat_map(|message| &message.tool_calls)
+                .find(matches_call)
+                .map(|call| call.name.clone())
+        })
+        .ok_or("MCP App must belong to a tool result in this conversation")?;
+    let settings = state.settings_read().clone();
+    if crate::chat::commands::allowed_mcp_server_ids(&conversation, &settings)
+        .is_some_and(|allowed| !allowed.contains(&origin.server_id))
+    {
+        return Err("This conversation does not allow the MCP App server".into());
+    }
+    let server = find_runtime_mcp_server(&settings, &origin.server_id)?;
+    let read_only =
+        conversation.archived || crate::chat::orchestration::is_read_only(&conversation);
+    Ok((server, tool_name, read_only))
+}
+
+#[tauri::command]
+pub(crate) async fn mcp_app_load_resource(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    origin: McpAppOrigin,
 ) -> Result<McpAppLoadedResource, String> {
-    let uri = resource_uri.trim();
+    let uri = origin.resource_uri.as_str();
     if !uri.starts_with("ui://") || uri.len() <= "ui://".len() {
         return Err("MCP App resource URI must start with ui://".to_string());
     }
-    let server = find_runtime_mcp_server(&state, &server_id)?;
+    let (server, tool_name, _) = resolve_mcp_app_origin(&app, &state, &origin).await?;
+    let declares_resource = state
+        .mcp_list_tools(Some(&app), &server)
+        .await?
+        .iter()
+        .any(|tool| {
+            tool.name == tool_name
+                && super::types::mcp_app_resource_uri_from_meta(tool.meta.as_ref()).as_deref()
+                    == Some(uri)
+        });
+    if !declares_resource || !mcp_server_tool_enabled(&server, &tool_name) {
+        return Err("The MCP App resource is no longer available".into());
+    }
     let connection = state
         .mcp_resource_connection(Some(&app), &server, &[server.id.clone()])
         .await?;
@@ -949,27 +1018,42 @@ pub async fn mcp_app_load_resource(
     })
 }
 
-/// SEP-1865 Host tool proxy: executes a tool call originating from an MCP App iframe strictly
-/// against its owning `server_id`. Same-server app-only tools (`visibility: ["app"]`) are allowed;
-/// cross-server calls are rejected by construction.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpAppToolRequest {
+    origin: McpAppOrigin,
+    tool_name: String,
+    #[serde(default)]
+    arguments: serde_json::Map<String, Value>,
+}
+
 #[tauri::command]
-pub async fn mcp_app_call_tool(
+pub(crate) async fn mcp_app_call_tool(
     app: AppHandle,
     state: State<'_, AppState>,
-    server_id: String,
-    tool_name: String,
-    arguments: Option<Value>,
+    request: McpAppToolRequest,
 ) -> Result<Value, String> {
-    let tool_name = tool_name.trim();
+    let tool_name = request.tool_name.trim();
     if tool_name.is_empty() {
         return Err("Tool name must not be empty".to_string());
     }
-    let server = find_runtime_mcp_server(&state, &server_id)?;
-    let args = match arguments {
-        None | Some(Value::Null) => serde_json::json!({}),
-        Some(value @ Value::Object(_)) => value,
-        Some(_) => return Err("MCP tool arguments must be a JSON object".to_string()),
-    };
+    let (server, origin_tool_name, read_only) =
+        resolve_mcp_app_origin(&app, &state, &request.origin).await?;
+    if !mcp_server_tool_enabled(&server, &origin_tool_name)
+        || !mcp_server_tool_enabled(&server, tool_name)
+    {
+        return Err("This MCP tool is disabled".into());
+    }
+    let tool = state
+        .mcp_list_tools(Some(&app), &server)
+        .await?
+        .into_iter()
+        .find(|tool| tool.name == tool_name && mcp_tool_visible_to(tool, "app"))
+        .ok_or_else(|| "This tool is not available to MCP Apps".to_string())?;
+    let args = Value::Object(request.arguments);
+    if read_only && !tool_definition_from_mcp(&server, tool).is_read_only_call(&args) {
+        return Err("This conversation allows only read-only MCP tool calls".into());
+    }
     let result = state
         .mcp_call_tool(Some(&app), &server, tool_name, args, None)
         .await?;
@@ -2707,5 +2791,23 @@ FOO = "bar"
             },])
             .is_err()
         );
+    }
+
+    #[test]
+    fn mcp_app_tool_visibility_requires_app_audience_when_declared() {
+        let mut tool = crate::mcp::types::McpTool {
+            name: "read_status".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            output_schema: None,
+            annotations: None,
+            meta: None,
+        };
+        assert!(mcp_tool_visible_to(&tool, "app"));
+        tool.meta = Some(serde_json::json!({ "ui": { "visibility": ["model"] } }));
+        assert!(!mcp_tool_visible_to(&tool, "app"));
+        tool.meta = Some(serde_json::json!({ "ui": { "visibility": ["app"] } }));
+        assert!(mcp_tool_visible_to(&tool, "app"));
+        assert!(!mcp_tool_visible_to(&tool, "model"));
     }
 }

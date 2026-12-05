@@ -1,11 +1,12 @@
 import { ExtensionCenter, catalog, initializeExtensions, extensionIdForPath, useExtensions, useExtensionPath } from '../extensions/public/host'
-import { PluginCenterHeading, type PluginSection } from './market/PluginCenterHeading'
+import { PluginCenterHeading } from './market/PluginCenterHeading'
 import { lazy, memo, Profiler, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ProfilerOnRenderCallback, type ReactNode, type Ref } from 'react'
 import { flushSync } from 'react-dom'
 import { SettingsNavFooter, type ConversationSelectionScope, type ExtensionsNavItem } from './Sidebar'
 import { ChatSidebarPane } from './ChatSidebarPane'
-import { marketPluginIdFromHash, marketUsePrompt } from './market/marketModel'
+import { marketUsePrompt } from './market/marketModel'
 import type { MarketPlugin } from '../api/market'
+import { getChatSettingsRoute } from './chatSettingsRoute'
 import { useChatRouting } from './hooks/useChatRouting'
 import { useSettingsExit } from './hooks/useSettingsExit'
 import { useSidebarLayout } from './hooks/useSidebarLayout'
@@ -37,17 +38,12 @@ import {
   hashPath,
   isChatAssistantCenterPath,
   isChatKnowledgeCenterPath,
-  isChatMcpCenterPath,
   isChatNotesPath,
   isChatReadingPath,
   isChatMediaPath,
   isChatOnboardingRoute,
-  isChatPluginCenterPath,
-  isChatSessionCenterPath,
   isChatAutomationsPath,
   isChatSchedulesPath,
-  isChatSettingsPath,
-  isChatSkillCenterPath,
   conversationHash,
   extensionsNavItemForView,
   setHash,
@@ -240,6 +236,7 @@ const ChatSettingsPane = memo(function ChatSettingsPane({
   settingsRef,
   className,
   initialTab,
+  onTabChange,
   reserveTrafficLightSpace,
   onClose,
   onSettingsChange,
@@ -255,6 +252,7 @@ const ChatSettingsPane = memo(function ChatSettingsPane({
   settingsRef: Ref<SettingsShellHandle>
   className: string
   initialTab: SettingsTab
+  onTabChange: (tab: SettingsTab) => void
   reserveTrafficLightSpace: boolean
   onClose: () => void
   onSettingsChange: () => void
@@ -288,6 +286,7 @@ const ChatSettingsPane = memo(function ChatSettingsPane({
             ref={settingsRef}
             variant="embedded"
             initialTab={initialTab}
+            onTabChange={onTabChange}
             reserveTrafficLightSpace={reserveTrafficLightSpace}
             onClose={onClose}
             onSettingsChange={onSettingsChange}
@@ -342,17 +341,14 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   const [chatView, setChatView] = useState<ChatView>(() => {
     const path = hashPath()
     if (isChatOnboardingRoute(path)) return 'onboarding'
-    if (isChatSettingsPath(path)) return 'settings'
+    if (getChatSettingsRoute(window.location.hash)) return 'settings'
     if (isChatAssistantCenterPath(path)) return 'assistants'
-    if (isChatSkillCenterPath(path) || isChatMcpCenterPath(path) || isChatPluginCenterPath(path) || path === 'chat/extensions') return 'settings'
     if (isChatKnowledgeCenterPath(path)) return 'knowledge'
     if (isChatReadingPath(path) || path.startsWith('chat/extensions/')) return 'extensions'
     if (isChatNotesPath(path)) return 'notes'
     if (isChatMediaPath(path)) return 'media'
     if (isChatAutomationsPath(path)) return 'automations'
     if (isChatSchedulesPath(path)) return 'schedules'
-    // 旧 `#chat/sessions`：对话库已迁设置
-    if (isChatSessionCenterPath(path)) return 'settings'
     return 'conversation'
   })
   const tasksLeaveGuardRef = useRef<(() => Promise<boolean>) | null>(null)
@@ -459,25 +455,10 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     agentRuntime: loadLastAgentRuntime() ?? BUILTIN_AGENT_RUNTIME,
   })
   const [skills, setSkills] = useState<SkillMeta[]>([])
-  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>(() => {
-    const path = hashPath()
-    if (isChatSessionCenterPath(path)) return 'sessions'
-    if (isChatPluginCenterPath(path) || isChatSkillCenterPath(path) || isChatMcpCenterPath(path) || path === 'chat/extensions') return 'plugins'
-    return 'chat'
-  })
-  const [pluginSection, setPluginSection] = useState<PluginSection>(() => {
-    const path = hashPath()
-    if (isChatSkillCenterPath(path)) return 'skill'
-    if (isChatMcpCenterPath(path)) return 'mcp'
-    if (path === 'chat/extensions') return 'extensions'
-    return 'plugins'
-  })
-  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(() => marketPluginIdFromHash())
   const [uiLang, setUiLang] = useState<Lang>('zh')
   // 给只建一次的 controller 回调读当前语言用，免得把 uiLang 塞进它们的依赖而重建。
   const uiLangRef = useRef(uiLang)
   uiLangRef.current = uiLang
-  const [extensionsNavItem, setExtensionsNavItem] = useState<ExtensionsNavItem | null>(null)
   // 工具目录 / MCP 开关 / 审批策略 / 供应商能力表（apiFormat 用于判断内置搜索能不能选）。
   const {
     enabledTools,
@@ -1129,28 +1110,10 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     setStreamErrorForConversation, warmConversationCache,
   ])
 
-  const openEmbeddedSettingsForSessions = useCallback(() => {
-    setExtensionsNavItem(null)
-    setSettingsInitialTab('sessions')
-    setChatView('settings')
-    setHash('#chat/settings')
-  }, [])
-
-  const openEmbeddedSettingsForPlugins = useCallback((section: PluginSection = 'plugins', pluginId: string | null = null) => {
-    setExtensionsNavItem(null)
-    setPluginSection(section)
-    setSelectedPluginId(section === 'plugins' ? pluginId : null)
-    setSettingsInitialTab('plugins')
-    setChatView('settings')
-    setHash('#chat/settings')
-  }, [])
-
-  const handlePluginSectionChange = useCallback((section: PluginSection) => {
-    setPluginSection(section)
-    if (section !== 'plugins') setSelectedPluginId(null)
-  }, [])
-
   const {
+    settingsRoute,
+    openSettingsRoute,
+    openPluginsSettings,
     syncConversationRoute,
     syncOnboardingRoute,
     openEmbeddedSettings,
@@ -1164,13 +1127,12 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     onResetConversation: navigation.resetRouteConversation,
     onLeaveConversation: navigation.leaveConversation,
     currentConversationIdRef,
-    onOpenSessionsSettings: openEmbeddedSettingsForSessions,
-    onOpenPluginsSettings: openEmbeddedSettingsForPlugins,
-    setSettingsInitialTab,
-    setExtensionsNavItem,
     tasksLeaveGuardRef,
     requestTasksLeave,
   })
+  const pluginSection = 'section' in settingsRoute ? settingsRoute.section : 'plugins'
+  const selectedPluginId = 'pluginId' in settingsRoute ? settingsRoute.pluginId : null
+  const selectPlugin = useCallback((pluginId: string | null) => openSettingsRoute({ tab: 'plugins', pluginId }), [openSettingsRoute])
   const extensionsActive = chatView === 'extensions' && extensionId && extensions.enabled.includes(extensionId) ? `extension:${extensionId}` as const : extensionsNavItemForView(chatView)
 
   const handleOnboardingExit = useCallback(() => {
@@ -2596,7 +2558,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     )
   }, [currentConversation])
 
-  const settingsPanelActive = chatView === 'settings' && extensionsNavItem === null
+  const settingsPanelActive = chatView === 'settings'
 
   const handleSidebarOpenExtensionsItem = useCallback((item: ExtensionsNavItem) => {
     // 设置页开着时点扩展项：先走退场（会 flush 自动保存），否则设置页被硬切走、动画不播。
@@ -2605,8 +2567,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [openExtensionsItem, runAfterLeavingEditors])
 
   const handleSidebarOpenSettings = useCallback((tab?: 'about') => {
-    const settingsPanelOpen = chatView === 'settings' && extensionsNavItem === null
-    if (settingsPanelOpen && !tab) {
+    if (settingsPanelActive && !tab) {
       if (settingsRef.current) {
         settingsRef.current.requestClose()
       } else {
@@ -2615,11 +2576,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       return
     }
     runAfterLeavingEditors(() => {
-      setExtensionsNavItem(null)
-      setSelectedPluginId(null)
       openEmbeddedSettings(tab ?? 'chat')
     })
-  }, [chatView, extensionsNavItem, handleSettingsClose, openEmbeddedSettings, runAfterLeavingEditors])
+  }, [settingsPanelActive, handleSettingsClose, openEmbeddedSettings, runAfterLeavingEditors])
 
   // 侧栏账户菜单：语言切换 / 用量。都是全局行为，所以留在 Chat 这层，
   // 侧栏只负责触发（它拿不到 settings 也不该自己全量保存）。
@@ -2636,7 +2595,6 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
 
   const handleSidebarOpenUsage = useCallback(() => {
     runAfterLeavingEditors(() => {
-      setExtensionsNavItem(null)
       openEmbeddedSettings('usage')
     })
   }, [openEmbeddedSettings, runAfterLeavingEditors])
@@ -3152,8 +3110,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
             className={`flex min-h-0 min-w-0 flex-1 flex-col${
               !usesNativeTitlebar && settingsPanelActive ? ' settings-embedded-under-strip' : ''
             }`}
-            initialTab={settingsInitialTab}
-            reserveTrafficLightSpace={(sidebarCollapsed || extensionsNavItem === null) && usesNativeTitlebar}
+            initialTab={settingsRoute.tab}
+            onTabChange={openEmbeddedSettings}
+            reserveTrafficLightSpace={usesNativeTitlebar}
             onClose={handleSettingsClose}
             onSettingsChange={handleSettingsChange}
             onReady={emitContentReady}
@@ -3174,26 +3133,26 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
               <Suspense fallback={null}>
                 {pluginSection === 'skill' ? (
                   <SkillCenter
-                    heading={<PluginCenterHeading value="skill" onChange={handlePluginSectionChange} />}
+                    heading={<PluginCenterHeading value="skill" onChange={openPluginsSettings} />}
                     onSkillsChanged={() => void loadSkills()}
                     projectCwd={dockWorkdir || undefined}
                   />
                 ) : pluginSection === 'mcp' ? (
                   <McpCenter
                     conversationId={currentConversation?.id}
-                    heading={<PluginCenterHeading value="mcp" onChange={handlePluginSectionChange} />}
+                    heading={<PluginCenterHeading value="mcp" onChange={openPluginsSettings} />}
                   />
                 ) : pluginSection === 'extensions' ? (
                   <ExtensionCenter
-                    heading={<PluginCenterHeading value="extensions" onChange={handlePluginSectionChange} />}
+                    heading={<PluginCenterHeading value="extensions" onChange={openPluginsSettings} />}
                     id={null}
                     onOpen={id => handleSidebarOpenExtensionsItem(`extension:${id}`)}
                   />
                 ) : (
                   <MarketPage
-                    heading={<PluginCenterHeading value="plugins" onChange={handlePluginSectionChange} />}
+                    heading={<PluginCenterHeading value="plugins" onChange={openPluginsSettings} />}
                     selectedId={selectedPluginId}
-                    onSelectId={setSelectedPluginId}
+                    onSelectId={selectPlugin}
                     onUse={handleMarketUse}
                     onSkillsChanged={() => void loadSkills()}
                   />

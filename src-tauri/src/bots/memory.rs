@@ -102,7 +102,6 @@ impl MemoryTurnRegistry {
             }
             for rem in &removed_norms {
                 turn.external_removed_norms.insert(rem.clone());
-                turn.forgotten_facts.push(rem.clone());
             }
             turn.baseline_text = rebuild_memory_document(&base.preamble_lines, &next_facts);
         }
@@ -266,13 +265,8 @@ impl MemoryTurnRegistry {
                 &removed_diffs,
                 true,
             )?;
-            // Update active turn baseline & sibling turns so finish_turn_guard doesn't double-log or resurrect.
-            if let Some(conv_id) = conversation_id {
-                if let Some(entry) = self.active_turns.lock().get_mut(conv_id) {
-                    entry.baseline_text = rebuilt.clone();
-                }
-            }
-            self.reconcile_external_change(bot_id, conversation_id, &current_doc.content, &rebuilt);
+            // Rebase only the lines this operation removed, including in its own turn.
+            self.reconcile_external_change(bot_id, None, &current_doc.content, &rebuilt);
         }
 
         Ok(removed_diffs.len())
@@ -845,7 +839,15 @@ mod tests {
         // Start turn on conv_1
         registry.begin_turn(&store, &bot.id, "conv_1");
 
-        // Model forgets ONLY the port fact legitimately via bot_memory_forget
+        // Unrelated edits made before the forget still need turn-end validation.
+        let home = store.bot_home_dir(&bot);
+        std::fs::write(
+            home.join("MEMORY.md"),
+            "# Memory\n\n- 2026-12-02 旧的临时测试端口是 8089\n- 2026-12-03 周报每周五下午五点汇总\n- 2026-12-03 密钥备份 sk-proj-1234567890abcdefghijklmnop\n",
+        )
+        .unwrap();
+        store.invalidate_file_cache(&bot.id, "MEMORY.md");
+
         let removed_now = registry
             .forget_facts(
                 &store,
@@ -855,16 +857,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(removed_now, 1);
-
-        // Then model overwrites MEMORY.md via write_file: accidentally drops "亮色背景看板",
-        // adds a valid fact, AND accidentally writes an OpenAI secret key!
-        let home = store.bot_home_dir(&bot);
-        std::fs::write(
-            home.join("MEMORY.md"),
-            "# Memory\n\n- 2026-12-03 周报每周五下午五点汇总\n- 2026-12-03 密钥备份 sk-proj-1234567890abcdefghijklmnop\n",
-        )
-        .unwrap();
-        store.invalidate_file_cache(&bot.id, "MEMORY.md");
 
         let summary = registry
             .finish_turn_guard(&store, &bot.id, "conv_1")

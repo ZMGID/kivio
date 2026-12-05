@@ -7,7 +7,7 @@ use crate::state::AppState;
 
 /// Determine which MCP servers can survive this conversation's tool filters
 /// before opening any transports. None means unrestricted; Some([]) means none.
-pub(super) fn allowed_mcp_server_ids<'a>(
+pub(crate) fn allowed_mcp_server_ids<'a>(
     conversation: &'a crate::chat::Conversation,
     settings: &Settings,
 ) -> Option<&'a [String]> {

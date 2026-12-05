@@ -485,6 +485,7 @@ export const RightDock = memo(function RightDock({
         <>
           <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_items'}>
             <BotItemsPanel
+              key={botId}
               botId={botId}
               active={open && shown === 'bot_items'}
               lang={lang}
@@ -501,6 +502,7 @@ export const RightDock = memo(function RightDock({
           </div>
           <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_chats'}>
             <BotChatsPanel
+              key={botId}
               botId={botId}
               active={open && shown === 'bot_chats'}
               currentConversationId={conversationId}

@@ -24,6 +24,18 @@ const reference: McpAppReference = {
   },
 }
 
+const origin = {
+  conversationId: 'conv_weather',
+  serverId: reference.serverId,
+  resourceUri: reference.resourceUri,
+  originToolCallId: 'call-1',
+}
+
+const frameIdentity = {
+  conversationId: origin.conversationId,
+  originToolCallId: origin.originToolCallId,
+}
+
 const dispatchFrom = (source: MessageEventSource | null, data: unknown) => {
   act(() => {
     window.dispatchEvent(new MessageEvent('message', { source, data }))
@@ -51,13 +63,14 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
     const { unmount } = render(
       <McpAppFrame
         reference={reference}
+        {...frameIdentity}
         toolCallId="call-1"
         toolArguments={JSON.stringify({ city: 'Beijing' })}
       />,
     )
     await act(async () => { await Promise.resolve() })
 
-    expect(api.loadMcpAppResource).toHaveBeenCalledWith('srv-weather', 'ui://weather/dashboard')
+    expect(api.loadMcpAppResource).toHaveBeenCalledWith(origin)
     const iframe = screen.getByTitle('Weather Dashboard') as HTMLIFrameElement
     expect(iframe).toHaveAttribute('sandbox', 'allow-scripts')
     expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin')
@@ -85,6 +98,22 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
         }),
       }),
     }), '*')
+    expect(post).not.toHaveBeenCalledWith(expect.objectContaining({
+      result: expect.objectContaining({
+        hostCapabilities: expect.objectContaining({ updateModelContext: expect.anything() }),
+      }),
+    }), '*')
+
+    dispatchFrom(iframe.contentWindow, {
+      jsonrpc: '2.0',
+      id: 'context-update',
+      method: 'ui/update-model-context',
+      params: { structuredContent: { forecast: 'weekly' } },
+    })
+    expect(post).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'context-update', error: expect.objectContaining({ code: -32601 }) }),
+      '*',
+    )
 
     post.mockClear()
     dispatchFrom(iframe.contentWindow, { jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} })
@@ -121,7 +150,7 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
       isError: false,
     })
 
-    render(<McpAppFrame reference={reference} onSendPrompt={onSendPrompt} />)
+    render(<McpAppFrame reference={reference} {...frameIdentity} onSendPrompt={onSendPrompt} />)
     await act(async () => { await Promise.resolve() })
     const iframe = screen.getByTitle('Weather Dashboard') as HTMLIFrameElement
     const post = vi.spyOn(iframe.contentWindow!, 'postMessage')
@@ -134,7 +163,9 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
       params: { name: 'refresh_forecast', arguments: { unit: 'C' } },
     })
     await act(async () => { await Promise.resolve() })
-    expect(api.callMcpAppTool).toHaveBeenCalledWith('srv-weather', 'refresh_forecast', { unit: 'C' })
+    expect(api.callMcpAppTool).toHaveBeenCalledWith({
+      origin, toolName: 'refresh_forecast', arguments: { unit: 'C' },
+    })
     expect(post).toHaveBeenCalledWith({
       jsonrpc: '2.0',
       id: 'call-refresh',
@@ -191,7 +222,7 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
   })
 
   it('switches display mode on ui/request-display-mode and falls back cleanly on load error', async () => {
-    const { rerender } = render(<McpAppFrame reference={reference} fallback={<div>Tool fallback</div>} />)
+    const { rerender } = render(<McpAppFrame reference={reference} {...frameIdentity} fallback={<div>Tool fallback</div>} />)
     await act(async () => { await Promise.resolve() })
     const iframe = screen.getByTitle('Weather Dashboard') as HTMLIFrameElement
     const post = vi.spyOn(iframe.contentWindow!, 'postMessage')
@@ -207,7 +238,7 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
     fireEvent.click(screen.getByRole('button', { name: '关闭' }))
 
     vi.mocked(api.loadMcpAppResource).mockRejectedValueOnce(new Error('offline'))
-    rerender(<McpAppFrame reference={{ ...reference, resourceUri: 'ui://weather/broken' }} fallback={<div>Tool fallback</div>} />)
+    rerender(<McpAppFrame reference={{ ...reference, resourceUri: 'ui://weather/broken' }} {...frameIdentity} fallback={<div>Tool fallback</div>} />)
     await act(async () => { await Promise.resolve(); await Promise.resolve() })
     expect(screen.getByText('Tool fallback')).toBeVisible()
   })

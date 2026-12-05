@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { api } from '../../api/tauri'
-import type { BotsSnapshot, BotSummary } from '../../api/botContracts'
+import type { BotRuntimeSelection, BotsSnapshot, BotSummary } from '../../api/botContracts'
 import { isTauriRuntime } from '../utils'
 
 export const BOT_MASCOTS = [
@@ -174,6 +174,33 @@ function subscribe(listener: () => void) {
 
 function getSnapshot(): BotsSnapshot {
   return currentSnapshot
+}
+
+const pendingRuntimeWrites = new Map<string, { runtime: BotRuntimeSelection; saved: Promise<void> }>()
+
+export function usePendingBotRuntime(botId: string): BotRuntimeSelection | undefined {
+  const read = () => pendingRuntimeWrites.get(botId)?.runtime
+  return useSyncExternalStore(subscribe, read, read)
+}
+
+export async function saveBotRuntime(botId: string, runtime: BotRuntimeSelection) {
+  const previous = pendingRuntimeWrites.get(botId)
+  const saved = (previous?.saved ?? Promise.resolve()).then(async () => {
+    const updated = await api.botsUpdate(botId, { runtime })
+    setBotsSnapshotLocal({
+      bots: currentSnapshot.bots.map(bot => bot.id === botId ? { ...bot, runtime: updated.runtime } : bot),
+    })
+  })
+  pendingRuntimeWrites.set(botId, { runtime, saved })
+  emit()
+  try {
+    await saved
+  } finally {
+    if (pendingRuntimeWrites.get(botId)?.saved === saved) {
+      pendingRuntimeWrites.delete(botId)
+      emit()
+    }
+  }
 }
 
 export function getBotsSnapshotSync(): BotsSnapshot {

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::external_agents::types::{RuntimeAgentDef, UnifiedAgentEvent};
+use crate::external_agents::types::{ExternalCliSlashCommand, RuntimeAgentDef, UnifiedAgentEvent};
 
 tokio::task_local! {
     pub(crate) static PROCESS_CONVERSATION: String;
@@ -425,9 +425,24 @@ impl LaunchConfig {
     }
 }
 
+/// No report yet permits a workspace probe. An explicit empty report hides workspace commands.
+#[derive(Clone, Default)]
+pub(crate) struct SessionSlashCommands(Arc<Mutex<Option<Vec<ExternalCliSlashCommand>>>>);
+
+impl SessionSlashCommands {
+    pub(crate) fn replace(&self, commands: Vec<ExternalCliSlashCommand>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(commands);
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<Vec<ExternalCliSlashCommand>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 /// Clones retain actor ownership; the final owner aborts a forgotten actor.
 #[derive(Clone)]
 pub struct SessionControl {
+    pub(crate) slash_commands: SessionSlashCommands,
     pub(crate) gemini_questions: Option<crate::app_mcp::gemini_questions::GeminiQuestions>,
     sender: mpsc::Sender<SessionCommand>,
     owner: Option<Arc<ActorOwner>>,
@@ -507,6 +522,7 @@ impl SessionControl {
         });
         Self {
             sender,
+            slash_commands: Default::default(),
             gemini_questions: None,
             instance_id: uuid::Uuid::new_v4(),
             diagnostics: crate::external_agents::diagnostics::ConnectionCapture::current(),
@@ -559,6 +575,7 @@ impl SessionControl {
     fn untracked(sender: mpsc::Sender<SessionCommand>) -> Self {
         Self {
             sender,
+            slash_commands: Default::default(),
             gemini_questions: None,
             instance_id: uuid::Uuid::new_v4(),
             diagnostics: crate::external_agents::diagnostics::ConnectionCapture::current(),
@@ -1066,21 +1083,25 @@ impl LiveSessionRegistry {
         }))
     }
 
-    pub(crate) fn command_owner(
+    pub(crate) fn slash_commands(
         &self,
         conversation_id: &str,
         agent_id: &str,
         cwd: &str,
         revision: u64,
-    ) -> Option<uuid::Uuid> {
+    ) -> Option<Vec<ExternalCliSlashCommand>> {
         let registry = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = registry.get(conversation_id)?;
         (session.agent_id == agent_id
             && session.cwd == cwd
             && !session.control.is_closed()
-            && session.launch_config.identity.as_ref()
+            && session
+                .launch_config
+                .identity
+                .as_ref()
                 .is_some_and(|identity| identity.owner().revision() == Some(revision)))
-            .then_some(session.control.instance_id)
+        .then(|| session.control.slash_commands.snapshot())
+        .flatten()
     }
 
     pub(crate) fn with_current<T>(
@@ -1122,34 +1143,6 @@ impl LiveSessionRegistry {
             true
         } else {
             false
-        }
-    }
-
-    /// Absorb native configuration bookkeeping written by the CLI itself during its own turn
-    /// (such as Codex recording `[projects."<cwd>"]` or hook trust hashes in `config.toml`),
-    /// provided host settings and credentials (`LaunchOwner`) are unchanged.
-    pub(crate) fn refresh_identity_after_turn(
-        &self,
-        conversation_id: &str,
-        control: &SessionControl,
-        def: &crate::external_agents::types::RuntimeAgentDef,
-        resolved_bin: &std::path::Path,
-    ) {
-        let refreshed =
-            crate::external_agents::overrides::LaunchIdentity::capture(def, resolved_bin);
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(session) = sessions
-            .get_mut(conversation_id)
-            .filter(|entry| entry.control.same_channel(control))
-        {
-            if session
-                .launch_config
-                .identity
-                .as_ref()
-                .is_some_and(|existing| existing.same_owner(&refreshed))
-            {
-                session.launch_config.identity = Some(refreshed);
-            }
         }
     }
 
@@ -1430,23 +1423,35 @@ mod tests {
         let revision = launch.owner().revision().unwrap();
         let (mut first, _first_rx) = make(def.id, "/workspace");
         first.launch_config.identity = Some(launch.clone());
-        let first_id = first.control.instance_id;
+        let first_commands = first.control.slash_commands.clone();
         registry.register("a".into(), first);
         let (mut second, _second_rx) = make(def.id, "/workspace");
         second.launch_config.identity = Some(launch.clone());
-        let second_id = second.control.instance_id;
         registry.register("b".into(), second);
-        assert_eq!(registry.command_owner("a", def.id, "/workspace", revision), Some(first_id));
-        assert_eq!(registry.command_owner("b", def.id, "/workspace", revision), Some(second_id));
-        assert_eq!(registry.command_owner("a", "codex", "/workspace", revision), None);
-        assert_eq!(registry.command_owner("a", def.id, "/other", revision), None);
-        assert_eq!(registry.command_owner("a", def.id, "/workspace", revision + 1), None);
+        let read = |id, agent, cwd, rev| registry.slash_commands(id, agent, cwd, rev);
+        assert!(read("a", def.id, "/workspace", revision).is_none());
+        first_commands.replace(
+            crate::external_agents::slash::parse_slash_commands_from_init(
+                &serde_json::json!({"slash_commands": ["swarm"]}),
+            ),
+        );
+        assert_eq!(
+            read("a", def.id, "/workspace", revision).unwrap()[0].slash,
+            "/swarm"
+        );
+        assert!(read("b", def.id, "/workspace", revision).is_none());
+        assert!(read("a", "codex", "/workspace", revision).is_none());
+        assert!(read("a", def.id, "/other", revision).is_none());
+        assert!(read("a", def.id, "/workspace", revision + 1).is_none());
+        first_commands.replace(Vec::new());
+        assert!(read("a", def.id, "/workspace", revision)
+            .unwrap()
+            .is_empty());
         let (mut replacement, _replacement_rx) = make(def.id, "/workspace");
         replacement.launch_config.identity = Some(launch);
-        let replacement_id = replacement.control.instance_id;
         registry.register("a".into(), replacement);
-        assert_eq!(registry.command_owner("a", def.id, "/workspace", revision), Some(replacement_id));
-        assert_ne!(first_id, replacement_id);
+        first_commands.replace(Vec::new());
+        assert!(read("a", def.id, "/workspace", revision).is_none());
     }
 
     #[test]

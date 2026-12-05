@@ -776,16 +776,11 @@ export function BotItemsPanel({
   const loadBotAuxData = useCallback(async () => {
     if (!botId) return
     try {
-      const [convRes, autoList] = await Promise.all([
-        chatApi.getSidebarConversations().catch(() => ({ conversations: [] })),
+      const [conversations, autoList] = await Promise.all([
+        chatApi.getBotConversations(botId),
         api.automationList ? api.automationList().catch(() => []) : Promise.resolve([]),
       ])
-      const convs = Array.isArray(convRes?.conversations) ? convRes.conversations : []
-      setBotTopicIds(
-        convs
-          .filter((c) => (c.bot_id ?? c.botId ?? null) === botId)
-          .map((c) => c.id),
-      )
+      setBotTopicIds(conversations.map(c => c.id))
       setAllAutomations(Array.isArray(autoList) ? autoList : [])
     } catch {
       // Ignore silent background refresh errors

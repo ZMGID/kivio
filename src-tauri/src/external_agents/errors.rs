@@ -69,6 +69,7 @@ impl ClassifiedError {
 }
 
 const STDERR_DETAIL_CAP: usize = 2000;
+pub(super) const ACP_SLASH_NEEDS_HISTORY: &str = "ACP slash requires history recovery";
 pub(super) const DSH_CONTENT_REFUSED_PREFIX: &str = "dsh CONTENT_REFUSED: ";
 
 fn agent_error_policy(agent_id: &str) -> (&'static str, AgentErrorPolicy) {
@@ -202,6 +203,15 @@ pub fn classify(
     agent_id: &str,
 ) -> ClassifiedError {
     let (name, policy) = agent_error_policy(agent_id);
+    if raw == ACP_SLASH_NEEDS_HISTORY {
+        return ClassifiedError {
+            kind: ExternalAgentErrorKind::Protocol,
+            user_message: format!(
+                "{name} 无法恢复原生会话。请先发送一条普通消息恢复上下文，再运行命令。"
+            ),
+            detail: String::new(),
+        };
+    }
     let raw = strip_control_chars(raw);
     let stderr_tail = strip_control_chars(stderr_tail);
     let kind = detect_kind(&raw, exit_code, &stderr_tail, policy);
@@ -322,6 +332,15 @@ pub fn is_archived_codex_thread_error(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cold_slash_explains_history_recovery_in_the_visible_message() {
+        let error = classify(ACP_SLASH_NEEDS_HISTORY, None, "", "gemini");
+        assert!(error
+            .user_message
+            .contains("请先发送一条普通消息恢复上下文"));
+        assert_eq!(error.render_bubble(), error.user_message);
+    }
 
     #[test]
     fn launch_changes_explain_unsent_messages_without_a_login_hint() {

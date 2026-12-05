@@ -3629,7 +3629,16 @@ async fn ensure_windows_sandbox_inner(
 // The terminal dispatches these commands itself; turn/start cannot execute them.
 // Keep them out of the picker and don't send their text to the model by accident.
 const CODEX_TERMINAL_COMMANDS: &[&str] = &[
-    "approvals", "diff", "goal", "init", "mcp", "model", "new", "review", "status", "undo",
+    "approvals",
+    "diff",
+    "goal",
+    "init",
+    "mcp",
+    "model",
+    "new",
+    "review",
+    "status",
+    "undo",
 ];
 
 fn codex_command_name(prompt: &str) -> Option<&str> {
@@ -3641,7 +3650,9 @@ fn codex_command_name(prompt: &str) -> Option<&str> {
 }
 
 fn is_codex_terminal_command(name: &str) -> bool {
-    CODEX_TERMINAL_COMMANDS.iter().any(|command| name.eq_ignore_ascii_case(command))
+    CODEX_TERMINAL_COMMANDS
+        .iter()
+        .any(|command| name.eq_ignore_ascii_case(command))
 }
 
 fn codex_terminal_command(prompt: &str) -> Option<&str> {
@@ -3649,9 +3660,8 @@ fn codex_terminal_command(prompt: &str) -> Option<&str> {
 }
 
 pub(crate) fn codex_skill_command(prompt: &str) -> Option<&str> {
-    codex_command_name(prompt).filter(|name| {
-        !name.eq_ignore_ascii_case("compact") && !is_codex_terminal_command(name)
-    })
+    codex_command_name(prompt)
+        .filter(|name| !name.eq_ignore_ascii_case("compact") && !is_codex_terminal_command(name))
 }
 
 fn available_codex_skills(catalog: &Value) -> impl Iterator<Item = (&str, &str, &Value)> {
@@ -4248,7 +4258,9 @@ pub async fn detect_codex_commands(
                 if let Ok(result) = read_until_response(&mut reader, &mut stdin, 2, overall).await {
                     let mut seen: HashSet<String> = out.iter().map(|c| c.name.clone()).collect();
                     for (name, _, skill) in available_codex_skills(&result) {
-                        if !is_codex_terminal_command(name) && seen.insert(name.to_ascii_lowercase()) {
+                        if !is_codex_terminal_command(name)
+                            && seen.insert(name.to_ascii_lowercase())
+                        {
                             out.push(ExternalCliSlashCommand {
                                 is_skill: true,
                                 slash: format!("/{name}"),

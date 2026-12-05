@@ -237,10 +237,6 @@ impl LaunchIdentity {
         self.ensure_current(def, bin).is_ok()
     }
 
-    pub(crate) fn same_owner(&self, other: &Self) -> bool {
-        self.owner.validate(&other.owner).is_ok()
-    }
-
     pub(crate) fn ensure_current(&self, def: &RuntimeAgentDef, bin: &Path) -> Result<(), String> {
         let current = Self::capture(def, bin);
         self.owner.validate(&current.owner)?;

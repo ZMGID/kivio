@@ -422,7 +422,8 @@ pub async fn chat_list_external_cli_slash_commands(
 ) -> Result<serde_json::Value, String> {
     let cwd = super::slash::picker_cwd(&app, conversation_id.as_deref(), project_id.as_deref())?;
     let (supports, commands, message) =
-        list_external_cli_slash_commands(&state, &agent_id, conversation_id.as_deref(), &cwd).await?;
+        list_external_cli_slash_commands(&state, &agent_id, conversation_id.as_deref(), &cwd)
+            .await?;
     Ok(serde_json::json!({
         "success": true,
         "supportsSlashCommands": supports,

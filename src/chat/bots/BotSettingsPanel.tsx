@@ -11,7 +11,7 @@ import { copyToClipboard } from '../../utils/clipboard'
 import { BotAvatarEditor } from './BotAvatar'
 import { BotRuntimeFields } from './BotRuntimeFields'
 import { SmoothCollapse } from './SmoothCollapse'
-import { botErrorMessage, findBotById, refreshBotsSnapshot, useBotsSnapshot } from './botsStore'
+import { botErrorMessage, findBotById, refreshBotsSnapshot, saveBotRuntime, useBotsSnapshot, usePendingBotRuntime } from './botsStore'
 
 export function BotSettingsPanel({
   botId,
@@ -32,6 +32,7 @@ export function BotSettingsPanel({
   const { bots } = useBotsSnapshot()
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
 
+  const pendingRuntime = usePendingBotRuntime(botId)
   const [nameDraft, setNameDraft] = useState(bot?.name ?? '')
   const [deleteHomeFiles, setDeleteHomeFiles] = useState(false)
   const [savingName, setSavingName] = useState(false)
@@ -43,8 +44,8 @@ export function BotSettingsPanel({
   }, [active, botId])
 
   useEffect(() => {
-    if (bot) setNameDraft(bot.name)
-  }, [bot])
+    if (bot?.name) setNameDraft(bot.name)
+  }, [botId, bot?.name])
 
   if (!bot) {
     return (
@@ -201,8 +202,12 @@ export function BotSettingsPanel({
           {zh ? '底层大脑（智能体与模型）' : 'Agent Brain & Model'}
         </p>
         <BotRuntimeFields
-          value={bot.runtime}
-          onChange={(nextRuntime) => void savePatch({ runtime: nextRuntime })}
+          value={pendingRuntime ?? bot.runtime}
+          onChange={nextRuntime => {
+            void saveBotRuntime(botId, nextRuntime)
+              .then(() => onBotUpdated?.(botId))
+              .catch(err => notifyError(botErrorMessage(err)))
+          }}
         />
         <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
           {zh
