@@ -1,0 +1,506 @@
+//! Unified `OnDemand` Bot tools (`bot_items`, `bot_memory_forget`, `bot_send`),
+//! shared across Kivio's built-in runtime (`tool://` & direct calls) and `Kivio-server` MCP.
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tauri::AppHandle;
+
+use crate::mcp::native_registry::NativeToolFuture;
+use crate::mcp::registry::NativeToolContext;
+use crate::mcp::types::{ChatToolDefinition, McpToolCallResult};
+
+use super::items::{self, SaveBotItemArgs};
+use super::peer::{self, PeerSendArgs};
+use super::types::{BotItemLinkKind, BotItemQuestion, BotItemStatus};
+
+pub const BOT_ITEMS_TOOL: &str = "bot_items";
+pub const BOT_MEMORY_FORGET_TOOL: &str = "bot_memory_forget";
+pub const BOT_SEND_TOOL: &str = "bot_send";
+
+pub const CLI_BOT_TOOLS_HINT: &str = "You have Bot tools on Kivio-server (use `tool_search` with query `bot_` then `tool_call`): `bot_items` (manage your Items board: list, get, save, comment, link), `bot_memory_forget` (authorize removing outdated lines from MEMORY.md), and `bot_send` (list or message peer Bots with question/handoff/status).";
+
+pub fn is_bot_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        BOT_ITEMS_TOOL | BOT_MEMORY_FORGET_TOOL | BOT_SEND_TOOL
+    )
+}
+
+/// Appends the 3 `OnDemand` Bot tools ONLY when `conversation_id` belongs to a Bot.
+/// Ordinary non-Bot conversations receive 0 extra tools.
+pub fn append_tools(app: &AppHandle, conversation_id: &str, tools: &mut Vec<ChatToolDefinition>) {
+    if resolve_conversation_bot_id(app, conversation_id).is_none() {
+        return;
+    }
+    tools.push(bot_items_definition());
+    tools.push(bot_memory_forget_definition());
+    tools.push(bot_send_definition());
+}
+
+/// MCP searchable JSON definitions for `Kivio-server` when the credential belongs to a Bot chat.
+pub fn mcp_definitions_for_conversation(app: &AppHandle, conversation_id: &str) -> Vec<Value> {
+    if resolve_conversation_bot_id(app, conversation_id).is_none() {
+        return Vec::new();
+    }
+    [
+        bot_items_definition(),
+        bot_memory_forget_definition(),
+        bot_send_definition(),
+    ]
+    .into_iter()
+    .map(|def| {
+        json!({
+            "name": def.name,
+            "description": def.description,
+            "inputSchema": def.input_schema,
+        })
+    })
+    .collect()
+}
+
+pub fn bot_items_definition() -> ChatToolDefinition {
+    ChatToolDefinition {
+        id: "native__bot_items".into(),
+        name: BOT_ITEMS_TOOL.into(),
+        description: "管理当前数字员工的事项看板（Items）：list 查看开放或全部事项；get 读取单条 #number 详情与事件历史；save 新建或更新事项（planned / working / waiting / needs_you / done / canceled，设为 needs_you 时附带结构化问题与选项请主人拍板）；comment 添加进展备注；link 绑定或解绑子代理任务(delegation)、定时任务(schedule)、链接(url)或本地文件(file)。".into(),
+        source: "native".into(),
+        server_id: None,
+        server_name: Some("Kivio".into()),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "get", "save", "comment", "link"]
+                },
+                "number": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "事项编号（如 1 表示 #1）。get / comment / link / 更新已有事项时必填；新建事项时省略。"
+                },
+                "include_closed": {
+                    "type": "boolean",
+                    "description": "list 时是否包含已完成/已取消的历史事项，默认 false。"
+                },
+                "title": { "type": "string", "maxLength": 200 },
+                "description": { "type": "string", "maxLength": 20000 },
+                "done_means": { "type": "string", "maxLength": 2000, "description": "验收完成标准。" },
+                "status": {
+                    "type": "string",
+                    "enum": ["planned", "working", "waiting", "needs_you", "done", "canceled"]
+                },
+                "expected_version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "可选乐观锁版本号；与当前版本不一致时拒绝覆盖并返回最新状态。"
+                },
+                "wait_summary": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "status=waiting 时说明正在等待什么唤醒条件。"
+                },
+                "close_note": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "status=done 或 canceled 时的结项说明。"
+                },
+                "question": {
+                    "type": "object",
+                    "description": "status=needs_you 时必填：向主人展示的结构化拍板卡片。",
+                    "properties": {
+                        "comment": { "type": "string" },
+                        "asks": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 4,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "question": { "type": "string" },
+                                    "options": { "type": "array", "items": { "type": "string" } },
+                                    "multi": { "type": "boolean" },
+                                    "recommended": { "type": "string" }
+                                },
+                                "required": ["id", "question"]
+                            }
+                        }
+                    },
+                    "required": ["asks"]
+                },
+                "body": { "type": "string", "description": "action=comment 时的进展备注正文。" },
+                "link_kind": {
+                    "type": "string",
+                    "enum": ["delegation", "schedule", "url", "file"],
+                    "description": "action=link 时的关联类型。"
+                },
+                "ref": { "type": "string", "description": "action=link 时的目标 ID、URL 或文件路径。" },
+                "label": { "type": "string" },
+                "remove": { "type": "boolean", "description": "action=link 时设为 true 表示移除该关联。" }
+            },
+            "required": ["action"]
+        }),
+        sensitive: false,
+        annotations: None,
+        output_schema: None,
+    }
+}
+
+pub fn bot_memory_forget_definition() -> ChatToolDefinition {
+    ChatToolDefinition {
+        id: "native__bot_memory_forget".into(),
+        name: BOT_MEMORY_FORGET_TOOL.into(),
+        description: "显式移除家目录 MEMORY.md 中已过时或被新事实替代的旧记录（同时授权本轮移除，避免回合末防误删守卫将其自动放回）。传入要移除的原句片段数组 facts。".into(),
+        source: "native".into(),
+        server_id: None,
+        server_name: Some("Kivio".into()),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "facts": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": { "type": "string", "minLength": 2 },
+                    "description": "需要从 MEMORY.md 移除的事实原句（无需包含前导 `- `）。"
+                }
+            },
+            "required": ["facts"]
+        }),
+        sensitive: false,
+        annotations: None,
+        output_schema: None,
+    }
+}
+
+pub fn bot_send_definition() -> ChatToolDefinition {
+    ChatToolDefinition {
+        id: "native__bot_send".into(),
+        name: BOT_SEND_TOOL.into(),
+        description: "跨数字员工点对点协同工具：action=list 查看本机所有可用数字员工（名称、职责摘要、暂停状态）；action=send 向指定数字员工发送 question（提问并等待自动回执）、handoff（正式移交任务）或 status（仅同步备注到关联事项，不唤醒对方）。".into(),
+        source: "native".into(),
+        server_id: None,
+        server_name: Some("Kivio".into()),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "send"]
+                },
+                "to": {
+                    "type": "string",
+                    "description": "action=send 时的目标 Bot 名称、slug 或 ID。"
+                },
+                "purpose": {
+                    "type": "string",
+                    "enum": ["question", "handoff", "status"],
+                    "description": "question=提问等回复；handoff=移交接手；status=仅记录状态不唤醒对方。"
+                },
+                "subject": { "type": "string", "maxLength": 160 },
+                "body": { "type": "string", "maxLength": 8000 },
+                "item_number": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "可选：purpose=status 时要写入备注的目标事项编号。"
+                },
+                "new_topic": {
+                    "type": "boolean",
+                    "description": "可选：purpose=handoff 时是否在对方名下新建独立子话题会话，默认 false（发往对方主对话）。"
+                }
+            },
+            "required": ["action"]
+        }),
+        sensitive: false,
+        annotations: None,
+        output_schema: None,
+    }
+}
+
+fn resolve_conversation_bot_id(app: &AppHandle, conversation_id: &str) -> Option<String> {
+    let conv = crate::chat::storage::load_conversation(app, conversation_id).ok()?;
+    conv.bot_id.filter(|id| !id.trim().is_empty())
+}
+
+pub fn call_native_bot_items<'a>(
+    app: &'a AppHandle,
+    _ctx: &'a NativeToolContext<'a>,
+    conversation_id: &'a str,
+    arguments: Value,
+) -> NativeToolFuture<'a> {
+    Box::pin(async move {
+        let out = execute_bot_tool(app, conversation_id, BOT_ITEMS_TOOL, &arguments).await?;
+        Ok(text_result(out))
+    })
+}
+
+pub fn call_native_bot_memory_forget<'a>(
+    app: &'a AppHandle,
+    _ctx: &'a NativeToolContext<'a>,
+    conversation_id: &'a str,
+    arguments: Value,
+) -> NativeToolFuture<'a> {
+    Box::pin(async move {
+        let out =
+            execute_bot_tool(app, conversation_id, BOT_MEMORY_FORGET_TOOL, &arguments).await?;
+        Ok(text_result(out))
+    })
+}
+
+pub fn call_native_bot_send<'a>(
+    app: &'a AppHandle,
+    _ctx: &'a NativeToolContext<'a>,
+    conversation_id: &'a str,
+    arguments: Value,
+) -> NativeToolFuture<'a> {
+    Box::pin(async move {
+        let out = execute_bot_tool(app, conversation_id, BOT_SEND_TOOL, &arguments).await?;
+        Ok(text_result(out))
+    })
+}
+
+fn text_result(value: Value) -> McpToolCallResult {
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    let mut res = crate::mcp::native_registry::text_tool_result(text);
+    res.structured_content = Some(value);
+    res
+}
+
+#[derive(Deserialize)]
+struct BotItemsCallArgs {
+    action: String,
+    #[serde(default)]
+    number: Option<i64>,
+    #[serde(default)]
+    include_closed: Option<bool>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    done_means: Option<String>,
+    #[serde(default)]
+    status: Option<BotItemStatus>,
+    #[serde(default)]
+    expected_version: Option<i64>,
+    #[serde(default)]
+    wait_summary: Option<String>,
+    #[serde(default)]
+    close_note: Option<String>,
+    #[serde(default)]
+    question: Option<BotItemQuestion>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    link_kind: Option<BotItemLinkKind>,
+    #[serde(default, rename = "ref")]
+    target_ref: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    remove: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct MemoryForgetArgs {
+    facts: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct BotSendCallArgs {
+    action: String,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    item_number: Option<i64>,
+    #[serde(default)]
+    new_topic: Option<bool>,
+}
+
+/// Shared execution entrypoint for both built-in runtime and `Kivio-server` MCP.
+pub async fn execute_bot_tool(
+    app: &AppHandle,
+    conversation_id: &str,
+    tool_name: &str,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let conv = crate::chat::storage::load_conversation(app, conversation_id)?;
+    let bot_id = conv
+        .bot_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| "当前对话不属于任何 Bot，无法调用 Bot 工具".to_string())?;
+    let bots = super::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
+    let bot = bots.store.get_bot(bot_id)?;
+
+    match tool_name {
+        BOT_ITEMS_TOOL => {
+            let args: BotItemsCallArgs = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("bot_items 参数格式错误: {e}"))?;
+            let actor = json!({ "kind": "bot", "id": bot.id, "name": bot.name });
+            match args.action.as_str() {
+                "list" => {
+                    let list = items::list_items(
+                        &bots.store,
+                        &bot.id,
+                        args.include_closed.unwrap_or(false),
+                    )?;
+                    Ok(json!({ "items": list }))
+                }
+                "get" => {
+                    let num = args
+                        .number
+                        .ok_or_else(|| "bot_items(action=\"get\") 需要传入 number".to_string())?;
+                    let detail = items::get_item_detail(&bots.store, &bot.id, num)?;
+                    Ok(serde_json::to_value(detail).map_err(|e| e.to_string())?)
+                }
+                "save" => {
+                    let item = items::save_item(
+                        &bots.store,
+                        &bot.id,
+                        conversation_id,
+                        SaveBotItemArgs {
+                            number: args.number,
+                            title: args.title,
+                            description: args.description,
+                            done_means: args.done_means,
+                            status: args.status,
+                            question: args.question,
+                            wait_summary: args.wait_summary,
+                            close_note: args.close_note,
+                            expected_version: args.expected_version,
+                            conversation_id: Some(conversation_id.to_string()),
+                            actor,
+                        },
+                    )?;
+                    super::emit_changed(app);
+                    Ok(json!({ "item": item }))
+                }
+                "comment" => {
+                    let num = args.number.ok_or_else(|| {
+                        "bot_items(action=\"comment\") 需要传入 number".to_string()
+                    })?;
+                    let body = args
+                        .body
+                        .as_deref()
+                        .ok_or_else(|| "bot_items(action=\"comment\") 需要传入 body".to_string())?;
+                    let item =
+                        items::add_comment(&bots.store, &bot.id, num, body, &actor, false, None)?;
+                    super::emit_changed(app);
+                    Ok(json!({ "item": item }))
+                }
+                "link" => {
+                    let num = args
+                        .number
+                        .ok_or_else(|| "bot_items(action=\"link\") 需要传入 number".to_string())?;
+                    let kind = args.link_kind.ok_or_else(|| {
+                        "bot_items(action=\"link\") 需要传入 link_kind".to_string()
+                    })?;
+                    let target_ref = args
+                        .target_ref
+                        .as_deref()
+                        .ok_or_else(|| "bot_items(action=\"link\") 需要传入 ref".to_string())?;
+                    let item = items::set_link(
+                        &bots.store,
+                        &bot.id,
+                        num,
+                        kind,
+                        target_ref,
+                        args.label.as_deref(),
+                        args.remove.unwrap_or(false),
+                        &actor,
+                    )?;
+                    super::emit_changed(app);
+                    Ok(json!({ "item": item }))
+                }
+                other => Err(format!("不支持的 bot_items action: {other}")),
+            }
+        }
+        BOT_MEMORY_FORGET_TOOL => {
+            let args: MemoryForgetArgs = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("bot_memory_forget 参数格式错误: {e}"))?;
+            let removed = bots.memory_turns.forget_facts(
+                &bots.store,
+                &bot.id,
+                Some(conversation_id),
+                &args.facts,
+            )?;
+            super::emit_changed(app);
+            Ok(json!({
+                "removedCount": removed,
+                "authorizedFacts": args.facts.len(),
+            }))
+        }
+        BOT_SEND_TOOL => {
+            let args: BotSendCallArgs = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("bot_send 参数格式错误: {e}"))?;
+            match args.action.as_str() {
+                "list" => {
+                    let peers: Vec<Value> = bots
+                        .store
+                        .list_bots()
+                        .into_iter()
+                        .filter(|p| p.id != bot.id)
+                        .map(|p| {
+                            let summary = bots.store.read_soul_summary_cached(&p);
+                            json!({
+                                "id": p.id,
+                                "slug": p.slug,
+                                "name": p.name,
+                                "paused": p.paused,
+                                "soulSummary": summary,
+                            })
+                        })
+                        .collect();
+                    Ok(json!({ "bots": peers }))
+                }
+                "send" => {
+                    let to_target = args
+                        .to
+                        .ok_or_else(|| "bot_send(action=\"send\") 需要传入 to".to_string())?;
+                    let purpose = args
+                        .purpose
+                        .ok_or_else(|| "bot_send(action=\"send\") 需要传入 purpose".to_string())?;
+                    let subject = args
+                        .subject
+                        .ok_or_else(|| "bot_send(action=\"send\") 需要传入 subject".to_string())?;
+                    let body = args
+                        .body
+                        .ok_or_else(|| "bot_send(action=\"send\") 需要传入 body".to_string())?;
+                    let triggering_msg_id = conv
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == "user")
+                        .map(|m| m.id.clone());
+                    let receipt = peer::dispatch_peer_send(
+                        app,
+                        &bots.store,
+                        PeerSendArgs {
+                            from_bot_id: bot.id,
+                            from_conversation_id: conversation_id.to_string(),
+                            triggering_message_id: triggering_msg_id,
+                            to_target,
+                            purpose,
+                            subject,
+                            body,
+                            item_number: args.item_number,
+                            new_topic: args.new_topic.unwrap_or(false),
+                        },
+                    )
+                    .await?;
+                    super::emit_changed(app);
+                    Ok(serde_json::to_value(receipt).map_err(|e| e.to_string())?)
+                }
+                other => Err(format!("不支持的 bot_send action: {other}")),
+            }
+        }
+        other => Err(format!("未知的 Bot 工具: {other}")),
+    }
+}

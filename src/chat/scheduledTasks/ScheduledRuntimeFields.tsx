@@ -35,12 +35,17 @@ function CliFields({ runtime, agents, projectId, onChange }: {
   const hasPermissions = permissions.options.length > 0
   const hasPresets = presets.options.length > 0
 
+  const explicitModel = concreteCliModelId(runtime.externalModel)
+  const selectedModelValue = explicitModel ? (catalog.activeModelId ?? explicitModel) : ''
+  const selectedReasoningValue = runtime.externalReasoning
+    ?? (explicitModel && catalog.activeModelId !== explicitModel ? (catalog.reasoningDisplayId ?? '') : '')
+
   return <>
     <div className={hasReasoning ? 'kv-task-grid-2' : 'kv-task-field'}>
       <div className="kv-task-field">
         <span className="kv-task-field-label">{t.chatSchedulesModel}</span>
         <Select
-          value={concreteCliModelId(runtime.externalModel) ?? ''}
+          value={selectedModelValue}
           ariaLabel={t.chatSchedulesModel}
           onChange={id => {
             const model = catalog.models.find(item => item.id === id)
@@ -61,7 +66,7 @@ function CliFields({ runtime, agents, projectId, onChange }: {
         <div className="kv-task-field">
           <span className="kv-task-field-label">{t.chatSchedulesThinkingLevel}</span>
           <Select
-            value={runtime.externalReasoning ?? ''}
+            value={selectedReasoningValue}
             ariaLabel={t.chatSchedulesThinkingLevel}
             onChange={value => catalog.selectReasoning(value || null)}
             options={[cliDefault, ...catalog.reasoningOptions.filter(option => option.id !== 'default')

@@ -14,6 +14,7 @@ async fn offline_replay_grok_subagent_finishes_in_the_launching_turns_card() {
         reader,
         stderr_tail: crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take()),
         child,
+        agent_id: "grok".into(),
         session_id: "00000000-0000-4000-8000-000000000001".into(),
         prompt_tail: AcpPromptTail::None,
         grok_subagents: Some(GrokSubagents::default()),
@@ -25,11 +26,16 @@ async fn offline_replay_grok_subagent_finishes_in_the_launching_turns_card() {
         model_config_id: None,
         reasoning_config_id: None,
         reasoning_supports_default: false,
+        reasoning_via_config_only: false,
         current_model: None,
+        default_model: None,
         current_reasoning: None,
         default_reasoning: None,
+        mode_state: Value::Null,
+        current_mode: None,
         model_catalog: AcpModelCatalog::default(),
         terminals: None,
+        pending_fallback_instructions: None,
     };
     let (late, mut late_output) = mpsc::unbounded_channel();
     session.set_late_subagent_sink(std::sync::Arc::new(move |event| {
@@ -45,6 +51,7 @@ async fn offline_replay_grok_subagent_finishes_in_the_launching_turns_card() {
             prompt: prompt.into(),
             model: None,
             reasoning: None,
+            sandbox: None,
             images: vec![],
             extra_writable_roots: vec![],
             events,

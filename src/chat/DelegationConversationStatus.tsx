@@ -1,12 +1,38 @@
+import { useContext } from 'react'
 import { Users } from 'lucide-react'
 import { AgentIcon } from '../components/AgentIcon'
-import type { Lang } from '../components/i18n'
-import { isDelegationPending, useDelegationProjection } from './delegation'
+import { useLang, type Lang } from '../components/i18n'
+import { asSubagentMember, delegationStatusLabel, DelegationProjectionContext, isDelegationPending, OpenDelegatedConversation, useDelegationProjection } from './delegation'
+import { SharedSubagentGroup } from './SharedSubagentGroup'
 import { TimelineDivider } from './TimelineDivider'
 
 type DelegationStatusProps = {
   conversationId: string | null
   lang: Lang
+}
+
+export function DelegationCompletion({ taskId, timestamp }: { taskId: string; timestamp: number }) {
+  const zh = useLang() === 'zh'
+  const child = useContext(DelegationProjectionContext).children.find(child => child.taskId === taskId)
+  const open = useContext(OpenDelegatedConversation)
+  const fallback = zh ? '委派任务已结束' : 'Delegated task ended'
+  if (!child) return <div className="kv-subagent-line text-[var(--text-muted)]">
+    <Users size={14} aria-hidden="true" />{fallback}
+  </div>
+  const original = child.originalTurn
+    ? { ...child, ...child.originalTurn, activity: null, waitingForInput: false }
+    : child
+  const member = asSubagentMember(original, open, zh)
+  const pending = isDelegationPending(original.status)
+  const label = pending ? fallback : delegationStatusLabel(original.status, zh, false, false)
+  const summary = `${child.title} · ${label}`
+  return <SharedSubagentGroup members={[{
+    ...member,
+    state: pending ? 'unknown' : member.state,
+    statusLabel: label,
+    reportedAt: timestamp * 1000,
+    openLabel: zh ? `打开子对话 · ${summary}` : `Open child conversation · ${summary}`,
+  }]} />
 }
 
 export function DelegationOrigin({ conversationId, lang, onOpenConversation }: DelegationStatusProps & {
@@ -28,19 +54,4 @@ export function DelegationOrigin({ conversationId, lang, onOpenConversation }: D
       </span>
     </TimelineDivider>
   </div>
-}
-
-export function DelegationComposerStatus({ conversationId, lang }: DelegationStatusProps) {
-  const { children } = useDelegationProjection(conversationId)
-  const active = children.filter(child => isDelegationPending(child.status))
-  if (!active.length) return null
-  const awaitingInput = active.filter(child => child.waitingForInput).length
-  const zh = lang === 'zh'
-  const label = zh ? `${active.length} 个委派任务进行中`
-    : `${active.length} delegated ${active.length === 1 ? 'task' : 'tasks'} in progress`
-  const waiting = awaitingInput ? zh ? `${awaitingInput} 个等待确认` : `${awaitingInput} awaiting input` : ''
-  return <span className="chat-composer-status-item" role="status">
-    <Users size={14} aria-hidden="true" />
-    <span>{label}{waiting && ` · ${waiting}`}</span>
-  </span>
 }

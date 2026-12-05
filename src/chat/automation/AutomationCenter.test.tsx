@@ -8,6 +8,7 @@ import { createBlankAutomation } from './graph'
 const mocks = vi.hoisted(() => ({
   save: vi.fn(),
   get: vi.fn(),
+  run: vi.fn(),
   reload: vi.fn(),
   changed: null as null | ((event: { kind: string; id: string; updatedAt?: string | null }) => void),
 }))
@@ -20,7 +21,7 @@ vi.mock('../../api/tauri', () => ({
     },
   },
 }))
-vi.mock('./api', () => ({ automationApi: { save: mocks.save, get: mocks.get } }))
+vi.mock('./api', () => ({ automationApi: { save: mocks.save, get: mocks.get, run: mocks.run } }))
 vi.mock('./AutomationEditor', () => ({ AutomationEditor: ({ automation, onChange, onBack, saveStatus }: {
   automation: Automation
   onChange: (value: Automation) => void
@@ -215,4 +216,48 @@ it('does not overwrite an edit typed while the return refresh is pending', async
   })
   expect(screen.getByDisplayValue('Local workflow')).toBeInTheDocument()
   expect(screen.queryByDisplayValue('Remote workflow')).not.toBeInTheDocument()
+})
+
+it('filters automation list, displays last run status, and triggers Run Now directly', async () => {
+  window.location.hash = '#chat/automations'
+  mocks.run.mockResolvedValue({ runId: 'run-1', automationId: 'a1' })
+  render(
+    <AutomationCenter
+      items={[
+        {
+          id: 'a1',
+          name: 'Daily Digest',
+          enabled: true,
+          triggerType: 'trigger.schedule',
+          updatedAt: '2026-10-04T01:00:00Z',
+          lastRunStatus: 'succeeded',
+          lastRunAt: '2026-10-04T00:30:00Z',
+        },
+        {
+          id: 'a2',
+          name: 'Nightly Backup',
+          enabled: false,
+          triggerType: 'trigger.manual',
+          updatedAt: '2026-10-03T01:00:00Z',
+          lastRunStatus: 'failed',
+        },
+      ]}
+      loading={false}
+      listError=""
+      onReload={mocks.reload}
+      onCreateByChat={() => {}}
+      renderList={(body) => <div data-testid="list">{body}</div>}
+    />,
+  )
+  expect(screen.getByText('Daily Digest')).toBeVisible()
+  expect(screen.getByText('上次成功')).toBeVisible()
+  expect(screen.getByText('上次失败')).toBeVisible()
+
+  fireEvent.change(screen.getByRole('textbox', { name: '搜索自动化名称…' }), { target: { value: 'Digest' } })
+  expect(screen.getByText('Daily Digest')).toBeVisible()
+  expect(screen.queryByText('Nightly Backup')).not.toBeInTheDocument()
+
+  fireEvent.click(screen.getByRole('button', { name: '立即运行' }))
+  await waitFor(() => expect(mocks.run).toHaveBeenCalledWith('a1'))
+  await waitFor(() => expect(mocks.reload).toHaveBeenCalled())
 })

@@ -32,6 +32,7 @@ pub enum PromptInputFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelProbeStrategy {
     Acp,
+    AntigravityAcp,
     OpenCodeThenAcp,
     ClaudeInit,
     CodexAppServer,
@@ -357,7 +358,7 @@ pub enum SlashStrategy {
     /// Discover via `session/commands` (`ctx.commands.list`) after the kivio
     /// profile mounts. Builtins are only the pre-connect fallback.
     Dsh,
-    /// Kivio-maintained builtins, with standalone reports and native skill passthrough.
+    /// Workspace ACP commands and skills, supplemented by local reports and terminal actions.
     Antigravity,
     /// No discoverable slash commands for this CLI in headless mode.
     None,
@@ -784,6 +785,11 @@ pub enum UnifiedAgentEvent {
         status: String,
         preview: String,
         steps: Vec<String>,
+    },
+    /// 外部 CLI 在运行期间或轮间实时推送的会话标题（如 ACP `session_info_update.title`、
+    /// Codex `thread/name/updated`）。
+    SessionTitle {
+        title: String,
     },
 }
 

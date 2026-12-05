@@ -767,17 +767,44 @@ pub(super) async fn select_runtime_config(
     if !runtime.is_external() {
         let state = app.state::<AppState>();
         let settings = state.settings_read();
-        let p = settings
-            .providers
-            .iter()
-            .find(|p| p.enabled && p.id == provider.unwrap_or(&thread.provider_id))
-            .ok_or("Unknown or disabled provider")?;
+        let (default_provider_id, default_model) =
+            if !thread.agent_runtime.is_external() && !thread.provider_id.trim().is_empty() {
+                (thread.provider_id.clone(), thread.model.clone())
+            } else {
+                settings.effective_chat_model()
+            };
+        let p = match provider {
+            Some(provider_id) => settings
+                .providers
+                .iter()
+                .find(|p| p.enabled && p.id == provider_id),
+            None => settings
+                .providers
+                .iter()
+                .find(|p| {
+                    p.enabled
+                        && p.id == default_provider_id
+                        && model
+                            .is_none_or(|requested| p.enabled_models.iter().any(|m| m == requested))
+                })
+                .or_else(|| match model {
+                    Some(requested) => settings
+                        .providers
+                        .iter()
+                        .find(|p| p.enabled && p.enabled_models.iter().any(|m| m == requested)),
+                    None => settings
+                        .providers
+                        .iter()
+                        .find(|p| p.enabled && !p.enabled_models.is_empty()),
+                }),
+        }
+        .ok_or("Unknown or disabled provider")?;
         let m = match model {
             Some(model) => p.enabled_models.iter().find(|m| m.as_str() == model),
             None => p
                 .enabled_models
                 .iter()
-                .find(|m| **m == thread.model)
+                .find(|m| **m == default_model)
                 .or_else(|| p.enabled_models.first()),
         }
         .ok_or("Model is unavailable for the selected provider")?;

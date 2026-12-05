@@ -396,7 +396,7 @@ function withMockContext(conversation: Conversation): Conversation {
 }
 
 function mockHistoryDirectory(conversation: Conversation) {
-  const directory: NonNullable<Conversation['history_directory']> = conversation.messages.flatMap((message, index) => message.role === 'user'
+  const directory: NonNullable<Conversation['history_directory']> = conversation.messages.flatMap((message, index) => message.role === 'user' && !message.delegation_task_id
     ? [{ kind: 'turn' as const, id: `turn-${message.id}`, message_id: message.id, message_index: index, title: message.content.slice(0, 120) }]
     : [])
   const indexById = new Map(conversation.messages.map((message, index) => [message.id, index]))

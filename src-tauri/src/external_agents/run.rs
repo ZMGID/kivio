@@ -312,33 +312,18 @@ async fn run_external_cli_reply_owned(
         );
     }
 
-    // Use the picker's discovery directory: projectless conversations discover
-    // global skills there but execute in their own per-conversation directory.
-    let slash_cwd =
-        crate::external_agents::workspace::resolve_detection_cwd(app, Some(&conversation.id))?;
-    let slash_catalog = state
-        .external_discovery()
-        .get_cached_external_slash_commands(
-            &slash::cache_key(&agent_id, slash_cwd.to_string_lossy().as_ref()),
-            slash::SLASH_COMMANDS_CACHE_TTL,
-            slash::SLASH_COMMANDS_EMPTY_CACHE_TTL,
-        );
-    let slash_catalog = match slash_catalog {
-        Some(commands) if !commands.is_empty() => commands,
-        _ if !crate::chat::slash_commands::command_ranges(latest_user_message).is_empty() => {
-            let (supported, commands, reason) = slash::list_external_cli_slash_commands(
-                app,
-                state,
-                &agent_id,
-                Some(&conversation.id),
-            )
-            .await?;
-            if supported && commands.is_empty() {
-                return Err(reason.unwrap_or_else(|| "斜杠命令列表尚未加载，请刷新后重试。".into()));
-            }
-            commands
+    let slash_catalog = if crate::chat::slash_commands::command_ranges(latest_user_message)
+        .is_empty()
+    {
+        Vec::new()
+    } else {
+        let (supported, commands, reason) =
+            slash::list_external_cli_slash_commands(app, state, &agent_id, Some(&conversation.id))
+                .await?;
+        if supported && commands.is_empty() {
+            return Err(reason.unwrap_or_else(|| "斜杠命令列表尚未加载，请刷新后重试。".into()));
         }
-        _ => Vec::new(),
+        commands
     };
     let inline_prompt = slash::inline_command_prompt(latest_user_message, &slash_catalog)?;
     let latest_user_message = inline_prompt.as_deref().unwrap_or(latest_user_message);
@@ -373,14 +358,31 @@ async fn run_external_cli_reply_owned(
             .transpose()?
     };
 
-    let memory_body = if is_slash || !settings.chat_memory.enabled {
+    let raw_l1_body = if is_slash || !settings.chat_memory.enabled {
         String::new()
     } else {
         l1_prompt_block(app).unwrap_or(None).unwrap_or_default()
     };
+    let prepared_bot_prompts = if is_slash {
+        None
+    } else {
+        crate::bots::prepare_bot_turn_prompts(
+            app,
+            conversation,
+            Some(latest_user_message),
+            (!raw_l1_body.is_empty()).then_some(raw_l1_body.as_str()),
+        )
+    };
+    let memory_body = if prepared_bot_prompts.is_some() {
+        String::new()
+    } else {
+        raw_l1_body
+    };
 
     let set_system_prompt = if is_slash {
         None
+    } else if let Some(bot_p) = prepared_bot_prompts.as_ref() {
+        Some(bot_p.standing_instructions.clone())
     } else {
         live_set_system_prompt(app, conversation)
     };
@@ -397,14 +399,33 @@ async fn run_external_cli_reply_owned(
             .as_ref(),
         &conversation.additional_directories,
     );
-    let schedule_mcp = settings.chat_tools.native_tools.scheduled_tasks
-        && !crate::external_agents::wsl::is_wsl_target(&resolved_bin)
+    let kivio_mcp = matches!(
+        def.stream_format,
+        StreamFormat::ClaudeStreamJson
+            | StreamFormat::CodexAppServer
+            | StreamFormat::AcpJsonRpc
+            | StreamFormat::AntigravityAcp
+            | StreamFormat::PiRpc
+            | StreamFormat::DshJsonRpc
+    ) && !crate::external_agents::wsl::is_wsl_target(&resolved_bin)
         && app
             .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
             .is_some();
-    if !is_slash && schedule_mcp {
+    let schedule_mcp = kivio_mcp && settings.chat_tools.native_tools.scheduled_tasks;
+    if !is_slash && kivio_mcp {
         daemon_instructions.push_str("\n\n");
-        daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
+        daemon_instructions.push_str(&crate::chat::orchestration::cli_runtime_instructions(
+            app,
+            conversation,
+        ));
+        if schedule_mcp {
+            daemon_instructions.push_str("\n\n");
+            daemon_instructions.push_str(crate::scheduled_tasks::tools::CLI_INSTRUCTIONS);
+        }
+        if conversation.bot_id.is_some() {
+            daemon_instructions.push_str("\n\n");
+            daemon_instructions.push_str(crate::bots::tools::CLI_BOT_TOOLS_HINT);
+        }
     }
 
     // A1：部分 CLI（目前只有 claude）的系统指令走**启动 flag** 而不是 prompt 正文。
@@ -509,13 +530,29 @@ async fn run_external_cli_reply_owned(
         }
     }
 
+    let native_protocol_instructions = !is_slash
+        && (def.stream_format == StreamFormat::CodexAppServer
+            || agent_id == "grok"
+            || (agent_id == "antigravity" && !resume_ctx.is_resuming));
+    let omit_daemon_from_prompt = system_prompt_file.is_some() || native_protocol_instructions;
+    let effective_user_message_cow: std::borrow::Cow<'_, str> = match prepared_bot_prompts
+        .as_ref()
+        .and_then(|p| p.dynamic_turn_context.as_deref())
+    {
+        Some(dyn_ctx) if !is_slash => std::borrow::Cow::Owned(format!(
+            "<kivio_bot_live_work>\n{dyn_ctx}\n</kivio_bot_live_work>\n\n{}",
+            latest_user_message.trim()
+        )),
+        _ => std::borrow::Cow::Borrowed(latest_user_message),
+    };
     let composed = if is_slash {
         compose_external_prompt_passthrough(latest_user_message)
     } else {
         compose_external_prompt(
-            // 走启动 flag 的 CLI 不再把 instructions 拼进正文（否则同一份内容发两遍）。
-            // 其余 8 个 CLI 仍是正文注入 + `skip_instructions` 去重（spec 第 1 条）。
-            if system_prompt_file.is_some() {
+            // 走启动 flag（claude / pi）或协议原生通道（codex developerInstructions、
+            // grok _meta.rules、antigravity 首连 _meta.antigravity.systemPrompt.append）的轮次
+            // 不再把会话级指令拼进用户消息正文；其余 CLI 走 `<kivio_instructions>` 正文包裹。
+            if omit_daemon_from_prompt {
                 ""
             } else {
                 &daemon_instructions
@@ -524,7 +561,7 @@ async fn run_external_cli_reply_owned(
             skill_dir.as_deref(),
             skill_folder.as_deref(),
             resume_ctx.skip_instructions,
-            latest_user_message,
+            effective_user_message_cow.as_ref(),
         )
     };
     let mut return_prompt = match (&returning, &history_transition) {
@@ -564,14 +601,18 @@ async fn run_external_cli_reply_owned(
     }
     // Pi's native `fork` excludes the selected user message. When regenerating (or sending after
     // a rewind to) the very first turn, that leaves a blank native session, so the resubmitted
-    // prompt must carry the session instructions again. Non-root forks already retain the
-    // original first-turn instruction wrapper and use the ordinary resume prompt.
+    // prompt must carry the session instructions again unless `--append-system-prompt` already
+    // supplies them at launch.
     let mut pi_regenerate_root_prompt = pi_realign.then(|| {
         if is_slash {
             compose_external_prompt_passthrough(latest_user_message)
         } else {
             compose_external_prompt(
-                &daemon_instructions,
+                if system_prompt_file.is_some() {
+                    ""
+                } else {
+                    &daemon_instructions
+                },
                 skill_body.as_deref(),
                 skill_dir.as_deref(),
                 skill_folder.as_deref(),
@@ -587,7 +628,11 @@ async fn run_external_cli_reply_owned(
     // Catalog input types are authoritative; older catalogs retain native protocol support.
     let accepts_images = if def.image_input == CapabilitySupport::Native && !image_paths.is_empty()
     {
-        let key = crate::external_agents::slash::cache_key(&agent_id, &cwd.to_string_lossy());
+        let detection_cwd =
+            crate::external_agents::workspace::resolve_detection_cwd(app, Some(&conversation.id))
+                .unwrap_or_else(|_| cwd.clone());
+        let key =
+            crate::external_agents::slash::cache_key(&agent_id, &detection_cwd.to_string_lossy());
         let cached = state.external_discovery().get_cached_external_agent_models(
             &key,
             crate::external_agents::detection::EXTERNAL_AGENT_MODELS_CACHE_TTL,
@@ -596,7 +641,7 @@ async fn run_external_cli_reply_owned(
         let models = match cached {
             Some(cached) => cached.models,
             None => {
-                crate::external_agents::detection::detect_agent_models(def, &cwd)
+                crate::external_agents::detection::detect_agent_models(def, &detection_cwd)
                     .await
                     .models
             }
@@ -615,7 +660,8 @@ async fn run_external_cli_reply_owned(
         def.image_input == CapabilitySupport::Native
     };
     let mut attachment_note = String::new();
-    let include_attachments = accepts_prompt_attachments(def.stream_format, latest_user_message);
+    let include_attachments =
+        accepts_prompt_attachments(def.stream_format, latest_user_message, &slash_catalog);
     let (image_blocks, degraded_image_paths): (
         Vec<crate::external_agents::attachments::ImageBlock>,
         Vec<std::path::PathBuf>,
@@ -640,15 +686,15 @@ async fn run_external_cli_reply_owned(
         );
         attachment_note.push_str(&image_note);
         attachment_note.push_str(&file_note);
-        composed.full_prompt.push_str(&image_note);
-        composed.full_prompt.push_str(&file_note);
+        composed.append_user_suffix(&image_note);
+        composed.append_user_suffix(&file_note);
         for prompt in pi_regenerate_root_prompt
             .iter_mut()
             .chain(rewind_first_prompt.iter_mut())
             .chain(return_prompt.iter_mut())
         {
-            prompt.full_prompt.push_str(&image_note);
-            prompt.full_prompt.push_str(&file_note);
+            prompt.append_user_suffix(&image_note);
+            prompt.append_user_suffix(&file_note);
         }
     }
 
@@ -658,19 +704,40 @@ async fn run_external_cli_reply_owned(
         extra_allowed_dirs_for_agent(def, &settings.chat_tools.skill_scan_paths)
     };
     // 降级图片 / 文件需要 CLI 自己从磁盘读 → 把本会话附件目录加进 allowed-dir。
-    if include_attachments && (!degraded_image_paths.is_empty() || !file_paths.is_empty()) {
+    // 一旦该会话历史中出现过需要从磁盘读取的附件，后续纯文本追问也保留同一附件目录授权，
+    // 既避免 `--add-dir` 指纹来回跳变触发重启，也保证沙箱会话在追问时仍能回读前序文件。
+    let needs_attachments_dir_this_turn =
+        include_attachments && (!degraded_image_paths.is_empty() || !file_paths.is_empty());
+    let has_prior_disk_attachments =
+        conversation_has_disk_attachments(conversation, accepts_images, def.image_mime_whitelist);
+    if needs_attachments_dir_this_turn {
         if let Ok(dir) = crate::chat::storage::conversation_attachments_dir(app, &conversation.id) {
-            extra_dirs.push(dir.to_string_lossy().to_string());
+            push_unique_dir(&mut extra_dirs, dir.to_string_lossy().to_string());
         }
         for path in file_paths {
             if path.is_dir() {
-                extra_dirs.push(path.to_string_lossy().into_owned());
+                push_unique_dir(&mut extra_dirs, path.to_string_lossy().into_owned());
+            }
+        }
+    } else if has_prior_disk_attachments {
+        if let Some(dir) =
+            crate::chat::storage::conversation_attachments_path(app, &conversation.id)
+                .ok()
+                .filter(|dir| dir.is_dir())
+        {
+            push_unique_dir(&mut extra_dirs, dir.to_string_lossy().to_string());
+        }
+    }
+    for message in &conversation.messages {
+        for attachment in &message.attachments {
+            if attachment.attachment_type == "folder" && Path::new(&attachment.path).is_dir() {
+                push_unique_dir(&mut extra_dirs, attachment.path.clone());
             }
         }
     }
     for directory in &conversation.additional_directories {
         if !directory.path.trim().is_empty() {
-            extra_dirs.push(directory.path.clone());
+            push_unique_dir(&mut extra_dirs, directory.path.clone());
         }
     }
     // Codex `workspace-write` 锁在 cwd：附件目录和 localImage 临时文件必须作为
@@ -771,21 +838,29 @@ async fn run_external_cli_reply_owned(
             ),
         );
     }
-    // A1：系统指令以 flag 追加（不改 `build_args` 的形状，也不动 `RuntimeContext` ——
-    // 那两处是所有 CLI 共用的，为一个 claude 专属 flag 加字段要牵动全部 def 与其单测）。
+    // A1：系统指令以启动 flag 追加（claude `--append-system-prompt-file` / pi `--append-system-prompt`）。
     let args = match system_prompt_file.as_deref() {
         Some(path) => {
             let mut args = args;
             let cli_path = crate::external_agents::wsl::path_for_cli(&resolved_bin, path);
-            args.extend(append_system_prompt_file_args(&cli_path));
-            // 续接的会话录下的系统提示与当前指令不同：关掉快照，否则新文件不生效。按「创建时
-            // 录的那份」判断而不是「上一轮」：快照只录首个请求，改过一次之后的每次重连都得关。
-            if resume_ctx.is_resuming && resume_ctx.recorded_prompt_stale {
+            if agent_id == "pi" {
                 args.extend(
-                    crate::external_agents::providers::claude::system_prompt_snapshot_off_args(
-                        crate::external_agents::spawn::cached_cli_version(&resolved_bin).as_deref(),
+                    crate::external_agents::providers::pi::append_pi_system_prompt_file_args(
+                        &cli_path,
                     ),
                 );
+            } else {
+                args.extend(append_system_prompt_file_args(&cli_path));
+                // 续接的会话录下的系统提示与当前指令不同：关掉快照，否则新文件不生效。按「创建时
+                // 录的那份」判断而不是「上一轮」：快照只录首个请求，改过一次之后的每次重连都得关。
+                if resume_ctx.is_resuming && resume_ctx.recorded_prompt_stale {
+                    args.extend(
+                        crate::external_agents::providers::claude::system_prompt_snapshot_off_args(
+                            crate::external_agents::spawn::cached_cli_version(&resolved_bin)
+                                .as_deref(),
+                        ),
+                    );
+                }
             }
             args
         }
@@ -858,7 +933,13 @@ async fn run_external_cli_reply_owned(
     }
     launch_identity.owner().ensure_current(def, &resolved_bin)?;
     let turn_diff_baseline = (!is_slash)
-        .then(|| crate::chat::turn_diff::spawn_baseline(Some(cwd.clone())))
+        .then(|| {
+            crate::chat::turn_diff::spawn_baseline(
+                &conversation.id,
+                Some(cwd.clone()),
+                conversation.worktree.is_some(),
+            )
+        })
         .flatten();
     let mut spawned_opt = if persistent {
         None
@@ -901,13 +982,13 @@ async fn run_external_cli_reply_owned(
     let mut todo_state = conversation.agent_todo_state.clone();
     let conversation_id = conversation.id.clone();
     let started_at = Instant::now();
-    // 缓存 key 用探测 cwd（resolve_detection_cwd，非项目会话 = __global__），与斜杠探测的
-    // 读取 key 一致——运行时从 CLI init 学到的真实命令列表才能覆盖探测缓存（含空负缓存）。
-    // 执行 cwd（上面的 `cwd`）保持每会话独立，仅缓存 key 用全局 scope。
-    let slash_cache_key =
+    let slash_cache_key = if def.slash_strategy == super::types::SlashStrategy::Antigravity {
+        slash::antigravity_session_key(&conversation_id, &cwd.to_string_lossy())
+    } else {
         crate::external_agents::workspace::resolve_detection_cwd(app, Some(&conversation.id))
-            .map(|detection_cwd| slash::cache_key(&agent_id, &detection_cwd.to_string_lossy()))
-            .unwrap_or_else(|_| slash::cache_key(&agent_id, &cwd.to_string_lossy()));
+            .map(|dir| slash::cache_key(&agent_id, &dir.to_string_lossy()))
+            .unwrap_or_else(|_| slash::cache_key(&agent_id, &cwd.to_string_lossy()))
+    };
     let mut context_state = conversation.context_state.clone();
     let context_model = conversation
         .agent_runtime
@@ -934,12 +1015,10 @@ async fn run_external_cli_reply_owned(
             );
         }
         if let Some(commands) = slash::slash_commands_from_event(&event) {
-            if def.slash_strategy == super::types::SlashStrategy::Antigravity {
-                return;
-            }
             state
                 .external_discovery()
                 .set_cached_external_slash_commands(slash_cache_key.clone(), commands);
+            return;
         }
         apply_unified_event(
             app,
@@ -1001,25 +1080,32 @@ async fn run_external_cli_reply_owned(
         async {
             if is_slash && def.id == "antigravity" {
                 if let Some(delta) = super::antigravity_slash::local_reply(
-                    &resolved_bin, &cwd, &runtime_ctx, &build_options, latest_user_message,
+                    &resolved_bin, &cwd, &runtime_ctx, &build_options, latest_user_message, &slash_catalog,
                 ).await {
                     emit_event(UnifiedAgentEvent::TextDelta { delta }, None);
                     return Ok(());
                 }
             }
             if persistent {
-                // 本轮的启动配置指纹：变了就换进程（spec 第 8 条）。指令哈希只在**真的注入了**
-                // `--append-system-prompt-file` 时才有值——斜杠命令那一轮不注入，不参与判定。
+                // 本轮的启动配置指纹：变了就换进程（spec 第 8 条）。指令哈希在通过启动文件
+                // （claude / pi）或线程握手 `developerInstructions`（codex）注入时参与判定；
+                // 斜杠命令那一轮不注入，传 `None` 保持复用。
+                let launch_instructions_hash = (!is_slash
+                    && (system_prompt_file.is_some()
+                        || def.stream_format == StreamFormat::CodexAppServer))
+                    .then(|| stable_prompt_hash(daemon_instructions.trim()));
+                let session_instructions = (!is_slash
+                    && (def.stream_format == StreamFormat::CodexAppServer
+                        || matches!(agent_id.as_str(), "grok" | "antigravity")))
+                    .then_some(daemon_instructions.trim());
                 let mut launch_config = launch_config_for_turn(
+                    def.id,
                     def.stream_format,
                     conversation.agent_runtime.external_model.as_deref(),
                     wire_reasoning,
                     conversation.agent_runtime.external_sandbox.as_deref(),
                     conversation.agent_runtime.external_agent_preset.as_deref(),
-                    system_prompt_file
-                        .as_ref()
-                        .map(|_| stable_prompt_hash(daemon_instructions.trim()))
-                        .as_deref(),
+                    launch_instructions_hash.as_deref(),
                     &additional_dirs_key,
                 );
                 launch_config.identity = Some(launch_identity.clone());
@@ -1033,25 +1119,36 @@ async fn run_external_cli_reply_owned(
                         conversation.agent_runtime.external_service_tier.as_deref(),
                     );
                 }
-                let recover_antigravity_prompt = (!is_slash
-                    && def.stream_format == StreamFormat::AntigravityAcp)
-                    .then_some(|recovery: &Conversation| {
-                        let request = format!("{latest_user_message}{attachment_note}");
-                        let first_prompt = compose_external_prompt(
-                            &daemon_instructions,
-                            skill_body.as_deref(),
-                            skill_dir.as_deref(),
-                            skill_folder.as_deref(),
-                            false,
-                            &request,
-                        );
-                        crate::external_agents::prompt::compose_history_handoff(
-                            recovery,
-                            first_prompt,
-                            &request,
-                        )
-                        .map(|prompt| prompt.full_prompt)
-                    });
+                let recover_acp_prompt = (!is_slash
+                    && matches!(
+                        def.stream_format,
+                        StreamFormat::AntigravityAcp | StreamFormat::AcpJsonRpc
+                    ))
+                .then_some(|recovery: &Conversation| {
+                    let request = format!("{latest_user_message}{attachment_note}");
+                    // Replacement `session/new` injects `daemon_instructions` via ACP `_meta` on
+                    // Antigravity and Grok; other ACP agents carry `<kivio_instructions>` in turn 1.
+                    let prompt_instructions = if matches!(agent_id.as_str(), "antigravity" | "grok")
+                    {
+                        ""
+                    } else {
+                        daemon_instructions.as_str()
+                    };
+                    let first_prompt = compose_external_prompt(
+                        prompt_instructions,
+                        skill_body.as_deref(),
+                        skill_dir.as_deref(),
+                        skill_folder.as_deref(),
+                        false,
+                        &request,
+                    );
+                    crate::external_agents::prompt::compose_history_handoff(
+                        recovery,
+                        first_prompt,
+                        &request,
+                    )
+                    .map(|prompt| prompt.full_prompt)
+                });
                 let mut wire_since = (!is_slash && def.usage_fallback == super::types::UsageFallbackStrategy::KimiWireLog)
                     .then(|| chrono::Utc::now().timestamp_millis());
                 let result = run_persistent_turn(
@@ -1070,6 +1167,7 @@ async fn run_external_cli_reply_owned(
                     build_options.reasoning.clone(),
                     conversation.agent_runtime.external_sandbox.clone(),
                     conversation.agent_runtime.external_agent_preset.clone(),
+                    session_instructions,
                     &launch_config,
                     resume_ctx.is_resuming,
                     rewind_first_prompt
@@ -1102,7 +1200,7 @@ async fn run_external_cli_reply_owned(
                             .then(|| visible_user_prompts(conversation)),
                     },
                     history_transition.as_ref().map(|history| history.id.clone()),
-                    recover_antigravity_prompt,
+                    recover_acp_prompt,
                     &mut history_attempt,
                     &mut |event, actor| {
                         if matches!(&event, UnifiedAgentEvent::Usage { usage } if usage.context_tokens.is_some())
@@ -1357,7 +1455,7 @@ async fn run_external_cli_reply_owned(
         app,
         &conversation.id,
         turn_diff_baseline,
-        crate::chat::turn_diff::has_file_mutation_tool_calls(&tool_calls),
+        &tool_calls,
     )
     .await;
     push_assistant_message(
@@ -1789,6 +1887,7 @@ async fn run_persistent_turn<E, C>(
     reasoning: Option<String>,
     sandbox: Option<String>,
     preset: Option<String>,
+    session_instructions: Option<&str>,
     launch_config: &LaunchConfig,
     argv_resumes: bool,
     first_prompt: &str,
@@ -1799,7 +1898,7 @@ async fn run_persistent_turn<E, C>(
     pi_regenerate: Option<&PiRegenerateRequest>,
     rewind: PersistentRewind,
     mut history_transition: Option<String>,
-    recover_antigravity_prompt: Option<impl FnOnce(&Conversation) -> Result<String, String>>,
+    recover_acp_prompt: Option<impl FnOnce(&Conversation) -> Result<String, String>>,
     history_attempt: &mut Option<crate::external_agents::session::HistoryAttempt>,
     emit: &mut E,
     cancel: &C,
@@ -1812,6 +1911,7 @@ where
     C: Fn() -> bool,
 {
     use crate::external_agents::providers::antigravity::MISSING_RESUME_TARGET;
+    use crate::external_agents::session::acp::UNSUPPORTED_ACP_RESUME;
     use crate::external_agents::session::live::LiveSession;
     use crate::external_agents::session::{load_live_handle, LiveSessionHandle};
 
@@ -1949,7 +2049,7 @@ where
                 agent_id: agent_id.into(),
                 cwd: cwd_str.clone(),
                 launch_config: launch_config.clone(),
-                last_activity: Instant::now(),
+                last_activity: crate::external_agents::session::live::ActivityStamp::now(),
                 child_pid,
                 turns_served: 1,
                 busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -1991,6 +2091,7 @@ where
                     _ => resume_native.is_some(),
                 };
                 let mut recovered_prompt = None;
+                let mut recovered_notice = None;
                 let connected = match connect_persistent_session(
                     app,
                     conversation_id,
@@ -2003,6 +2104,7 @@ where
                     reasoning.as_deref(),
                     sandbox.as_deref(),
                     preset.as_deref(),
+                    session_instructions,
                     resume_native.clone(),
                     additional_directories,
                     rewind.codex_visible_users.as_deref(),
@@ -2014,17 +2116,24 @@ where
                         if !dropped_resume
                             && intended_resume
                             && (is_missing_resume_target(&err, agent_id)
-                                || (rewind.expected_resume_id.is_some()
-                                    && protocol == StreamFormat::AcpJsonRpc
-                                    && err.contains("session/load")
-                                    && err.to_ascii_lowercase().contains("method not found"))
+                                || (protocol == StreamFormat::AcpJsonRpc
+                                    && resume_native.is_some()
+                                    && (err == UNSUPPORTED_ACP_RESUME
+                                        || (err.contains("session/load")
+                                            && err
+                                                .to_ascii_lowercase()
+                                                .contains("method not found"))))
                                 || (protocol == StreamFormat::AntigravityAcp
                                     && resume_native.is_some()
                                     && err == MISSING_RESUME_TARGET)) =>
                     {
+                        let unsupported_acp_resume = protocol == StreamFormat::AcpJsonRpc
+                            && (err == UNSUPPORTED_ACP_RESUME
+                                || (err.contains("session/load")
+                                    && err.to_ascii_lowercase().contains("method not found")));
                         dropped_resume = true;
                         if protocol == StreamFormat::AntigravityAcp {
-                            let recover = recover_antigravity_prompt.ok_or(
+                            let recover = recover_acp_prompt.ok_or(
                                 "Antigravity 原生会话已不存在。请先发送一条普通消息恢复上下文，再运行命令。",
                             )?;
                             // A parked thread already has a committed handoff. Keep its history
@@ -2042,6 +2151,44 @@ where
                                 history_transition = recovery.external_history.map(|h| h.id);
                                 prompt
                             });
+                            recovered_notice = Some(
+                                "Antigravity 原生会话已不存在，正在用最近的可见文字历史继续。"
+                                    .to_string(),
+                            );
+                        } else if unsupported_acp_resume {
+                            turn_args = drop_resume_for_fresh_session(
+                                app,
+                                conversation_id,
+                                agent_id,
+                                protocol,
+                                &turn_args,
+                            );
+                            if rewind.expected_resume_id.is_none() {
+                                if let Some(recover) = recover_acp_prompt {
+                                    recovered_prompt = Some(if history_transition.is_some() {
+                                        recover(conversation)?
+                                    } else {
+                                        let recovery = persist_visible_history_replay(
+                                            app,
+                                            conversation,
+                                            run_generation,
+                                        )
+                                        .await?;
+                                        let prompt = recover(&recovery)?;
+                                        history_transition =
+                                            recovery.external_history.map(|h| h.id);
+                                        prompt
+                                    });
+                                    recovered_notice = Some(format!(
+                                        "{} 不支持恢复旧会话，正在用最近的可见文字历史继续。",
+                                        def.name
+                                    ));
+                                } else {
+                                    intended_resume = false;
+                                }
+                            } else {
+                                intended_resume = false;
+                            }
                         } else {
                             turn_args = drop_resume_for_fresh_session(
                                 app,
@@ -2063,6 +2210,7 @@ where
                             reasoning.as_deref(),
                             sandbox.as_deref(),
                             preset.as_deref(),
+                            session_instructions,
                             None,
                             additional_directories,
                             None,
@@ -2088,6 +2236,7 @@ where
                             reasoning.as_deref(),
                             sandbox.as_deref(),
                             preset.as_deref(),
+                            session_instructions,
                             None,
                             additional_directories,
                             None,
@@ -2124,6 +2273,7 @@ where
                         reasoning.as_deref(),
                         sandbox.as_deref(),
                         preset.as_deref(),
+                        session_instructions,
                         None,
                         additional_directories,
                         None,
@@ -2154,7 +2304,7 @@ where
                         agent_id: agent_id.into(),
                         cwd: cwd_str.clone(),
                         launch_config: launch_config.clone(),
-                        last_activity: Instant::now(),
+                        last_activity: crate::external_agents::session::live::ActivityStamp::now(),
                         child_pid,
                         turns_served: 1,
                         busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -2173,13 +2323,9 @@ where
                 let prompt = if resumed {
                     reuse_prompt.to_string()
                 } else if let Some(prompt) = recovered_prompt {
-                    emit(
-                        UnifiedAgentEvent::StatusNote {
-                            text: "Antigravity 原生会话已不存在，正在用最近的可见文字历史继续。"
-                                .into(),
-                        },
-                        None,
-                    );
+                    if let Some(text) = recovered_notice {
+                        emit(UnifiedAgentEvent::StatusNote { text }, None);
+                    }
                     prompt
                 } else {
                     if intended_resume || dropped_resume {
@@ -2238,6 +2384,7 @@ where
             prompt.clone(),
             model.clone(),
             reasoning.clone(),
+            turn_sandbox_for(agent_id, protocol, sandbox.as_deref()),
             images,
             extra_writable_roots,
             emit,
@@ -2338,6 +2485,7 @@ where
             reasoning.as_deref(),
             sandbox.as_deref(),
             preset.as_deref(),
+            session_instructions,
             launch_config,
             resumable_native.clone(),
             additional_directories,
@@ -2443,6 +2591,7 @@ async fn reconnect_fresh(
     reasoning: Option<&str>,
     sandbox: Option<&str>,
     preset: Option<&str>,
+    session_instructions: Option<&str>,
     launch_config: &LaunchConfig,
     resume_native: Option<String>,
     additional_directories: &[String],
@@ -2464,7 +2613,7 @@ async fn reconnect_fresh(
         resumed,
         child_pid,
         chat_credential,
-    } = connect_persistent_session(
+    } = match connect_persistent_session(
         app,
         conversation_id,
         agent_id,
@@ -2476,11 +2625,40 @@ async fn reconnect_fresh(
         reasoning,
         sandbox,
         preset,
-        resume_native,
+        session_instructions,
+        resume_native.clone(),
         additional_directories,
         None,
     )
-    .await?;
+    .await
+    {
+        Ok(connected) => connected,
+        Err(err)
+            if resume_native.is_some()
+                && protocol == StreamFormat::AcpJsonRpc
+                && err == crate::external_agents::session::acp::UNSUPPORTED_ACP_RESUME =>
+        {
+            connect_persistent_session(
+                app,
+                conversation_id,
+                agent_id,
+                protocol,
+                resolved_bin,
+                args,
+                cwd,
+                model,
+                reasoning,
+                sandbox,
+                preset,
+                session_instructions,
+                None,
+                additional_directories,
+                None,
+            )
+            .await?
+        }
+        Err(err) => return Err(err),
+    };
     publish_live_session(
         app,
         lease,
@@ -2493,7 +2671,7 @@ async fn reconnect_fresh(
             agent_id: agent_id.into(),
             cwd: cwd_str.into(),
             launch_config: launch_config.clone(),
-            last_activity: Instant::now(),
+            last_activity: crate::external_agents::session::live::ActivityStamp::now(),
             child_pid,
             turns_served: 1,
             busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -2523,7 +2701,33 @@ async fn reconnect_fresh(
 /// dsh 相反：model 是进程级 `initialize` 后创建 agent 时固定的，reasoning 是 profile patch，
 /// sandbox 是进程环境变量；三者都没有 session 级修改 RPC。任一变化都必须换进程，但 Kivio
 /// bridge 会用同一个 native session id 调 `agents.resume()`，所以历史上下文继续保留。
+fn turn_sandbox_for(
+    agent_id: &str,
+    protocol: StreamFormat,
+    sandbox: Option<&str>,
+) -> Option<String> {
+    match protocol {
+        StreamFormat::ClaudeStreamJson => Some(
+            crate::external_agents::providers::claude::normalize_claude_permission_mode(sandbox)
+                .to_string(),
+        ),
+        StreamFormat::CodexAppServer => Some(
+            crate::external_agents::session::codex_app_server::normalize_codex_sandbox(sandbox)
+                .to_string(),
+        ),
+        StreamFormat::AcpJsonRpc if agent_id == "opencode" => {
+            Some(crate::external_agents::providers::opencode::session_mode(sandbox).to_string())
+        }
+        StreamFormat::AntigravityAcp => sandbox
+            .map(str::trim)
+            .filter(|m| matches!(*m, "plan" | "accept-edits"))
+            .map(str::to_string),
+        _ => sandbox.map(str::to_string),
+    }
+}
+
 fn launch_config_for_turn(
+    agent_id: &str,
     protocol: StreamFormat,
     model: Option<&str>,
     reasoning: Option<&str>,
@@ -2545,28 +2749,41 @@ fn launch_config_for_turn(
         let env_hash = crate::external_agents::session::stable_prompt_hash(
             &serde_json::to_string(&env).unwrap_or_default(),
         );
+        let launch_sandbox =
+            crate::external_agents::providers::antigravity::antigravity_launch_sandbox(sandbox);
         return LaunchConfig {
             identity: None,
-            flags: serde_json::json!([model, reasoning, sandbox, additional_dirs_key, env_hash])
-                .to_string(),
+            // Model, thinking level, and `accept-edits` ⇄ `plan` switch in-session via ACP.
+            // Only process-bound launch flags (`--sandbox` vs `--dangerously-skip-permissions`
+            // and `--add-dir`) plus configured environment require a fresh `agy acp` process.
+            flags: serde_json::json!([launch_sandbox, additional_dirs_key, env_hash]).to_string(),
             instructions: None,
         };
     }
     if matches!(protocol, StreamFormat::PiRpc) {
-        return LaunchConfig::default();
+        return LaunchConfig {
+            instructions: instructions_hash.map(str::to_string),
+            ..LaunchConfig::default()
+        };
     }
     if matches!(protocol, StreamFormat::CodexAppServer) {
-        return crate::external_agents::providers::codex::launch_config(sandbox);
+        let mut cfg = crate::external_agents::providers::codex::launch_config(sandbox);
+        cfg.instructions = instructions_hash.map(str::to_string);
+        return cfg;
     }
     if matches!(protocol, StreamFormat::AcpJsonRpc) {
         return LaunchConfig {
             identity: None,
-            // Process-bound ACP choices: grok's ask / strict change argv, OpenCode's build /
-            // plan is applied once at session setup. Switching relaunches and resumes the same
-            // native session. `full` is grok's default argv, so it fingerprints like unset.
-            flags: match sandbox.filter(|s| !s.is_empty() && *s != "full") {
-                Some(mode) => serde_json::json!([mode, additional_dirs_key]).to_string(),
-                None => additional_dirs_key.to_string(),
+            // OpenCode switches `full` / `build` / `plan` in-session via ACP `mode_set_rpc`.
+            // Grok's `ask` / `strict` change CLI argv (`--sandbox strict` / `--always-approve`),
+            // while `full` is its default argv and fingerprints like unset.
+            flags: if agent_id == "opencode" {
+                additional_dirs_key.to_string()
+            } else {
+                match sandbox.filter(|s| !s.is_empty() && *s != "full") {
+                    Some(mode) => serde_json::json!([mode, additional_dirs_key]).to_string(),
+                    None => additional_dirs_key.to_string(),
+                }
             },
             instructions: None,
         };
@@ -2574,33 +2791,55 @@ fn launch_config_for_turn(
     if !matches!(protocol, StreamFormat::ClaudeStreamJson) {
         return LaunchConfig::default();
     }
+    let effort = crate::external_agents::providers::claude::claude_effective_reasoning(reasoning);
     LaunchConfig {
         identity: None,
-        // **model 不在指纹里**：它能在会话内换（`claude_stream::apply_model_change` 发
-        // `set_model` 控制请求，官方 `Query.setModel()` 在 streaming input mode 下可用）。
-        // 换模型是用户最频繁的操作，把它留在指纹里等于每换一次就付一次 3.2s 冷启动 +
-        // 一整段历史重放。会话内切换失败时 `run_turn` 返回 `NEEDS_RECONNECT`，走既有的
-        // ReconnectConfig 那条路 —— 也就是退回本次改动之前的行为，没有静默失效的可能。
-        //
-        // reasoning / sandbox 仍在指纹里：`--effort` 对应的官方入口是
-        // `applyFlagSettings({effortLevel})`，wire 形状**没有核实过**；`--permission-mode`
-        // 更换还会改变要不要带 `--permission-prompt-tool stdio`（见
-        // `providers::claude::claude_permission_prompt_args`），那是启动参数的事，会话内切不了。
+        // `model` 与 `permission-mode`（sandbox）均走会话内控制请求（`set_model` /
+        // `set_permission_mode`），失败时 `run_turn` 返回 `NEEDS_RECONNECT` 降级换进程。
+        // `reasoning` 归一化默认档（含 `settings.json` 的 `effortLevel`），避免首轮目录回填误触发重连。
         flags: if additional_dirs_key.is_empty() {
-            format!(
-                "{}|{}",
-                reasoning.unwrap_or_default(),
-                sandbox.unwrap_or_default()
-            )
+            effort
         } else {
-            format!(
-                "{}|{}|{additional_dirs_key}",
-                reasoning.unwrap_or_default(),
-                sandbox.unwrap_or_default()
-            )
+            format!("{effort}|{additional_dirs_key}")
         },
         instructions: instructions_hash.map(str::to_string),
     }
+}
+
+fn push_unique_dir(dirs: &mut Vec<String>, dir: String) {
+    if !dirs.contains(&dir) {
+        dirs.push(dir);
+    }
+}
+
+fn conversation_has_disk_attachments(
+    conversation: &Conversation,
+    accepts_images: bool,
+    image_mime_whitelist: &[&str],
+) -> bool {
+    conversation
+        .messages
+        .iter()
+        .flat_map(|message| &message.attachments)
+        .any(|attachment| {
+            if attachment.path.trim().is_empty()
+                || attachment.path.starts_with("memory://")
+                || attachment.attachment_type == "folder"
+            {
+                return false;
+            }
+            if attachment.attachment_type != "image" || !accepts_images {
+                return true;
+            }
+            match crate::external_agents::attachments::image_mime_for_path(Path::new(
+                &attachment.path,
+            )) {
+                Some(mime) => {
+                    !image_mime_whitelist.is_empty() && !image_mime_whitelist.contains(&mime)
+                }
+                None => true,
+            }
+        })
 }
 
 /// 持久会话「复用 / resume 轮」要发的正文。
@@ -2620,15 +2859,8 @@ fn persistent_turn_prompt<'a>(
     attachment_note: &'a str,
 ) -> std::borrow::Cow<'a, str> {
     match protocol {
-        StreamFormat::CodexAppServer
-            if crate::external_agents::session::codex_app_server::codex_skill_command(
-                latest_user_message,
-            )
-            .is_some() =>
-        {
-            composed_prompt.into()
-        }
         StreamFormat::ClaudeStreamJson
+        | StreamFormat::CodexAppServer
         | StreamFormat::DshJsonRpc
         | StreamFormat::PiRpc
         | StreamFormat::AntigravityAcp => composed_prompt.into(),
@@ -2639,11 +2871,19 @@ fn persistent_turn_prompt<'a>(
     }
 }
 
-fn accepts_prompt_attachments(protocol: StreamFormat, prompt: &str) -> bool {
+fn accepts_prompt_attachments(
+    protocol: StreamFormat,
+    prompt: &str,
+    commands: &[super::types::ExternalCliSlashCommand],
+) -> bool {
     if !is_cli_slash_input(prompt) {
         return true;
     }
     match protocol {
+        StreamFormat::AntigravityAcp => {
+            super::antigravity_slash::command_name(prompt) != Some("compact")
+                && super::antigravity_slash::local_command(prompt, commands).is_none()
+        }
         StreamFormat::CodexAppServer => {
             crate::external_agents::session::codex_app_server::codex_skill_command(prompt).is_some()
         }
@@ -2684,7 +2924,12 @@ fn cancel_keeps_live_session(err: &str, protocol: StreamFormat) -> bool {
     err == "cancelled"
         && matches!(
             protocol,
-            StreamFormat::ClaudeStreamJson | StreamFormat::DshJsonRpc | StreamFormat::PiRpc
+            StreamFormat::ClaudeStreamJson
+                | StreamFormat::DshJsonRpc
+                | StreamFormat::PiRpc
+                | StreamFormat::AntigravityAcp
+                | StreamFormat::AcpJsonRpc
+                | StreamFormat::CodexAppServer
         )
 }
 
@@ -2782,6 +3027,9 @@ fn is_missing_resume_target(err: &str, agent_id: &str) -> bool {
         }
         Some(StreamFormat::AcpJsonRpc) => {
             crate::external_agents::session::acp::is_missing_acp_session_error(err)
+                || err == crate::external_agents::session::acp::UNSUPPORTED_ACP_RESUME
+                || (err.contains("session/load")
+                    && err.to_ascii_lowercase().contains("method not found"))
         }
         Some(StreamFormat::AntigravityAcp) | None => false,
     }
@@ -2914,6 +3162,7 @@ pub(crate) async fn drive_persistent_turn<E, C>(
     prompt: String,
     model: Option<String>,
     reasoning: Option<String>,
+    sandbox: Option<String>,
     images: &[crate::external_agents::attachments::ImageBlock],
     extra_writable_roots: &[String],
     emit: &mut E,
@@ -2998,6 +3247,7 @@ where
                 prompt,
                 model,
                 reasoning,
+                sandbox,
                 images: images.to_vec(),
                 extra_writable_roots: extra_writable_roots.to_vec(),
                 events: events_tx,
@@ -3953,6 +4203,13 @@ fn apply_idle_external_event(
                 .external_discovery()
                 .set_cached_external_slash_commands(key, commands);
         }
+        UnifiedAgentEvent::SessionTitle { title } => {
+            crate::chat::commands::title::schedule_external_live_title(
+                app.clone(),
+                conversation_id.to_string(),
+                title,
+            );
+        }
         _ => {}
     }
 }
@@ -4304,6 +4561,7 @@ async fn connect_persistent_session(
     reasoning: Option<&str>,
     sandbox: Option<&str>,
     preset: Option<&str>,
+    session_instructions: Option<&str>,
     resume_native: Option<String>,
     additional_directories: &[String],
     // Codex only: after resuming, revert the thread to these visible prompts (see
@@ -4441,7 +4699,7 @@ async fn connect_persistent_session(
                         // time the user opened this conversation, we resumed the empty one.
                         // Missing-thread is classified one layer up (`is_missing_codex_thread_error`)
                         // and only then do we drop the binding and start fresh.
-                        let session = CodexAppServerSession::connect(
+                        let session = CodexAppServerSession::connect_with_instructions(
                             resolved_bin,
                             args,
                             cwd,
@@ -4449,6 +4707,7 @@ async fn connect_persistent_session(
                             sandbox,
                             Some(tid),
                             mcp,
+                            session_instructions,
                         )
                         .await
                         .map_err(|err| {
@@ -4474,7 +4733,7 @@ async fn connect_persistent_session(
                         }
                         .identified(&identity));
                     }
-                    let session = CodexAppServerSession::connect(
+                    let session = CodexAppServerSession::connect_with_instructions(
                         resolved_bin,
                         args,
                         cwd,
@@ -4482,6 +4741,7 @@ async fn connect_persistent_session(
                         sandbox,
                         None,
                         mcp,
+                        session_instructions,
                     )
                     .await?;
                     let id = session.thread_id().to_string();
@@ -4501,7 +4761,7 @@ async fn connect_persistent_session(
                         .as_deref()
                         .map(str::trim)
                         .filter(|id| !id.is_empty());
-                    let mut session = AcpSession::connect(
+                    let mut session = AcpSession::connect_with_instructions(
                         agent_id,
                         resolved_bin,
                         args,
@@ -4512,6 +4772,7 @@ async fn connect_persistent_session(
                         chat_credential.as_ref(),
                         sid,
                         additional_directories,
+                        session_instructions,
                     )
                     .await?;
                     if agent_id == "grok" {
@@ -5268,12 +5529,7 @@ fn apply_unified_event(
                         )
                 })
             {
-                if status != "running"
-                    && record
-                        .structured_content
-                        .as_ref()
-                        .is_some_and(|input| input["provider"] == "grok")
-                {
+                if status != "running" {
                     apply_subagent_card_update(
                         record,
                         &SubagentCardKey::Task(task_id.clone()),
@@ -5332,6 +5588,13 @@ fn apply_unified_event(
                 );
             }
             persist_todo_snapshot(app, conversation_id, state);
+        }
+        UnifiedAgentEvent::SessionTitle { title } => {
+            crate::chat::commands::title::schedule_external_live_title(
+                app.clone(),
+                conversation_id.to_string(),
+                title,
+            );
         }
         _ => {}
     }
@@ -7109,23 +7372,86 @@ mod tests {
     #[test]
     fn antigravity_preserves_turn_context_and_restarts_for_launch_changes() {
         let protocol = StreamFormat::AntigravityAcp;
-        let original =
-            launch_config_for_turn(protocol, Some("a"), Some("low"), None, None, None, "dir");
+        let original = launch_config_for_turn(
+            "antigravity",
+            protocol,
+            Some("a"),
+            Some("low"),
+            None,
+            None,
+            None,
+            "dir",
+        );
         for (model, effort, sandbox, dirs) in [
+            (None, None, None, "dir"),
             (Some("b"), Some("low"), None, "dir"),
             (Some("a"), Some("high"), None, "dir"),
+            (Some("b"), Some("high"), Some("always-proceed"), "dir"),
+        ] {
+            assert!(
+                original.accepts(&launch_config_for_turn(
+                    "antigravity",
+                    protocol,
+                    model,
+                    effort,
+                    sandbox,
+                    None,
+                    None,
+                    dirs
+                )),
+                "in-session model/effort/default-sandbox transitions must reuse live agy acp"
+            );
+        }
+        let acp_mode = launch_config_for_turn(
+            "antigravity",
+            protocol,
+            Some("a"),
+            Some("low"),
+            Some("accept-edits"),
+            None,
+            None,
+            "dir",
+        );
+        assert!(
+            acp_mode.accepts(&launch_config_for_turn(
+                "antigravity",
+                protocol,
+                Some("b"),
+                Some("high"),
+                Some("plan"),
+                None,
+                None,
+                "dir"
+            )),
+            "accept-edits <-> plan switches via session/set_mode without restarting agy acp"
+        );
+        for (model, effort, sandbox, dirs) in [
             (Some("a"), Some("low"), Some("plan"), "dir"),
+            (Some("a"), Some("low"), Some("accept-edits"), "dir"),
+            (Some("a"), Some("low"), Some("sandbox"), "dir"),
+            (Some("a"), Some("low"), Some("default"), "dir"),
             (Some("a"), Some("low"), None, "new-dir"),
         ] {
             assert!(!original.accepts(&launch_config_for_turn(
-                protocol, model, effort, sandbox, None, None, dirs
+                "antigravity",
+                protocol,
+                model,
+                effort,
+                sandbox,
+                None,
+                None,
+                dirs
             )));
         }
         assert_eq!(
             persistent_turn_prompt(protocol, "skill + attachment + message", "message", ""),
             "skill + attachment + message"
         );
-        assert!(!cancel_keeps_live_session("cancelled", protocol));
+        assert!(cancel_keeps_live_session("cancelled", protocol));
+        assert!(!cancel_keeps_live_session(
+            crate::external_agents::session::live::CANCELLED_SESSION_LOST,
+            protocol
+        ));
         assert_eq!(
             persistent_failure_action(
                 "EOF after tool execution",
@@ -7147,6 +7473,47 @@ mod tests {
                 true,
             ),
             PersistentFailureAction::Cancelled
+        );
+
+        let mut conv: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "conv_agy_att",
+            "title": "Test",
+            "provider_id": "builtin",
+            "model": "gpt",
+            "messages": [{
+                "id": "m1",
+                "role": "user",
+                "content": "screenshot",
+                "attachments": [{
+                    "id": "a1",
+                    "type": "image",
+                    "name": "shot.png",
+                    "path": "shot.png"
+                }],
+                "timestamp": 1
+            }],
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        let whitelist = crate::external_agents::providers::antigravity::ANTIGRAVITY_AGENT_DEF
+            .image_mime_whitelist;
+        assert!(
+            !conversation_has_disk_attachments(&conv, true, whitelist),
+            "native ACP image attachments are sent inline and must not churn --add-dir"
+        );
+        conv.messages[0]
+            .attachments
+            .push(crate::chat::types::Attachment {
+                id: "a2".into(),
+                attachment_type: "file".into(),
+                name: "spec.pdf".into(),
+                path: "spec.pdf".into(),
+                content: None,
+            });
+        assert!(
+            conversation_has_disk_attachments(&conv, true, whitelist),
+            "prior file attachments keep the conversation attachment directory authorized"
         );
     }
 
@@ -8250,6 +8617,7 @@ mod tests {
                 "execute this prompt once".into(),
                 None,
                 None,
+                None,
                 &[],
                 &[],
                 &mut |event, _| emitted.push(event),
@@ -8635,34 +9003,37 @@ mod tests {
             persistent_failure_action(CANCELLED_SESSION_LOST, "claude", false, false, false, false),
             PersistentFailureAction::Cancelled
         );
+        for agent_id in ["gemini", "hermes", "opencode"] {
+            assert_eq!(
+                persistent_failure_action(
+                    crate::external_agents::session::acp::UNSUPPORTED_ACP_RESUME,
+                    agent_id,
+                    false,
+                    true,
+                    false,
+                    false,
+                ),
+                PersistentFailureAction::ReconnectWithoutResume,
+                "{agent_id} unsupported ACP resume must fall back to visible-history session/new"
+            );
+        }
     }
 
-    /// claude / dsh / Pi 在协议级取消完整收尾后都必须保留 live session。
+    /// 所有常驻协议在协议级取消排空到干净帧边界（返回 `"cancelled"`）后都保留 live session；
+    /// 超时/断流返回 `CANCELLED_SESSION_LOST` 时则一律摘除死会话。
     #[test]
     fn settled_protocol_cancel_keeps_supported_live_sessions() {
-        assert!(cancel_keeps_live_session(
-            "cancelled",
-            StreamFormat::ClaudeStreamJson
-        ));
-        assert!(cancel_keeps_live_session(
-            "cancelled",
-            StreamFormat::DshJsonRpc
-        ));
-        assert!(cancel_keeps_live_session("cancelled", StreamFormat::PiRpc));
-        // 硬 Close / 进程已死：任何协议都不保留（留着就是个死 actor）。
-        assert!(!cancel_keeps_live_session(
-            CANCELLED_SESSION_LOST,
-            StreamFormat::ClaudeStreamJson
-        ));
-        // ACP / codex 的 reader 在取消后停在流中间，复用会读到残帧 ⇒ 保持原行为。
-        assert!(!cancel_keeps_live_session(
-            "cancelled",
-            StreamFormat::AcpJsonRpc
-        ));
-        assert!(!cancel_keeps_live_session(
-            "cancelled",
-            StreamFormat::CodexAppServer
-        ));
+        for protocol in [
+            StreamFormat::ClaudeStreamJson,
+            StreamFormat::DshJsonRpc,
+            StreamFormat::PiRpc,
+            StreamFormat::AntigravityAcp,
+            StreamFormat::AcpJsonRpc,
+            StreamFormat::CodexAppServer,
+        ] {
+            assert!(cancel_keeps_live_session("cancelled", protocol));
+            assert!(!cancel_keeps_live_session(CANCELLED_SESSION_LOST, protocol));
+        }
         // 真实失败一律丢弃。
         assert!(!cancel_keeps_live_session(
             "claude 常驻会话在轮次中退出",
@@ -8674,6 +9045,7 @@ mod tests {
     fn launch_config_fingerprints_process_bound_protocols() {
         let grok = |sandbox| {
             launch_config_for_turn(
+                "grok",
                 StreamFormat::AcpJsonRpc,
                 None,
                 None,
@@ -8687,9 +9059,26 @@ mod tests {
         assert!(!grok(None).accepts(&grok(Some("ask"))));
         assert!(!grok(Some("ask")).accepts(&grok(Some("full"))));
         assert!(!grok(None).accepts(&grok(Some("strict"))));
-        // OpenCode build ⇄ plan is set at session setup, so it must relaunch + resume.
-        assert!(!grok(Some("build")).accepts(&grok(Some("plan"))));
+
+        let opencode = |sandbox| {
+            launch_config_for_turn(
+                "opencode",
+                StreamFormat::AcpJsonRpc,
+                None,
+                None,
+                sandbox,
+                None,
+                None,
+                "",
+            )
+        };
+        // OpenCode full / build / plan switch in-session via session/set_mode.
+        assert_eq!(opencode(None), opencode(Some("full")));
+        assert_eq!(opencode(Some("build")), opencode(Some("plan")));
+        assert!(opencode(None).accepts(&opencode(Some("plan"))));
+
         let claude = launch_config_for_turn(
+            "claude",
             StreamFormat::ClaudeStreamJson,
             Some("opus"),
             Some("high"),
@@ -8698,12 +9087,13 @@ mod tests {
             Some("hash-1"),
             "",
         );
-        // model **不进指纹**：它能在会话内换（`set_model`），不需要换进程。
-        assert_eq!(claude.flags, "high|plan");
+        // model (`set_model`) 与 permission-mode (`set_permission_mode`) 均在会话内切换，不进进程指纹。
+        assert_eq!(claude.flags, "high");
         assert_eq!(claude.instructions.as_deref(), Some("hash-1"));
 
         let dsh = |model, reasoning, sandbox, preset| {
             launch_config_for_turn(
+                "dsh",
                 StreamFormat::DshJsonRpc,
                 model,
                 reasoning,
@@ -8713,6 +9103,16 @@ mod tests {
                 "",
             )
         };
+        assert_eq!(
+            dsh(None, None, None, None),
+            dsh(
+                Some("default"),
+                Some("default"),
+                Some("danger-full-access"),
+                Some("default")
+            ),
+            "DSH 默认档位与目录回填后的等效值必须命中同一启动指纹"
+        );
         let dsh_base = dsh(
             Some("deepseek-v4-flash"),
             Some("off"),
@@ -8758,6 +9158,7 @@ mod tests {
         );
         assert_eq!(
             launch_config_for_turn(
+                "kimi",
                 StreamFormat::AcpJsonRpc,
                 Some("opus"),
                 Some("high"),
@@ -8771,6 +9172,7 @@ mod tests {
         );
         assert_ne!(
             launch_config_for_turn(
+                "kimi",
                 StreamFormat::AcpJsonRpc,
                 Some("opus"),
                 Some("high"),
@@ -8782,25 +9184,41 @@ mod tests {
             LaunchConfig::default(),
             "ACP 附加目录变化必须换进程，session/new 才能重发 additionalDirectories"
         );
-        let pi = |model, reasoning| {
-            launch_config_for_turn(StreamFormat::PiRpc, model, reasoning, None, None, None, "")
+        let pi = |model, reasoning, hash| {
+            launch_config_for_turn(
+                "pi",
+                StreamFormat::PiRpc,
+                model,
+                reasoning,
+                None,
+                None,
+                hash,
+                "",
+            )
         };
         assert_eq!(
-            pi(Some("opus"), Some("high")),
-            pi(Some("opus"), Some("high"))
+            pi(Some("opus"), Some("high"), Some("h1")),
+            pi(Some("sonnet"), Some("low"), Some("h1"))
         );
-        assert_eq!(
-            pi(Some("opus"), Some("high")),
-            pi(Some("sonnet"), Some("low"))
-        );
+        assert!(!pi(Some("opus"), Some("high"), Some("h1")).accepts(&pi(
+            Some("opus"),
+            Some("high"),
+            Some("h2")
+        )));
+        assert!(pi(Some("opus"), Some("high"), Some("h1")).accepts(&pi(
+            Some("opus"),
+            Some("high"),
+            None
+        )));
     }
 
-    /// 真正的启动 flag 任一变化都要触发重连（`accepts` 为 false）；全都没变则复用。
-    /// **换模型是例外** —— 见下一条测试。
+    /// 真正的启动 flag（`--effort` 与 `--append-system-prompt-file` 内容哈希）任一变化都要触发重连；
+    /// 模型与权限模式走会话内 `control_request`，不换进程。
     #[test]
     fn every_launch_flag_change_forces_a_reconnect() {
         let base = |model, reasoning, sandbox, hash| {
             launch_config_for_turn(
+                "claude",
                 StreamFormat::ClaudeStreamJson,
                 model,
                 reasoning,
@@ -8813,7 +9231,7 @@ mod tests {
         let established = base(Some("opus"), Some("high"), Some("plan"), Some("h1"));
         assert!(established.accepts(&base(Some("opus"), Some("high"), Some("plan"), Some("h1"))));
         assert!(!established.accepts(&base(Some("opus"), Some("low"), Some("plan"), Some("h1"))));
-        assert!(!established.accepts(&base(
+        assert!(established.accepts(&base(
             Some("opus"),
             Some("high"),
             Some("bypassPermissions"),
@@ -8823,79 +9241,91 @@ mod tests {
         assert!(!established.accepts(&base(Some("opus"), Some("high"), Some("plan"), Some("h2"))));
     }
 
-    /// **换模型不再换进程**。官方 `Query.setModel()` 在 streaming input mode 下可用，
-    /// 所以模型走会话内的 `set_model` 控制请求；把它留在指纹里等于用户每换一次模型都付
-    /// 一次冷启动 + 一整段历史重放。会话内切换失败时 `run_turn` 返回 `NEEDS_RECONNECT`，
-    /// 退回换进程 —— 所以摘掉它不会让「换了却没生效」变成静默失败。
+    /// **换模型与切权限模式不再换进程**。官方 streaming input 控制通道支持 `set_model` 与
+    /// `set_permission_mode`；会话内切换失败时 `run_turn` 返回 `NEEDS_RECONNECT` 退回换进程。
     #[test]
     fn changing_only_the_model_reuses_the_process() {
-        let with = |model| {
+        let with = |model, sandbox| {
             launch_config_for_turn(
+                "claude",
                 StreamFormat::ClaudeStreamJson,
                 model,
                 Some("high"),
-                Some("plan"),
+                sandbox,
                 None,
                 Some("h1"),
                 "",
             )
         };
-        assert!(with(Some("opus")).accepts(&with(Some("sonnet"))));
-        assert!(with(Some("sonnet")).accepts(&with(None)));
+        assert!(with(Some("opus"), Some("plan")).accepts(&with(Some("sonnet"), Some("plan"))));
+        assert!(with(Some("sonnet"), Some("plan")).accepts(&with(None, Some("acceptEdits"))));
+        assert!(with(None, None).accepts(&with(Some("opus"), Some("bypassPermissions"))));
     }
 
-    /// Codex sandbox 切档需重连以重新解析策略：未选与「完全」是同一档。
-    /// model / effort 每轮都能带，换它们不该重连。
+    /// Codex 线程级 sandbox 或系统指令切档需重连；`read-only` 与 `plan` 共享 `read-only` 线程沙箱并按轮切换 `collaborationMode`。
     #[test]
     fn codex_sandbox_change_forces_a_reconnect() {
-        let with = |model, reasoning, sandbox| {
+        let with = |model, reasoning, sandbox, hash| {
             launch_config_for_turn(
+                "codex",
                 StreamFormat::CodexAppServer,
                 model,
                 reasoning,
                 sandbox,
                 None,
-                Some("ignored"),
+                hash,
                 "",
             )
         };
-        let workspace = with(None, None, Some("workspace-write"));
+        let workspace = with(None, None, Some("workspace-write"), Some("h1"));
         assert_eq!(workspace.flags, "workspace-write");
-        assert!(workspace.instructions.is_none());
-        assert!(workspace.accepts(&with(None, None, Some("workspace-write"))));
-        assert!(!workspace.accepts(&with(Some("gpt-5.6-sol"), Some("high"), None)));
-        assert!(!workspace.accepts(&with(None, None, Some("danger-full-access"))));
-        assert!(!workspace.accepts(&with(None, None, Some("read-only"))));
-        let full = with(None, None, Some("danger-full-access"));
+        assert_eq!(workspace.instructions.as_deref(), Some("h1"));
+        assert!(workspace.accepts(&with(None, None, Some("workspace-write"), Some("h1"))));
+        assert!(workspace.accepts(&with(None, None, Some("workspace-write"), None)));
+        assert!(!workspace.accepts(&with(None, None, Some("workspace-write"), Some("h2"))));
+        assert!(!workspace.accepts(&with(Some("gpt-5.6-sol"), Some("high"), None, Some("h1"))));
+        assert!(!workspace.accepts(&with(None, None, Some("danger-full-access"), Some("h1"))));
+        assert!(!workspace.accepts(&with(None, None, Some("read-only"), Some("h1"))));
+        let read_only = with(None, None, Some("read-only"), Some("h1"));
+        assert_eq!(read_only.flags, "read-only");
+        assert!(read_only.accepts(&with(
+            Some("gpt-5.5"),
+            Some("medium"),
+            Some("plan"),
+            Some("h1")
+        )));
+        assert!(!read_only.accepts(&workspace));
+        let full = with(None, None, Some("danger-full-access"), Some("h1"));
         assert_eq!(full.flags, "danger-full-access");
-        assert!(full.accepts(&with(None, None, None)));
+        assert!(full.accepts(&with(None, None, None, Some("h1"))));
         assert!(full.accepts(&with(
             Some("gpt-5.5"),
             Some("low"),
-            Some("danger-full-access")
+            Some("danger-full-access"),
+            Some("h1")
         )));
         assert!(!full.accepts(&workspace));
     }
 
-    /// claude / dsh 每轮都发整份 composed prompt：会话级指令不在正文里，剩下的
-    /// skill 正文 + 附件路径说明是 per-turn 的，只发最新用户消息会让它们从第 2 轮起静默消失。
+    /// claude / codex / pi / dsh 每轮都发整份 composed prompt：会话级指令走启动参数或
+    /// 线程握手，正文里只剩 active skill 正文 + 附件路径说明 + 用户消息。
     #[test]
     fn claude_and_dsh_send_the_full_composed_prompt_every_turn() {
         let composed = "## Skill: pdf\n<body>\n\n# 附带文件\nPath: C:\\\\tmp\\\\a.pdf\n\n用户消息";
         let latest = "用户消息";
-        assert_eq!(
-            persistent_turn_prompt(StreamFormat::ClaudeStreamJson, composed, latest, ""),
-            composed
-        );
-        assert_eq!(
-            persistent_turn_prompt(StreamFormat::DshJsonRpc, composed, latest, ""),
-            composed
-        );
-        // codex / ACP 的 full_prompt 首轮含指令，复用轮只发最新消息（保持原行为）。
-        assert_eq!(
-            persistent_turn_prompt(StreamFormat::CodexAppServer, composed, latest, ""),
-            latest
-        );
+        for protocol in [
+            StreamFormat::ClaudeStreamJson,
+            StreamFormat::CodexAppServer,
+            StreamFormat::PiRpc,
+            StreamFormat::DshJsonRpc,
+            StreamFormat::AntigravityAcp,
+        ] {
+            assert_eq!(
+                persistent_turn_prompt(protocol, composed, latest, ""),
+                composed
+            );
+        }
+        // 通用 ACP（opencode / gemini / kimi / hermes）的 full_prompt 首轮含指令，复用轮只发最新消息。
         assert_eq!(
             persistent_turn_prompt(StreamFormat::AcpJsonRpc, composed, latest, ""),
             latest
@@ -8904,39 +9334,61 @@ mod tests {
 
     #[test]
     fn reused_native_turn_preserves_attachment_paths_without_repeating_instructions() {
-        for protocol in [StreamFormat::CodexAppServer, StreamFormat::AcpJsonRpc] {
-            assert_eq!(
-                persistent_turn_prompt(
-                    protocol,
-                    "SESSION INSTRUCTIONS\nlook\nImage: /work/picture.png",
-                    "look",
-                    "\nImage: /work/picture.png",
-                ),
-                "look\nImage: /work/picture.png"
-            );
-        }
+        assert_eq!(
+            persistent_turn_prompt(
+                StreamFormat::AcpJsonRpc,
+                "SESSION INSTRUCTIONS\nlook\nImage: /work/picture.png",
+                "look",
+                "\nImage: /work/picture.png",
+            ),
+            "look\nImage: /work/picture.png"
+        );
     }
 
     #[test]
     fn skill_slash_preserves_attachments_on_fresh_and_reused_turns() {
         assert!(accepts_prompt_attachments(
+            StreamFormat::AntigravityAcp,
+            "/swarm inspect",
+            &[]
+        ));
+        for command in ["/swarm board", "/plugin list", "/help", "/compact"] {
+            assert!(!accepts_prompt_attachments(
+                StreamFormat::AntigravityAcp,
+                command,
+                &[]
+            ));
+        }
+        assert!(accepts_prompt_attachments(
             StreamFormat::CodexAppServer,
-            "/wizard task"
+            "/wizard task",
+            &[]
         ));
         assert!(accepts_prompt_attachments(
             StreamFormat::PiRpc,
-            "/skill:wizard task"
+            "/skill:wizard task",
+            &[]
         ));
         assert!(!accepts_prompt_attachments(
             StreamFormat::CodexAppServer,
-            "/compact"
+            "/compact",
+            &[]
         ));
-        assert!(!accepts_prompt_attachments(StreamFormat::PiRpc, "/compact"));
         assert!(!accepts_prompt_attachments(
             StreamFormat::PiRpc,
-            "/skill:wizard/file"
+            "/compact",
+            &[]
         ));
-        assert!(!accepts_prompt_attachments(StreamFormat::PiRpc, "/skill:"));
+        assert!(!accepts_prompt_attachments(
+            StreamFormat::PiRpc,
+            "/skill:wizard/file",
+            &[]
+        ));
+        assert!(!accepts_prompt_attachments(
+            StreamFormat::PiRpc,
+            "/skill:",
+            &[]
+        ));
         let composed = "/wizard task\n\n# 附带文件\nPath: /work/example.pdf";
         assert_eq!(
             persistent_turn_prompt(StreamFormat::CodexAppServer, composed, "/wizard task", ""),

@@ -417,6 +417,7 @@ mod tests {
                 // 必须与 connect 时的 reasoning 一致：grok 的 reasoning 是启动参数，
                 // 不一致会走 ReasoningAction::Reconnect 直接返回 NEEDS_RECONNECT，一轮都跑不到。
                 reasoning: Some("low".to_string()),
+                sandbox: None,
                 images: Vec::new(),
                 extra_writable_roots: Vec::new(),
                 events: events_tx,

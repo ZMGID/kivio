@@ -120,13 +120,15 @@ jobs:
       - id: sidecar
         run: npm run build:swift
       - name: Rust tests
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+        run: |
+          cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --lib
+          cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --bins --tests
       - name: Antigravity recovery across desktop restarts
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.sidecar.outcome == 'success' }}
         shell: bash
         run: |
-          TAURI_CONFIG="$(cat src-tauri/tauri.test.conf.json)" cargo build --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin kivio
+          TAURI_CONFIG="$(cat src-tauri/tauri.test.conf.json)" cargo build --locked --config profile.dev.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --no-default-features --bin kivio
           python3 scripts/probe-antigravity-recovery.py src-tauri/target/debug/kivio
       - name: Rust Clippy
         if: ${{ !cancelled() && steps.sidecar.outcome == 'success' }}
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets
+        run: cargo clippy --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --all-targets

@@ -118,6 +118,7 @@ struct ModelRoute {
 #[derive(Default)]
 struct MapSessionState {
     children: HashMap<String, ChildProgress>,
+    child_names: HashMap<String, String>,
     context_window: Option<u64>,
     compact: Option<PendingCompact>,
     background_calls: HashMap<String, PendingBackground>,
@@ -989,9 +990,7 @@ impl DshJsonRpcSession {
             if params.get("sessionId").and_then(Value::as_str) != Some(self.session_id.as_str()) {
                 // 子会话：折成进度，不进父气泡，也不结束父轮。
                 if method == "session.event" {
-                    if let Some(event) =
-                        fold_child_session_params(params, &mut self.map_state.children)
-                    {
+                    if let Some(event) = fold_child_session_params(params, &mut self.map_state) {
                         let _ = events.send(event).await;
                     }
                 }
@@ -1149,7 +1148,7 @@ impl DshJsonRpcSession {
             return DshIdlePump::Quiet;
         }
         if params.get("sessionId").and_then(Value::as_str) != Some(self.session_id.as_str()) {
-            return fold_child_session_params(params, &mut self.map_state.children)
+            return fold_child_session_params(params, &mut self.map_state)
                 .map(DshIdlePump::Event)
                 .unwrap_or(DshIdlePump::Quiet);
         }
@@ -1325,6 +1324,7 @@ pub fn spawn_dsh_session_actor_with_sink(
                     cancelled,
                     prompt,
                     model,
+                    sandbox: _,
                     reasoning: _,
                     images,
                     events,
@@ -1997,7 +1997,34 @@ fn resolve_model_route(selected: Option<&str>) -> ModelRoute {
     }
 }
 
-fn normalize_sandbox(sandbox: Option<&str>) -> &'static str {
+pub(crate) fn effective_launch_selection(
+    selected_model: Option<&str>,
+    selected_reasoning: Option<&str>,
+) -> (String, String) {
+    let route = resolve_dsh_selection(selected_model)
+        .map(|(route, _)| route)
+        .unwrap_or_else(|_| resolve_model_route(selected_model));
+    let current_model = if route.provider == DEFAULT_PROVIDER {
+        route.model.clone()
+    } else {
+        format!("{}:{}", route.provider, route.model)
+    };
+    let explicit_reasoning = selected_reasoning
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("default"))
+        .map(str::to_string);
+    let effective_reasoning = explicit_reasoning
+        .or_else(|| {
+            crate::external_agents::detection::dsh_default_reasoning_for_model(&current_model)
+        })
+        .unwrap_or_default();
+    (
+        format!("{}:{}", route.provider, route.model),
+        effective_reasoning,
+    )
+}
+
+pub(crate) fn normalize_sandbox(sandbox: Option<&str>) -> &'static str {
     match sandbox.map(str::trim) {
         Some("read-only") => "read-only",
         None | Some("" | "danger-full-access") => "danger-full-access",
@@ -2675,13 +2702,12 @@ fn map_job_notice_status(raw: &str) -> String {
     .to_string()
 }
 
+fn subagent_task_key(params: &Value) -> Option<String> {
+    optional_string(params, "childName").or_else(|| optional_string(params, "childSessionId"))
+}
+
 fn map_subagent_notification(method: &str, params: &Value) -> Option<UnifiedAgentEvent> {
-    let task_id = params
-        .get("childSessionId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())?
-        .to_string();
+    let task_id = subagent_task_key(params)?;
     match method {
         "subagent.started" | "kivio/subagent.started" => Some(UnifiedAgentEvent::BackgroundTask {
             task_id,
@@ -2717,12 +2743,28 @@ fn fold_subagent_lifecycle(
     params: &Value,
     state: &mut MapSessionState,
 ) -> Option<UnifiedAgentEvent> {
-    let id = params
-        .get("childSessionId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())?;
+    let raw_id = optional_string(params, "childSessionId");
+    let child_name = optional_string(params, "childName");
+    let key = child_name.clone().or_else(|| raw_id.clone())?;
+    if let (Some(raw), Some(alias)) = (&raw_id, &child_name) {
+        if raw != alias {
+            state.child_names.insert(raw.clone(), alias.clone());
+            if let Some(unbound) = state.children.remove(raw) {
+                let target = state.children.entry(alias.clone()).or_default();
+                if target.steps.is_empty() {
+                    target.steps = unbound.steps;
+                }
+                if target.preview.is_empty() {
+                    target.preview = unbound.preview;
+                }
+                if target.stream_attempt.is_none() {
+                    target.stream_attempt = unbound.stream_attempt;
+                }
+            }
+        }
+    }
     let run_id = optional_string(params, "runId");
-    let child = state.children.entry(id.to_string()).or_default();
+    let child = state.children.entry(key).or_default();
     if method == "kivio/subagent.started" {
         if child.run_id == run_id {
             return None;
@@ -2801,13 +2843,18 @@ fn fold_idle_parent_session(
 
 fn fold_child_session_params(
     params: &Value,
-    child_progress: &mut HashMap<String, ChildProgress>,
+    state: &mut MapSessionState,
 ) -> Option<UnifiedAgentEvent> {
-    let session_id = params.get("sessionId").and_then(Value::as_str)?;
+    let raw_id = params.get("sessionId").and_then(Value::as_str)?;
+    let task_key = state
+        .child_names
+        .get(raw_id)
+        .cloned()
+        .unwrap_or_else(|| raw_id.to_string());
     let event = params.get("event")?;
     let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
     let data = event.get("data").unwrap_or(&Value::Null);
-    fold_child_session_event(session_id, event_type, data, child_progress)
+    fold_child_session_event(&task_key, event_type, data, &mut state.children)
 }
 
 fn fold_child_session_event(
@@ -5473,6 +5520,81 @@ mod tests {
             .await
             .expect("session should remain usable after cancel");
         session.close().await;
+    }
+
+    #[test]
+    fn dsh_named_subagent_correlates_sibling_name_receipt_with_uuid_child_events() {
+        let mut state = MapSessionState::default();
+        let mut events = Vec::new();
+        map_session_event(
+            "tool/call",
+            &json!({
+                "callId": "call_sub_1",
+                "name": "subagent",
+                "arguments": r#"{"description":"Researcher","prompt":"Check protocol"}"#,
+            }),
+            &mut state,
+            &mut |event| events.push(event),
+        );
+        // DSH 0.2.2+ emits childSessionId = UUID alongside sibling childName = "agent-1".
+        assert!(fold_subagent_lifecycle(
+            "kivio/subagent.started",
+            &json!({
+                "parentSessionId": "parent-1",
+                "childSessionId": "550e8400-e29b-41d4-a716-446655440000",
+                "childName": "agent-1",
+                "runId": "run-1",
+            }),
+            &mut state,
+        )
+        .is_none());
+        // Child session event arrives keyed by UUID before tool/result binds "agent-1".
+        assert!(fold_child_session_params(
+            &json!({
+                "sessionId": "550e8400-e29b-41d4-a716-446655440000",
+                "event": {
+                    "type": "tool/call",
+                    "data": { "name": "read_file", "arguments": r#"{"path":"README.md"}"# }
+                }
+            }),
+            &mut state,
+        )
+        .is_none());
+        // Parent tool/result returns sibling name receipt "started subagent agent-1".
+        map_session_event(
+            "tool/result",
+            &json!({
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "call_sub_1",
+                    "content": [{ "type": "text", "text": "started subagent agent-1" }],
+                }
+            }),
+            &mut state,
+            &mut |event| events.push(event),
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::SubagentProgress { task_id, status, steps, .. }
+                if task_id == "agent-1" && status == "running" && steps == &vec!["read_file README.md".to_string()]
+        )));
+        let finished = fold_subagent_lifecycle(
+            "kivio/subagent.finished",
+            &json!({
+                "parentSessionId": "parent-1",
+                "childSessionId": "550e8400-e29b-41d4-a716-446655440000",
+                "childName": "agent-1",
+                "runId": "run-1",
+                "stopReason": "completed",
+                "lastAssistantMessage": [{ "type": "text", "text": "DSH_NAMED_SUBAGENT_DONE" }],
+            }),
+            &mut state,
+        );
+        assert!(matches!(
+            finished,
+            Some(UnifiedAgentEvent::BackgroundTask { ref task_id, ref status, summary: Some(ref text), .. })
+                if task_id == "agent-1" && status == "completed" && text == "DSH_NAMED_SUBAGENT_DONE"
+        ));
     }
 }
 

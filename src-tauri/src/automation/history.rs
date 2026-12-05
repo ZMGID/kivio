@@ -70,6 +70,18 @@ pub(crate) fn list(
     list_in(&dir)
 }
 
+/// Read-only peek at the newest run summary without creating an empty `runs/<id>` directory.
+pub(crate) fn latest_summary(app: &AppHandle, automation_id: &str) -> Option<AutomationRunSummary> {
+    if validate_id(automation_id).is_err() {
+        return None;
+    }
+    let dir = automations_dir(app).ok()?.join("runs").join(automation_id);
+    if !dir.is_dir() {
+        return None;
+    }
+    list_in(&dir).ok()?.into_iter().next()
+}
+
 fn list_in(dir: &Path) -> Result<Vec<AutomationRunSummary>, String> {
     let mut items = Vec::new();
     let entries = fs::read_dir(&dir).map_err(|err| format!("list runs failed: {err}"))?;

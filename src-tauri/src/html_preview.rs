@@ -11,6 +11,12 @@ const PREVIEW_TTL: Duration = Duration::from_secs(3600);
 pub(crate) const PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; connect-src https:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts";
 // Frame height follows the page, so the page never scrolls itself below the 2000px cap: a classic (WebView2) scrollbar would narrow the page and change its height mid-measure.
 const BOOTSTRAP: &str = r#"<style id="kivio-preview-theme" data-kivio-theme="">html,body{margin:0;background:transparent}body{color:var(--foreground,#1d1d1f);font:14px/1.6 var(--font-sans,system-ui,sans-serif);overflow-wrap:anywhere}a{color:var(--accent,#2f6ff0)}</style><script>(function(){var s=document.getElementById('kivio-preview-theme'),v=s&&s.getAttribute('data-kivio-theme'),h=location.hash;if(h.indexOf('#kivio-theme=')===0){v=h.slice(13);try{history.replaceState(null,'',location.href.split('#')[0])}catch(_){try{location.hash=''}catch(_){}}}if(s){s.removeAttribute('data-kivio-theme');if(v)try{var b=atob(v.replace(/-/g,'+').replace(/_/g,'/'));s.textContent=new TextDecoder().decode(Uint8Array.from(b,function(c){return c.charCodeAt(0)}))}catch(_){}}var K='kivioHtmlPreview',last=-1,lastVh=-1,lastD=0,frozen=false;function send(t,v){parent.postMessage({[K]:t,value:v},'*')}
+function sendPrompt(text){if(typeof text!=='string')return;var trimmed=text.trim();if(!trimmed)return;send('prompt',trimmed)}
+window.kivio=Object.assign(window.kivio||{},{sendPrompt:sendPrompt});
+if(typeof window.sendPrompt!=='function')window.sendPrompt=sendPrompt;
+function syncAttrs(dst,src){var i,a;for(i=dst.attributes.length-1;i>=0;i--){a=dst.attributes[i];if(!src.hasAttribute(a.name))dst.removeAttribute(a.name)}for(i=0;i<src.attributes.length;i++){a=src.attributes[i];if(dst.getAttribute(a.name)!==a.value)dst.setAttribute(a.name,a.value)}}
+function morphNode(dst,src){if(dst.nodeType!==src.nodeType||dst.nodeName!==src.nodeName){dst.parentNode&&dst.parentNode.replaceChild(src.cloneNode(true),dst);return}if(dst.nodeType===3||dst.nodeType===8){if(dst.nodeValue!==src.nodeValue)dst.nodeValue=src.nodeValue;return}if(dst.nodeType!==1)return;if(dst.tagName==='SCRIPT')return;syncAttrs(dst,src);var dc=dst.childNodes,sc=src.childNodes,i=0;for(;i<sc.length;i++){if(i>=dc.length){dst.appendChild(sc[i].cloneNode(true))}else{morphNode(dc[i],sc[i])}}while(dst.childNodes.length>sc.length){dst.removeChild(dst.lastChild)}}
+function applyPatch(html){if(typeof html!=='string'||!document.body)return;try{var doc=new DOMParser().parseFromString(html,'text/html');if(!doc||!doc.body)return;var head=document.head||document.documentElement;var oldStyles=head.querySelectorAll('style[data-kivio-stream]');for(var i=0;i<oldStyles.length;i++)oldStyles[i].remove();var newStyles=doc.head?doc.head.querySelectorAll('style'):[];for(var j=0;j<newStyles.length;j++){var st=document.createElement('style');st.setAttribute('data-kivio-stream','1');st.textContent=newStyles[j].textContent||'';head.appendChild(st)}morphNode(document.body,doc.body);frozen=false;last=-1;post()}catch(_){}}
 function post() {
     var root = document.documentElement;
     if (!document.body || frozen) return;
@@ -39,7 +45,7 @@ addEventListener('DOMContentLoaded', function() {
     observer.observe(document.body);
     post();
 });
-addEventListener('load',post);addEventListener('message',function(e){var d=e.data;if(e.source!==parent||!d||d[K]!=='theme'||typeof d.value!=='string')return;var s=document.getElementById('kivio-preview-theme');if(s)s.textContent=d.value});document.addEventListener('click',function(e){if(parent===window)return;var a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a||!/^https?:/i.test(a.href))return;e.preventDefault();send('open',a.href)},true)})()</script>"#;
+addEventListener('load',post);addEventListener('message',function(e){var d=e.data;if(e.source!==parent||!d)return;if(d[K]==='theme'&&typeof d.value==='string'){var s=document.getElementById('kivio-preview-theme');if(s)s.textContent=d.value}else if(d[K]==='patch'&&typeof d.value==='string'){applyPatch(d.value)}});document.addEventListener('click',function(e){if(parent===window)return;var a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a||!/^https?:/i.test(a.href))return;e.preventDefault();send('open',a.href)},true)})()</script>"#;
 
 static FULL_DOCUMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)^(?:<!doctype\s+html[^>]*>\s*)?<html[\s>]")
@@ -263,16 +269,89 @@ pub(crate) fn open_html_render(
     crate::commands::open_html_preview(app, inject_bootstrap_with_theme(&html, Some(&theme_css)))
 }
 
+fn sanitize_csp_domains(values: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(items) = values.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(raw) = item.as_str().map(str::trim) else {
+            continue;
+        };
+        if !raw.starts_with("https://")
+            || raw.len() <= "https://".len()
+            || raw.len() > 256
+            || raw.chars().any(|ch| {
+                ch.is_whitespace() || ch.is_control() || matches!(ch, ';' | '\'' | '"' | ',')
+            })
+        {
+            continue;
+        }
+        // Accept exact HTTPS origins and wildcard subdomain patterns like https://*.example.com.
+        let host_probe = raw.replacen("https://*.", "https://wildcard.", 1);
+        let Ok(parsed) = reqwest::Url::parse(&host_probe) else {
+            continue;
+        };
+        if parsed.scheme() != "https" || parsed.host_str().is_none() {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == raw) {
+            out.push(raw.to_string());
+        }
+    }
+    out
+}
+
+/// Builds a strict CSP for a SEP-1865 MCP App resource from its optional `_meta.ui.csp`.
+/// Always enforces `sandbox allow-scripts` without `allow-same-origin` or `ipc:`.
+pub(crate) fn build_mcp_app_csp(csp_meta: Option<&serde_json::Value>) -> String {
+    let Some(meta) = csp_meta.and_then(serde_json::Value::as_object) else {
+        return PREVIEW_CSP.to_string();
+    };
+    let connect = sanitize_csp_domains(meta.get("connectDomains"));
+    let resources = sanitize_csp_domains(meta.get("resourceDomains"));
+    let frames = sanitize_csp_domains(meta.get("frameDomains"));
+    let base_uris = sanitize_csp_domains(meta.get("baseUriDomains"));
+
+    let resource_sources = if resources.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", resources.join(" "))
+    };
+    let connect_src = if connect.is_empty() {
+        "'none'".to_string()
+    } else {
+        connect.join(" ")
+    };
+    let frame_src = if frames.is_empty() {
+        "'none'".to_string()
+    } else {
+        frames.join(" ")
+    };
+    let base_uri = if base_uris.is_empty() {
+        "'none'".to_string()
+    } else {
+        base_uris.join(" ")
+    };
+
+    format!(
+        "default-src 'none'; script-src 'unsafe-inline'{resource_sources}; style-src 'unsafe-inline'{resource_sources}; img-src data: blob:{resource_sources}; font-src data:{resource_sources}; media-src data: blob:{resource_sources}; connect-src {connect_src}; frame-src {frame_src}; object-src 'none'; base-uri {base_uri}; form-action 'none'; sandbox allow-scripts"
+    )
+}
+
 struct Preview {
     html: String,
+    csp: Option<String>,
     created: Instant,
 }
 fn previews() -> &'static Mutex<HashMap<String, Preview>> {
     static PREVIEWS: OnceLock<Mutex<HashMap<String, Preview>>> = OnceLock::new();
     PREVIEWS.get_or_init(Default::default)
 }
-#[tauri::command]
-pub(crate) fn create_html_preview(html: String) -> Result<String, String> {
+pub(crate) fn create_html_preview_with_csp(
+    html: String,
+    csp: Option<String>,
+) -> Result<String, String> {
     if html.len() > MAX_HTML_BYTES {
         return Err("HTML preview exceeds 2 MiB".into());
     }
@@ -286,10 +365,15 @@ pub(crate) fn create_html_preview(html: String) -> Result<String, String> {
         id.clone(),
         Preview {
             html: inject_bootstrap(&html),
+            csp,
             created: Instant::now(),
         },
     );
     Ok(id)
+}
+#[tauri::command]
+pub(crate) fn create_html_preview(html: String) -> Result<String, String> {
+    create_html_preview_with_csp(html, None)
 }
 #[tauri::command]
 pub(crate) fn release_html_preview(id: String) {
@@ -311,38 +395,45 @@ fn serve_with(
     load_render: impl FnOnce(&str, &str) -> Option<String>,
 ) -> tauri::http::Response<Vec<u8>> {
     let id = decode_path(request.uri().path().trim_start_matches('/'));
-    let body = if request.method() != tauri::http::Method::GET {
+    let entry = if request.method() != tauri::http::Method::GET {
         None
     } else {
         id.as_deref().and_then(|id| {
             if id.starts_with("render/") {
                 render_ids(id)
                     .and_then(|(conversation, attachment)| load_render(conversation, attachment))
+                    .map(|html| (html, None))
             } else {
                 previews().lock().ok().and_then(|mut previews| {
                     if previews.get(id)?.created.elapsed() >= PREVIEW_TTL {
                         previews.remove(id);
                         None
                     } else {
-                        previews.get(id).map(|preview| preview.html.clone())
+                        previews
+                            .get(id)
+                            .map(|preview| (preview.html.clone(), preview.csp.clone()))
                     }
                 })
             }
         })
     };
-    let status = if body.is_some() { 200 } else { 404 };
-    let body = body.unwrap_or_else(|| {
-        if request.method() == tauri::http::Method::GET {
-            "<!doctype html><script>parent.postMessage({kivioHtmlPreview:'error'},'*')</script>"
-                .to_owned()
-        } else {
-            String::new()
-        }
-    });
+    let status = if entry.is_some() { 200 } else { 404 };
+    let (body, csp) = match entry {
+        Some((html, csp)) => (html, csp.unwrap_or_else(|| PREVIEW_CSP.to_string())),
+        None => (
+            if request.method() == tauri::http::Method::GET {
+                "<!doctype html><script>parent.postMessage({kivioHtmlPreview:'error'},'*')</script>"
+                    .to_owned()
+            } else {
+                String::new()
+            },
+            PREVIEW_CSP.to_string(),
+        ),
+    };
     tauri::http::Response::builder()
         .status(status)
         .header("Content-Type", "text/html; charset=utf-8")
-        .header("Content-Security-Policy", PREVIEW_CSP)
+        .header("Content-Security-Policy", csp)
         .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .body(body.into_bytes())
@@ -519,5 +610,47 @@ mod tests {
         assert!(!policy.contains("allow-same-origin"));
         super::release_html_preview(id.clone());
         assert_eq!(serve(request()).status(), 404);
+    }
+
+    #[test]
+    fn bootstrap_exposes_send_prompt_and_live_dom_patch() {
+        let output = super::inject_bootstrap("<html><body><p>hi</p></body></html>");
+        assert!(output.contains("window.kivio"));
+        assert!(output.contains("window.sendPrompt"));
+        assert!(output.contains("send('prompt'"));
+        assert!(output.contains("d[K]==='patch'"));
+        assert!(output.contains("morphNode"));
+    }
+
+    #[test]
+    fn mcp_app_csp_sanitizes_domains_and_keeps_strict_sandbox() {
+        let csp = super::build_mcp_app_csp(Some(&serde_json::json!({
+            "connectDomains": [
+                "https://api.example.com",
+                "http://insecure.example.com",
+                "https://bad.example.com; script-src 'unsafe-eval'",
+                "ipc://localhost"
+            ],
+            "resourceDomains": ["https://cdn.example.com", "https://*.static.example.com"],
+            "frameDomains": ["file:///etc/passwd"]
+        })));
+        assert!(csp.contains("connect-src https://api.example.com;"));
+        assert!(!csp.contains("insecure.example.com"));
+        assert!(!csp.contains("unsafe-eval"));
+        assert!(!csp.contains("ipc:"));
+        assert!(csp.contains("script-src 'unsafe-inline' https://cdn.example.com https://*.static.example.com;"));
+        assert!(csp.contains("frame-src 'none';"));
+        assert!(csp.contains("sandbox allow-scripts"));
+        assert!(!csp.contains("allow-same-origin"));
+
+        let id = super::create_html_preview_with_csp("<p>app</p>".into(), Some(csp.clone())).unwrap();
+        let req = tauri::http::Request::builder()
+            .uri(format!("kivio-preview://localhost/{id}"))
+            .body(Vec::new())
+            .unwrap();
+        let response = serve(req);
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["Content-Security-Policy"].to_str().unwrap(), csp);
+        super::release_html_preview(id);
     }
 }

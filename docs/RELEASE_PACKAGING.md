@@ -47,8 +47,9 @@ GitHub release packaging (this is the official path — do not build installers 
    ```bash
    gh workflow run release.yml --repo ZMGID/kivio --ref main -f tag=vX.Y.Z -f ref=vX.Y.Z
    ```
+   When desktop CI and SDK CI have already passed on the exact tagged commit and you only need to re-run packaging, you may pass `-f skip_checks=true` on `workflow_dispatch` to skip the `ci` and `sdk` jobs and proceed directly to `create-release` and `tauri-release` (model-database validation and tag-to-commit verification still run).
 5. `.github/workflows/release.yml` builds **both** installers on GitHub Actions and uploads them to the tag's release:
-   - Resolve the tag to a commit and run desktop CI and Agent SDK CI on that SHA before creating the release or packaging either installer. A manual build ref must resolve to the tagged commit.
+   - Resolve the tag to a commit and run desktop CI and Agent SDK CI on that SHA before creating the release or packaging either installer (unless manually bypassed via `workflow_dispatch` with `skip_checks=true`). A manual build ref must resolve to the tagged commit.
    - Resolve the online model database once for both platforms. If it is unavailable, invalid, or older than the checked-in catalog, warn and validate the build ref's bundled snapshot before using it on both platforms. Never bypass model-data validation.
    - `macos-latest` (Apple Silicon / aarch64) with `--bundles dmg` → `Kivio.Desktop_X.Y.Z_aarch64.dmg`
    - `windows-latest` (x64) with `--bundles nsis` → `Kivio.Desktop_X.Y.Z_x64-setup.exe`

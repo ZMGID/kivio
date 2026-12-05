@@ -205,6 +205,7 @@ export type TurnDiffFile = import('../generated/chatProtocol').TurnDiffFile
 export type TurnDiffSummary = import('../generated/chatProtocol').TurnDiffSummary
 
 export interface ChatMessage {
+  delegation_task_id?: string | null
   turn_model?: TurnModel | null
   turn_diff?: TurnDiffSummary | null
   turnDiff?: TurnDiffSummary | null
@@ -632,6 +633,8 @@ export interface Conversation {
   projectId?: string | null
   set_id?: string | null
   setId?: string | null
+  bot_id?: string | null
+  botId?: string | null
   context_state?: ConversationContextState
   contextState?: ConversationContextState
   agent_todo_state?: AgentTodoState
@@ -712,6 +715,8 @@ export interface ConversationListItem {
   projectId?: string | null
   set_id?: string | null
   setId?: string | null
+  bot_id?: string | null
+  botId?: string | null
   assistant_id?: string | null
   assistantId?: string | null
   assistant_name?: string | null

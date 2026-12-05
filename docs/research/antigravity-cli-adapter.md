@@ -43,23 +43,29 @@ and native-history import are not advertised by this adapter.
 
 ## Slash commands
 
-The command menu is maintained in Kivio and ships with Kivio updates. Opening `/`
-returns the built-in catalog immediately without CLI discovery, binary resolution,
-or network access. `/help` describes this adapted catalog. It is not a copy of the
-full interactive-terminal command list.
+The composer merges Kivio's local reports and terminal actions with the slash commands and skills
+advertised by `agy acp`. Before the first turn it queries the workspace catalog with a bounded
+`initialize` and `session/new` probe. Concurrent requests share the probe. A live session's
+`available_commands_update` replaces its own native list, including when the agent sends an empty
+list. Opening the picker reads that session's snapshot first. The help report uses the same catalog.
+If discovery fails the reports and terminal actions remain available.
 
-`/agents`, `/changelog`, `/config` (`/settings`), `/credits`, `/effort`, `/hooks`,
-`/model`, `/permissions`, `/skills`, and `/usage` (`/quota`) run as standalone
-`agy -p` reports. Stream flags and the conversation binding are removed; active
-model/effort flags are retained. Configuration reports are read-only: model, effort,
-and permission changes use the existing Kivio controls. Report errors do not close
-the native session; cancellation terminates the report subprocess.
+Native commands such as `/swarm <task>`, `/teamwork`, `/plan`, and `/compact` go to the chat's
+ACP session. The context panel uses the same native compaction command. Read-only queries such as
+`/usage`, `/config`, and `/agents` remain standalone reports. `/plugin` and `/plugins list`
+query installed plugins. The agents report links to the current conversation's subagents in the
+Tasks panel. Interactive operations such as `/swarm board`, `/codesearch`, and plugin installation
+show the launch command and original input separately, with a link to the project terminal.
+A bound conversation includes its native UUID in the launch command. Native task prompts
+accept the same images and file references as ordinary Antigravity turns.
 
-User-invoked `/skills` lists the CLI's currently loaded skills. `/skill-name args`
-passes through the native NDJSON session for agy to expand. Workspace-dependent
-skill names are not hardcoded into the built-in menu. Terminal-only commands return
-an explanation without destroying the session. The live test checks reports and
-skill passthrough between ordinary turns, preserving recall, then cancel/resume.
+T3 Code consumes command updates by working directory and checks whether the runtime
+advertises compaction. [Antigravity driver](https://github.com/pingdotgg/t3code/blob/dfba2c3b056816d0817fc9bfa2203689fa6b4469/apps/server/src/provider/Drivers/AntigravityDriver.ts#L843)
+and [ACP compaction check](https://github.com/pingdotgg/t3code/blob/dfba2c3b056816d0817fc9bfa2203689fa6b4469/packages/provider-acp/src/server/adapter.ts#L11114).
+
+Orca applies a command update to the matching native session. Its picker can mark
+interactive commands for terminal use. [Session event routing](https://github.com/stablyai/orca/blob/dceb60f51d2f798555bb7889ce85a1d962607d87/src/main/acp/timeline/acp-session-event-routing.ts#L27)
+and [native command suggestions](https://github.com/stablyai/orca/blob/dceb60f51d2f798555bb7889ce85a1d962607d87/src/shared/native-chat/input/commands/native-chat-slash-commands.ts#L25).
 
 Reports persist as versioned `kivio-cli-report` JSON fences, rendered by the shared
 Markdown pipeline as command panels. Quota reports show remaining bars and local

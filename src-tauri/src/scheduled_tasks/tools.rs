@@ -14,7 +14,8 @@ use crate::mcp::types::{ChatToolDefinition, McpToolCallResult};
 use crate::state::AppState;
 
 use super::types::{
-    RunTrigger, ScheduleRule, ScheduledTask, ScheduledTaskInput, TaskRun, TaskSource, TaskTarget,
+    RunTrigger, ScheduleRule, ScheduledTask, ScheduledTaskInput, TaskPrecheck, TaskRun, TaskSource,
+    TaskTarget,
 };
 use super::{emit_changed, now_secs, service, start_run, TASK_NOT_BOUND};
 
@@ -60,6 +61,16 @@ pub fn tool_definition() -> ChatToolDefinition {
                 "name": {"type":"string"}, "prompt": {"type":"string"},
                 "schedule": schedule_schema(),
                 "delay_minutes": {"type":"integer", "minimum":1},
+                "missed_run_grace_minutes": {"type":"integer", "minimum":0, "maximum":2880},
+                "precheck": {
+                    "type": "object",
+                    "description": "Optional shell gate run before scheduled fires; exit 0 proceeds, non-zero skips.",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600}
+                    },
+                    "required": ["command"]
+                },
                 "id": {"type":"string"}, "enabled": {"type":"boolean"}
             }, "required":["action"]
         }),
@@ -84,12 +95,34 @@ struct ScheduleArgs {
 }
 
 #[derive(Deserialize)]
+struct PrecheckArgs {
+    command: String,
+    #[serde(default, alias = "timeoutSeconds")]
+    timeout_seconds: Option<u32>,
+}
+
+impl From<PrecheckArgs> for TaskPrecheck {
+    fn from(args: PrecheckArgs) -> Self {
+        Self {
+            command: args.command,
+            timeout_seconds: args
+                .timeout_seconds
+                .unwrap_or(super::types::DEFAULT_PRECHECK_TIMEOUT_SECS),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct CreateArgs {
     #[serde(default)]
     name: String,
     prompt: String,
     schedule: Option<ScheduleArgs>,
     delay_minutes: Option<u32>,
+    #[serde(default, alias = "missedRunGraceMinutes")]
+    missed_run_grace_minutes: Option<u32>,
+    #[serde(default)]
+    precheck: Option<PrecheckArgs>,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +133,10 @@ struct UpdateArgs {
     schedule: Option<ScheduleArgs>,
     delay_minutes: Option<u32>,
     enabled: Option<bool>,
+    #[serde(default, alias = "missedRunGraceMinutes")]
+    missed_run_grace_minutes: Option<u32>,
+    #[serde(default)]
+    precheck: Option<PrecheckArgs>,
 }
 
 #[derive(Deserialize)]
@@ -230,6 +267,8 @@ fn dispatch<R: Runtime>(
                         conversation_id: conversation_id.to_string(),
                     },
                     enabled: Some(true),
+                    missed_run_grace_minutes: args.missed_run_grace_minutes,
+                    precheck: args.precheck.map(Into::into),
                 },
                 TaskSource::Chat,
                 now,
@@ -260,6 +299,11 @@ fn dispatch<R: Runtime>(
                         conversation_id: task.conversation_id.clone(),
                     },
                     enabled: Some(enabled),
+                    missed_run_grace_minutes: args.missed_run_grace_minutes,
+                    precheck: args
+                        .precheck
+                        .map(Into::into)
+                        .or_else(|| task.precheck.clone()),
                 },
                 task.source,
                 now,
@@ -389,6 +433,9 @@ fn describe(task: &ScheduledTask) -> Value {
         "status": task.status,
         "nextRunAt": format_local(task.next_run_at),
         "lastRunAt": format_local(task.last_run_at),
+        "lastRunStatus": task.last_run_status,
+        "missedRunGraceMinutes": task.missed_run_grace_minutes,
+        "precheck": task.precheck,
         "runCount": task.run_count,
         "lastError": task.last_error,
     })

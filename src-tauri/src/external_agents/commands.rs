@@ -373,11 +373,12 @@ fn cached_models_payload(
     cached: &CachedAgentModels,
     cached_flag: bool,
 ) -> serde_json::Value {
-    let reasoning_options = if cached.reasoning_options.is_empty() {
-        crate::external_agents::types::reasoning_options_from_pairs(def.reasoning_options)
-    } else {
-        cached.reasoning_options.clone()
-    };
+    let reasoning_options =
+        if cached.reasoning_options.is_empty() && cached.reasoning_by_model.is_empty() {
+            crate::external_agents::types::reasoning_options_from_pairs(def.reasoning_options)
+        } else {
+            cached.reasoning_options.clone()
+        };
     let mut payload = models_payload(
         &merge_custom_models(def.id, &cached.models),
         &reasoning_options,

@@ -14,6 +14,7 @@ import { Button, IconButton } from '../components/Button'
 import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
 import { api } from '../api/tauri'
+import { isBotKickoffMessage } from '../api/botContracts'
 import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
 import { messageBodySegments, messageBodyText } from './messageBody'
@@ -24,14 +25,16 @@ import { ChatAttachments } from './ChatAttachments'
 import { ChatDotGridBackground } from './ChatDotGridBackground'
 import { ChatMarkdown, type ChatMarkdownOutlineSource, type MarkdownOutlineSourceUpdate } from './ChatMarkdown'
 import { HtmlFrame } from './HtmlFrame'
+import { McpAppFrame } from './McpAppFrame'
+import { MessagePromptSenderContext } from './messagePromptSender'
 import { GeneratedFileArtifacts } from './GeneratedFileArtifacts'
 import { MarkdownStreamingContext } from './markdownStreaming'
 import { LiveRevealContext } from './streamReveal'
-import { artifactId, artifactPresentationFromToolCall, htmlRenderReferenceFromToolCall, isPresentationToolCall, isVisiblePresentation, kivioMessageReceiptId, messageFromKivioTool } from './artifactPresentation'
+import { artifactId, artifactPresentationFromToolCall, htmlRenderReferenceFromToolCall, isPresentationToolCall, isVisiblePresentation, kivioMessageReceiptId, mcpAppReferenceFromToolCall, messageFromKivioTool } from './artifactPresentation'
 import { referencedArtifactIds } from './artifactReferences'
 import { hasAgentPlanText } from './agentPlan'
 import { artifactDataUrl, isImageArtifact } from './artifacts'
-import { loadArtifactDataUrl } from './attachmentPreview'
+import { loadAttachmentDataUrl } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
 import { ChatInlineImage, CHAT_IMAGE_TILE_MAX_PX } from './ChatInlineImage'
 import { ReasoningBlock } from './ReasoningBlock'
@@ -44,12 +47,13 @@ import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { SubagentLifecycleEvent, ExternalSubagentEvents } from './SubagentTimelineEvents'
 import { asRemoteSubagentMember, asSubagentMember, delegationForMessage, DelegationProjectionContext, OpenDelegatedConversation } from './delegation'
 import { SharedSubagentGroup } from './SharedSubagentGroup'
+import { DelegationCompletion } from './DelegationConversationStatus'
 import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
 import { ModelIcon } from '../components/ModelIcon'
 import { ToolCallBlock, ToolCallCluster, ImageReadCluster } from './ToolCallBlock'
 import { ToolCallErrorBoundary } from './ToolCallErrorBoundary'
 import type { AgentPlanState, ChatMessage, ChatMessageSegment, ChatToolArtifact, ModelRef, ToolCallRecord } from './types'
-import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
+import { ExternalSubagentRuntimeContext, normalizeStoppedExternalSubagent } from './externalSubagentMember'
 import { asyncReplyDisplayText } from './asyncQuestionReply'
 import { buildCitationMap, citationMapsEqual, type CitationKey, type CitationView } from './citations'
 import {
@@ -139,6 +143,8 @@ interface MessageBubbleProps {
   /** 仅已落库助手消息注册标题来源；live 行必须保持目录静默到 twin 提交。 */
   outlineEligible?: boolean
   onOutlineSourceChange?: (update: MarkdownOutlineSourceUpdate) => void
+  /** 沙箱 HTML 页面或 MCP App 通过 sendPrompt / ui/message 发回当前对话时的唯一入口。 */
+  onSendPrompt?: (prompt: string) => void
 }
 
 function markdownImageSources(content: string): Set<string> {
@@ -169,11 +175,30 @@ function artifactIsReferenced(
   const basename = name.split('/').filter(Boolean).pop() ?? name
   for (const source of sources) {
     const normalizedSource = artifactDisplayKey(source)
-    if (normalizedSource === name || normalizedSource === basename) {
+    if (normalizedSource === name || normalizedSource === basename
+      || (artifact.path && normalizedSource === artifactDisplayKey(artifact.path))) {
       return true
     }
   }
   return false
+}
+
+// Codex and Cursor return the saved image path as the successful tool result.
+// Derive the gallery from that persisted result so older replies work on reopen.
+function cliGeneratedImages(toolCalls: ToolCallRecord[], stored: ChatToolArtifact[]): ChatToolArtifact[] {
+  const seen = new Set(stored.map(artifact => artifact.path))
+  const images: ChatToolArtifact[] = []
+  for (const tool of toolCalls) {
+    if (tool.source !== 'external_cli' || toolRecordRawName(tool) !== 'image_generation'
+      || normalizeToolCallStatus(tool.status) !== 'completed' || tool.sensitive) continue
+    const path = (tool.result_preview ?? tool.resultPreview)?.trim()
+    if (!path || !/^(?:[A-Za-z]:[\\/]|\/(?!\/))/.test(path) || /[\r\n\0]/.test(path) || seen.has(path)) continue
+    const image = { path, name: path.replace(/^.*[\\/]/, '') }
+    if (!isImageArtifact(image)) continue
+    images.push(image)
+    seen.add(path)
+  }
+  return images
 }
 
 /** MCP 默认名 mcp-image-*.png 是技术附件 id，不适合当用户可读标题。 */
@@ -215,7 +240,7 @@ function ArtifactImage({
       return
     }
     if (path) {
-      void loadArtifactDataUrl(artifact, conversationId).then((loaded) => {
+      void loadAttachmentDataUrl({ path, name: artifact.name, type: 'image' }, conversationId, true).then((loaded) => {
         if (!cancelled && loaded) setSrc(loaded)
       })
       return () => {
@@ -226,7 +251,7 @@ function ArtifactImage({
     return () => {
       cancelled = true
     }
-  }, [inline, path, artifact, conversationId])
+  }, [inline, path, artifact.name, conversationId])
 
   if (!src) return null
   const name = artifact.name || 'Generated image'
@@ -343,6 +368,7 @@ function ToolPresentationBlock({
   excludedArtifactIds?: ReadonlySet<string>
 }) {
   const t = useT()
+  const onSendPrompt = useContext(MessagePromptSenderContext)
   const structured = toolCall.structured_content ?? toolCall.structuredContent
   if (structured && typeof structured === 'object' && 'type' in structured && structured.type === 'html_render') {
     const reference = htmlRenderReferenceFromToolCall(toolCall)
@@ -350,9 +376,26 @@ function ToolPresentationBlock({
     const src = api.htmlRenderUrl(conversationId, reference.attachmentId)
     if (!src) return null
     return <HtmlFrame src={src} title={reference.title} initialHeight={reference.height}
+      onSendPrompt={onSendPrompt}
       onOpenInBrowser={(themeCss) => void api.openHtmlRender(conversationId, reference.attachmentId, themeCss)
         .catch((error) => notifyError(`${t.chatMsgOpenPageFailed}${String(error)}`))}
       fallback={<div className="my-3 text-[13px] text-[var(--text-muted)]" role="status">{t.chatMsgPageUnavailable}</div>} />
+  }
+  const mcpApp = mcpAppReferenceFromToolCall(toolCall)
+  if (mcpApp) {
+    return (
+      <McpAppFrame
+        reference={mcpApp}
+        toolCallId={toolCall.toolCallId ?? toolCall.call_id ?? toolCall.callId ?? toolCall.id}
+        toolArguments={toolCall.arguments ?? toolCall.args ?? toolCall.input}
+        onSendPrompt={onSendPrompt}
+        fallback={(
+          <ToolCallErrorBoundary>
+            <ToolCallBlock toolCall={toolCall} conversationId={conversationId} />
+          </ToolCallErrorBoundary>
+        )}
+      />
+    )
   }
   const presentation = artifactPresentationFromToolCall(toolCall)
   if (!presentation) {
@@ -599,6 +642,7 @@ function TimelineTextSegment({
   conversationId?: string | null
   outlineSource?: ChatMarkdownOutlineSource
 }) {
+  const onSendPrompt = useContext(MessagePromptSenderContext)
   const text = segmentText(segment).trim()
   if (!text) return null
   return (
@@ -610,6 +654,7 @@ function TimelineTextSegment({
         citations={citations}
         onImageClick={handleChatImageClick}
         outlineSource={outlineSource}
+        onSendPrompt={onSendPrompt}
       />
     </div>
   )
@@ -1048,6 +1093,7 @@ function TimelineSegments({
   conversationId,
   messageStreaming,
   workTitle = workingGroupTitle(messageStreaming),
+  hasActiveWorkTitle = false,
   completed,
   cancelled,
   reasoningStreaming,
@@ -1070,6 +1116,7 @@ function TimelineSegments({
   conversationId?: string | null
   messageStreaming: boolean
   workTitle?: string
+  hasActiveWorkTitle?: boolean
   completed: boolean
   cancelled: boolean
   reasoningStreaming: boolean
@@ -1212,8 +1259,17 @@ function TimelineSegments({
   const lastWork = processGroups.at(-1)
   const lastWorkIndex = lastWork ? groupItems.lastIndexOf(lastWork) : -1
   // The turn owns the heading. Only adjacent leading work shares its row.
+  // Direct replies with no process/tool_loop activity drop the pre-token Working
+  // placeholder as soon as the first answer token arrives so completion never
+  // unmounts a header above already-read paragraphs and jumps the answer up.
   const leadingGroup = groupItems[0]?.type === 'group' ? groupItems[0] : undefined
-  const showWorkHeader = !turnWork && (messageStreaming || processGroups.length > 0)
+  const hasVisibleBodyItem = groupItems.some(item => item.type === 'presentation'
+    || (item.type === 'text' && Boolean(segmentText(item.segment).trim())))
+  const hasLiveWork = processGroups.length > 0
+    || Boolean(delegationRow)
+    || hasActiveWorkTitle
+    || segments.some(segment => segment.kind !== 'text' || segment.phase === 'tool_loop' || segment.phase === 'auxiliary')
+  const showWorkHeader = !turnWork && (processGroups.length > 0 || (messageStreaming && (!hasVisibleBodyItem || hasLiveWork)))
   function renderWorkGroup(segments: ChatMessageSegment[], key: string, showHeader: boolean) {
     return (
       <TimelineGroupBlock
@@ -1413,6 +1469,7 @@ function MessageBubbleComponent({
   onExecuteAgentPlan,
   outlineEligible = false,
   onOutlineSourceChange,
+  onSendPrompt,
 }: MessageBubbleProps) {
   const t = useT()
   const connectingTitle = messageStreaming && cliConnectingAgent
@@ -1422,6 +1479,9 @@ function MessageBubbleComponent({
   const zh = useLang() === 'zh'
   const { children: delegations } = useContext(DelegationProjectionContext)
   const openDelegatedConversation = useContext(OpenDelegatedConversation)
+  const externalAgentId = useContext(ExternalSubagentRuntimeContext)
+  const inheritedSendPrompt = useContext(MessagePromptSenderContext)
+  const effectiveSendPrompt = readOnly ? undefined : (onSendPrompt ?? inheritedSendPrompt)
   const showAnswer = !turnWork?.foldAnswer || turnWork.open
   const streamOutcome = message.stream_outcome ?? message.streamOutcome
   const cancelled = streamOutcome === 'cancelled'
@@ -1429,6 +1489,7 @@ function MessageBubbleComponent({
   // 停止出字不一定是成功完成；取消、错误和中断后保留已有正文。
   const completed = !messageStreaming && !cancelled && (!streamOutcome || streamOutcome === 'completed')
   const bodyText = useMemo(() => messageBodyText(message), [message])
+  const prevRenderArtifactsRef = useRef<ChatToolArtifact[]>([])
   // 历史消息会被虚拟列表反复卸载/挂载；只让真正的流式预览播放进入动画，
   // 否则滚动时每个重新进入 DOM 的旧气泡都会淡入并上移，看起来像刷新且阻滞滚动。
   const playEntranceAnimation = messageStreaming && animateEntrance
@@ -1464,9 +1525,11 @@ function MessageBubbleComponent({
     }
     const stopped = cancelled && !messageStreaming
     const toolCalls = lifecycleAgentsByCall.size || stopped ? visibleCalls.map((tool): ToolCallRecord => {
-      // ACP can end the prompt on Stop before its native timer sends a terminal update.
-      if (stopped && (tool.status === 'running' || tool.status === 'pending') && antigravitySchedule(tool)) {
-        return { ...tool, status: 'cancelled' }
+      // ACP / turn-scoped CLIs can end the prompt on Stop before native timers or subagents send a terminal update.
+      if (stopped && (tool.status === 'running' || tool.status === 'pending')) {
+        if (antigravitySchedule(tool)) return { ...tool, status: 'cancelled' }
+        const normalized = normalizeStoppedExternalSubagent(tool, externalAgentId)
+        if (normalized !== tool) return normalized
       }
       if (!isNativeTaskToolCall(tool)) return tool
       const agentIds = lifecycleAgentsByCall.get(toolRecordId(tool))
@@ -1518,7 +1581,9 @@ function MessageBubbleComponent({
       ...timelineSegments.map((segment) => segmentText(segment)),
     ]
     const artifactReferenceContent = artifactReferenceTexts.join('\n\n')
-    const localArtifacts = [...messageArtifacts, ...toolArtifacts]
+    const storedArtifacts = [...messageArtifacts, ...toolArtifacts]
+    const generatedImages = cliGeneratedImages(toolCalls, storedArtifacts)
+    const localArtifacts = [...storedArtifacts, ...generatedImages]
     const localIds = new Set(localArtifacts.map(artifactId))
     const selectedIds = new Set([
       ...referencedArtifactIds(artifactReferenceTexts),
@@ -1532,7 +1597,13 @@ function MessageBubbleComponent({
       })
     // A later reply may cite an artifact produced by an earlier turn. Only add
     // the cited or explicitly presented IDs so unrelated files cannot affect relative image matching.
-    const renderArtifacts = [...earlierReferencedArtifacts, ...localArtifacts]
+    const nextRenderArtifacts = [...earlierReferencedArtifacts, ...localArtifacts]
+    const prevRenderArtifacts = prevRenderArtifactsRef.current
+    const renderArtifacts =
+      prevRenderArtifacts.length === nextRenderArtifacts.length
+      && prevRenderArtifacts.every((item, index) => item === nextRenderArtifacts[index])
+        ? prevRenderArtifacts
+        : (prevRenderArtifactsRef.current = nextRenderArtifacts)
     const legacyMessageArtifacts = messageArtifacts.filter((artifact) => !artifactId(artifact))
     const legacyToolCalls = toolCalls.map((toolCall) => ({
       ...toolCall,
@@ -1542,7 +1613,7 @@ function MessageBubbleComponent({
       !isUser && message.content.trim() === DIRECT_IMAGE_GENERATION_PENDING
     // 答案下方画廊：只挂「未引用 + 最后一轮截图」，避免 3 轮验收堆 9 张同名图
     const galleryImageArtifacts = selectGalleryImageArtifacts(
-      legacyMessageArtifacts,
+      [...legacyMessageArtifacts, ...generatedImages],
       legacyToolCalls,
       artifactReferenceContent,
     )
@@ -1572,7 +1643,7 @@ function MessageBubbleComponent({
       hasGeneratedImages,
       hasGeneratedFiles,
     }
-  }, [bodyText, cancelled, conversationArtifactsById, delegated, isUser, message, messageStreaming, recordedCalls])
+  }, [bodyText, cancelled, conversationArtifactsById, delegated, externalAgentId, isUser, message, messageStreaming, recordedCalls])
   const {
     delegationAnchorId,
     delegationHostAnchorId,
@@ -1670,6 +1741,17 @@ function MessageBubbleComponent({
   }
 
   if (isUser) {
+    if (isBotKickoffMessage(message.content)) {
+      return (
+        <div
+          className="flex items-center gap-2 py-2 text-[12px] text-neutral-400 dark:text-neutral-500"
+          role="status"
+        >
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500/80" aria-hidden="true" />
+          <span>{zh ? '正在准备就绪…' : 'Getting set up…'}</span>
+        </div>
+      )
+    }
     const hasText = message.content.trim().length > 0
     // R8（多模型一问多答）：本问发给 ≥2 个模型时，在 user 气泡顶部渲染模型标签行（如 @deepseek @qwen）。
     // 单模型不显示这行（sentModels 缺省或 <2）。
@@ -1753,6 +1835,7 @@ function MessageBubbleComponent({
     && !message.reasoning && !hasGeneratedImages && !hasGeneratedFiles && !isAgentPlanMessage && !turnChanges) return null
 
   return (
+    <MessagePromptSenderContext.Provider value={effectiveSendPrompt}>
     <MarkdownStreamingContext.Provider value={markdownStreaming}>
     <LiveRevealContext.Provider value={messageStreaming}>
     <WorkDisclosureScope.Provider value={conversationId ? JSON.stringify([conversationId, message.id]) : null}>
@@ -1763,7 +1846,8 @@ function MessageBubbleComponent({
     >
       <div className="w-full min-w-0">
         <TurnWorkHeader work={turnWork} title={activeWorkTitle} />
-        {!turnWork && messageStreaming && !hasTimelineSegments && (
+        {!turnWork && messageStreaming && !hasTimelineSegments
+          && (!hasAnswerContent || Boolean(activeWorkTitle) || toolCalls.length > 0 || Boolean(message.reasoning?.trim()) || hasDelegations) && (
           <TimelineWorkHeader generating open title={activeWorkTitle ?? workingGroupTitle(true)} />
         )}
         {!hasTimelineSegments && delegationRow}
@@ -1835,6 +1919,7 @@ function MessageBubbleComponent({
               conversationId={conversationId}
               messageStreaming={messageStreaming}
               workTitle={activeWorkTitle ?? workingGroupTitle(messageStreaming, message.run_duration_ms, estimatedWorkDurationMs)}
+              hasActiveWorkTitle={Boolean(activeWorkTitle)}
               completed={completed}
               cancelled={cancelled}
               reasoningStreaming={reasoningStreaming}
@@ -1870,6 +1955,7 @@ function MessageBubbleComponent({
                   conversationId={conversationId}
                   onImageClick={handleChatImageClick}
                   outlineSource={outlineSource}
+                  onSendPrompt={effectiveSendPrompt}
                 />
               )}
               {hasGeneratedImages && (
@@ -1952,13 +2038,16 @@ function MessageBubbleComponent({
     </WorkDisclosureScope.Provider>
     </LiveRevealContext.Provider>
     </MarkdownStreamingContext.Provider>
+    </MessagePromptSenderContext.Provider>
   )
 }
 
 // memo：流式生成时历史消息 props 不变 → 跳过重渲染，避免每个 token 重新解析 Markdown
 export const MessageBubble = memo(function MessageBubble(props: MessageBubbleProps) {
   const irc = props.message.irc_message ?? props.message.ircMessage
-  const bubble = irc ? null : <MessageBubbleComponent {...props} />
+  const bubble = irc ? null : props.message.delegation_task_id
+    ? <DelegationCompletion taskId={props.message.delegation_task_id} timestamp={props.message.timestamp} />
+    : <MessageBubbleComponent {...props} />
   if (!irc && props.message.role !== 'user') return bubble
   const events = props.message.segments?.filter(isSubagentTimelineSegment)
   if (!events?.length) return bubble

@@ -82,6 +82,21 @@ export function settleOptimisticConversationListItems(
   )
 }
 
+/** 后台标题在首轮运行期间到达时，原地更新对应乐观条目标题，让侧栏立即播 SwapTitle 过渡。 */
+export function patchOptimisticConversationTitle(
+  items: ConversationListItem[],
+  conversationId: string,
+  title: string,
+): ConversationListItem[] {
+  let changed = false
+  const next = items.map((item) => {
+    if (item.id !== conversationId || item.title === title) return item
+    changed = true
+    return { ...item, title }
+  })
+  return changed ? next : items
+}
+
 /** 真实列表落地后剪掉不再生成中的乐观条目；长跑 run 期间的保留（乐观标题不能被打回「新对话」）。 */
 export function pruneSettledOptimisticItems(
   items: ConversationListItem[],

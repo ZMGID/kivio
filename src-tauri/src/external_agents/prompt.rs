@@ -2,10 +2,34 @@ use crate::chat::types::{AdditionalDirectory, ChatMessage};
 use crate::external_agents::skill_stage::{with_skill_root_preamble, SKILLS_CWD_ALIAS};
 use crate::external_agents::types::RuntimeAgentDef;
 
+pub(crate) const INSTRUCTIONS_OPEN: &str = "<kivio_instructions>";
+pub(crate) const INSTRUCTIONS_CLOSE: &str = "</kivio_instructions>";
+pub(crate) const USER_REQUEST_OPEN: &str = "<user_request>";
+pub(crate) const USER_REQUEST_CLOSE: &str = "</user_request>";
+
 #[derive(Clone)]
 pub struct ComposedExternalPrompt {
     pub full_prompt: String,
     pub instructions_block: String,
+}
+
+impl ComposedExternalPrompt {
+    /// Append degraded image / file attachment notes inside `<user_request>` when wrapped.
+    pub fn append_user_suffix(&mut self, suffix: &str) {
+        if suffix.is_empty() {
+            return;
+        }
+        let closing = format!("\n{USER_REQUEST_CLOSE}");
+        if let Some(prefix) = self.full_prompt.strip_suffix(&closing) {
+            let mut next = String::with_capacity(self.full_prompt.len() + suffix.len());
+            next.push_str(prefix);
+            next.push_str(suffix);
+            next.push_str(&closing);
+            self.full_prompt = next;
+        } else {
+            self.full_prompt.push_str(suffix);
+        }
+    }
 }
 
 pub fn is_cli_slash_input(content: &str) -> bool {
@@ -14,18 +38,11 @@ pub fn is_cli_slash_input(content: &str) -> bool {
 
 /// 该 CLI 的会话级系统指令是否走**启动 flag** 而不是 prompt 正文。
 ///
-/// 目前只有 claude：`--append-system-prompt-file <path>`（隐藏 flag，`--help` 里没有；
-/// claude 2.1.220 本机零副作用探针确认存在——不给值时报的是
-/// `option '--append-system-prompt-file <file>' argument missing`，而不是 `unknown option`）。
-/// 语义是「追加到 claude 原生系统提示之后」，不替换。
+/// 当前支持：
+/// - `claude`：`--append-system-prompt-file <path>`（追加到原生系统提示之后）
+/// - `pi`：`--append-system-prompt <path>`（`pi 1.7.0` `appendSystemPromptSourcePaths` 读取文件内容并追加到系统提示）
 ///
-/// 为什么必须改走 flag：塞进正文的那条消息会被 CLI 自己的上下文压缩摘要掉甚至丢弃，
-/// 而 `skip_instructions`（内容没变就不重发）保证了永远不补发 ⇒ 长会话跑一阵子后
-/// 用户配置的系统提示与 Memory 静默失效。启动 flag 每次进程启动都重新注入，
-/// 与对话历史无关，压缩影响不到。
-///
-/// 其余 8 个 CLI 仍走正文注入（它们没有等价 flag，或语义不同——audit N5 记着 pi 曾把
-/// 目录塞进 `--append-system-prompt`）。给任何 CLI 加这条路之前先按 spec 第 12 条核实语义。
+/// 启动 flag 每次进程启动都重新注入，与对话历史无关，不受 CLI 内部上下文压缩影响。
 pub fn instructions_via_launch_flag(def: &RuntimeAgentDef) -> bool {
     def.instructions_via_launch_flag
 }
@@ -82,17 +99,42 @@ fn assemble_prompt(
 
     let mut full = String::new();
     if !instructions_block.is_empty() {
-        full.push_str("# Instructions (read first)\n\n");
+        full.push_str(INSTRUCTIONS_OPEN);
+        full.push('\n');
         full.push_str(&instructions_block);
-        full.push_str("\n\n---\n\n");
-        full.push_str("# User request\n\n");
+        full.push('\n');
+        full.push_str(INSTRUCTIONS_CLOSE);
+        full.push_str("\n\n");
+        full.push_str(USER_REQUEST_OPEN);
+        full.push('\n');
+        full.push_str(latest_user_message.trim());
+        full.push('\n');
+        full.push_str(USER_REQUEST_CLOSE);
+    } else {
+        full.push_str(latest_user_message.trim());
     }
-    full.push_str(latest_user_message.trim());
 
     ComposedExternalPrompt {
         full_prompt: full,
         instructions_block,
     }
+}
+
+/// Prepend fallback standing instructions onto an already-composed first-turn prompt when an ACP
+/// server did not advertise native session-level system prompt append at `initialize`.
+pub(crate) fn prepend_fallback_instructions(instructions: &str, prompt: &str) -> String {
+    let instructions = instructions.trim();
+    if instructions.is_empty() {
+        return prompt.to_string();
+    }
+    let open_line = format!("{INSTRUCTIONS_OPEN}\n");
+    if let Some(rest) = prompt.strip_prefix(&open_line) {
+        return format!("{INSTRUCTIONS_OPEN}\n{instructions}\n\n---\n\n{rest}");
+    }
+    format!(
+        "{INSTRUCTIONS_OPEN}\n{instructions}\n{INSTRUCTIONS_CLOSE}\n\n{USER_REQUEST_OPEN}\n{}\n{USER_REQUEST_CLOSE}",
+        prompt.trim()
+    )
 }
 
 /// Upper bound for the visible history carried into a fresh native session. Newest
@@ -460,14 +502,21 @@ pub(crate) fn compose_provider_prompt(
     }
     let mut full = String::new();
     if !composed.instructions_block.is_empty() {
-        full.push_str(&format!(
-            "# Instructions (read first)\n\n{}\n\n---\n\n",
-            composed.instructions_block
-        ));
+        full.push_str(INSTRUCTIONS_OPEN);
+        full.push('\n');
+        full.push_str(&composed.instructions_block);
+        full.push('\n');
+        full.push_str(INSTRUCTIONS_CLOSE);
+        full.push_str("\n\n");
     }
-    full.push_str(&block);
-    full.push_str("\n\n---\n\n# User request\n\n");
+    full.push_str("<conversation_handoff>\n");
+    full.push_str(block.trim());
+    full.push_str("\n</conversation_handoff>\n\n");
+    full.push_str(USER_REQUEST_OPEN);
+    full.push('\n');
     full.push_str(latest_user_message.trim());
+    full.push('\n');
+    full.push_str(USER_REQUEST_CLOSE);
     ComposedExternalPrompt {
         full_prompt: full,
         instructions_block: composed.instructions_block,
@@ -491,20 +540,35 @@ pub fn compose_external_prompt_with_history(
     assemble_prompt(parts, latest_user_message)
 }
 
+fn sanitize_prompt_inline(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| match ch {
+            '\r' | '\n' | '\u{2028}' | '\u{2029}' => ' ',
+            '<' => '‹',
+            '>' => '›',
+            '`' => '\'',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 pub fn cwd_hint(cwd: &str, additional_directories: &[AdditionalDirectory]) -> String {
+    let safe_cwd = sanitize_prompt_inline(cwd);
     let mut text = format!(
-        "Your working directory is `{cwd}`. Active skill files may appear under `{SKILLS_CWD_ALIAS}/`."
+        "You are running in Kivio. Your working directory is `{safe_cwd}`. Active skill files may appear under `{SKILLS_CWD_ALIAS}/`. When citing or creating local files, format them as Markdown links with absolute paths (e.g. `[file.ts](/abs/path/file.ts#L42)`) so the user can open them directly; do not mention Kivio unless asked."
     );
     if !additional_directories.is_empty() {
         text.push_str(
-            " Additional directories attached to this conversation (not the working directory — use these absolute paths; relative paths still resolve in the working directory):",
+            " Additional directories attached to this conversation (not the working directory — use these absolute paths; relative paths still resolve in the working directory; if an attached directory is its own Git repository, run Git commands and commits inside that repository):",
         );
         for directory in additional_directories {
-            text.push_str(&format!(
-                "\n- {} — `{}`",
-                directory.display_name(),
-                directory.path
-            ));
+            let name = sanitize_prompt_inline(&directory.display_name());
+            let path = sanitize_prompt_inline(&directory.path);
+            text.push_str(&format!("\n- {name} — `{path}`"));
         }
     }
     text
@@ -534,7 +598,9 @@ pub fn build_external_daemon_instructions(
     if !memory_body.trim().is_empty() {
         daemon_instructions.push_str("## Memory\n\n");
         daemon_instructions.push_str(memory_body.trim());
-        daemon_instructions.push('\n');
+        daemon_instructions.push_str(
+            "\n\n(Current files, command output, and tool results take precedence over older notes in Memory.)\n\n",
+        );
     }
     daemon_instructions.push_str(&cwd_hint(cwd, additional_directories));
     daemon_instructions
@@ -614,6 +680,8 @@ mod tests {
         }
         assert!(!history.contains("private"));
         assert!(!history.contains("\n# User request"));
+        assert!(!history.contains("\n<user_request>"));
+        assert!(!history.contains("\n<kivio_instructions>"));
         assert!(!history.contains("latest"));
     }
 
@@ -723,9 +791,11 @@ mod tests {
             &history,
             "3",
         );
-        // The request stays last so native prompt matching still sees only "3".
-        assert!(composed.full_prompt.starts_with("# Instructions"));
-        assert!(composed.full_prompt.ends_with("# User request\n\n3"));
+        // The request stays wrapped at the end so native prompt matching still sees only "3".
+        assert!(composed.full_prompt.starts_with("<kivio_instructions>\n"));
+        assert!(composed
+            .full_prompt
+            .ends_with("<user_request>\n3\n</user_request>"));
         assert!(composed.full_prompt.contains("system rules"));
         assert!(crate::external_agents::session::native_prompt_matches(
             &composed.full_prompt,
@@ -765,9 +835,12 @@ mod tests {
             false,
             "hello",
         );
-        assert!(composed.full_prompt.contains("# Instructions"));
+        assert!(composed.full_prompt.contains("<kivio_instructions>"));
+        assert!(composed.full_prompt.contains("</kivio_instructions>"));
         assert!(composed.full_prompt.contains("skill body"));
-        assert!(composed.full_prompt.contains("hello"));
+        assert!(composed
+            .full_prompt
+            .ends_with("<user_request>\nhello\n</user_request>"));
     }
 
     #[test]
@@ -784,7 +857,8 @@ mod tests {
         );
         assert!(!composed.full_prompt.contains("## user"));
         assert!(!composed.full_prompt.contains("## assistant"));
-        assert!(composed.full_prompt.contains("# User request"));
+        assert!(composed.full_prompt.contains("<user_request>"));
+        assert!(composed.full_prompt.contains("</user_request>"));
     }
 
     #[test]
@@ -795,8 +869,8 @@ mod tests {
             compose_external_prompt("system rules", None, None, None, true, "  follow up  ");
         assert_eq!(composed.full_prompt, "follow up");
         assert!(composed.instructions_block.is_empty());
-        assert!(!composed.full_prompt.contains("# Instructions"));
-        assert!(!composed.full_prompt.contains("# User request"));
+        assert!(!composed.full_prompt.contains("<kivio_instructions>"));
+        assert!(!composed.full_prompt.contains("<user_request>"));
     }
 
     /// **skill 正文每轮都要发**：active skill 是 per-turn 的选择（用户可以中途换 skill），
@@ -829,18 +903,66 @@ mod tests {
     }
 
     #[test]
-    fn instructions_via_launch_flag_only_claude() {
-        let def = crate::external_agents::registry::get_agent_def("claude").expect("claude def");
-        assert!(instructions_via_launch_flag(def));
-        for other in [
-            "codex", "pi", "kimi", "opencode", "grok", "gemini", "hermes",
-        ] {
+    fn instructions_via_launch_flag_covers_claude_and_pi() {
+        for flagged in ["claude", "pi"] {
+            let def =
+                crate::external_agents::registry::get_agent_def(flagged).expect("flagged def");
+            assert!(
+                instructions_via_launch_flag(def),
+                "{flagged} 应启用启动 flag 注入系统指令"
+            );
+        }
+        for other in ["codex", "kimi", "opencode", "grok", "gemini", "hermes"] {
             let def = crate::external_agents::registry::get_agent_def(other).expect("agent def");
             assert!(
                 !instructions_via_launch_flag(def),
-                "{other} 没有核实过等价 flag，必须仍走正文注入（spec 第 12 条）"
+                "{other} 不走 CLI 文件启动 flag"
             );
         }
+    }
+
+    #[test]
+    fn append_user_suffix_keeps_attachments_inside_user_request_tag() {
+        let mut wrapped = compose_external_prompt("rules", None, None, None, false, "inspect");
+        wrapped.append_user_suffix("\n\n[attached: a.png]");
+        assert!(wrapped
+            .full_prompt
+            .ends_with("<user_request>\ninspect\n\n[attached: a.png]\n</user_request>"));
+        assert!(crate::external_agents::session::native_prompt_matches(
+            &wrapped.full_prompt,
+            "inspect"
+        ));
+
+        let mut bare = compose_external_prompt("rules", None, None, None, true, "inspect");
+        bare.append_user_suffix("\n\n[attached: a.png]");
+        assert_eq!(bare.full_prompt, "inspect\n\n[attached: a.png]");
+    }
+
+    #[test]
+    fn prepend_fallback_instructions_merges_existing_kivio_instructions_block() {
+        let with_skill =
+            compose_external_prompt("", Some("skill body"), None, None, false, "question");
+        let merged = prepend_fallback_instructions("daemon rules", &with_skill.full_prompt);
+        assert_eq!(merged.matches("<kivio_instructions>").count(), 1);
+        assert!(merged.contains("daemon rules\n\n---\n\nskill body"));
+        assert!(merged.ends_with("<user_request>\nquestion\n</user_request>"));
+
+        let bare = prepend_fallback_instructions("daemon rules", "question");
+        assert!(bare.starts_with("<kivio_instructions>\ndaemon rules\n</kivio_instructions>"));
+        assert!(bare.ends_with("<user_request>\nquestion\n</user_request>"));
+    }
+
+    #[test]
+    fn cwd_hint_sanitizes_newlines_and_angle_brackets() {
+        let extra = [AdditionalDirectory {
+            path: "/tmp/repo\n<injected>".to_string(),
+            name: Some("team\n<repo>".to_string()),
+        }];
+        let hint = cwd_hint("/tmp/work\r\n`x`", &extra);
+        assert!(!hint.contains('\r'));
+        assert!(!hint.contains("<injected>"));
+        assert!(hint.contains("Markdown links with absolute paths"));
+        assert!(hint.contains("run Git commands and commits inside that repository"));
     }
 
     #[test]

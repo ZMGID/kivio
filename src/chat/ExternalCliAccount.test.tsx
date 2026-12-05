@@ -58,7 +58,7 @@ it('reads quota on mount and ignores identity responses from a previous CLI', as
   expect(screen.getByText(/current@example\.test/)).toBeInTheDocument()
 })
 
-it('only fetches Antigravity quota after opt-in and discards replies after opt-out', async () => {
+it('fetches Antigravity quota by default and discards replies after it is turned off', async () => {
   const settings = makeSettings()
   vi.mocked(peekSettings).mockReturnValue(settings)
   const agent = { id: 'antigravity', name: 'Antigravity CLI', capabilities }
@@ -66,22 +66,19 @@ it('only fetches Antigravity quota after opt-in and discards replies after opt-o
     agentId: agent.id, account: null, credits: null, unavailable: null, checkedAt: 123,
     windows: [{ name: 'Weekly', usedPercent: 40, resetsAt: null, windowDurationMins: 10080 }],
   }
+  get.mockResolvedValueOnce(null).mockResolvedValue(reading)
   render(<ExternalCliAccount agent={agent} conversation={{ id: 'antigravity-chat' }} />)
-  await act(async () => { await refreshCliAccount(agent.id) })
-  expect(get).not.toHaveBeenCalled()
-
-  const listener = vi.mocked(subscribeSettings).mock.calls[0][0]
-  get.mockResolvedValue(reading)
-  act(() => listener({ ...settings, chat: { ...settings.chat, antigravityQuotaEnabled: true } }))
   const indicator = await screen.findByRole('button', { name: 'CLI 账号与额度' })
   expect(indicator).toHaveAttribute('title', '剩余 60%')
+  expect(get).toHaveBeenLastCalledWith(agent.id, null, 'automatic')
 
   let reply!: (value: Account) => void
   get.mockReturnValueOnce(new Promise<Account>(resolve => { reply = resolve }))
   let refresh!: Promise<void>
   await act(async () => { refresh = refreshCliAccount(agent.id) })
   expect(get).toHaveBeenLastCalledWith(agent.id, null, 'refresh')
-  act(() => listener(settings))
+  const listener = vi.mocked(subscribeSettings).mock.calls[0][0]
+  act(() => listener({ ...settings, chat: { ...settings.chat, antigravityQuotaEnabled: false } }))
   await act(async () => { reply(reading); await refresh })
   expect(screen.queryByRole('button', { name: 'CLI 账号与额度' })).not.toBeInTheDocument()
   get.mockClear()
@@ -255,4 +252,29 @@ it('treats epoch-zero reset timestamps as unknown and renders plan badges, count
   expect(screen.getAllByText('重置时间未知')).toHaveLength(2)
   expect(screen.getByText('59,877.35')).toBeVisible()
   expect(screen.getByText('2 张可用')).toBeVisible()
+})
+
+it('uses opacity ring loading instead of box-shadow pulse on the quota svg during refresh', async () => {
+  const agent = { id: 'pulse-cli', name: 'Pulse CLI', capabilities }
+  get.mockResolvedValueOnce({
+    agentId: agent.id, account: null, credits: null, unavailable: null, checkedAt: 1,
+    windows: [{ name: 'five_hour', usedPercent: 10, resetsAt: null, windowDurationMins: 300 }],
+  })
+  render(<ExternalCliAccount agent={agent} />)
+  const trigger = await screen.findByRole('button', { name: 'CLI 账号与额度' })
+  let finishRefresh!: (value: Account) => void
+  get.mockReturnValueOnce(new Promise<Account>(resolve => { finishRefresh = resolve }))
+  let pending!: Promise<void>
+  act(() => { pending = refreshCliAccount(agent.id) })
+  const svg = trigger.querySelector('svg')
+  expect(svg).toHaveClass('kv-ring-loading')
+  expect(svg).not.toHaveClass('chat-motion-soft-pulse')
+  await act(async () => {
+    finishRefresh({
+      agentId: agent.id, account: null, credits: null, unavailable: null, checkedAt: 2,
+      windows: [{ name: 'five_hour', usedPercent: 10, resetsAt: null, windowDurationMins: 300 }],
+    })
+    await pending
+  })
+  expect(svg).not.toHaveClass('kv-ring-loading')
 })

@@ -93,9 +93,10 @@ export function TerminalPanel({ workdir, active, lang }: TerminalPanelProps) {
     if (!container) return
 
     let disposed = false
+    let creating = true
     const unlisteners: UnlistenFn[] = []
-    /** create resolve 前到达的输出：先攒着，拿到 sessionId 后补写（否则丢首个 prompt）。 */
-    const pendingOutput: string[] = []
+    /** create resolve 前到达的输出：连同 sessionId 暂存，拿到本次 sessionId 后仅回放本会话输出，避免跨终端串流与退出后泄漏。 */
+    const pendingOutput: Array<{ sessionId: string; data: string }> = []
 
     const term = new Terminal({
       fontSize: 12,
@@ -129,8 +130,8 @@ export function TerminalPanel({ workdir, active, lang }: TerminalPanelProps) {
     void listen<{ sessionId: string; data: string }>(TERMINAL_OUTPUT_EVENT, (event) => {
       if (event.payload.sessionId === sessionIdRef.current) {
         term.write(event.payload.data)
-      } else if (!sessionIdRef.current) {
-        pendingOutput.push(event.payload.data)
+      } else if (creating) {
+        pendingOutput.push(event.payload)
       }
     }).then((unlisten) => {
       if (disposed) unlisten()
@@ -158,16 +159,22 @@ export function TerminalPanel({ workdir, active, lang }: TerminalPanelProps) {
         saneDim(dims?.rows, 24, 1),
       )
       .then(({ sessionId }) => {
+        creating = false
         // resolve 时面板已卸载：会话立刻关掉，不留孤儿。
         if (disposed) {
+          pendingOutput.length = 0
           void dockApi.terminalClose(sessionId).catch(() => {})
           return
         }
         sessionIdRef.current = sessionId
-        for (const chunk of pendingOutput) term.write(chunk)
+        for (const chunk of pendingOutput) {
+          if (chunk.sessionId === sessionId) term.write(chunk.data)
+        }
         pendingOutput.length = 0
       })
       .catch((err) => {
+        creating = false
+        pendingOutput.length = 0
         if (!disposed) term.writeln(`\x1b[31m${String(err)}\x1b[0m`)
       })
 

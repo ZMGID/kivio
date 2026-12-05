@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it } from 'vitest'
+import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import { lifecycleSubagentProvider } from './segments'
 import { ToolCallBlock } from './ToolCallBlock'
 import { MessageBubble } from './MessageBubble'
@@ -60,6 +61,11 @@ describe('OpenCode subagent timeline', () => {
         description: 'Inspect source', subagent_type: 'explore', prompt: 'Read the code',
       },
     } }))).toBeNull()
+    expect(lifecycleSubagentProvider(call({ name: 'Inspect source', arguments: {
+      sessionUpdate: 'tool_call_update', kind: 'think', rawInput: {
+        description: 'Inspect source', subagent_type: 'explore', prompt: 'Read the code',
+      },
+    } }), 'opencode')).toBe('opencode')
     expect(lifecycleSubagentProvider(call({ source: 'native' }))).toBeNull()
     expect(lifecycleSubagentProvider(call({ source: 'mcp' }))).toBeNull()
     expect(lifecycleSubagentProvider(call({ arguments: { sessionUpdate: 'tool_call', kind: 'execute', rawInput: { command: 'echo subagent' } } }))).toBeNull()
@@ -127,5 +133,39 @@ describe('OpenCode subagent timeline', () => {
     const dialog = within(screen.getByRole('dialog'))
     expect(dialog.getByText('Partial findings')).toBeVisible()
     expect(dialog.getByRole('alert')).toHaveTextContent('Worker failed')
+  })
+
+  it('unwraps OpenCode 1.x <task_result> output and extracts metadata model objects', () => {
+    const v1: ToolCallRecord = {
+      id: 'oc-v1',
+      name: 'Audit subagents',
+      source: 'external_cli',
+      status: 'success',
+      arguments: {
+        sessionUpdate: 'tool_call',
+        title: 'Audit subagents',
+        kind: 'think',
+        rawInput: {
+          description: 'Audit subagents',
+          subagent_type: 'explore',
+          prompt: 'Inspect all CLI subagent adapters',
+        },
+        rawOutput: {
+          metadata: {
+            sessionId: 'ses_v1_child',
+            model: { providerID: 'anthropic', modelID: 'claude-sonnet-4-6' },
+          },
+        },
+      },
+      result_preview: 'task_id: ses_v1_child (for resuming to continue this task if needed)\n\n<task_result>\nOPENCODE_V1_REPORT_OK\n</task_result>',
+    }
+    render(<ExternalSubagentRuntimeContext.Provider value="opencode">
+      <ToolCallBlock toolCall={v1} />
+    </ExternalSubagentRuntimeContext.Provider>)
+    fireEvent.click(screen.getByRole('button', { name: 'Audit subagents 已完成' }))
+    const dialog = within(screen.getByRole('dialog'))
+    expect(dialog.getByText('anthropic/claude-sonnet-4-6')).toBeVisible()
+    expect(dialog.getByText('OPENCODE_V1_REPORT_OK')).toBeVisible()
+    expect(dialog.queryByText(/<task_result>|task_id:/)).not.toBeInTheDocument()
   })
 })

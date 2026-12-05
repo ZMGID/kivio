@@ -16,15 +16,25 @@ pub fn build_antigravity_args(
     args
 }
 
+pub(crate) fn antigravity_launch_sandbox(sandbox: Option<&str>) -> Option<&str> {
+    match sandbox.map(str::trim) {
+        None | Some("" | "always-proceed") => None,
+        // `accept-edits` and `plan` share identical launch argv (no `--sandbox` or
+        // `--dangerously-skip-permissions`) and switch in-session via ACP `mode_set_rpc`.
+        Some("accept-edits" | "plan") => Some("acp-mode"),
+        Some(other) => Some(other),
+    }
+}
+
 fn append_launch_settings(
     args: &mut Vec<String>,
     ctx: &RuntimeContext,
     options: &RuntimeBuildOptions,
 ) {
-    match options.sandbox.as_deref().map(str::trim) {
+    match antigravity_launch_sandbox(options.sandbox.as_deref()) {
         Some("sandbox") => args.push("--sandbox".into()),
-        None | Some("" | "always-proceed") => args.push("--dangerously-skip-permissions".into()),
-        _ => {}
+        None => args.push("--dangerously-skip-permissions".into()),
+        Some(_) => {}
     }
     for dir in &ctx.extra_allowed_dirs {
         args.extend(["--add-dir".into(), dir.clone()]);
@@ -99,8 +109,8 @@ pub const ANTIGRAVITY_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     // Fetches the remote catalog; the desktop's first probe can exceed 30s.
     list_models_timeout_secs: Some(60),
     models_from_stderr: false,
-    model_probe: None,
-    model_probe_args: None,
+    model_probe: Some(super::super::types::ModelProbeStrategy::AntigravityAcp),
+    model_probe_args: Some(&["acp"]),
     current_config: super::super::types::CurrentConfigStrategy::None,
     provider_profile: super::super::types::ProviderProfileStrategy::Environment,
     native_providers: super::super::types::NativeProviderStrategy::None,
@@ -109,7 +119,7 @@ pub const ANTIGRAVITY_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     error_policy: super::super::types::AgentErrorPolicy::login("agy"),
     launch: super::super::types::AgentLaunchPolicy::DEFAULT,
     instructions_via_launch_flag: false,
-    compact_prompt: None,
+    compact_prompt: Some("/compact"),
     install: super::super::types::AgentInstallSpec {
         npm_package: None,
         npm_install_args: &[],
@@ -140,22 +150,16 @@ pub const ANTIGRAVITY_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     prompt_input_format: PromptInputFormat::Text,
     stream_format: StreamFormat::AntigravityAcp,
     resumes_session_via_cli: true,
-    image_input: CapabilitySupport::Fallback,
+    image_input: CapabilitySupport::Native,
     steering: CapabilitySupport::Unavailable,
     follow_up: CapabilitySupport::Fallback,
     rewind: RewindStrategy::Replay,
     account: Some(AccountProbe {
-        args: &[
-            "-p",
-            "/usage",
-            "--output-format",
-            "json",
-            "--print-timeout",
-            "20s",
-        ],
+        // Print-mode /usage can open browser sign-in when the CLI is signed out.
+        args: &["usage", "--json"],
         protocol: AccountProtocol::AntigravityUsage,
     }),
-    image_mime_whitelist: &[],
+    image_mime_whitelist: &["image/bmp", "image/jpeg", "image/png", "image/webp"],
     build_args: build_antigravity_args,
 };
 
@@ -225,5 +229,23 @@ mod tests {
             assert!(args.windows(2).any(|w| w == ["--model", model]));
             assert!(!args.iter().any(|v| v == "--effort"));
         }
+    }
+
+    #[test]
+    fn antigravity_def_uses_native_acp_images_and_normalizes_default_sandbox() {
+        assert_eq!(ANTIGRAVITY_AGENT_DEF.image_input, CapabilitySupport::Native);
+        assert_eq!(
+            ANTIGRAVITY_AGENT_DEF.image_mime_whitelist,
+            &["image/bmp", "image/jpeg", "image/png", "image/webp"]
+        );
+        assert_eq!(antigravity_launch_sandbox(None), None);
+        assert_eq!(antigravity_launch_sandbox(Some("")), None);
+        assert_eq!(antigravity_launch_sandbox(Some("always-proceed")), None);
+        assert_eq!(antigravity_launch_sandbox(Some("sandbox")), Some("sandbox"));
+        assert_eq!(antigravity_launch_sandbox(Some("plan")), Some("acp-mode"));
+        assert_eq!(
+            antigravity_launch_sandbox(Some("accept-edits")),
+            Some("acp-mode")
+        );
     }
 }

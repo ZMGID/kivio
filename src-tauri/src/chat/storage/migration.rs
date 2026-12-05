@@ -256,6 +256,16 @@ pub fn resolve_conversation_working_directory(
     if let Some(worktree) = conversation.worktree.as_ref() {
         return Ok(PathBuf::from(&worktree.path));
     }
+    if let Some(bot_id) = conversation
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if let Ok(home) = crate::bots::resolve_bot_home(app, bot_id) {
+            return Ok(home);
+        }
+    }
     if let Some(project) = resolve_conversation_project(app, conversation)? {
         let root = project
             .root_path
@@ -270,7 +280,16 @@ pub fn resolve_conversation_working_directory(
             })?;
         return Ok(PathBuf::from(root));
     }
+    if let Some(cwd) = conversation
+        .external_cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        return Ok(PathBuf::from(cwd));
+    }
     crate::native_tools::ordinary_workspace_directory(ordinary_working_root, &conversation.id)
+        .map(crate::utils::strip_windows_verbatim_prefix)
 }
 
 pub fn resolve_conversation_project(

@@ -1,5 +1,33 @@
 import { expect, test } from '@playwright/test'
 
+test('selects an advertised Antigravity command and opens the subagent roster from /agents', async ({ page }) => {
+  await page.addInitScript(() => {
+    const report = { version: 1, agent: 'antigravity', command: 'agents', output: 'reviewer' }
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([{
+      id: 'conv_agy', title: 'Antigravity workspace', created_at: 1, updated_at: 1, revision: 1,
+      provider_id: '', model: '', agent_runtime: { kind: 'external', externalAgentId: 'antigravity' },
+      messages: [
+        { id: 'query', role: 'user', content: '/agents', timestamp: 1 },
+        { id: 'report', role: 'assistant', timestamp: 2, stream_outcome: 'completed',
+          content: '```kivio-cli-report\n' + JSON.stringify(report) + '\n```' },
+      ],
+    }]))
+  })
+  await page.goto('/#chat')
+  await page.evaluate(async () => {
+    const { chatApi } = await import('/src/chat/api.ts')
+    chatApi.listExternalCliSlashCommands = async () => ({ supportsSlashCommands: true,
+      commands: [{ name: 'swarm', slash: '/swarm', description: 'Parallel workers' }] })
+  })
+  await page.getByRole('button', { name: 'Antigravity workspace', exact: true }).click()
+  await page.getByRole('button', { name: /View subagents in this conversation|查看此对话的子代理/ }).click()
+  await expect(page.locator('[data-task-scroll]')).toBeVisible()
+  const editor = page.locator('[contenteditable="true"][role="textbox"]').first()
+  await editor.fill('/swa')
+  await page.getByRole('option', { name: /swarm/i }).click()
+  await expect(editor).toContainText('/swarm')
+})
+
 test('keeps the effort fill and knob on the previewed step while dragging in either direction', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('kivio.chat.lastAgentRuntime', JSON.stringify({ kind: 'external', externalAgentId: 'codex' }))
@@ -145,7 +173,7 @@ test('sends the renumbered image reference with the remaining files', async ({ p
   await expect(composer.getByTitle('second.png', { exact: true })).toHaveCount(0)
 
   await composer.click()
-  await composer.fill('甲乙')
+  await composer.fill('ab')
   await expectTextCaret(composer, 2)
   await page.keyboard.press('ArrowLeft')
   await expectTextCaret(composer, 1)
@@ -154,7 +182,20 @@ test('sends the renumbered image reference with the remaining files', async ({ p
     clipboardData.setData('text/plain', 'C:/screenshots/notes.pdf')
     editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
   })
-  await expect(composer).toHaveText('甲notes.pdf乙')
+  const fileLabel = composer.getByTitle('notes.pdf', { exact: true })
+  await expect(fileLabel).toBeVisible()
+  const offset = await fileLabel.evaluate(label => {
+    const name = document.createTreeWalker(label, NodeFilter.SHOW_TEXT).nextNode()
+    const top = text => {
+      const range = document.createRange()
+      range.setStart(text, 0)
+      range.setEnd(text, 1)
+      return range.getBoundingClientRect().top
+    }
+    return Math.abs(top(name) - top(label.nextSibling))
+  })
+  expect(offset).toBeLessThanOrEqual(1)
+  await expect(composer).toHaveText('anotes.pdf 2.0 KBb')
 })
 
 test('arrow keys move through wrapped text before browsing prompt history', async ({ page }) => {
@@ -194,6 +235,39 @@ test('arrow keys move through wrapped text before browsing prompt history', asyn
   await clickCaret((await composer.textContent()).length - 1, 'right')
   await page.keyboard.press('ArrowDown')
   await expect(composer).toHaveText(draft)
+})
+
+test('wraps long text in a narrow composer without a horizontal scrollbar', async ({ page }) => {
+  await page.goto('/scripts/fixtures/chat-composer.html')
+  await page.locator('#root').evaluate(root => { root.style.width = '320px' })
+  const composer = page.getByRole('textbox')
+  const draft = 'x'.repeat(800)
+  await composer.fill(draft)
+  await expect(composer).toHaveText(draft)
+  const { clientHeight, offsetHeight, scrollHeight } = await composer.evaluate(editor => ({
+    clientHeight: editor.clientHeight,
+    offsetHeight: editor.offsetHeight,
+    scrollHeight: editor.scrollHeight,
+  }))
+  expect(scrollHeight).toBeGreaterThan(clientHeight)
+  expect(clientHeight).toBe(offsetHeight)
+})
+
+test('keeps a long file search error readable in the mention menu', async ({ page }) => {
+  await page.goto('/scripts/fixtures/chat-composer.html')
+  const error = `Cannot open /workspace/${'longprojectdirectory'.repeat(34)}`
+  await page.evaluate(async error => {
+    const { dockApi } = await import('/src/chat/dock/api.ts')
+    dockApi.resolveCwd = async () => { throw new Error(error) }
+  }, error)
+  await page.getByRole('textbox').fill('@report')
+  const menu = page.getByRole('listbox')
+  await expect(menu).toHaveText(error)
+  const { clientWidth, scrollWidth } = await menu.evaluate(element => ({
+    clientWidth: element.clientWidth,
+    scrollWidth: element.scrollWidth,
+  }))
+  expect(scrollWidth).toBe(clientWidth)
 })
 
 test('pastes over the captured selection and keeps later typing after a pending image', async ({ page }) => {

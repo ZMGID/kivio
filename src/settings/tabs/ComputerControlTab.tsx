@@ -126,7 +126,7 @@ function detectControls(skillScanPaths: string[]): Promise<ControlDetectionSnaps
 
 type ControlOperation = {
   pending: { tool: Tool; kind: 'install' | 'update' | 'toggle' } | null
-  error: { kind: 'install' | 'update'; detail: string } | null
+  error: { kind: 'install' | 'update' | 'toggle'; detail: string } | null
   detectionRevision: number
 }
 
@@ -164,7 +164,7 @@ async function runControlOperation(
     const detail = typeof cause === 'string' ? cause : cause instanceof Error ? cause.message : ''
     publishOperation({
       ...controlOperation,
-      error: { kind: kind === 'install' ? 'install' : 'update', detail },
+      error: { kind, detail },
     })
   } finally {
     publishOperation({ ...controlOperation, pending: null })
@@ -207,10 +207,17 @@ export function ComputerControlTab({ lang, tools, onChange }: {
   const updating = operation.pending?.kind === 'update' ? operation.pending.tool : null
   const error = operation.error
     ? operation.error.kind === 'install'
-      ? (zh ? '安装失败，请稍后重试。' : 'Installation failed. Please try again.')
-      : operation.error.detail
-        ? `${zh ? '更新失败' : 'Update failed'}：${operation.error.detail.slice(0, 240)}`
-        : (zh ? '更新失败，请稍后重试。' : 'Update failed. Please try again.')
+      ? [
+          zh ? '安装失败，请稍后重试。' : 'Installation failed. Please try again.',
+          operation.error.detail?.slice(0, 240),
+        ].filter(Boolean).join('\n')
+      : operation.error.kind === 'toggle'
+        ? operation.error.detail
+          ? `${zh ? '操作失败' : 'Operation failed'}：${operation.error.detail.slice(0, 240)}`
+          : (zh ? '操作失败，请稍后重试。' : 'Operation failed. Please try again.')
+        : operation.error.detail
+          ? `${zh ? '更新失败' : 'Update failed'}：${operation.error.detail.slice(0, 240)}`
+          : (zh ? '更新失败，请稍后重试。' : 'Update failed. Please try again.')
     : ''
   const latest = useRef({ tools, onChange })
   const mounted = useRef(false)
@@ -257,6 +264,7 @@ export function ComputerControlTab({ lang, tools, onChange }: {
     return runControlOperation(tool, 'install', paths, async () => {
       if (tool === 'ego-lite') {
         const result = await api.pluginsRunOfficialInstall(tool)
+        if (!result.ok) throw new Error(result.message || 'Plugin installation failed')
         updatePluginInDetectionCache(paths, result.status)
         await refreshSettings().catch(() => undefined)
       } else {
@@ -278,6 +286,7 @@ export function ComputerControlTab({ lang, tools, onChange }: {
     const paths = [...latest.current.tools.skillScanPaths]
     return runControlOperation(id, 'toggle', paths, async () => {
       const result = await api.pluginsSetEnabled(id, enabled)
+      if (!result.ok) throw new Error(result.message || 'Plugin toggle failed')
       updatePluginInDetectionCache(paths, result.status)
       await refreshSettings().catch(() => undefined)
     })

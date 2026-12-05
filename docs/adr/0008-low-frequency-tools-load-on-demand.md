@@ -29,7 +29,7 @@ Kivio 一轮运行中途不能新增工具定义，所以只能复用已有工�
 - `web_search`、`ask_user`、`todo_write`、`grep` 固定常驻：OMP issue #5973 证明模型不会通过设备协议调用网页搜索；交互和清单工具与宿主集成，隐藏后失去作用。
 - Goal 与 `save_plan` 由会话状态决定是否出现，已经按模式追加，不再加一层。
 
-按需：`automation`、`schedule`、`kivio_inspect`、`kivio_configure`、`html_render`、`html_preview`、`bash_output`、`kill_background`、`eval`、`memory_*`、`advisor`、`knowledge_search`。新增内置工具默认按需，需要常驻须说明理由并更新本文。
+按需：`automation`、`schedule`、`kivio_inspect`、`kivio_configure`、`html_render`、`html_preview`、`bash_output`、`kill_background`、`eval`、`memory_*`、`advisor`、`knowledge_search`、对话编排与跨 CLI 委派工具（`orchestrator_capabilities`、`delegate_task`、`create_threads`、`task_status`、`task_cancel`、`kivio_thread_*`、`kivio_submit_output`）。新增内置工具默认按需，需要常驻须说明理由并更新本文。
 
 MCP 工具本决定不改变：仍按服务器配置进入工具列表。是否将 MCP 也改为按需另行决定。
 

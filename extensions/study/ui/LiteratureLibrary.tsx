@@ -799,7 +799,7 @@ function LiteratureLibrary({
             <div className="literature-filters" id="literature-filters" aria-label="文献筛选">
               <div className="literature-filter-heading">
                 <label className="literature-membership">
-                  <input type="checkbox" checked={unfiledOnly} onChange={(e) => setUnfiledOnly(e.target.checked)} />
+                  <input type="checkbox" className="kv-checkbox" checked={unfiledOnly} onChange={(e) => setUnfiledOnly(e.target.checked)} />
                   尚未加入文献集
                 </label>
                 {(tags.length > 0 || unfiledOnly) && (
@@ -826,6 +826,7 @@ function LiteratureLibrary({
                   {multiselect && <th className="literature-check-column">
                     <input
                       type="checkbox"
+                      className="kv-checkbox"
                       aria-label="全选当前列表"
                       checked={
                         filtered.length > 0 &&
@@ -856,6 +857,7 @@ function LiteratureLibrary({
                     {multiselect && <td onClick={(e) => e.stopPropagation()}>
                       <input
                         type="checkbox"
+                        className="kv-checkbox"
                         aria-label={`选择 ${item.name}`}
                         checked={selected.includes(item.id)}
                         onChange={(e) =>
@@ -1139,6 +1141,7 @@ function LiteratureLibrary({
                   <label key={c.id} className="literature-membership">
                     <input
                       type="checkbox"
+                      className="kv-checkbox"
                       checked={doc.collectionIds?.includes(c.id) ?? false}
                       onChange={(e) =>
                         change(doc.id, (d) => ({

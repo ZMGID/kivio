@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { ArrowLeft, ArrowRight, Check } from 'lucide-react'
-import { type Settings, type SettingsVersion } from '../api/tauri'
-import { getSettingsSnapshotCached, saveSettingsSnapshotCached, updateSettingsCached } from '../api/settingsCache'
+import { isSettingsVersionConflict, type Settings, type SettingsVersion } from '../api/tauri'
+import {
+  getSettingsSnapshotCached,
+  refreshSettingsSnapshot,
+  saveSettingsSnapshotCached,
+  subscribeSettingsSnapshot,
+  updateSettingsCached,
+} from '../api/settingsCache'
+import { rebaseSettingsDraft } from '../settings/public/providers'
 import { i18n, type I18n, type Lang } from '../components/i18n'
 import { usesNativeTitlebar } from '../utils/windowPlatform'
 import { Button } from '../components/Button'
@@ -15,6 +22,10 @@ import { HotkeyStep } from './steps/HotkeyStep'
 import { ProviderStep } from './steps/ProviderStep'
 import { WebSearchStep } from './steps/WebSearchStep'
 import { WelcomeStep } from './steps/WelcomeStep'
+import '../styles/onboarding.css'
+import '../styles/onboarding-welcome.css'
+import '../styles/onboarding-steps.css'
+import '../styles/onboarding-motion.css'
 
 type OnboardingShellProps = {
   onComplete: () => void
@@ -56,6 +67,9 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
   const [skipConfirmOpen, setSkipConfirmOpen] = useState(false)
   const [providerBypass, setProviderBypass] = useState(false)
   const settingsVersionRef = useRef<SettingsVersion | null>(null)
+  const baseSettingsRef = useRef<Settings | null>(null)
+  const settingsRef = useRef<Settings | null>(null)
+  settingsRef.current = settings
   /** 已保存的主题选择。外观步只做预览；未保存就离开时恢复它。 */
   const savedThemeRef = useRef<ThemeSelection | null>(null)
 
@@ -71,6 +85,7 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
       const snapshot = await getSettingsSnapshotCached()
       const loaded = snapshot.settings
       settingsVersionRef.current = snapshot.version
+      baseSettingsRef.current = loaded
       savedThemeRef.current = { theme: loaded.theme, themeColor: loaded.themeColor, customThemes: loaded.customThemes }
       // 首次运行按系统语言自动设定界面语言（欢迎页起即本地化）；但若用户此前已选过语言
       // （如重跑引导的老用户），沿用其选择，不要用系统 locale 覆盖。
@@ -90,6 +105,28 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
     void loadSettings()
   }, [loadSettings])
 
+  // 订阅后端设置版本推进（如 OAuth 授权或窗口聚焦同步），用三路合并保留引导页内已有修改。
+  useEffect(() => subscribeSettingsSnapshot((snapshot) => {
+    if (!baseSettingsRef.current || !settingsVersionRef.current) return
+    if (snapshot.version === settingsVersionRef.current) return
+    const prevBase = baseSettingsRef.current
+    settingsVersionRef.current = snapshot.version
+    baseSettingsRef.current = snapshot.settings
+    setSettings((current) => (current ? rebaseSettingsDraft(prevBase, current, snapshot.settings) : current))
+  }), [])
+
+  useEffect(() => {
+    if (!skipConfirmOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      setSkipConfirmOpen(false)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [skipConfirmOpen])
+
   // 主题预览：草稿里的明暗与主题色直接画到窗口上（同步于提交，供外观步的揭幕过渡截取新画面）。
   // 保存成功后由宿主按已保存设置重新应用；未保存就卸载时恢复原主题。
   const previewTheme = settings?.theme
@@ -104,8 +141,11 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
     if (saved) applyThemeSettings(saved)
   }, [])
 
-  const updateSettings = useCallback((next: Settings) => {
-    setSettings(next)
+  const updateSettings = useCallback((next: Settings | ((prev: Settings) => Settings)) => {
+    setSettings((prev) => {
+      if (typeof next === 'function') return prev ? next(prev) : prev
+      return next
+    })
   }, [])
 
   const providerValidation = useMemo(
@@ -117,17 +157,35 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
   const canGoNext = stepId !== 'provider' || canAdvanceFromProvider
 
   const persistSettings = useCallback(async (status: 'completed' | 'skipped') => {
-    if (!settings) return false
+    const draft = settingsRef.current
+    if (!draft) return false
     setSaving(true)
     setSaveError(null)
     try {
-      const expectedVersion = settingsVersionRef.current
+      let candidate = draft
+      let expectedVersion = settingsVersionRef.current
       if (!expectedVersion) throw new Error('Settings version is unavailable')
-      const saved = await saveSettingsSnapshotCached({
-        ...settings,
-        onboardingStatus: status,
-      }, expectedVersion)
+      let saved
+      try {
+        saved = await saveSettingsSnapshotCached({
+          ...candidate,
+          onboardingStatus: status,
+        }, expectedVersion)
+      } catch (conflictErr) {
+        if (!isSettingsVersionConflict(conflictErr)) throw conflictErr
+        const latest = await refreshSettingsSnapshot()
+        const prevBase = baseSettingsRef.current ?? latest.settings
+        candidate = rebaseSettingsDraft(prevBase, candidate, latest.settings)
+        settingsVersionRef.current = latest.version
+        baseSettingsRef.current = latest.settings
+        expectedVersion = latest.version
+        saved = await saveSettingsSnapshotCached({
+          ...candidate,
+          onboardingStatus: status,
+        }, expectedVersion)
+      }
       settingsVersionRef.current = saved.version
+      baseSettingsRef.current = saved.settings
       savedThemeRef.current = {
         theme: saved.settings.theme,
         themeColor: saved.settings.themeColor,
@@ -145,7 +203,7 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
     } finally {
       setSaving(false)
     }
-  }, [onSettingsChange, settings])
+  }, [onSettingsChange])
 
   const handleSkip = useCallback(async () => {
     const ok = await persistSettings('skipped')
@@ -349,6 +407,7 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
       {skipConfirmOpen ? (
         <div
           className="kv-modal-backdrop kv-modal-backdrop--portal"
+          data-own-escape
           data-tauri-drag-region="false"
           onMouseDown={(event) => {
             if (event.target === event.currentTarget) setSkipConfirmOpen(false)
@@ -356,8 +415,9 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
         >
           <div
             className="kv-modal"
-            role="dialog"
+            role="alertdialog"
             aria-modal="true"
+            aria-label={t.onboardingSkipConfirmTitle}
             data-tauri-drag-region="false"
             onMouseDown={(event) => event.stopPropagation()}
           >

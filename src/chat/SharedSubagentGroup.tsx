@@ -7,6 +7,7 @@ import { useLang } from '../components/i18n'
 import { SubagentDialog } from './AgentHub'
 import { AgentOutput, AgentProgress, AgentStatus } from './AgentProgress'
 import { formatWorkDuration } from './segments'
+import { timeLabel } from './mediaFormat'
 import { useWorkDisclosure } from './workDisclosure'
 import './AgentHub.css'
 
@@ -21,6 +22,8 @@ export type SharedSubagentMember = {
   activity?: string
   startedAt?: number
   completedAt?: number
+  /** Time the parent received this task's completion notice, in milliseconds. */
+  reportedAt?: number
   durationMs?: number
   task?: string
   result?: string
@@ -121,7 +124,7 @@ export function SharedSubagentGroup({ members, live = false, disclosureId, flat 
   const grouped = !flat && count > 1
   const title = zh ? `${count} 个子代理` : `${count} subagents`
   const showMembers = !grouped || expanded
-  return <section data-subagent-group="" data-has-details={members.some(member => member.onOpen)}
+  return <section data-subagent-group="" data-has-details={members.some(member => member.onOpen && member.reportedAt == null)}
     className={`not-prose min-w-0${live ? ' chat-motion-bubble-in' : ''}`}>
     {grouped && <button type="button" className="kv-subagent-line kv-subagent-heading" aria-label={title} aria-describedby={summaryId}
       aria-controls={bodyId} aria-expanded={expanded} data-chat-disclosure
@@ -148,16 +151,18 @@ export function SharedSubagentGroup({ members, live = false, disclosureId, flat 
         const progress = subagentProgress(member.progress)
         const currentActivity = member.activity || progress?.currentToolIntent || progress?.currentTool || progress?.stage
         const hint = member.error || (member.state === 'running' ? currentActivity : member.result)
-          || progress?.preview || progress?.recentOutput?.at(-1) || member.task
+          || progress?.preview || progress?.recentOutput?.at(-1) || member.activity || member.task
         const summary = hint?.trim().replace(/\s+/g, ' ')
         const preview = summary && summary.length > 160 ? `${summary.slice(0, 160).trimEnd()}…` : summary
         const detailsLabel = zh ? `查看详情 ${member.name}` : `View details for ${member.name}`
         const previewId = `${bodyId}-preview-${index}`
         const statusId = `${bodyId}-status-${index}`
+        const isCompletionNotice = member.reportedAt != null
         const describedBy = [member.onOpen && statusId, preview && previewId].filter(Boolean).join(' ')
-        const status = <span id={statusId}>
+        const status = <span id={statusId} className="shrink-0">
           <AgentStatus state={member.state} zh={zh} label={member.statusLabel} />
         </span>
+        const name = <span className="truncate font-medium">{member.name}</span>
         const showDetails = () => {
           setExpanded(true)
           setHoverId(null)
@@ -172,14 +177,17 @@ export function SharedSubagentGroup({ members, live = false, disclosureId, flat 
             aria-haspopup={member.onOpen ? undefined : 'dialog'} onClick={member.onOpen ?? showDetails}>
             <SubagentProvider provider={member.provider} state={member.state} />
             <span className="kv-subagent-row-text">
-              <span className="truncate font-medium">{member.name}</span>
-              {preview ? <span id={previewId} aria-hidden="true" className="truncate kv-subagent-preview" data-error={Boolean(member.error)}>{preview}</span> : status}
+              {isCompletionNotice ? <span className="flex min-w-0 items-baseline gap-2">{name}{status}</span> : name}
+              {preview && <span id={previewId} aria-hidden="true" className="truncate kv-subagent-preview" data-error={Boolean(member.error)}>{preview}</span>}
+              {!isCompletionNotice && !preview && status}
             </span>
-            {preview && <span className={member.state === 'completed' && member.provider ? 'sr-only' : 'shrink-0'}>{status}</span>}
-            <Elapsed duration={elapsed[index]} decorative />
+            {!isCompletionNotice && preview && <span className={member.state === 'completed' && member.provider ? 'sr-only' : 'shrink-0'}>{status}</span>}
+            {member.reportedAt != null
+              ? <time className="kv-subagent-elapsed" dateTime={new Date(member.reportedAt).toISOString()}>{timeLabel(member.reportedAt, zh)}</time>
+              : <Elapsed duration={elapsed[index]} decorative />}
             <ChevronRight size={14} className="kv-subagent-chevron" aria-hidden="true" />
           </button>
-          {member.onOpen && <IconButton label={detailsLabel} variant="ghost" size="xs" className="kv-subagent-details" aria-haspopup="dialog" onClick={showDetails}>
+          {member.onOpen && member.reportedAt == null && <IconButton label={detailsLabel} variant="ghost" size="xs" className="kv-subagent-details" aria-haspopup="dialog" onClick={showDetails}>
             <List size={14} aria-hidden="true" />
           </IconButton>}
           {hoverId === member.id && <div className="kv-subagent-hover" aria-hidden="true">

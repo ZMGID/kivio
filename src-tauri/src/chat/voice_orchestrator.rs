@@ -245,7 +245,9 @@ async fn send_and_answer(app: &AppHandle, id: &str, request: String) -> Result<S
         send_user_message_when_idle(app, id, request, receiver, &|| true, &|| {}, &|| {}).await;
     drop(sender);
     let user_id = match outcome? {
-        QueuedSendOutcome::Sent { user_message_id } => user_message_id,
+        QueuedSendOutcome::Sent {
+            user_message_id, ..
+        } => user_message_id,
         QueuedSendOutcome::Cancelled => return Err("发送已取消".into()),
         QueuedSendOutcome::Interrupted => return Err("回复已中断".into()),
     };
@@ -475,6 +477,7 @@ pub(super) async fn create_thread(
             thinking_level,
             cwd: None,
             worktree: None,
+            bot_id: None,
         }),
     )
     .await?;

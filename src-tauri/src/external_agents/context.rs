@@ -816,6 +816,7 @@ mod tests {
             folder: None,
             project_id: None,
             set_id: None,
+            bot_id: None,
             context_state: ConversationContextState::default(),
             agent_plan_state: AgentPlanState::default(),
             goal_state: None,
@@ -835,6 +836,7 @@ mod tests {
         ChatMessage {
             turn_model: None,
             turn_diff: None,
+            delegation_task_id: None,
             irc_message: None,
             id: id.to_string(),
             role: role.to_string(),

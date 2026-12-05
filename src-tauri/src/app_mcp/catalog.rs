@@ -18,7 +18,7 @@ pub(super) fn discovery_definitions(scope: ToolScope, schedules: bool) -> [Value
     let services = if matches!(scope, ToolScope::Voice) {
         ""
     } else {
-        " Find Kivio services for web search, webpage fetching, knowledge base search and image generation when configured."
+        " Search by name or purpose: threads and tasks (kivio_thread_*, create_threads, task_cancel), Bot items/memory/peer messaging (bot_items, bot_memory_forget, bot_send), projects, Git worktrees and workflows (kivio_project_*, kivio_worktree_*, kivio_background_*, kivio_workflow), HTML and live browser preview (html_preview, html_render, kivio_preview), GitHub PRs, issues, review guides and CI (pull_request_*, link_pull_request, watch_pull_request, ci_*, *_issue*), mobile devices and simulators (device_*), secrets (request_secret), user messages and attachments (send_to_user, kivio_attachment_*), structured output (kivio_submit_output), linked environments (kivio_environment_links), Kivio settings/theme (kivio_environment, kivio_theme), and configured services (kivio_web_search, kivio_web_fetch, kivio_knowledge_search, kivio_generate_image)."
     };
     let schedule_hint = if schedules {
         " Search for schedule to manage this chat's scheduled tasks and reminders."
@@ -28,7 +28,7 @@ pub(super) fn discovery_definitions(scope: ToolScope, schedules: bool) -> [Value
     [
         json!({
             "name": TOOL_SEARCH,
-            "description": format!("Find available Kivio tools.{schedule_hint}{services} Use names_only with an empty query to list names cheaply, then search by name for parameters. Run deferred tools with tool_call."),
+            "description": format!("Find available Kivio tools.{schedule_hint}{services} Use names_only with an empty query to list names cheaply, then search by name for schemas. Run deferred tools with tool_call, or call them directly by name if dynamically loaded."),
             "inputSchema": {
                 "type": "object",
                 "properties": {"query": {"type": "string", "maxLength": MAX_QUERY_LENGTH},"names_only":{"type":"boolean","default":false}},
@@ -37,7 +37,7 @@ pub(super) fn discovery_definitions(scope: ToolScope, schedules: bool) -> [Value
         }),
         json!({
             "name": TOOL_CALL,
-            "description": "Run a searchable Kivio tool by its exact name. Use tool_search for its inputSchema, then pass its parameters as arguments.",
+            "description": "Run a searchable Kivio tool by its exact name. Call tool_search first when you need its inputSchema, then pass its parameters as arguments.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}},
@@ -201,6 +201,7 @@ impl ToolCatalog {
             .iter()
             .filter_map(|tool| {
                 let name = tool["name"].as_str().unwrap_or_default().to_lowercase();
+                let name_parts: Vec<_> = name.split('_').filter(|part| !part.is_empty()).collect();
                 let description = tool["description"]
                     .as_str()
                     .unwrap_or_default()
@@ -208,13 +209,62 @@ impl ToolCatalog {
                 let score: usize = terms
                     .iter()
                     .map(|&term| {
-                        if name == term {
+                        let synonym_bonus = match term {
+                            "pr" | "prs" if name.contains("pull_request") => 8,
+                            "remind" | "reminder" | "reminders" | "cron" | "timer"
+                                if name == "schedule" =>
+                            {
+                                8
+                            }
+                            "subagent" | "subagents" | "cli"
+                                if matches!(
+                                    name.as_str(),
+                                    "delegate_task"
+                                        | "orchestrator_capabilities"
+                                        | "task_status"
+                                        | "task_cancel"
+                                ) =>
+                            {
+                                6
+                            }
+                            "simulator" | "emulator" | "android" | "ios"
+                                if name.starts_with("device_") =>
+                            {
+                                6
+                            }
+                            "secret" | "secrets" | "password" | "token" | "credential"
+                            | "apikey"
+                                if matches!(
+                                    name.as_str(),
+                                    "request_secret" | "kivio_secret_file"
+                                ) =>
+                            {
+                                8
+                            }
+                            "browser"
+                                if matches!(
+                                    name.as_str(),
+                                    html_render::live::NAME | html_render::HTML_PREVIEW_TOOL
+                                ) =>
+                            {
+                                6
+                            }
+                            _ => 0,
+                        };
+                        let lexical = if name == term {
                             10
+                        } else if name_parts.contains(&term) {
+                            6
                         } else if name.contains(term) {
-                            3
+                            if term.len() >= 3 {
+                                3
+                            } else {
+                                1
+                            }
                         } else {
                             usize::from(description.contains(term))
-                        }
+                        };
+                        synonym_bonus.max(lexical)
                     })
                     .sum();
                 (query.is_empty() || score > 0).then_some((
@@ -607,5 +657,38 @@ mod tests {
         assert_dsh_supported_schema(&cleaned, "oneOf_root");
         assert_eq!(cleaned["oneOf"][0]["properties"]["a"]["type"], "string");
         assert_eq!(cleaned["oneOf"][1]["properties"]["b"]["type"], "string");
+    }
+
+    #[test]
+    fn purpose_synonyms_and_word_parts_rank_target_tools_ahead_of_substring_noise() {
+        let mut searchable: Vec<Value> = Tool::definitions(true)
+            .chain(super::super::workspace::definitions(true))
+            .chain(super::super::developer::definitions(true, true))
+            .chain(super::super::client::ClientTool::definitions(false, true))
+            .collect();
+        searchable.push(super::super::html_render::live::definition());
+        let catalog = ToolCatalog::new(ToolScope::Chat, searchable);
+
+        let top_names = |query: &str| -> Vec<String> {
+            catalog.search(query).structured.unwrap()["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert!(top_names("pr")[0].contains("pull_request"));
+        assert_eq!(top_names("password")[0], "request_secret");
+        assert!(top_names("subagent").contains(&"delegate_task".to_string()));
+        assert!(top_names("emulator")[0].starts_with("device_"));
+        assert!(top_names("browser").contains(&html_render::live::NAME.to_string()));
+        assert!(top_names("ci")[0].starts_with("ci_"));
+
+        let without_schedule = discovery_definitions(ToolScope::Chat, false);
+        let desc = without_schedule[0]["description"].as_str().unwrap();
+        assert!(!desc.contains("schedule"));
+        assert!(desc.contains("pull_request_*"));
+        assert!(desc.contains("request_secret"));
+        assert!(desc.contains("kivio_submit_output"));
     }
 }

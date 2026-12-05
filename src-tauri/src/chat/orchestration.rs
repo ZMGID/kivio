@@ -7,14 +7,17 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::external_agents::{
-    delegation::DelegatedAgent, overrides, registry, spawn::external_agent_available,
+    delegation::{Authority, DelegatedAgent},
+    overrides, registry,
+    spawn::external_agent_available,
+    types::RuntimeAgentDef,
 };
 use crate::state::AppState;
 
 use super::commands::catalog::{create_chat_conversation_configured, ConversationLaunch};
 use super::commands::interaction::{request_scoped_tool_approval, withdraw_tool_confirm};
 use super::orchestration_queue::{
-    ChildTask, DelegationDispatch, OrchestrationQueue, QueueStatus, QueuedMessage,
+    ChildTask, DelegationDispatch, DelegationTurn, OrchestrationQueue, QueueStatus, QueuedMessage,
 };
 use super::repository::{repository, repository_error};
 use super::storage::{load_conversation, resolve_conversation_project};
@@ -53,6 +56,136 @@ pub(crate) enum Tool {
 
 pub(crate) const VOICE_OWNER: &str = "@voice-orchestration";
 pub(super) const WORKSPACE_EVENT_OWNER: &str = "@workspace-event";
+pub(crate) const BOT_EVENT_OWNER: &str = "@bot-event";
+pub(crate) const SUBMIT_OUTPUT_TOOL_NAME: &str = "kivio_submit_output";
+pub(crate) const SUBMIT_OUTPUT_DESCRIPTION: &str = "Submit this turn's structured JSON result in `value` when the prompt requested an output_schema. Validation errors explain what did not match so you can fix `value` and call again; the parent reads the accepted output via task_status.";
+
+pub(crate) fn cli_runtime_instructions(app: &AppHandle, conversation: &Conversation) -> String {
+    let is_child = app
+        .try_state::<OrchestrationQueue>()
+        .is_some_and(|queue| queue.owner(&conversation.id).is_some());
+    if is_read_only(conversation) {
+        return "## Kivio-server tools\nRead-only `Kivio-server` tools are available: call `orchestrator_capabilities` directly, or use `tool_search` + `tool_call` (or direct calls if dynamically loaded) to read threads (`kivio_thread_*`), projects/worktrees (`kivio_project_*`, `kivio_worktree_*`), GitHub PRs/issues/CI, previews (`html_preview`, `html_render`), and configured search/fetch/knowledge services.".into();
+    }
+    if is_child {
+        return "## Kivio delegated task\nCarry out this delegated task directly; do not spawn subagents or call `delegate_task` unless the task explicitly asks. When the prompt specifies a JSON Schema, submit the matching value via `Kivio-server` `tool_call` with `name: \"kivio_submit_output\"` and `arguments: {\"value\": ...}`. Use `tool_search` when you need other `Kivio-server` tools.".into();
+    }
+    cli_orchestration_prompt(conversation.agent_runtime.external_agent_id.as_deref())
+}
+
+fn cli_orchestration_prompt(agent_id: Option<&str>) -> String {
+    let native_tool = match agent_id {
+        Some("claude") => "Use the Claude tool exposed as `Agent` or `Task` in the foreground (`run_in_background: false`).",
+        Some("codex") => "Use `spawn_agent` and wait for its result.",
+        Some("opencode") => "Use the available OpenCode task tool with an allowed subagent.",
+        Some("gemini") => "Invoke a specialist advertised in this Gemini session through its agent tool.",
+        Some("kimi") => "Use Kimi's foreground `Agent`, or `AgentSwarm` for a batch when available.",
+        Some("pi") => "Use the Pi extension's `subagent` only if this session exposes it.",
+        Some("hermes") => "Use Hermes' own `delegate_task` from the delegation toolset. Host delegation uses the separate tool on the Kivio-server MCP server.",
+        Some("grok") => "Use the available Grok `task` or `spawn_subagent` tool and collect its output in this turn.",
+        Some("dsh") => "Use the subagent tool exposed by the active DSH profile, such as `subagent` or `subagent_fork`.",
+        Some("antigravity") => "Use the available Antigravity `invoke_subagent` or `swarm` add action.",
+        _ => "Use the native subagent tool exposed in this session.",
+    };
+    format!(
+        r#"## Kivio-server orchestration & tools
+Ordinary coding tasks need no Kivio-server tools.
+- For parallel work in this turn with the same CLI, provider, checkout and inherited settings, collect the result here. {native_tool} A model from your provider's own catalog qualifies. A role that runs another provider's model requires host delegation. As a child, do the assigned work yourself unless your task explicitly asks for further delegation.
+- Use Kivio-server's `delegate_task` when the user requests a background agent, a different CLI or provider (including the Kivio Agent), child settings beyond those inherited from this turn, an isolated checkout (`workspace_strategy: {{"kind": "worktree"}}`), schema-validated output (`output_schema`), or Kivio-managed delegation by name. If the user asks for a subagent and this session exposes no suitable native tool, use the host tool within the session's permissions.
+- Call `orchestrator_capabilities` once before your first Kivio-server `delegate_task` (again only on error or a user-named runtime change). If a requested agent or model is unavailable, say so; never silently substitute or shell out to CLI binaries or `git worktree`.
+- A Kivio-server `delegate_task` defaults to `mode: "async"` and wakes this chat when idle. Each child starts with no parent history, so pass a self-contained `task` free of secrets. When a receipt includes `next`, continue other work or end your turn; never poll `task_status` or `sleep`. Cancel unneeded delegations with `tool_call` -> `task_cancel` (never `kivio_thread_interrupt`). Reserve `kivio_thread_launch` and `create_threads` for opening separate threads when asked, not for subagents.
+- Visuals & preview: for requested interactive charts, diagrams, or custom visuals, render inline with `html_render` (checking first with `html_preview`) instead of starting a local server; save `.png` files when asked for exportable images, and use `kivio_preview` only when live browser or dev-server inspection is requested.
+- Deferred tools: call `tool_search` for schemas, then `tool_call({{ "name", "arguments" }})` (or call directly if dynamically loaded) for `html_preview`, `kivio_preview`, `kivio_thread_*`, `kivio_project_*`, `kivio_worktree_*`, `kivio_workflow`, GitHub `pull_request_*` / `link_pull_request` / `watch_pull_request` / `ci_*` / `*_issue*`, `device_*`, `request_secret` (use instead of asking for secrets/passwords in chat), `send_to_user`, `kivio_environment_links`, and configured `kivio_web_search` / `kivio_web_fetch` / `kivio_knowledge_search` / `kivio_generate_image`."#
+    )
+}
+
+pub(crate) fn builtin_runtime_instructions(
+    app: &AppHandle,
+    conversation_id: &str,
+    has_delegate_task: bool,
+    has_submit_output: bool,
+) -> Option<&'static str> {
+    let is_child = app
+        .try_state::<OrchestrationQueue>()
+        .is_some_and(|queue| queue.owner(conversation_id).is_some());
+    if is_child {
+        return (has_delegate_task || has_submit_output).then_some(
+            "## Delegated task\nThis is a delegated child conversation: carry out the assigned task directly, and do not spawn subagents or `delegate_task` unless the task explicitly asks. When the prompt specifies a JSON Schema, submit the matching value with `kivio_submit_output`.",
+        );
+    }
+    has_delegate_task.then_some(
+        "## Cross-Agent Orchestration\n- Keep same-runtime parallel slices on `task`. Use on-demand `delegate_task` when the user asks for an external local CLI (`claude`, `codex`, `gemini`, `opencode`, `kimi`, `pi`, `hermes`, `grok`, `dsh`, `antigravity`), an isolated Git worktree (`workspace_strategy: {\"kind\": \"worktree\"}`), or structured `output_schema`.\n- Inspect `orchestrator_capabilities` once before your first `delegate_task` to check valid `agents`, `models`, `reasoning`, and `requires_confirmation`. If a requested agent or model is unavailable, say so; never silently substitute or shell out to CLI binaries or `git worktree`.\n- Delegated children start with no parent history: pass a self-contained `task` free of secrets. Default `mode=\"async\"` wakes this chat when idle — follow `next` and end your turn instead of polling `task_status`. Cancel unneeded delegations with `task_cancel`, and reserve `create_threads` / `kivio_thread_launch` for opening separate threads when asked.",
+    )
+}
+
+pub(crate) fn native_submit_output_definition() -> crate::mcp::types::ChatToolDefinition {
+    crate::mcp::types::native_orchestration_tool(
+        SUBMIT_OUTPUT_TOOL_NAME,
+        SUBMIT_OUTPUT_DESCRIPTION,
+        json!({"type":"object","properties":{"value":{}},"required":["value"],"additionalProperties":false}),
+    )
+}
+
+pub(crate) fn call_native_submit_output<'a>(
+    app: &'a AppHandle,
+    ctx: &'a crate::mcp::registry::NativeToolContext<'a>,
+    _name: &'a str,
+    arguments: Value,
+) -> crate::mcp::native_registry::NativeToolFuture<'a> {
+    Box::pin(async move {
+        let def = native_submit_output_definition();
+        super::tools::schema::validate_arguments(&def.input_schema, &arguments)?;
+        let grant = credential_grant(app, &ctx.conversation_id);
+        let thread = workspace_source(app, &ctx.conversation_id, grant.as_deref(), false)?;
+        let message = thread
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .ok_or("No current user turn")?;
+        let task_id = app
+            .try_state::<OrchestrationQueue>()
+            .ok_or("Orchestration is unavailable")?
+            .submit_output(
+                &ctx.conversation_id,
+                &message.id,
+                arguments["value"].clone(),
+            )?;
+        let value = json!({"task_id": task_id, "accepted": true});
+        let mut result = crate::mcp::native_registry::text_tool_result(value.to_string());
+        result.structured_content = Some(json!({"kivioMcpResult": value}));
+        Ok(result)
+    })
+}
+
+pub(crate) fn append_native_tools(
+    app: Option<&AppHandle>,
+    conversation_id: Option<&str>,
+    tools: &mut Vec<crate::mcp::types::ChatToolDefinition>,
+) {
+    for tool in Tool::native_tool_definitions() {
+        if !tools
+            .iter()
+            .any(|existing| existing.openai_tool_name() == tool.openai_tool_name())
+        {
+            tools.push(tool);
+        }
+    }
+    if let (Some(app), Some(id)) = (app, conversation_id) {
+        if app
+            .try_state::<OrchestrationQueue>()
+            .is_some_and(|queue| queue.has_active_output_schema(id))
+        {
+            let submit = native_submit_output_definition();
+            if !tools
+                .iter()
+                .any(|existing| existing.openai_tool_name() == submit.openai_tool_name())
+            {
+                tools.push(submit);
+            }
+        }
+    }
+}
 
 pub(crate) async fn enqueue_workspace_event(
     app: &AppHandle,
@@ -86,6 +219,54 @@ pub(crate) async fn enqueue_workspace_event(
     )?;
     queue.start_worker(app, conversation_id);
     Ok(())
+}
+
+pub(crate) async fn enqueue_bot_event(
+    app: &AppHandle,
+    bot_id: &str,
+    conversation_id: &str,
+    text: &str,
+    request_id: &str,
+    allow_when_paused: bool,
+) -> Result<String, String> {
+    let bots = crate::bots::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
+    let bot = bots.store.get_bot(bot_id)?;
+    if bot.paused && !allow_when_paused {
+        return Err(format!("Bot「{}」当前已暂停", bot.name));
+    }
+    let target = load_conversation(app, conversation_id)?;
+    if target.bot_id.as_deref() != Some(bot_id) {
+        return Err("目标对话不属于该 Bot".into());
+    }
+    let queue = app.state::<OrchestrationQueue>();
+    if !queue.contains_thread(conversation_id) {
+        queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+    }
+    let request = format!(
+        "bot-event:{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&[bot_id, conversation_id, request_id]).map_err(|e| e.to_string())?
+        )
+    );
+    let voice_grant = if allow_when_paused {
+        format!("bot_owner:{bot_id}")
+    } else {
+        format!("bot:{bot_id}")
+    };
+    let (queued, _) = queue.save_with_inputs(
+        BOT_EVENT_OWNER,
+        conversation_id,
+        text,
+        Some(&request),
+        Some(voice_grant),
+        QueueStatus::Queued,
+        false,
+        None,
+        None,
+        Default::default(),
+    )?;
+    queue.start_worker(app, conversation_id);
+    Ok(queued.id)
 }
 
 #[derive(Clone, Copy)]
@@ -252,8 +433,8 @@ impl Tool {
         let string = || json!({"type":"string", "minLength":1});
         let page_size = || json!({"type":"integer","minimum":1,"maximum":20});
         let (description, mut properties, required) = match self {
-            Self::Capabilities => ("List available local agents, configured models, per-model reasoning options, inherited runtime config, delegation depth and the current credential scope. Use search to filter agents and models.", json!({"search":string()}),json!([])),
-            Self::CreateThreads => ("Create up to 20 threads. Each item takes a title, optional agent, model, reasoning and optional prompt. A prompt starts a queued turn. Keep request_id to resume the same batch and recover each result.",json!({"threads":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"title":string(),"prompt":string(),"agent":string(),"provider_id":string(),"model":string(),"reasoning":string(),"project_id":string(),"workspace_strategy":workspace::strategy_schema()},"additionalProperties":false}},"request_id":string()}),json!(["threads"])),
+            Self::Capabilities => ("List available local CLI and Kivio agents, configured models, per-model reasoning options, inherited runtime config, delegation depth, and credential scope. Call once before your first Kivio-server delegate_task (and again only on error or a user-requested runtime change); use search to filter agents and models.", json!({"search":string()}),json!([])),
+            Self::CreateThreads => ("Create up to 20 standalone or background threads when the user asks for separate threads. Each item takes a title, optional agent, provider_id, model, reasoning, workspace_strategy, and optional prompt to queue a turn. Keep request_id to resume the same batch.",json!({"threads":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"title":string(),"prompt":string(),"agent":string(),"provider_id":string(),"model":string(),"reasoning":string(),"project_id":string(),"workspace_strategy":workspace::strategy_schema()},"additionalProperties":false}},"request_id":string()}),json!(["threads"])),
             Self::List => ("List accessible threads, projects, or agents. The agents view shows the native mode and whether choosing it needs confirmation.", json!({"limit":page_size(),"offset":{"type":"integer","minimum":0},"view":{"type":"string","enum":["threads","projects","agents"]},"project_id":string()}), json!([])),
             Self::Read => ("Read thread messages in chronological order. Page backwards using before_id, or forwards using after_id (empty string starts at the beginning). Activity includes tool outcomes, public question answers and attachment metadata. Read more tools for an item using item_id and tool_offset=next_tool_offset. For longer text, supply item_id and text_offset in characters.", json!({"thread_id":string(),"limit":page_size(),"before_id":string(),"after_id":{"type":"string"},"item_id":string(),"text_offset":{"type":"integer","minimum":0},"tool_offset":{"type":"integer","minimum":0},"view":{"enum":["messages","activity"]}}), json!([])),
             Self::Search => ("Find accessible threads by title or message text. Continue using next_offset.", json!({"query":{"type":"string","minLength":1,"maxLength":256},"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["query"])),
@@ -262,13 +443,13 @@ impl Tool {
             Self::Configure => ("Read the thread's current provider, model, reasoning level, and permission mode. Set model or reasoning (or \"default\" to clear reasoning override) with the same runtime. For a built-in thread, provider_id may select a configured provider.", json!({"thread_id":string(),"model":string(),"provider_id":string(),"reasoning":string()}), json!([])),
             Self::Transfer => ("Fork a persisted thread at message_id (default latest saved message). merge_back attaches visible text since that fork to the original thread's next message, up to 16,000 characters. status shows transfers and delivery.", json!({"thread_id":string(),"action":{"enum":["fork","merge_back","status"]},"target_thread_id":string(),"message_id":string()}), json!(["action"])),
             Self::Wait => ("Wait for a delegated task_id, a retained run_id, or the currently running replies of a thread (up to 60s). Idle threads return immediately. On timeout, if the result includes `next`, end your turn to receive the completion wake notice instead of polling; without `next`, call again.", json!({"thread_id":string(),"task_id":string(),"run_id":string(),"timeout_ms":{"type":"integer","minimum":1,"maximum":60000}}), json!([])),
-            Self::Launch => ("Create a Kivio thread using an agent from the agents view. Optional model and reasoning configure the target model and effort (pass \"default\" to clear inherited reasoning). The default inherits this thread's workspace. Select project_id or a root, existing_worktree or worktree workspace_strategy with one-time approval.", json!({"title":string()}), json!(["title"])),
+            Self::Launch => ("Create a standalone Kivio thread when the user asks to open a separate thread. Optional agent, provider_id, model, and reasoning configure the target runtime (pass \"default\" to clear inherited reasoning). Defaults to this thread's workspace; project_id or workspace_strategy (root, existing_worktree, worktree) requires one-time approval.", json!({"title":string()}), json!(["title"])),
             Self::Send => ("Send text to an accessible thread. queue (default) starts a new turn when idle. steer requires a runtime accepting mid-turn input. auto tries steering, then queues. restart interrupts the active reply and queues a new turn. request_id deduplicates queued sends.", json!({"thread_id":string(),"text":string(),"request_id":string(),"mode":{"enum":["auto","queue","steer","restart"]}}), json!(["thread_id","text"])),
-            Self::Interrupt => ("Stop a specific run or all active replies in an accessible destination thread.", json!({"thread_id":string(),"run_id":string()}), json!(["thread_id"])),
+            Self::Interrupt => ("Stop a specific run or all active replies in an accessible destination thread; to cancel a delegated task and its child work, use task_cancel instead.", json!({"thread_id":string(),"run_id":string()}), json!(["thread_id"])),
             Self::Queue => ("List, read, edit, cancel, promote_to_steer, or reorder messages in a destination thread's send queue. Only queued messages can change. Reorder before before_id, or omit before_id to move to the end.", json!({"action":{"type":"string","enum":["list","read","edit","cancel","reorder","promote_to_steer"]},"thread_id":string(),"id":string(),"text":string(),"before_id":string(),"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["action"])),
-            Self::Delegate => ("Create a child thread and queue an independent task. Default mode=async: chat callers receive a completion wake notice when idle unless wake_on_completion is false; when the receipt includes `next`, continue other work and end your turn instead of polling task_status. Choose an available agent, model, and reasoning (see orchestrator_capabilities; pass \"default\" to clear inherited reasoning), or inherit the current runtime. Use mode=wait (up to 45s) or kivio_thread_wait (up to 60s) only if this turn must block for the result.", json!({"task":string(),"title":string(),"request_id":string(),"wake_on_completion":{"type":"boolean"},"mode":{"enum":["async","wait"]},"timeout_ms":{"type":"integer","minimum":1,"maximum":45000}}), json!(["task"])),
-            Self::TaskStatus => ("Read one delegated task or queued message by id. Do not poll a running task when its receipt says completion wakes this thread; end your turn and wait for the wake notice. Reading a finished task marks it delivered. If you must block in the current turn, use kivio_thread_wait.", json!({"task_id":string()}), json!(["task_id"])),
-            Self::TaskCancel => ("Cancel a queued or running task by id. For a delegation, also cancel work dispatched inside its child thread and descendants. Finished results are retained.", json!({"task_id":string()}), json!(["task_id"])),
+            Self::Delegate => ("Delegate an independent subagent task when the user requests background execution, another runtime, separate settings or checkout, validated output, or this tool by name. Use the available native subagent tool for ordinary parallel work in this turn. The child starts with no parent history. Include self-contained context and requirements in task, and never put secrets in task. Default mode=async: chat callers receive a completion wake notice when idle unless wake_on_completion is false; when the receipt includes `next`, continue other work and end your turn instead of polling task_status. Choose an available agent, model, and reasoning (see orchestrator_capabilities; pass \"default\" to clear inherited reasoning), or inherit the current runtime; pass workspace_strategy={kind:\"worktree\"} for an isolated Git branch/checkout. Use mode=wait (up to 45s) or kivio_thread_wait (up to 60s) only if this turn must block for the result.", json!({"task":string(),"title":string(),"request_id":string(),"wake_on_completion":{"type":"boolean"},"mode":{"enum":["async","wait"]},"timeout_ms":{"type":"integer","minimum":1,"maximum":45000}}), json!(["task"])),
+            Self::TaskStatus => ("Read one delegated task or queued message by task_id, returning work_state (working, waiting_for_children, result_available), response, and validated output. Do not poll a running task when its receipt says completion wakes this thread; a finished turn with work_state=waiting_for_children is still running child work. Reading a finished task marks it delivered. If you must block in the current turn, use kivio_thread_wait.", json!({"task_id":string()}), json!(["task_id"])),
+            Self::TaskCancel => ("Cancel a queued or running delegated task by task_id, stopping its child thread's active/queued turns and descendant delegations. Finished results are retained.", json!({"task_id":string()}), json!(["task_id"])),
             Self::Schedule => {
                 let tool = crate::scheduled_tasks::tools::tool_definition();
                 return json!({"name":tool.name,"description":tool.description,"inputSchema":tool.input_schema});
@@ -289,6 +470,63 @@ impl Tool {
             "name":self.name(),"description":description,
             "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
         })
+    }
+
+    pub(crate) const NATIVE_CHAT_TOOLS: [Self; 10] = [
+        Self::Capabilities,
+        Self::Delegate,
+        Self::CreateThreads,
+        Self::TaskStatus,
+        Self::TaskCancel,
+        Self::List,
+        Self::Read,
+        Self::Send,
+        Self::Wait,
+        Self::Interrupt,
+    ];
+
+    pub(crate) fn native_definition(self) -> crate::mcp::types::ChatToolDefinition {
+        let mut definition = self.definition();
+        let schema = definition["inputSchema"].take();
+        crate::mcp::types::native_orchestration_tool(
+            self.name(),
+            definition["description"].as_str().unwrap_or_default(),
+            schema,
+        )
+    }
+
+    pub(crate) fn call_native<'a>(
+        app: &'a AppHandle,
+        ctx: &'a crate::mcp::registry::NativeToolContext<'a>,
+        name: &'a str,
+        arguments: Value,
+    ) -> crate::mcp::native_registry::NativeToolFuture<'a> {
+        Box::pin(async move {
+            let tool =
+                Self::find(name).ok_or_else(|| format!("Unknown orchestration tool: {name}"))?;
+            let grant = credential_grant(app, &ctx.conversation_id);
+            let value = tool
+                .call(
+                    app,
+                    Caller::Chat {
+                        source: &ctx.conversation_id,
+                        grant: grant.as_deref(),
+                    },
+                    arguments,
+                )
+                .await?;
+            let content = serde_json::to_string(&value).map_err(|error| error.to_string())?;
+            let mut result = crate::mcp::native_registry::text_tool_result(content);
+            result.structured_content = Some(json!({"kivioMcpResult": value}));
+            Ok(result)
+        })
+    }
+
+    pub(crate) fn native_tool_definitions(
+    ) -> impl Iterator<Item = crate::mcp::types::ChatToolDefinition> {
+        Self::NATIVE_CHAT_TOOLS
+            .into_iter()
+            .map(Self::native_definition)
     }
 
     pub(crate) async fn call(
@@ -465,32 +703,28 @@ impl Tool {
                     if let Some(agent) = arguments
                         .get("agent")
                         .and_then(Value::as_str)
-                        .or(thread.agent_runtime.external_agent_id.as_deref())
+                        .or_else(|| runtime_agent_id(&thread.agent_runtime))
                     {
+                        let policy = builtin_approval_policy(app);
                         let ancestors = granting_callers(app, &queue, &thread)?;
-                        let route = delegated_agent(&thread, agent, &ancestors)?;
-                        if !external_agent_available(route.def, true).await {
-                            return Err(format!("External CLI agent is unavailable: {agent}"));
+                        let route = delegated_route(&thread, agent, &ancestors, &policy)?;
+                        if !route.available(app, &thread, true).await {
+                            return Err(format!("Agent runtime is unavailable: {agent}"));
                         }
                         if let Some(review) = approved_peer_task {
-                            let stamp = delegation_context(app, &thread, route)?;
+                            let stamp = delegation_context(app, &thread, route, &policy)?;
                             if review.runtime.as_ref() != Some(&stamp) {
                                 return Err("The reviewed remote runtime changed".into());
                             }
-                            if route.requires_confirmation {
+                            if route.requires_confirmation() {
                                 confirmed_route = Some(stamp);
                             }
-                        } else if route.requires_confirmation {
-                            let stamp = delegation_context(app, &thread, route)?;
+                        } else if route.requires_confirmation() {
+                            let stamp = delegation_context(app, &thread, route, &policy)?;
                             let mut details = approval_arguments.clone();
-                            details["agent"] = json!(route.def.name);
-                            details["sandbox"] = json!(route.sandbox);
-                            details["sandbox_label"] = json!(route
-                                .def
-                                .sandbox_options
-                                .iter()
-                                .find(|(id, _)| Some(*id) == route.sandbox)
-                                .map(|(_, label)| *label));
+                            details["agent"] = json!(route.name());
+                            details["sandbox"] = json!(route.display_sandbox(&policy));
+                            details["sandbox_label"] = json!(route.sandbox_label(&policy));
                             details["cwd"] =
                                 json!(crate::external_agents::workspace::resolve_loaded_cwd(
                                     app, &thread
@@ -619,6 +853,54 @@ impl Tool {
                                 agent["default_reasoning"] = json!(reasoning);
                             }
                             agent["capabilities"] = json!(def.capabilities());
+                        } else if id == "kivio" {
+                            let state = app.state::<AppState>();
+                            let settings = state.settings_read();
+                            let enabled_providers: Vec<_> = settings
+                                .providers
+                                .iter()
+                                .filter(|p| p.enabled && !p.enabled_models.is_empty())
+                                .collect();
+                            let mut models = Vec::new();
+                            let mut reasoning_by_model = serde_json::Map::new();
+                            for p in &enabled_providers {
+                                for m in &p.enabled_models {
+                                    if (name_matches
+                                        || m.to_lowercase().contains(&search)
+                                        || p.name.to_lowercase().contains(&search))
+                                        && !models.contains(&m.as_str())
+                                    {
+                                        let choices =
+                                            threads::builtin_reasoning_choices(Some(p), m);
+                                        if !choices.is_empty() {
+                                            reasoning_by_model.insert(m.clone(), json!(choices));
+                                        }
+                                        models.push(m.as_str());
+                                        if models.len() == 32 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if models.len() == 32 {
+                                    break;
+                                }
+                            }
+                            if !name_matches && models.is_empty() {
+                                continue;
+                            }
+                            agent["providers"] = json!(enabled_providers
+                                .iter()
+                                .take(20)
+                                .map(|p| json!({"id": p.id, "name": p.name}))
+                                .collect::<Vec<_>>());
+                            agent["models"] = json!(models);
+                            if !reasoning_by_model.is_empty() {
+                                agent["reasoning_by_model"] = Value::Object(reasoning_by_model);
+                            }
+                            let (_, default_model) = settings.effective_chat_model();
+                            if !default_model.trim().is_empty() {
+                                agent["default_model"] = json!(default_model);
+                            }
                         } else if !name_matches {
                             continue;
                         }
@@ -701,6 +983,7 @@ impl Tool {
                                     && queue.check_delegation_depth(app, &source.id).is_ok() =>
                             {
                                 available_agents(
+                                    app,
                                     Some(&source),
                                     &granting_callers(app, &queue, &source)?,
                                 )
@@ -732,7 +1015,7 @@ impl Tool {
                     }
                     ThreadListView::Projects => Ok(json!({"projects": voice::list_projects(app)?})),
                     ThreadListView::Agents => {
-                        Ok(json!({"agents": available_agents(None, &[]).await}))
+                        Ok(json!({"agents": available_agents(app, None, &[]).await}))
                     }
                 }
             }
@@ -1133,19 +1416,19 @@ pub(crate) struct DelegationProjection {
 #[serde(rename_all = "camelCase")]
 struct DelegationChildView {
     task_id: String,
+    current_task_id: String,
     thread_id: String,
     parent_message_id: Option<String>,
     title: String,
     runtime: Option<String>,
     model: Option<String>,
-    status: QueueStatus,
+    #[serde(flatten)]
+    turn: DelegationTurn,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_turn: Option<DelegationTurn>,
     waiting_for_input: bool,
     activity: Option<String>,
-    result: Option<String>,
-    error: Option<String>,
     created_at: i64,
-    started_at: Option<i64>,
-    finished_at: Option<i64>,
 }
 
 #[derive(serde::Serialize)]
@@ -1163,6 +1446,13 @@ fn runtime_agent_id(runtime: &AgentRuntimeConfig) -> Option<&str> {
     } else {
         Some("kivio")
     }
+}
+
+#[tauri::command]
+pub(crate) fn chat_get_pending_delegation_parents(
+    queue: tauri::State<'_, OrchestrationQueue>,
+) -> std::collections::BTreeSet<String> {
+    queue.pending_delegation_parents()
 }
 
 #[tauri::command]
@@ -1185,7 +1475,7 @@ pub(crate) fn chat_get_delegation_projection(
         .into_iter()
         .map(|child| {
             let header = lookup(&child.thread_id);
-            let (waiting_for_input, activity) = if child.status == QueueStatus::Running {
+            let (waiting_for_input, activity) = if child.turn.status == QueueStatus::Running {
                 state
                     .chat_protocol()
                     .single_running(&child.thread_id, |run| {
@@ -1204,6 +1494,7 @@ pub(crate) fn chat_get_delegation_projection(
             };
             DelegationChildView {
                 task_id: child.task_id,
+                current_task_id: child.current_task_id,
                 thread_id: child.thread_id,
                 parent_message_id: child.parent_message_id,
                 title: header.map(|row| row.title.clone()).unwrap_or(child.title),
@@ -1216,14 +1507,11 @@ pub(crate) fn chat_get_delegation_projection(
                         Some(row.model.clone())
                     }
                 }),
-                status: child.status,
+                turn: child.turn,
+                original_turn: child.original_turn,
                 waiting_for_input,
                 activity,
-                result: child.result,
-                error: child.error,
                 created_at: child.created_at,
-                started_at: child.started_at,
-                finished_at: child.finished_at,
             }
         })
         .collect();
@@ -1293,7 +1581,13 @@ async fn cancel_task(
     let entry = queue.get(owner, task_id)?;
     if let Some(caller) = tool_caller {
         caller.target(app, queue, &entry.thread_id)?;
-    } else if !entry.is_delegation() {
+    } else if !entry.is_delegation()
+        && queue
+            .delegation_owners()
+            .get(&entry.thread_id)
+            .map(String::as_str)
+            != Some(owner)
+    {
         return Err("The task is not a delegation".into());
     }
     if !entry.status.is_pending() {
@@ -1444,9 +1738,7 @@ fn is_read_only(thread: &Conversation) -> bool {
 
 fn scope_key(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
     let project = resolve_conversation_project(app, thread)?.map(|project| project.id);
-    let cwd = thread
-        .agent_runtime
-        .is_external()
+    let cwd = (thread.agent_runtime.is_external() || thread.external_cwd.is_some())
         .then(|| {
             let path = crate::external_agents::workspace::resolve_loaded_cwd(app, thread)?;
             Ok::<_, String>(
@@ -1457,11 +1749,14 @@ fn scope_key(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
             )
         })
         .transpose()?;
-    let scope = json!({
+    let mut scope = json!({
         "project":project,"set":thread.set_id,"worktree":thread.worktree,"cwd":cwd,
         "runtime":thread.agent_runtime.kind,"agent":thread.agent_runtime.external_agent_id,
         "sandbox":thread.agent_runtime.external_sandbox,"preset":thread.agent_runtime.external_agent_preset,
     });
+    if !thread.agent_runtime.is_external() {
+        scope["approval_policy"] = json!(builtin_approval_policy(app));
+    }
     Ok(format!("{:x}", Sha256::digest(scope.to_string())))
 }
 
@@ -1636,18 +1931,19 @@ fn verify_workspace(
         return Err("The child thread's workspace or runtime has changed".into());
     }
     if let Some(expected) = runtime_grant {
-        let agent = target
-            .agent_runtime
-            .external_agent_id
-            .as_deref()
-            .unwrap_or_default();
+        let policy = builtin_approval_policy(app);
+        let agent = runtime_agent_id(&target.agent_runtime).unwrap_or_default();
         let sandbox = target.agent_runtime.external_sandbox.as_deref();
-        let route = delegated_agent(caller, agent, &[])?.with_registered_sandbox(sandbox);
+        let route = delegated_route(caller, agent, &[], &policy)?.with_registered_sandbox(sandbox);
         let confirmed = expected.starts_with("confirmed:");
-        if sandbox != route.sandbox
-            || overrides::is_disabled(agent)
-            || (!confirmed && (route.inherit || route.requires_confirmation))
-            || child_delegation_stamp(app, caller, target, route, confirmed)? != expected
+        let disabled = match route {
+            DelegatedRoute::External(r) => overrides::is_disabled(r.def.id),
+            DelegatedRoute::Builtin { .. } => !builtin_agent_available_for(app, Some(target)),
+        };
+        if sandbox != route.external_sandbox()
+            || disabled
+            || (!confirmed && (route.inherit() || route.requires_confirmation()))
+            || child_delegation_stamp(app, caller, target, route, &policy, confirmed)? != expected
         {
             return Err("The child thread's delegated runtime scope changed".into());
         }
@@ -1658,7 +1954,9 @@ fn verify_workspace(
     {
         return Err("The child thread's runtime has changed".into());
     }
-    if caller.agent_runtime.is_external() && workspace_grant.is_none() {
+    if (caller.agent_runtime.is_external() || target.agent_runtime.is_external())
+        && workspace_grant.is_none()
+    {
         let caller_cwd = crate::external_agents::workspace::resolve_loaded_cwd(app, caller)?;
         let target_cwd = crate::external_agents::workspace::resolve_loaded_cwd(app, target)?;
         if !crate::external_agents::import::paths_match(
@@ -1696,6 +1994,27 @@ pub(super) fn authorize_delivery_target(
     expected_voice_scope: Option<&str>,
     target: &Conversation,
 ) -> Result<(), String> {
+    if owner == BOT_EVENT_OWNER {
+        let Some(grant) = expected_voice_scope else {
+            return Err("Missing bot event grant".into());
+        };
+        let (allow_paused, bot_id) = if let Some(id) = grant.strip_prefix("bot_owner:") {
+            (true, id)
+        } else if let Some(id) = grant.strip_prefix("bot:") {
+            (false, id)
+        } else {
+            return Err("Invalid bot event grant".into());
+        };
+        if target.bot_id.as_deref() != Some(bot_id) {
+            return Err("The destination thread no longer belongs to this bot".into());
+        }
+        let bots = crate::bots::try_service(app).ok_or_else(|| "Bots unavailable".to_string())?;
+        let bot = bots.store.get_bot(bot_id)?;
+        if bot.paused && !allow_paused {
+            return Err(format!("Bot {} is paused", bot.name));
+        }
+        return Ok(());
+    }
     if owner == WORKSPACE_EVENT_OWNER {
         if app
             .state::<OrchestrationQueue>()
@@ -1747,64 +2066,249 @@ fn granting_callers(
         .collect()
 }
 
-fn delegated_agent<'a>(
-    parent: &'a Conversation,
-    agent: &str,
-    granting_callers: &[AgentRuntimeConfig],
-) -> Result<DelegatedAgent<'a>, String> {
-    let target = registry::get_agent_def(agent.trim()).ok_or("Unknown external CLI agent")?;
-    let source = parent
-        .agent_runtime
-        .external_agent_id
-        .as_deref()
-        .filter(|_| parent.agent_runtime.is_external())
-        .and_then(registry::get_agent_def)
-        .ok_or("An external CLI agent is required for a cross-runtime delegation")?;
-    let mut route = source.delegate_to(parent.agent_runtime.external_sandbox.as_deref(), target);
-    // Consent is for one child. A later child must also fit the callers whose limits were widened.
-    for caller in granting_callers {
-        let def = caller
+fn builtin_approval_policy(app: &AppHandle) -> String {
+    app.try_state::<AppState>()
+        .map(|state| state.settings_read().chat_tools.approval_policy.clone())
+        .unwrap_or_else(|| "auto".into())
+}
+
+fn builtin_agent_available_for(app: &AppHandle, existing: Option<&Conversation>) -> bool {
+    let configured = app.try_state::<AppState>().is_some_and(|state| {
+        state
+            .settings_read()
+            .providers
+            .iter()
+            .any(|p| p.enabled && !p.enabled_models.is_empty())
+    });
+    configured
+        || existing.is_some_and(|thread| {
+            !thread.agent_runtime.is_external()
+                && !thread.provider_id.trim().is_empty()
+                && !thread.model.trim().is_empty()
+        })
+}
+
+fn runtime_authority(runtime: &AgentRuntimeConfig, policy: &str) -> Result<Authority, String> {
+    if runtime.is_external() {
+        let def = runtime
             .external_agent_id
             .as_deref()
             .and_then(registry::get_agent_def)
-            .ok_or("Missing ancestor CLI agent")?;
-        let preset = if route.inherit {
-            parent.agent_runtime.external_agent_preset.as_deref()
+            .ok_or("Missing CLI agent")?;
+        Ok(def
+            .delegation
+            .authority(runtime.external_sandbox.as_deref()))
+    } else {
+        Ok(Authority::builtin(policy))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DelegatedRoute<'a> {
+    Builtin {
+        inherit: bool,
+        requires_confirmation: bool,
+    },
+    External(DelegatedAgent<'a>),
+}
+
+impl<'a> DelegatedRoute<'a> {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Builtin { .. } => "kivio",
+            Self::External(route) => route.def.id,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Builtin { .. } => "Kivio Agent",
+            Self::External(route) => route.def.name,
+        }
+    }
+
+    fn inherit(self) -> bool {
+        match self {
+            Self::Builtin { inherit, .. } => inherit,
+            Self::External(route) => route.inherit,
+        }
+    }
+
+    fn requires_confirmation(self) -> bool {
+        match self {
+            Self::Builtin {
+                requires_confirmation,
+                ..
+            } => requires_confirmation,
+            Self::External(route) => route.requires_confirmation,
+        }
+    }
+
+    fn require_confirmation(&mut self) {
+        match self {
+            Self::Builtin {
+                requires_confirmation,
+                ..
+            } => *requires_confirmation = true,
+            Self::External(route) => route.requires_confirmation = true,
+        }
+    }
+
+    fn external_sandbox(self) -> Option<&'a str> {
+        match self {
+            Self::Builtin { .. } => None,
+            Self::External(route) => route.sandbox,
+        }
+    }
+
+    fn display_sandbox<'b>(self, policy: &'b str) -> Option<&'b str>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Builtin { .. } => Some(policy),
+            Self::External(route) => route.sandbox,
+        }
+    }
+
+    fn sandbox_label(self, policy: &str) -> Option<&'static str> {
+        match self {
+            Self::Builtin { .. } => Some(match policy.trim() {
+                "auto" => "自动授权",
+                "always_confirm" => "每次询问",
+                _ => "敏感操作确认",
+            }),
+            Self::External(route) => route
+                .def
+                .sandbox_options
+                .iter()
+                .find(|(id, _)| Some(*id) == route.sandbox)
+                .map(|(_, label)| *label),
+        }
+    }
+
+    fn target_authority(self, policy: &str) -> Authority {
+        match self {
+            Self::Builtin { .. } => Authority::builtin(policy),
+            Self::External(route) => route.def.delegation.authority(route.sandbox),
+        }
+    }
+
+    fn with_registered_sandbox(self, sandbox: Option<&'a str>) -> Self {
+        match self {
+            Self::Builtin { .. } => self,
+            Self::External(route) => Self::External(route.with_registered_sandbox(sandbox)),
+        }
+    }
+
+    async fn available(self, app: &AppHandle, parent: &Conversation, local_only: bool) -> bool {
+        match self {
+            Self::Builtin { inherit, .. } => {
+                builtin_agent_available_for(app, inherit.then_some(parent))
+            }
+            Self::External(route) => external_agent_available(route.def, local_only).await,
+        }
+    }
+}
+
+fn delegated_route<'a>(
+    parent: &'a Conversation,
+    agent: &str,
+    granting_callers: &[AgentRuntimeConfig],
+    policy: &str,
+) -> Result<DelegatedRoute<'a>, String> {
+    let trimmed = agent.trim();
+    let mut route = if trimmed == "kivio" {
+        let inherit = !parent.agent_runtime.is_external();
+        let source_authority = runtime_authority(&parent.agent_runtime, policy)?;
+        let target_authority = Authority::builtin(policy);
+        DelegatedRoute::Builtin {
+            inherit,
+            requires_confirmation: !inherit && !source_authority.permits(target_authority),
+        }
+    } else {
+        let target = registry::get_agent_def(trimmed).ok_or("Unknown external CLI agent")?;
+        let delegated = if parent.agent_runtime.is_external() {
+            let source = parent
+                .agent_runtime
+                .external_agent_id
+                .as_deref()
+                .and_then(registry::get_agent_def)
+                .ok_or("Missing calling CLI")?;
+            source.delegate_to(parent.agent_runtime.external_sandbox.as_deref(), target)
         } else {
-            None
+            RuntimeAgentDef::delegate_from(Authority::builtin(policy), target)
         };
-        let same_authority = def.id == target.id
-            && caller.external_sandbox.as_deref() == route.sandbox
-            && caller.external_agent_preset.as_deref() == preset;
-        if !same_authority && !def.permits_target(caller.external_sandbox.as_deref(), route) {
-            route.requires_confirmation = true;
+        DelegatedRoute::External(delegated)
+    };
+    let target_authority = route.target_authority(policy);
+    // Consent is for one child. A later child must also fit the callers whose limits were widened.
+    for caller in granting_callers {
+        let caller_authority = runtime_authority(caller, policy)?;
+        let same_authority = match (route, caller.is_external()) {
+            (DelegatedRoute::Builtin { .. }, false) => true,
+            (DelegatedRoute::External(delegated), true) => {
+                let preset = if delegated.inherit {
+                    parent.agent_runtime.external_agent_preset.as_deref()
+                } else {
+                    None
+                };
+                caller.external_agent_id.as_deref() == Some(delegated.def.id)
+                    && caller.external_sandbox.as_deref() == delegated.sandbox
+                    && caller.external_agent_preset.as_deref() == preset
+            }
+            _ => false,
+        };
+        if !same_authority && !caller_authority.permits(target_authority) {
+            route.require_confirmation();
         }
     }
     Ok(route)
 }
 
 async fn available_agents(
+    app: &AppHandle,
     parent: Option<&Conversation>,
     granting_callers: &[AgentRuntimeConfig],
 ) -> Vec<Value> {
     let mut agents = Vec::new();
-    if parent.is_none() {
-        agents.push(json!({"id":"kivio","name":"Kivio Agent"}));
+    let policy = builtin_approval_policy(app);
+    match parent {
+        None => agents.push(json!({"id":"kivio","name":"Kivio Agent"})),
+        Some(parent)
+            if builtin_agent_available_for(
+                app,
+                (!parent.agent_runtime.is_external()).then_some(parent),
+            ) =>
+        {
+            if let Ok(route) = delegated_route(parent, "kivio", granting_callers, &policy) {
+                agents.push(json!({
+                    "id": "kivio",
+                    "name": "Kivio Agent",
+                    "sandbox": policy,
+                    "requires_confirmation": route.requires_confirmation(),
+                }));
+            }
+        }
+        Some(_) => {}
     }
+    let policy_ref = &policy;
     let detected = futures::future::join_all(registry::AGENT_DEFS.iter().map(|def| async move {
         let route = match parent {
-            Some(parent) => Some(delegated_agent(parent, def.id, granting_callers).ok()?),
+            Some(parent) => {
+                Some(delegated_route(parent, def.id, granting_callers, policy_ref).ok()?)
+            }
             None => None,
         };
         if !external_agent_available(def, parent.is_some()).await {
             return None;
         }
         let mode = match route {
-            Some(route) => route.sandbox,
+            Some(route) => route.external_sandbox(),
             None => parent.and_then(|p| p.agent_runtime.external_sandbox.as_deref()),
         };
         Some(json!({"id":def.id,"name":def.name,"sandbox":mode,
-            "requires_confirmation":route.is_some_and(|route| route.requires_confirmation)}))
+            "requires_confirmation":route.is_some_and(|route| route.requires_confirmation())}))
     }))
     .await;
     agents.extend(detected.into_iter().flatten());
@@ -1833,12 +2337,18 @@ pub(crate) async fn peer_approval(
         None => json!({"cwd":crate::external_agents::workspace::resolve_loaded_cwd(app,&thread)?}),
     };
     let mut runtime = None;
-    if let Some(agent) = agent.or(thread.agent_runtime.external_agent_id.as_deref()) {
+    if let Some(agent) = agent.or_else(|| runtime_agent_id(&thread.agent_runtime)) {
+        let policy = builtin_approval_policy(app);
         let queue = app.state::<OrchestrationQueue>();
-        let route = delegated_agent(&thread, agent, &granting_callers(app, &queue, &thread)?)?;
-        details["agent"] = json!(route.def.id);
-        details["sandbox"] = json!(route.sandbox);
-        runtime = Some(delegation_context(app, &thread, route)?);
+        let route = delegated_route(
+            &thread,
+            agent,
+            &granting_callers(app, &queue, &thread)?,
+            &policy,
+        )?;
+        details["agent"] = json!(route.id());
+        details["sandbox"] = json!(route.display_sandbox(&policy));
+        runtime = Some(delegation_context(app, &thread, route, &policy)?);
     }
     Ok(PeerApproval {
         workspace,
@@ -1850,13 +2360,9 @@ pub(crate) async fn peer_approval(
 fn delegation_context(
     app: &AppHandle,
     caller: &Conversation,
-    route: DelegatedAgent,
+    route: DelegatedRoute<'_>,
+    policy: &str,
 ) -> Result<String, String> {
-    let source = caller
-        .agent_runtime
-        .external_agent_id
-        .as_deref()
-        .ok_or("Missing calling CLI")?;
     let runtime_config = |id| {
         let mut config = overrides::agent_config(id).unwrap_or_default();
         config.custom_models.clear();
@@ -1866,32 +2372,63 @@ fn delegation_context(
         }
         config
     };
-    let context = (
-        scope_key(app, caller)?,
-        source,
-        runtime_config(source),
-        route.def.id,
-        route.sandbox,
-        runtime_config(route.def.id),
-    );
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&context).map_err(|e| e.to_string())?)
-    ))
+    let scope = scope_key(app, caller)?;
+    let bytes = if let (Some(source), DelegatedRoute::External(delegated)) = (
+        caller
+            .agent_runtime
+            .external_agent_id
+            .as_deref()
+            .filter(|_| caller.agent_runtime.is_external()),
+        route,
+    ) {
+        serde_json::to_vec(&(
+            scope,
+            source,
+            runtime_config(source),
+            delegated.def.id,
+            delegated.sandbox,
+            runtime_config(delegated.def.id),
+        ))
+        .map_err(|e| e.to_string())?
+    } else {
+        let source = runtime_agent_id(&caller.agent_runtime).unwrap_or("kivio");
+        let source_meta = if caller.agent_runtime.is_external() {
+            serde_json::to_value(runtime_config(source)).map_err(|e| e.to_string())?
+        } else {
+            json!({"approval_policy": policy})
+        };
+        let target_meta = match route {
+            DelegatedRoute::External(delegated) => {
+                serde_json::to_value(runtime_config(delegated.def.id)).map_err(|e| e.to_string())?
+            }
+            DelegatedRoute::Builtin { .. } => json!({"approval_policy": policy}),
+        };
+        serde_json::to_vec(&(
+            scope,
+            source,
+            source_meta,
+            route.id(),
+            route.display_sandbox(policy),
+            target_meta,
+        ))
+        .map_err(|e| e.to_string())?
+    };
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 fn child_delegation_stamp(
     app: &AppHandle,
     caller: &Conversation,
     target: &Conversation,
-    route: DelegatedAgent<'_>,
+    route: DelegatedRoute<'_>,
+    policy: &str,
     confirmed: bool,
 ) -> Result<String, String> {
     let scope = target_scope_stamp(app, target)?;
     if confirmed {
         return Ok(format!(
             "confirmed:{}:{scope}",
-            delegation_context(app, caller, route)?
+            delegation_context(app, caller, route, policy)?
         ));
     }
     Ok(scope)
@@ -1963,39 +2500,50 @@ async fn launch(
         return Err("The approved child workspace changed".into());
     }
     let scope = registration_scope(app, &parent)?;
+    let policy = builtin_approval_policy(app);
     let selected = route
         .agent
         .as_deref()
-        .or(parent.agent_runtime.external_agent_id.as_deref())
-        .map(|id| delegated_agent(&parent, id, &granting_callers(app, queue, &parent)?))
+        .or_else(|| runtime_agent_id(&parent.agent_runtime))
+        .map(|id| {
+            delegated_route(
+                &parent,
+                id,
+                &granting_callers(app, queue, &parent)?,
+                &policy,
+            )
+        })
         .transpose()?;
     let mut runtime = if let Some(route) = selected {
-        if !external_agent_available(route.def, true).await {
-            return Err(format!(
-                "External CLI agent is unavailable: {}",
-                route.def.id
-            ));
+        if !route.available(app, &parent, true).await {
+            return Err(format!("Agent runtime is unavailable: {}", route.id()));
         }
-        if route.requires_confirmation
-            && confirmed_route != Some(delegation_context(app, &parent, route)?.as_str())
+        if route.requires_confirmation()
+            && confirmed_route != Some(delegation_context(app, &parent, route, &policy)?.as_str())
         {
             return Err("The scope of the delegated runtime approval changed".into());
         }
-        if route.inherit {
-            parent.agent_runtime.clone()
-        } else {
-            AgentRuntimeConfig {
+        match route {
+            _ if route.inherit() => parent.agent_runtime.clone(),
+            DelegatedRoute::Builtin { .. } => AgentRuntimeConfig::default(),
+            DelegatedRoute::External(delegated) => AgentRuntimeConfig {
                 kind: AgentRuntimeKind::External,
-                external_agent_id: Some(route.def.id.into()),
-                external_sandbox: route.sandbox.map(str::to_owned),
+                external_agent_id: Some(delegated.def.id.into()),
+                external_sandbox: delegated.sandbox.map(str::to_owned),
                 ..Default::default()
-            }
+            },
         }
     } else {
         parent.agent_runtime.clone()
     };
-    let mut provider = parent.provider_id.clone();
-    let mut model = parent.model.clone();
+    let (mut provider, mut model) = if !runtime.is_external() && parent.agent_runtime.is_external()
+    {
+        app.state::<AppState>()
+            .settings_read()
+            .effective_chat_model()
+    } else {
+        (parent.provider_id.clone(), parent.model.clone())
+    };
     let mut thinking_level = if !runtime.is_external() && !parent.agent_runtime.is_external() {
         parent.thinking_level.clone()
     } else {
@@ -2025,17 +2573,25 @@ async fn launch(
             thinking_level = selection.reasoning;
         }
     }
-    let cwd = parent
-        .agent_runtime
-        .is_external()
-        .then(|| {
-            crate::external_agents::workspace::resolve_loaded_cwd(app, &parent)
-                .map(|path| path.to_string_lossy().into_owned())
-        })
-        .transpose()?;
     let project_id = match &approved_workspace {
         Some(workspace) => Some(workspace.project_id.clone()),
         None => resolve_conversation_project(app, &parent)?.map(|project| project.id),
+    };
+    let cwd = if parent.agent_runtime.is_external() {
+        Some(
+            crate::external_agents::workspace::resolve_loaded_cwd(app, &parent)?
+                .to_string_lossy()
+                .into_owned(),
+        )
+    } else if project_id.is_none() && parent.worktree.is_none() {
+        let dir = crate::external_agents::workspace::resolve_loaded_cwd(app, &parent)?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("Prepare conversation workspace: {error}"))?;
+        let dir =
+            crate::utils::strip_windows_verbatim_prefix(std::fs::canonicalize(&dir).unwrap_or(dir));
+        Some(dir.to_string_lossy().into_owned())
+    } else {
+        parent.external_cwd.clone()
     };
     let changed_workspace = approved_workspace.is_some();
     check_grant(app, &load_conversation(app, source)?, grant)?;
@@ -2097,6 +2653,11 @@ async fn launch(
                     thinking_level,
                     cwd,
                     worktree,
+                    bot_id: if changed_workspace {
+                        None
+                    } else {
+                        parent.bot_id.clone()
+                    },
                 }),
             )
             .await?
@@ -2105,11 +2666,11 @@ async fn launch(
             workspace.ensure_registered(app)?;
         }
         let runtime_scope = selected
-            .filter(|route| !route.inherit || route.requires_confirmation)
+            .filter(|route| !route.inherit() || route.requires_confirmation())
             .map(|route| {
                 let scope = target_scope_stamp(app, &child)?;
                 Ok::<_, String>(
-                    match confirmed_route.filter(|_| route.requires_confirmation) {
+                    match confirmed_route.filter(|_| route.requires_confirmation()) {
                         Some(grant) => format!("confirmed:{grant}:{scope}"),
                         None => scope,
                     },
@@ -2302,6 +2863,39 @@ mod tests {
                     queue.get(&child.id, &nested_task.id).unwrap().status,
                     QueueStatus::Cancelled
                 );
+                let (followup, _) = queue
+                    .save_submission(
+                        &parent.id,
+                        &child.id,
+                        "Continue",
+                        None,
+                        None,
+                        QueueStatus::Running,
+                        false,
+                        None,
+                    )
+                    .unwrap();
+                let projection =
+                    chat_get_delegation_projection(app.clone(), parent.id.clone()).unwrap();
+                let row = &projection.children[0];
+                assert_eq!(row.task_id, task.id);
+                assert_eq!(row.current_task_id, followup.id);
+                assert_eq!(row.turn.status, QueueStatus::Running);
+                assert_eq!(
+                    row.original_turn.as_ref().unwrap().status,
+                    QueueStatus::Cancelled
+                );
+                chat_cancel_delegated_task(
+                    app.clone(),
+                    parent.id.clone(),
+                    row.current_task_id.clone(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    queue.get(&parent.id, &followup.id).unwrap().status,
+                    QueueStatus::Cancelled
+                );
             });
         });
     }
@@ -2363,5 +2957,580 @@ mod tests {
                 );
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod kivio_agent_delegation_tests {
+    use super::*;
+
+    #[test]
+    fn cli_prompt_names_only_the_current_agents_native_tools() {
+        for agent in registry::AGENT_DEFS {
+            let prompt = cli_orchestration_prompt(Some(agent.id));
+            for (owner, tool) in [
+                ("antigravity", "`invoke_subagent`"),
+                ("codex", "`spawn_agent`"),
+                ("kimi", "`AgentSwarm`"),
+                ("dsh", "`subagent_fork`"),
+            ] {
+                assert_eq!(
+                    prompt.contains(tool),
+                    agent.id == owner,
+                    "{}: {tool}",
+                    agent.id
+                );
+            }
+            assert!(prompt.len() < 4000, "{}", agent.id);
+        }
+    }
+
+    fn conv_with_runtime(id: &str, runtime: AgentRuntimeConfig) -> Conversation {
+        serde_json::from_value(json!({
+            "id": id,
+            "title": id,
+            "provider_id": "p_main",
+            "model": "gpt-test-a",
+            "created_at": 0,
+            "updated_at": 0,
+            "messages": [],
+            "agent_runtime": runtime,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn kivio_agent_routes_and_structured_output_work_across_all_runtime_pairs() {
+        let kivio_parent = conv_with_runtime("conv_kivio", AgentRuntimeConfig::default());
+        let codex_full = conv_with_runtime(
+            "conv_codex_full",
+            AgentRuntimeConfig {
+                kind: AgentRuntimeKind::External,
+                external_agent_id: Some("codex".into()),
+                external_sandbox: Some("danger-full-access".into()),
+                ..Default::default()
+            },
+        );
+        let antigravity_sandbox = conv_with_runtime(
+            "conv_agy_sandbox",
+            AgentRuntimeConfig {
+                kind: AgentRuntimeKind::External,
+                external_agent_id: Some("antigravity".into()),
+                external_sandbox: Some("sandbox".into()),
+                ..Default::default()
+            },
+        );
+
+        // Kivio (auto) -> Codex / Claude / Kimi / Kivio: unrestricted, no confirmation required.
+        for (target, expected_sandbox) in [
+            ("codex", Some("danger-full-access")),
+            ("claude", Some("bypassPermissions")),
+            ("kimi", None),
+            ("kivio", None),
+        ] {
+            let route = delegated_route(&kivio_parent, target, &[], "auto").unwrap();
+            assert_eq!(route.id(), target);
+            assert!(!route.requires_confirmation(), "auto -> {target}");
+            assert_eq!(route.external_sandbox(), expected_sandbox);
+            assert_eq!(route.inherit(), target == "kivio");
+        }
+
+        // Kivio (readonly_auto_sensitive_confirm) -> Prompted CLIs allowed; Workspace/Native CLIs require confirmation.
+        let prompted_policy = "readonly_auto_sensitive_confirm";
+        let to_claude = delegated_route(&kivio_parent, "claude", &[], prompted_policy).unwrap();
+        assert_eq!(to_claude.external_sandbox(), Some("default"));
+        assert!(!to_claude.requires_confirmation());
+
+        let to_codex = delegated_route(&kivio_parent, "codex", &[], prompted_policy).unwrap();
+        assert_eq!(to_codex.external_sandbox(), Some("workspace-write"));
+        assert!(to_codex.requires_confirmation());
+
+        let to_kimi = delegated_route(&kivio_parent, "kimi", &[], prompted_policy).unwrap();
+        assert!(to_kimi.requires_confirmation());
+
+        // External CLI -> Kivio Agent: unrestricted permits Kivio auto; sandbox requires confirmation.
+        let full_to_kivio = delegated_route(&codex_full, "kivio", &[], "auto").unwrap();
+        assert_eq!(full_to_kivio.id(), "kivio");
+        assert!(!full_to_kivio.inherit());
+        assert!(!full_to_kivio.requires_confirmation());
+        assert_eq!(full_to_kivio.display_sandbox("auto"), Some("auto"));
+
+        let sandbox_to_kivio = delegated_route(&antigravity_sandbox, "kivio", &[], "auto").unwrap();
+        assert!(sandbox_to_kivio.requires_confirmation());
+
+        // Single-child consent: a Kivio child granted from a sandboxed CLI must still ask before
+        // spawning a second Kivio child.
+        let nested_kivio = delegated_route(
+            &kivio_parent,
+            "kivio",
+            std::slice::from_ref(&antigravity_sandbox.agent_runtime),
+            "auto",
+        )
+        .unwrap();
+        assert!(nested_kivio.inherit());
+        assert!(nested_kivio.requires_confirmation());
+
+        // Queue structured-output tracking and submission for a Kivio Agent child thread.
+        let temp = tempfile::tempdir().unwrap();
+        let queue = OrchestrationQueue::load(&temp.path().join("queue")).unwrap();
+        assert!(!queue.has_active_output_schema("conv_kivio_child"));
+        queue
+            .register_scoped_thread("conv_codex_full", "conv_kivio_child", "scope", None)
+            .unwrap();
+
+        let schema = json!({
+            "type": "object",
+            "properties": {"sum": {"type": "integer"}},
+            "required": ["sum"],
+            "additionalProperties": false
+        });
+        let (job, _) = queue
+            .save_with_inputs(
+                "conv_codex_full",
+                "conv_kivio_child",
+                "Compute sum",
+                Some("req-sum"),
+                None,
+                QueueStatus::Running,
+                true,
+                None,
+                None,
+                DeliveryInputs {
+                    attachments: Vec::new(),
+                    output_schema: Some(schema),
+                },
+            )
+            .unwrap();
+        assert!(queue.has_active_output_schema("conv_kivio_child"));
+        assert!(queue
+            .submit_output("conv_kivio_child", &job.id, json!({"sum": "bad"}))
+            .is_err());
+        assert_eq!(
+            queue
+                .submit_output("conv_kivio_child", &job.id, json!({"sum": 42}))
+                .unwrap(),
+            job.id
+        );
+        assert!(!queue.has_active_output_schema("conv_kivio_child"));
+        let finished = queue.get("conv_codex_full", &job.id).unwrap();
+        assert_eq!(finished.output.unwrap().value, json!({"sum": 42}));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn kivio_agent_and_external_cli_delegate_bidirectionally() {
+        use crate::mcp::registry::NativeToolContext;
+        use crate::settings::{ExternalCliAgentConfig, ModelProvider, Settings};
+        use tauri::utils::config::AppDirectoriesOverride;
+
+        struct EnvRestore(std::collections::HashMap<String, ExternalCliAgentConfig>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                let mut reset = Settings::default();
+                reset.chat.external_cli_agents = std::mem::take(&mut self.0);
+                overrides::sync_from_settings(&reset);
+            }
+        }
+
+        fn fake_cli_binary(dir: &std::path::Path) -> std::path::PathBuf {
+            #[cfg(windows)]
+            {
+                let path = dir.join("fake-codex.cmd");
+                std::fs::write(&path, "@echo off\r\necho codex 1.0.0\r\n").unwrap();
+                path
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let path = dir.join("fake-codex.sh");
+                std::fs::write(&path, "#!/bin/sh\necho 'codex 1.0.0'\n").unwrap();
+                let mut perms = std::fs::metadata(&path).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&path, perms).unwrap();
+                path
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let cli_bin = fake_cli_binary(temp.path());
+        let shared_workspace = temp.path().join("cli-workspace");
+        std::fs::create_dir_all(&shared_workspace).unwrap();
+
+        let previous_agents = Settings::default().chat.external_cli_agents;
+        let _restore = EnvRestore(previous_agents);
+
+        let mut settings = Settings::default();
+        settings.chat_tools.approval_policy = "auto".into();
+        settings.chat_tools.native_tools.working_directory = temp
+            .path()
+            .join("workspaces")
+            .to_string_lossy()
+            .into_owned();
+        let provider = ModelProvider {
+            id: "p_main".into(),
+            name: "Main Provider".into(),
+            enabled: true,
+            enabled_models: vec!["gpt-test-a".into(), "gpt-test-b".into()],
+            ..serde_json::from_value(json!({
+                "id": "p_main",
+                "name": "Main Provider",
+                "baseUrl": "http://127.0.0.1:9"
+            }))
+            .unwrap()
+        };
+        settings.providers = vec![provider.clone()];
+        settings.default_models.chat.provider_id = "p_main".into();
+        settings.default_models.chat.model = "gpt-test-a".into();
+        for def in registry::AGENT_DEFS {
+            settings.chat.external_cli_agents.insert(
+                def.id.to_string(),
+                ExternalCliAgentConfig {
+                    disabled: def.id != "codex" && def.id != "antigravity",
+                    path: (def.id == "codex" || def.id == "antigravity")
+                        .then(|| cli_bin.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    ..Default::default()
+                },
+            );
+        }
+        overrides::sync_from_settings(&settings);
+
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().app.app_directories_override =
+            Some(AppDirectoriesOverride::Root(temp.path().join("app")));
+        let application = tauri::Builder::<tauri::Wry>::default()
+            .any_thread()
+            .manage(AppState::new_headless(settings, temp.path().join("usage")))
+            .manage(OrchestrationQueue::load(&temp.path().join("queue")).unwrap())
+            .manage(crate::chat::repository::ConversationRepository::default())
+            .manage(crate::app_mcp::KivioServer::default())
+            .build(context)
+            .unwrap();
+        let app = application.handle();
+
+        // 1. Kivio Agent parent discovers and launches both local CLI and Kivio children in-process.
+        let kivio_parent = create_chat_conversation_configured(
+            app,
+            app.state::<AppState>().inner(),
+            Some("p_main".into()),
+            Some("gpt-test-a".into()),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(ConversationLaunch {
+                id: "conv_kivio_parent".into(),
+                title: "Kivio Parent".into(),
+                runtime: Some(AgentRuntimeConfig::default()),
+                thinking_level: None,
+                cwd: None,
+                worktree: None,
+                bot_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let plan_state = crate::chat::types::AgentPlanState::default();
+        let make_ctx = |conv_id: &str| NativeToolContext {
+            run_tools: &[],
+            control: None,
+            conversation_id: conv_id.into(),
+            message_id: "msg_1".into(),
+            provider: &provider,
+            model: "gpt-test-a",
+            tool_call_id: Some("call_1".into()),
+            run_id: "run_1".into(),
+            generation: 1,
+            round: 0,
+            depth: 0,
+            plan_state: &plan_state,
+            mcp_tool_ids: &[],
+            mcp_server_ids: &[],
+            approval_policy: "auto",
+            interactive_host: true,
+        };
+
+        let ctx = make_ctx(&kivio_parent.id);
+        let caps_res = Tool::call_native(app, &ctx, "orchestrator_capabilities", json!({}))
+            .await
+            .unwrap();
+        let caps: Value = serde_json::from_str(&caps_res.content).unwrap();
+        assert_eq!(caps["inherited"]["agent"], "kivio");
+        let agents = caps["agents"].as_array().unwrap();
+        let kivio_entry = agents.iter().find(|a| a["id"] == "kivio").unwrap();
+        assert_eq!(kivio_entry["requires_confirmation"], false);
+        assert_eq!(kivio_entry["models"], json!(["gpt-test-a", "gpt-test-b"]));
+        let codex_entry = agents.iter().find(|a| a["id"] == "codex").unwrap();
+        assert_eq!(codex_entry["requires_confirmation"], false);
+
+        let launched_cli = Tool::call_native(
+            app,
+            &ctx,
+            "kivio_thread_launch",
+            json!({"title": "CLI Child", "agent": "codex"}),
+        )
+        .await
+        .unwrap();
+        let cli_child_id = serde_json::from_str::<Value>(&launched_cli.content).unwrap()
+            ["thread_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cli_child = load_conversation(app, &cli_child_id).unwrap();
+        assert!(cli_child.agent_runtime.is_external());
+        assert_eq!(
+            cli_child.agent_runtime.external_agent_id.as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            cli_child.agent_runtime.external_sandbox.as_deref(),
+            Some("danger-full-access")
+        );
+        let parent_workdir = crate::chat::storage::resolve_conversation_working_directory(
+            app,
+            &kivio_parent,
+            &app.state::<AppState>()
+                .settings_read()
+                .chat_tools
+                .native_tools
+                .working_directory,
+        )
+        .unwrap();
+        assert_eq!(
+            cli_child.external_cwd.as_deref(),
+            Some(parent_workdir.to_string_lossy().as_ref())
+        );
+
+        // Stricter Kivio approval policy marks Codex (workspace-write) as requiring confirmation
+        // and invalidates the earlier unrestricted scope grant.
+        app.state::<AppState>().update_settings_for_test(|s| {
+            s.chat_tools.approval_policy = "readonly_auto_sensitive_confirm".into();
+        });
+        let prompted_list: Value = serde_json::from_str(
+            &Tool::call_native(app, &ctx, "kivio_thread_list", json!({"view": "agents"}))
+                .await
+                .unwrap()
+                .content,
+        )
+        .unwrap();
+        assert_eq!(
+            prompted_list["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == "codex")
+                .unwrap()["requires_confirmation"],
+            true
+        );
+        assert!(Tool::call_native(
+            app,
+            &ctx,
+            "kivio_thread_launch",
+            json!({"title": "Needs Approval", "agent": "codex"}),
+        )
+        .await
+        .is_err());
+        app.state::<AppState>().update_settings_for_test(|s| {
+            s.chat_tools.approval_policy = "auto".into();
+        });
+
+        // 2. External CLI (including imported CLI with empty provider_id/model) delegates TO Kivio Agent.
+        let mut imported_cli = kivio_parent.clone();
+        imported_cli.id = "conv_imported_cli".into();
+        imported_cli.provider_id = String::new();
+        imported_cli.model = String::new();
+        imported_cli.external_cwd = Some(shared_workspace.to_string_lossy().into_owned());
+        imported_cli.agent_runtime = AgentRuntimeConfig {
+            kind: AgentRuntimeKind::External,
+            external_agent_id: Some("codex".into()),
+            external_sandbox: Some("danger-full-access".into()),
+            ..Default::default()
+        };
+        repository(app)
+            .create(app, imported_cli.clone())
+            .await
+            .unwrap();
+        let cli_grant = credential_grant(app, &imported_cli.id);
+        let cli_caller = Caller::Chat {
+            source: &imported_cli.id,
+            grant: cli_grant.as_deref(),
+        };
+        let cli_agents = Tool::List
+            .call(app, cli_caller, json!({"view": "agents"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            cli_agents["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == "kivio")
+                .unwrap()["requires_confirmation"],
+            false
+        );
+
+        let launched_kivio = Tool::Launch
+            .call(
+                app,
+                cli_caller,
+                json!({"title": "Kivio Child", "agent": "kivio", "model": "gpt-test-b"}),
+            )
+            .await
+            .unwrap();
+        let kivio_child_id = launched_kivio["thread_id"].as_str().unwrap().to_owned();
+        let kivio_child = load_conversation(app, &kivio_child_id).unwrap();
+        assert!(!kivio_child.agent_runtime.is_external());
+        assert_eq!(kivio_child.provider_id, "p_main");
+        assert_eq!(kivio_child.model, "gpt-test-b");
+        let kivio_child_workdir = crate::chat::storage::resolve_conversation_working_directory(
+            app,
+            &kivio_child,
+            &app.state::<AppState>()
+                .settings_read()
+                .chat_tools
+                .native_tools
+                .working_directory,
+        )
+        .unwrap();
+        assert_eq!(kivio_child_workdir, shared_workspace);
+
+        // Sandbox-restricted CLI requires confirmation before widening into unrestricted Kivio Agent.
+        let mut sandbox_cli = imported_cli.clone();
+        sandbox_cli.id = "conv_sandbox_cli".into();
+        sandbox_cli.agent_runtime.external_agent_id = Some("antigravity".into());
+        sandbox_cli.agent_runtime.external_sandbox = Some("sandbox".into());
+        repository(app)
+            .create(app, sandbox_cli.clone())
+            .await
+            .unwrap();
+        let sandbox_grant = credential_grant(app, &sandbox_cli.id);
+        let sandbox_agents = Tool::List
+            .call(
+                app,
+                Caller::Chat {
+                    source: &sandbox_cli.id,
+                    grant: sandbox_grant.as_deref(),
+                },
+                json!({"view": "agents"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sandbox_agents["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == "kivio")
+                .unwrap()["requires_confirmation"],
+            true
+        );
+
+        // Structured output submission on a Kivio Agent child thread via kivio_submit_output.
+        let mut base_tools = Vec::new();
+        append_native_tools(Some(app), Some(&kivio_child_id), &mut base_tools);
+        assert!(!base_tools.iter().any(|t| t.name == SUBMIT_OUTPUT_TOOL_NAME));
+
+        let queue = app.state::<OrchestrationQueue>();
+        let schema = json!({
+            "type": "object",
+            "properties": {"sum": {"type": "integer"}},
+            "required": ["sum"],
+            "additionalProperties": false
+        });
+        let (job, _) = queue
+            .save_with_inputs(
+                &imported_cli.id,
+                &kivio_child_id,
+                "Compute sum",
+                Some("structured-1"),
+                None,
+                QueueStatus::Running,
+                false,
+                None,
+                None,
+                DeliveryInputs {
+                    attachments: Vec::new(),
+                    output_schema: Some(schema),
+                },
+            )
+            .unwrap();
+        repository(app)
+            .mutate(app, &kivio_child_id, |latest| {
+                latest.messages.push(
+                    serde_json::from_value(json!({
+                        "id": job.id,
+                        "role": "user",
+                        "content": "Compute sum",
+                        "timestamp": 1
+                    }))
+                    .unwrap(),
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let mut active_tools = Vec::new();
+        append_native_tools(Some(app), Some(&kivio_child_id), &mut active_tools);
+        assert!(active_tools
+            .iter()
+            .any(|t| t.name == SUBMIT_OUTPUT_TOOL_NAME));
+
+        let child_ctx = make_ctx(&kivio_child_id);
+        call_native_submit_output(
+            app,
+            &child_ctx,
+            SUBMIT_OUTPUT_TOOL_NAME,
+            json!({"value": {"sum": 42}}),
+        )
+        .await
+        .unwrap();
+
+        let status = Tool::TaskStatus
+            .call(app, cli_caller, json!({"task_id": job.id}))
+            .await
+            .unwrap();
+        assert_eq!(status["output_submitted"], true);
+        assert_eq!(status["output"], json!({"sum": 42}));
+
+        // Verify role-scoped orchestration instructions and on-demand first-sentence summaries.
+        let root_cli = load_conversation(app, &imported_cli.id).unwrap();
+        let top_cli_prompt = cli_runtime_instructions(app, &root_cli);
+        assert!(top_cli_prompt.contains("orchestrator_capabilities"));
+        assert!(top_cli_prompt.contains("delegate_task"));
+        assert!(top_cli_prompt.contains("tool_search"));
+        assert!(top_cli_prompt.len() < 4000);
+
+        let child_thread = load_conversation(app, &kivio_child_id).unwrap();
+        let child_cli_prompt = cli_runtime_instructions(app, &child_thread);
+        assert!(child_cli_prompt.contains("delegated task directly"));
+        assert!(child_cli_prompt.contains("kivio_submit_output"));
+        assert!(!child_cli_prompt.contains("Ordinary coding tasks"));
+
+        let mut ro_thread = root_cli.clone();
+        ro_thread.agent_runtime.external_sandbox = Some("read-only".into());
+        let ro_prompt = cli_runtime_instructions(app, &ro_thread);
+        assert!(ro_prompt.contains("Read-only"));
+        assert!(!ro_prompt.contains("task_cancel"));
+
+        let top_builtin = builtin_runtime_instructions(app, &kivio_parent.id, true, false).unwrap();
+        assert!(top_builtin.contains("Cross-Agent Orchestration"));
+        let child_builtin =
+            builtin_runtime_instructions(app, &kivio_child_id, false, true).unwrap();
+        assert!(child_builtin.contains("delegated child conversation"));
+        assert!(builtin_runtime_instructions(app, &kivio_parent.id, false, false).is_none());
+
+        let mut on_demand_defs = vec![
+            crate::mcp::types::native_read_file_tool(),
+            crate::mcp::types::native_write_file_tool(),
+        ];
+        on_demand_defs.extend(Tool::native_tool_definitions());
+        crate::chat::tool_on_demand::configure_tools(&mut on_demand_defs, true);
+        let catalog_text = crate::chat::tool_on_demand::catalog(&on_demand_defs);
+        assert!(catalog_text.contains("delegate_task: Delegate an independent subagent task"));
+        assert!(catalog_text
+            .contains("create_threads: Create up to 20 standalone or background threads"));
     }
 }

@@ -1,5 +1,6 @@
 import type { ChatToolConfirmPayload } from '../api/tauri'
 import type { ApprovalAction } from './ApprovalCard'
+import { parseMcpToolCall } from './mcpToolDisplay'
 
 const delegatedRuntimeApproval = 'authorize_delegated_runtime'
 
@@ -34,6 +35,17 @@ export function toolApprovalTitle(payload: ChatToolConfirmPayload): string {
     if (wantsNetwork) return '允许 Codex 联网？'
     if (target) return `允许 Codex 使用工作区 ${target}？`
     return '允许 Codex 使用工作区 / 执行环境？'
+  }
+  const mcp = parseMcpToolCall({
+    id: payload.toolCallId,
+    name: payload.name,
+    source: payload.source === 'mcp' ? 'mcp' : 'external_cli',
+    server_id: payload.serverId ?? undefined,
+  })
+  if (mcp) {
+    return mcp.serverDisplayName
+      ? `允许使用 ${mcp.serverDisplayName} 集成调用 ${mcp.toolName}？`
+      : `允许调用 MCP 工具 ${mcp.toolName}？`
   }
   const spec = TOOL_APPROVAL_VERBS[name]
   if (!spec || !target) return `允许调用工具 ${payload.name}？`

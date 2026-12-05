@@ -92,6 +92,7 @@ afterEach(() => vi.useRealTimers())
 async function openEditor() {
   await act(async () => { render(<NotesCenter />) })
   await act(async () => { fireEvent.click(screen.getByText('Test note')) })
+  await act(async () => { await vi.dynamicImportSettled() })
 }
 function typeContent(content: string) { act(() => mocks.onMarkdown!(null, content)) }
 async function advance(ms = NOTE_SAVE_DEBOUNCE_MS) { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
@@ -111,6 +112,7 @@ it('searches across folders without separate source tabs', async () => {
   expect(screen.getByText(/needle past the preview/)).toBeInTheDocument()
   expect(screen.getByText('Work')).toBeInTheDocument()
   await act(async () => { fireEvent.click(screen.getByText('Test note')) })
+  await act(async () => { await vi.dynamicImportSettled() })
   expect(mocks.initialMarkdown).toBe(content)
 })
 

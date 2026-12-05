@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import { KivioBlob, type BlobMood } from './KivioBlob'
-import { getCoarse, getSnapshot } from './streamingStore'
+import { getCoarse, getSnapshot, useStreamCoarse } from './streamingStore'
 import { resolveBlobMood } from './kivioBlobSim'
 import { isAskUserToolName } from './askUserTools'
 import { antigravitySchedule, isNativeWaitToolCall } from './segments'
@@ -62,20 +62,36 @@ function formatTokens(n: number): string {
   return `${n}`
 }
 
-/** CJK 按 1 字 1 token、其余 4 字符 1 token（与 Rust chunking 的口径一致的粗估）。 */
-function estimateTokens(text: string): number {
+type TokenEstimateCache = { text: string; cjk: number; tokens: number }
+const contentTokenCache: TokenEstimateCache = { text: '', cjk: 0, tokens: 0 }
+const reasoningTokenCache: TokenEstimateCache = { text: '', cjk: 0, tokens: 0 }
+
+/** CJK 按 1 字 1 token、其余 4 字符 1 token（与 Rust chunking 的口径一致的粗估）。流式追加时增量扫尾部。 */
+function estimateTokensIncremental(text: string, cache: TokenEstimateCache): number {
+  if (text === cache.text) return cache.tokens
   let cjk = 0
-  for (const ch of text) {
-    if (ch.codePointAt(0)! > 0x2e7f) cjk++
+  let start = 0
+  if (cache.text.length > 0 && text.length > cache.text.length && text.startsWith(cache.text)) {
+    cjk = cache.cjk
+    start = cache.text.length
   }
-  return Math.round(cjk + (text.length - cjk) / 4)
+  for (let i = start; i < text.length; ) {
+    const cp = text.codePointAt(i)!
+    if (cp > 0x2e7f) cjk++
+    i += cp > 0xffff ? 2 : 1
+  }
+  const tokens = Math.round(cjk + (text.length - cjk) / 4)
+  cache.text = text
+  cache.cjk = cjk
+  cache.tokens = tokens
+  return tokens
 }
 
 interface StreamStatusLineProps {
   /** 生成中（按检索/干活/说话/思考切脸 + 实时信息）；false = 闲置或出错脸 */
   active: boolean
   conversationId?: string | null
-  waitingInBackground?: boolean
+  backgroundWait?: 'subagent' | 'delegation'
   lang?: Lang
 }
 
@@ -90,6 +106,23 @@ interface LiveStats {
   now: number
 }
 
+function readLiveStats(now: number): LiveStats {
+  const snapshot = getSnapshot()
+  const runningTools = snapshot.toolCalls.filter(tool => tool.status === 'running')
+  const scheduledWakes = runningTools.filter(antigravitySchedule).length
+  return {
+    elapsedMs: snapshot.startedAt != null ? now - snapshot.startedAt : 0,
+    tokens: estimateTokensIncremental(snapshot.content, contentTokenCache)
+      + estimateTokensIncremental(snapshot.reasoning, reasoningTokenCache),
+    running: runningTools.filter(tool => !isNativeWaitToolCall(tool)).length - scheduledWakes,
+    waitingForJobs: runningTools.some(isNativeWaitToolCall),
+    waitingForWake: scheduledWakes > 0,
+    statusNote: snapshot.statusNote,
+    retryStatus: snapshot.retryStatus,
+    now,
+  }
+}
+
 /**
  * 消息流末尾常驻的存在标记（对标 Claude Code 的小星号）：闲置时蓝色墨团眨眼，
  * 生成中按状态切脸（思考 / 检索 / 干活 / 说话 / 等你）+ 「耗时 · N tokens · K running」，
@@ -99,9 +132,10 @@ interface LiveStats {
  * 读一次，token 从已流出的正文 + 思维链估算 —— 任何运行时（内置 / 外部 CLI）都有数，
  * 且和 Claude 一样随输出平滑上涨；后端的 live 用量事件太稀（每 planning 轮一次）不用。
  */
-export const StreamStatusLine = memo(function StreamStatusLine({ active, conversationId, waitingInBackground = false, lang = 'en' }: StreamStatusLineProps) {
+export const StreamStatusLine = memo(function StreamStatusLine({ active, conversationId, backgroundWait, lang = 'en' }: StreamStatusLineProps) {
   const { loading } = useConversationTransition()
-  const [stats, setStats] = useState<LiveStats | null>(null)
+  const hasStreamError = Boolean(useStreamCoarse().streamError)
+  const [stats, setStats] = useState<LiveStats | null>(() => active ? readLiveStats(Date.now()) : null)
   const doneUntilRef = useRef(0)
   const prevActiveRef = useRef(active)
   const [mood, setMood] = useState<BlobMood>(() => moodFromRun(active, 0, Date.now()))
@@ -121,60 +155,50 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
         setStats(null)
         return
       }
-      const snapshot = getSnapshot()
-      const runningTools = snapshot.toolCalls.filter(tool => tool.status === 'running')
-      const scheduledWakes = runningTools.filter(antigravitySchedule).length
-      setStats({
-        elapsedMs: snapshot.startedAt != null ? now - snapshot.startedAt : 0,
-        tokens: estimateTokens(snapshot.content) + estimateTokens(snapshot.reasoning),
-        running: runningTools.filter(tool => !isNativeWaitToolCall(tool)).length - scheduledWakes,
-        waitingForJobs: runningTools.some(isNativeWaitToolCall),
-        waitingForWake: scheduledWakes > 0,
-        statusNote: snapshot.statusNote,
-        retryStatus: snapshot.retryStatus,
-        now,
-      })
+      setStats(readLiveStats(now))
     }
     update()
-    const id = setInterval(update, active ? 250 : 800)
-    // 「搞定」窗口到点要准时回闲置，不等 800ms 的下一拍。
+    // 闲置态不再起 800ms 常驻轮询：streamError 由 useStreamCoarse 边沿驱动，「搞定」窗口由 doneTimer 准时收尾。
+    const id = active ? setInterval(update, 250) : null
     const doneLeft = doneUntilRef.current - Date.now()
     const doneTimer = doneLeft > 0 ? window.setTimeout(update, doneLeft + 20) : 0
     return () => {
-      clearInterval(id)
+      if (id !== null) clearInterval(id)
       window.clearTimeout(doneTimer)
     }
-  }, [active])
+  }, [active, hasStreamError])
 
   const quip = useStatusQuip(mood, lang)
+  const liveStats = active ? (stats ?? readLiveStats(Date.now())) : null
 
   const parts: string[] = []
-  if (active && stats) {
-    parts.push(formatElapsed(stats.elapsedMs))
-    if (stats.tokens > 0) parts.push(`${formatTokens(stats.tokens)} tokens`)
-    if (stats.running > 0) parts.push(`${stats.running} running`)
-    if (stats.retryStatus) {
-      const retry = stats.retryStatus
-      const seconds = Math.max(0, Math.ceil((retry.retryAtMs - stats.now) / 1000))
+  if (liveStats) {
+    parts.push(formatElapsed(liveStats.elapsedMs))
+    if (liveStats.tokens > 0) parts.push(`${formatTokens(liveStats.tokens)} tokens`)
+    if (liveStats.running > 0) parts.push(`${liveStats.running} running`)
+    if (liveStats.retryStatus) {
+      const retry = liveStats.retryStatus
+      const seconds = Math.max(0, Math.ceil((retry.retryAtMs - liveStats.now) / 1000))
       parts.push(`${retry.reason} · retry ${retry.attempt}/${retry.maxRetries} · ${seconds > 0 ? `in ${seconds}s` : 'Retrying…'}`)
-    } else if (stats.statusNote) parts.push(stats.statusNote)
-    else if (stats.waitingForWake) parts.push(i18n[lang].chatWaitingForScheduledWake)
+    } else if (liveStats.statusNote) parts.push(liveStats.statusNote)
+    else if (liveStats.waitingForWake) parts.push(i18n[lang].chatWaitingForScheduledWake)
   }
   // 后端的状态一行字优先，墨团别抢话。
-  const showQuip = quip && !waitingInBackground && !stats?.statusNote && !stats?.retryStatus && !stats?.waitingForJobs && !stats?.waitingForWake
+  const showQuip = quip && !backgroundWait && !liveStats?.statusNote && !liveStats?.retryStatus && !liveStats?.waitingForJobs && !liveStats?.waitingForWake
 
   return (
+    // 常驻行切入生成态时不叠 chat-motion-fade-up：已可见节点置 0 透明度再上移 8px 会每次闪烁。
     <div
-      className={`flex items-center gap-2.5 py-2${active ? ' chat-motion-fade-up' : ' kv-stream-status-idle'}`}
+      className={`flex items-center gap-2.5 py-2${active ? '' : ' kv-stream-status-idle'}`}
     >
       {/* 贴行底：状态说明换成多行时墨墨不随行高居中而上下移动（生成中它固定在底部槽位）。 */}
       <span className="flex self-end">
-        <StreamStatusLogo mood={waitingInBackground || (active && stats?.waitingForWake && stats.running === 0) ? 'wait' : mood} paused={loading} />
+        <StreamStatusLogo mood={backgroundWait || (active && liveStats?.waitingForWake && liveStats.running === 0) ? 'wait' : mood} paused={loading} />
       </span>
-      {(waitingInBackground || (active && stats?.waitingForJobs)) && (
+      {(backgroundWait || (active && liveStats?.waitingForJobs)) && (
         <span className="sr-only" role="status">
           {lang === 'zh' ? '等待任务结果' : 'Waiting for task results'}
-          {waitingInBackground && (lang === 'zh' ? ' · Esc 停止等待' : ' · Esc to stop waiting')}
+          {backgroundWait === 'subagent' && (lang === 'zh' ? ' · Esc 停止等待' : ' · Esc to stop waiting')}
         </span>
       )}
       {(parts.length > 0 || showQuip) && (

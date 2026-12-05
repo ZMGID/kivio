@@ -202,6 +202,18 @@ impl ChatToolDefinition {
         annotation_bool(self.annotations.as_ref(), "openWorldHint")
     }
 
+    /// SEP-1865 MCP App `ui://` resource URI associated with this tool, if any.
+    pub fn mcp_app_resource_uri(&self) -> Option<&str> {
+        if self.source != "mcp" {
+            return None;
+        }
+        self.annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(MCP_APP_RESOURCE_URI_ANNOTATION))
+            .and_then(serde_json::Value::as_str)
+            .filter(|uri| uri.starts_with("ui://"))
+    }
+
     pub fn read_only_actions(&self) -> &'static [&'static str] {
         if self.source != "native" {
             return &[];
@@ -275,8 +287,61 @@ impl From<kivio_agent_sdk::mcp::McpToolCallResult> for McpToolCallResult {
     }
 }
 
+const MCP_APP_RESOURCE_URI_ANNOTATION: &str = "kivioMcpAppResourceUri";
+
+/// Extracts the SEP-1865 MCP App `ui://` resource URI from tool `_meta`,
+/// accepting both `_meta.ui.resourceUri` and the legacy `_meta["ui/resourceUri"]`.
+pub fn mcp_app_resource_uri_from_meta(meta: Option<&serde_json::Value>) -> Option<String> {
+    let meta = meta?;
+    let uri = meta
+        .get("ui")
+        .and_then(|ui| ui.get("resourceUri"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            meta.get("ui/resourceUri")
+                .and_then(serde_json::Value::as_str)
+        })?
+        .trim();
+    if uri.starts_with("ui://") && uri.len() > "ui://".len() {
+        Some(uri.to_string())
+    } else {
+        None
+    }
+}
+
+/// SEP-1865 visibility governance: when `_meta.ui.visibility` is present and omits
+/// `"model"` (for example `["app"]`), hide the tool from the LLM catalog while still
+/// allowing same-server MCP App iframes to invoke it through the host proxy.
+pub fn is_mcp_app_only_tool(tool: &McpTool) -> bool {
+    let Some(visibility) = tool
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("ui"))
+        .and_then(|ui| ui.get("visibility"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    !visibility
+        .iter()
+        .any(|entry| entry.as_str() == Some("model"))
+}
+
 pub fn tool_definition_from_mcp(server: &ChatMcpServer, tool: McpTool) -> ChatToolDefinition {
+    let app_resource_uri = mcp_app_resource_uri_from_meta(tool.meta.as_ref());
     let definition = kivio_agent_sdk::mcp::mcp_tool_definition(&server.id, &tool);
+    let mut annotations = tool.annotations;
+    if let Some(uri) = app_resource_uri {
+        let map = annotations
+            .get_or_insert_with(|| serde_json::json!({}))
+            .as_object_mut();
+        if let Some(object) = map {
+            object.insert(
+                MCP_APP_RESOURCE_URI_ANNOTATION.to_string(),
+                serde_json::Value::String(uri),
+            );
+        }
+    }
     ChatToolDefinition {
         id: definition.key,
         name: tool.name,
@@ -286,7 +351,7 @@ pub fn tool_definition_from_mcp(server: &ChatMcpServer, tool: McpTool) -> ChatTo
         server_name: Some(server.name.clone()),
         input_schema: definition.model.input_schema,
         sensitive: definition.label.sensitive,
-        annotations: tool.annotations,
+        annotations,
         output_schema: tool.output_schema,
     }
 }
@@ -1406,6 +1471,7 @@ mod tests {
                 input_schema: serde_json::json!({ "type": "object" }),
                 output_schema: None,
                 annotations: None,
+                meta: None,
             },
         );
 
@@ -1444,6 +1510,7 @@ mod tests {
                 input_schema: serde_json::json!({ "type": "object" }),
                 output_schema: Some(output_schema.clone()),
                 annotations: Some(annotations.clone()),
+                meta: None,
             },
         );
 
@@ -1486,6 +1553,7 @@ mod tests {
                     input_schema: serde_json::json!({ "type": "object" }),
                     output_schema: None,
                     annotations: Some(annotations),
+                    meta: None,
                 },
             );
             assert!(tool.sensitive);
@@ -1521,6 +1589,7 @@ mod tests {
                     "readOnlyHint": true,
                     "openWorldHint": true
                 })),
+                meta: None,
             },
         );
 
@@ -1636,6 +1705,7 @@ mod tests {
                     input_schema: serde_json::json!({ "type": "object" }),
                     output_schema: None,
                     annotations: None,
+                    meta: None,
                 },
             );
             let wire = tool.openai_tool_name();
@@ -1650,5 +1720,67 @@ mod tests {
             assert!(wires.insert(wire.clone()), "collided: {wire}");
         }
         assert_eq!(wires.len(), names.len());
+    }
+
+    #[test]
+    fn mcp_app_metadata_extracts_ui_resource_and_app_only_visibility() {
+        let server = ChatMcpServer {
+            id: "weather".to_string(),
+            name: "Weather".to_string(),
+            enabled: true,
+            transport: "stdio".to_string(),
+            url: String::new(),
+            command: "weather".to_string(),
+            args: Vec::new(),
+            env: std::collections::HashMap::new(),
+            headers: std::collections::HashMap::new(),
+            cwd: None,
+            enabled_tools: Vec::new(),
+            connector_id: None,
+            auth: None,
+        };
+        let widget_tool = McpTool {
+            name: "show_weather".to_string(),
+            description: "Show weather".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            output_schema: None,
+            annotations: None,
+            meta: Some(serde_json::json!({
+                "ui": { "resourceUri": "ui://weather/card", "visibility": ["model", "app"] }
+            })),
+        };
+        assert!(!is_mcp_app_only_tool(&widget_tool));
+        let def = tool_definition_from_mcp(&server, widget_tool);
+        assert_eq!(def.mcp_app_resource_uri(), Some("ui://weather/card"));
+
+        let legacy_tool = McpTool {
+            name: "legacy".to_string(),
+            description: String::new(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            output_schema: None,
+            annotations: None,
+            meta: Some(serde_json::json!({ "ui/resourceUri": "ui://legacy/view" })),
+        };
+        assert_eq!(
+            tool_definition_from_mcp(&server, legacy_tool).mcp_app_resource_uri(),
+            Some("ui://legacy/view")
+        );
+
+        let app_only = McpTool {
+            name: "refresh_internal".to_string(),
+            description: String::new(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            output_schema: None,
+            annotations: None,
+            meta: Some(serde_json::json!({ "ui": { "visibility": ["app"] } })),
+        };
+        assert!(is_mcp_app_only_tool(&app_only));
+
+        assert_eq!(
+            mcp_app_resource_uri_from_meta(Some(&serde_json::json!({
+                "ui": { "resourceUri": "https://not-ui.example" }
+            }))),
+            None
+        );
     }
 }

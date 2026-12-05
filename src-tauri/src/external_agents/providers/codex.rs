@@ -54,33 +54,38 @@ pub fn build_codex_args(
     vec!["app-server".to_string()]
 }
 
+fn normalize_service_tier(tier: Option<&str>) -> Option<&str> {
+    tier.map(str::trim)
+        .filter(|tier| !tier.is_empty() && !tier.eq_ignore_ascii_case("default"))
+}
+
 pub(crate) fn service_tier_args(tier: Option<&str>) -> Vec<String> {
-    tier.filter(|tier| !tier.is_empty())
-        .map_or_else(Vec::new, |tier| {
-            vec![
-                "-c".to_string(),
-                format!("service_tier={}", serde_json::to_string(tier).unwrap()),
-            ]
-        })
+    normalize_service_tier(tier).map_or_else(Vec::new, |tier| {
+        vec![
+            "-c".to_string(),
+            format!("service_tier={}", serde_json::to_string(tier).unwrap()),
+        ]
+    })
 }
 
 pub(crate) fn append_service_tier_fingerprint(flags: &mut String, tier: Option<&str>) {
     flags.push_str("|service-tier:");
-    flags.push_str(tier.unwrap_or_default());
+    flags.push_str(normalize_service_tier(tier).unwrap_or_default());
 }
 
 pub(crate) fn launch_config(
     sandbox: Option<&str>,
 ) -> crate::external_agents::session::live::LaunchConfig {
     use crate::external_agents::session::{
-        codex_app_server::normalize_codex_sandbox, live::LaunchConfig,
+        codex_app_server::{codex_thread_sandbox, normalize_codex_sandbox},
+        live::LaunchConfig,
     };
 
     // Changing sandbox reloads the process-bound network and writable-directory policy.
-    // Model and effort are turn settings.
+    // `read-only` and `plan` share the read-only thread sandbox; `collaborationMode` switches per turn.
     LaunchConfig {
         identity: None,
-        flags: normalize_codex_sandbox(sandbox).to_string(),
+        flags: codex_thread_sandbox(normalize_codex_sandbox(sandbox)).to_string(),
         instructions: None,
     }
 }
@@ -192,14 +197,21 @@ mod tests {
     fn service_tier_reaches_argv_and_reconnect_fingerprint() {
         assert!(service_tier_args(None).is_empty());
         assert!(service_tier_args(Some("")).is_empty());
+        assert!(service_tier_args(Some("default")).is_empty());
         assert_eq!(
             service_tier_args(Some("fast")),
             ["-c", "service_tier=\"fast\""]
         );
 
         let mut launch = launch_config(Some("read-only"));
+        assert_eq!(launch, launch_config(Some("plan")));
         append_service_tier_fingerprint(&mut launch.flags, Some("fast"));
         assert_eq!(launch.flags, "read-only|service-tier:fast");
+        let mut default_tier = launch_config(Some("read-only"));
+        append_service_tier_fingerprint(&mut default_tier.flags, Some("default"));
+        let mut unset_tier = launch_config(Some("read-only"));
+        append_service_tier_fingerprint(&mut unset_tier.flags, None);
+        assert_eq!(default_tier, unset_tier);
     }
 
     #[test]

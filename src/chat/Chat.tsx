@@ -4,8 +4,6 @@ import { lazy, memo, Profiler, Suspense, useCallback, useEffect, useLayoutEffect
 import { flushSync } from 'react-dom'
 import { SettingsNavFooter, type ConversationSelectionScope, type ExtensionsNavItem } from './Sidebar'
 import { ChatSidebarPane } from './ChatSidebarPane'
-import { MediaStation } from './MediaStation'
-import { MarketPage } from './market/MarketPage'
 import { marketUsePrompt } from './market/marketModel'
 import type { MarketPlugin } from '../api/market'
 import { useChatRouting } from './hooks/useChatRouting'
@@ -18,6 +16,7 @@ import { createConversationWarmCache } from './conversationWarmCache'
 import { EMPTY_HISTORY_DIRECTORY, isPartialConversation, mergeConversationMetadata } from './conversationHistoryWindow'
 import { keepNewerTodoState, patchTodoState } from './agentTodoState'
 import { keepNewerContextMeasurement } from './contextPanel'
+import { keepNewerConversationTitle, patchConversationTitle } from './conversationTitle'
 import { forgetChatReadingPosition, readingWindowAnchor } from './chatReadingPosition'
 import { useTurnModelUpdates } from './hooks/useTurnModelUpdates'
 import { createChatExecutionOwner } from './chatExecutionOwner'
@@ -96,6 +95,7 @@ import {
 import {
   conversationLastMessageContent,
   optimisticConversationListItem,
+  patchOptimisticConversationTitle,
   pruneSettledOptimisticItems,
   settleOptimisticConversationListItems,
 } from './optimisticSidebar'
@@ -131,7 +131,6 @@ import {
 import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../api/settingsCache'
 import { knownChatConversationRevision, recordChatConversationRevision, setExclusiveConversationIds } from '../api/chatProtocol'
 import { notifyError, publishNotice } from '../components/appNoticeStore'
-import { OnboardingShell } from '../onboarding/public/shell'
 import type { SettingsShellHandle, SettingsTab } from '../settings/public/shell'
 import { AppDialogHost } from '../components/AppDialog'
 import { confirmDialog } from '../components/dialogQueue'
@@ -144,7 +143,7 @@ import { RightDock } from './dock/RightDock'
 import { useRightDock } from './hooks/useRightDock'
 import { insertTextIntoComposer } from './composerInsert'
 import { draftKey, updateComposerDraft } from './composerDraft'
-import { requestDockMarkdownPreview } from './dock/dockPreview'
+import { ChatDockTabContext, requestDockMarkdownPreview } from './dock/dockPreview'
 import { isTauriRuntime } from './utils'
 import { onChatImageViewerOpen, type ChatImageViewerItem } from './imageViewer'
 import {
@@ -159,7 +158,6 @@ import { onChatPerfProfiler, useChatPerfLongTaskProbe, useChatPerfRenderProbe } 
 import { ChatRouteKeepAlive } from './ChatRouteKeepAlive'
 import { ChatConversationPane } from './ChatConversationPane'
 import { VoiceCallContext, useVoiceCall } from './voice/useVoiceCall'
-import { VoiceStage } from './voice/VoiceStage'
 import { GoalCard } from './GoalCard'
 import { composerGoal, useGoalDraft } from './goalPresentation'
 import { PopoutOccupiedPlaceholder } from './popout/PopoutOccupiedPlaceholder'
@@ -172,9 +170,26 @@ import {
 } from './streamApply'
 import { isPlanApproval } from './toolApproval'
 import { PendingInteractionSlot } from './PendingInteractionSlot'
+import { isBotKickoffMessage } from '../api/botContracts'
 
 const AssistantCenter = lazy(() => import('./AssistantCenter').then((module) => ({
   default: module.AssistantCenter,
+})))
+
+const OnboardingShell = lazy(() => import('../onboarding/public/shell').then((module) => ({
+  default: module.OnboardingShell,
+})))
+
+const MediaStation = lazy(() => import('./MediaStation').then((module) => ({
+  default: module.MediaStation,
+})))
+
+const MarketPage = lazy(() => import('./market/MarketPage').then((module) => ({
+  default: module.MarketPage,
+})))
+
+const VoiceStage = lazy(() => import('./voice/VoiceStage').then((module) => ({
+  default: module.VoiceStage,
 })))
 
 const SettingsShell = lazy(() => import('../settings/public/shell').then((module) => ({
@@ -675,7 +690,10 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       if (conversation && previous?.id === conversation.id
         && (conversation.revision < previous.revision || (conversation.revision === previous.revision
           && isPartialConversation(conversation) && !isPartialConversation(previous)))) return previous
-      return conversation && keepNewerContextMeasurement(keepNewerTodoState(conversation, previous), previous)
+      return conversation && keepNewerConversationTitle(
+        keepNewerContextMeasurement(keepNewerTodoState(conversation, previous), previous),
+        previous,
+      )
     })
   }, [])
 
@@ -687,7 +705,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     try {
       const complete = await chatApi.getConversation(current.id)
       if (!isCurrentConversationNavigation(lease) || currentConversationIdRef.current !== current.id) return null
-      return complete.messages.filter(message => message.role === 'user').map(message => message.content)
+      return complete.messages
+        .filter(message => message.role === 'user' && !isBotKickoffMessage(message.content))
+        .map(message => message.content)
     } catch (error) {
       if (isCurrentConversationNavigation(lease) && currentConversationIdRef.current === current.id) {
         setStreamErrorForConversation(current.id, '读取输入历史失败，请重试。')
@@ -1485,14 +1505,18 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     patchGoalState(payload.goalState)
   }, [patchGoalState])
 
-  useTauriEvent(api.onChatTitle, ({ conversationId }) => {
+  useTauriEvent(api.onChatTitle, ({ conversationId, revision, title }) => {
     if (currentConversationIdRef.current === conversationId && resumingIdRef.current !== conversationId) {
-      void readDisplayWindow(conversationId).then((updated) => {
-        applyConversationIfCurrent(conversationId, updated)
-      }).catch((error) => console.error('Failed to refresh generated title:', error))
+      setCurrentConversation((previous) => (
+        previous && previous.id === conversationId
+          ? patchConversationTitle(previous, title, revision)
+          : previous
+      ))
     }
+    setOptimisticSidebarConversations((items) =>
+      patchOptimisticConversationTitle(items, conversationId, title))
     refreshSidebar()
-  }, [applyConversationIfCurrent, readDisplayWindow, refreshSidebar])
+  }, [refreshSidebar])
 
   const refreshAgentMessages = useCallback((id: string) => {
     if (id !== currentConversationIdRef.current || popoutOwner.owns(id)) return
@@ -2086,13 +2110,22 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     }
   }, [canSteerCurrentConversation, queueCommands])
 
+  const extensionEntries = useMemo(
+    () => catalog
+      .filter((p) => extensions.enabled.includes(p.manifest.id))
+      .map((p) => ({ id: `extension:${p.manifest.id}` as const, name: p.manifest.name })),
+    [extensions.enabled],
+  )
+
   const [closedAsyncQuestions, setClosedAsyncQuestions] = useState<Record<string, string[]>>({})
+  const currentConversationId = currentConversation?.id ?? ''
+  const currentConversationMessages = currentConversation?.messages
   const asyncQuestionsValue = useMemo(() => {
-    const conversationId = currentConversation?.id ?? ''
+    const conversationId = currentConversationId
     const closedIds = new Set(closedAsyncQuestions[conversationId] ?? [])
     // A later user turn supersedes earlier questions, including after app restart.
     let hasLaterUser = false
-    for (const message of [...(currentConversation?.messages ?? [])].reverse()) {
+    for (const message of [...(currentConversationMessages ?? [])].reverse()) {
       if (message.role === 'user') hasLaterUser = true
       if (hasLaterUser) {
         for (const tool of message.tool_calls ?? message.toolCalls ?? []) closedIds.add(tool.id)
@@ -2117,7 +2150,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         }))
       },
     }
-  }, [closedAsyncQuestions, currentConversation, queueCommands, handleSendWhileRunning])
+  }, [closedAsyncQuestions, currentConversationId, currentConversationMessages, queueCommands, handleSendWhileRunning])
 
   const handleRemoveQueuedMessage = useCallback((messageId: string) => {
     const conversationId = currentConversationIdRef.current
@@ -2156,6 +2189,22 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     executionOwner,
     handleSendMessage,
     setStreamErrorForConversation,
+  ])
+
+  const handleSendInteractivePrompt = useCallback((prompt: string) => {
+    const trimmed = prompt.trim()
+    const conversation = currentConversation
+    if (!trimmed || !conversation) return
+    if (executionOwner.snapshot(conversation.id).inFlight) {
+      handleSendWhileRunning(trimmed, [])
+      return
+    }
+    void handleSendMessage(trimmed, [], { conversationOverride: conversation })
+  }, [
+    currentConversation,
+    executionOwner,
+    handleSendMessage,
+    handleSendWhileRunning,
   ])
 
   useEffect(() => {
@@ -2645,7 +2694,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       onThinkingLevelChange={handleThinkingLevelChange}
       onApprovalPolicyChange={handleApprovalPolicyChange}
       onSandboxChange={handleExternalSandboxChange}
-      busy={savingSelection || isCurrentConversationBusy() || streamCoarse.streaming || streamCoarse.streamFrozen || streamCoarse.cancelling}
+      busy={isCurrentConversationBusy() || streamCoarse.streaming || streamCoarse.streamFrozen || streamCoarse.cancelling}
       onOpenPopout={(conversationId) => { void handleOpenConversationPopout(conversationId) }}
       onToggleDock={handleToggleDock}
       workdir={dock.workspaceWorkdir}
@@ -2703,7 +2752,6 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     handleSidebarSelectConversation,
     handleSwitchBranch,
     isCurrentConversationBusy,
-    savingSelection,
     conversationOccupied,
     conversationProject?.name,
     currentConversationIsBlank,
@@ -2767,7 +2815,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     usesExternalRuntime,
     externalAgentName: activeAgentRuntime.externalAgentId ?? null,
     conversationId: currentConversation?.id ?? null,
-    inputHistory: currentConversation?.messages.filter((message) => message.role === 'user').map((message) => message.content),
+    inputHistory: currentConversation?.messages
+      .filter((message) => message.role === 'user' && !isBotKickoffMessage(message.content))
+      .map((message) => message.content),
     onLoadInputHistory: isPartialConversation(currentConversation) ? loadInputHistory : undefined,
     knowledgeBaseIds: composerKnowledgeBaseIds,
     onChangeKnowledgeBaseIds: handleChangeKnowledgeBaseIds,
@@ -2894,6 +2944,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       messageDeleteLabel: usesExternalRuntime ? i18n[uiLang].dialogDelete : i18n[uiLang].chatMessageRemoveFromBranch,
       onSaveMessageToNote: handleSaveMessageToNote,
       onExecuteAgentPlan: handleExecuteAgentPlan,
+      onSendPrompt: handleSendInteractivePrompt,
       onSetGroupSelection: handleSetGroupSelection,
       compactionInProgress: contextCompressing,
       animateClearBoundaryId: animateClearBoundaryId,
@@ -2917,6 +2968,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     handleSidebarSelectConversation,
     handleDeleteMessage,
     handleExecuteAgentPlan,
+    handleSendInteractivePrompt,
     handleForkMessage,
     handleRegenerateMessage,
     handleReplyWithModel,
@@ -2948,6 +3000,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
 
   const showConversationDock = chatView === 'conversation' && !conversationOccupied
     && (!usesChatRuntime || Boolean(dock.subagent.selection) || (dockOpen && dock.preview?.kind === 'file'))
+  // 切往设置页或中心页时保留已挂载的 RightDock（折叠态不渲染工具栏、暂停轮询，且不强杀正在运行的 PTY 终端）。
+  const [dockMounted, setDockMounted] = useState(showConversationDock)
+  if (showConversationDock && !dockMounted) setDockMounted(true)
   // 侧栏 / 右侧面板开合时，主区内容平移到新位置（只动 transform，不逐帧重排）。
   const [panelRow, setPanelRow] = useState<HTMLDivElement | null>(null)
   usePanelShiftMotion(
@@ -2959,6 +3014,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     <LangContext.Provider value={uiLang}>
     <AsyncQuestionsContext.Provider value={asyncQuestionsValue}>
     <Profiler id="ChatShell" onRender={onChatPerfProfiler}>
+    <ChatDockTabContext.Provider value={dock.showTab}>
     <VoiceCallContext.Provider value={voiceCall}>
       <div
         className={`chat-window-shell${usesNativeTitlebar ? ' chat-window-shell--native-titlebar' : ''}`}
@@ -3019,7 +3075,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           onOpenUsage={handleSidebarOpenUsage}
           settingsActive={settingsPanelActive}
           extensionsActive={extensionsActive}
-          extensionEntries={catalog.filter(p => extensions.enabled.includes(p.manifest.id)).map(p => ({ id: `extension:${p.manifest.id}` as const, name: p.manifest.name }))}
+          extensionEntries={extensionEntries}
           collapsed={sidebarCollapsed || settingsPanelActive}
           onToggleCollapsed={handleCollapseSidebar}
           width={sidebarWidth}
@@ -3037,12 +3093,14 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         >
         {chatView === 'onboarding' ? (
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <OnboardingShell
-              windowControls={usesNativeTitlebar ? null : <WindowControls />}
-              onComplete={handleOnboardingExit}
-              onSkip={handleOnboardingExit}
-              onSettingsChange={handleSettingsChange}
-            />
+            <Suspense fallback={null}>
+              <OnboardingShell
+                windowControls={usesNativeTitlebar ? null : <WindowControls />}
+                onComplete={handleOnboardingExit}
+                onSkip={handleOnboardingExit}
+                onSettingsChange={handleSettingsChange}
+              />
+            </Suspense>
           </div>
         ) : chatView === 'settings' ? (
           <ChatSettingsPane
@@ -3097,7 +3155,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         ) : chatView === 'media' ? (
           <div key="center" className={worksPageClass}>
             {centerPageTopStrip}
-            <MediaStation onOpenSettings={handleOpenChatSettings} />
+            <Suspense fallback={null}>
+              <MediaStation onOpenSettings={handleOpenChatSettings} />
+            </Suspense>
           </div>
         ) : chatView === 'extensions' || chatView === 'reading' ? (
           <div key="center" className="chat-center-page relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -3220,10 +3280,10 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           />
         )}
         </ChatRouteKeepAlive>
-        {showConversationDock && (
+        {dockMounted && (
           <div className="contents">
             <RightDock
-              open={dockOpen}
+              open={showConversationDock && dockOpen}
               toolbarInTitlebar={!usesNativeTitlebar}
               toolbarHost={usesNativeTitlebar ? null : dockToolbarHost}
               width={dock.width}
@@ -3231,6 +3291,11 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
               openTabRequest={dock.openTabRequest}
               workdir={dockWorkdir}
               lang={uiLang}
+              botId={currentConversation?.bot_id ?? currentConversation?.botId ?? null}
+              onBotDeleted={() => {
+                handleSidebarConversationDeleted()
+                refreshSidebar()
+              }}
               conversationId={currentConversation?.id ?? null}
               conversationMessages={currentConversation?.messages}
               externalAgentId={usesExternalRuntime ? activeAgentRuntime.externalAgentId ?? undefined : undefined}
@@ -3258,13 +3323,18 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         </div>
       )}
       <audio ref={voiceCall.audioRef} autoPlay className="hidden" />
-      <VoiceStage
-        lang={uiLang}
-        sidebarOffset={sidebarCollapsed || settingsPanelActive ? '0px' : 'var(--chat-sidebar-width, 240px)'}
-        onOpenConversation={handleSidebarSelectConversation}
-      />
+      {voiceCall.stageOpen && (
+        <Suspense fallback={null}>
+          <VoiceStage
+            lang={uiLang}
+            sidebarOffset={sidebarCollapsed || settingsPanelActive ? '0px' : 'var(--chat-sidebar-width, 240px)'}
+            onOpenConversation={handleSidebarSelectConversation}
+          />
+        </Suspense>
+      )}
       </div>
     </VoiceCallContext.Provider>
+    </ChatDockTabContext.Provider>
     </Profiler>
     </AsyncQuestionsContext.Provider>
     <AppDialogHost />

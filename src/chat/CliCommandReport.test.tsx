@@ -1,13 +1,29 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { CliCommandReport } from './CliCommandReport'
 import { normalizeLegacyCliReport, parseCliReport, parseQuotas } from './cliCommandReportData'
+import { ChatDockTabContext } from './dock/dockPreview'
 import { ChatMarkdown } from './ChatMarkdown'
 
 const output = 'Gemini Models\tWeekly Limit Remaining\t89%\t2026-09-11T15:23:59Z\nGemini Models\tFive Hour Limit Remaining\t0%\t2026-09-05T10:39:37Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t2026-09-12T07:09:02Z'
 
 describe('CLI command panels', () => {
+  it('opens the current roster or project terminal from an Antigravity report', () => {
+    const openTab = vi.fn()
+    const report = { version: 1 as const, agent: 'antigravity' as const, command: 'agents', output: 'reviewer' }
+    const view = (value: typeof report & { terminal?: boolean }) => <ChatDockTabContext.Provider value={openTab}>
+      <CliCommandReport report={value} />
+    </ChatDockTabContext.Provider>
+    const { rerender } = render(view(report))
+    fireEvent.click(screen.getByRole('button', { name: /subagents|子代理/i }))
+    expect(openTab).toHaveBeenLastCalledWith('tasks')
+    rerender(view({ ...report, command: 'swarm', terminal: true, output: 'agy --conversation abc\n/swarm board' }))
+    expect(screen.getByText('/swarm board')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /^(terminal|终端)$/i }))
+    expect(openTab).toHaveBeenLastCalledWith('terminal')
+  })
+
   it('renders old persisted quota text as remaining bars with reset times', () => {
     const { container } = render(<ChatMarkdown content={output} />)
     const bars = screen.getAllByRole('progressbar')

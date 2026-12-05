@@ -5,11 +5,9 @@ import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getVersion } from '@tauri-apps/api/app'
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window'
-import {
-  subscribeChatProtocol,
-  subscribeChatProtocolIssues,
-  type ChatProtocolDelivery,
-  type ChatProtocolIssue,
+import type {
+  ChatProtocolDelivery,
+  ChatProtocolIssue,
 } from './chatProtocol'
 import type {
   ChatProtocolEvent,
@@ -19,7 +17,31 @@ import type {
   ChatSegmentPayload as GeneratedChatSegmentPayload,
 } from '../generated/chatProtocol'
 import type { Automation, AutomationChangedEvent, AutomationMeta, AutomationRun, AutomationRunEvent, AutomationRunStarted, AutomationRunSummary, NodeOutput, ValidationIssue } from './automationContracts'
-import type { ScheduleRule, ScheduledTask, ScheduledTaskInput, ScheduledTaskRun, ScheduledTasksChangedEvent, ScheduledTasksSnapshot } from './scheduledTaskContracts'
+import type {
+  ScheduleRule,
+  ScheduledTask,
+  ScheduledTaskInput,
+  ScheduledTaskRun,
+  ScheduledTaskWebhookStatus,
+  ScheduledTasksChangedEvent,
+  ScheduledTasksRunsDashboard,
+  ScheduledTasksSnapshot,
+} from './scheduledTaskContracts'
+import type {
+  BotConversationRef,
+  BotCreatedResult,
+  BotCreateInput,
+  BotHomeDocument,
+  BotItem,
+  BotItemDetail,
+  BotMemoryHistoryEntry,
+  BotsSnapshot,
+  BotSummary,
+  BotTemplate,
+  BotUpdateInput,
+  OwnerSaveItemInput,
+  TidyUpOutcome,
+} from './botContracts'
 import type { GoalState } from './goalContracts'
 import { normalizeGitDiffStat, normalizeGitRepoState, type GitSnapshot } from './dockContracts'
 import type { ThemeDefinition } from '../theme/types'
@@ -1880,6 +1902,7 @@ async function on<T>(event: string, handler: (payload: T) => void): Promise<Unli
 async function onChatProtocol(
   handler: (payload: ChatProtocolEvent, delivery: ChatProtocolDelivery) => void,
 ): Promise<Unlisten> {
+  const { subscribeChatProtocol } = await import('./chatProtocol')
   return subscribeChatProtocol(handler)
 }
 
@@ -1971,6 +1994,15 @@ export const api = {
     const id = await invoke<string>('create_html_preview', { html })
     return { id, url: convertFileSrc(id, 'kivio-preview') }
   },
+  loadMcpAppResource: async (serverId: string, resourceUri: string) => {
+    const result = await invoke<{ previewId: string; mimeType: string; prefersBorder: boolean }>('mcp_app_load_resource', { serverId, resourceUri })
+    return {
+      ...result,
+      url: convertFileSrc(result.previewId, 'kivio-preview'),
+    }
+  },
+  callMcpAppTool: (serverId: string, toolName: string, args?: Record<string, unknown>) =>
+    invoke<unknown>('mcp_app_call_tool', { serverId, toolName, arguments: args ?? {} }),
   htmlRenderUrl: (conversationId: string, attachmentId: string): string | null => {
     if (!/^conv_[a-zA-Z0-9_-]+$/.test(conversationId) || !/^htmlrender-[0-9a-f-]{36}$/.test(attachmentId)) return null
     return convertFileSrc(`render/${conversationId}/${attachmentId}`, 'kivio-preview')
@@ -2138,6 +2170,16 @@ export const api = {
   scheduledTaskRunNow: (id: string) => invoke<ScheduledTaskRun>('scheduled_task_run_now', { id }),
   scheduledTaskRuns: (id: string) => invoke<ScheduledTaskRun[]>('scheduled_task_runs', { id }),
   scheduledTaskRunDelete: (taskId: string, runId: string) => invoke<void>('scheduled_task_run_delete', { taskId, runId }),
+  scheduledTaskCancelRun: (taskId: string, runId: string) =>
+    invoke<ScheduledTaskRun | null>('scheduled_task_cancel_run', { taskId, runId }),
+  scheduledTasksRunsDashboard: (limit?: number) =>
+    invoke<ScheduledTasksRunsDashboard>('scheduled_tasks_runs_dashboard', { limit }),
+  scheduledTaskWebhookStatus: (id: string) =>
+    invoke<ScheduledTaskWebhookStatus>('scheduled_task_webhook_status', { id }),
+  scheduledTaskWebhookIssue: (id: string) =>
+    invoke<ScheduledTaskWebhookStatus>('scheduled_task_webhook_issue', { id }),
+  scheduledTaskWebhookRevoke: (id: string) =>
+    invoke<boolean>('scheduled_task_webhook_revoke', { id }),
   scheduledTaskPreview: (schedule: ScheduleRule) => invoke<number[]>('scheduled_task_preview', { schedule }),
   onScheduledTasksChanged: (handler: (payload: ScheduledTasksChangedEvent) => void) =>
     on<ScheduledTasksChangedEvent>('scheduled-tasks-changed', handler),
@@ -2454,9 +2496,11 @@ export const api = {
     listener: (notice: { issue: ChatProtocolIssue; conversationId?: string }) => void,
   ) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
-    return Promise.resolve(subscribeChatProtocolIssues((issue, conversationId) => {
-      listener({ issue, conversationId })
-    }))
+    return import('./chatProtocol').then(({ subscribeChatProtocolIssues }) =>
+      subscribeChatProtocolIssues((issue, conversationId) => {
+        listener({ issue, conversationId })
+      }),
+    )
   },
   onChatConversationsChanged: (listener: (payload: null) => void) => {
     if (!isTauriRuntime()) return Promise.resolve(() => {})
@@ -2628,6 +2672,18 @@ export const api = {
         listener(parseLensReplaceStreamPayload(payload))
       } catch (error) {
         console.error('Invalid lens-replace-stream payload', error)
+        const raw = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null
+        const imageId = typeof raw?.imageId === 'string' ? raw.imageId : ''
+        if (imageId) {
+          listener({
+            version: 2,
+            imageId,
+            phase: 'error',
+            groups: [],
+            slots: [],
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
       }
     }),
   onLensCloseRequest: (listener: () => void) =>
@@ -2757,4 +2813,52 @@ export const api = {
     invoke<RapidOcrInstallResult>('replace_translation_pack_install', { tier }),
   onReplaceTranslationPackProgress: (listener: (progress: OfflineModelProgress) => void) =>
     on<OfflineModelProgress>('replace-translation-pack-progress', payload => listener(payload)),
+
+  // ========== Bots（全能数字员工） ==========
+  botsGetSnapshot: () => invoke<BotsSnapshot>('bots_get_snapshot'),
+  botsListTemplates: () => invoke<BotTemplate[]>('bots_list_templates'),
+  botsCreate: (input: BotCreateInput) => invoke<BotCreatedResult>('bots_create', { input }),
+  botsOpenHomeChat: (botId: string) =>
+    invoke<{ conversation: BotConversationRef }>('bots_open_home_chat', { botId }),
+  botsCreateTopicChat: (botId: string, title?: string) =>
+    invoke<{ conversation: BotConversationRef }>('bots_create_topic_chat', { botId, title }),
+  botsUpdate: (botId: string, patch: BotUpdateInput) =>
+    invoke<BotSummary>('bots_update', { botId, patch }),
+  botsReorder: (orderedIds: string[]) =>
+    invoke<BotsSnapshot>('bots_reorder', { orderedIds }),
+  botsDelete: (botId: string, deleteHomeFolder = false) =>
+    invoke<{ success: boolean }>('bots_delete', { botId, deleteHomeFolder }),
+  botsReadHomeDoc: (botId: string, fileName: 'SOUL.md' | 'MEMORY.md') =>
+    invoke<BotHomeDocument>('bots_read_home_doc', { botId, fileName }),
+  botsWriteHomeDoc: (
+    botId: string,
+    fileName: 'SOUL.md' | 'MEMORY.md',
+    content: string,
+    expectedSignature?: string,
+  ) => invoke<BotHomeDocument>('bots_write_home_doc', { botId, fileName, content, expectedSignature }),
+  botsMarkItemsSeen: (botId: string, seenEventId?: number) =>
+    invoke<{ success: boolean }>('bots_mark_items_seen', { botId, seenEventId }),
+  botsListItems: (botId: string, includeClosed = false) =>
+    invoke<BotItem[]>('bots_list_items', { botId, includeClosed }),
+  botsGetItemDetail: (botId: string, number: number) =>
+    invoke<BotItemDetail>('bots_get_item_detail', { botId, number }),
+  botsSaveItem: (botId: string, input: OwnerSaveItemInput) =>
+    invoke<BotItem>('bots_save_item', { botId, input }),
+  botsCommentItem: (botId: string, number: number, body: string, wakeBot = true, requestId?: string) =>
+    invoke<BotItem>('bots_comment_item', { botId, number, body, wakeBot, requestId }),
+  botsAnswerNeedsYou: (
+    botId: string,
+    number: number,
+    answers: Record<string, string | string[]>,
+    note: string | null | undefined,
+    requestId: string,
+  ) => invoke<BotItem>('bots_answer_needs_you', { botId, number, answers, note, requestId }),
+  botsListMemoryHistory: (botId: string, limit = 50) =>
+    invoke<BotMemoryHistoryEntry[]>('bots_list_memory_history', { botId, limit }),
+  botsUndoMemoryChange: (botId: string, historyId: string) =>
+    invoke<BotHomeDocument>('bots_undo_memory_change', { botId, historyId }),
+  botsRunTidyUpNow: (botId: string) =>
+    invoke<TidyUpOutcome>('bots_run_tidy_up_now', { botId }),
+  onBotsChanged: (listener: (snapshot: BotsSnapshot) => void) =>
+    on<BotsSnapshot>('bots-changed', (payload) => listener(payload)),
 }

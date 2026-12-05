@@ -47,11 +47,14 @@ function rebuildDatabase() {
   db = Object.fromEntries(Object.entries(snapshot.database).filter(([key]) => key !== '_meta')) as Record<string, DbEntry>
   dbKeys = Object.keys(db)
   normalizedExact.clear()
-  normalizedEntries = dbKeys.map((orig) => {
-    const norm = normalizeSep(orig)
-    if (!normalizedExact.has(norm)) normalizedExact.set(norm, orig)
-    return { orig, norm }
-  })
+  normalizedEntries = dbKeys
+    .map((orig) => {
+      const norm = normalizeSep(orig)
+      if (!normalizedExact.has(norm)) normalizedExact.set(norm, orig)
+      return { orig, norm }
+    })
+    // 按归一化键长降序预排：前缀/包含匹配命中第一条即最长，无需每次 matchModel 分配和排序数组。
+    .sort((a, b) => b.norm.length - a.norm.length)
 }
 
 export function applyModelDatabaseSnapshot(next: ModelDatabaseSnapshot) {
@@ -114,34 +117,30 @@ export function matchModel(modelName: string): ModelInfo | null {
   // 归一化候选，供前缀 / 包含匹配复用。
   const normCandidates = normName === normStripped ? [normStripped] : [normName, normStripped]
 
-  // 2. 前缀匹配（归一化后最长 key 优先）
-  const prefixMatches = normalizedEntries
-    .filter((entry) =>
-      normCandidates.some(
-        (candidate) =>
-          candidate.startsWith(entry.norm) &&
-          entry.norm.length < candidate.length &&
-          !isVersionContinuation(entry.norm, candidate, entry.norm.length),
-      ),
-    )
-    .sort((a, b) => b.norm.length - a.norm.length)
-  if (prefixMatches.length > 0) {
-    return toModelInfo(db[prefixMatches[0].orig])
+  // 2. 前缀匹配（normalizedEntries 已按归一化键长降序排列，首条命中即最长）
+  const prefixMatch = normalizedEntries.find((entry) =>
+    normCandidates.some(
+      (candidate) =>
+        candidate.startsWith(entry.norm) &&
+        entry.norm.length < candidate.length &&
+        !isVersionContinuation(entry.norm, candidate, entry.norm.length),
+    ),
+  )
+  if (prefixMatch) {
+    return toModelInfo(db[prefixMatch.orig])
   }
 
-  // 3. 包含匹配（归一化后最长 key 优先）
-  const containsMatches = normalizedEntries
-    .filter((entry) =>
-      normCandidates.some((candidate) => {
-        if (entry.norm === candidate) return false
-        const idx = candidate.indexOf(entry.norm)
-        if (idx < 0) return false
-        return !isVersionContinuation(entry.norm, candidate, idx + entry.norm.length)
-      }),
-    )
-    .sort((a, b) => b.norm.length - a.norm.length)
-  if (containsMatches.length > 0) {
-    return toModelInfo(db[containsMatches[0].orig])
+  // 3. 包含匹配（normalizedEntries 已按归一化键长降序排列，首条命中即最长）
+  const containsMatch = normalizedEntries.find((entry) =>
+    normCandidates.some((candidate) => {
+      if (entry.norm === candidate) return false
+      const idx = candidate.indexOf(entry.norm)
+      if (idx < 0) return false
+      return !isVersionContinuation(entry.norm, candidate, idx + entry.norm.length)
+    }),
+  )
+  if (containsMatch) {
+    return toModelInfo(db[containsMatch.orig])
   }
 
   const imageGenerationFallback = matchKnownImageGenerationModel(stripped)

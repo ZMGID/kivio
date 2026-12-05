@@ -41,7 +41,12 @@ function moduleSpecifiers(file) {
           && node.exportClause.elements.every((element) => element.isTypeOnly))
       record(node.moduleSpecifier.text, typeOnly ? 'type-only' : ts.isExportDeclaration(node) ? 're-export' : 'runtime', node)
     }
-    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments.length === 1 && ts.isStringLiteral(node.arguments[0])) {
+    if (
+      ts.isCallExpression(node)
+      && node.expression.kind === ts.SyntaxKind.ImportKeyword
+      && node.arguments.length === 1
+      && (ts.isStringLiteral(node.arguments[0]) || ts.isNoSubstitutionTemplateLiteral(node.arguments[0]))
+    ) {
       record(node.arguments[0].text, 'dynamic', node)
     }
     if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
@@ -86,9 +91,11 @@ function collectDetailedEdges(root) {
   const edges = new Map()
   for (const source of roots.flatMap(walk)) {
     for (const { specifier, type, line } of moduleSpecifiers(source)) {
-      const resolved = ts.resolveModuleName(specifier, source, options, ts.sys).resolvedModule?.resolvedFileName
+      const bareSpecifier = specifier.split('?')[0]
+      const resolved = ts.resolveModuleName(bareSpecifier, source, options, ts.sys).resolvedModule?.resolvedFileName
       if (!resolved || resolved.includes('/node_modules/') || resolved.includes('\\node_modules\\')) continue
-      const target = path.resolve(resolved.replace(/\.d\.[cm]?ts$/, '.ts'))
+      const rewritten = path.resolve(resolved.replace(/\.d\.[cm]?ts$/, '.ts'))
+      const target = !fs.existsSync(rewritten) && fs.existsSync(resolved) ? path.resolve(resolved) : rewritten
       if (!roots.some(dir => target.startsWith(`${dir}${path.sep}`))) continue
       const edge = {
         source: relativeFile(root, source),

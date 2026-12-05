@@ -1,6 +1,7 @@
 import { open } from '@tauri-apps/plugin-dialog'
 import { Toggle, Select, Input, SettingRow, SettingsGroup } from '../components'
 import { Button } from '../../components/Button'
+import { notifyError } from '../../components/appNoticeStore'
 import { ModelEffortSelect, ModelPairSelect } from '../ModelPairSelect'
 import { PromptField } from '../ScreenshotTranslationSettings'
 import type { I18n, Lang } from '../../components/i18n'
@@ -126,6 +127,7 @@ export function LensTab({
                         }
                       } catch (err) {
                         console.error('Failed to pick directory:', err)
+                        notifyError(err instanceof Error ? err.message : String(err))
                       }
                     }}
                     data-tauri-drag-region="false"

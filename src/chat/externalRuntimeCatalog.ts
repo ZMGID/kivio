@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { chatApi, type DetectedExternalAgent } from './api'
 import { useT } from '../components/i18n'
-import { modelIncludesEffort, type ExternalModelChange } from './externalModelEffort'
+import { modelIncludesEffort, splitLegacyAntigravityModel, type ExternalModelChange } from './externalModelEffort'
 import type { AgentRuntimeConfig } from './types'
 import type { ExternalAgentModels, ExternalModelServiceTier } from '../api/externalCliSettings'
 import { concreteCliModelId } from '../api/cliModelId'
@@ -169,9 +169,11 @@ export function useExternalModelCatalog({
   const t = useT()
   const agentId = agentRuntime.kind === 'external' ? agentRuntime.externalAgentId ?? null : null
   const scope = agentId ? JSON.stringify([agentId, conversationId ?? null, projectId ?? null, agentRuntime.externalAgentPreset ?? null]) : null
+  const catalogCacheRef = useRef<Map<string, ExternalAgentModels>>(new Map())
   const [probe, setProbe] = useState<CatalogProbe | null>(null)
   const activeProbe = probe?.scope === scope ? probe : null
-  const result = activeProbe?.result
+  const cachedResult = scope ? catalogCacheRef.current.get(scope) ?? null : null
+  const result = activeProbe?.result ?? cachedResult
   const models = result?.models ?? EMPTY_MODELS
   const reasoningOptions = result?.reasoningOptions ?? EMPTY_REASONING_OPTIONS
   const reasoningByModel = result?.reasoningByModel ?? EMPTY_REASONING_BY_MODEL
@@ -192,9 +194,13 @@ export function useExternalModelCatalog({
       if (!agentId || !scope || readOnly) return
       const reqId = ++modelsReqIdRef.current
       const selection = modelSelectionRef.current
-      setProbe((prev) => ({ scope, result: prev?.scope === scope ? prev.result : null, loading: true, error: null }))
+      const remembered = catalogCacheRef.current.get(scope) ?? null
+      setProbe((prev) => ({ scope, result: prev?.scope === scope ? prev.result : remembered, loading: true, error: null }))
       const applyResult = (result: ExternalAgentModels) => {
         if (modelsReqIdRef.current !== reqId) return
+        if (result.models.length > 0 && result.source === 'probed') {
+          catalogCacheRef.current.set(scope, result)
+        }
         setProbe({ scope, result, loading: !!result.refreshing, error: null })
         // A saved catalog may be displayed, but cannot change the conversation's configuration.
         if (result.refreshing || result.source === 'fallback' || selection !== modelSelectionRef.current) return
@@ -203,6 +209,9 @@ export function useExternalModelCatalog({
         const explicitModel = !!concreteCliModelId(rt.externalModel)
         const effectiveModel = explicitModel ? rt.externalModel : result.currentModel
         const effectiveLabel = result.models.find((m) => m.id === effectiveModel)?.label
+        if (explicitModel && splitLegacyAntigravityModel(agentId, rt.externalModel, result.models, result.reasoningByModel)) {
+          return
+        }
         if (modelIncludesEffort(agentId, effectiveModel, effectiveLabel)) {
           const nextModel = explicitModel ? rt.externalModel! : result.models.some((m) => m.id === effectiveModel)
             ? effectiveModel! : rt.externalModel ?? 'default'
@@ -220,7 +229,9 @@ export function useExternalModelCatalog({
         const explicitReasoning = !!rt.externalReasoning && rt.externalReasoning !== 'default'
         // 回填当前档位：只认「确实在该模型档位列表里」的值（真相源是 reasoningByModel / reasoningOptions）。
         const probedReasoning = result.currentReasoning
-        const activeOpts = (cur && result.reasoningByModel?.[cur]) || result.reasoningOptions
+        const activeOpts = cur && Object.prototype.hasOwnProperty.call(result.reasoningByModel ?? {}, cur)
+          ? result.reasoningByModel[cur] ?? EMPTY_REASONING_OPTIONS
+          : result.reasoningOptions
         const saneReasoning = probedReasoning && activeOpts.some((o) => o.id === probedReasoning)
           ? probedReasoning
           : null
@@ -250,9 +261,10 @@ export function useExternalModelCatalog({
   }, [loadModels])
 
   const explicitModelId = concreteCliModelId(agentRuntime.externalModel)
-  const activeModelId = explicitModelId ?? result?.currentModel ?? null
+  const legacySplit = splitLegacyAntigravityModel(agentId, explicitModelId, models, reasoningByModel)
+  const activeModelId = legacySplit?.model ?? explicitModelId ?? result?.currentModel ?? null
   const selectedModel = models.find(model => model.id === activeModelId)
-  const effortInModel = modelIncludesEffort(agentId, activeModelId, selectedModel?.label)
+  const effortInModel = !legacySplit && modelIncludesEffort(agentId, activeModelId, selectedModel?.label)
 
   // 当前展示用的 effort 列表：优先按所选/当前模型从 reasoningByModel 取（kimi 按模型变档）。
   const activeReasoningOptions = useMemo(() => {
@@ -285,7 +297,8 @@ export function useExternalModelCatalog({
   const fastTier = serviceTiers[0]
 
   const reasoningValue = agentRuntime.externalReasoning
-  const explicitReasoning = reasoningValue && reasoningValue.toLowerCase() !== 'default' ? reasoningValue : null
+  const explicitReasoning = legacySplit?.reasoning
+    ?? (reasoningValue && reasoningValue.toLowerCase() !== 'default' ? reasoningValue : null)
   const effortId = explicitReasoning ?? result?.currentReasoning ?? 'default'
   const effortOption = activeReasoningOptions.find((option) => option.id === effortId)
   const reasoningDisplayId = effortId !== 'default' ? effortOption?.id ?? null : null
@@ -336,8 +349,8 @@ export function useExternalModelCatalog({
 
   const selectReasoning = useCallback((id: string | null) => {
     modelSelectionRef.current++
-    onModelChange(agentRuntime.externalModel ?? 'default', id)
-  }, [agentRuntime.externalModel, onModelChange])
+    onModelChange(legacySplit?.model ?? agentRuntime.externalModel ?? 'default', id)
+  }, [agentRuntime.externalModel, legacySplit?.model, onModelChange])
 
   const selectServiceTier = useCallback((id: string | null) => {
     const next = id && id !== 'default' ? id : null

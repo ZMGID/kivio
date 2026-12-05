@@ -114,6 +114,44 @@ fn token_rates(v: &Value, suffix: &str, base: Option<[f64; 5]>) -> Option<[f64; 
         cache("cache_creation_input_token_cost_above_1hr", 4, write),
     ])
 }
+pub(super) fn antigravity_rate_model(model: &str) -> &str {
+    match model {
+        "gemini-3-flash-agent"
+        | "gemini-3-flash-agent-a"
+        | "gemini-3-flash-agent-b"
+        | "gemini-3-flash-a"
+        | "gemini-3-flash-b" => "gemini-3.5-flash",
+        "gemini-3.7-flash-safety-le" => "gemini-3.7-flash",
+        "gemini-pro-orchestrator-neon" => "gemini-4-neon",
+        "gemini-pro-orchestrator-argon" | "gemini-pro-orchestrator-g1-pro" => "gemini-4-argon",
+        "gemini-pro-orchestrator" => "gemini-4-carbon",
+        _ => {
+            let base = [
+                "-extra-low",
+                "-low",
+                "-medium",
+                "-high",
+                "-tiered",
+                "-control",
+                "-thinking",
+                "-agent",
+                "-orchestrator",
+                "-trial",
+                "-n",
+                "-r",
+            ]
+            .iter()
+            .find_map(|suffix| model.strip_suffix(suffix))
+            .unwrap_or(model);
+            if base == "gemini-3-flash" {
+                "gemini-3-flash-preview"
+            } else {
+                base
+            }
+        }
+    }
+}
+
 fn estimate_with(
     table: &Rates,
     model: &str,
@@ -133,14 +171,38 @@ fn estimate_with(
         return None;
     }
     let key = model.trim().split('[').next()?.to_lowercase();
-    let v = table.get(&key).or_else(|| {
-        static ALIASES: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-        let aliases = ALIASES.get_or_init(|| {
-            serde_json::from_str(include_str!("model_aliases.json"))
-                .expect("Bundled pricing aliases must be valid JSON")
-        });
-        table.get(aliases.get(&key)?)
-    })?;
+    let v = table
+        .get(&key)
+        .or_else(|| {
+            if format != "cli_cursor" {
+                return None;
+            }
+            static VARIANT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(
+                    r"(?:-thinking)?(?:-(?:none|minimal|low|medium|high|xhigh|max))?(?:-fast)?$",
+                )
+                .unwrap()
+            });
+            let base = VARIANT.replace(key.strip_prefix("cursor-").unwrap_or(&key), "");
+            if base.starts_with("grok-") {
+                table.get(&format!("xai/{base}"))
+            } else {
+                table.get(base.as_ref())
+            }
+        })
+        .or_else(|| {
+            (format == "cli_antigravity")
+                .then(|| table.get(antigravity_rate_model(&key)))
+                .flatten()
+        })
+        .or_else(|| {
+            static ALIASES: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+            let aliases = ALIASES.get_or_init(|| {
+                serde_json::from_str(include_str!("model_aliases.json"))
+                    .expect("Bundled pricing aliases must be valid JSON")
+            });
+            table.get(aliases.get(&key)?)
+        })?;
     let input = usage.input_tokens.unwrap_or(0);
     let read = usage.cached_input_tokens.unwrap_or(0);
     let write = usage.cache_creation_input_tokens.unwrap_or(0);
@@ -369,6 +431,34 @@ pub(super) fn reprice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_variant_estimates_use_the_base_rate_when_needed() {
+        let table = parse(&serde_json::json!({"gemini-3.5-flash":{
+            "input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002,
+            "cache_read_input_token_cost": 0.0000005
+        }}))
+        .unwrap();
+        let usage = ModelUsage {
+            input_tokens: Some(100),
+            cached_input_tokens: Some(20),
+            output_tokens: Some(5),
+            ..Default::default()
+        };
+        for name in ["gemini-3.5-flash-high", "gemini-3-flash-agent-b"] {
+            let cost = estimate_with(&table, name, &usage, "cli_antigravity", None).unwrap();
+            assert!((cost - 0.0001).abs() < 1e-12);
+            assert!(estimate_with(&table, name, &usage, "cli_inclusive", None).is_none());
+        }
+        assert!(estimate_with(
+            &table,
+            "antigravity-model-42",
+            &usage,
+            "cli_antigravity",
+            None
+        )
+        .is_none());
+    }
 
     // The price table is shared by all model calls in one application process.
     fn run_with_own_price_cache() -> bool {

@@ -1,16 +1,52 @@
-import { useEffect, useId, useRef, useState } from 'react'
-import { ArrowUpRight, CalendarClock, Check, History, Info, MessageSquare, Plus, Trash2 } from 'lucide-react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import {
+  ArrowUpRight,
+  CalendarClock,
+  Check,
+  History,
+  Info,
+  LayoutTemplate,
+  MessageSquare,
+  Plus,
+  Square,
+  Terminal,
+  Trash2,
+} from 'lucide-react'
 import { api } from '../../api/tauri'
-import type { ScheduleRule as ScheduledTaskSchedule, ScheduledTask, ScheduledTaskRun, ScheduledTaskTarget } from '../../api/scheduledTaskContracts'
+import type {
+  ScheduleRule as ScheduledTaskSchedule,
+  ScheduledTask,
+  ScheduledTaskPrecheck,
+  ScheduledTaskRun,
+  ScheduledTaskTarget,
+} from '../../api/scheduledTaskContracts'
 import { Button } from '../../components/Button'
 import { confirmDialog } from '../../components/dialogQueue'
 import { useLang, useT } from '../../components/i18n'
 import { Input, SearchInput, Select, TextArea, Toggle } from '../../settings/public/controls'
 import { chatApi } from '../api'
+import { useClampedMenuPosition } from '../useClampedMenuPosition'
+import { usePopoverMenu } from '../usePopoverMenu'
 import { ScheduledRuntimeFields } from './ScheduledRuntimeFields'
 import type { ChatProject, ConversationListItem, ConversationSearchHit } from '../types'
 import { ScheduleDialog } from './ScheduleDialog'
-import { clockTime, formatScheduleTime, friendlyScheduleTime, scheduledConversationCli, scheduleTimezone, weekdayLabels } from './scheduleSummary'
+import {
+  buildScheduledTaskTemplates,
+  clockTime,
+  formatGraceMinutes,
+  formatPrecheckTimeout,
+  formatScheduleTime,
+  friendlyScheduleTime,
+  GRACE_MINUTE_OPTIONS,
+  PRECHECK_TIMEOUT_OPTIONS,
+  runListedAt,
+  runStatusLabel,
+  runStatusTone,
+  scheduledConversationCli,
+  scheduleTimezone,
+  weekdayLabels,
+  type ScheduledTaskTemplate,
+} from './scheduleSummary'
 
 function defaultSchedule(kind: ScheduledTaskSchedule['kind']): ScheduledTaskSchedule {
   switch (kind) {
@@ -54,13 +90,61 @@ type ConversationChoice = Pick<ConversationListItem, 'id' | 'title' | 'project_i
 
 export type RegisterTaskLeaveGuard = (guard: (() => Promise<boolean>) | null) => void
 
+function TemplatePickerPopover({
+  anchor,
+  templates,
+  onSelect,
+  onClose,
+}: {
+  anchor: { left: number; top: number }
+  templates: ScheduledTaskTemplate[]
+  onSelect: (template: ScheduledTaskTemplate) => void
+  onClose: () => void
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  usePopoverMenu(true, onClose, ref)
+  const position = useClampedMenuPosition(ref, anchor)
+  useEffect(() => {
+    const closeOutside = (event: PointerEvent) => {
+      if (!ref.current?.contains(event.target as Node)) onClose()
+    }
+    window.addEventListener('pointerdown', closeOutside)
+    return () => window.removeEventListener('pointerdown', closeOutside)
+  }, [onClose])
+
+  return (
+    <div
+      ref={ref}
+      role="menu"
+      className="kv-menu kv-task-template-menu custom-scrollbar chat-motion-popover fixed z-[30]"
+      style={position}
+    >
+      {templates.map(item => (
+        <button
+          key={item.id}
+          type="button"
+          role="menuitem"
+          className="kv-task-template-menu-item"
+          onClick={() => { onSelect(item); onClose() }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate text-[12.5px] font-semibold text-[var(--text)]">{item.name}</span>
+            <span className="kv-task-template-badge shrink-0">{item.badge}</span>
+          </div>
+          <span className="line-clamp-2 text-[11.5px] leading-[1.4] text-[var(--text-muted)]">{item.prompt}</span>
+        </button>
+      ))}
+    </div>
+  )
+}
+
 function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenConversation: (id: string) => void }) {
   const t = useT()
   const lang = useLang()
   const [runs, setRuns] = useState<ScheduledTaskRun[] | null>(null)
   const [error, setError] = useState('')
   const [page, setPage] = useState(0)
-  const [deleting, setDeleting] = useState<string | null>(null)
+  const [busyRunId, setBusyRunId] = useState<string | null>(null)
   useEffect(() => {
     let disposed = false
     let generation = 0
@@ -77,22 +161,21 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
   }, [taskId])
   const pages = Math.max(1, Math.ceil((runs?.length ?? 0) / 8))
   const currentPage = Math.min(page, pages - 1)
-  const labels: Record<ScheduledTaskRun['status'], string> = {
-    queued: t.chatSchedulesQueued, running: t.chatSchedulesRunning, succeeded: t.chatSchedulesSucceeded,
-    failed: t.chatSchedulesFailed, skipped: t.chatSchedulesSkipped, interrupted: t.chatSchedulesInterrupted,
-  }
-  const pillTone: Record<ScheduledTaskRun['status'], string> = {
-    queued: 'is-queued', running: 'is-running', succeeded: 'is-succeeded',
-    failed: 'is-failed', skipped: 'is-muted', interrupted: 'is-muted',
-  }
   const remove = async (run: ScheduledTaskRun) => {
     if (!await confirmDialog({ message: t.chatSchedulesRunDeleteConfirm, confirmLabel: t.dialogDelete, danger: true })) return
-    setDeleting(run.id)
+    setBusyRunId(run.id)
     try {
       await api.scheduledTaskRunDelete(taskId, run.id)
       setRuns(items => items?.filter(item => item.id !== run.id) ?? null)
     } catch (err) { setError(String(err)) }
-    finally { setDeleting(null) }
+    finally { setBusyRunId(null) }
+  }
+  const cancel = async (run: ScheduledTaskRun) => {
+    setBusyRunId(run.id)
+    try {
+      await api.scheduledTaskCancelRun(taskId, run.id)
+    } catch (err) { setError(String(err)) }
+    finally { setBusyRunId(null) }
   }
   return <div className="kv-task-dialog-body custom-scrollbar">
     {error && <p role="alert" className="mb-3 text-xs text-[var(--danger)]">{error}</p>}
@@ -107,24 +190,34 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
           <div className="kv-task-history-list">
             {runs.slice(currentPage * 8, (currentPage + 1) * 8).map(run => {
               const duration = run.startedAt !== null && run.finishedAt !== null ? Math.max(0, run.finishedAt - run.startedAt) : null
+              const isLive = run.status === 'queued' || run.status === 'running'
+              const foldedCount = run.occurrenceCount ?? 1
               return (
                 <article key={run.id} className="kv-task-history-card">
                   <div className="kv-task-history-head">
-                    <div className="flex items-center gap-2">
-                      <span className={`kv-task-pill ${pillTone[run.status]}`}>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className={`kv-task-pill ${runStatusTone(run.status)}`}>
                         <span className="kv-task-pill-dot" aria-hidden="true" />
-                        {labels[run.status]}
+                        {runStatusLabel(run.status, run.skipKind, t)}
                       </span>
                       <span className="kv-task-pill is-muted">
                         {run.trigger === 'webhook' ? 'Webhook' : run.trigger === 'manual' ? t.chatSchedulesTriggerManual : t.chatSchedulesTriggerSchedule}
                       </span>
+                      {foldedCount > 1 && (
+                        <span className="kv-task-pill is-muted">
+                          {t.chatSchedulesFoldedCount.replace('{count}', String(foldedCount))}
+                        </span>
+                      )}
                     </div>
                     <span className="text-xs tabular-nums text-[var(--text-muted)]" title={`${t.chatSchedulesScheduledAt}: ${formatScheduleTime(run.scheduledAt, lang)}`}>
-                      {formatScheduleTime(run.startedAt ?? run.createdAt, lang)}
+                      {formatScheduleTime(runListedAt(run), lang)}
                       {duration !== null && <> · {duration}{t.chatSchedulesSeconds}</>}
                     </span>
                   </div>
                   {run.error && <p className="kv-task-history-error">{run.error}</p>}
+                  {!run.error && run.outputSnapshot && (
+                    <p className="m-0 line-clamp-2 text-xs leading-[1.45] text-[var(--text-muted)]">{run.outputSnapshot}</p>
+                  )}
                   <div className="kv-task-history-foot">
                     {run.conversationId ? (
                       <Button size="sm" variant="ghost" onClick={() => onOpenConversation(run.conversationId!)}>
@@ -132,11 +225,21 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
                         <ArrowUpRight size={13} />
                       </Button>
                     ) : <span />}
-                    {run.status !== 'queued' && run.status !== 'running' && (
+                    {isLive ? (
                       <Button
                         size="sm"
                         variant="ghost"
-                        disabled={deleting !== null}
+                        disabled={busyRunId !== null}
+                        onClick={() => { void cancel(run) }}
+                      >
+                        <Square size={12} />
+                        {t.chatSchedulesCancelRun}
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busyRunId !== null}
                         onClick={() => { void remove(run) }}
                         aria-label={`${t.dialogDelete} · ${formatScheduleTime(run.createdAt, lang)}`}
                       >
@@ -165,7 +268,13 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
 
 export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialTab = 'settings', onOpenConversation, registerLeaveGuard }: {
   task: ScheduledTask | null
-  template?: { name: string; prompt: string; schedule: ScheduledTaskSchedule }
+  template?: {
+    name: string
+    prompt: string
+    schedule: ScheduledTaskSchedule
+    missedRunGraceMinutes?: number
+    precheck?: ScheduledTaskPrecheck | null
+  }
   onClose: () => void
   onSaved: () => void
   initialTab?: 'settings' | 'history'
@@ -181,6 +290,13 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     const initial = task?.schedule ?? template?.schedule
     return initial?.kind === 'interval' && initial.minutes >= 60 && initial.minutes % 60 === 0 ? 'hours' : 'minutes'
   })
+  const [missedRunGraceMinutes, setMissedRunGraceMinutes] = useState<number>(
+    task ? (task.missedRunGraceMinutes ?? 5) : (template?.missedRunGraceMinutes ?? 30),
+  )
+  const [precheckCommand, setPrecheckCommand] = useState(task?.precheck?.command ?? template?.precheck?.command ?? '')
+  const [precheckTimeout, setPrecheckTimeout] = useState<number>(
+    task?.precheck?.timeoutSeconds ?? template?.precheck?.timeoutSeconds ?? 60,
+  )
   const [targetKind, setTargetKind] = useState<ScheduledTaskTarget['kind']>(task ? 'conversation' : 'newConversation')
   const [newTarget, setNewTarget] = useState<Extract<ScheduledTaskTarget, { kind: 'newConversation' }>>({ kind: 'newConversation' })
   const [existingTarget, setExistingTarget] = useState<Extract<ScheduledTaskTarget, { kind: 'conversation' }>>(
@@ -198,11 +314,23 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
   const [saving, setSaving] = useState(false)
   const [tab, setTab] = useState(initialTab)
   const [submitted, setSubmitted] = useState(false)
+  const [templateMenuAnchor, setTemplateMenuAnchor] = useState<{ left: number; top: number } | null>(null)
   const fieldId = useId()
   const savedId = useRef(task?.id)
   const scheduleDrafts = useRef<Partial<Record<ScheduledTaskSchedule['kind'], ScheduledTaskSchedule>>>({})
   const target = targetKind === 'newConversation' ? newTarget : existingTarget
-  const signature = JSON.stringify({ name, prompt, schedule, target, enabled })
+  const normalizedPrecheck: ScheduledTaskPrecheck | null = schedule.kind !== 'webhook' && precheckCommand.trim()
+    ? { command: precheckCommand.trim(), timeoutSeconds: precheckTimeout }
+    : null
+  const signature = JSON.stringify({
+    name,
+    prompt,
+    schedule,
+    missedRunGraceMinutes,
+    precheck: normalizedPrecheck,
+    target,
+    enabled,
+  })
   const baseline = useRef(signature)
   const confirmation = useRef<Promise<boolean> | null>(null)
   const allowLeave = async () => {
@@ -230,6 +358,21 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     setSchedule(next)
     if (next.kind === 'interval') setIntervalUnit(next.minutes >= 60 && next.minutes % 60 === 0 ? 'hours' : 'minutes')
   }
+  const templates = useMemo(() => buildScheduledTaskTemplates(t, lang), [t, lang])
+  const applyTemplate = (item: ScheduledTaskTemplate) => {
+    setName(item.name)
+    setPrompt(item.prompt)
+    setSchedule(item.schedule)
+    if (item.schedule.kind === 'interval') {
+      setIntervalUnit(item.schedule.minutes >= 60 && item.schedule.minutes % 60 === 0 ? 'hours' : 'minutes')
+    }
+    if (item.missedRunGraceMinutes !== undefined) {
+      setMissedRunGraceMinutes(item.missedRunGraceMinutes)
+    }
+    setPrecheckCommand(item.precheck?.command ?? '')
+    setPrecheckTimeout(item.precheck?.timeoutSeconds ?? 60)
+  }
+
   const conversationId = existingTarget.conversationId
   const showConversationSearch = targetKind === 'conversation' && (!conversationId || choosingConversation)
 
@@ -288,13 +431,30 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     setSaving(true)
     setError('')
     try {
-      const saved = await api.scheduledTaskSave({ id: savedId.current, name, prompt, schedule, target, enabled })
+      const saved = await api.scheduledTaskSave({
+        id: savedId.current,
+        name,
+        prompt,
+        schedule,
+        target,
+        enabled,
+        missedRunGraceMinutes,
+        precheck: normalizedPrecheck,
+      })
       savedId.current = saved.id
       const boundTarget = { kind: 'conversation' as const, conversationId: saved.conversationId }
       setExistingTarget(boundTarget)
       setTargetKind('conversation')
       setChoosingConversation(false)
-      baseline.current = JSON.stringify({ name, prompt, schedule, target: boundTarget, enabled })
+      baseline.current = JSON.stringify({
+        name,
+        prompt,
+        schedule,
+        missedRunGraceMinutes,
+        precheck: normalizedPrecheck,
+        target: boundTarget,
+        enabled,
+      })
       if (run) await api.scheduledTaskRunNow(saved.id)
       onSaved()
     } catch (err) { setError(String(err)) }
@@ -302,39 +462,78 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
   }
   const weekdayNames = weekdayLabels(t)
   const scheduleKinds: { kind: ScheduledTaskSchedule['kind']; label: string }[] = [
-    { kind: 'once', label: t.chatSchedulesOnce }, { kind: 'daily', label: t.chatSchedulesDaily },
-    { kind: 'weekly', label: t.chatSchedulesWeekly }, { kind: 'monthly', label: t.chatSchedulesMonthly },
-    { kind: 'yearly', label: t.chatSchedulesYearly }, { kind: 'interval', label: t.chatSchedulesInterval },
+    { kind: 'once', label: t.chatSchedulesOnce },
+    { kind: 'daily', label: t.chatSchedulesDaily },
+    { kind: 'weekly', label: t.chatSchedulesWeekly },
+    { kind: 'monthly', label: t.chatSchedulesMonthly },
+    { kind: 'yearly', label: t.chatSchedulesYearly },
+    { kind: 'interval', label: t.chatSchedulesInterval },
     { kind: 'cron', label: t.chatSchedulesCron },
-    ...(schedule.kind === 'webhook' ? [{ kind: 'webhook' as const, label: 'Webhook' }] : []),
+    { kind: 'webhook', label: 'Webhook' },
   ]
+  const graceOptions = useMemo(() => {
+    const values = new Set<number>(GRACE_MINUTE_OPTIONS)
+    values.add(missedRunGraceMinutes)
+    return Array.from(values).sort((a, b) => a - b).map(minutes => ({
+      value: String(minutes),
+      label: formatGraceMinutes(minutes, t, lang),
+    }))
+  }, [missedRunGraceMinutes, t, lang])
+  const precheckTimeoutOptions = useMemo(() => {
+    const values = new Set<number>(PRECHECK_TIMEOUT_OPTIONS)
+    values.add(precheckTimeout)
+    return Array.from(values).sort((a, b) => a - b).map(seconds => ({
+      value: String(seconds),
+      label: formatPrecheckTimeout(seconds, lang),
+    }))
+  }, [precheckTimeout, lang])
   const conversationLocation = (conversation: ConversationChoice) => {
     const projectId = conversation.project_id ?? conversation.projectId
     const location = projects.find(project => project.id === projectId)?.name ?? conversation.folder ?? t.chatSchedulesNoProject
     return [location, scheduledConversationCli(conversation)].filter(Boolean).join(' · ')
   }
   const selected = selectedConversation?.id === conversationId ? selectedConversation : null
+  const conversationDeleted = Boolean(task && selected && selected.updated_at === 0)
+  const canPickTargetKind = !task || conversationDeleted
   const searchReady = results?.query === query
 
-  const headerTabs = task ? (
-    <div className="kv-seg shrink-0" role="tablist" aria-label={t.chatSchedulesEdit}>
-      {(['settings', 'history'] as const).map(value => (
-        <button
-          key={value}
-          type="button"
-          role="tab"
-          id={`${fieldId}-${value}`}
-          aria-selected={tab === value}
-          aria-controls={`${fieldId}-panel`}
-          className={tab === value ? 'active' : ''}
+  const headerExtra = (
+    <div className="flex items-center gap-2">
+      {tab === 'settings' && (
+        <Button
+          size="sm"
+          variant="ghost"
           disabled={saving}
-          onClick={() => setTab(value)}
+          onClick={event => {
+            const rect = event.currentTarget.getBoundingClientRect()
+            setTemplateMenuAnchor(prev => prev ? null : { left: rect.left, top: rect.bottom + 6 })
+          }}
         >
-          {value === 'settings' ? t.chatSchedulesSettings : t.chatSchedulesHistory}
-        </button>
-      ))}
+          <LayoutTemplate size={14} strokeWidth={1.75} />
+          {t.chatSchedulesTemplatesButton}
+        </Button>
+      )}
+      {task && (
+        <div className="kv-seg shrink-0" role="tablist" aria-label={t.chatSchedulesEdit}>
+          {(['settings', 'history'] as const).map(value => (
+            <button
+              key={value}
+              type="button"
+              role="tab"
+              id={`${fieldId}-${value}`}
+              aria-selected={tab === value}
+              aria-controls={`${fieldId}-panel`}
+              className={tab === value ? 'active' : ''}
+              disabled={saving}
+              onClick={() => { setTemplateMenuAnchor(null); setTab(value) }}
+            >
+              {value === 'settings' ? t.chatSchedulesSettings : t.chatSchedulesHistory}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
-  ) : undefined
+  )
 
   const projectField = (
     <div className="kv-task-field">
@@ -361,7 +560,20 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     </div>
   )
 
-  return <ScheduleDialog title={task ? t.chatSchedulesEdit : t.chatSchedulesNew} headerExtra={headerTabs} onClose={() => { void requestClose() }} width={660}>
+  return <ScheduleDialog
+    title={task ? t.chatSchedulesEdit : t.chatSchedulesNew}
+    headerExtra={headerExtra}
+    onClose={() => { void requestClose() }}
+    width={tab === 'settings' ? 880 : 660}
+  >
+    {templateMenuAnchor && (
+      <TemplatePickerPopover
+        anchor={templateMenuAnchor}
+        templates={templates}
+        onSelect={applyTemplate}
+        onClose={() => setTemplateMenuAnchor(null)}
+      />
+    )}
     {tab === 'history' && task ? (
       <div id={`${fieldId}-panel`} role="tabpanel" aria-labelledby={`${fieldId}-history`} className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <TaskHistory taskId={task.id} onOpenConversation={id => { void openConversation(id) }} />
@@ -374,42 +586,78 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
         className="flex min-h-0 flex-1 flex-col overflow-hidden"
         onSubmit={event => { event.preventDefault(); void save() }}
       >
-        <div className="kv-task-dialog-body custom-scrollbar">
-          <fieldset disabled={saving} className="kv-task-form-sections m-0 min-w-0 border-0 p-0">
-            {/* Section 1: Name & Prompt */}
-            <div className="kv-task-form-group">
-              <div className="kv-task-field">
-                <label className="kv-task-field-label" htmlFor={`${fieldId}-name`}>{t.chatSchedulesName}</label>
-                <Input
-                  id={`${fieldId}-name`}
-                  autoFocus
-                  value={name}
-                  onChange={setName}
-                  placeholder={t.chatSchedulesNamePlaceholder}
-                  aria-invalid={Boolean(nameError)}
-                  aria-describedby={nameError ? `${fieldId}-name-error` : undefined}
-                />
-                {nameError && <p id={`${fieldId}-name-error`} className="kv-task-field-error" role="alert">{nameError}</p>}
-              </div>
-
-              <div className="kv-task-field">
-                <label className="kv-task-field-label" htmlFor={`${fieldId}-prompt`}>{t.chatSchedulesPrompt}</label>
-                <TextArea
-                  id={`${fieldId}-prompt`}
-                  value={prompt}
-                  onChange={setPrompt}
-                  rows={3}
-                  maxRows={7}
-                  placeholder={t.chatSchedulesPromptPlaceholder}
-                  aria-invalid={Boolean(promptError)}
-                  aria-describedby={promptError ? `${fieldId}-prompt-error` : undefined}
-                  onKeyDown={event => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void save() } }}
-                />
-                {promptError && <p id={`${fieldId}-prompt-error`} className="kv-task-field-error" role="alert">{promptError}</p>}
-              </div>
+        <fieldset disabled={saving} className="kv-task-editor-split m-0 min-w-0 border-0 p-0">
+          {/* Left column: Name, Prompt, Precheck */}
+          <div className="kv-task-editor-left custom-scrollbar">
+            <div className="kv-task-field">
+              <label className="kv-task-field-label" htmlFor={`${fieldId}-name`}>{t.chatSchedulesName}</label>
+              <Input
+                id={`${fieldId}-name`}
+                autoFocus
+                value={name}
+                onChange={setName}
+                placeholder={t.chatSchedulesNamePlaceholder}
+                aria-invalid={Boolean(nameError)}
+                aria-describedby={nameError ? `${fieldId}-name-error` : undefined}
+              />
+              {nameError && <p id={`${fieldId}-name-error`} className="kv-task-field-error" role="alert">{nameError}</p>}
             </div>
 
-            {/* Section 2: Schedule */}
+            <div className="kv-task-field">
+              <label className="kv-task-field-label" htmlFor={`${fieldId}-prompt`}>{t.chatSchedulesPrompt}</label>
+              <TextArea
+                id={`${fieldId}-prompt`}
+                value={prompt}
+                onChange={setPrompt}
+                rows={7}
+                maxRows={16}
+                placeholder={t.chatSchedulesPromptPlaceholder}
+                aria-invalid={Boolean(promptError)}
+                aria-describedby={promptError ? `${fieldId}-prompt-error` : undefined}
+                onKeyDown={event => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void save() } }}
+              />
+              {promptError && <p id={`${fieldId}-prompt-error`} className="kv-task-field-error" role="alert">{promptError}</p>}
+              {schedule.kind === 'webhook' && (
+                <p className="kv-task-field-hint">{t.chatSchedulesWebhookHint}</p>
+              )}
+            </div>
+
+            {schedule.kind !== 'webhook' && (
+              <div className="kv-task-field">
+                <span className="kv-task-field-label flex items-center gap-1.5">
+                  <Terminal size={12.5} strokeWidth={1.75} aria-hidden="true" />
+                  <label htmlFor={`${fieldId}-precheck`}>{t.chatSchedulesPrecheckLabel}</label>
+                </span>
+                <div className="kv-task-panel">
+                  <div className="kv-task-panel-body">
+                    <TextArea
+                      id={`${fieldId}-precheck`}
+                      value={precheckCommand}
+                      onChange={setPrecheckCommand}
+                      rows={2}
+                      maxRows={5}
+                      placeholder={t.chatSchedulesPrecheckPlaceholder}
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="kv-task-field-hint flex-1">{t.chatSchedulesPrecheckHint}</span>
+                      <div className="w-[124px] shrink-0">
+                        <Select
+                          value={String(precheckTimeout)}
+                          ariaLabel={t.chatSchedulesPrecheckTimeout}
+                          onChange={value => setPrecheckTimeout(Number(value))}
+                          options={precheckTimeoutOptions}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Right column: Schedule, Missed-run Grace, Target */}
+          <div className="kv-task-editor-right custom-scrollbar">
+            {/* Schedule */}
             <div className="kv-task-field">
               <span className="kv-task-field-label">{t.chatSchedulesSchedule}</span>
               <div className="kv-task-panel">
@@ -515,9 +763,9 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                           value={clockTime(schedule.hour, schedule.minute)}
                           aria-label={t.chatSchedulesTime}
                           onChange={value => {
-                          const parsed = parseClockTime(value)
-                          if (parsed) setSchedule({ ...schedule, ...parsed })
-                        }}
+                            const parsed = parseClockTime(value)
+                            if (parsed) setSchedule({ ...schedule, ...parsed })
+                          }}
                         />
                       </div>
                     </>
@@ -533,9 +781,9 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                           value={clockTime(schedule.hour, schedule.minute)}
                           aria-label={t.chatSchedulesTime}
                           onChange={value => {
-                          const parsed = parseClockTime(value)
-                          if (parsed) setSchedule({ ...schedule, ...parsed })
-                        }}
+                            const parsed = parseClockTime(value)
+                            if (parsed) setSchedule({ ...schedule, ...parsed })
+                          }}
                         />
                       </div>
                       <div className="kv-task-field">
@@ -596,9 +844,9 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                           value={clockTime(schedule.hour, schedule.minute)}
                           aria-label={t.chatSchedulesTime}
                           onChange={value => {
-                          const parsed = parseClockTime(value)
-                          if (parsed) setSchedule({ ...schedule, ...parsed })
-                        }}
+                            const parsed = parseClockTime(value)
+                            if (parsed) setSchedule({ ...schedule, ...parsed })
+                          }}
                         />
                       </div>
                     </div>
@@ -617,6 +865,21 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                       <p className="kv-task-field-hint font-mono">{t.chatSchedulesCronHint}</p>
                     </div>
                   )}
+
+                  {schedule.kind !== 'webhook' && (
+                    <div className="kv-task-field">
+                      <span className="kv-task-field-label">{t.chatSchedulesGraceLabel}</span>
+                      <div className="max-w-[200px]">
+                        <Select
+                          value={String(missedRunGraceMinutes)}
+                          ariaLabel={t.chatSchedulesGraceLabel}
+                          onChange={value => setMissedRunGraceMinutes(Number(value))}
+                          options={graceOptions}
+                        />
+                      </div>
+                      <p className="kv-task-field-hint">{t.chatSchedulesGraceHint}</p>
+                    </div>
+                  )}
                 </div>
 
                 <div className="kv-task-panel-foot" aria-live="polite" aria-busy={!previewReady}>
@@ -624,21 +887,21 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                     <CalendarClock size={14} strokeWidth={1.75} className="mt-0.5 shrink-0" aria-hidden="true" />
                     {!previewReady ? <p>{t.chatSchedulesPreviewPending}</p>
                       : preview.error ? <p role="alert" className="break-words whitespace-pre-wrap text-[var(--danger)]">{preview.error}</p>
-                      : preview.times.length === 0 ? <p>{t.chatSchedulesPreviewEmpty}</p>
+                      : preview.times.length === 0 ? <p>{schedule.kind === 'webhook' ? t.chatSchedulesWebhookInactive : t.chatSchedulesPreviewEmpty}</p>
                       : <p>{t.chatSchedulesPreview}{lang === 'zh' ? '：' : ': '}{preview.times.slice(0, 3)
                         .map(time => friendlyScheduleTime(time, t, lang)).join(lang === 'zh' ? '、' : ', ')}{preview.times.length > 3 && '…'}</p>}
                   </div>
-                  {schedule.kind !== 'interval' && (
+                  {schedule.kind !== 'interval' && schedule.kind !== 'webhook' && (
                     <span className="kv-task-tz-badge">{t.chatSchedulesLocalTimezone} {scheduleTimezone(previewReady ? preview.times[0] ?? null : null)}</span>
                   )}
                 </div>
               </div>
             </div>
 
-            {/* Section 3: Target & Runtime */}
+            {/* Target & Runtime */}
             <div className="kv-task-field">
               <span className="kv-task-field-label">{t.chatSchedulesTarget}</span>
-              {!task && (
+              {canPickTargetKind && (
                 <div className="kv-task-target-cards" role="group" aria-label={t.chatSchedulesTarget}>
                   {[
                     { kind: 'newConversation' as const, label: t.chatSchedulesNewConversation, hint: t.chatSchedulesNewConversationHint, Icon: Plus },
@@ -676,7 +939,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                             <p className="m-0 truncate text-[13px] font-medium text-[var(--text)]">{selected?.title || conversationId}</p>
                             {selected && <p className="m-0 mt-0.5 truncate text-[11.5px] text-[var(--text-muted)]">{conversationLocation(selected)}</p>}
                           </div>
-                          {onOpenConversation && (
+                          {onOpenConversation && !conversationDeleted && (
                             <Button size="sm" variant="ghost" onClick={() => { void openConversation(conversationId) }}>
                               {t.chatSchedulesOpenConversation}
                             </Button>
@@ -691,7 +954,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                           <SearchInput
                             value={query}
                             onChange={setQuery}
-                            clearLabel={lang === 'zh' ? '清除搜索' : 'Clear search'}
+                            clearLabel={t.chatSchedulesClearSearch}
                             placeholder={t.chatSchedulesSearchConversation}
                             aria-label={t.chatSchedulesSearchConversation}
                             aria-invalid={Boolean(targetError)}
@@ -744,8 +1007,8 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                 <span>{t.chatSchedulesApprovalNote}</span>
               </p>
             </div>
-          </fieldset>
-        </div>
+          </div>
+        </fieldset>
 
         <footer className="kv-task-dialog-footer">
           {error && <p className="mb-2.5 break-words whitespace-pre-wrap text-xs text-[var(--danger)]" role="alert">{error}</p>}

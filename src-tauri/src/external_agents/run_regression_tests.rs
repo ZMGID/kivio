@@ -1151,7 +1151,9 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     let parent = repository(app).get(app, OWNER).await.unwrap();
-                    if parent.messages.iter().any(|m| m.id == notice_id) {
+                    if let Some(notice) = parent.messages.iter().find(|m| m.id == notice_id) {
+                        assert_eq!(notice.delegation_task_id.as_deref(), Some(waking_id));
+                        assert!(notice.content.contains("Read task_status"));
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1335,6 +1337,8 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
                             conversation_id: OWNER.into(),
                         },
                         enabled: Some(true),
+                        missed_run_grace_minutes: None,
+                        precheck: None,
                     },
                     task.source,
                     now,
@@ -2428,7 +2432,7 @@ fn subagent_completion_waits_for_the_parent_message_to_be_saved() {
                     agent_id: "claude".into(),
                     cwd: String::new(),
                     launch_config: LaunchConfig::default(),
-                    last_activity: Instant::now(),
+                    last_activity: crate::external_agents::session::live::ActivityStamp::now(),
                     child_pid: None,
                     turns_served: 1,
                     busy: Arc::new(AtomicBool::new(false)),

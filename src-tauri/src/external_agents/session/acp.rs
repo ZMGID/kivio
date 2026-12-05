@@ -92,6 +92,15 @@ fn build_session_new_params(
     mcp_servers: &[Value],
     additional_directories: Option<&[String]>,
 ) -> Value {
+    build_session_new_params_with_meta(cwd, mcp_servers, additional_directories, None)
+}
+
+fn build_session_new_params_with_meta(
+    cwd: &Path,
+    mcp_servers: &[Value],
+    additional_directories: Option<&[String]>,
+    meta: Option<Value>,
+) -> Value {
     let mut params = json!({
         "cwd": cwd.to_string_lossy(),
         "mcpServers": mcp_servers,
@@ -99,7 +108,47 @@ fn build_session_new_params(
     if let Some(dirs) = additional_directories {
         params["additionalDirectories"] = json!(dirs);
     }
+    if let Some(meta) = meta {
+        params["_meta"] = meta;
+    }
     params
+}
+
+/// Resolve native ACP `session/new` `_meta` system instructions vs. first-turn prompt fallback.
+///
+/// - `grok` accepts `_meta.rules` on `session/new` (persisted with the session across `session/load`).
+/// - `antigravity` advertises `agentCapabilities._meta.antigravity.systemPrompt.append: true` at
+///   `initialize` and accepts `_meta.antigravity.systemPrompt.append` on `session/new`; older
+///   binaries without that capability fall back to prepending `<kivio_instructions>` on turn 1.
+fn acp_session_new_instructions_meta(
+    agent_id: &str,
+    init_result: &Value,
+    session_instructions: Option<&str>,
+) -> (Option<Value>, Option<String>) {
+    let Some(text) = session_instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (None, None);
+    };
+    match agent_id {
+        "grok" => (Some(json!({ "rules": text })), None),
+        "antigravity" => {
+            if init_result
+                .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                (
+                    Some(json!({ "antigravity": { "systemPrompt": { "append": text } } })),
+                    None,
+                )
+            } else {
+                (None, Some(text.to_string()))
+            }
+        }
+        _ => (None, None),
+    }
 }
 
 fn build_session_load_params(
@@ -389,9 +438,25 @@ fn reported_model_window(model: &Value) -> Option<u32> {
     u32::try_from(tokens).ok().filter(|tokens| *tokens > 0)
 }
 
+fn flatten_config_select_options(option: &Value) -> Vec<&Value> {
+    let mut out = Vec::new();
+    let Some(options) = option.get("options").and_then(Value::as_array) else {
+        return out;
+    };
+    for entry in options {
+        if entry.get("value").is_some() || entry.get("id").is_some() {
+            out.push(entry);
+        } else if let Some(nested) = entry.get("options").and_then(Value::as_array) {
+            out.extend(nested.iter());
+        }
+    }
+    out
+}
+
 /// A session may send picker names, its selected id, and model metadata in separate frames.
 #[derive(Default)]
 struct AcpModelCatalog {
+    pending_commands: Option<Vec<ExternalCliSlashCommand>>,
     models: Vec<RuntimeModelOption>,
     indices: HashMap<String, usize>,
     current_model: Option<String>,
@@ -401,7 +466,7 @@ impl AcpModelCatalog {
     fn from_initialize(initialize: &Value, resumed: bool) -> Self {
         let mut catalog = Self::default();
         if let Some(models) = initialize.pointer("/_meta/modelState") {
-            catalog.merge_model_state(models);
+            catalog.merge_model_state(models, true, true);
             // Initialize describes the launch default. A loaded conversation may use another model.
             if resumed {
                 catalog.current_model = None;
@@ -411,58 +476,86 @@ impl AcpModelCatalog {
     }
 
     fn merge(&mut self, value: &serde_json::Map<String, Value>) {
+        let mut selector_had_current = false;
+        let mut selector_had_options = false;
         if let Some(options) = value.get("configOptions").and_then(Value::as_array) {
             for selector in options.iter().filter(|option| {
                 option.get("id").and_then(Value::as_str) == Some("model")
                     || option.get("category").and_then(Value::as_str) == Some("model")
             }) {
-                if let Some(id) = selector.get("currentValue").and_then(Value::as_str) {
-                    self.current_model = normalize_opt(Some(id));
+                if let Some(id) = selector
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .and_then(|id| normalize_opt(Some(id)))
+                {
+                    self.current_model = Some(id);
+                    selector_had_current = true;
                 }
-                if let Some(options) = selector.get("options").and_then(Value::as_array) {
-                    for option in options {
-                        let id = option.get("value").or_else(|| option.get("id"));
-                        self.merge_option(id, option, true);
+                for option in flatten_config_select_options(selector) {
+                    let id = option.get("value").or_else(|| option.get("id"));
+                    if self.merge_option(id, option, true, true) {
+                        selector_had_options = true;
                     }
                 }
             }
         }
         if let Some(models) = value.get("models") {
-            self.merge_model_state(models);
+            // `configOptions` is the authoritative model selector when present (e.g. Antigravity
+            // exposes separated base models in `configOptions` alongside legacy effort-suffixed
+            // entries in `models.availableModels`). Only enrich matching entries in that case.
+            self.merge_model_state(models, !selector_had_current, !selector_had_options);
         }
     }
 
-    fn merge_model_state(&mut self, models: &Value) {
-        if let Some(id) = models.get("currentModelId").and_then(Value::as_str) {
-            self.current_model = normalize_opt(Some(id));
+    fn merge_model_state(&mut self, models: &Value, allow_current: bool, allow_insert: bool) {
+        if allow_current {
+            if let Some(id) = models.get("currentModelId").and_then(Value::as_str) {
+                self.current_model = normalize_opt(Some(id));
+            }
         }
-        self.merge_available_models(models);
+        self.merge_available_models_mode(models, allow_insert);
     }
 
     fn merge_available_models(&mut self, models: &Value) {
+        self.merge_available_models_mode(models, true);
+    }
+
+    fn merge_available_models_mode(&mut self, models: &Value, allow_insert: bool) {
         if let Some(available) = models.get("availableModels").and_then(Value::as_array) {
             for model in available {
-                self.merge_option(model.get("modelId"), model, false);
+                self.merge_option(model.get("modelId"), model, false, allow_insert);
             }
         }
     }
 
-    fn merge_option(&mut self, id: Option<&Value>, option: &Value, picker: bool) {
+    fn merge_option(
+        &mut self,
+        id: Option<&Value>,
+        option: &Value,
+        picker: bool,
+        allow_insert: bool,
+    ) -> bool {
         let Some(id) = id
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty() && *id != "default")
         else {
-            return;
+            return false;
         };
-        let index = *self.indices.entry(id.to_owned()).or_insert_with(|| {
-            self.models.push(RuntimeModelOption {
-                id: id.to_owned(),
-                label: id.to_owned(),
-                capabilities: None,
-                context_window_tokens: context_window_from_model_id_params(id),
-            });
-            self.models.len() - 1
-        });
+        let index = match self.indices.get(id).copied() {
+            Some(index) => index,
+            None if allow_insert => {
+                let index = self.models.len();
+                self.models.push(RuntimeModelOption {
+                    id: id.to_owned(),
+                    label: id.to_owned(),
+                    capabilities: None,
+                    context_window_tokens: context_window_from_model_id_params(id),
+                });
+                self.indices.insert(id.to_owned(), index);
+                index
+            }
+            None => return false,
+        };
         let model = &mut self.models[index];
         if let Some(name) = option.get("name").and_then(Value::as_str) {
             if picker || model.label == id {
@@ -472,6 +565,7 @@ impl AcpModelCatalog {
         if let Some(window) = reported_model_window(option) {
             model.context_window_tokens = Some(window);
         }
+        true
     }
 
     fn handshake<'a>(
@@ -517,6 +611,38 @@ impl AcpModelCatalog {
         }));
         Some(out)
     }
+
+    /// Keep clean display names (e.g. `"Gemini 4 Neon"`, `"Orchestrator (Neon)"`) and only append
+    /// ` (id)` when multiple distinct model IDs share the same display name.
+    fn into_disambiguated_options(self) -> Option<Vec<RuntimeModelOption>> {
+        if self.models.is_empty() {
+            return None;
+        }
+        let mut default = default_model_option();
+        if let Some(current) = self.current_model.as_deref().and_then(|id| self.model(id)) {
+            default.label = format!("Default ({})", current.label);
+            default.context_window_tokens = current.context_window_tokens;
+        }
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut out = Vec::with_capacity(self.models.len() + 1);
+        out.push(default);
+        for mut model in self.models {
+            let trimmed = model.label.trim();
+            let base = if trimmed.is_empty() {
+                model.id.clone()
+            } else {
+                trimmed.to_string()
+            };
+            if seen_names.contains(&base) && base != model.id {
+                model.label = format!("{base} ({})", model.id);
+            } else {
+                model.label = base.clone();
+            }
+            seen_names.insert(base);
+            out.push(model);
+        }
+        Some(out)
+    }
 }
 
 struct AcpModelHandshake<'a> {
@@ -526,6 +652,7 @@ struct AcpModelHandshake<'a> {
 }
 
 enum AcpModelNotice<'a> {
+    Commands(&'a str, &'a serde_json::Map<String, Value>),
     Available(&'a Value),
     Config(&'a str, &'a serde_json::Map<String, Value>),
     Selected(&'a str, &'a str),
@@ -546,6 +673,13 @@ impl<'a> AcpModelNotice<'a> {
         }
         match method {
             "session/update"
+                if update.get("sessionUpdate").and_then(Value::as_str)
+                    == Some("available_commands_update")
+                    && update.get("availableCommands").is_some_and(Value::is_array) =>
+            {
+                Some(Self::Commands(session, update))
+            }
+            "session/update"
                 if update.contains_key("models") || update.contains_key("configOptions") =>
             {
                 Some(Self::Config(session, update))
@@ -562,6 +696,9 @@ impl<'a> AcpModelNotice<'a> {
     fn apply(self, catalog: &mut AcpModelCatalog, session_id: Option<&str>) {
         match self {
             // The unscoped catalog includes a launch default, distinct from a loaded session.
+            Self::Commands(id, update) if Some(id) == session_id => {
+                catalog.pending_commands = parse_available_commands(update);
+            }
             Self::Available(models) => catalog.merge_available_models(models),
             Self::Config(id, config) if Some(id) == session_id => catalog.merge(config),
             Self::Selected(id, model) if Some(id) == session_id => {
@@ -693,12 +830,7 @@ fn extract_acp_reasoning(value: &Value) -> (Vec<RuntimeModelOption>, Option<Stri
         }
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for raw_value in option
-            .get("options")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-        {
+        for raw_value in flatten_config_select_options(raw) {
             let Some(entry) = raw_value.as_object() else {
                 continue;
             };
@@ -841,7 +973,10 @@ fn extract_acp_current(value: &Value) -> (Option<String>, Option<String>) {
                 }
                 if current_reasoning.is_none() {
                     current_reasoning = meta
-                        .and_then(|m| m.get("reasoningEffort"))
+                        .and_then(|m| {
+                            m.get("reasoningEffort")
+                                .or_else(|| m.get("defaultReasoningEffort"))
+                        })
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
@@ -1000,96 +1135,62 @@ pub async fn detect_acp_models(
     })
 }
 
-fn parse_available_commands(
-    update: &serde_json::Map<String, Value>,
-) -> Vec<ExternalCliSlashCommand> {
-    let list = update
-        .get("availableCommands")
-        .or_else(|| update.get("available_commands"))
-        .and_then(|v| v.as_array());
-    let Some(list) = list else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for raw in list {
-        let Some(obj) = raw.as_object() else {
-            continue;
-        };
-        let name = obj
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let Some(name) = name else {
-            continue;
-        };
-        let description = obj
-            .get("description")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        out.push(ExternalCliSlashCommand {
-            is_skill: false,
-            slash: format!("/{name}"),
-            name: name.to_string(),
-            description,
-            argument_hint: None,
-        });
-    }
-    out
+fn is_safe_antigravity_session_id(session_id: &str) -> bool {
+    let bytes = session_id.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(idx, &b)| match idx {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
-/// Discover an ACP agent's slash commands. Mirrors `detect_acp_models`: run `initialize`
-/// → `session/new`, then keep reading `session/update` *notifications* and capture the one
-/// whose `sessionUpdate == "available_commands_update"` (cursor pushes this asynchronously,
-/// up to ~10s after the session is created). Returns the deduped, sorted command list.
-pub async fn detect_acp_commands(
-    bin: &Path,
-    args: &[&str],
-    cwd: &Path,
-    timeout_secs: u64,
-) -> Option<Vec<ExternalCliSlashCommand>> {
-    let mut child = crate::external_agents::spawn::AgentChild::spawn(
-        crate::external_agents::spawn::cli_command(bin)
-            .args(args)
-            .current_dir(cwd)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .no_console_window()
-            .kill_on_drop(true),
-    )
-    .ok()?;
+fn cleanup_antigravity_probe_session_in(config_dir: &Path, session_id: &str) {
+    if !is_safe_antigravity_session_id(session_id) {
+        return;
+    }
+    let conversations = config_dir.join("conversations");
+    for suffix in [".db", ".db-wal", ".db-shm", ".db-journal", ".meta"] {
+        let _ = std::fs::remove_file(conversations.join(format!("{session_id}{suffix}")));
+    }
+    let _ = std::fs::remove_dir_all(config_dir.join("brain").join(session_id));
+    let _ = std::fs::remove_file(
+        config_dir
+            .join("annotations")
+            .join(format!("{session_id}.pbtxt")),
+    );
+}
 
-    let mut stdin = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
-    let mut reader = BufReader::new(stdout).lines();
+fn cleanup_antigravity_probe_session(
+    def: &crate::external_agents::types::RuntimeAgentDef,
+    session_id: &str,
+) {
+    let Some(rel) = def.install.config_dir else {
+        return;
+    };
+    let Some(base) = directories::BaseDirs::new() else {
+        return;
+    };
+    cleanup_antigravity_probe_session_in(&base.home_dir().join(rel), session_id);
+}
 
-    let mut expected_id: u64 = 1;
-    let mut next_id: u64 = 2;
-    let mut commands: Option<Vec<ExternalCliSlashCommand>> = None;
-    let deadline = Duration::from_secs(timeout_secs);
-
-    write_rpc(
-        &mut stdin,
-        1,
-        "initialize",
-        acp_initialize_params(AcpClientMode::Probe),
-    )
-    .await
-    .ok()?;
-
-    let started = std::time::Instant::now();
+async fn read_rpc_response_for_id<R>(
+    reader: &mut tokio::io::Lines<BufReader<R>>,
+    expected_id: u64,
+    started: std::time::Instant,
+    deadline: Duration,
+    catalog: &mut AcpModelCatalog,
+    reasoning_by_model: &mut HashMap<String, Vec<RuntimeModelOption>>,
+) -> Option<Result<Value, String>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     loop {
         if started.elapsed() > deadline {
-            let _ = child.start_kill();
-            break;
+            return None;
         }
         let line = match timeout(Duration::from_millis(200), reader.next_line()).await {
             Ok(Ok(Some(line))) => line,
-            Ok(Ok(None)) => break,
-            Ok(Err(_)) => break,
+            Ok(Ok(None)) | Ok(Err(_)) => return None,
             Err(_) => continue,
         };
         if line.trim().is_empty() {
@@ -1099,80 +1200,426 @@ pub async fn detect_acp_commands(
             Ok(v) => v,
             Err(_) => continue,
         };
-
-        // Capture the asynchronously-pushed available_commands_update notification.
-        if value.get("method").and_then(|v| v.as_str()) == Some("session/update") {
-            if let Some(update) = value
-                .get("params")
-                .and_then(|p| p.get("update"))
-                .and_then(|v| v.as_object())
-            {
-                let session_update = update
-                    .get("sessionUpdate")
-                    .or_else(|| update.get("availableCommandsUpdate"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if session_update == "available_commands_update"
-                    || session_update == "availableCommandsUpdate"
-                    || update.contains_key("availableCommands")
-                    || update.contains_key("available_commands")
-                {
-                    let parsed = parse_available_commands(update);
-                    if !parsed.is_empty() {
-                        commands = Some(parsed);
-                        let _ = child.start_kill();
-                        break;
-                    }
+        if value.get("method").and_then(Value::as_str) == Some("session/update") {
+            if let Some(update) = value.get("params").and_then(|p| p.get("update")) {
+                if let Some(obj) = update.as_object() {
+                    catalog.merge(obj);
                 }
+                extract_acp_reasoning_by_model(update, reasoning_by_model);
             }
             continue;
         }
+        if value.get("id").and_then(Value::as_u64) != Some(expected_id) {
+            continue;
+        }
+        if let Some(err) = rpc_error_message(&value) {
+            return Some(Err(err));
+        }
+        if let Some(result) = value.get("result") {
+            return Some(Ok(result.clone()));
+        }
+    }
+}
 
-        if rpc_error_message(&value).is_some() {
-            if value.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
-                continue;
+async fn probe_antigravity_acp_stream<R, W>(
+    mut reader: tokio::io::Lines<BufReader<R>>,
+    mut stdin: W,
+    protocol_cwd: &Path,
+    deadline: Duration,
+) -> (Option<AcpModelsProbe>, Option<String>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let started = std::time::Instant::now();
+    let mut catalog = AcpModelCatalog::default();
+    let mut reasoning_by_model: HashMap<String, Vec<RuntimeModelOption>> = HashMap::new();
+
+    if write_rpc(
+        &mut stdin,
+        1,
+        "initialize",
+        acp_initialize_params(AcpClientMode::Probe),
+    )
+    .await
+    .is_err()
+    {
+        return (None, None);
+    }
+    let Some(Ok(_init_result)) = read_rpc_response_for_id(
+        &mut reader,
+        1,
+        started,
+        deadline,
+        &mut catalog,
+        &mut reasoning_by_model,
+    )
+    .await
+    else {
+        return (None, None);
+    };
+
+    if write_rpc(
+        &mut stdin,
+        2,
+        "session/new",
+        build_session_new_params(protocol_cwd, &[], None),
+    )
+    .await
+    .is_err()
+    {
+        return (None, None);
+    }
+    let Some(Ok(session_new)) = read_rpc_response_for_id(
+        &mut reader,
+        2,
+        started,
+        deadline,
+        &mut catalog,
+        &mut reasoning_by_model,
+    )
+    .await
+    else {
+        return (None, None);
+    };
+
+    let session_id = session_new
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(obj) = session_new.as_object() {
+        catalog.merge(obj);
+    }
+    extract_acp_reasoning_by_model(&session_new, &mut reasoning_by_model);
+    let (_, fallback_reasoning) = extract_acp_current(&session_new);
+    let (initial_reasoning_options, initial_current_reasoning) =
+        extract_acp_reasoning(&session_new);
+    let current_model = catalog.current_model.clone();
+    let current_reasoning = initial_current_reasoning.or(fallback_reasoning);
+    let mut reasoning_options = initial_reasoning_options.clone();
+
+    // Antigravity reports `thought_level` only for the currently selected model in
+    // `configOptions`. When `configOptions` exposes a model selector, walk each model once so
+    // every model gets its exact effort choices (or an explicit empty list for models without
+    // thinking levels, such as Orchestrator).
+    let (model_config_id, _) = find_config_ids(&session_new);
+    if let (Some(sid), Some(model_cfg)) = (session_id.as_deref(), model_config_id.as_deref()) {
+        if let Some(cur) = current_model.as_deref() {
+            reasoning_by_model.insert(cur.to_string(), initial_reasoning_options);
+        }
+        let other_models: Vec<String> = catalog
+            .models
+            .iter()
+            .map(|m| m.id.clone())
+            .filter(|id| current_model.as_deref() != Some(id.as_str()))
+            .collect();
+        let mut next_id: u64 = 3;
+        for model_id in &other_models {
+            if started.elapsed() > deadline {
+                break;
             }
-            let _ = child.start_kill();
-            return None;
-        }
-        if value.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
-            continue;
-        }
-        let result = value.get("result")?;
-        if expected_id == 1 {
-            expected_id = next_id;
-            write_rpc(
+            if write_rpc(
                 &mut stdin,
                 next_id,
-                "session/new",
-                build_session_new_params(&cli_protocol_cwd(bin, cwd), &[], None),
+                "session/set_config_option",
+                json!({ "sessionId": sid, "configId": model_cfg, "value": model_id }),
             )
             .await
-            .ok()?;
+            .is_err()
+            {
+                break;
+            }
+            let reply = read_rpc_response_for_id(
+                &mut reader,
+                next_id,
+                started,
+                deadline,
+                &mut catalog,
+                &mut reasoning_by_model,
+            )
+            .await;
             next_id += 1;
-            continue;
+            match reply {
+                Some(Ok(selected)) => {
+                    let (opts, _) = extract_acp_reasoning(&selected);
+                    reasoning_by_model.insert(model_id.clone(), opts);
+                }
+                Some(Err(_)) => {}
+                None => break,
+            }
         }
-        if expected_id == 2 {
-            // session/new acknowledged; some agents include commands inline in the result.
-            if let Some(update) = result.as_object() {
-                let parsed = parse_available_commands(update);
-                if !parsed.is_empty() {
-                    commands = Some(parsed);
-                    let _ = child.start_kill();
-                    break;
+        // Restore the session's initial model before closing so the probe does not leave a
+        // side effect if the runtime persists the last selected model.
+        if let Some(cur) = current_model.as_deref() {
+            if !other_models.is_empty() && started.elapsed() <= deadline {
+                let restore_id = next_id;
+                next_id += 1;
+                if write_rpc(
+                    &mut stdin,
+                    restore_id,
+                    "session/set_config_option",
+                    json!({ "sessionId": sid, "configId": model_cfg, "value": cur }),
+                )
+                .await
+                .is_ok()
+                {
+                    let _ = read_rpc_response_for_id(
+                        &mut reader,
+                        restore_id,
+                        started,
+                        deadline,
+                        &mut catalog,
+                        &mut reasoning_by_model,
+                    )
+                    .await;
                 }
             }
-            // Otherwise keep reading notifications until the agent pushes them or we time out.
-            expected_id = 0; // no further responses expected
-            continue;
+        }
+        if started.elapsed() <= deadline {
+            let close_id = next_id;
+            if write_rpc(
+                &mut stdin,
+                close_id,
+                "session/close",
+                json!({ "sessionId": sid }),
+            )
+            .await
+            .is_ok()
+            {
+                let close_deadline = (started.elapsed() + Duration::from_millis(500)).min(deadline);
+                let _ = read_rpc_response_for_id(
+                    &mut reader,
+                    close_id,
+                    started,
+                    close_deadline,
+                    &mut catalog,
+                    &mut reasoning_by_model,
+                )
+                .await;
+            }
+        }
+    } else if let Some(sid) = session_id.as_deref() {
+        if started.elapsed() <= deadline
+            && write_rpc(&mut stdin, 3, "session/close", json!({ "sessionId": sid }))
+                .await
+                .is_ok()
+        {
+            let close_deadline = (started.elapsed() + Duration::from_millis(500)).min(deadline);
+            let _ = read_rpc_response_for_id(
+                &mut reader,
+                3,
+                started,
+                close_deadline,
+                &mut catalog,
+                &mut reasoning_by_model,
+            )
+            .await;
         }
     }
 
-    commands.map(|mut cmds| {
-        cmds.sort_by(|a, b| a.name.cmp(&b.name));
-        cmds.dedup_by(|a, b| a.name == b.name);
-        cmds
+    if let Some(cur) = current_model.as_deref() {
+        if let Some(opts) = reasoning_by_model.get(cur) {
+            reasoning_options = opts.clone();
+        }
+    }
+    catalog.current_model = current_model.clone();
+
+    let Some(models) = catalog.into_disambiguated_options() else {
+        return (None, session_id);
+    };
+    (
+        Some(AcpModelsProbe {
+            models,
+            current_model,
+            current_reasoning,
+            reasoning_options,
+            reasoning_by_model,
+        }),
+        session_id,
+    )
+}
+
+/// Probe Antigravity models and per-model thinking levels via `agy acp` in a disposable
+/// temporary directory, then close the session and remove the temporary native session files.
+pub async fn detect_antigravity_acp_models(
+    def: &crate::external_agents::types::RuntimeAgentDef,
+    bin: &Path,
+    args: &[&str],
+    timeout_secs: u64,
+) -> Option<AcpModelsProbe> {
+    let probe_dir = tempfile::Builder::new()
+        .prefix("kivio-antigravity-probe-")
+        .tempdir()
+        .ok()?;
+    let mut cmd = crate::external_agents::spawn::agent_probe_command(def, bin);
+    cmd.args(args)
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .current_dir(probe_dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .no_console_window()
+        .kill_on_drop(true);
+    let mut child = crate::external_agents::spawn::AgentChild::spawn(&mut cmd).ok()?;
+
+    let stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let _stderr = crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take());
+    let reader = BufReader::new(stdout).lines();
+    let protocol_cwd = cli_protocol_cwd(bin, probe_dir.path());
+
+    let (probe, session_id) = probe_antigravity_acp_stream(
+        reader,
+        stdin,
+        &protocol_cwd,
+        Duration::from_secs(timeout_secs),
+    )
+    .await;
+
+    let _ = child.start_kill();
+    let _ = timeout(Duration::from_secs(2), child.wait()).await;
+    if let Some(sid) = session_id.as_deref() {
+        cleanup_antigravity_probe_session(def, sid);
+    }
+    probe
+}
+
+fn parse_available_commands(
+    update: &serde_json::Map<String, Value>,
+) -> Option<Vec<ExternalCliSlashCommand>> {
+    let list = update
+        .get("availableCommands")
+        .or_else(|| update.get("available_commands"))?
+        .as_array()?;
+    let mut commands = Vec::new();
+    for raw in list {
+        let Some(name) = raw
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(|name| name.trim_start_matches('/'))
+            .filter(|name| !name.is_empty() && !name.contains(char::is_whitespace))
+        else {
+            continue;
+        };
+        commands.push(ExternalCliSlashCommand {
+            name: name.into(),
+            slash: format!("/{name}"),
+            description: raw
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            argument_hint: raw
+                .pointer("/input/hint")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            is_skill: false,
+        });
+    }
+    commands.sort_by(|a, b| a.name.cmp(&b.name));
+    commands.dedup_by(|a, b| a.name == b.name);
+    Some(commands)
+}
+
+/// Read the workspace catalog without sending a prompt. An agent can announce it
+/// before the session/new response, so match early notifications once its ID is known.
+pub async fn detect_acp_commands(
+    def: &crate::external_agents::types::RuntimeAgentDef,
+    bin: &Path,
+    args: &[&str],
+    cwd: &Path,
+    timeout_secs: u64,
+) -> Option<Vec<ExternalCliSlashCommand>> {
+    let mut child = crate::external_agents::spawn::AgentChild::spawn(
+        crate::external_agents::spawn::agent_probe_command(def, bin)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .no_console_window()
+            .kill_on_drop(true),
+    )
+    .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut reader = BufReader::new(child.stdout.take()?).lines();
+    let _stderr = crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take());
+    let mut session_id = None;
+    let commands = timeout(Duration::from_secs(timeout_secs), async {
+        write_rpc(
+            &mut stdin,
+            1,
+            "initialize",
+            acp_initialize_params(AcpClientMode::Probe),
+        )
+        .await
+        .ok()?;
+        let mut expected_id = 1;
+        let mut early = HashMap::new();
+        while let Some(line) = reader.next_line().await.ok()? {
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if frame.get("method").and_then(Value::as_str) == Some("session/update") {
+                let params = &frame["params"];
+                let Some(update) = params["update"].as_object() else {
+                    continue;
+                };
+                if is_acp_child_update(update) {
+                    continue;
+                }
+                if let Some(commands) = parse_available_commands(update) {
+                    let source = params["sessionId"].as_str().unwrap_or_default();
+                    if let Some(id) = session_id.as_deref() {
+                        if source == id || source.is_empty() {
+                            return Some(commands);
+                        }
+                    } else {
+                        early.insert(source.to_owned(), commands);
+                    }
+                }
+            } else if frame["id"].as_u64() == Some(expected_id) {
+                let result = frame.get("result")?.as_object()?;
+                if expected_id == 1 {
+                    write_rpc(
+                        &mut stdin,
+                        2,
+                        "session/new",
+                        build_session_new_params(&cli_protocol_cwd(bin, cwd), &[], None),
+                    )
+                    .await
+                    .ok()?;
+                    expected_id = 2;
+                } else {
+                    let id = result.get("sessionId")?.as_str()?;
+                    session_id = Some(id.to_owned());
+                    if let Some(commands) = parse_available_commands(result)
+                        .or_else(|| early.remove(id))
+                        .or_else(|| early.remove(""))
+                    {
+                        return Some(commands);
+                    }
+                }
+            }
+        }
+        None
     })
+    .await
+    .ok()
+    .flatten();
+    let _ = child.start_kill();
+    let _ = timeout(Duration::from_secs(2), child.wait()).await;
+    if def.id == "antigravity" {
+        if let Some(id) = session_id {
+            cleanup_antigravity_probe_session(def, &id);
+        }
+    }
+    commands
 }
 
 /// 选一个「批准」选项回给 ACP agent。
@@ -1699,7 +2146,7 @@ fn route_acp_child_update(
         .get("rawOutput")
         .and_then(|output| output.get("metadata"));
     if let Some(id) = metadata
-        .and_then(|meta| meta.get("sessionID"))
+        .and_then(|meta| meta.get("sessionID").or_else(|| meta.get("sessionId")))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
     {
@@ -1950,6 +2397,19 @@ fn acp_apply_session_update_ex(
                 sink(UnifiedAgentEvent::Usage { usage });
             }
         }
+        "session_info_update" => {
+            // 与 `usage_update` 一样必须放在 `_` 之前：会话元数据通知不是正文/思考边界。
+            if let Some(title) = update
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+            {
+                sink(UnifiedAgentEvent::SessionTitle {
+                    title: title.to_string(),
+                });
+            }
+        }
         _ => {
             // tool_call / tool_call_update 是消息边界:发出工具事件后,重置正文与思考游标,
             // 使其后到来的累积快照被识别为新消息起点。
@@ -2028,6 +2488,7 @@ pub struct AcpSession {
     child: Child,
     stdin: AgentStdin,
     reader: Lines<BufReader<AgentStdout>>,
+    agent_id: String,
     session_id: String,
     prompt_tail: AcpPromptTail,
     grok_subagents: Option<GrokSubagents>,
@@ -2049,20 +2510,33 @@ pub struct AcpSession {
     /// CLIs like Grok 1.0.92 and Antigravity only list concrete effort levels and reject
     /// `value: "default"` with `-32602 Invalid params`.
     reasoning_supports_default: bool,
+    /// Agents whose reasoning is exclusively controlled via ACP `configOptions` (never via CLI
+    /// launch flags, e.g. Antigravity). When the selected model does not advertise a reasoning
+    /// selector (such as Orchestrator), omit the option rather than reconnecting in a loop.
+    reasoning_via_config_only: bool,
     /// Normalized model/reasoning the live session currently reflects, for mid-turn change
-    /// detection (N3). `None` = agent default.
+    /// detection (N3). `None` = agent default when the CLI did not advertise an initial model id.
     current_model: Option<String>,
+    /// Model id advertised by the CLI at handshake before any explicit override — used to avoid
+    /// redundant `set_config_option` after catalog backfill and to restore CLI default on `"default"`.
+    default_model: Option<String>,
     current_reasoning: Option<String>,
     /// Reasoning level advertised by the CLI at handshake or model switch, before any
     /// explicit override — used to restore CLI default when `"default"` is not offered.
     default_reasoning: Option<String>,
+    mode_state: Value,
+    current_mode: Option<String>,
     model_catalog: AcpModelCatalog,
     terminals: Option<AcpTerminalHost>,
+    pending_fallback_instructions: Option<String>,
 }
 
 /// Sentinel returned by `run_turn` when a config change (reasoning without a config option) can
 /// only take effect by relaunching the CLI with new args — `run_persistent_turn` reconnects fresh.
 pub const NEEDS_RECONNECT: &str = "__needs_reconnect__";
+/// Sentinel returned by `connect` when an ACP agent does not support resuming a prior session
+/// (`loadSession` not advertised or `session/load` rejected with `-32601 Method not found`).
+pub const UNSUPPORTED_ACP_RESUME: &str = "__acp_resume_unsupported__";
 
 fn normalize_opt(value: Option<&str>) -> Option<String> {
     value
@@ -2097,11 +2571,8 @@ fn find_config_ids(result: &Value) -> (Option<String>, Option<String>) {
                     || category == "thought"
                     || category == "thought_level")
             {
-                let choices: Vec<RuntimeModelOption> = option
-                    .get("options")
-                    .and_then(|v| v.as_array())
+                let choices: Vec<RuntimeModelOption> = flatten_config_select_options(raw)
                     .into_iter()
-                    .flatten()
                     .filter_map(|entry| {
                         let value = entry
                             .get("value")
@@ -2204,6 +2675,70 @@ fn mode_set_rpc(
     )))
 }
 
+fn acp_current_mode(result: &Value) -> Option<String> {
+    if let Some(current) = result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options.iter().find(|option| {
+                option.get("category").and_then(Value::as_str) == Some("mode")
+                    && option
+                        .get("type")
+                        .map_or(true, |kind| kind.as_str() == Some("select"))
+            })
+        })
+        .and_then(|option| option.get("currentValue"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        return Some(current.to_string());
+    }
+    result
+        .get("modes")
+        .and_then(|modes| modes.get("currentModeId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+}
+
+fn refresh_acp_mode_state(state: &mut Value, response: &Value, applied_mode: Option<&str>) {
+    if !state.is_object() {
+        *state = json!({});
+    }
+    if let Some(options) = response.get("configOptions") {
+        state["configOptions"] = options.clone();
+    } else if let Some(mode) = applied_mode {
+        if let Some(options) = state.get_mut("configOptions").and_then(Value::as_array_mut) {
+            for option in options {
+                if option.get("category").and_then(Value::as_str) == Some("mode") {
+                    option["currentValue"] = json!(mode);
+                }
+            }
+        }
+    }
+    if let Some(modes) = response.get("modes") {
+        state["modes"] = modes.clone();
+    } else if let Some(mode) = applied_mode {
+        if let Some(modes) = state.get_mut("modes").and_then(Value::as_object_mut) {
+            modes.insert("currentModeId".to_string(), json!(mode));
+        }
+    }
+}
+
+fn desired_acp_session_mode<'a>(agent_id: &str, mode: Option<&'a str>) -> Option<&'a str> {
+    match agent_id {
+        "opencode" => {
+            mode.map(|m| crate::external_agents::providers::opencode::session_mode(Some(m)))
+        }
+        "antigravity" => mode
+            .map(str::trim)
+            .filter(|m| matches!(*m, "plan" | "accept-edits")),
+        _ => None,
+    }
+}
+
 fn acp_reasoning_state(value: &Value) -> (Option<String>, bool) {
     let (options, current) = extract_acp_reasoning(value);
     let supports_default = options
@@ -2227,6 +2762,7 @@ fn reasoning_action(
     config_id: &Option<String>,
     supports_default: bool,
     default_reasoning: &Option<String>,
+    via_config_only: bool,
 ) -> ReasoningAction {
     if current == desired {
         return ReasoningAction::NoChange;
@@ -2250,6 +2786,8 @@ fn reasoning_action(
             },
             _ => ReasoningAction::NoChange,
         },
+        (None, _) if via_config_only => ReasoningAction::NoChange,
+        (None, None) if current == default_reasoning => ReasoningAction::NoChange,
         (None, _) => ReasoningAction::Reconnect,
     }
 }
@@ -2268,6 +2806,37 @@ impl AcpSession {
         mcp: Option<&crate::app_mcp::McpCredential>,
         resume_session: Option<&str>,
         additional_directories: &[String],
+    ) -> Result<Self, String> {
+        Self::connect_with_instructions(
+            agent_id,
+            resolved_bin,
+            args,
+            cwd,
+            model,
+            reasoning,
+            mode,
+            mcp,
+            resume_session,
+            additional_directories,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn connect_with_instructions(
+        agent_id: &str,
+        resolved_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        model: Option<&str>,
+        reasoning: Option<&str>,
+        // 会话模式（OpenCode build / plan），取自权限胶囊；CLI 没自报该值时忽略。
+        mode: Option<&str>,
+        mcp: Option<&crate::app_mcp::McpCredential>,
+        resume_session: Option<&str>,
+        additional_directories: &[String],
+        session_instructions: Option<&str>,
     ) -> Result<Self, String> {
         let mut command = crate::external_agents::spawn::cli_command(resolved_bin);
         let antigravity = agent_id == "antigravity";
@@ -2354,17 +2923,25 @@ impl AcpSession {
             // One Kivio conversation ↔ one native session id: load failure must
             // surface (caller only starts fresh when the CLI says the id is gone).
             let resume_session = resume_session.filter(|id| !id.is_empty());
+            let supports_antigravity_resume = antigravity
+                && init_result
+                    .pointer("/agentCapabilities/sessionCapabilities/resume")
+                    .is_some_and(Value::is_object);
+            let supports_load = init_result
+                .pointer("/agentCapabilities/loadSession")
+                .and_then(Value::as_bool)
+                == Some(true)
+                || supports_antigravity_resume;
             let mut model_catalog =
                 AcpModelCatalog::from_initialize(&init_result, resume_session.is_some());
             let mut next_id: u64 = 2;
-            let (result, session_id) = match resume_session {
+            let (result, session_id, pending_fallback_instructions) = match resume_session {
                 Some(sid) => {
+                    if !antigravity && !supports_load {
+                        return Err(UNSUPPORTED_ACP_RESUME.to_string());
+                    }
                     let mut attempts = Vec::new();
-                    if antigravity
-                        && init_result
-                            .pointer("/agentCapabilities/sessionCapabilities/resume")
-                            .is_some_and(Value::is_object)
-                    {
+                    if supports_antigravity_resume {
                         attempts.push(("session/resume", cli_protocol_cwd(resolved_bin, cwd)));
                     }
                     attempts.extend(
@@ -2416,6 +2993,13 @@ impl AcpSession {
                                 loaded = Some(result);
                                 break;
                             }
+                            Err(err)
+                                if method == "session/load"
+                                    && (err.to_ascii_lowercase().contains("method not found")
+                                        || err.contains("-32601")) =>
+                            {
+                                return Err(UNSUPPORTED_ACP_RESUME.to_string());
+                            }
                             Err(err) if is_missing_acp_session_error(&err)
                                 || (method == "session/resume" && err == format!("Failed to read session {sid}; retry, or load it with session/load")) =>
                             {
@@ -2427,17 +3011,23 @@ impl AcpSession {
                     let result = loaded.ok_or_else(|| {
                         last_err.unwrap_or_else(|| format!("session/load: session {sid} not found"))
                     })?;
-                    (result, sid.to_string())
+                    (result, sid.to_string(), None)
                 }
                 None => {
+                    let (meta, fallback_instructions) = acp_session_new_instructions_meta(
+                        agent_id,
+                        &init_result,
+                        session_instructions,
+                    );
                     write_rpc(
                         &mut stdin,
                         next_id,
                         "session/new",
-                        build_session_new_params(
+                        build_session_new_params_with_meta(
                             &cli_protocol_cwd(resolved_bin, cwd),
                             &mcp_servers,
                             additional_directories,
+                            meta,
                         ),
                     )
                     .await
@@ -2460,18 +3050,23 @@ impl AcpSession {
                         .filter(|id| !id.is_empty())
                         .map(str::to_string)
                         .ok_or_else(|| "session-new: invalid session/new response".to_string())?;
-                    (result, session_id)
+                    (result, session_id, fallback_instructions)
                 }
             };
 
             if let Some(host) = &mut terminals {
                 host.set_session_id(session_id.clone());
             }
+            let mut mode_state = result.clone();
+            let mut current_mode = acp_current_mode(&mode_state);
+            let mut advertised_model_reasoning =
+                normalize_opt(extract_acp_current(&result).1.as_deref());
             let (mut model_config_id, mut reasoning_config_id) = find_config_ids(&result);
             let (mut current_reasoning, mut reasoning_supports_default) =
                 acp_reasoning_state(&result);
 
             // Optional model selection (set_config_option / set_model), mirroring run_acp_session.
+            let default_model = model_catalog.current_model.clone();
             let chosen_model = normalize_opt(model);
             if let Some(chosen) = chosen_model.as_deref() {
                 let (set_method, set_params) =
@@ -2489,10 +3084,18 @@ impl AcpSession {
                 )
                 .await?
                 .into_result()?;
+                if selected.get("configOptions").is_some() || selected.get("modes").is_some() {
+                    refresh_acp_mode_state(&mut mode_state, &selected, None);
+                    current_mode = acp_current_mode(&mode_state).or(current_mode);
+                }
                 if selected.get("configOptions").is_some() {
                     (model_config_id, reasoning_config_id) = find_config_ids(&selected);
                     (current_reasoning, reasoning_supports_default) =
                         acp_reasoning_state(&selected);
+                }
+                if selected.get("models").is_some() {
+                    advertised_model_reasoning =
+                        normalize_opt(extract_acp_current(&selected).1.as_deref());
                 }
                 next_id += 1;
             }
@@ -2504,7 +3107,8 @@ impl AcpSession {
             };
             let required_mode = antigravity && matches!(mode, Some("plan" | "accept-edits"))
                 || opencode && (mode == Some("plan") || resume_session.is_some());
-            let selected = mode_set_rpc(&session_id, &result, mode);
+            let selected = mode_set_rpc(&session_id, &mode_state, mode);
+            let already_in_mode = matches!(selected, Ok(None)) && mode.is_some();
             let rpc = if required_mode {
                 selected?
             } else {
@@ -2524,9 +3128,16 @@ impl AcpSession {
                 )
                 .await?;
                 if required_mode || opencode {
-                    selected.into_result()?;
+                    let applied = selected.into_result()?;
+                    refresh_acp_mode_state(&mut mode_state, &applied, mode);
+                    current_mode = mode.map(str::to_string);
+                } else if let Ok(applied) = selected.into_result() {
+                    refresh_acp_mode_state(&mut mode_state, &applied, mode);
+                    current_mode = mode.map(str::to_string);
                 }
                 next_id += 1;
+            } else if already_in_mode {
+                current_mode = mode.map(str::to_string);
             }
 
             Ok::<_, String>((
@@ -2535,17 +3146,19 @@ impl AcpSession {
                     .pointer("/agentInfo/name")
                     .and_then(Value::as_str)
                     == Some("Kimi Code CLI"),
-                init_result
-                    .pointer("/agentCapabilities/loadSession")
-                    .and_then(Value::as_bool)
-                    == Some(true),
+                supports_load,
                 next_id,
                 model_config_id,
                 reasoning_config_id,
                 reasoning_supports_default,
-                chosen_model,
+                chosen_model.or_else(|| default_model.clone()),
+                default_model,
                 current_reasoning,
+                advertised_model_reasoning,
+                mode_state,
+                current_mode,
                 model_catalog,
+                pending_fallback_instructions,
             ))
         }
         .await;
@@ -2560,24 +3173,34 @@ impl AcpSession {
                 reasoning_config_id,
                 reasoning_supports_default,
                 current_model,
+                default_model,
                 current_reasoning,
+                advertised_model_reasoning,
+                mode_state,
+                current_mode,
                 model_catalog,
+                pending_fallback_instructions,
             )) => {
-                // Config options report the applied level; launch-flag effort is already in argv.
+                // Only Grok passes reasoning effort via CLI launch flags when `configOptions` has
+                // no reasoning selector; all other ACP agents configure reasoning solely via ACP.
+                let reasoning_via_config_only = agent_id != "grok";
                 let default_reasoning = if reasoning_config_id.is_some() {
                     current_reasoning.clone()
                 } else {
-                    None
+                    advertised_model_reasoning.clone()
                 };
                 let current_reasoning = if reasoning_config_id.is_some() {
                     current_reasoning
+                } else if reasoning_via_config_only {
+                    None
                 } else {
-                    normalize_opt(reasoning)
+                    normalize_opt(reasoning).or(advertised_model_reasoning)
                 };
                 Ok(Self {
                     child,
                     stdin,
                     reader,
+                    agent_id: agent_id.to_string(),
                     session_id,
                     prompt_tail: if antigravity {
                         AcpPromptTail::AntigravityWake
@@ -2596,17 +3219,24 @@ impl AcpSession {
                     model_config_id,
                     reasoning_config_id,
                     reasoning_supports_default,
+                    reasoning_via_config_only,
                     current_model,
+                    default_model,
                     current_reasoning,
                     default_reasoning,
+                    mode_state,
+                    current_mode,
                     model_catalog,
                     terminals,
+                    pending_fallback_instructions,
                 })
             }
             Err(msg) => {
                 let tail = join_tail(&mut child, stderr_tail).await;
-                if antigravity
-                    && msg == crate::external_agents::providers::antigravity::MISSING_RESUME_TARGET
+                if msg == UNSUPPORTED_ACP_RESUME
+                    || (antigravity
+                        && msg
+                            == crate::external_agents::providers::antigravity::MISSING_RESUME_TARGET)
                 {
                     return Err(msg);
                 }
@@ -2645,11 +3275,42 @@ impl AcpSession {
         turn_cancelled: Option<&tokio_util::sync::CancellationToken>,
         delivery: &TurnDelivery,
     ) -> Result<(), String> {
+        self.run_turn_with_mode(
+            prompt,
+            model,
+            reasoning,
+            None,
+            images,
+            extra_writable_roots,
+            events,
+            control,
+            approvals,
+            turn_cancelled,
+            delivery,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_with_mode(
+        &mut self,
+        prompt: &str,
+        model: Option<&str>,
+        reasoning: Option<&str>,
+        mode: Option<&str>,
+        images: &[crate::external_agents::attachments::ImageBlock],
+        extra_writable_roots: &[String],
+        events: &mpsc::Sender<UnifiedAgentEvent>,
+        control: &mut mpsc::Receiver<SessionCommand>,
+        approvals: &mut Option<ApprovalBridge>,
+        turn_cancelled: Option<&tokio_util::sync::CancellationToken>,
+        delivery: &TurnDelivery,
+    ) -> Result<(), String> {
         if let Some(host) = &mut self.terminals {
             host.set_extra_roots(extra_writable_roots);
         }
         // Apply mid-session config changes before sending the prompt (N3).
-        let desired_model = normalize_opt(model);
+        let desired_model = normalize_opt(model).or_else(|| self.default_model.clone());
         if desired_model != self.current_model {
             if let Some(chosen) = desired_model.as_deref() {
                 let id = self.next_id;
@@ -2668,6 +3329,11 @@ impl AcpSession {
                 )
                 .await?
                 .into_result()?;
+                if selected.get("configOptions").is_some() || selected.get("modes").is_some() {
+                    refresh_acp_mode_state(&mut self.mode_state, &selected, None);
+                    self.current_mode =
+                        acp_current_mode(&self.mode_state).or(self.current_mode.take());
+                }
                 if selected.get("configOptions").is_some() {
                     (self.model_config_id, self.reasoning_config_id) = find_config_ids(&selected);
                     (self.current_reasoning, self.reasoning_supports_default) =
@@ -2678,6 +3344,40 @@ impl AcpSession {
             self.current_model = desired_model;
         }
 
+        if let Some(desired_mode) = desired_acp_session_mode(&self.agent_id, mode) {
+            if self.current_mode.as_deref() != Some(desired_mode) {
+                match mode_set_rpc(&self.session_id, &self.mode_state, Some(desired_mode)) {
+                    Ok(Some((method, params))) => {
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        if write_rpc(&mut self.stdin, id, method, params)
+                            .await
+                            .is_err()
+                        {
+                            return Err(NEEDS_RECONNECT.to_string());
+                        }
+                        let selected = acp_read_until_id(
+                            &mut self.reader,
+                            &mut self.stdin,
+                            self.terminals.as_mut(),
+                            self.model_catalog.handshake(Some(&self.session_id), None),
+                            id,
+                            Duration::from_secs(10),
+                        )
+                        .await
+                        .and_then(AcpHandshakeReply::into_result)
+                        .map_err(|_| NEEDS_RECONNECT.to_string())?;
+                        refresh_acp_mode_state(&mut self.mode_state, &selected, Some(desired_mode));
+                        self.current_mode = Some(desired_mode.to_string());
+                    }
+                    Ok(None) => {
+                        self.current_mode = Some(desired_mode.to_string());
+                    }
+                    Err(_) => return Err(NEEDS_RECONNECT.to_string()),
+                }
+            }
+        }
+
         let desired_reasoning = normalize_opt(reasoning);
         match reasoning_action(
             &self.current_reasoning,
@@ -2685,6 +3385,7 @@ impl AcpSession {
             &self.reasoning_config_id,
             self.reasoning_supports_default,
             &self.default_reasoning,
+            self.reasoning_via_config_only,
         ) {
             ReasoningAction::NoChange => {}
             ReasoningAction::SetConfig { config_id, value } => {
@@ -2720,11 +3421,20 @@ impl AcpSession {
         if turn_cancelled.is_some_and(|token| token.is_cancelled()) {
             return Err("cancelled".into());
         }
+        let effective_prompt = match self.pending_fallback_instructions.take() {
+            Some(instructions) => std::borrow::Cow::Owned(
+                crate::external_agents::prompt::prepend_fallback_instructions(
+                    &instructions,
+                    prompt,
+                ),
+            ),
+            None => std::borrow::Cow::Borrowed(prompt),
+        };
         let prompt_id = self.next_id;
         self.next_id += 1;
         let params = json!({
             "sessionId": self.session_id,
-            "prompt": acp_prompt_blocks(prompt, images),
+            "prompt": acp_prompt_blocks(&effective_prompt, images),
         });
         delivery.mark_possibly_sent();
         write_rpc(&mut self.stdin, prompt_id, "session/prompt", params).await?;
@@ -2779,14 +3489,201 @@ enum AcpPromptTail {
 
 const ANTIGRAVITY_WAKE_QUIET_LIMIT: Duration = Duration::from_secs(120);
 const ANTIGRAVITY_WAKE_SETTLE: Duration = Duration::from_secs(3);
+const ACP_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_200);
+
+async fn drain_cancelled_acp_prompt(
+    reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    stdin: &mut (impl AsyncWrite + Unpin),
+    mut terminals: Option<&mut AcpTerminalHost>,
+    prompt_id: u64,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + ACP_CANCEL_DRAIN_TIMEOUT;
+    loop {
+        if let Some(host) = terminals.as_deref_mut() {
+            if flush_terminal_side_effects(stdin, host).await.is_err() {
+                return Err(
+                    crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string(),
+                );
+            }
+        }
+        match tokio::time::timeout_at(deadline, acp_next_message(reader)).await {
+            Ok(Ok(AcpNext::Frame(AcpFrame::Response { id, .. })))
+                if id.as_u64() == Some(prompt_id) =>
+            {
+                return Err("cancelled".to_string());
+            }
+            Ok(Ok(AcpNext::Frame(AcpFrame::Request { id, method, params }))) => {
+                if method.starts_with("terminal/") {
+                    if method == "terminal/create" {
+                        let _ = write_rpc_error(stdin, &id, -32000, "Prompt cancelled").await;
+                    } else if let Some(host) = terminals.as_deref_mut() {
+                        match host.handle(&method, &params, &id).await {
+                            TerminalReply::Result(result) => {
+                                let _ = write_rpc_result(stdin, &id, result).await;
+                            }
+                            TerminalReply::Pending => {}
+                            TerminalReply::Error { code, message } => {
+                                let _ = write_rpc_error(stdin, &id, code, &message).await;
+                            }
+                        }
+                        let _ = flush_terminal_side_effects(stdin, host).await;
+                    } else {
+                        let _ = write_rpc_error(stdin, &id, -32601, "Method not found").await;
+                    }
+                } else {
+                    let _ =
+                        write_rpc_result(stdin, &id, host_request_cancelled_result(&method)).await;
+                }
+            }
+            Ok(Ok(AcpNext::Frame(_) | AcpNext::Idle)) => {}
+            Ok(Ok(AcpNext::Eof) | Err(_)) | Err(_) => {
+                return Err(
+                    crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string(),
+                );
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct AntigravityWake {
     timers: HashMap<String, (tokio::time::Instant, Option<Duration>)>,
     settle_at: Option<tokio::time::Instant>,
+    pending_subagents: Vec<String>,
 }
 
 impl AntigravityWake {
+    fn is_subagent_launch(update: &serde_json::Map<String, Value>) -> bool {
+        if is_acp_child_update(update)
+            || update
+                .get("_meta")
+                .and_then(|meta| meta.get("is_mcp_tool_call"))
+                == Some(&Value::Bool(true))
+            || !update
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| kind == "other")
+        {
+            return false;
+        }
+        let name = update
+            .get("name")
+            .or_else(|| update.get("toolName"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let title = update.get("title").and_then(Value::as_str).map(str::trim);
+        let action = update
+            .get("rawInput")
+            .or_else(|| update.get("args"))
+            .and_then(|input| input.get("action"))
+            .and_then(Value::as_str);
+        matches!(
+            name,
+            Some(tool)
+                if tool.eq_ignore_ascii_case("invoke_subagent")
+                    || tool.eq_ignore_ascii_case("start_subagent")
+                    || (tool.eq_ignore_ascii_case("swarm") && action == Some("add"))
+        ) || matches!(
+            title,
+            Some(
+                "Run invoke_subagent"
+                    | "Running invoke_subagent"
+                    | "Run invoke_subagent?"
+                    | "Run start_subagent"
+                    | "Running start_subagent"
+                    | "Run start_subagent?"
+            )
+        ) || (matches!(title, Some("Run swarm" | "Running swarm" | "Run swarm?"))
+            && action == Some("add"))
+    }
+
+    fn remember_subagent(&mut self, id: &str) {
+        if !self.pending_subagents.iter().any(|existing| existing == id) {
+            self.pending_subagents.push(id.to_owned());
+        }
+    }
+
+    fn forget_subagent(&mut self, id: &str) {
+        self.pending_subagents.retain(|existing| existing != id);
+    }
+
+    fn filter_subagent_events(
+        &mut self,
+        update: &serde_json::Map<String, Value>,
+        terminals: Option<&AcpTerminalHost>,
+        buffer: &mut Vec<UnifiedAgentEvent>,
+    ) {
+        if !matches!(
+            update.get("sessionUpdate").and_then(Value::as_str),
+            Some("tool_call" | "tool_call_update")
+        ) || !Self::is_subagent_launch(update)
+        {
+            return;
+        }
+        let Some(id) = acp_tool_call_id(update) else {
+            return;
+        };
+        let status = acp_update_status(update);
+        if status.as_deref().is_some_and(acp_is_terminal_failure) {
+            self.forget_subagent(&id);
+            return;
+        }
+        if status.as_deref().is_some_and(acp_is_terminal_success) {
+            // Antigravity marks `invoke_subagent` completed as soon as the child session
+            // spawns, with no output, then holds `session/prompt` open until all spawned
+            // subagents finish. Hold the card in `Running` until the turn settles unless
+            // a real output payload was already reported.
+            if acp_result_content(update, terminals).is_none() {
+                buffer.retain(|event| {
+                    !matches!(
+                        event,
+                        UnifiedAgentEvent::ToolResult {
+                            tool_use_id,
+                            is_error: false,
+                            ..
+                        } if tool_use_id == &id
+                    )
+                });
+                self.remember_subagent(&id);
+            } else {
+                self.forget_subagent(&id);
+            }
+            return;
+        }
+        self.remember_subagent(&id);
+    }
+
+    fn finish_subagents(self, outcome: &Result<(), String>) -> Vec<UnifiedAgentEvent> {
+        self.pending_subagents
+            .into_iter()
+            .map(|id| match outcome {
+                Ok(()) => UnifiedAgentEvent::ToolResult {
+                    tool_use_id: id,
+                    content: String::new(),
+                    structured_content: None,
+                    is_error: false,
+                },
+                Err(err)
+                    if err == "cancelled"
+                        || err == crate::external_agents::session::live::CANCELLED_SESSION_LOST =>
+                {
+                    UnifiedAgentEvent::SubagentProgress {
+                        task_id: id,
+                        status: "cancelled".to_string(),
+                        preview: String::new(),
+                        steps: Vec::new(),
+                    }
+                }
+                Err(_) => UnifiedAgentEvent::ToolResult {
+                    tool_use_id: id,
+                    content: "Started".to_string(),
+                    structured_content: None,
+                    is_error: false,
+                },
+            })
+            .collect()
+    }
+
     fn observe(&mut self, update: &serde_json::Map<String, Value>) {
         if is_acp_child_update(update) {
             return;
@@ -2875,6 +3772,11 @@ async fn acp_read_prompt(
     control: &mut mpsc::Receiver<SessionCommand>,
     mut approvals: Option<&mut ApprovalBridge>,
 ) -> Result<(), String> {
+    if let Some(commands) = model_catalog.pending_commands.take() {
+        let _ = events
+            .send(UnifiedAgentEvent::SlashCommands { commands })
+            .await;
+    }
     let mut update_state = AcpUpdateState::default();
     let mut managed_calls = HashSet::new();
     let mut hermes_questions = matches!(permission_fallback, Some(PermissionFallback::Hermes))
@@ -2882,248 +3784,308 @@ async fn acp_read_prompt(
     let mut usage_deadline = None;
     let mut scheduled_wake =
         (prompt_tail == AcpPromptTail::AntigravityWake).then(AntigravityWake::default);
-    loop {
-        match control.try_recv() {
-            Ok(SessionCommand::Cancel) => {
-                let _ = write_session_cancel(stdin, session_id).await;
-                return Err("cancelled".to_string());
-            }
-            Ok(SessionCommand::Close) => return Err("closed".to_string()),
-            Ok(SessionCommand::Steer { accepted, .. }) => {
-                let _ = accepted.send(false);
-            }
-            Ok(SessionCommand::RunTurn { done, .. }) => {
-                let _ = done.send(Err("session busy".to_string()));
-            }
-            Ok(SessionCommand::StopTask { .. }) | Err(mpsc::error::TryRecvError::Empty) => {}
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                return Err("control channel closed".to_string());
-            }
-        }
-        if let Some(host) = terminals.as_deref_mut() {
-            flush_terminal_side_effects(stdin, host).await?;
-        }
-        if let Some(wake) = &scheduled_wake {
-            if wake.settled()? {
-                return Ok(());
-            }
-        }
-        let next = if let Some(deadline) = usage_deadline {
-            // The prompt already succeeded. Missing optional telemetry must not fail it.
-            match tokio::time::timeout_at(deadline, acp_next_message(reader)).await {
-                Ok(Ok(AcpNext::Eof) | Err(_)) | Err(_) => return Ok(()),
-                Ok(Ok(frame)) => frame,
-            }
-        } else {
-            acp_next_message(reader).await?
-        };
-        match next {
-            AcpNext::Frame(AcpFrame::Request {
-                id,
-                method,
-                mut params,
-            }) => {
-                if method == "session/request_permission"
-                    && params["sessionId"].as_str() == Some(session_id)
-                    && kivio_tools.allows(&params["toolCall"], &managed_calls)
-                {
-                    let result = acp_permission_result(&params, true, false);
-                    if result["outcome"]["outcome"] == "selected" {
-                        write_rpc_result(stdin, &id, result).await?;
-                        continue;
+    let outcome: Result<(), String> = async {
+        loop {
+            match control.try_recv() {
+                Ok(SessionCommand::Cancel) => {
+                    let _ = write_session_cancel(stdin, session_id).await;
+                    if usage_deadline.is_none()
+                        && scheduled_wake
+                            .as_ref()
+                            .is_none_or(|wake| wake.settle_at.is_none())
+                    {
+                        return drain_cancelled_acp_prompt(
+                            reader,
+                            stdin,
+                            terminals.as_deref_mut(),
+                            prompt_id,
+                        )
+                        .await;
                     }
+                    return Err("cancelled".to_string());
                 }
-                if method == "elicitation/create"
-                    && params["sessionId"].as_str() == Some(session_id)
-                {
-                    if let Some(pending) = &mut hermes_questions {
-                        pending.bind(&mut params);
-                    }
+                Ok(SessionCommand::Close) => return Err("closed".to_string()),
+                Ok(SessionCommand::Steer { accepted, .. }) => {
+                    let _ = accepted.send(false);
                 }
-                let question = if let Some(fallback) =
-                    permission_fallback.filter(|_| method == "session/request_permission")
-                {
-                    if params["sessionId"].as_str() != Some(session_id) {
-                        write_rpc_result(stdin, &id, cursor_cancelled_result()).await?;
-                        continue;
-                    }
-                    match fallback.question_form(&params) {
-                        Ok(Some(form)) => Some(form),
-                        Ok(None) => {
-                            handle_agent_to_client_request(
-                                stdin,
-                                terminals.as_deref_mut(),
-                                &id,
-                                &method,
-                                &params,
-                            )
-                            .await?;
+                Ok(SessionCommand::RunTurn { done, .. }) => {
+                    let _ = done.send(Err("session busy".to_string()));
+                }
+                Ok(SessionCommand::StopTask { .. }) | Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return Err("control channel closed".to_string());
+                }
+            }
+            if let Some(host) = terminals.as_deref_mut() {
+                flush_terminal_side_effects(stdin, host).await?;
+            }
+            if let Some(wake) = &scheduled_wake {
+                if wake.settled()? {
+                    return Ok(());
+                }
+            }
+            let next = if let Some(deadline) = usage_deadline {
+                // The prompt already succeeded. Missing optional telemetry must not fail it.
+                match tokio::time::timeout_at(deadline, acp_next_message(reader)).await {
+                    Ok(Ok(AcpNext::Eof) | Err(_)) | Err(_) => return Ok(()),
+                    Ok(Ok(frame)) => frame,
+                }
+            } else {
+                acp_next_message(reader).await?
+            };
+            match next {
+                AcpNext::Frame(AcpFrame::Request {
+                    id,
+                    method,
+                    mut params,
+                }) => {
+                    if method == "session/request_permission"
+                        && params["sessionId"].as_str() == Some(session_id)
+                        && kivio_tools.allows(&params["toolCall"], &managed_calls)
+                    {
+                        let result = acp_permission_result(&params, true, false);
+                        if result["outcome"]["outcome"] == "selected" {
+                            write_rpc_result(stdin, &id, result).await?;
                             continue;
                         }
-                        Err(()) => {
+                    }
+                    if method == "elicitation/create"
+                        && params["sessionId"].as_str() == Some(session_id)
+                    {
+                        if let Some(pending) = &mut hermes_questions {
+                            pending.bind(&mut params);
+                        }
+                    }
+                    let question = if let Some(fallback) =
+                        permission_fallback.filter(|_| method == "session/request_permission")
+                    {
+                        if params["sessionId"].as_str() != Some(session_id) {
                             write_rpc_result(stdin, &id, cursor_cancelled_result()).await?;
                             continue;
                         }
-                    }
-                } else {
-                    None
-                };
-                if question.is_some()
-                    || method.starts_with("cursor/")
-                    || (approvals.is_some() && cursor_extension_is_blocking(&method))
-                {
-                    handle_cursor_extension(
-                        stdin,
-                        &id,
-                        &method,
-                        &params,
-                        events,
-                        control,
-                        approvals.as_deref_mut(),
-                        session_id,
-                        question,
-                    )
-                    .await?;
-                } else {
-                    handle_agent_to_client_request(
-                        stdin,
-                        terminals.as_deref_mut(),
-                        &id,
-                        &method,
-                        &params,
-                    )
-                    .await?;
-                }
-            }
-            AcpNext::Frame(AcpFrame::Notification { method, params }) => {
-                if let Some(notice) = AcpModelNotice::parse(&method, &params) {
-                    notice.apply(model_catalog, Some(session_id));
-                }
-                if let Some(subagents) = grok_subagents.as_deref_mut() {
-                    let mut buffer = Vec::new();
-                    let consumed = subagents.apply(
-                        &method,
-                        &params,
-                        session_id,
-                        Some(&mut |event| buffer.push(event)),
-                    );
-                    if buffer
-                        .iter()
-                        .any(|event| matches!(event, UnifiedAgentEvent::ToolUse { .. }))
-                    {
-                        update_state.text.on_boundary();
-                        update_state.thought.on_boundary();
-                    }
-                    for event in buffer {
-                        let _ = events.send(event).await;
-                    }
-                    if consumed {
-                        continue;
-                    }
-                }
-                match method.as_str() {
-                    "session/update" => {
-                        if let Some(update) = acp_session_update(&params, session_id) {
-                            if usage_deadline.is_some()
-                                && update.get("sessionUpdate").and_then(Value::as_str)
-                                    != Some("usage_update")
-                            {
+                        match fallback.question_form(&params) {
+                            Ok(Some(form)) => Some(form),
+                            Ok(None) => {
+                                handle_agent_to_client_request(
+                                    stdin,
+                                    terminals.as_deref_mut(),
+                                    &id,
+                                    &method,
+                                    &params,
+                                )
+                                .await?;
                                 continue;
                             }
-                            if let Some(wake) = &mut scheduled_wake {
-                                wake.observe(update);
-                            }
-                            if !kivio_tools.names.is_empty() {
-                                remember_managed_call(
-                                    update,
-                                    &kivio_tools.names,
-                                    &mut managed_calls,
-                                );
-                            }
-                            let mut buffer = Vec::new();
-                            acp_apply_session_update_ex(
-                                update,
-                                &mut update_state,
-                                terminals.as_deref(),
-                                &mut |event| buffer.push(event),
-                            );
-                            for mut event in buffer {
-                                if let Some(pending) = &mut hermes_questions {
-                                    pending.observe(&event);
-                                }
-                                if let UnifiedAgentEvent::Usage { usage } = &mut event {
-                                    usage.context_window_tokens = update_state
-                                        .context_window
-                                        .or_else(|| model_catalog.window(None));
-                                }
-                                let _ = events.send(event).await;
-                            }
-                            if usage_deadline.is_some() && update_state.context_tokens.is_some() {
-                                return Ok(());
+                            Err(()) => {
+                                write_rpc_result(stdin, &id, cursor_cancelled_result()).await?;
+                                continue;
                             }
                         }
-                    }
-                    "_x.ai/session_notification" | "x.ai/session_notification" => {
-                        if let Some(update) = acp_session_update(&params, session_id) {
-                            if let Some(text) = acp_retry_state_note(update) {
-                                let _ = events.send(UnifiedAgentEvent::StatusNote { text }).await;
+                    } else {
+                        None
+                    };
+                    if question.is_some()
+                        || method.starts_with("cursor/")
+                        || (approvals.is_some() && cursor_extension_is_blocking(&method))
+                    {
+                        if let Err(err) = handle_cursor_extension(
+                            stdin,
+                            &id,
+                            &method,
+                            &params,
+                            events,
+                            control,
+                            approvals.as_deref_mut(),
+                            session_id,
+                            question,
+                        )
+                        .await
+                        {
+                            if err == "cancelled"
+                                && usage_deadline.is_none()
+                                && scheduled_wake
+                                    .as_ref()
+                                    .is_none_or(|wake| wake.settle_at.is_none())
+                            {
+                                return drain_cancelled_acp_prompt(
+                                    reader,
+                                    stdin,
+                                    terminals.as_deref_mut(),
+                                    prompt_id,
+                                )
+                                .await;
                             }
+                            return Err(err);
                         }
+                    } else {
+                        handle_agent_to_client_request(
+                            stdin,
+                            terminals.as_deref_mut(),
+                            &id,
+                            &method,
+                            &params,
+                        )
+                        .await?;
                     }
-                    method if method.starts_with("cursor/") => {
-                        for event in cursor_extension_events(method, &params) {
+                }
+                AcpNext::Frame(AcpFrame::Notification { method, params }) => {
+                    if let Some(notice) = AcpModelNotice::parse(&method, &params) {
+                        notice.apply(model_catalog, Some(session_id));
+                    }
+                    if let Some(commands) = model_catalog.pending_commands.take() {
+                        let _ = events
+                            .send(UnifiedAgentEvent::SlashCommands { commands })
+                            .await;
+                    }
+                    if let Some(subagents) = grok_subagents.as_deref_mut() {
+                        let mut buffer = Vec::new();
+                        let consumed = subagents.apply(
+                            &method,
+                            &params,
+                            session_id,
+                            Some(&mut |event| buffer.push(event)),
+                        );
+                        if buffer
+                            .iter()
+                            .any(|event| matches!(event, UnifiedAgentEvent::ToolUse { .. }))
+                        {
+                            update_state.text.on_boundary();
+                            update_state.thought.on_boundary();
+                        }
+                        for event in buffer {
                             let _ = events.send(event).await;
                         }
+                        if consumed {
+                            continue;
+                        }
                     }
-                    _ => {}
+                    match method.as_str() {
+                        "session/update" => {
+                            if let Some(update) = acp_session_update(&params, session_id) {
+                                if usage_deadline.is_some()
+                                    && !matches!(
+                                        update.get("sessionUpdate").and_then(Value::as_str),
+                                        Some("usage_update" | "session_info_update")
+                                    )
+                                {
+                                    continue;
+                                }
+                                if let Some(wake) = &mut scheduled_wake {
+                                    wake.observe(update);
+                                }
+                                if !kivio_tools.names.is_empty() {
+                                    remember_managed_call(
+                                        update,
+                                        &kivio_tools.names,
+                                        &mut managed_calls,
+                                    );
+                                }
+                                let mut buffer = Vec::new();
+                                acp_apply_session_update_ex(
+                                    update,
+                                    &mut update_state,
+                                    terminals.as_deref(),
+                                    &mut |event| buffer.push(event),
+                                );
+                                if let Some(wake) = &mut scheduled_wake {
+                                    wake.filter_subagent_events(
+                                        update,
+                                        terminals.as_deref(),
+                                        &mut buffer,
+                                    );
+                                }
+                                for mut event in buffer {
+                                    if let Some(pending) = &mut hermes_questions {
+                                        pending.observe(&event);
+                                    }
+                                    if let UnifiedAgentEvent::Usage { usage } = &mut event {
+                                        usage.context_window_tokens = update_state
+                                            .context_window
+                                            .or_else(|| model_catalog.window(None));
+                                    }
+                                    let _ = events.send(event).await;
+                                }
+                                if usage_deadline.is_some() && update_state.context_tokens.is_some()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        "_x.ai/session_notification"
+                        | "x.ai/session_notification"
+                        | "_x.ai/session/update" => {
+                            if let Some(update) = acp_session_update(&params, session_id) {
+                                if let Some(text) = acp_retry_state_note(update) {
+                                    let _ =
+                                        events.send(UnifiedAgentEvent::StatusNote { text }).await;
+                                }
+                            }
+                        }
+                        method if method.starts_with("cursor/") => {
+                            for event in cursor_extension_events(method, &params) {
+                                let _ = events.send(event).await;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
+                AcpNext::Frame(AcpFrame::Response { id, result })
+                    if id.as_u64() == Some(prompt_id) =>
+                {
+                    let result = result?;
+                    let stop_reason = result.get("stopReason").and_then(Value::as_str);
+                    let outcome = match stop_reason {
+                        Some("cancelled") => Err("cancelled".to_string()),
+                        Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => Ok(()),
+                        _ => {
+                            return Err(
+                                "ACP protocol error: invalid session/prompt stopReason".to_string()
+                            )
+                        }
+                    };
+                    if let Some(mut usage) =
+                        usage_from_prompt_result(&result, update_state.context_tokens)
+                    {
+                        // Grok identifies the model that produced this context sample in the prompt receipt.
+                        if usage.context_tokens.is_some() {
+                            let model = result.pointer("/_meta/modelId").and_then(Value::as_str);
+                            usage.context_window_tokens = update_state
+                                .context_window
+                                .or_else(|| model_catalog.window(model));
+                        }
+                        let _ = events.send(UnifiedAgentEvent::Usage { usage }).await;
+                    }
+                    // Kimi computes usage asynchronously after sending PromptResponse.
+                    if prompt_tail == AcpPromptTail::KimiUsage
+                        && outcome.is_ok()
+                        && usage_deadline.is_none()
+                    {
+                        update_state.context_tokens = None;
+                        usage_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(500));
+                        continue;
+                    }
+                    if stop_reason == Some("end_turn")
+                        && scheduled_wake
+                            .as_mut()
+                            .is_some_and(AntigravityWake::begin_tail)
+                    {
+                        continue;
+                    }
+                    return outcome;
+                }
+                AcpNext::Frame(AcpFrame::Response { .. }) | AcpNext::Idle => {}
+                AcpNext::Eof => return Err("ACP session exited mid-turn".to_string()),
             }
-            AcpNext::Frame(AcpFrame::Response { id, result }) if id.as_u64() == Some(prompt_id) => {
-                let result = result?;
-                let stop_reason = result.get("stopReason").and_then(Value::as_str);
-                let outcome = match stop_reason {
-                    Some("cancelled") => Err("cancelled".to_string()),
-                    Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => Ok(()),
-                    _ => {
-                        return Err(
-                            "ACP protocol error: invalid session/prompt stopReason".to_string()
-                        )
-                    }
-                };
-                if let Some(mut usage) =
-                    usage_from_prompt_result(&result, update_state.context_tokens)
-                {
-                    // Grok identifies the model that produced this context sample in the prompt receipt.
-                    if usage.context_tokens.is_some() {
-                        let model = result.pointer("/_meta/modelId").and_then(Value::as_str);
-                        usage.context_window_tokens = update_state
-                            .context_window
-                            .or_else(|| model_catalog.window(model));
-                    }
-                    let _ = events.send(UnifiedAgentEvent::Usage { usage }).await;
-                }
-                // Kimi computes usage asynchronously after sending PromptResponse.
-                if prompt_tail == AcpPromptTail::KimiUsage
-                    && outcome.is_ok()
-                    && usage_deadline.is_none()
-                {
-                    update_state.context_tokens = None;
-                    usage_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
-                    continue;
-                }
-                if stop_reason == Some("end_turn")
-                    && scheduled_wake
-                        .as_mut()
-                        .is_some_and(AntigravityWake::begin_tail)
-                {
-                    continue;
-                }
-                return outcome;
-            }
-            AcpNext::Frame(AcpFrame::Response { .. }) | AcpNext::Idle => {}
-            AcpNext::Eof => return Err("ACP session exited mid-turn".to_string()),
         }
     }
+    .await;
+    if let Some(wake) = scheduled_wake {
+        for event in wake.finish_subagents(&outcome) {
+            let _ = events.send(event).await;
+        }
+    }
+    outcome
 }
 
 enum AcpHandshakeReply {
@@ -3896,6 +4858,7 @@ pub fn spawn_acp_session_actor(
                     prompt,
                     model,
                     reasoning,
+                    sandbox,
                     images,
                     events,
                     done,
@@ -3916,10 +4879,11 @@ pub fn spawn_acp_session_actor(
                     // preserves order, so every event is already queued when `done` fires — the
                     // caller's post-`done` `try_recv` drain sees them all. Keep `done.send` LAST.
                     let result = session
-                        .run_turn(
+                        .run_turn_with_mode(
                             &prompt,
                             model.as_deref(),
                             reasoning.as_deref(),
+                            sandbox.as_deref(),
                             &images,
                             &extra_writable_roots,
                             &events,
@@ -3929,7 +4893,16 @@ pub fn spawn_acp_session_actor(
                             &delivery,
                         )
                         .await;
+                    let lost = result.as_ref().err().is_some_and(|error| {
+                        error == "closed"
+                            || error
+                                == crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                    });
                     let _ = done.send(result);
+                    if lost {
+                        session.close().await;
+                        return;
+                    }
                 }
                 // 轮次之间没有可注入的对象：回 false 让前端把这条留在队列里、
                 // 轮末按普通消息发出去（绝不静默吞掉）。
@@ -4114,6 +5087,44 @@ mod tests {
                 "respond exactly once"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn antigravity_command_snapshot_during_handshake_belongs_to_its_session() {
+        let (host, mut peer) = tokio::io::duplex(4096);
+        let (read, mut write) = tokio::io::split(host);
+        let mut reader = BufReader::new(read).lines();
+        let mut catalog = AcpModelCatalog::default();
+        for (id, items) in [
+            ("ours", json!([{"name":"old"}])),
+            (
+                "ours",
+                json!([{"name":"swarm", "input":{"hint":"<task>"}},{"name":"swarm"}]),
+            ),
+            ("other", json!([{"name":"foreign"}])),
+        ] {
+            write_rpc_line(&mut peer, json!({"jsonrpc":"2.0","method":"session/update",
+                "params":{"sessionId":id,"update":{"sessionUpdate":"available_commands_update","availableCommands":items}}})).await.unwrap();
+        }
+        write_rpc_result(&mut peer, &json!(2), json!({"sessionId":"ours"}))
+            .await
+            .unwrap();
+        acp_read_until_id(
+            &mut reader,
+            &mut write,
+            None,
+            catalog.handshake(None, None),
+            2,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .into_result()
+        .unwrap();
+        let commands = catalog.pending_commands.take().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].slash, "/swarm");
+        assert_eq!(commands[0].argument_hint.as_deref(), Some("<task>"));
     }
 
     #[tokio::test]
@@ -4469,8 +5480,22 @@ mod tests {
         let mut reader = BufReader::new(host_read).lines();
         let mut terminals = AcpTerminalHost::new(std::env::temp_dir());
         let (commands, mut control) = mpsc::channel(1);
+        let _keep_commands = commands.clone();
         let (events, _output) = mpsc::channel(1);
         commands.send(SessionCommand::Cancel).await.unwrap();
+        let peer = tokio::spawn(async move {
+            let (peer_read, mut peer_write) = tokio::io::split(agent);
+            let mut wire = BufReader::new(peer_read).lines();
+            let frame = read_peer_frame(&mut wire).await;
+            write_rpc_result(
+                &mut peer_write,
+                &json!(7),
+                json!({"stopReason": "cancelled"}),
+            )
+            .await
+            .unwrap();
+            frame
+        });
         let kivio_tools = ManagedAcpTools::default();
         assert_eq!(
             acp_read_prompt(
@@ -4491,9 +5516,8 @@ mod tests {
             .await,
             Err("cancelled".to_string())
         );
-        let mut wire = BufReader::new(agent).lines();
         assert_eq!(
-            read_peer_frame(&mut wire).await,
+            peer.await.unwrap(),
             json!({
                 "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "ours"}
             })
@@ -4579,6 +5603,257 @@ mod tests {
                         .count(),
                     1
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_subagent_launch_stays_running_until_turn_settles() {
+        #[derive(Clone, Copy)]
+        enum Mode {
+            EndTurn,
+            Cancel,
+            Disconnect,
+            SpawnFailure,
+        }
+        for mode in [
+            Mode::EndTurn,
+            Mode::Cancel,
+            Mode::Disconnect,
+            Mode::SpawnFailure,
+        ] {
+            let (host, agent) = tokio::io::duplex(4096);
+            let (host_read, mut host_write) = tokio::io::split(host);
+            let mut reader = BufReader::new(host_read).lines();
+            let (commands, mut control) = mpsc::channel(1);
+            let (events, mut output) = mpsc::channel(32);
+            let mut catalog = AcpModelCatalog::default();
+            let kivio_tools = ManagedAcpTools::default();
+            let live = acp_read_prompt(
+                &mut reader,
+                &mut host_write,
+                None,
+                9,
+                "ours",
+                AcpPromptTail::AntigravityWake,
+                None,
+                &kivio_tools,
+                &mut catalog,
+                None,
+                &events,
+                &mut control,
+                None,
+            );
+            let peer = async {
+                let (peer_read, mut peer_write) = tokio::io::split(agent);
+                let launch = json!({
+                    "Prompt": "Audit root docs",
+                    "Role": "Root Docs Auditor",
+                    "TypeName": "research"
+                });
+                write_rpc_line(
+                    &mut peer_write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "ours",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "sub-1",
+                                "name": "invoke_subagent",
+                                "kind": "other",
+                                "title": "Run invoke_subagent",
+                                "status": "in_progress",
+                                "rawInput": launch,
+                            }
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+                match mode {
+                    Mode::SpawnFailure => {
+                        write_rpc_line(
+                            &mut peer_write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "ours",
+                                    "update": {
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": "sub-1",
+                                        "name": "invoke_subagent",
+                                        "kind": "other",
+                                        "title": "Run invoke_subagent",
+                                        "status": "failed",
+                                        "rawOutput": "Agent Not Found",
+                                    }
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        write_rpc_result(
+                            &mut peer_write,
+                            &json!(9),
+                            json!({"stopReason": "end_turn"}),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Mode::EndTurn | Mode::Cancel | Mode::Disconnect => {
+                        write_rpc_line(
+                            &mut peer_write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "ours",
+                                    "update": {
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": "sub-1",
+                                        "name": "invoke_subagent",
+                                        "kind": "other",
+                                        "title": "Run invoke_subagent",
+                                        "status": "completed",
+                                        "rawInput": launch,
+                                    }
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        write_rpc_line(
+                            &mut peer_write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "ours",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": {"type": "text", "text": "Waiting for subagent."}
+                                    }
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        match mode {
+                            Mode::EndTurn => {
+                                write_rpc_line(
+                                    &mut peer_write,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "ours",
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": {"type": "text", "text": "\nAudit complete."}
+                                            }
+                                        }
+                                    }),
+                                )
+                                .await
+                                .unwrap();
+                                write_rpc_result(
+                                    &mut peer_write,
+                                    &json!(9),
+                                    json!({"stopReason": "end_turn"}),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            Mode::Cancel => {
+                                tokio::task::yield_now().await;
+                                commands.send(SessionCommand::Cancel).await.unwrap();
+                                let mut responses = BufReader::new(peer_read).lines();
+                                assert_eq!(
+                                    read_peer_frame(&mut responses).await["method"],
+                                    "session/cancel"
+                                );
+                                write_rpc_result(
+                                    &mut peer_write,
+                                    &json!(9),
+                                    json!({"stopReason": "cancelled"}),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            Mode::Disconnect => {
+                                drop(peer_write);
+                            }
+                            Mode::SpawnFailure => unreachable!(),
+                        }
+                    }
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(2), async { tokio::join!(live, peer) })
+                .await
+                .unwrap();
+            let updates: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+            match mode {
+                Mode::EndTurn => {
+                    assert_eq!(result, Ok(()));
+                    let first_text = updates
+                        .iter()
+                        .position(|event| matches!(event, UnifiedAgentEvent::TextDelta { .. }))
+                        .unwrap();
+                    let subagent_done = updates
+                        .iter()
+                        .position(|event| {
+                            matches!(
+                                event,
+                                UnifiedAgentEvent::ToolResult {
+                                    tool_use_id,
+                                    content,
+                                    is_error: false,
+                                    ..
+                                } if tool_use_id == "sub-1" && content.is_empty()
+                            )
+                        })
+                        .expect("expected settled subagent completion at turn end");
+                    assert!(
+                        subagent_done > first_text,
+                        "subagent must stay running until the prompt turn settles: {updates:?}"
+                    );
+                }
+                Mode::Cancel => {
+                    assert_eq!(result, Err("cancelled".to_string()));
+                    assert!(!updates
+                        .iter()
+                        .any(|event| matches!(event, UnifiedAgentEvent::ToolResult { .. })));
+                    assert!(updates.iter().any(|event| matches!(
+                        event,
+                        UnifiedAgentEvent::SubagentProgress { task_id, status, .. }
+                            if task_id == "sub-1" && status == "cancelled"
+                    )));
+                }
+                Mode::Disconnect => {
+                    assert_eq!(result, Err("ACP session exited mid-turn".to_string()));
+                    assert!(updates.iter().any(|event| matches!(
+                        event,
+                        UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error: false, .. }
+                            if tool_use_id == "sub-1" && content == "Started"
+                    )));
+                }
+                Mode::SpawnFailure => {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(
+                        updates
+                            .iter()
+                            .filter(|event| matches!(
+                                event,
+                                UnifiedAgentEvent::ToolResult { tool_use_id, is_error: true, .. }
+                                    if tool_use_id == "sub-1"
+                            ))
+                            .count(),
+                        1
+                    );
+                }
             }
         }
     }
@@ -5224,6 +6499,34 @@ mod tests {
     }
 
     #[test]
+    fn acp_session_info_update_emits_title_without_breaking_text_stream() {
+        let chunk1 = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Hello" }
+        });
+        let info = json!({
+            "sessionUpdate": "session_info_update",
+            "title": "  MCP Debugging  "
+        });
+        // Cumulative snapshot after session_info_update must not duplicate "Hello".
+        let chunk2 = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Hello world" }
+        });
+        let (_, events) = run_updates(&[
+            chunk1.as_object().unwrap().clone(),
+            info.as_object().unwrap().clone(),
+            chunk2.as_object().unwrap().clone(),
+        ]);
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(matches!(&events[0], UnifiedAgentEvent::TextDelta { delta } if delta == "Hello"));
+        assert!(
+            matches!(&events[1], UnifiedAgentEvent::SessionTitle { title } if title == "MCP Debugging")
+        );
+        assert!(matches!(&events[2], UnifiedAgentEvent::TextDelta { delta } if delta == " world"));
+    }
+
+    #[test]
     fn antigravity_update_steps_tool_maps_to_todo_state() {
         let frame = json!({
             "sessionUpdate": "tool_call",
@@ -5573,6 +6876,47 @@ mod tests {
             }
         }
         assert!(kivio_mcp_servers(&capable, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_new_attaches_native_meta_instructions_for_grok_and_antigravity() {
+        let (grok_meta, grok_fallback) =
+            acp_session_new_instructions_meta("grok", &json!({}), Some("  grok rules  "));
+        assert_eq!(grok_meta, Some(json!({ "rules": "grok rules" })));
+        assert!(grok_fallback.is_none());
+        let params = build_session_new_params_with_meta(Path::new("/tmp"), &[], None, grok_meta);
+        assert_eq!(params["_meta"]["rules"], json!("grok rules"));
+
+        let agy_capable = json!({
+            "agentCapabilities": {
+                "_meta": {
+                    "antigravity": { "systemPrompt": { "append": true } }
+                }
+            }
+        });
+        let (agy_meta, agy_fallback) = acp_session_new_instructions_meta(
+            "antigravity",
+            &agy_capable,
+            Some("agy standing rules"),
+        );
+        assert_eq!(
+            agy_meta,
+            Some(json!({ "antigravity": { "systemPrompt": { "append": "agy standing rules" } } }))
+        );
+        assert!(agy_fallback.is_none());
+
+        let (legacy_meta, legacy_fallback) = acp_session_new_instructions_meta(
+            "antigravity",
+            &json!({ "agentCapabilities": {} }),
+            Some("agy standing rules"),
+        );
+        assert!(legacy_meta.is_none());
+        assert_eq!(legacy_fallback.as_deref(), Some("agy standing rules"));
+
+        let (other_meta, other_fallback) =
+            acp_session_new_instructions_meta("opencode", &agy_capable, Some("rules"));
+        assert!(other_meta.is_none());
+        assert!(other_fallback.is_none());
     }
 
     #[test]
@@ -5937,6 +7281,7 @@ mod tests {
                     prompt: prompt.to_string(),
                     model: None,
                     reasoning: None,
+                    sandbox: None,
                     images: vec![],
                     extra_writable_roots: vec![],
                     events: etx,
@@ -7144,7 +8489,14 @@ mod tests {
         let cur = Some("high".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning".to_string()), false, &None),
+            reasoning_action(
+                &cur,
+                &want,
+                &Some("reasoning".to_string()),
+                false,
+                &None,
+                false
+            ),
             ReasoningAction::NoChange
         );
     }
@@ -7160,6 +8512,7 @@ mod tests {
                 &Some("reasoning_effort".to_string()),
                 false,
                 &None,
+                false,
             ),
             ReasoningAction::SetConfig {
                 config_id: "reasoning_effort".to_string(),
@@ -7180,6 +8533,7 @@ mod tests {
                 &Some("reasoning_effort".to_string()),
                 false,
                 &Some("high".to_string()),
+                false,
             ),
             ReasoningAction::NoChange
         );
@@ -7191,6 +8545,7 @@ mod tests {
                 &Some("reasoning_effort".to_string()),
                 false,
                 &Some("high".to_string()),
+                false,
             ),
             ReasoningAction::SetConfig {
                 config_id: "reasoning_effort".to_string(),
@@ -7205,11 +8560,19 @@ mod tests {
                 &Some("reasoning_effort".to_string()),
                 false,
                 &None,
+                false,
             ),
             ReasoningAction::NoChange
         );
         assert_eq!(
-            reasoning_action(&cur, &want, &Some("reasoning".to_string()), true, &None),
+            reasoning_action(
+                &cur,
+                &want,
+                &Some("reasoning".to_string()),
+                true,
+                &None,
+                false
+            ),
             ReasoningAction::SetConfig {
                 config_id: "reasoning".to_string(),
                 value: "default".to_string(),
@@ -7223,8 +8586,14 @@ mod tests {
         let cur = Some("low".to_string());
         let want = Some("high".to_string());
         assert_eq!(
-            reasoning_action(&cur, &want, &None, false, &None),
+            reasoning_action(&cur, &want, &None, false, &None, false),
             ReasoningAction::Reconnect
+        );
+        // Config-only CLI (Antigravity) whose selected model exposes no thought_level selector
+        // must ignore unsupported effort instead of reconnecting in a loop.
+        assert_eq!(
+            reasoning_action(&None, &want, &None, false, &None, true),
+            ReasoningAction::NoChange
         );
     }
 
@@ -7444,6 +8813,868 @@ rl.on('line', (line) => {
         session.close().await;
     }
 
+    #[tokio::test]
+    async fn antigravity_acp_probe_separates_models_and_per_model_thought_levels() {
+        let node = which_bin("node").expect("node must be available in test environment");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("mock-antigravity-acp.mjs");
+        let log_path = dir.path().join("rpc-log.jsonl");
+        let script = r#"
+import fs from 'node:fs'
+import readline from 'node:readline'
+
+const logPath = process.env.MOCK_RPC_LOG
+const initialModel = process.env.MOCK_INITIAL_MODEL || 'gemini-4-neon'
+let currentModel = initialModel
+const THOUGHTS = {
+  'gemini-4-neon': {
+    id: 'thought_level',
+    name: 'Thinking Level',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: 'high',
+    options: [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+      { value: 'xhigh', name: 'Extra' },
+    ],
+  },
+  'gemini-4-carbon': {
+    id: 'thought_level',
+    name: 'Thinking Level',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: 'high',
+    options: [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+    ],
+  },
+  'claude-opus-5-5': {
+    id: 'thought_level',
+    name: 'Thinking Level',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: 'medium',
+    options: [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+    ],
+  },
+}
+
+function configOptionsFor(model) {
+  const opts = [
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: model,
+      options: [
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+        { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+      ],
+    },
+  ]
+  if (THOUGHTS[model]) opts.push(THOUGHTS[model])
+  return opts
+}
+
+function send(obj) {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n')
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const req = JSON.parse(line)
+  if (logPath) fs.appendFileSync(logPath, JSON.stringify({ method: req.method, params: req.params }) + '\n')
+  if (req.method === 'initialize') {
+    send({ id: req.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  } else if (req.method === 'session/new') {
+    send({
+      id: req.id,
+      result: {
+        sessionId: '11111111-2222-4333-8444-555555555555',
+        models: {
+          currentModelId: 'gemini-4-neon-high',
+          availableModels: [
+            { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+            { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+            { modelId: 'gemini-4-carbon-low', name: 'Gemini 4 Carbon (Low)' },
+          ],
+        },
+        configOptions: configOptionsFor(currentModel),
+      },
+    })
+  } else if (req.method === 'session/set_config_option') {
+    if (req.params?.configId === 'model') {
+      currentModel = req.params.value
+    }
+    send({ id: req.id, result: { configOptions: configOptionsFor(currentModel) } })
+  } else if (req.method === 'session/close') {
+    send({ id: req.id, result: {} })
+  }
+})
+"#;
+        std::fs::write(&script_path, script).expect("write mock antigravity acp");
+
+        // Case 1: initial model is gemini-4-neon (has thought_level).
+        let mut cmd = tokio::process::Command::new(&node);
+        cmd.arg(&script_path)
+            .env("MOCK_RPC_LOG", &log_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("spawn mock");
+        let (probe, sid) = probe_antigravity_acp_stream(
+            BufReader::new(child.stdout.take().unwrap()).lines(),
+            child.stdin.take().unwrap(),
+            dir.path(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let _ = child.kill().await;
+        let probe = probe.expect("probe result");
+        assert_eq!(sid.as_deref(), Some("11111111-2222-4333-8444-555555555555"));
+        assert_eq!(probe.current_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(probe.current_reasoning.as_deref(), Some("high"));
+
+        let ids: Vec<&str> = probe.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "default",
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-pro-orchestrator-neon",
+                "claude-opus-5-5",
+            ]
+        );
+        let labels: Vec<&str> = probe.models.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Default (Gemini 4 Neon)",
+                "Gemini 4 Neon",
+                "Gemini 4 Carbon",
+                "Orchestrator (Neon)",
+                "Claude Opus 5.5",
+            ]
+        );
+        let effort_ids = |model: &str| -> Vec<&str> {
+            probe.reasoning_by_model[model]
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect()
+        };
+        assert_eq!(
+            effort_ids("gemini-4-neon"),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(probe.reasoning_by_model["gemini-4-neon"][3].label, "Extra");
+        assert_eq!(effort_ids("gemini-4-carbon"), vec!["low", "medium", "high"]);
+        assert!(effort_ids("gemini-pro-orchestrator-neon").is_empty());
+        assert_eq!(effort_ids("claude-opus-5-5"), vec!["low", "medium", "high"]);
+
+        let log = std::fs::read_to_string(&log_path).expect("rpc log");
+        assert!(log.contains("\"method\":\"session/close\""));
+
+        // Case 2: initial model is Orchestrator (no thought_level) — must still probe other models.
+        let mut cmd2 = tokio::process::Command::new(&node);
+        cmd2.arg(&script_path)
+            .env("MOCK_INITIAL_MODEL", "gemini-pro-orchestrator-neon")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child2 = cmd2.spawn().expect("spawn mock 2");
+        let (probe2, _) = probe_antigravity_acp_stream(
+            BufReader::new(child2.stdout.take().unwrap()).lines(),
+            child2.stdin.take().unwrap(),
+            dir.path(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let _ = child2.kill().await;
+        let probe2 = probe2.expect("probe 2 result");
+        assert_eq!(
+            probe2.current_model.as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        assert!(probe2.current_reasoning.is_none());
+        assert!(probe2.reasoning_options.is_empty());
+        assert!(probe2.reasoning_by_model["gemini-pro-orchestrator-neon"].is_empty());
+        assert_eq!(
+            probe2.reasoning_by_model["gemini-4-neon"]
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_acp_session_switches_to_no_effort_model_without_reconnect() {
+        let node = which_bin("node").expect("node must be available in test environment");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("mock-antigravity-live.mjs");
+        let script = r#"
+import readline from 'node:readline'
+
+let currentModel = 'gemini-4-neon'
+let currentThought = 'high'
+
+function configOptionsFor(model) {
+  const opts = [
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: model,
+      options: [
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+      ],
+    },
+  ]
+  if (model === 'gemini-4-neon') {
+    opts.push({
+      id: 'thought_level',
+      name: 'Thinking Level',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: currentThought,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Extra' },
+      ],
+    })
+  } else if (model === 'gemini-4-carbon') {
+    opts.push({
+      id: 'thought_level',
+      name: 'Thinking Level',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: currentThought === 'xhigh' ? 'high' : currentThought,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    })
+  }
+  return opts
+}
+
+function send(obj) {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n')
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const req = JSON.parse(line)
+  if (req.method === 'initialize') {
+    send({ id: req.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  } else if (req.method === 'session/new') {
+    send({ id: req.id, result: { sessionId: 'agy-live-1', configOptions: configOptionsFor(currentModel) } })
+  } else if (req.method === 'session/set_config_option') {
+    if (req.params?.configId === 'model') {
+      currentModel = req.params.value
+      currentThought = 'high'
+    } else if (req.params?.configId === 'thought_level') {
+      currentThought = req.params.value
+    }
+    send({ id: req.id, result: { configOptions: configOptionsFor(currentModel) } })
+  } else if (req.method === 'session/prompt') {
+    const label = currentModel === 'gemini-pro-orchestrator-neon'
+      ? `${currentModel}:none`
+      : `${currentModel}:${currentThought}`
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: 'agy-live-1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: label } },
+      },
+    })
+    send({ id: req.id, result: { stopReason: 'end_turn' } })
+  } else if (req.id !== undefined) {
+    send({ id: req.id, result: {} })
+  }
+})
+"#;
+        std::fs::write(&script_path, script).expect("write live mock");
+        let args = vec![script_path.to_string_lossy().into_owned()];
+        let mut session = AcpSession::connect(
+            "antigravity",
+            &node,
+            &args,
+            dir.path(),
+            Some("gemini-4-neon"),
+            Some("xhigh"),
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("connect mock antigravity ACP");
+
+        let (_tx, mut control) = mpsc::channel(4);
+        let mut approvals = None;
+
+        async fn run(
+            session: &mut AcpSession,
+            control: &mut mpsc::Receiver<SessionCommand>,
+            approvals: &mut Option<ApprovalBridge>,
+            model: &str,
+            effort: Option<&str>,
+        ) -> String {
+            let (etx, mut erx) = mpsc::channel(16);
+            session
+                .run_turn(
+                    "hi",
+                    Some(model),
+                    effort,
+                    &[],
+                    &[],
+                    &etx,
+                    control,
+                    approvals,
+                    None,
+                    &TurnDelivery::default(),
+                )
+                .await
+                .expect("turn must succeed");
+            drop(etx);
+            let mut text = String::new();
+            while let Some(ev) = erx.recv().await {
+                if let UnifiedAgentEvent::TextDelta { delta } = ev {
+                    text.push_str(&delta);
+                }
+            }
+            text
+        }
+
+        assert_eq!(
+            run(
+                &mut session,
+                &mut control,
+                &mut approvals,
+                "gemini-4-neon",
+                Some("xhigh")
+            )
+            .await,
+            "gemini-4-neon:xhigh"
+        );
+        assert_eq!(
+            run(
+                &mut session,
+                &mut control,
+                &mut approvals,
+                "gemini-4-carbon",
+                Some("medium")
+            )
+            .await,
+            "gemini-4-carbon:medium"
+        );
+        // Switching to Orchestrator (no thought_level selector) even with a stale effort must not
+        // return NEEDS_RECONNECT or fail the turn.
+        assert_eq!(
+            run(
+                &mut session,
+                &mut control,
+                &mut approvals,
+                "gemini-pro-orchestrator-neon",
+                Some("high")
+            )
+            .await,
+            "gemini-pro-orchestrator-neon:none"
+        );
+        session.close().await;
+
+        // Default-launched session: catalog backfill matching advertised default sends no extra
+        // set_config_option, and resetting model to None restores the advertised default model.
+        let mut default_session = AcpSession::connect(
+            "antigravity",
+            &node,
+            &args,
+            dir.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("connect default mock antigravity ACP");
+        assert_eq!(
+            run(
+                &mut default_session,
+                &mut control,
+                &mut approvals,
+                "gemini-4-neon",
+                Some("high")
+            )
+            .await,
+            "gemini-4-neon:high"
+        );
+        assert_eq!(
+            run(
+                &mut default_session,
+                &mut control,
+                &mut approvals,
+                "gemini-4-carbon",
+                Some("low")
+            )
+            .await,
+            "gemini-4-carbon:low"
+        );
+        let (etx, mut erx) = mpsc::channel(16);
+        default_session
+            .run_turn(
+                "hi",
+                None,
+                None,
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect("resetting to default model must succeed");
+        drop(etx);
+        let mut restored = String::new();
+        while let Some(ev) = erx.recv().await {
+            if let UnifiedAgentEvent::TextDelta { delta } = ev {
+                restored.push_str(&delta);
+            }
+        }
+        assert_eq!(restored, "gemini-4-neon:high");
+        default_session.close().await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_cancel_drains_prompt_response_for_reuse_or_marks_lost_on_eof() {
+        let kivio_tools = ManagedAcpTools::default();
+
+        // Clean cancel: peer replies with stopReason=cancelled, leaving the stream aligned for the next turn.
+        let (host, agent) = tokio::io::duplex(4096);
+        let (host_read, mut host_write) = tokio::io::split(host);
+        let mut reader = BufReader::new(host_read).lines();
+        let (commands, mut control) = mpsc::channel(4);
+        let _keep_commands = commands.clone();
+        let (events, mut output) = mpsc::channel(16);
+        let mut catalog = AcpModelCatalog::default();
+        let peer = tokio::spawn(async move {
+            let (peer_read, mut peer_write) = tokio::io::split(agent);
+            let mut incoming = BufReader::new(peer_read).lines();
+            commands.send(SessionCommand::Cancel).await.unwrap();
+            assert_eq!(
+                read_peer_frame(&mut incoming).await["method"],
+                "session/cancel"
+            );
+            write_rpc_result(
+                &mut peer_write,
+                &json!(11),
+                json!({"stopReason": "cancelled"}),
+            )
+            .await
+            .unwrap();
+            write_rpc_line(
+                &mut peer_write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "ours",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "next turn clean"}
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            write_rpc_result(
+                &mut peer_write,
+                &json!(12),
+                json!({"stopReason": "end_turn"}),
+            )
+            .await
+            .unwrap();
+        });
+        assert_eq!(
+            acp_read_prompt(
+                &mut reader,
+                &mut host_write,
+                None,
+                11,
+                "ours",
+                AcpPromptTail::AntigravityWake,
+                None,
+                &kivio_tools,
+                &mut catalog,
+                None,
+                &events,
+                &mut control,
+                None,
+            )
+            .await,
+            Err("cancelled".to_string())
+        );
+        assert_eq!(
+            acp_read_prompt(
+                &mut reader,
+                &mut host_write,
+                None,
+                12,
+                "ours",
+                AcpPromptTail::AntigravityWake,
+                None,
+                &kivio_tools,
+                &mut catalog,
+                None,
+                &events,
+                &mut control,
+                None,
+            )
+            .await,
+            Ok(())
+        );
+        peer.await.unwrap();
+        let next_turn_text: String = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|event| match event {
+                UnifiedAgentEvent::TextDelta { delta } => Some(delta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(next_turn_text, "next turn clean");
+
+        // Broken cancel: peer closes stdout without answering prompt_id → CANCELLED_SESSION_LOST.
+        let (host2, agent2) = tokio::io::duplex(4096);
+        let (host2_read, mut host2_write) = tokio::io::split(host2);
+        let mut reader2 = BufReader::new(host2_read).lines();
+        let (commands2, mut control2) = mpsc::channel(4);
+        commands2.send(SessionCommand::Cancel).await.unwrap();
+        drop(agent2);
+        assert_eq!(
+            acp_read_prompt(
+                &mut reader2,
+                &mut host2_write,
+                None,
+                13,
+                "ours",
+                AcpPromptTail::AntigravityWake,
+                None,
+                &kivio_tools,
+                &mut catalog,
+                None,
+                &events,
+                &mut control2,
+                None,
+            )
+            .await,
+            Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_in_session_mode_switch_grok_default_reasoning_and_unsupported_resume() {
+        let Some(node) = which_bin("node") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("mock-acp-multi.js");
+        let script = r#"
+const readline = require("readline");
+const flavor = process.argv[2] || "opencode";
+let mode = "build";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    const loadSession = flavor === "method-not-found";
+    send({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: flavor },
+        agentCapabilities: { loadSession }
+      }
+    });
+  } else if (req.method === "session/load") {
+    send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "Method not found" } });
+  } else if (req.method === "session/new") {
+    if (flavor === "grok") {
+      send({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          sessionId: "sess-grok",
+          models: {
+            currentModelId: "grok-4",
+            availableModels: [{
+              modelId: "grok-4",
+              name: "Grok 4",
+              _meta: {
+                reasoningEfforts: [
+                  { id: "low", default: false },
+                  { id: "medium", default: true },
+                  { id: "high", default: false }
+                ]
+              }
+            }]
+          }
+        }
+      });
+    } else {
+      send({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          sessionId: "sess-mode",
+          modes: {
+            currentModeId: mode,
+            availableModes: [{ id: "build", name: "Build" }, { id: "plan", name: "Plan" }]
+          }
+        }
+      });
+    }
+  } else if (req.method === "session/set_mode") {
+    mode = req.params.modeId;
+    send({ jsonrpc: "2.0", id: req.id, result: {} });
+  } else if (req.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: req.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "mode=" + mode }
+        }
+      }
+    });
+    send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
+  }
+});
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let script_arg = script_path.to_string_lossy().into_owned();
+
+        // 1. Non-resumable ACP agent (`loadSession: false` and `-32601 Method not found` fallback)
+        // must surface UNSUPPORTED_ACP_RESUME so `run.rs` falls back to visible-history replay.
+        for flavor in ["gemini", "method-not-found"] {
+            let args = vec![script_arg.clone(), flavor.to_string()];
+            let err = match AcpSession::connect(
+                "gemini",
+                &node,
+                &args,
+                dir.path(),
+                None,
+                None,
+                None,
+                None,
+                Some("stale-session-id"),
+                &[],
+            )
+            .await
+            {
+                Ok(_) => panic!("resume on {flavor} must return UNSUPPORTED_ACP_RESUME"),
+                Err(err) => err,
+            };
+            assert_eq!(err, UNSUPPORTED_ACP_RESUME);
+        }
+
+        // 2. OpenCode switches `build <-> plan` in-session via `session/set_mode` without restarting.
+        let opencode_args = vec![script_arg.clone(), "opencode".to_string()];
+        let mut opencode = AcpSession::connect(
+            "opencode",
+            &node,
+            &opencode_args,
+            dir.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("connect mock opencode");
+        let (_tx, mut control) = mpsc::channel(4);
+        let mut approvals = None;
+        for (sandbox, expected) in [
+            (None, "mode=build"),
+            (Some("plan"), "mode=plan"),
+            (Some("full"), "mode=build"),
+        ] {
+            let (etx, mut erx) = mpsc::channel(16);
+            opencode
+                .run_turn_with_mode(
+                    "check",
+                    None,
+                    Some("high"), // OpenCode has no thought_level config option here -> must NOT reconnect!
+                    sandbox,
+                    &[],
+                    &[],
+                    &etx,
+                    &mut control,
+                    &mut approvals,
+                    None,
+                    &TurnDelivery::default(),
+                )
+                .await
+                .expect("in-session mode turn must succeed");
+            drop(etx);
+            let mut text = String::new();
+            while let Some(ev) = erx.recv().await {
+                if let UnifiedAgentEvent::TextDelta { delta } = ev {
+                    text.push_str(&delta);
+                }
+            }
+            assert_eq!(text, expected);
+        }
+        opencode.close().await;
+
+        // 3. Grok advertised default reasoning ("medium"): Turn 1 `None` and Turn 2 backfill
+        // `Some("medium")` stay in-session; explicit `Some("high")` returns NEEDS_RECONNECT.
+        let grok_args = vec![script_arg, "grok".to_string()];
+        let mut grok = AcpSession::connect(
+            "grok",
+            &node,
+            &grok_args,
+            dir.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("connect mock grok");
+        for effort in [None, Some("medium")] {
+            let (etx, _erx) = mpsc::channel(16);
+            grok.run_turn(
+                "hi",
+                Some("grok-4"),
+                effort,
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect("matching default effort must not reconnect");
+        }
+        let (etx, _erx) = mpsc::channel(16);
+        let err = grok
+            .run_turn(
+                "hi",
+                Some("grok-4"),
+                Some("high"),
+                &[],
+                &[],
+                &etx,
+                &mut control,
+                &mut approvals,
+                None,
+                &TurnDelivery::default(),
+            )
+            .await
+            .expect_err("changing launch-flag effort on grok must request reconnect");
+        assert_eq!(err, NEEDS_RECONNECT);
+        grok.close().await;
+    }
+
+    #[test]
+    fn acp_model_catalog_flattens_groups_and_disambiguates_duplicate_names() {
+        let mut catalog = AcpModelCatalog::default();
+        let payload = json!({
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    {
+                        "groupId": "gemini",
+                        "name": "Gemini",
+                        "options": [
+                            { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                            { "value": "gemini-4-neon-preview", "name": "Gemini 4 Neon" },
+                        ]
+                    },
+                    { "value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                ]
+            }],
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" }
+                ]
+            }
+        });
+        catalog.merge(payload.as_object().unwrap());
+        assert_eq!(catalog.current_model.as_deref(), Some("gemini-4-neon"));
+        let opts = catalog.into_disambiguated_options().unwrap();
+        assert_eq!(opts.len(), 4);
+        assert_eq!(opts[0].label, "Default (Gemini 4 Neon)");
+        assert_eq!(opts[1].label, "Gemini 4 Neon");
+        assert_eq!(opts[2].label, "Gemini 4 Neon (gemini-4-neon-preview)");
+        assert_eq!(opts[3].label, "Orchestrator (Neon)");
+    }
+
+    #[test]
+    fn cleanup_antigravity_probe_session_removes_only_valid_uuid_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        let conv = dir.path().join("conversations");
+        let brain = dir.path().join("brain").join(uuid);
+        let ann = dir.path().join("annotations");
+        std::fs::create_dir_all(&conv).unwrap();
+        std::fs::create_dir_all(&brain).unwrap();
+        std::fs::create_dir_all(&ann).unwrap();
+        let db = conv.join(format!("{uuid}.db"));
+        let keep = conv.join("other.db");
+        let pb = ann.join(format!("{uuid}.pbtxt"));
+        std::fs::write(&db, b"db").unwrap();
+        std::fs::write(&keep, b"keep").unwrap();
+        std::fs::write(&pb, b"pb").unwrap();
+
+        cleanup_antigravity_probe_session_in(dir.path(), "../escape");
+        assert!(db.exists());
+
+        cleanup_antigravity_probe_session_in(dir.path(), uuid);
+        assert!(!db.exists());
+        assert!(!brain.exists());
+        assert!(!pb.exists());
+        assert!(keep.exists());
+    }
+
     #[test]
     fn find_config_ids_picks_model_and_reasoning() {
         let result = json!({
@@ -7508,6 +9739,7 @@ rl.on('line', (line) => {
             UnifiedAgentEvent::BackgroundTask { .. } => "BackgroundTask",
             UnifiedAgentEvent::TodoWrite { .. } => "TodoWrite",
             UnifiedAgentEvent::SubagentProgress { .. } => "SubagentProgress",
+            UnifiedAgentEvent::SessionTitle { .. } => "SessionTitle",
         }
     }
 
@@ -7584,6 +9816,7 @@ rl.on('line', (line) => {
                 prompt: prompt.to_string(),
                 model: None,
                 reasoning: None,
+                sandbox: None,
                 images: Vec::new(),
                 extra_writable_roots: Vec::new(),
                 events: events_tx,
@@ -7695,6 +9928,7 @@ rl.on('line', (line) => {
                 prompt: "Reply with exactly the token USAGE_OK and nothing else.".to_string(),
                 model: None,
                 reasoning: None,
+                sandbox: None,
                 images: Vec::new(),
                 extra_writable_roots: Vec::new(),
                 events: events_tx,

@@ -1,11 +1,12 @@
 import { FolderIcon as Folder, FolderIcon as FolderOpen } from '../../components/FileIcon'
-// 文件树面板：懒加载树（virtua 虚拟化）+ 搜索 + 内联新建/重命名 + 右键菜单 + 删除确认。
+// 文件树面板：懒加载树（@tanstack/react-virtual 虚拟化）+ 搜索 + 内联新建/重命名 + 右键菜单 + 删除确认。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { VList, type VListHandle } from 'virtua'
+import { FixedVirtualList, type FixedVirtualListHandle } from './FixedVirtualList'
 import { FILE_TREE_DENSITY_PRESETS } from '@pierre/trees'
 import { AtSign, Copy, ExternalLink, Eye, EyeOff, FilePlus2, FolderPlus, Loader2, Pencil, RefreshCw, Trash2, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
+import { notifyError } from '../../components/appNoticeStore'
 import { SearchInput } from '../../settings/public/controls'
 import { ConfirmDialog } from './ConfirmDialog'
 import { DockContextMenu, type DockMenuAnchor, type DockMenuItem } from './DockContextMenu'
@@ -22,10 +23,11 @@ import {
 } from './fileTreeModel'
 import { useFileTree } from './useFileTree'
 import { FileViewer } from './FileViewer'
-import { DiffView } from './DiffView'
+import { DiffReviewPane } from './DiffView'
 import { ChatMarkdown } from '../ChatMarkdown'
 import { FileIcon } from '../../components/FileIcon'
 import type { DockFsEntry } from '../../api/dockContracts'
+import type { ChatMessage } from '../types'
 import type { DockPreviewRequest } from './RightDock'
 
 const ROW_HEIGHT = FILE_TREE_DENSITY_PRESETS.compact.itemHeight
@@ -49,6 +51,8 @@ type FileTreePanelProps = {
   workdir: string
   active: boolean
   lang: Lang
+  conversationId?: string | null
+  conversationMessages?: readonly ChatMessage[]
   expandedPaths: string[]
   onExpandedChange: (paths: string[]) => void
   /** 外部「定位到此文件」请求；nonce 变化才触发（同一路径可重复 reveal）。 */
@@ -63,6 +67,8 @@ export function FileTreePanel({
   workdir,
   active,
   lang,
+  conversationId,
+  conversationMessages,
   expandedPaths,
   onExpandedChange,
   revealPath = null,
@@ -84,7 +90,7 @@ export function FileTreePanel({
    *  计划预览。 */
   const [viewer, setViewer] = useState<
     | { kind: 'file'; workdir: string; path: string; line?: number; readOnly?: boolean; nonce?: number }
-    | { kind: 'diff'; title: string; patch: string; truncated?: boolean; focusPath?: string; nonce?: number }
+    | { kind: 'diff'; title: string; patch: string; truncated?: boolean; focusPath?: string; turnMessageId?: string; nonce?: number }
     | { kind: 'markdown'; title: string; text: string }
     | null
   >(null)
@@ -96,7 +102,7 @@ export function FileTreePanel({
   const [menu, setMenu] = useState<{ anchor: DockMenuAnchor; path: string | null } | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<FileTreeNode[] | null>(null)
   const [deleting, setDeleting] = useState(false)
-  const vlistRef = useRef<VListHandle>(null)
+  const vlistRef = useRef<FixedVirtualListHandle>(null)
   const editInputRef = useRef<HTMLInputElement>(null)
   // 提交/取消要读「最新」编辑态：Enter→blur、Escape→blur 这类连发事件里，闭包里的
   // editing 是旧渲染的快照，会把已经关闭的编辑器再提交一次。
@@ -154,6 +160,11 @@ export function FileTreePanel({
   // ---------- reveal 定位 ----------
 
   const pendingRevealRef = useRef<string | null>(null)
+  const windowDragCleanupRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => {
+    windowDragCleanupRef.current?.()
+    windowDragCleanupRef.current = null
+  }, [])
   useEffect(() => {
     if (!revealPath || revealNonce === 0) return
     let next = expandedSet
@@ -198,7 +209,9 @@ export function FileTreePanel({
 
   const handleOpenEntry = useCallback(
     (path: string, mode: 'open' | 'reveal') => {
-      void tree.openEntry(path, mode).catch(() => {})
+      void tree.openEntry(path, mode).catch((err) => {
+        notifyError(err instanceof Error ? err.message : String(err))
+      })
     },
     [tree],
   )
@@ -289,8 +302,8 @@ export function FileTreePanel({
       const removed = new Set(targets.map((target) => target.path))
       setSelected((prev) => new Set([...prev].filter((path) => !removed.has(path))))
       setDeleteTarget(null)
-    } catch {
-      // 删除失败保持对话框打开，用户可取消；错误由下一次刷新兜底呈现。
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
     } finally {
       setDeleting(false)
     }
@@ -352,8 +365,16 @@ export function FileTreePanel({
     }
     const onUp = () => {
       window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      if (windowDragCleanupRef.current === stop) windowDragCleanupRef.current = null
       setMarqueeRect(null)
     }
+    const stop = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    windowDragCleanupRef.current?.()
+    windowDragCleanupRef.current = stop
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp, { once: true })
   }
@@ -437,6 +458,8 @@ export function FileTreePanel({
     }
     const onUp = () => {
       window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      if (windowDragCleanupRef.current === stop) windowDragCleanupRef.current = null
       const st = dragStateRef.current
       dragStateRef.current = null
       setDragGhost(null)
@@ -450,6 +473,12 @@ export function FileTreePanel({
         if (target !== null) void handleDropPaths(target, st.paths)
       }
     }
+    const stop = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    windowDragCleanupRef.current?.()
+    windowDragCleanupRef.current = stop
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp, { once: true })
   }
@@ -701,21 +730,29 @@ export function FileTreePanel({
         }}
       >
         {searching ? (
-          <VList className="custom-scrollbar h-full">
-            {tree.searching && (
-              <div className="flex items-center justify-center gap-2 py-3 text-[11px] text-neutral-600">
-                <Loader2 size={12} className="animate-spin" />
-                {t.dockLoading}
-              </div>
+          <FixedVirtualList
+            count={(tree.searchResults ?? []).length}
+            rowHeight={ROW_HEIGHT}
+            getItemKey={(index) => (tree.searchResults ?? [])[index].path}
+            className="custom-scrollbar h-full"
+            header={(
+              <>
+                {tree.searching && (
+                  <div className="flex items-center justify-center gap-2 py-3 text-[11px] text-neutral-600">
+                    <Loader2 size={12} className="animate-spin" />
+                    {t.dockLoading}
+                  </div>
+                )}
+                {!tree.searching && (tree.searchResults ?? []).length === 0 && (
+                  <div className="py-6 text-center text-[12px] text-neutral-600">{t.dockSearchEmpty}</div>
+                )}
+              </>
             )}
-            {!tree.searching && (tree.searchResults ?? []).length === 0 && (
-              <div className="py-6 text-center text-[12px] text-neutral-600">{t.dockSearchEmpty}</div>
-            )}
-            {(tree.searchResults ?? []).map((entry: DockFsEntry) => {
+            renderRow={(index) => {
+              const entry = (tree.searchResults ?? [])[index] as DockFsEntry
               const dir = parentDirOf(entry.path)
               return (
                 <div
-                  key={entry.path}
                   role="button"
                   tabIndex={0}
                   style={{ height: ROW_HEIGHT }}
@@ -753,36 +790,44 @@ export function FileTreePanel({
                   </span>
                 </div>
               )
-            })}
-          </VList>
+            }}
+          />
         ) : rows.length === 0 ? (
           <div className="flex h-full items-center justify-center px-4 text-center text-[12px] text-neutral-600">
             {tree.nodes[ROOT_PATH]?.loading ? t.dockLoading : t.dockEmptyTree}
           </div>
         ) : (
-          <VList ref={vlistRef} className="custom-scrollbar h-full">
-            {rows.map((row, index) => (
-              <div
-                key={row.kind === 'edit' ? `edit-${index}` : `${row.kind}-${row.path}`}
-                style={{ height: row.kind === 'edit' && editing?.error ? undefined : ROW_HEIGHT }}
-              >
-                {row.kind === 'node' ? (
-                  renderNodeRow(row.path, row.depth)
-                ) : row.kind === 'error' ? (
-                  <button
-                    type="button"
-                    className="flex h-full w-full items-center gap-1.5 pr-2 text-left text-[11px] text-red-500/90 hover:bg-red-500/5 dark:text-red-300/90"
-                    style={{ paddingLeft: 6 + row.depth * 14 + 16 }}
-                    onClick={() => void tree.loadChildren(row.path, { force: true })}
-                  >
-                    {t.dockRetry}
-                  </button>
-                ) : (
-                  renderEditRow(row.depth)
-                )}
-              </div>
-            ))}
-          </VList>
+          <FixedVirtualList
+            ref={vlistRef}
+            count={rows.length}
+            rowHeight={ROW_HEIGHT}
+            getItemKey={(index) => {
+              const row = rows[index]
+              return row.kind === 'edit' ? `edit-${index}` : `${row.kind}-${row.path}`
+            }}
+            className="custom-scrollbar h-full"
+            renderRow={(index) => {
+              const row = rows[index]
+              return (
+                <div style={{ height: row.kind === 'edit' && editing?.error ? undefined : ROW_HEIGHT }}>
+                  {row.kind === 'node' ? (
+                    renderNodeRow(row.path, row.depth)
+                  ) : row.kind === 'error' ? (
+                    <button
+                      type="button"
+                      className="flex h-full w-full items-center gap-1.5 pr-2 text-left text-[11px] text-red-500/90 hover:bg-red-500/5 dark:text-red-300/90"
+                      style={{ paddingLeft: 6 + row.depth * 14 + 16 }}
+                      onClick={() => void tree.loadChildren(row.path, { force: true })}
+                    >
+                      {t.dockRetry}
+                    </button>
+                  ) : (
+                    renderEditRow(row.depth)
+                  )}
+                </div>
+              )
+            }}
+          />
         )}
         {marqueeRect && (
           <div
@@ -817,26 +862,19 @@ export function FileTreePanel({
         />
       )}
       {viewer?.kind === 'diff' && (
-        <div className="absolute inset-0 z-10 flex flex-col bg-[var(--theme-surface-soft)]">
-          <div className="flex shrink-0 items-center gap-1.5 border-b border-neutral-200/70 px-2 py-1.5">
-            <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-neutral-800">
-              {viewer.title}
-            </span>
-            <IconButton label={t.dockViewerClose} size="sm" variant="ghost" onClick={() => setViewer(null)}>
-              <X size={13} />
-            </IconButton>
-          </div>
-          <div className="custom-scrollbar min-h-0 flex-1 overflow-auto p-2">
-            <DiffView
-              patch={viewer.patch}
-              truncated={viewer.truncated}
-              focusPath={viewer.focusPath}
-              focusNonce={viewer.nonce}
-              emptyText={t.dockDiffEmpty}
-              lang={lang}
-            />
-          </div>
-        </div>
+        <DiffReviewPane
+          title={viewer.title}
+          patch={viewer.patch}
+          truncated={viewer.truncated}
+          focusPath={viewer.focusPath}
+          focusNonce={viewer.nonce}
+          turnMessageId={viewer.turnMessageId}
+          conversationId={conversationId}
+          conversationMessages={conversationMessages}
+          lang={lang}
+          onOpenFile={workdir ? (path) => setViewer({ kind: 'file', workdir, path }) : undefined}
+          onClose={() => setViewer(null)}
+        />
       )}
       {viewer?.kind === 'markdown' && (
         <div className="absolute inset-0 z-10 flex flex-col bg-[var(--theme-surface-soft)]">

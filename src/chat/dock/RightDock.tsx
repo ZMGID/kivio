@@ -1,8 +1,8 @@
 // Right Dock 容器：tab 条（文件树 / Git / PR / 终端 / 任务）+ 常驻面板 + 左缘拖拽调宽 + 折叠滑出。
 // 宽度通过 CSS 变量 --chat-dock-width 直写（拖拽过程不触发 React 重渲），松手才持久化。
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, FolderTree, GitBranch, GitPullRequest, Monitor, Plus, Smartphone, Terminal, X } from 'lucide-react'
+import { Activity, Brain, FolderTree, GitBranch, GitPullRequest, ListTodo, Monitor, Plus, Settings2, Smartphone, Terminal, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
@@ -13,16 +13,36 @@ import { PullRequestsPanel } from './PullRequestsPanel'
 import { BackgroundTasksPanel } from './BackgroundTasksPanel'
 import { DevicePanel } from './DevicePanel'
 import { PreviewPanel } from './PreviewPanel'
+import { BotItemsPanel } from '../bots/BotItemsPanel'
+import { BotSoulMemoryPanel } from '../bots/BotSoulMemoryPanel'
+import { BotSettingsPanel } from '../bots/BotSettingsPanel'
+import { findBotById, useBotsSnapshot } from '../bots/botsStore'
 import { SidebarToggleIcon } from '../SidebarToggleIcon'
 import { SubagentSidebar } from '../AgentHub'
 import type { ChatMessage } from '../types'
 import type { DockSubagent } from './dockPreview'
 
-export type DockTab = 'files' | 'git' | 'pulls' | 'terminal' | 'tasks' | 'devices' | 'preview'
+export type DockTab =
+  | 'bot_items'
+  | 'bot_memory'
+  | 'bot_settings'
+  | 'files'
+  | 'git'
+  | 'pulls'
+  | 'terminal'
+  | 'tasks'
+  | 'devices'
+  | 'preview'
 export type DockOpenTabRequest = { tab: DockTab }
 
+const BOT_DOCK_ENTRIES = [
+  { tab: 'bot_items', key: 'i', icon: ListTodo, label: 'dockTabBotItems' },
+  { tab: 'bot_memory', key: 'm', icon: Brain, label: 'dockTabBotMemory' },
+  { tab: 'bot_settings', key: 's', icon: Settings2, label: 'dockTabBotSettings' },
+] as const
+
 // 启动页入口：单键直达（仅启动页可见时生效，输入框内不拦截）。
-const DOCK_ENTRIES = [
+const BASE_DOCK_ENTRIES = [
   { tab: 'files', key: 'f', icon: FolderTree, label: 'dockTabFiles' },
   { tab: 'git', key: 'g', icon: GitBranch, label: 'dockTabGit' },
   { tab: 'pulls', key: 'p', icon: GitPullRequest, label: 'dockTabPullRequests' },
@@ -45,7 +65,7 @@ export type DockRevealRequest = {
  *  文件用其所在目录）；点 +N -N 徽标预览整份带色 diff；claude 提交计划时预览整份计划。 */
 export type DockPreviewRequest =
   | { kind: 'file'; workdir: string; path: string; line?: number; readOnly?: boolean; nonce: number }
-  | { kind: 'diff'; title: string; patch: string; truncated?: boolean; focusPath?: string; nonce: number }
+  | { kind: 'diff'; title: string; patch: string; truncated?: boolean; focusPath?: string; turnMessageId?: string; nonce: number }
   | { kind: 'markdown'; title: string; text: string; nonce: number }
   | null
 
@@ -62,6 +82,9 @@ type RightDockProps = {
   openTabRequest: DockOpenTabRequest | null
   workdir: string
   lang: Lang
+  /** 当前对话归属的 Bot id（非 Bot 对话为 null/undefined）。 */
+  botId?: string | null
+  onBotDeleted?: (botId: string) => void
   /** 当前对话 id（任务页按对话隔离）。null = 还没有对话。 */
   conversationId: string | null
   conversationMessages?: readonly ChatMessage[]
@@ -103,14 +126,14 @@ function loadTerminalPanel(): Promise<TerminalPanelComponent> {
  * Dock 挂载后空闲时预取终端代码，预取完成后首次点开终端同步渲染；
  * 预取前就点开则加载完成后显示。返回 null 表示代码尚未就绪。
  */
-function useTerminalPanel(active: boolean, lang: Lang): TerminalPanelComponent | null {
+function useTerminalPanel(dockOpen: boolean, active: boolean, lang: Lang): TerminalPanelComponent | null {
   const [loaded, setLoaded] = useState(() => terminalPanel)
   // 预取只会把模块缓存从空变为已加载；渲染时直接读取，点开终端的那次渲染就能用上。
   const component = loaded ?? terminalPanel
   useEffect(() => {
-    if (terminalPanel) return
+    if (terminalPanel || !dockOpen) return
     return scheduleIdleTask(() => { loadTerminalPanel().catch(() => {}) })
-  }, [])
+  }, [dockOpen])
   useEffect(() => {
     if (component || !active) return
     let current = true
@@ -125,6 +148,17 @@ function useTerminalPanel(active: boolean, lang: Lang): TerminalPanelComponent |
   return component
 }
 
+function BotNeedsYouBadge({ botId }: { botId: string }) {
+  const { bots } = useBotsSnapshot()
+  const count = findBotById(bots, botId)?.needsYouCount ?? 0
+  if (count <= 0) return null
+  return (
+    <span className="rounded-full bg-amber-500/15 px-1.5 py-0.2 text-[10.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
+      {count}
+    </span>
+  )
+}
+
 export const RightDock = memo(function RightDock({
   open,
   toolbarInTitlebar = false,
@@ -134,6 +168,8 @@ export const RightDock = memo(function RightDock({
   openTabRequest,
   workdir,
   lang,
+  botId,
+  onBotDeleted,
   conversationId,
   conversationMessages,
   externalAgentId,
@@ -213,11 +249,45 @@ export const RightDock = memo(function RightDock({
     [width, onWidthChange, toolbarHost],
   )
 
+  const dockEntries = useMemo(
+    () => (botId ? [...BOT_DOCK_ENTRIES, ...BASE_DOCK_ENTRIES] : BASE_DOCK_ENTRIES),
+    [botId],
+  )
+
   // 启动页：没有已打开面板，或点了 + 时显示；此时所有面板都不算活动。
   const [openTabs, setOpenTabs] = useState<DockTab[]>([])
   const [launcher, setLauncher] = useState(false)
-  const showLauncher = launcher || openTabs.length === 0
-  const shown = showLauncher ? null : activeTab
+  const lastSeededBotIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!botId) {
+      lastSeededBotIdRef.current = null
+      return
+    }
+    if (lastSeededBotIdRef.current === botId) return
+    lastSeededBotIdRef.current = botId
+    setOpenTabs((prev) => {
+      const next = [...prev]
+      for (const tab of ['bot_items', 'bot_memory', 'bot_settings'] as const) {
+        if (!next.includes(tab)) next.unshift(tab)
+      }
+      // 保持顺序：事项 -> 记忆 -> 设置 在最前
+      const botOrder: DockTab[] = ['bot_items', 'bot_memory', 'bot_settings']
+      const rest = next.filter((t) => !botOrder.includes(t))
+      return [...botOrder, ...rest]
+    })
+    setLauncher(false)
+    if (!activeTab.startsWith('bot_')) {
+      onToggleTab('bot_items')
+    }
+  }, [activeTab, botId, onToggleTab])
+
+  const visibleOpenTabs = openTabs.filter((tab) => Boolean(botId) || !tab.startsWith('bot_'))
+  const effectiveActiveTab: DockTab =
+    !botId && activeTab.startsWith('bot_')
+      ? (visibleOpenTabs[visibleOpenTabs.length - 1] ?? 'files')
+      : activeTab
+  const showLauncher = launcher || visibleOpenTabs.length === 0
+  const shown = showLauncher ? null : effectiveActiveTab
   const filesActive = open && shown === 'files'
   const gitActive = open && shown === 'git'
   const pullsActive = open && shown === 'pulls'
@@ -229,7 +299,7 @@ export const RightDock = memo(function RightDock({
   useEffect(() => {
     if (terminalActive) setTerminalMounted(true)
   }, [terminalActive])
-  const TerminalPanel = useTerminalPanel(terminalActive, lang)
+  const TerminalPanel = useTerminalPanel(open, terminalActive, lang)
   // 折叠后仍挂载（用于滑出动画），卡片被负 margin 推到窗口外；不设 inert 的话 Tab 会聚焦到
   // 屏外按钮，浏览器为了露出焦点把 .chat-window-shell 横向滚走一个面板宽度。同 Sidebar 的做法。
   useLayoutEffect(() => {
@@ -247,7 +317,8 @@ export const RightDock = memo(function RightDock({
   const closeTab = (tab: DockTab) => {
     const next = openTabs.filter((x) => x !== tab)
     setOpenTabs(next)
-    if (activeTab === tab && next.length) onToggleTab(next[next.length - 1])
+    const nextVisible = next.filter((x) => Boolean(botId) || !x.startsWith('bot_'))
+    if (effectiveActiveTab === tab && nextVisible.length) onToggleTab(nextVisible[nextVisible.length - 1])
   }
   useEffect(() => {
     if (!openTabRequest) return
@@ -262,14 +333,14 @@ export const RightDock = memo(function RightDock({
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return
       if ((e.target as HTMLElement | null)?.closest('input,textarea,[contenteditable]')) return
-      const hit = DOCK_ENTRIES.find((entry) => entry.key === e.key.toLowerCase())
+      const hit = dockEntries.find((entry) => entry.key === e.key.toLowerCase())
       if (!hit) return
       e.preventDefault()
       chooseEntry(hit.tab)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, showLauncher, chooseEntry])
+  }, [open, showLauncher, chooseEntry, dockEntries])
   const toolbar = (
       /* 原生标题栏（macOS）下工具栏留在 Dock 内，与主区 52px 顶栏同高、同右缩进，
          开合按钮从主区顶栏移到这里时位置不变。并入标题栏带时沿用带的高度。 */
@@ -281,8 +352,9 @@ export const RightDock = memo(function RightDock({
           <Plus size={14} />
         </IconButton>
         <div className="custom-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-        {openTabs.map((tab) => {
-          const entry = DOCK_ENTRIES.find((x) => x.tab === tab)!
+        {visibleOpenTabs.map((tab) => {
+          const entry = dockEntries.find((x) => x.tab === tab)
+          if (!entry) return null
           const Icon = entry.icon
           return (
             <div
@@ -296,6 +368,7 @@ export const RightDock = memo(function RightDock({
               <button type="button" className="flex items-center gap-1.5 py-1.5" onClick={() => chooseEntry(tab)}>
                 <Icon size={13} strokeWidth={1.75} />
                 {t[entry.label]}
+                {tab === 'bot_items' && botId && <BotNeedsYouBadge botId={botId} />}
               </button>
               <button
                 type="button"
@@ -333,7 +406,7 @@ export const RightDock = memo(function RightDock({
         <div className="chat-dock-launcher custom-scrollbar">
           <div className="chat-dock-launcher-content">
             <h2 className="chat-dock-launcher-title">{t.dockLauncherTitle}</h2>
-            {DOCK_ENTRIES.map(({ tab, key, icon: Icon, label }) => (
+            {dockEntries.map(({ tab, key, icon: Icon, label }) => (
               <button
                 key={tab}
                 type="button"
@@ -350,12 +423,42 @@ export const RightDock = memo(function RightDock({
         </div>
       )}
 
+      {botId && (
+        <>
+          <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_items'}>
+            <BotItemsPanel
+              botId={botId}
+              active={open && shown === 'bot_items'}
+              lang={lang}
+              onOpenConversation={onOpenConversation}
+            />
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_memory'}>
+            <BotSoulMemoryPanel
+              botId={botId}
+              active={open && shown === 'bot_memory'}
+              lang={lang}
+            />
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_settings'}>
+            <BotSettingsPanel
+              botId={botId}
+              active={open && shown === 'bot_settings'}
+              lang={lang}
+              onBotDeleted={onBotDeleted}
+            />
+          </div>
+        </>
+      )}
+
       {/* 文件 / Git / PR / 终端保留面板；后台任务仅在任务页可见时读取。 */}
       <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'files'}>
         <FileTreePanel
           workdir={workdir}
           active={filesActive}
           lang={lang}
+          conversationId={conversationId}
+          conversationMessages={conversationMessages}
           expandedPaths={treeExpanded}
           onExpandedChange={onTreeExpandedChange}
           revealPath={revealRequest?.path ?? null}

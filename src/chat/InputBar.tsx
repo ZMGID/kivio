@@ -288,7 +288,6 @@ export interface InputBarProps {
   agentPlanState?: AgentPlanState | null
   agentTodoState?: AgentTodoState | null
   goalSlot?: ReactNode
-  backgroundTaskSlot?: ReactNode
   onAgentPlanModeChange?: (mode: AgentPlanMode) => void | Promise<void>
   enabledSkills?: SlashSkill[]
   onOpenSkillSettings?: () => void
@@ -374,7 +373,6 @@ export const InputBar = memo(function InputBar({
   agentPlanState = null,
   agentTodoState = null,
   goalSlot,
-  backgroundTaskSlot,
   onAgentPlanModeChange,
   enabledSkills = [],
   onOpenSkillSettings,
@@ -1710,7 +1708,7 @@ export const InputBar = memo(function InputBar({
             data-chat-slash-panel="true"
             data-tauri-drag-region="false"
           >
-            <div role="listbox" className="chat-popover-scroll max-h-[min(184px,34vh)] overflow-y-auto">
+            <div role="listbox" className="chat-popover-scroll max-h-[min(184px,34vh)] overflow-x-hidden overflow-y-auto">
               {suggestions.length > 0 ? (
                 suggestions.map((item, index) => {
                   const selected = index === suggestionIndex
@@ -1744,7 +1742,7 @@ export const InputBar = memo(function InputBar({
                   )
                 })
               ) : (
-                <div className="flex h-[26px] items-center px-2 text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
+                <div className="flex min-h-[26px] items-center px-2 py-1 text-[11px] font-medium text-neutral-400 [overflow-wrap:anywhere] dark:text-neutral-500">
                   {trigger === '@' ? (fileResult ? fileResult.error || t.dockSearchEmpty : t.dockLoading)
                     : trigger === '$' && !externalCliSlashLoading ? t.chatNoMatchingSkill
                     : usesExternalRuntime
@@ -1758,7 +1756,7 @@ export const InputBar = memo(function InputBar({
           </div>
         )}
         {/* 状态条：集、目标及任务。 */}
-        {(statusBarVisible || todoBarVisible || goalSlot || backgroundTaskSlot) && (
+        {(statusBarVisible || todoBarVisible || goalSlot) && (
           <div className="chat-composer-status" data-tauri-drag-region="false">
             {statusBarVisible && (
               <div className="chat-composer-environment">
@@ -1783,7 +1781,6 @@ export const InputBar = memo(function InputBar({
             {!goalSlot && todoBarVisible && (
               <AgentTodoIndicator todoState={agentTodoState} placement="status" />
             )}
-            {backgroundTaskSlot}
           </div>
         )}
 

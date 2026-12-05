@@ -87,6 +87,45 @@ pub enum TaskSource {
     Chat,
 }
 
+pub const DEFAULT_NEW_GRACE_MINUTES: u32 = 30;
+pub const LEGACY_GRACE_MINUTES: u32 = 5;
+pub const MAX_GRACE_MINUTES: u32 = 48 * 60;
+pub const DEFAULT_PRECHECK_TIMEOUT_SECS: u32 = 60;
+pub const MAX_PRECHECK_TIMEOUT_SECS: u32 = 600;
+
+fn default_legacy_grace_minutes() -> u32 {
+    LEGACY_GRACE_MINUTES
+}
+
+fn default_precheck_timeout_secs() -> u32 {
+    DEFAULT_PRECHECK_TIMEOUT_SECS
+}
+
+fn default_occurrence_count() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPrecheck {
+    pub command: String,
+    #[serde(default = "default_precheck_timeout_secs")]
+    pub timeout_seconds: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskUsageSummary {
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub known_runs: u32,
+    #[serde(default)]
+    pub priced_runs: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduledTask {
@@ -100,8 +139,16 @@ pub struct ScheduledTask {
     pub status: TaskStatus,
     pub next_run_at: Option<i64>,
     pub last_run_at: Option<i64>,
+    #[serde(default)]
+    pub last_run_status: Option<RunStatus>,
     pub run_count: u32,
     pub last_error: Option<String>,
+    #[serde(default = "default_legacy_grace_minutes")]
+    pub missed_run_grace_minutes: u32,
+    #[serde(default)]
+    pub precheck: Option<TaskPrecheck>,
+    #[serde(default)]
+    pub usage_summary: TaskUsageSummary,
     pub source: TaskSource,
     pub created_at: i64,
     pub updated_at: i64,
@@ -129,6 +176,10 @@ pub struct ScheduledTaskInput {
     pub target: TaskTarget,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub missed_run_grace_minutes: Option<u32>,
+    #[serde(default)]
+    pub precheck: Option<TaskPrecheck>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,7 +198,7 @@ pub enum RunStatus {
     Running,
     Succeeded,
     Failed,
-    /// Not sent (missed, duplicate queue, or cancelled before sending).
+    /// Not sent (missed, precheck failed, duplicate queue, or cancelled before sending).
     Skipped,
     /// The app exited or the reply was interrupted after delivery.
     Interrupted,
@@ -159,6 +210,50 @@ impl RunStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskSkipKind {
+    Missed,
+    Precheck,
+    DuplicateQueued,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrecheckResult {
+    pub command: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
+    #[serde(default)]
+    pub stdout_truncated: bool,
+    #[serde(default)]
+    pub stderr_truncated: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRunUsage {
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub total_tokens: Option<u64>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRun {
@@ -167,9 +262,78 @@ pub struct TaskRun {
     pub trigger: RunTrigger,
     pub scheduled_at: Option<i64>,
     pub status: RunStatus,
+    #[serde(default)]
+    pub skip_kind: Option<TaskSkipKind>,
     pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub user_message_id: Option<String>,
+    #[serde(default)]
+    pub assistant_message_id: Option<String>,
+    #[serde(default)]
+    pub output_snapshot: Option<String>,
+    #[serde(default)]
+    pub output_truncated: bool,
+    #[serde(default)]
+    pub precheck_result: Option<PrecheckResult>,
+    #[serde(default)]
+    pub usage: Option<TaskRunUsage>,
+    #[serde(default = "default_occurrence_count")]
+    pub occurrence_count: u32,
+    #[serde(default)]
+    pub last_occurrence_at: Option<i64>,
     pub error: Option<String>,
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+}
+
+impl TaskRun {
+    pub fn listed_at(&self) -> i64 {
+        let base = self
+            .started_at
+            .or(self.scheduled_at)
+            .unwrap_or(self.created_at);
+        if self.occurrence_count > 1 {
+            self.last_occurrence_at
+                .filter(|ts| *ts > base)
+                .unwrap_or(base)
+        } else {
+            base
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardRunEntry {
+    #[serde(flatten)]
+    pub run: TaskRun,
+    pub task_name: String,
+    pub task_enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunsDashboardCounts {
+    pub successful_24h: u32,
+    pub failed_24h: u32,
+    pub skipped_24h: u32,
+    pub successful_7d: u32,
+    pub failed_7d: u32,
+    pub skipped_7d: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledTasksRunsDashboard {
+    pub counts: RunsDashboardCounts,
+    pub runs: Vec<DashboardRunEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookStatusInfo {
+    pub active: bool,
+    pub url: Option<String>,
+    pub method: &'static str,
 }

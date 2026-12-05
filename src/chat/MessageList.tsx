@@ -21,7 +21,8 @@ import type { QueuedMessage } from './hooks/useMessageQueue'
 import { QueuedMessages } from './QueuedMessages'
 import { isNativeTaskToolCall, isSubagentTimelineSegment, userSteerId, userFollowUpId } from './segments'
 import { MessageBubble, type TurnWorkDisclosure } from './MessageBubble'
-import { DelegationProjectionContext, OpenDelegatedConversation, useDelegationProjection } from './delegation'
+import { MessagePromptSenderContext } from './messagePromptSender'
+import { DelegationProjectionContext, isDelegationPending, OpenDelegatedConversation, useDelegationProjection } from './delegation'
 import { DegradedAnswerCard } from './DegradedAnswerCard'
 import { MessageGroup } from './MessageGroup'
 import { useMultiAnswerViewMode } from './multiAnswerViewMode'
@@ -51,7 +52,7 @@ import {
 import { getSnapshot, useLiveStreamSnapshot, useStreamCoarse, useStreamSelector } from './streamingStore'
 import type { ConversationStreamSnapshot } from './conversationRuns'
 import { StreamStatusLine } from './StreamStatusLine'
-import { getActiveGroup, useGroupVersion } from './groupStreamingStore'
+import { getActiveGroup, useLiveGroupStructureKey } from './groupStreamingStore'
 import { isNestedColumnInput, ScrollFollowingContext, useScrollFollow } from './scroll/useScrollFollow'
 import { usePresence } from './dock/workspacePanelMotion'
 import {
@@ -148,6 +149,7 @@ export interface MessageListProps {
   messageDeleteLabel?: string
   onSaveMessageToNote?: (messageId: string) => Promise<boolean>
   onExecuteAgentPlan?: (messageId: string) => Promise<void> | void
+  onSendPrompt?: (prompt: string) => void
   // 多模型一问多答（任务 06-30）：多答组「选中条」映射 + 点选回调。
   groupSelections?: Record<string, string>
   onSetGroupSelection?: (groupId: string, messageId: string) => void
@@ -467,9 +469,9 @@ function MessageListBase({
   const coarse = useStreamCoarse()
   const liveEdges = useStreamSelector(selectLiveStreamEdges, sameLiveStreamEdges)
   const liveMessageId = liveEdges.messageId
-  // 多答组实时流：订阅 group store 版本号，活跃组列内容更新时驱动重渲（仅需订阅，值本身不用）。
-  useGroupVersion(conversationId)
-  const liveGroup = conversationId ? getActiveGroup(conversationId) : undefined
+  // 多答组实时流：列表本体仅订阅结构边界（组 ID 与列身份变化），逐帧正文 delta 留在活跃 MessageGroup 内。
+  const liveGroupStructureKey = useLiveGroupStructureKey(conversationId)
+  const liveGroup = conversationId && liveGroupStructureKey ? getActiveGroup(conversationId) : undefined
   // Group column objects are mutated in place for every stream delta. Only model
   // identity changes should rebuild historical rows; content deltas stay in the
   // dedicated live-group row.
@@ -495,6 +497,9 @@ function MessageListBase({
   const streaming = coarse.streaming
   const streamFrozen = coarse.streamFrozen
   const liveRowActive = streaming || streamFrozen
+  const backgroundWait = liveRowActive ? undefined
+    : waitingForBackgroundTasks ? 'subagent'
+      : delegationProjection.children.some(child => isDelegationPending(child.status)) ? 'delegation' : undefined
 
   const error = coarse.streamError
 
@@ -1155,7 +1160,7 @@ function MessageListBase({
         map.set(item.key, cached)
         continue
       }
-      let messages = item.kind === 'message'
+      let messages = item.kind === 'message' && !item.message.delegation_task_id
         ? [item.message]
         : item.kind === 'group' ? item.messages : []
       if (item.kind === 'group' && multiAnswerViewMode === 'tabs') {
@@ -2380,6 +2385,7 @@ function MessageListBase({
     contentEl,
     endNavigatorSession,
     followHandle,
+    historySize,
     rowHasPendingMedia,
     setNavigationLock,
     virtualItems,
@@ -2520,6 +2526,17 @@ function MessageListBase({
     })
   }, [syncNavigatorFromDom])
 
+  useEffect(() => () => {
+    if (navigatorSyncRafRef.current !== null) {
+      cancelAnimationFrame(navigatorSyncRafRef.current)
+      navigatorSyncRafRef.current = null
+    }
+    if (navigatorSyncTrailingRef.current !== null) {
+      clearTimeout(navigatorSyncTrailingRef.current)
+      navigatorSyncTrailingRef.current = null
+    }
+  }, [conversationId])
+
   useEffect(() => {
     if (outlineSources.size === 0) return
     const frame = requestAnimationFrame(syncNavigatorFromDom)
@@ -2639,7 +2656,8 @@ function MessageListBase({
       // 事件发生时再读：列表不订阅逐帧正文。
       messageText = getSnapshot().content.trim() || null
     } else if (id) {
-      messageText = messages.find((m) => m.id === id)?.content?.trim() || null
+      const message = messages.find((m) => m.id === id)
+      if (message && !message.delegation_task_id) messageText = message.content.trim() || null
     }
     if (!selectionText && !messageText) return
     e.preventDefault()
@@ -2652,6 +2670,7 @@ function MessageListBase({
 
   // 尾部：virtualizer 下方的文档流块。
   // 流式气泡 / 错误 / 状态线 / 发送预留都在这里，历史行不因 token 重测。
+  const historySizerRef = useRef<HTMLDivElement | null>(null)
   const tailWrapRef = useRef<HTMLDivElement | null>(null)
   const tailSpacerRef = useRef<HTMLDivElement | null>(null)
 
@@ -2824,16 +2843,28 @@ function MessageListBase({
       // window. DOM presence must not change the document's total height.
       const index = historyItems.findIndex((item) => item.kind === 'message' && item.message.id === lastUser?.id)
       const totalSize = virtualizer.getTotalSize()
+      // Settling ref callbacks update virtualizer before React re-renders historySize.
+      // Sync the history sizer box now so scrollHeight matches totalSize in this layout pass.
+      if (historySizerRef.current) {
+        historySizerRef.current.style.height = `${totalSize}px`
+      }
       const anchor = index >= 0 ? virtualizer.measurementsCache[index] : undefined
       const reserve = sendReserveHeight(viewportEl.clientHeight, anchor?.size ?? 0, LIST_EDGE_PADDING_PX)
       // Clear minHeight in the handoff commit; retaining it would count the reserve twice.
       if (streaming || streamFrozen) {
-        wrap.style.minHeight = `${Math.round(reserve)}px`
+        const previousMinHeight = wrap.style.minHeight
+        const nextMinHeight = `${Math.round(reserve)}px`
+        wrap.style.minHeight = nextMinHeight
         // 留白交还给 minHeight：不还的话上一轮量出来的高度会和 minHeight 叠成两段预留。
         spacer.style.height = `${LIST_EDGE_PADDING_PX}px`
+        if (!previousMinHeight && nextMinHeight !== previousMinHeight && followHandle.isFollowing()) {
+          followHandle.markLayoutCompensation()
+          followHandle.pinIfFollowing()
+        }
         return
       }
       const hadStreamingMinHeight = Boolean(wrap.style.minHeight)
+      const previousSpacerHeight = spacer.style.height
       wrap.style.minHeight = ''
       if (!reserveTurnRef.current || !anchor) {
         spacer.style.height = `${LIST_EDGE_PADDING_PX}px`
@@ -2845,9 +2876,11 @@ function MessageListBase({
       }
       // minHeight → spacer transfer changes scrollHeight. Re-pin so we don't
       // freeze on the old (too large) bottom and leave a blank band under the answer.
-      if (hadStreamingMinHeight && (streamFollowIntentRef.current || followHandle.isFollowing())) {
+      const settlingBottom = bottomHoldRef.current !== null && spacer.style.height !== previousSpacerHeight
+      if ((hadStreamingMinHeight || settlingBottom) && (streamFollowIntentRef.current || followHandle.isFollowing())) {
         followHandle.markLayoutCompensation()
-        followHandle.stickToBottom()
+        if (hadStreamingMinHeight) followHandle.stickToBottom()
+        else followHandle.pinIfFollowing()
       }
     }
 
@@ -3130,7 +3163,7 @@ function MessageListBase({
         {(messages.length > 0 || streaming) && (
           <div className="chat-reading-content">
             <StreamStatusLine conversationId={conversationId} active={streaming && !streamFrozen && !liveGroup}
-              waitingInBackground={!streaming && !streamFrozen && waitingForBackgroundTasks} lang={lang} />
+              backgroundWait={backgroundWait} lang={lang} />
           </div>
         )}
         <div className="chat-reading-content">
@@ -3191,7 +3224,7 @@ function MessageListBase({
         <DelegationProjectionContext.Provider value={delegationProjection}>
         <div ref={setContentEl} className={`chat-message-list-inner mx-auto w-full px-6 ${hasWideGroups ? 'chat-message-list-inner--wide' : 'max-w-4xl'}`}>
           <div data-chat-rows-root className="relative w-full">
-            <div aria-hidden="true" style={{ height: historySize }} />
+            <div ref={historySizerRef} aria-hidden="true" style={{ height: historySize }} />
             <div data-chat-message-list-item="tail" className="w-full" style={{ paddingBottom: TAIL_BOTTOM_PADDING_PX }}>
               {renderTail()}
             </div>
@@ -3235,7 +3268,11 @@ function MessageListBase({
 
 // memo：列表本身订阅 streamingStore，父级 Chat 重渲（非流式 state 变化）时不跟着白渲。
 export const MessageList = memo(function MessageList(props: MessageListProps) {
-  return <ExternalSubagentRuntimeContext.Provider value={props.externalAgentId}>
-    <MessageListBase {...props} />
-  </ExternalSubagentRuntimeContext.Provider>
+  return (
+    <ExternalSubagentRuntimeContext.Provider value={props.externalAgentId}>
+      <MessagePromptSenderContext.Provider value={props.onSendPrompt}>
+        <MessageListBase {...props} />
+      </MessagePromptSenderContext.Provider>
+    </ExternalSubagentRuntimeContext.Provider>
+  )
 })

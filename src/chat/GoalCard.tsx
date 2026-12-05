@@ -88,8 +88,8 @@ export function GoalCard({ goal, onEdit, onPause, onResume, onCancel }: {
             </div>
           </div>}
           {error && <div role="alert" className="mt-2 text-xs text-danger">{error}</div>}
-          {expanded && !isEditing && <div id={detailsId} className="mt-2 max-h-48 overflow-y-auto">
-          <div className="whitespace-pre-wrap break-words font-medium">{goal.objective}</div>
+          {expanded && !isEditing && <div id={detailsId} className="custom-scrollbar mt-2 max-h-48 overflow-x-hidden overflow-y-auto [overflow-wrap:anywhere]">
+          <div className="whitespace-pre-wrap font-medium">{goal.objective}</div>
           {goal.criteria.length > 0 && (
             <ul className="mt-1.5 space-y-1" aria-label={t.chatGoalChecklist}>
               {goal.criteria.map((criterion) => (

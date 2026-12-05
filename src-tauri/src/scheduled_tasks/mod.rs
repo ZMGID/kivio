@@ -26,18 +26,24 @@ use uuid::Uuid;
 
 use store::Store;
 use types::{
-    RunStatus, RunTrigger, ScheduleRule, ScheduledTask, ScheduledTaskInput, ScheduledTasksSnapshot,
-    TaskRun, TaskSource, TaskStatus, TaskTarget,
+    DashboardRunEntry, PrecheckResult, RunStatus, RunTrigger, RunsDashboardCounts, ScheduleRule,
+    ScheduledTask, ScheduledTaskInput, ScheduledTasksRunsDashboard, ScheduledTasksSnapshot,
+    TaskPrecheck, TaskRun, TaskRunUsage, TaskSkipKind, TaskSource, TaskStatus, TaskTarget,
+    TaskUsageSummary, DEFAULT_NEW_GRACE_MINUTES, DEFAULT_PRECHECK_TIMEOUT_SECS, MAX_GRACE_MINUTES,
+    MAX_PRECHECK_TIMEOUT_SECS,
 };
 
 pub const CHANGED_EVENT: &str = "scheduled-tasks-changed";
-/// A fire more than this late (sleep / app closed) is recorded as skipped
-/// instead of sending a stale prompt.
-const MISFIRE_GRACE_SECS: i64 = 5 * 60;
 const MAX_SLEEP_SECS: i64 = 60;
+/// Small jitter allowance when a task opts into "No grace" (0 min), so normal scheduler
+/// wake latency never falsely skips an on-time slot.
+const ZERO_GRACE_JITTER_SECS: i64 = 59;
+const MAX_PRECHECK_OUTPUT_CHARS: usize = 4_000;
+const MAX_OUTPUT_SNAPSHOT_BYTES: usize = 8 * 1024;
 const MISSED_REASON: &str = "错过了计划时间（电脑休眠或应用未运行），本次未发送";
 const STILL_QUEUED_REASON: &str = "上一次运行仍在等待对话空闲，本次未重复排队";
 const CANCELLED_REASON: &str = "任务已暂停、删除或修改，本次未发送";
+const MANUAL_CANCELLED_REASON: &str = "已手动取消本次运行";
 const TASK_NOT_BOUND: &str = "这个对话下没有该定时任务";
 
 pub struct ScheduledTasks {
@@ -164,6 +170,8 @@ impl ScheduledTasks {
             schedule,
             enabled,
             next_run_at,
+            missed_run_grace_minutes,
+            precheck,
         } = validate_input(&input, now)?;
 
         let task = self.mutate_tasks(input.id.as_deref().map(str::trim), |tasks| {
@@ -194,6 +202,10 @@ impl ScheduledTasks {
                     existing.status = TaskStatus::Active;
                     existing.next_run_at = next_run_at;
                     existing.last_error = None;
+                    if let Some(grace) = missed_run_grace_minutes {
+                        existing.missed_run_grace_minutes = grace;
+                    }
+                    existing.precheck = precheck;
                     existing.updated_at = now;
                     existing.revision = existing.revision.wrapping_add(1);
                     existing.clone()
@@ -209,8 +221,13 @@ impl ScheduledTasks {
                         status: TaskStatus::Active,
                         next_run_at,
                         last_run_at: None,
+                        last_run_status: None,
                         run_count: 0,
                         last_error: None,
+                        missed_run_grace_minutes: missed_run_grace_minutes
+                            .unwrap_or(DEFAULT_NEW_GRACE_MINUTES),
+                        precheck,
+                        usage_summary: TaskUsageSummary::default(),
                         source,
                         created_at: now,
                         updated_at: now,
@@ -281,6 +298,7 @@ impl ScheduledTasks {
     }
 
     pub fn delete_run(&self, task_id: &str, run_id: &str) -> Result<(), String> {
+        let mut tasks = self.lock_tasks();
         let _runs = self.lock_runs();
         let mut runs = self.store.load_runs(task_id)?;
         let index = runs
@@ -291,11 +309,86 @@ impl ScheduledTasks {
             return Err("排队或运行中的记录不能删除".into());
         }
         runs.remove(index);
-        self.store.save_runs(task_id, &runs)
+        self.store.save_runs(task_id, &runs)?;
+        if let Some(task) = tasks.iter_mut().find(|task| task.id == task_id) {
+            task.usage_summary = summarize_runs_usage(&runs);
+            if let Err(err) = self.store.save_tasks(&tasks) {
+                eprintln!("[scheduled-tasks] save usage summary after delete_run failed: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn runs_dashboard(
+        &self,
+        limit: usize,
+        now: i64,
+    ) -> Result<ScheduledTasksRunsDashboard, String> {
+        let tasks = self.lock_tasks().clone();
+        let active: Vec<TaskRun> = self
+            .lock_active()
+            .values()
+            .map(|entry| entry.run.clone())
+            .collect();
+        let _runs = self.lock_runs();
+        let since_24h = now - 24 * 3600;
+        let since_7d = now - 7 * 24 * 3600;
+        let mut counts = RunsDashboardCounts::default();
+        let mut entries = Vec::new();
+        for task in &tasks {
+            let mut task_runs = self.store.load_runs(&task.id)?;
+            for live in active.iter().filter(|run| run.task_id == task.id) {
+                if !task_runs.iter().any(|existing| existing.id == live.id) {
+                    task_runs.push(live.clone());
+                }
+            }
+            for run in task_runs {
+                let ts = run.listed_at();
+                if ts >= since_7d {
+                    match run.status {
+                        RunStatus::Succeeded => {
+                            counts.successful_7d += 1;
+                            if ts >= since_24h {
+                                counts.successful_24h += 1;
+                            }
+                        }
+                        RunStatus::Failed => {
+                            counts.failed_7d += 1;
+                            if ts >= since_24h {
+                                counts.failed_24h += 1;
+                            }
+                        }
+                        RunStatus::Skipped => {
+                            counts.skipped_7d += 1;
+                            if ts >= since_24h {
+                                counts.skipped_24h += 1;
+                            }
+                        }
+                        RunStatus::Queued | RunStatus::Running | RunStatus::Interrupted => {}
+                    }
+                }
+                entries.push(DashboardRunEntry {
+                    run,
+                    task_name: task.name.clone(),
+                    task_enabled: task.enabled,
+                });
+            }
+        }
+        entries.sort_by(|a, b| {
+            b.run
+                .listed_at()
+                .cmp(&a.run.listed_at())
+                .then_with(|| b.run.created_at.cmp(&a.run.created_at))
+        });
+        entries.truncate(limit.clamp(1, 500));
+        Ok(ScheduledTasksRunsDashboard {
+            counts,
+            runs: entries,
+        })
     }
 
     /// Takes every due task, advances its schedule and returns what to send.
-    /// Fires later than the grace window are recorded as skipped instead.
+    /// Fires later than the task's grace window are recorded as skipped instead.
     pub(crate) fn claim_due(&self, now: i64) -> (Vec<Fire>, Vec<TaskRun>) {
         let mut fires = Vec::new();
         let mut missed = Vec::new();
@@ -324,14 +417,29 @@ impl ScheduledTasks {
                 }
             }
             task.updated_at = now;
-            if now - due > MISFIRE_GRACE_SECS {
+            let grace_secs = if task.missed_run_grace_minutes == 0 {
+                ZERO_GRACE_JITTER_SECS
+            } else {
+                i64::from(task.missed_run_grace_minutes) * 60
+            };
+            if now - due > grace_secs {
+                task.last_run_status = Some(RunStatus::Skipped);
                 missed.push(TaskRun {
                     id: new_run_id(),
                     task_id: task.id.clone(),
                     trigger: RunTrigger::Schedule,
                     scheduled_at: Some(due),
                     status: RunStatus::Skipped,
-                    conversation_id: None,
+                    skip_kind: Some(TaskSkipKind::Missed),
+                    conversation_id: Some(task.conversation_id.clone()),
+                    user_message_id: None,
+                    assistant_message_id: None,
+                    output_snapshot: None,
+                    output_truncated: false,
+                    precheck_result: None,
+                    usage: None,
+                    occurrence_count: 1,
+                    last_occurrence_at: None,
                     error: Some(MISSED_REASON.into()),
                     created_at: now,
                     started_at: None,
@@ -352,10 +460,13 @@ impl ScheduledTasks {
         }
         *current = tasks;
         drop(current);
-        for run in &missed {
-            self.record_run(run);
+        let mut recorded_missed = Vec::with_capacity(missed.len());
+        for run in missed {
+            if let Some(saved) = self.record_run(&run) {
+                recorded_missed.push(saved);
+            }
         }
-        (fires, missed)
+        (fires, recorded_missed)
     }
 
     fn next_wake(&self) -> Option<i64> {
@@ -380,18 +491,22 @@ impl ScheduledTasks {
         ScheduledTasksSnapshot { tasks, live_runs }
     }
 
-    fn persist_run(&self, run: &TaskRun) -> Result<(), String> {
+    fn persist_run(&self, run: &TaskRun) -> Result<TaskRun, String> {
         let _runs = self.lock_runs();
         self.store.upsert_run(run)
     }
 
-    fn record_run(&self, run: &TaskRun) {
+    fn record_run(&self, run: &TaskRun) -> Option<TaskRun> {
         let tasks = self.lock_tasks();
         if !tasks.iter().any(|task| task.id == run.task_id) {
-            return;
+            return None;
         }
-        if let Err(err) = self.persist_run(run) {
-            eprintln!("[scheduled-tasks] save run failed: {err}");
+        match self.persist_run(run) {
+            Ok(saved) => Some(saved),
+            Err(err) => {
+                eprintln!("[scheduled-tasks] save run failed: {err}");
+                None
+            }
         }
     }
 
@@ -424,15 +539,24 @@ impl ScheduledTasks {
             } else {
                 RunStatus::Queued
             },
+            skip_kind: duplicate.then_some(TaskSkipKind::DuplicateQueued),
             conversation_id: Some(task.conversation_id.clone()),
+            user_message_id: None,
+            assistant_message_id: None,
+            output_snapshot: None,
+            output_truncated: false,
+            precheck_result: None,
+            usage: None,
+            occurrence_count: 1,
+            last_occurrence_at: None,
             error: duplicate.then(|| STILL_QUEUED_REASON.into()),
             created_at: now,
             started_at: None,
             finished_at: duplicate.then_some(now),
         };
-        self.persist_run(&run)?;
+        let persisted = self.persist_run(&run)?;
         if duplicate {
-            return Ok((run, None));
+            return Ok((persisted, None));
         }
         latest.run_count += 1;
         latest.last_run_at = Some(now);
@@ -441,15 +565,15 @@ impl ScheduledTasks {
         }
         let (cancel, receiver) = tokio::sync::watch::channel(false);
         active.insert(
-            run.id.clone(),
+            persisted.id.clone(),
             ActiveRun {
-                run: run.clone(),
+                run: persisted.clone(),
                 cancel,
                 sending: false,
                 reply_active: false,
             },
         );
-        Ok((run, Some(receiver)))
+        Ok((persisted, Some(receiver)))
     }
 
     /// Called only after Chat has atomically reserved the idle conversation.
@@ -499,33 +623,105 @@ impl ScheduledTasks {
         error: Option<String>,
         disable: bool,
         now: i64,
+        details: RunFinishDetails,
     ) -> Option<TaskRun> {
         let mut tasks = self.lock_tasks();
         let mut active = self.lock_active();
         let mut run = active.remove(run_id)?.run;
         drop(active);
         run.status = status;
+        run.skip_kind = details.skip_kind;
+        run.precheck_result = details.precheck_result;
+        run.user_message_id = details.user_message_id;
+        run.assistant_message_id = details.assistant_message_id;
+        run.output_snapshot = details.output_snapshot;
+        run.output_truncated = details.output_truncated;
+        run.usage = details.usage;
         run.error = error.clone();
         run.finished_at = Some(now);
         let latest = tasks.iter_mut().find(|latest| latest.id == task.id)?;
-        if let Err(err) = self.persist_run(&run) {
-            eprintln!("[scheduled-tasks] save outcome failed: {err}");
-        }
-        // A reply from an old definition must not clear errors or disable its replacement.
-        if same_execution(latest, task) && status != RunStatus::Skipped {
-            latest.last_error = error;
-            if disable {
-                latest.enabled = false;
-                latest.revision = latest.revision.wrapping_add(1);
+        let saved_run = match self.persist_run(&run) {
+            Ok(saved) => saved,
+            Err(err) => {
+                eprintln!("[scheduled-tasks] save outcome failed: {err}");
+                run
+            }
+        };
+        if same_execution(latest, task) {
+            latest.last_run_status = Some(status);
+            if let Ok(all_runs) = self.runs_unchecked(&task.id) {
+                latest.usage_summary = summarize_runs_usage(&all_runs);
+            }
+            // A reply from an old definition must not clear errors or disable its replacement.
+            if status != RunStatus::Skipped {
+                latest.last_error = error;
+                if disable {
+                    latest.enabled = false;
+                    latest.revision = latest.revision.wrapping_add(1);
+                }
             }
             if let Err(err) = self.store.save_tasks(&tasks) {
                 eprintln!("[scheduled-tasks] save task outcome failed: {err}");
             }
-            if disable {
+            if status != RunStatus::Skipped && disable {
                 self.cancel_waiters(&task.id);
             }
         }
-        Some(run)
+        Some(saved_run)
+    }
+
+    fn runs_unchecked(&self, task_id: &str) -> Result<Vec<TaskRun>, String> {
+        let _runs = self.lock_runs();
+        self.store.load_runs(task_id)
+    }
+
+    /// Cancels a queued/prechecking run directly, or returns the active conversation id
+    /// so the caller can interrupt the live reply stream.
+    fn prepare_cancel_run(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        now: i64,
+    ) -> Result<CancelRunAction, String> {
+        {
+            let mut active = self.lock_active();
+            if let Some(entry) = active.get(run_id) {
+                if entry.run.task_id != task_id {
+                    return Err("运行记录不属于该任务".into());
+                }
+                if entry.sending {
+                    let conversation_id = entry
+                        .run
+                        .conversation_id
+                        .clone()
+                        .ok_or("运行记录缺少目标对话")?;
+                    return Ok(CancelRunAction::InterruptConversation(conversation_id));
+                }
+                let mut entry = active.remove(run_id).unwrap();
+                entry.cancel.send_replace(true);
+                entry.run.status = RunStatus::Skipped;
+                entry.run.skip_kind = Some(TaskSkipKind::Cancelled);
+                entry.run.error = Some(MANUAL_CANCELLED_REASON.into());
+                entry.run.finished_at = Some(now);
+                let saved = self.persist_run(&entry.run)?;
+                return Ok(CancelRunAction::Cancelled(saved));
+            }
+        }
+        // Fallback for a persisted run stuck in a non-terminal state.
+        let _runs = self.lock_runs();
+        let mut runs = self.store.load_runs(task_id)?;
+        let Some(run) = runs.iter_mut().find(|run| run.id == run_id) else {
+            return Err("运行记录不存在".into());
+        };
+        if run.status.is_terminal() {
+            return Err("该次运行已结束".into());
+        }
+        run.status = RunStatus::Interrupted;
+        run.error = Some(MANUAL_CANCELLED_REASON.into());
+        run.finished_at = Some(now);
+        let updated = run.clone();
+        self.store.save_runs(task_id, &runs)?;
+        Ok(CancelRunAction::Cancelled(updated))
     }
 
     /// Caller holds the task-definition lock after a successful edit commit.
@@ -536,6 +732,7 @@ impl ScheduledTasks {
             }
             entry.cancel.send_replace(true);
             entry.run.status = RunStatus::Skipped;
+            entry.run.skip_kind = Some(TaskSkipKind::Cancelled);
             entry.run.error = Some(CANCELLED_REASON.into());
             entry.run.finished_at = Some(now_secs());
             if let Err(err) = self.persist_run(&entry.run) {
@@ -579,12 +776,59 @@ fn new_run_id() -> String {
     format!("run_{}", Uuid::new_v4())
 }
 
+#[derive(Default)]
+struct RunFinishDetails {
+    skip_kind: Option<TaskSkipKind>,
+    precheck_result: Option<PrecheckResult>,
+    user_message_id: Option<String>,
+    assistant_message_id: Option<String>,
+    output_snapshot: Option<String>,
+    output_truncated: bool,
+    usage: Option<TaskRunUsage>,
+}
+
+enum CancelRunAction {
+    Cancelled(TaskRun),
+    InterruptConversation(String),
+}
+
+fn summarize_runs_usage(runs: &[TaskRun]) -> TaskUsageSummary {
+    let mut summary = TaskUsageSummary::default();
+    for run in runs {
+        let Some(usage) = run.usage.as_ref() else {
+            continue;
+        };
+        let tokens = usage.total_tokens.or_else(|| {
+            usage
+                .input_tokens
+                .zip(usage.output_tokens)
+                .map(|(a, b)| a.saturating_add(b))
+        });
+        if let Some(tokens) = tokens {
+            summary.known_runs += 1;
+            summary.total_tokens = summary.total_tokens.saturating_add(tokens);
+        } else if usage.cost_usd.is_some() {
+            summary.known_runs += 1;
+        }
+        if let Some(cost) = usage
+            .cost_usd
+            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+        {
+            summary.priced_runs += 1;
+            summary.cost_usd += cost;
+        }
+    }
+    summary
+}
+
 struct ValidInput {
     name: String,
     prompt: String,
     schedule: ScheduleRule,
     enabled: bool,
     next_run_at: Option<i64>,
+    missed_run_grace_minutes: Option<u32>,
+    precheck: Option<TaskPrecheck>,
 }
 
 /// Everything about a task except its conversation; checked before a new
@@ -604,12 +848,34 @@ fn validate_input(input: &ScheduledTaskInput, now: i64) -> Result<ValidInput, St
     if next_run_at.is_none() && enabled && schedule != ScheduleRule::Webhook {
         return Err("计划时间已过，请选择将来的时间".into());
     }
+    if let Some(grace) = input.missed_run_grace_minutes {
+        if grace > MAX_GRACE_MINUTES {
+            return Err(format!("漏跑宽限期不能超过 {MAX_GRACE_MINUTES} 分钟"));
+        }
+    }
+    let precheck = input.precheck.as_ref().and_then(|spec| {
+        let command = spec.command.trim().to_string();
+        if command.is_empty() {
+            None
+        } else {
+            Some(TaskPrecheck {
+                command,
+                timeout_seconds: if spec.timeout_seconds == 0 {
+                    DEFAULT_PRECHECK_TIMEOUT_SECS
+                } else {
+                    spec.timeout_seconds.clamp(1, MAX_PRECHECK_TIMEOUT_SECS)
+                },
+            })
+        }
+    });
     Ok(ValidInput {
         name,
         prompt,
         schedule,
         enabled,
         next_run_at,
+        missed_run_grace_minutes: input.missed_run_grace_minutes,
+        precheck,
     })
 }
 
@@ -686,6 +952,7 @@ pub async fn save_task(
                     thinking_level,
                     cwd: None,
                     worktree: None,
+                    bot_id: None,
                 }),
             )
             .await?
@@ -795,6 +1062,18 @@ pub fn start_run(
     trigger: RunTrigger,
     scheduled_at: Option<i64>,
 ) -> Result<TaskRun, String> {
+    start_run_with_prompt(app, task, trigger, scheduled_at, None)
+}
+
+/// Like [`start_run`], allowing a webhook trigger to supply a framed per-delivery prompt
+/// without mutating the task's stored template.
+pub fn start_run_with_prompt(
+    app: &AppHandle,
+    task: ScheduledTask,
+    trigger: RunTrigger,
+    scheduled_at: Option<i64>,
+    prompt_override: Option<String>,
+) -> Result<TaskRun, String> {
     let (run, receiver) = service(app).queue_run(&task, trigger, scheduled_at, now_secs())?;
     emit_changed(app, &task.id, Some(&run));
     let Some(receiver) = receiver else {
@@ -803,37 +1082,348 @@ pub fn start_run(
     let initial = run.clone();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        use crate::chat::commands::send::QueuedSendOutcome;
-        let outcome = execute(&app, &task, &run.id, receiver).await;
-        let (status, error, disable) = match outcome {
-            Ok(QueuedSendOutcome::Sent { .. }) => (RunStatus::Succeeded, None, false),
-            Ok(QueuedSendOutcome::Interrupted) => (RunStatus::Interrupted, None, false),
-            Ok(QueuedSendOutcome::Cancelled) => {
-                (RunStatus::Skipped, Some(CANCELLED_REASON.into()), false)
-            }
-            Err(RunError { message, disable }) => (RunStatus::Failed, Some(message), disable),
+        let outcome = execute(&app, &task, trigger, &run.id, prompt_override, receiver).await;
+        let (status, error, disable, details) = match outcome {
+            ExecuteOutcome::Succeeded {
+                user_message_id,
+                assistant_message_id,
+                output_snapshot,
+                output_truncated,
+                precheck_result,
+                usage,
+            } => (
+                RunStatus::Succeeded,
+                None,
+                false,
+                RunFinishDetails {
+                    skip_kind: None,
+                    precheck_result,
+                    user_message_id: Some(user_message_id),
+                    assistant_message_id,
+                    output_snapshot,
+                    output_truncated,
+                    usage,
+                },
+            ),
+            ExecuteOutcome::Interrupted { precheck_result } => (
+                RunStatus::Interrupted,
+                None,
+                false,
+                RunFinishDetails {
+                    precheck_result,
+                    ..Default::default()
+                },
+            ),
+            ExecuteOutcome::Cancelled => (
+                RunStatus::Skipped,
+                Some(CANCELLED_REASON.into()),
+                false,
+                RunFinishDetails {
+                    skip_kind: Some(TaskSkipKind::Cancelled),
+                    ..Default::default()
+                },
+            ),
+            ExecuteOutcome::SkippedPrecheck { result, reason } => (
+                RunStatus::Skipped,
+                Some(reason),
+                false,
+                RunFinishDetails {
+                    skip_kind: Some(TaskSkipKind::Precheck),
+                    precheck_result: Some(result),
+                    ..Default::default()
+                },
+            ),
+            ExecuteOutcome::Failed {
+                message,
+                disable,
+                precheck_result,
+            } => (
+                RunStatus::Failed,
+                Some(message),
+                disable,
+                RunFinishDetails {
+                    precheck_result,
+                    ..Default::default()
+                },
+            ),
         };
         if let Some(finished) =
-            service(&app).finish_run(&task, &run.id, status, error, disable, now_secs())
+            service(&app).finish_run(&task, &run.id, status, error, disable, now_secs(), details)
         {
             emit_changed(&app, &task.id, Some(&finished));
+            crate::bots::items::on_schedule_settled(&app, &task, &finished);
         }
     });
     Ok(initial)
 }
 
-struct RunError {
-    message: String,
-    /// The target can never work again (bound conversation deleted).
-    disable: bool,
+pub async fn cancel_run(
+    app: &AppHandle,
+    task_id: &str,
+    run_id: &str,
+) -> Result<Option<TaskRun>, String> {
+    match service(app).prepare_cancel_run(task_id, run_id, now_secs())? {
+        CancelRunAction::Cancelled(run) => {
+            emit_changed(app, task_id, Some(&run));
+            Ok(Some(run))
+        }
+        CancelRunAction::InterruptConversation(conversation_id) => {
+            crate::chat::commands::interaction::cancel_stream(app, &conversation_id).await?;
+            Ok(None)
+        }
+    }
+}
+
+enum ExecuteOutcome {
+    Succeeded {
+        user_message_id: String,
+        assistant_message_id: Option<String>,
+        output_snapshot: Option<String>,
+        output_truncated: bool,
+        precheck_result: Option<PrecheckResult>,
+        usage: Option<TaskRunUsage>,
+    },
+    Interrupted {
+        precheck_result: Option<PrecheckResult>,
+    },
+    Cancelled,
+    SkippedPrecheck {
+        result: PrecheckResult,
+        reason: String,
+    },
+    Failed {
+        message: String,
+        disable: bool,
+        precheck_result: Option<PrecheckResult>,
+    },
+}
+
+enum PrecheckStep {
+    Passed(PrecheckResult),
+    Skipped {
+        result: PrecheckResult,
+        reason: String,
+    },
+    Cancelled,
+}
+
+fn truncate_tail_chars(text: &str, max_chars: usize) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return (text.to_string(), false);
+    }
+    let tail: String = text.chars().skip(total - max_chars).collect();
+    (tail, true)
+}
+
+fn truncate_head_bytes(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
+fn resolve_precheck_cwd(app: &AppHandle, conversation_id: &str) -> PathBuf {
+    if let Ok(conv) = crate::chat::storage::load_conversation(app, conversation_id) {
+        if let Some(worktree) = conv.worktree.as_ref() {
+            let path = PathBuf::from(&worktree.path);
+            if path.is_dir() {
+                return path;
+            }
+        }
+        if let Some(bot_id) = conv.bot_id.as_deref() {
+            if let Ok(home) = crate::bots::resolve_bot_home(app, bot_id) {
+                if home.is_dir() {
+                    return home;
+                }
+            }
+        }
+        if let Ok(Some(project)) = crate::chat::storage::resolve_conversation_project(app, &conv) {
+            if let Some(root) = project.root_path.as_deref() {
+                let path = PathBuf::from(root);
+                if path.is_dir() {
+                    return path;
+                }
+            }
+        }
+        if let Some(folder) = conv.folder.as_deref() {
+            let path = PathBuf::from(folder);
+            if path.is_dir() {
+                return path;
+            }
+        }
+    }
+    let configured = app
+        .state::<crate::state::AppState>()
+        .settings_read()
+        .chat_tools
+        .native_tools
+        .working_directory
+        .clone();
+    let configured_path = PathBuf::from(configured.trim());
+    if !configured.trim().is_empty() && configured_path.is_dir() {
+        return configured_path;
+    }
+    crate::native_tools::user_home_dir()
+        .or_else(|_| std::env::current_dir().map_err(|e| e.to_string()))
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+async fn run_precheck(
+    app: &AppHandle,
+    precheck: &TaskPrecheck,
+    cwd: PathBuf,
+    cancelled: &mut tokio::sync::watch::Receiver<bool>,
+) -> PrecheckStep {
+    if *cancelled.borrow() {
+        return PrecheckStep::Cancelled;
+    }
+    let started = std::time::Instant::now();
+    let timeout_ms = u64::from(precheck.timeout_seconds.clamp(1, MAX_PRECHECK_TIMEOUT_SECS)) * 1000;
+    let state = app.state::<crate::state::AppState>();
+    let outcome = tokio::select! {
+        biased;
+        _ = cancelled.wait_for(|value| *value) => return PrecheckStep::Cancelled,
+        result = crate::native_tools::run_captured_command(
+            &precheck.command,
+            cwd,
+            timeout_ms,
+            Some(state.inner()),
+        ) => result,
+    };
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match outcome {
+        Ok(captured) => {
+            let (stdout, stdout_truncated) =
+                truncate_tail_chars(&captured.stdout, MAX_PRECHECK_OUTPUT_CHARS);
+            let (stderr, stderr_truncated) =
+                truncate_tail_chars(&captured.stderr, MAX_PRECHECK_OUTPUT_CHARS);
+            let result = PrecheckResult {
+                command: precheck.command.clone(),
+                exit_code: Some(captured.exit_code),
+                timed_out: false,
+                duration_ms,
+                stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
+                error: None,
+            };
+            if captured.exit_code == 0 {
+                PrecheckStep::Passed(result)
+            } else {
+                let reason = format!(
+                    "前置预检未通过（退出码 {}），本次已跳过",
+                    captured.exit_code
+                );
+                PrecheckStep::Skipped { result, reason }
+            }
+        }
+        Err(err) => {
+            let lowered = err.to_ascii_lowercase();
+            let timed_out = lowered.contains("timed out") || err.contains("超时");
+            let reason = if timed_out {
+                format!(
+                    "前置预检超时（超过 {} 秒），本次已跳过",
+                    precheck.timeout_seconds
+                )
+            } else {
+                format!("前置预检执行失败：{err}")
+            };
+            let result = PrecheckResult {
+                command: precheck.command.clone(),
+                exit_code: None,
+                timed_out,
+                duration_ms,
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                error: Some(err),
+            };
+            PrecheckStep::Skipped { result, reason }
+        }
+    }
+}
+
+fn build_run_usage(
+    app: &AppHandle,
+    conversation_id: &str,
+    assistant_message_id: Option<&str>,
+    turn_started_at: i64,
+    fallback: Option<crate::chat::model::ModelUsage>,
+) -> Option<TaskRunUsage> {
+    if let Some(state) = app.try_state::<crate::state::AppState>() {
+        if let Some(summary) = crate::usage::summarize_conversation_turn(
+            state.inner(),
+            conversation_id,
+            assistant_message_id,
+            turn_started_at,
+        ) {
+            return Some(TaskRunUsage {
+                input_tokens: summary.input_tokens,
+                output_tokens: summary.output_tokens,
+                total_tokens: summary.total_tokens,
+                cost_usd: summary.cost_usd,
+            });
+        }
+    }
+    let usage = fallback?;
+    let total_tokens = usage.total_tokens.or_else(|| {
+        usage
+            .input_tokens
+            .zip(usage.output_tokens)
+            .map(|(a, b)| a.saturating_add(b))
+    });
+    if usage.input_tokens.is_none() && usage.output_tokens.is_none() && total_tokens.is_none() {
+        return None;
+    }
+    Some(TaskRunUsage {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        total_tokens,
+        cost_usd: None,
+    })
 }
 
 async fn execute(
     app: &AppHandle,
     task: &ScheduledTask,
+    trigger: RunTrigger,
     run_id: &str,
-    cancelled: tokio::sync::watch::Receiver<bool>,
-) -> Result<crate::chat::commands::send::QueuedSendOutcome, RunError> {
+    prompt_override: Option<String>,
+    mut cancelled: tokio::sync::watch::Receiver<bool>,
+) -> ExecuteOutcome {
+    if trigger != RunTrigger::Manual {
+        if let Ok(conv) = crate::chat::storage::load_conversation(app, &task.conversation_id) {
+            if let Some(bot_id) = conv.bot_id.as_deref() {
+                if crate::bots::try_service(app)
+                    .and_then(|bots| bots.store.get_bot(bot_id).ok())
+                    .is_some_and(|bot| bot.paused)
+                {
+                    return ExecuteOutcome::Cancelled;
+                }
+            }
+        }
+    }
+    let mut precheck_result = None;
+    if trigger == RunTrigger::Schedule {
+        if let Some(precheck) = task.precheck.as_ref() {
+            let cwd = resolve_precheck_cwd(app, &task.conversation_id);
+            match run_precheck(app, precheck, cwd, &mut cancelled).await {
+                PrecheckStep::Passed(result) => precheck_result = Some(result),
+                PrecheckStep::Skipped { result, reason } => {
+                    return ExecuteOutcome::SkippedPrecheck { result, reason };
+                }
+                PrecheckStep::Cancelled => return ExecuteOutcome::Cancelled,
+            }
+        }
+    }
+    let turn_started_at = now_secs();
     // The binding and prompt are always from the same claimed definition.
     let on_send_ready = || service(app).begin_send(task, run_id);
     let on_user_message_saved = || {
@@ -845,18 +1435,54 @@ async fn execute(
     let outcome = crate::chat::commands::send::send_user_message_when_idle(
         app,
         &task.conversation_id,
-        task.prompt.clone(),
+        prompt_override.unwrap_or_else(|| task.prompt.clone()),
         cancelled,
         &on_send_ready,
         &on_user_message_saved,
         &on_send_finished,
     )
     .await;
-    outcome.map_err(|message| RunError {
-        // A binding deleted during the idle wait must also disable the task.
-        disable: crate::chat::storage::load_conversation(app, &task.conversation_id).is_err(),
-        message,
-    })
+    match outcome {
+        Ok(crate::chat::commands::send::QueuedSendOutcome::Sent {
+            user_message_id,
+            assistant_message_id,
+            reply_text,
+            usage,
+        }) => {
+            let trimmed = reply_text.trim();
+            let (output_snapshot, output_truncated) = if trimmed.is_empty() {
+                (None, false)
+            } else {
+                let (text, truncated) = truncate_head_bytes(trimmed, MAX_OUTPUT_SNAPSHOT_BYTES);
+                (Some(text), truncated)
+            };
+            let usage = build_run_usage(
+                app,
+                &task.conversation_id,
+                assistant_message_id.as_deref(),
+                turn_started_at,
+                usage,
+            );
+            ExecuteOutcome::Succeeded {
+                user_message_id,
+                assistant_message_id,
+                output_snapshot,
+                output_truncated,
+                precheck_result,
+                usage,
+            }
+        }
+        Ok(crate::chat::commands::send::QueuedSendOutcome::Interrupted) => {
+            ExecuteOutcome::Interrupted { precheck_result }
+        }
+        Ok(crate::chat::commands::send::QueuedSendOutcome::Cancelled) => ExecuteOutcome::Cancelled,
+        Err(message) => ExecuteOutcome::Failed {
+            // A binding deleted during the idle wait must also disable the task.
+            disable: crate::chat::storage::load_conversation(app, &task.conversation_id).is_err(),
+            message,
+            precheck_result,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -877,6 +1503,8 @@ mod tests {
                 conversation_id: "conv_1".into(),
             },
             enabled: None,
+            missed_run_grace_minutes: None,
+            precheck: None,
         }
     }
 
@@ -953,13 +1581,16 @@ mod tests {
             )
             .unwrap();
 
-        let (fires, missed) = svc.claim_due(5_000 + MISFIRE_GRACE_SECS + 1);
+        let grace_secs = i64::from(task.missed_run_grace_minutes) * 60;
+        let (fires, missed) = svc.claim_due(5_000 + grace_secs + 1);
         assert!(fires.is_empty());
         assert_eq!(missed.len(), 1);
         assert_eq!(missed[0].status, RunStatus::Skipped);
+        assert_eq!(missed[0].skip_kind, Some(TaskSkipKind::Missed));
         let task = svc.get(&task.id).unwrap();
         assert_eq!(task.status, TaskStatus::Completed);
         assert_eq!(task.next_run_at, None);
+        assert_eq!(task.last_run_status, Some(RunStatus::Skipped));
         assert_eq!(svc.runs(&task.id).unwrap().len(), 1);
     }
 
@@ -1073,6 +1704,8 @@ mod tests {
                     conversation_id: "conv_test".into(),
                 },
                 enabled: Some(true),
+                missed_run_grace_minutes: None,
+                precheck: None,
             },
             TaskSource::User,
             1000,
@@ -1147,8 +1780,16 @@ mod tests {
             .queue_run(&task, RunTrigger::Manual, None, 1012)
             .unwrap();
         assert_eq!(svc.snapshot().live_runs.len(), 2);
-        svc.finish_run(&task, &first.id, RunStatus::Succeeded, None, false, 1013)
-            .unwrap();
+        svc.finish_run(
+            &task,
+            &first.id,
+            RunStatus::Succeeded,
+            None,
+            false,
+            1013,
+            RunFinishDetails::default(),
+        )
+        .unwrap();
         assert!(!svc.is_scheduled_conversation_busy("conv_1"));
         let (duplicate, receiver) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1014)
@@ -1184,8 +1825,16 @@ mod tests {
         assert!(!svc.begin_send(&task, &waiting.id));
         assert_eq!(svc.snapshot().live_runs[0].id, running.id);
         assert_eq!(svc.runs(&task.id).unwrap()[0].status, RunStatus::Skipped);
-        svc.finish_run(&task, &running.id, RunStatus::Succeeded, None, false, 1014)
-            .unwrap();
+        svc.finish_run(
+            &task,
+            &running.id,
+            RunStatus::Succeeded,
+            None,
+            false,
+            1014,
+            RunFinishDetails::default(),
+        )
+        .unwrap();
         assert!(svc.snapshot().live_runs.is_empty());
         assert!(!svc.get(&task.id).unwrap().enabled);
     }
@@ -1249,7 +1898,15 @@ mod tests {
         assert!(!svc.begin_send(&task, &waiting.id));
         assert!(svc.is_scheduled_conversation_busy("conv_1"));
         assert!(svc
-            .finish_run(&task, &running.id, RunStatus::Succeeded, None, false, 1013)
+            .finish_run(
+                &task,
+                &running.id,
+                RunStatus::Succeeded,
+                None,
+                false,
+                1013,
+                RunFinishDetails::default(),
+            )
             .is_none());
         svc.record_run(&running);
         assert!(!svc.is_scheduled_conversation_busy("conv_1"));
@@ -1318,6 +1975,7 @@ mod tests {
             Some("old binding deleted".into()),
             true,
             1013,
+            RunFinishDetails::default(),
         )
         .unwrap();
         let latest = svc.get(&task.id).unwrap();
@@ -1353,6 +2011,7 @@ mod tests {
             Some("binding deleted".into()),
             true,
             1013,
+            RunFinishDetails::default(),
         )
         .unwrap();
         assert!(*receiver.unwrap().borrow());
@@ -1360,5 +2019,178 @@ mod tests {
         assert!(!svc.get(&task.id).unwrap().enabled);
         assert!(svc.snapshot().live_runs.is_empty());
         assert_eq!(svc.runs(&task.id).unwrap()[0].status, RunStatus::Skipped);
+    }
+
+    #[test]
+    fn custom_grace_window_catches_up_within_limit_and_folds_repeated_misses() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path());
+        let mut draft = input(ScheduleRule::Interval {
+            minutes: 10,
+            anchor_at: Some(2_000),
+        });
+        draft.missed_run_grace_minutes = Some(60);
+        let task = svc.save(draft, TaskSource::User, 1_000).unwrap();
+        assert_eq!(task.missed_run_grace_minutes, 60);
+
+        // 45 minutes late is within 60-minute grace -> fires once.
+        let (fires, missed) = svc.claim_due(2_000 + 45 * 60);
+        assert_eq!(fires.len(), 1);
+        assert!(missed.is_empty());
+
+        // Jump far past the next slot twice -> consecutive missed runs fold into one row.
+        let next_due = svc.get(&task.id).unwrap().next_run_at.unwrap();
+        let (fires, missed1) = svc.claim_due(next_due + 90 * 60);
+        assert!(fires.is_empty());
+        assert_eq!(missed1.len(), 1);
+        assert_eq!(missed1[0].occurrence_count, 1);
+
+        let next_due2 = svc.get(&task.id).unwrap().next_run_at.unwrap();
+        let (fires, missed2) = svc.claim_due(next_due2 + 90 * 60);
+        assert!(fires.is_empty());
+        assert_eq!(missed2.len(), 1);
+        assert_eq!(missed2[0].occurrence_count, 2);
+        assert_eq!(missed2[0].last_occurrence_at, Some(next_due2));
+        assert_eq!(svc.runs(&task.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_task_json_defaults_grace_to_five_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tasks.json"),
+            r#"[{
+              "id": "sched_legacy",
+              "name": "旧任务",
+              "prompt": "汇报",
+              "schedule": {"kind": "once", "at": 5000},
+              "conversationId": "conv_1",
+              "enabled": true,
+              "status": "active",
+              "nextRunAt": 5000,
+              "lastRunAt": null,
+              "runCount": 0,
+              "lastError": null,
+              "source": "user",
+              "createdAt": 1000,
+              "updatedAt": 1000
+            }]"#,
+        )
+        .unwrap();
+        let svc = service_in(dir.path());
+        let task = svc.get("sched_legacy").unwrap();
+        assert_eq!(task.missed_run_grace_minutes, 5);
+        assert_eq!(task.last_run_status, None);
+        assert_eq!(task.precheck, None);
+    }
+
+    #[test]
+    fn cancel_run_cancels_queued_and_signals_interrupt_for_sending() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path());
+        let task = svc
+            .save(
+                input(ScheduleRule::Daily { hour: 9, minute: 0 }),
+                TaskSource::User,
+                1_000,
+            )
+            .unwrap();
+        let (queued, rx) = svc
+            .queue_run(&task, RunTrigger::Manual, None, 1_010)
+            .unwrap();
+        match svc.prepare_cancel_run(&task.id, &queued.id, 1_011).unwrap() {
+            CancelRunAction::Cancelled(run) => {
+                assert_eq!(run.status, RunStatus::Skipped);
+                assert_eq!(run.skip_kind, Some(TaskSkipKind::Cancelled));
+            }
+            CancelRunAction::InterruptConversation(_) => panic!("expected direct cancel"),
+        }
+        assert!(*rx.unwrap().borrow());
+
+        let (running, _) = svc
+            .queue_run(&task, RunTrigger::Manual, None, 1_020)
+            .unwrap();
+        assert!(svc.begin_send(&task, &running.id));
+        svc.mark_running(&running.id, 1_021).unwrap();
+        match svc
+            .prepare_cancel_run(&task.id, &running.id, 1_022)
+            .unwrap()
+        {
+            CancelRunAction::InterruptConversation(conv_id) => assert_eq!(conv_id, "conv_1"),
+            CancelRunAction::Cancelled(_) => panic!("expected interrupt action"),
+        }
+    }
+
+    #[test]
+    fn usage_summary_and_dashboard_counts_track_completed_and_deleted_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path());
+        let task = svc
+            .save(
+                input(ScheduleRule::Daily { hour: 9, minute: 0 }),
+                TaskSource::User,
+                1_000,
+            )
+            .unwrap();
+        let now = 100_000;
+        let (run1, _) = svc
+            .queue_run(&task, RunTrigger::Manual, None, now - 1_000)
+            .unwrap();
+        assert!(svc.begin_send(&task, &run1.id));
+        svc.mark_running(&run1.id, now - 1_000).unwrap();
+        svc.finish_run(
+            &task,
+            &run1.id,
+            RunStatus::Succeeded,
+            None,
+            false,
+            now - 990,
+            RunFinishDetails {
+                output_snapshot: Some("All green".into()),
+                usage: Some(TaskRunUsage {
+                    input_tokens: Some(100),
+                    output_tokens: Some(50),
+                    total_tokens: Some(150),
+                    cost_usd: Some(0.012),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (run2, _) = svc
+            .queue_run(&task, RunTrigger::Manual, None, now - 500)
+            .unwrap();
+        assert!(svc.begin_send(&task, &run2.id));
+        svc.mark_running(&run2.id, now - 500).unwrap();
+        svc.finish_run(
+            &task,
+            &run2.id,
+            RunStatus::Failed,
+            Some("boom".into()),
+            false,
+            now - 495,
+            RunFinishDetails::default(),
+        )
+        .unwrap();
+
+        let updated = svc.get(&task.id).unwrap();
+        assert_eq!(updated.last_run_status, Some(RunStatus::Failed));
+        assert_eq!(updated.usage_summary.total_tokens, 150);
+        assert_eq!(updated.usage_summary.priced_runs, 1);
+        assert!((updated.usage_summary.cost_usd - 0.012).abs() < 1e-9);
+
+        let dash = svc.runs_dashboard(50, now).unwrap();
+        assert_eq!(dash.counts.successful_24h, 1);
+        assert_eq!(dash.counts.failed_24h, 1);
+        assert_eq!(dash.counts.successful_7d, 1);
+        assert_eq!(dash.counts.failed_7d, 1);
+        assert_eq!(dash.runs.len(), 2);
+        assert_eq!(dash.runs[0].run.id, run2.id);
+
+        svc.delete_run(&task.id, &run1.id).unwrap();
+        let after_delete = svc.get(&task.id).unwrap();
+        assert_eq!(after_delete.usage_summary.total_tokens, 0);
+        assert_eq!(after_delete.usage_summary.priced_runs, 0);
     }
 }

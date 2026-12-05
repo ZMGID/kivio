@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use super::types::{ScheduledTask, TaskRun};
+use super::types::{RunStatus, RunTrigger, ScheduledTask, TaskRun, TaskSkipKind};
 
-pub const MAX_RUNS_PER_TASK: usize = 50;
+pub const MAX_RUNS_PER_TASK: usize = 100;
 
 pub struct Store {
     dir: PathBuf,
@@ -33,16 +33,37 @@ impl Store {
         read_list(&self.runs_path(task_id))
     }
 
-    /// Replaces the run with the same id or prepends a new one; keeps the newest runs.
+    /// Replaces the run with the same id or prepends a new one; folds consecutive
+    /// identical scheduled skips (missed / precheck) into the latest row.
     /// A failure to read existing history is returned and does not write.
-    pub fn upsert_run(&self, run: &TaskRun) -> Result<(), String> {
+    pub fn upsert_run(&self, run: &TaskRun) -> Result<TaskRun, String> {
         let mut runs = self.load_runs(&run.task_id)?;
-        match runs.iter_mut().find(|existing| existing.id == run.id) {
-            Some(existing) => *existing = run.clone(),
-            None => runs.insert(0, run.clone()),
-        }
+        let saved = if let Some(pos) = runs.iter().position(|existing| existing.id == run.id) {
+            if pos == 0
+                && runs
+                    .get(1)
+                    .is_some_and(|prev| can_fold_scheduled_skip(prev, run))
+            {
+                runs.remove(0);
+                fold_into(&mut runs[0], run);
+                runs[0].clone()
+            } else {
+                runs[pos] = run.clone();
+                run.clone()
+            }
+        } else if runs
+            .first()
+            .is_some_and(|prev| can_fold_scheduled_skip(prev, run))
+        {
+            fold_into(&mut runs[0], run);
+            runs[0].clone()
+        } else {
+            runs.insert(0, run.clone());
+            run.clone()
+        };
         runs.truncate(MAX_RUNS_PER_TASK);
-        write_json(&self.runs_path(&run.task_id), &runs)
+        write_json(&self.runs_path(&run.task_id), &runs)?;
+        Ok(saved)
     }
 
     pub fn save_runs(&self, task_id: &str, runs: &[TaskRun]) -> Result<(), String> {
@@ -143,6 +164,44 @@ fn write_unique_backup(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     ))
 }
 
+fn can_fold_scheduled_skip(existing: &TaskRun, incoming: &TaskRun) -> bool {
+    if existing.status != RunStatus::Skipped
+        || incoming.status != RunStatus::Skipped
+        || existing.trigger != RunTrigger::Schedule
+        || incoming.trigger != RunTrigger::Schedule
+        || existing.skip_kind != incoming.skip_kind
+    {
+        return false;
+    }
+    match existing.skip_kind {
+        Some(TaskSkipKind::Missed) => true,
+        Some(TaskSkipKind::Precheck) => {
+            match (&existing.precheck_result, &incoming.precheck_result) {
+                (Some(a), Some(b)) => {
+                    a.command == b.command
+                        && a.exit_code == b.exit_code
+                        && a.timed_out == b.timed_out
+                }
+                _ => existing.error == incoming.error,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn fold_into(target: &mut TaskRun, incoming: &TaskRun) {
+    target.occurrence_count = target
+        .occurrence_count
+        .max(1)
+        .saturating_add(incoming.occurrence_count.max(1));
+    target.last_occurrence_at = Some(incoming.listed_at());
+    target.finished_at = incoming.finished_at.or(target.finished_at);
+    target.error = incoming.error.clone().or_else(|| target.error.clone());
+    if incoming.precheck_result.is_some() {
+        target.precheck_result = incoming.precheck_result.clone();
+    }
+}
+
 fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|err| err.to_string())?;
     crate::chat::storage::atomic_write(path, &text, "scheduled tasks")
@@ -163,7 +222,16 @@ mod tests {
             trigger: RunTrigger::Schedule,
             scheduled_at: Some(10),
             status: RunStatus::Succeeded,
+            skip_kind: None,
             conversation_id: None,
+            user_message_id: None,
+            assistant_message_id: None,
+            output_snapshot: None,
+            output_truncated: false,
+            precheck_result: None,
+            usage: None,
+            occurrence_count: 1,
+            last_occurrence_at: None,
             error: None,
             created_at: 10,
             started_at: None,

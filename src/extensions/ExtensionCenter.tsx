@@ -1,4 +1,4 @@
-import { Component, type ReactNode } from 'react'
+import { Component, Suspense, type ReactNode } from 'react'
 import { useLang } from '../components/i18n'
 import { Button } from '../components/Button'
 import { ErrorNotice } from '../components/AppNotice'
@@ -25,7 +25,7 @@ export function ExtensionCenter({ id, host, onOpen, heading }: { heading: ReactN
   const zh = useLang() === 'zh'
   const state = useExtensions()
   const Page = id && state.enabled.includes(id) ? extensionPage(id) : undefined
-  if (Page) return <ExtensionBoundary key={id} zh={zh}><Page {...host} {...bindExtensionHost(id!, host)} /></ExtensionBoundary>
+  if (Page) return <ExtensionBoundary key={id} zh={zh}><Suspense fallback={null}><Page {...host} {...bindExtensionHost(id!, host)} /></Suspense></ExtensionBoundary>
   return <>{host.headerControls}<section className="kv-market" data-tauri-drag-region="false">
     <div className="kv-market-scroll custom-scrollbar">
       <div>

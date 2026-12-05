@@ -245,6 +245,9 @@ async fn antigravity_usage(mut command: Command) -> Result<Value, String> {
         .map_err(|_| "Antigravity 额度查询超时")?
         .map_err(|_| "Antigravity 启动失败")?;
     if !output.status.success() {
+        if String::from_utf8_lossy(&output.stderr).contains("unexpected argument \"usage\"") {
+            return Err("请将 Antigravity CLI 更新至 1.5.22 或更高版本后查询额度".into());
+        }
         return Err("Antigravity 额度查询失败，请确认本地 CLI 已登录".into());
     }
     serde_json::from_slice(&output.stdout).map_err(|_| "Antigravity 未返回结构化额度报告".into())

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   externalCliSettingsApi,
   onExternalAgentsUpdated,
@@ -23,7 +23,10 @@ const EMPTY_CONFIG: ExternalCliAgentConfig = {}
 interface ExternalAgentsSettingsProps {
   lang: Lang
   settings: SettingsData
-  updateChat: (updates: Partial<NonNullable<SettingsData['chat']>>) => void
+  updateChat: (
+    updates: Partial<NonNullable<SettingsData['chat']>>
+      | ((current: NonNullable<SettingsData['chat']>) => Partial<NonNullable<SettingsData['chat']>>),
+  ) => void
 }
 
 /**
@@ -43,6 +46,8 @@ export function ExternalAgentsSettings({ lang, settings, updateChat }: ExternalA
     () => settings.chat?.externalCliAgents ?? {},
     [settings.chat?.externalCliAgents],
   )
+  const latestOverridesRef = useRef(overrides)
+  latestOverridesRef.current = overrides
   const isDisabled = useCallback(
     (agent: DetectedExternalAgent) => overrides[agent.id]?.disabled ?? agent.disabled ?? false,
     [overrides],
@@ -138,15 +143,15 @@ export function ExternalAgentsSettings({ lang, settings, updateChat }: ExternalA
 
   const patchOverride = useCallback(
     (agentId: string, patch: Partial<ExternalCliAgentConfig>) => {
-      const current = settings.chat?.externalCliAgents ?? {}
-      updateChat({
-        externalCliAgents: {
-          ...current,
-          [agentId]: { ...(current[agentId] ?? EMPTY_CONFIG), ...patch },
-        },
-      })
+      const current = latestOverridesRef.current
+      const next = {
+        ...current,
+        [agentId]: { ...(current[agentId] ?? EMPTY_CONFIG), ...patch },
+      }
+      latestOverridesRef.current = next
+      updateChat({ externalCliAgents: next })
     },
-    [settings.chat?.externalCliAgents, updateChat],
+    [updateChat],
   )
 
   if (subpage === 'pi-extensions') {
@@ -181,7 +186,7 @@ export function ExternalAgentsSettings({ lang, settings, updateChat }: ExternalA
               lang={lang}
               config={overrides[selected.id] ?? EMPTY_CONFIG}
               quotaControl={selected.id === 'antigravity' ? {
-                enabled: settings.chat?.antigravityQuotaEnabled === true,
+                enabled: settings.chat?.antigravityQuotaEnabled !== false,
                 onChange: (antigravityQuotaEnabled) => updateChat({ antigravityQuotaEnabled }),
               } : undefined}
               onPatch={(patch) => patchOverride(selected.id, patch)}

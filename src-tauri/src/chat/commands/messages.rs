@@ -218,6 +218,7 @@ pub(super) fn build_assistant_message(
     ChatMessage {
         turn_model: None,
         turn_diff: None,
+        delegation_task_id: None,
         irc_message: None,
         id: message_id,
         role: "assistant".to_string(),
@@ -465,7 +466,7 @@ pub(crate) async fn push_assistant_message(
     );
     *conversation = persisted;
     if let Some(first_user) = background_title_user {
-        super::title::schedule_auto_title_summary(
+        super::title::maybe_schedule_turn_end_auto_title(
             app.clone(),
             settings.clone(),
             conversation.clone(),
@@ -567,6 +568,7 @@ pub(super) fn build_partial_assistant_snapshot(
     let draft = ChatMessage {
         turn_model: None,
         turn_diff: None,
+        delegation_task_id: None,
         irc_message: None,
         id: message_id.to_string(),
         role: "assistant".to_string(),

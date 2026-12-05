@@ -67,6 +67,16 @@ impl McpResourceConnection {
             .read_resource(uri, self.timeout, wait_cancelled(control))
             .await
     }
+
+    /// Reads one resource snapshot without creating a server subscription (used for `ui://` MCP Apps).
+    pub(crate) async fn read_resource_once(
+        &self,
+        uri: &str,
+    ) -> Result<Vec<McpResourceContents>, String> {
+        self.client
+            .read_resource(uri, self.timeout, std::future::pending())
+            .await
+    }
 }
 
 async fn wait_cancelled(control: Option<&AgentRunHandle>) {

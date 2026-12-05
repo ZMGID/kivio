@@ -13,6 +13,11 @@ on:
         description: 'Optional branch/tag/commit to verify against the release tag'
         required: false
         default: ''
+      skip_checks:
+        description: 'Skip CI and SDK test suites and build installers directly'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -51,6 +56,7 @@ jobs:
 
   ci:
     needs: source
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_checks) }}
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
@@ -59,6 +65,7 @@ jobs:
 
   sdk:
     needs: source
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_checks) }}
     permissions:
       contents: read
     uses: ./.github/workflows/agent-sdk.yml
@@ -93,6 +100,12 @@ jobs:
 
   create-release:
     needs: [source, ci, sdk, model-database]
+    if: >-
+      !cancelled() &&
+      needs.source.result == 'success' &&
+      needs.model-database.result == 'success' &&
+      (needs.ci.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.skip_checks && needs.ci.result == 'skipped')) &&
+      (needs.sdk.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.skip_checks && needs.sdk.result == 'skipped'))
     env:
       BUILD_REF: ${{ needs.source.outputs.sha }}
     # Both platform jobs upload their verified installers into this release.
@@ -118,15 +131,24 @@ jobs:
           case "$RELEASE_TAG" in
             *beta*|*alpha*|*rc*) extra+=(--prerelease) ;;
           esac
+          notes_args=(--notes "Automated macOS (Apple Silicon) + Windows (x64 installer and portable zip) build for ${RELEASE_TAG}. Built from: ${BUILD_REF}.")
+          if [[ -f "docs/releases/${RELEASE_TAG}.md" ]]; then
+            notes_args=(--notes-file "docs/releases/${RELEASE_TAG}.md")
+          fi
           gh release create "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Kivio Desktop $RELEASE_TAG" \
-            --notes "Automated macOS (Apple Silicon) + Windows (x64 installer and portable zip) build for ${RELEASE_TAG}. Built from: ${BUILD_REF}." \
+            "${notes_args[@]}" \
             --verify-tag \
             "${extra[@]}"
 
   tauri-release:
     needs: [source, create-release, model-database]
+    if: >-
+      !cancelled() &&
+      needs.source.result == 'success' &&
+      needs.create-release.result == 'success' &&
+      needs.model-database.result == 'success'
     permissions:
       contents: write
       id-token: write

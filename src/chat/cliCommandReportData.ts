@@ -1,4 +1,4 @@
-export type CliReport = { version: 1; agent: 'antigravity'; command: string; output: string }
+export type CliReport = { version: 1; agent: 'antigravity'; command: string; output: string; terminal?: boolean }
 type Quota = { group: string; window: string; remaining: number; reset: string }
 
 export function parseCliReport(value: string): CliReport | null {

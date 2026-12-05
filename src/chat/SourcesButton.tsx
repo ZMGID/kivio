@@ -17,12 +17,13 @@ const WEB_SEARCH_OPTIONS: { value: WebSearchMode; label: keyof I18n; hint?: keyo
 function Switch({ checked }: { checked: boolean }) {
   return (
     <span
-      className={`relative inline-flex h-[18px] w-[30px] shrink-0 items-center rounded-full transition-colors duration-[var(--kv-dur-fast)] ${
-        checked ? 'bg-emerald-500' : 'bg-neutral-300 dark:bg-neutral-600'
+      aria-hidden="true"
+      className={`relative inline-flex h-[18px] w-[30px] shrink-0 items-center rounded-full transition-colors ${
+        checked ? 'bg-[var(--accent)]' : 'bg-[var(--theme-surface-border-strong)]'
       }`}
     >
       <span
-        className={`absolute left-0.5 size-[14px] rounded-full bg-neutral-50 shadow-sm transition-transform ease-kv-spring ${
+        className={`absolute left-0.5 size-[14px] rounded-full bg-white shadow-sm transition-transform ease-kv-spring ${
           checked ? 'translate-x-3' : ''
         }`}
       />

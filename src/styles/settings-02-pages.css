@@ -1476,8 +1476,8 @@ input[type="search"]::-webkit-search-decoration {
 }
 .kv-reorder-line {
   position: absolute;
-  left: 12px;
-  right: 12px;
+  left: 8px;
+  right: 8px;
   height: 2px;
   border-radius: 1px;
   background: var(--accent);

@@ -39,7 +39,7 @@ function FontPicker({ value, systemFonts, placeholder, defaultLabel, emptyText, 
         placeholder={placeholder}
       />
       {open && (
-        <div className="absolute right-0 z-50 mt-1 max-h-64 w-full overflow-auto kv-menu">
+        <div className="custom-scrollbar absolute right-0 z-50 mt-1 max-h-64 w-full overflow-auto kv-menu">
           <button
             type="button"
             className={`kv-menu-row truncate hover:bg-[var(--theme-surface-hover)] ${value === '' ? 'font-semibold text-[var(--text)]' : 'text-[var(--text-muted)]'}`}

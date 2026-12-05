@@ -35,8 +35,11 @@ describe('onboarding matches current capabilities', () => {
       function Setup() {
         const [settings, setSettings] = useState(latest)
         return <ProviderSetupPanel t={i18n.zh} lang="zh" settings={settings} onChange={next => {
-          latest = next
-          setSettings(next)
+          setSettings(prev => {
+            const resolved = typeof next === 'function' ? next(prev) : next
+            latest = resolved
+            return resolved
+          })
         }} />
       }
       render(<Setup />)

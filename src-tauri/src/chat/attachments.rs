@@ -1534,10 +1534,63 @@ pub(crate) fn text_attachments_from_attachments(
         .collect()
 }
 
+/// 去掉输入框自动插入的图片引用占位（`[图片 #1]`、`[Image #2]` 等），避免它们占满临时标题开头。
+/// 只清理被移除占位留下的多余水平空格，保留正文里的换行语义。
+pub(crate) fn strip_inline_image_references(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    let mut stripped_any = false;
+    while let Some(pos) = rest.find('[') {
+        out.push_str(&rest[..pos]);
+        let after_bracket = &rest[pos + 1..];
+        let matched_len = ["图片 #", "Image #"].iter().find_map(|prefix| {
+            let digits_and_rest = after_bracket.strip_prefix(prefix)?;
+            let digit_len = digits_and_rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if digit_len == 0 {
+                return None;
+            }
+            if digits_and_rest.as_bytes().get(digit_len) == Some(&b']') {
+                Some(1 + prefix.len() + digit_len + 1)
+            } else {
+                None
+            }
+        });
+        if let Some(len) = matched_len {
+            stripped_any = true;
+            rest = &rest[pos + len..];
+        } else {
+            out.push('[');
+            rest = after_bracket;
+        }
+    }
+    out.push_str(rest);
+    if !stripped_any {
+        return content.trim().to_string();
+    }
+    // 仅压缩占位被删后相邻的重复空格，不改原有换行。
+    let mut collapsed = String::with_capacity(out.len());
+    let mut prev_space = false;
+    for ch in out.chars() {
+        if ch == ' ' || ch == '\t' {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            prev_space = false;
+            collapsed.push(ch);
+        }
+    }
+    collapsed.trim().to_string()
+}
+
 pub(crate) fn title_source_for_user_message(content: &str, attachments: &[Attachment]) -> String {
-    let trimmed = content.trim();
-    if !trimmed.is_empty() {
-        return trimmed.to_string();
+    let cleaned = strip_inline_image_references(content);
+    if !cleaned.is_empty() {
+        return cleaned;
     }
 
     let names = attachments
@@ -1545,11 +1598,11 @@ pub(crate) fn title_source_for_user_message(content: &str, attachments: &[Attach
         .map(|attachment| attachment.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    if names.is_empty() {
-        String::new()
-    } else {
-        format!("附件: {names}")
+    if !names.is_empty() {
+        return format!("附件: {names}");
     }
+
+    content.trim().to_string()
 }
 
 pub(crate) fn stored_image_paths_for_attachments(
@@ -1993,6 +2046,36 @@ mod tests {
     #[test]
     fn title_source_is_empty_without_content_or_attachments() {
         assert_eq!(title_source_for_user_message("  \n  ", &[]), "");
+    }
+
+    #[test]
+    fn title_source_strips_inline_image_references_from_text() {
+        let image = Attachment {
+            id: "att_img".to_string(),
+            attachment_type: "image".to_string(),
+            name: "paste-123-image.png".to_string(),
+            path: "att_img-paste.png".to_string(),
+            content: None,
+        };
+        assert_eq!(
+            title_source_for_user_message("[图片 #1]我想就是调用mcp", std::slice::from_ref(&image)),
+            "我想就是调用mcp"
+        );
+        assert_eq!(
+            title_source_for_user_message(
+                "对比 [Image #1] 和 [Image #2] 样式",
+                std::slice::from_ref(&image)
+            ),
+            "对比 和 样式"
+        );
+        assert_eq!(
+            title_source_for_user_message("[图片 #1]", std::slice::from_ref(&image)),
+            "附件: paste-123-image.png"
+        );
+        assert_eq!(
+            title_source_for_user_message("你好\n世界", &[]),
+            "你好\n世界"
+        );
     }
 
     #[test]

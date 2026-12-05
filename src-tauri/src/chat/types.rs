@@ -488,6 +488,9 @@ pub struct ChatMessage {
     pub id: String,
     pub role: String, // "user" | "assistant"
     pub content: String,
+    /// Task that woke this turn. The original content remains the provider's input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub irc_message: Option<crate::chat::sub_agent::view::SubagentIrcMessage>,
     #[serde(default)]
@@ -845,9 +848,12 @@ pub struct Conversation {
     pub folder: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
-    /// 所属「集」(人设分组) id。与 `project_id` 互斥：至多一个有值。
+    /// 所属「集」(人设分组) id。与 `project_id`、`bot_id` 互斥：至多一个有值。
     #[serde(default)]
     pub set_id: Option<String>,
+    /// 所属「Bot」id。与 `project_id`、`set_id` 严格互斥。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
     #[serde(default)]
     pub context_state: ConversationContextState,
     #[serde(default)]
@@ -1072,9 +1078,12 @@ pub struct ConversationListItem {
     pub folder: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
-    /// 所属「集」id（与 project_id 互斥）。
+    /// 所属「集」id（与 project_id、bot_id 互斥）。
     #[serde(default)]
     pub set_id: Option<String>,
+    /// 所属「Bot」id（与 project_id、set_id 互斥）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
     #[serde(default)]
     pub assistant_id: Option<String>,
     #[serde(default)]
@@ -1345,7 +1354,10 @@ impl From<&Conversation> for ConversationListItem {
             .messages
             .iter()
             .rev()
-            .find(|m| m.role == "user" || m.role == "assistant")
+            .find(|m| {
+                (m.role == "user" || m.role == "assistant")
+                    && !(m.role == "user" && crate::bots::types::is_bot_kickoff_message(&m.content))
+            })
             .map(|m| {
                 let text = m.content.trim();
                 crate::chat::agent::execute::truncate_chars(text, 100)
@@ -1368,6 +1380,7 @@ impl From<&Conversation> for ConversationListItem {
             folder: conv.folder.clone(),
             project_id: conv.project_id.clone(),
             set_id: conv.set_id.clone(),
+            bot_id: conv.bot_id.clone(),
             assistant_id: conv.assistant_id.clone(),
             assistant_name: conv
                 .assistant_snapshot

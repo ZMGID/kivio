@@ -5,6 +5,7 @@ import {
   htmlRenderReferenceFromToolCall,
   isPresentationToolCall,
   isVisiblePresentation,
+  mcpAppReferenceFromToolCall,
 } from './artifactPresentation'
 import type { ToolCallRecord } from './types'
 
@@ -89,6 +90,43 @@ describe('artifact presentation protocol', () => {
     expect(isVisiblePresentation({ ...call, status: 'running' })).toBe(false)
     expect(isVisiblePresentation({ ...call, structured_content: { type: 'html_preview' } })).toBe(false)
     expect(htmlRenderReferenceFromToolCall({ ...call, structured_content: { type: 'html_render', height: Infinity } })).toBeNull()
+  })
+
+  it('recognizes completed SEP-1865 MCP App tool results and ignores invalid URIs', () => {
+    const call: ToolCallRecord = {
+      id: 'app-call',
+      source: 'mcp',
+      server_id: 'srv-1',
+      name: 'dashboard',
+      status: 'completed',
+      structured_content: {
+        type: 'mcp_app',
+        serverId: 'srv-1',
+        toolName: 'dashboard',
+        resourceUri: 'ui://demo/dashboard',
+        title: ' Sales Dashboard ',
+        toolResult: { content: [{ type: 'text', text: 'ok' }] },
+      },
+    }
+    expect(isPresentationToolCall(call)).toBe(true)
+    expect(isVisiblePresentation(call)).toBe(true)
+    expect(mcpAppReferenceFromToolCall(call)).toEqual({
+      serverId: 'srv-1',
+      toolName: 'dashboard',
+      resourceUri: 'ui://demo/dashboard',
+      title: 'Sales Dashboard',
+      toolResult: { content: [{ type: 'text', text: 'ok' }] },
+    })
+    expect(mcpAppReferenceFromToolCall({ ...call, status: 'running' })).toBeNull()
+    expect(mcpAppReferenceFromToolCall({
+      ...call,
+      structured_content: {
+        type: 'mcp_app',
+        serverId: 'srv-1',
+        toolName: 'dashboard',
+        resourceUri: 'https://evil.example/app',
+      },
+    })).toBeNull()
   })
 
   it('normalizes optional artifact IDs', () => {

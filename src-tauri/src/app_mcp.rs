@@ -516,6 +516,17 @@ impl Backend for AppBackend {
                     (writable && crate::scheduled_tasks::tools::mcp_enabled(app))
                         .then(webhook::definition),
                 )
+                .chain(
+                    writable
+                        .then(|| {
+                            crate::bots::tools::mcp_definitions_for_conversation(
+                                app,
+                                conversation_id,
+                            )
+                        })
+                        .into_iter()
+                        .flatten(),
+                )
                 .collect()
             }
             _ => Vec::new(),
@@ -583,6 +594,22 @@ impl Backend for AppBackend {
                         .call(app, conversation_id, grant, files, arguments)
                         .await?
                         .into());
+                }
+                if crate::bots::tools::is_bot_tool_name(name) {
+                    crate::chat::orchestration::workspace_source(
+                        app,
+                        conversation_id,
+                        grant,
+                        true,
+                    )?;
+                    return crate::bots::tools::execute_bot_tool(
+                        app,
+                        conversation_id,
+                        name,
+                        arguments,
+                    )
+                    .await
+                    .map(Into::into);
                 }
                 if let Some(tool) = developer::find(name) {
                     return tool.call(app, conversation_id, grant, arguments).await;
@@ -797,6 +824,48 @@ impl KivioServer {
 
     async fn issue(&self, backend: AppBackend) -> Result<McpCredential, String> {
         self.running().await?.issue(backend)
+    }
+
+    pub(crate) fn schedule_webhook_status(
+        &self,
+        app: &AppHandle,
+        task_id: &str,
+    ) -> Result<crate::scheduled_tasks::types::WebhookStatusInfo, String> {
+        let Some(server) = self.server.get() else {
+            // Still validate that the task exists.
+            let _ = crate::scheduled_tasks::service(app).get(task_id)?;
+            return Ok(crate::scheduled_tasks::types::WebhookStatusInfo {
+                active: false,
+                url: None,
+                method: "POST",
+            });
+        };
+        server.owner.state.webhooks.status_for_user(app, task_id)
+    }
+
+    pub(crate) async fn schedule_webhook_issue(
+        &self,
+        app: &AppHandle,
+        task_id: &str,
+    ) -> Result<crate::scheduled_tasks::types::WebhookStatusInfo, String> {
+        let server = self.running().await?;
+        server
+            .owner
+            .state
+            .webhooks
+            .issue_for_user(&server.owner.state.origin, app, task_id)
+    }
+
+    pub(crate) fn schedule_webhook_revoke(
+        &self,
+        app: &AppHandle,
+        task_id: &str,
+    ) -> Result<bool, String> {
+        let _ = crate::scheduled_tasks::service(app).get(task_id)?;
+        let Some(server) = self.server.get() else {
+            return Ok(false);
+        };
+        Ok(server.owner.state.webhooks.revoke_for_user(task_id))
     }
 
     pub(crate) fn shutdown(&self) {

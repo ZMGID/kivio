@@ -310,4 +310,36 @@ describe('ChatMarkdown streaming stability', () => {
     await act(async () => { await Promise.resolve() })
     expect(container.querySelectorAll('p')[1].textContent).toBe('Next bold and code')
   })
+
+  it('keeps open streaming code blocks and inline images mounted across remend repairs and completion', () => {
+    const artifact = { name: 'chart.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AAAA' }
+    const view = (streaming: boolean, content: string) => (
+      <MarkdownStreamingContext.Provider value={streaming}>
+        <ChatMarkdown content={content} artifacts={[artifact]} />
+      </MarkdownStreamingContext.Provider>
+    )
+
+    // Unclosed code fence: remend appends a closing fence on every delta, so
+    // nextContent.startsWith(prevContent) is false on every token.
+    const { container, rerender } = render(view(true, '![chart](chart.png) **标题\n\n```ts\nconst x = 1'))
+    const image = container.querySelector('img')
+    const code = container.querySelector('figure pre code')
+    expect(image).not.toBeNull()
+    expect(code?.textContent).toBe('const x = 1')
+
+    for (const next of [
+      '![chart](chart.png) **标题继续\n\n```ts\nconst x = 12',
+      '![chart](chart.png) **标题继续** [链接](https://ex\n\n```ts\nconst x = 12\nconst y = 2',
+      '![chart](chart.png) **标题继续** [链接](https://example.com)\n\n```ts\nconst x = 12\nconst y = 2\n```',
+    ]) {
+      rerender(view(true, next))
+      expect(container.querySelector('img')).toBe(image)
+      expect(container.querySelector('figure pre code')).toBe(code)
+    }
+
+    rerender(view(false, '![chart](chart.png) **标题继续** [链接](https://example.com)\n\n```ts\nconst x = 12\nconst y = 2\n```'))
+    expect(container.querySelector('img')).toBe(image)
+    expect(container.querySelector('figure pre code')).toBe(code)
+    expect(code?.textContent).toBe('const x = 12\nconst y = 2')
+  })
 })

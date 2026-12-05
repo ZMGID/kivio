@@ -4,67 +4,45 @@ import { Code2, ExternalLink, Maximize2, X } from 'lucide-react'
 import { api } from '../api/tauri'
 import { IconButton } from '../components/Button'
 import { notifyError } from '../components/appNoticeStore'
-import { ChatHeavyIsland } from './ChatHeavyIsland'
-import { readThemeToken, useThemeKey } from './chatTheme'
+import { useThemeKey } from './chatTheme'
+import { htmlThemeCss, themedFrameUrl } from './htmlPreviewTheme'
 
 const MESSAGE = 'kivioHtmlPreview'
+const MAX_PROMPT_CHARS = 4000
+const LIVE_PATCH_INTERVAL_MS = 120
 const clampHeight = (height: number) => Math.min(2000, Math.max(80, Math.ceil(height)))
-
-function htmlThemeCss(): string {
-  const dark = document.documentElement.classList.contains('dark')
-  const token = (name: string, light: string, darkValue: string) => readThemeToken(name, dark ? darkValue : light)
-  const surface = token('--theme-surface', '#fdfcfa', '#212121')
-  const soft = token('--theme-surface-soft', '#f9f8f6', '#262629')
-  const muted = token('--theme-surface-muted', '#f4f3f1', '#2a2a2d')
-  const border = token('--theme-surface-border', '#e2e1df', '#3a3a40')
-  const input = token('--theme-surface-border-strong', '#d2d1cf', '#4e4e56')
-  const text = token('--text', '#1d1d1f', '#f0f0f3')
-  const mutedText = token('--text-muted', '#737373', '#a1a1aa')
-  const accent = token('--accent', '#2f6ff0', '#5c8df7')
-  const accentSoft = token('--accent-soft', '#e6efff', '#2a3243')
-  const onAccent = token('--text-onaccent', '#ffffff', '#ffffff')
-  const danger = token('--danger', '#c4341c', '#ef6a5a')
-  const warning = token('--warn', '#c47b16', '#e6a04a')
-  const success = token('--success', '#10b981', '#10b981')
-  const info = '#3b82f6'
-  const charts = dark
-    ? ['#2dd4bf', '#fbbf24', '#c084fc', '#fb7185', '#a3e635']
-    : ['#0d9488', '#d97706', '#9333ea', '#e11d48', '#65a30d']
-  const sans = readThemeToken('--font-sans', 'system-ui,-apple-system,"Segoe UI",sans-serif')
-  const mono = readThemeToken('--font-mono', 'ui-monospace,Menlo,Consolas,monospace')
-  return `:root{color-scheme:${dark ? 'dark' : 'light'};`
-    + `--background:${surface};--foreground:${text};--muted:${muted};--muted-foreground:${mutedText};`
-    + `--card:${soft};--card-foreground:${text};--popover:${surface};--popover-foreground:${text};`
-    + `--secondary:${muted};--secondary-foreground:${text};--border:${border};--input:${input};--ring:${accent};`
-    + `--primary:${accent};--primary-foreground:${onAccent};--accent:${accent};--accent-foreground:${onAccent};`
-    + `--destructive:${danger};--destructive-foreground:${onAccent};--warning:${warning};--warning-foreground:${dark ? '#fbbf24' : '#92400e'};`
-    + `--success:${success};--success-foreground:${dark ? '#34d399' : '#047857'};--info:${info};--info-foreground:${dark ? '#60a5fa' : '#1d4ed8'};`
-    + `--code-background:${muted};--code-foreground:${text};--chart-1:${accent};`
-    + charts.map((color, index) => `--chart-${index + 2}:${color};`).join('')
-    + `--radius:0.625rem;--font-sans:${sans};--font-mono:${mono}}`
-    + `html,body{margin:0;background:transparent}body{color:var(--foreground);font:14px/1.6 var(--font-sans);overflow-wrap:anywhere}a{color:var(--accent)}::selection{background:${accentSoft}}`
-}
-
-function themedFrameUrl(src: string): string {
-  let binary = ''
-  for (const byte of new TextEncoder().encode(htmlThemeCss())) binary += String.fromCharCode(byte)
-  const encoded = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-  return `${src.split('#', 1)[0]}#kivio-theme=${encoded}`
-}
 
 function postTheme(target: Window | null | undefined) {
   target?.postMessage({ [MESSAGE]: 'theme', value: htmlThemeCss() }, '*')
 }
 
+function postPatch(target: Window | null | undefined, html: string) {
+  target?.postMessage({ [MESSAGE]: 'patch', value: html }, '*')
+}
+
 export function HtmlFrame({
-  src, title: titleProp, initialHeight = 160, onSource, onOpenInBrowser, fullscreenHtml, failed = false, fallback = null,
+  src,
+  title: titleProp,
+  initialHeight = 160,
+  onSource,
+  onOpenInBrowser,
+  onSendPrompt,
+  fullscreenHtml,
+  liveHtml,
+  bordered = false,
+  failed = false,
+  fallback = null,
 }: {
   src: string | null
   title?: string
   initialHeight?: number
   onSource?: () => void
   onOpenInBrowser: (themeCss: string) => void
+  onSendPrompt?: (prompt: string) => void
   fullscreenHtml?: string
+  /** When set, streams incremental DOM patches into the mounted iframe without reloading it. */
+  liveHtml?: string
+  bordered?: boolean
   failed?: boolean
   fallback?: ReactNode
 }) {
@@ -79,6 +57,11 @@ export function HtmlFrame({
   const frameRef = useRef<HTMLIFrameElement>(null)
   const dialogFrameRef = useRef<HTMLIFrameElement>(null)
   const dialogRef = useRef<HTMLDialogElement>(null)
+  const liveLoadedRef = useRef(false)
+  const lastPatchAtRef = useRef(0)
+  const liveTimerRef = useRef<number | null>(null)
+  const latestLiveHtmlRef = useRef(liveHtml)
+  latestLiveHtmlRef.current = liveHtml
   const theme = useThemeKey()
   const inlineSrc = useMemo(() => src ? themedFrameUrl(src) : null, [src])
   const dialogSrc = fullscreenHtml === undefined ? src : dialogPreviewUrl
@@ -88,12 +71,41 @@ export function HtmlFrame({
     setHeight(clampHeight(initialHeight))
     setMeasured(false)
     setLoadFailed(false)
+    liveLoadedRef.current = false
   }, [src, initialHeight])
 
   useEffect(() => {
     postTheme(frameRef.current?.contentWindow)
     postTheme(dialogFrameRef.current?.contentWindow)
   }, [theme])
+
+  useEffect(() => {
+    if (liveHtml === undefined || !liveLoadedRef.current) return
+    const flush = () => {
+      liveTimerRef.current = null
+      lastPatchAtRef.current = Date.now()
+      const current = latestLiveHtmlRef.current
+      if (current !== undefined) {
+        postPatch(frameRef.current?.contentWindow, current)
+      }
+    }
+    const elapsed = Date.now() - lastPatchAtRef.current
+    if (elapsed >= LIVE_PATCH_INTERVAL_MS) {
+      if (liveTimerRef.current !== null) {
+        window.clearTimeout(liveTimerRef.current)
+        liveTimerRef.current = null
+      }
+      flush()
+    } else if (liveTimerRef.current === null) {
+      liveTimerRef.current = window.setTimeout(flush, LIVE_PATCH_INTERVAL_MS - elapsed)
+    }
+    return () => {
+      if (liveTimerRef.current !== null) {
+        window.clearTimeout(liveTimerRef.current)
+        liveTimerRef.current = null
+      }
+    }
+  }, [liveHtml])
 
   useEffect(() => {
     if (!fullscreen || fullscreenHtml === undefined) return
@@ -130,11 +142,17 @@ export function HtmlFrame({
       } else if (data[MESSAGE] === 'open' && typeof data.value === 'string'
         && /^https?:\/\//i.test(data.value) && navigator.userActivation?.isActive) {
         void api.openExternal(data.value).catch((error) => notifyError(`${t.chatMsgOpenLinkFailed}${String(error)}`))
+      } else if (data[MESSAGE] === 'prompt' && typeof data.value === 'string'
+        && onSendPrompt && navigator.userActivation?.isActive) {
+        const prompt = data.value.trim()
+        if (prompt && prompt.length <= MAX_PROMPT_CHARS) {
+          onSendPrompt(prompt)
+        }
       }
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [src, fullscreen, t.chatMsgOpenLinkFailed])
+  }, [src, fullscreen, onSendPrompt, t.chatMsgOpenLinkFailed])
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -152,14 +170,26 @@ export function HtmlFrame({
       referrerPolicy="no-referrer"
       className={className}
       style={frameHeight === undefined ? undefined : { height: frameHeight }}
-      onLoad={(event) => postTheme(event.currentTarget.contentWindow)}
+      onLoad={(event) => {
+        postTheme(event.currentTarget.contentWindow)
+        if (!isDialog) {
+          liveLoadedRef.current = true
+          if (latestLiveHtmlRef.current !== undefined) {
+            lastPatchAtRef.current = Date.now()
+            postPatch(event.currentTarget.contentWindow, latestLiveHtmlRef.current)
+          }
+        }
+      }}
       onError={() => isDialog ? setDialogFailed(true) : setLoadFailed(true)}
     />
   )
 
   return (
-    <ChatHeavyIsland minHeight={height} fallback={<div className="my-3" style={{ height }} />} eager>
-      <div className="group/html not-prose relative my-3" data-chat-async-pending={measured ? undefined : 'true'}>
+    <>
+      <div
+        className={`group/html not-prose relative my-3${bordered ? ' overflow-hidden rounded-[var(--radius-md)] border border-[var(--theme-surface-border)]' : ''}`}
+        data-chat-async-pending={measured ? undefined : 'true'}
+      >
         {inlineSrc ? frame(frameRef, inlineSrc, 'block w-full border-0 bg-transparent', false, height) : <div style={{ height }} />}
         <div className="absolute right-0 top-0 flex gap-0.5 rounded-md bg-[var(--theme-surface)] opacity-0 shadow-sm transition-opacity focus-within:opacity-100 group-hover/html:opacity-100">
           <IconButton size="sm" onClick={() => { setDialogPreviewUrl(null); setDialogFailed(false); setFullscreen(true) }} label={t.chatMsgFullscreen} disabled={!src}>
@@ -188,6 +218,6 @@ export function HtmlFrame({
             : <div role="status" className="p-4 text-[13px] text-[var(--text-muted)]">{t.chatMsgPageLoading}</div>}
         </dialog>
       ) : null}
-    </ChatHeavyIsland>
+    </>
   )
 }

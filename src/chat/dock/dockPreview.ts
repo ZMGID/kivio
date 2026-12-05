@@ -1,3 +1,8 @@
+import { createContext } from 'react'
+import type { DockTab } from './RightDock'
+
+export const ChatDockTabContext = createContext<((tab: DockTab) => void) | null>(null)
+
 // 消息区工具卡片「点文件名 / 点 +N -N」→ 右侧 dock 查看器 的单监听信道。
 // 模式同 composerInsert：同一时刻只有一个活跃 Chat 实例，单监听足够。
 type FileLinkPosition = { line?: number; conversationId?: string | null }
@@ -24,6 +29,7 @@ export type DockDiffPayload = {
   truncated?: boolean
   focusPath?: string
   conversationId?: string | null
+  turnMessageId?: string
 }
 type DiffListener = (payload: DockDiffPayload) => void
 

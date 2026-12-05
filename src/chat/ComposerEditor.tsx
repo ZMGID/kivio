@@ -408,36 +408,30 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
           dom.className = 'chat-composer-attachment-label'
           dom.contentEditable = 'false'
           const type = attachmentIn(node)?.type
-          const text = document.createTextNode('')
+          const name = document.createElement('span')
+          name.className = 'chat-composer-attachment-name'
+          const size = document.createElement('span')
+          size.className = 'chat-composer-attachment-size'
           const image = type === 'image' ? document.createElement('img') : null
-          const size = image ? document.createElement('span') : null
-          if (image && size) {
+          if (image) {
             const preview = document.createElement('span')
             preview.className = 'chat-composer-attachment-preview'
-            const name = document.createElement('span')
-            name.className = 'chat-composer-attachment-name'
-            name.append(text)
-            size.className = 'chat-composer-attachment-size'
-            dom.classList.add('is-image')
             image.alt = ''
             image.draggable = false
             image.hidden = true
             image.onload = () => { image.hidden = false }
             preview.append(image)
-            dom.append(preview, name, size)
-          } else {
-            dom.append(text)
+            dom.append(preview)
           }
+          dom.append(name, size)
           const update = (next: ProseNode, labels: readonly Decoration[]) => {
             const attachment = attachmentIn(next)
             if (!attachment || attachment.type !== type) return false
             if (dom.title !== attachment.name) dom.title = attachment.name
-            if (text.data !== attachment.name) text.data = attachment.name
-            if (size) {
-              const formatted = formatBytes(attachment.sizeBytes)
-              const label = formatted ? ` ${formatted}` : ''
-              if (size.textContent !== label) size.textContent = label
-            }
+            if (name.textContent !== attachment.name) name.textContent = attachment.name
+            const formatted = formatBytes(attachment.sizeBytes)
+            const label = formatted ? ` ${formatted}` : ''
+            if (size.textContent !== label) size.textContent = label
             if (image) {
               const thumbnail = labels[0]?.spec.thumbnail ?? null
               if (thumbnail !== image.getAttribute('src')) {

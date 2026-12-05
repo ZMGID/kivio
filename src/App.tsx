@@ -22,7 +22,6 @@ import {
 } from './chat/persistence'
 import { isChatPopoutPath } from './chat/popout/popoutRoutes'
 import { ChatErrorBoundary } from './chat/ChatErrorBoundary'
-import './styles/app.css'
 import './styles/translator.css'
 import { getTranslationLanguageOptions } from './settings/public/translationLanguages'
 
@@ -550,9 +549,12 @@ function App() {
   // 根据当前模式渲染对应视图
   if (mode === 'lens') {
     return (
-      <Suspense fallback={null}>
-        <Lens />
-      </Suspense>
+      <>
+        <AppNoticeHost lang={lang} />
+        <Suspense fallback={null}>
+          <Lens />
+        </Suspense>
+      </>
     )
   }
   const chatSuspenseFallback = (
@@ -584,15 +586,20 @@ function App() {
       </ChatWindowHost>
     )
   }
-  return <Translator
-    translateSource={translateSource}
-    lang={lang}
-    targetLang={targetLang}
-    onTargetLangChange={async value => {
-      const saved = await updateSettingsCached(current => ({ ...current, targetLang: value }))
-      setTargetLang(saved.targetLang)
-    }}
-  />
+  return (
+    <>
+      <AppNoticeHost lang={lang} />
+      <Translator
+        translateSource={translateSource}
+        lang={lang}
+        targetLang={targetLang}
+        onTargetLangChange={async value => {
+          const saved = await updateSettingsCached(current => ({ ...current, targetLang: value }))
+          setTargetLang(saved.targetLang)
+        }}
+      />
+    </>
+  )
 }
 
 export default App

@@ -354,21 +354,37 @@ pub fn persist_delivered_session(
 }
 
 /// Whether a user prompt recorded by a CLI is the visible Kivio prompt. Kivio may have wrapped it
-/// in `# Instructions … # User request` and appended attachment notes, so compare the user
-/// section and accept a trailing note. A blank visible prompt (image-only) never matches by text.
+/// in `<kivio_instructions> … <user_request>` (or legacy `# Instructions … # User request`) and
+/// appended attachment notes, so compare the user section and accept a trailing note. A blank
+/// visible prompt (image-only) never matches by text.
 pub(crate) fn native_prompt_matches(native_text: &str, visible_text: &str) -> bool {
     fn normalize_space(value: &str) -> String {
         value.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    fn extract_user_section(native_text: &str) -> std::borrow::Cow<'_, str> {
+        if let Some((_, rest)) = native_text.rsplit_once("<user_request>") {
+            let rest = rest.trim_start_matches(['\r', '\n', ' ', '\t']);
+            if let Some((inside, after)) = rest.rsplit_once("</user_request>") {
+                let inside = inside.trim_end_matches(['\r', '\n', ' ', '\t']);
+                let after = after.trim();
+                if after.is_empty() {
+                    return std::borrow::Cow::Borrowed(inside);
+                }
+                return std::borrow::Cow::Owned(format!("{inside} {after}"));
+            }
+            return std::borrow::Cow::Borrowed(rest);
+        }
+        if let Some((_, rest)) = native_text.rsplit_once("# User request") {
+            return std::borrow::Cow::Borrowed(rest.trim_start_matches(['\r', '\n', ' ', '\t']));
+        }
+        std::borrow::Cow::Borrowed(native_text)
     }
     let expected = normalize_space(visible_text);
     if expected.is_empty() {
         return false;
     }
-    let user = native_text
-        .rsplit_once("# User request")
-        .map(|(_, value)| value.trim_start_matches(['\r', '\n', ' ', '\t']))
-        .unwrap_or(native_text);
-    let actual = normalize_space(user);
+    let user = extract_user_section(native_text);
+    let actual = normalize_space(&user);
     actual == expected
         || actual
             .strip_prefix(&expected)
@@ -482,11 +498,19 @@ mod tests {
 
     #[test]
     fn native_prompt_matching_ignores_kivio_wrappers_and_notes() {
-        let wrapped = "# Instructions (read first)\n\nBe brief\n\n---\n\n# User request\n\nfix  the bug\n\n[attached: a.png]";
-        assert!(native_prompt_matches(wrapped, "fix the bug"));
+        let xml_wrapped = "<kivio_instructions>\nBe brief\n</kivio_instructions>\n\n<user_request>\nfix  the bug\n\n[attached: a.png]\n</user_request>";
+        assert!(native_prompt_matches(xml_wrapped, "fix the bug"));
+        let xml_trailing = "<kivio_instructions>\nBe brief\n</kivio_instructions>\n\n<user_request>\nfix  the bug\n</user_request>\n\n[attached: a.png]";
+        assert!(native_prompt_matches(xml_trailing, "fix the bug"));
+        let legacy_wrapped = "# Instructions (read first)\n\nBe brief\n\n---\n\n# User request\n\nfix  the bug\n\n[attached: a.png]";
+        assert!(native_prompt_matches(legacy_wrapped, "fix the bug"));
+        assert!(native_prompt_matches(
+            "fix  the bug\n\n[attached: a.png]",
+            "fix the bug"
+        ));
         // A trailing note may follow the prompt, but not the rest of a word.
-        assert!(!native_prompt_matches(wrapped, "fix the bu"));
-        assert!(!native_prompt_matches(wrapped, "fix a bug"));
+        assert!(!native_prompt_matches(xml_wrapped, "fix the bu"));
+        assert!(!native_prompt_matches(xml_wrapped, "fix a bug"));
         assert!(!native_prompt_matches("anything", "  "));
     }
 

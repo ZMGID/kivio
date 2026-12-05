@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { flushSync } from 'react-dom'
 import { Loader2, Copy, Check, Square, Image as ImageIcon, ArrowUp, History as HistoryIcon, ChevronDown, MousePointer2, Code, Eye, MessageSquarePlus } from 'lucide-react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { api, type LensStreamPayload, type LensTranslateStreamPayload, type LensReplaceStreamPayload, type LensWindowInfo, type LensWebSearchPayload } from './api/tauri'
 import { getSettingsCached, setTranslateCardSizeCached } from './api/settingsCache'
-import { ChatMarkdown } from './chat/ChatMarkdown'
 import { Button } from './components/Button'
+import { notifyError } from './components/appNoticeStore'
 import { i18n, type Lang } from './components/i18n'
-import { isWebSearchConfigured } from './settings/webSearch'
+import { isWebSearchConfigured } from './settings/public/webSearch'
 import { copyToClipboard } from './utils/clipboard'
+
+const ChatMarkdown = lazy(() => import('./chat/public/markdown').then((module) => ({ default: module.ChatMarkdown })))
 
 import type { AnnotationKind, BarRect, HistoryItem, Metrics, Mode, Point, Stage, TranslateCardDrag } from './lens/types'
 import { ArrowSvg } from './lens/ArrowSvg'
@@ -1395,8 +1397,9 @@ export default function Lens() {
     const transferToChat = mode === 'chat' && sendToChatRef.current !== false
     if (transferToChat) {
       // 发送到 AI 客户端：不要切到 'answering'（那会让窗口高度加上 answer 区 → 浮窗展开）。
-      // 内容 owner 保持浮窗紧凑、处理标注与发送，并在成功后触发窗口关闭。
-      await handoff({ question: userContent, close: closeAfterReset })
+      // 内容 owner 保持浮窗紧凑、处理标注与发送，并在成功后触发窗口关闭；失败时恢复用户输入。
+      const ok = await handoff({ question: userContent, close: closeAfterReset })
+      if (!ok && question) editInput(question)
       return
     }
 
@@ -1468,6 +1471,7 @@ export default function Lens() {
       if (!isTokenCurrent(token)) return
       if (!result.success) {
         console.error('[lens-annotate] copy failed:', result.error)
+        notifyError(result.error || (lang === 'zh' ? '复制标注图片失败' : 'Failed to copy annotated image'))
         return
       }
       setAnnotationCopied(true)
@@ -1475,6 +1479,7 @@ export default function Lens() {
       void closeAfterReset({ token, delayMs: 450 })
     } catch (err) {
       console.error('[lens-annotate] copy failed:', err)
+      notifyError(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -1499,11 +1504,13 @@ export default function Lens() {
       if (!isTokenCurrent(token)) return
       if (!result.success) {
         console.error('[lens-annotate] save failed:', result.error)
+        notifyError(result.error || (lang === 'zh' ? '保存标注图片失败' : 'Failed to save annotated image'))
         return
       }
       await closeAfterReset()
     } catch (err) {
       console.error('[lens-annotate] save failed:', err)
+      notifyError(err instanceof Error ? err.message : String(err))
     } finally {
       if (isTokenCurrent(token)) setAnnotationSaving(false)
     }
@@ -2115,6 +2122,10 @@ export default function Lens() {
                   type="button"
                   onClick={toggleDraw}
                   disabled={!imagePreview}
+                  aria-label={imagePreview
+                    ? (drawMode ? t.lensArrowToggleOff : t.lensArrowToggle)
+                    : t.lensArrowDisabledHint}
+                  aria-pressed={drawMode}
                   title={imagePreview
                     ? (drawMode ? t.lensArrowToggleOff : t.lensArrowToggle)
                     : t.lensArrowDisabledHint}
@@ -2155,6 +2166,8 @@ export default function Lens() {
               <button
                 type="button"
                 onClick={() => setHistoryOpen(o => !o)}
+                aria-label={t.lensHistory}
+                aria-expanded={historyOpen}
                 className="flex items-center gap-1 h-9 px-2.5 rounded-lg text-neutral-600 hover:bg-neutral-900/[0.05] transition-colors"
                 title={t.lensHistory}
               >
@@ -2232,9 +2245,11 @@ export default function Lens() {
               type="button"
               onClick={() => void handleSend()}
               disabled={sendDisabled}
-              className={`shrink-0 w-10 h-10 rounded-xl flex items-center justify-center transition-[background-color,transform] active:scale-95 ${
+              aria-label={t.lensHintSend}
+              title={t.lensHintSend}
+              className={`shrink-0 w-10 h-10 rounded-xl flex items-center justify-center transition-[background-color,transform] active:scale-95 motion-reduce:active:scale-100 ${
                 !sendDisabled
-                  ? 'bg-accent hover:bg-accent-hover hover:scale-105'
+                  ? 'bg-accent hover:bg-accent-hover hover:scale-105 motion-reduce:hover:scale-100'
                   : 'bg-neutral-200 cursor-not-allowed'
               }`}
             >
@@ -2257,7 +2272,7 @@ export default function Lens() {
 
           {/* answer 区：absolute 展开在对话栏上方或下方（自适应空间），渲染整个 chat list（多轮对话） */}
           <div
-            className="absolute left-0 right-0 rounded-2xl overflow-hidden window-frosted lens-floating-surface transition-all ease-out select-text"
+            className="absolute left-0 right-0 rounded-2xl overflow-hidden window-frosted lens-floating-surface transition-[opacity,transform,height] ease-kv-out select-text"
             style={{
               top: answerLayout.placeAbove ? undefined : 'calc(100% + 8px)',
               bottom: answerLayout.placeAbove ? 'calc(100% + 8px)' : undefined,
@@ -2365,7 +2380,9 @@ export default function Lens() {
                                 {m.content}
                               </pre>
                             ) : (
-                              <ChatMarkdown content={m.content} variant="lens" />
+                              <Suspense fallback={<div className="whitespace-pre-wrap break-words text-[13px] leading-6">{m.content}</div>}>
+                                <ChatMarkdown content={m.content} variant="lens" />
+                              </Suspense>
                             )
                           ) : isLast && streaming && !m.reasoning && !searchInProgress ? (
                             <div className="not-prose flex items-center gap-2 text-neutral-500">
@@ -2460,7 +2477,9 @@ export default function Lens() {
               <>
                 {/* 译文区（主体）：合并模式下分隔符前的所有 delta 都属于这块，先于原文出现 */}
                 {translateText ? (
-                  <ChatMarkdown content={translateText} variant="lens" />
+                  <Suspense fallback={<div className="whitespace-pre-wrap break-words text-[13px] leading-6">{translateText}</div>}>
+                    <ChatMarkdown content={translateText} variant="lens" />
+                  </Suspense>
                 ) : (
                   <div className="space-y-2">
                     <div className="h-3.5 rounded bg-gradient-to-r from-neutral-200 via-neutral-100 to-neutral-200 bg-[length:200%_100%] animate-[shimmer_1.4s_linear_infinite]" />
@@ -2472,7 +2491,9 @@ export default function Lens() {
                 {translateOriginal && mode !== 'translateText' && (
                   <>
                     <div className="border-t border-neutral-900/[0.05] -mx-3.5 my-3" />
-                    <ChatMarkdown content={translateOriginal} variant="lens-muted" />
+                    <Suspense fallback={<div className="whitespace-pre-wrap break-words text-[12px] leading-5 text-neutral-500">{translateOriginal}</div>}>
+                      <ChatMarkdown content={translateOriginal} variant="lens-muted" />
+                    </Suspense>
                   </>
                 )}
               </>

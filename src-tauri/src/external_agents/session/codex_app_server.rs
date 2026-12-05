@@ -124,6 +124,7 @@ fn runtime_workspace_roots(cwd: &str, extra: &[String]) -> Vec<String> {
 /// path, or a capsule that did not exist when the thread was created). Model / sandbox for this
 /// turn go on `turn/start`. `excludeTurns` (0.148+) skips full-history hydration — deprecated for
 /// paginated threads since 0.155 — and we only read `thread.id` back anyway.
+#[cfg(test)]
 fn build_codex_thread_params(
     cwd: &str,
     sandbox_mode: &str,
@@ -132,11 +133,39 @@ fn build_codex_thread_params(
     resume_thread: Option<&str>,
     mcp: Option<(&str, &str)>,
 ) -> (&'static str, Value) {
+    build_codex_thread_params_with_instructions(
+        cwd,
+        sandbox_mode,
+        approval_policy,
+        model,
+        resume_thread,
+        mcp,
+        None,
+    )
+}
+
+fn build_codex_thread_params_with_instructions(
+    cwd: &str,
+    sandbox_mode: &str,
+    approval_policy: &str,
+    model: Option<&str>,
+    resume_thread: Option<&str>,
+    mcp: Option<(&str, &str)>,
+    developer_instructions: Option<&str>,
+) -> (&'static str, Value) {
+    let developer_instructions = developer_instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if let Some(tid) = resume_thread.filter(|tid| !tid.is_empty()) {
-        return (
-            "thread/resume",
-            json!({ "threadId": tid, "excludeTurns": true, "config": codex_thread_config(mcp) }),
-        );
+        let mut params = json!({
+            "threadId": tid,
+            "excludeTurns": true,
+            "config": codex_thread_config(mcp),
+        });
+        if let Some(instructions) = developer_instructions {
+            params["developerInstructions"] = json!(instructions);
+        }
+        return ("thread/resume", params);
     }
     let cwd_abs = absolute_workspace_path(cwd);
     let mut params = json!({});
@@ -149,6 +178,9 @@ fn build_codex_thread_params(
     params["approvalPolicy"] = json!(approval_policy);
     if let Some(model) = model {
         params["model"] = json!(model);
+    }
+    if let Some(instructions) = developer_instructions {
+        params["developerInstructions"] = json!(instructions);
     }
     ("thread/start", params)
 }
@@ -222,7 +254,7 @@ pub(crate) fn normalize_codex_sandbox(sandbox: Option<&str>) -> &'static str {
 pub(crate) const CODEX_PLAN_MODE: &str = "plan";
 
 /// 线程握手用的真实沙盒档：计划档只读。
-fn codex_thread_sandbox(tier: &str) -> &'static str {
+pub(crate) fn codex_thread_sandbox(tier: &str) -> &'static str {
     match tier {
         CODEX_PLAN_MODE => "read-only",
         "danger-full-access" => "danger-full-access",
@@ -570,6 +602,20 @@ fn map_codex_notification(
             if let Some(to) = params.get("toModel").and_then(Value::as_str) {
                 sink(UnifiedAgentEvent::StatusNote {
                     text: format!("已改道到 {to}"),
+                });
+            }
+        }
+        "thread/name/updated" => {
+            if let Some(title) = params
+                .get("threadName")
+                .or_else(|| params.get("name"))
+                .or_else(|| params.get("sessionName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+            {
+                sink(UnifiedAgentEvent::SessionTitle {
+                    title: title.to_string(),
                 });
             }
         }
@@ -1473,8 +1519,11 @@ fn emit_plan_update(params: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
 // 状态都记在 `emitted_tools` 里（按键前缀区分），重放 item/started + item/completed 时幂等。
 
 const CODEX_SUBAGENT_THREAD: &str = "codex-subagent-thread:";
+const CODEX_SUBAGENT_BIND: &str = "codex-subagent-bind:";
+const CODEX_SUBAGENT_RESUME: &str = "codex-subagent-resume:";
 const CODEX_SUBAGENT_DONE: &str = "codex-subagent-done:";
 const CODEX_SUBAGENT_TITLE_CHARS: usize = 72;
+const CODEX_CHILD_STEPS_MAX: usize = 20;
 /// 后台任务面板用它认出 Codex 子代理（OpenAI 图标、显示名而不是整段任务）。
 const CODEX_SUBAGENT_TASK_KIND: &str = "codex_agent";
 
@@ -1531,8 +1580,8 @@ fn codex_subagent_title(agent_path: Option<&str>, prompt: &str) -> String {
     title
 }
 
-/// 登记一个子线程：首次见到时建卡（`card_id` 未建过才发 ToolUse），派出回执让卡保持运行
-/// 并绑定线程 id，后台任务面板同步登记。重复调用无副作用。
+/// 登记一张子代理卡与子线程的绑定：首次见到 `card_id` 时建卡，随后若 `item/completed`
+/// 补齐了 `model` / `receiverThreadId` 则更新入参，并发出派出回执与后台任务运行态。
 fn register_codex_subagent(
     card_id: &str,
     thread_id: &str,
@@ -1542,21 +1591,30 @@ fn register_codex_subagent(
     emitted_tools: &mut HashSet<String>,
     sink: &mut dyn FnMut(UnifiedAgentEvent),
 ) {
-    if emitted_tools.insert(card_id.to_string()) {
+    let input = json!({
+        "provider": "codex",
+        "description": title,
+        "prompt": prompt,
+        "model": model,
+        "receiverThreadId": thread_id,
+    });
+    let first_card = emitted_tools.insert(card_id.to_string());
+    if first_card {
         sink(UnifiedAgentEvent::ToolUse {
             id: card_id.to_string(),
             name: "subagent".to_string(),
-            input: json!({
-                "provider": "codex",
-                "description": title,
-                "prompt": prompt,
-                "model": model,
-                "receiverThreadId": thread_id,
-            }),
+            input: input.clone(),
         });
     }
-    if !emitted_tools.insert(format!("{CODEX_SUBAGENT_THREAD}{thread_id}")) {
+    emitted_tools.insert(format!("{CODEX_SUBAGENT_THREAD}{thread_id}"));
+    if !emitted_tools.insert(format!("{CODEX_SUBAGENT_BIND}{card_id}:{thread_id}")) {
         return;
+    }
+    if !first_card {
+        sink(UnifiedAgentEvent::ToolInputUpdated {
+            tool_use_id: card_id.to_string(),
+            input,
+        });
     }
     sink(UnifiedAgentEvent::ToolResult {
         tool_use_id: card_id.to_string(),
@@ -1629,7 +1687,8 @@ fn emit_collab_tool_call(
     let Some(id) = item_id(item) else {
         return;
     };
-    if collab_tool_kind(item) == "spawnagent" {
+    let kind = collab_tool_kind(item);
+    if kind == "spawnagent" {
         let prompt = map_str(item, "prompt").unwrap_or("");
         let title = codex_subagent_title(None, prompt);
         let model = map_str(item, "model");
@@ -1674,6 +1733,42 @@ fn emit_collab_tool_call(
                 sink,
             );
         }
+    } else if matches!(kind.as_str(), "sendinput" | "resumeagent") {
+        let prompt = map_str(item, "prompt")
+            .or_else(|| map_str(item, "message"))
+            .unwrap_or("");
+        let title = codex_subagent_title(None, prompt);
+        let model = map_str(item, "model");
+        let children = collab_child_ids(item);
+        for (index, thread_id) in children.iter().enumerate() {
+            let card_id = if index == 0 {
+                id.clone()
+            } else {
+                format!("{id}:{thread_id}")
+            };
+            let resume_key = format!("{CODEX_SUBAGENT_RESUME}{card_id}:{thread_id}");
+            let done_key = format!("{CODEX_SUBAGENT_DONE}{thread_id}");
+            // 仅当目标子线程尚未登记或上一轮已终态收尾时，为新一轮续跑建卡并清掉终态锁；
+            // 同轮运行中途的 sendInput 只做引导，不抢原卡归属。
+            let restarting = emitted_tools.contains(&resume_key)
+                || !codex_subagent_known(emitted_tools, thread_id)
+                || emitted_tools.remove(&done_key);
+            if restarting {
+                emitted_tools.insert(resume_key);
+                register_codex_subagent(
+                    &card_id,
+                    thread_id,
+                    if title.is_empty() { "subagent" } else { &title },
+                    prompt,
+                    model,
+                    emitted_tools,
+                    sink,
+                );
+            }
+        }
+        // sendInput / resumeAgent 完成帧里的 agentsStates 仍是唤醒前的旧快照（常为上一轮的
+        // completed + 旧回答），不能拿它提前关掉刚唤醒的卡；真正终态由随后的 wait 或子线程事件给出。
+        return;
     }
     if !include_result {
         return;
@@ -1719,21 +1814,80 @@ fn emit_subagent_activity(
     }
 }
 
-/// 子线程（子代理）在这条连接上的状态。子线程的通知不进父回答，只取两样：
-/// 最新一条回答（子代理终态没带摘要时补上，新版协议的 `agentsStates` 常为空），
-/// 以及在跑的 turn（后台任务面板「停止」时打断它）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChildThreadUpdate {
+    thread_id: String,
+    preview: String,
+    steps: Vec<String>,
+}
+
+fn codex_child_tool_step(item: &Value) -> Option<String> {
+    let kind = json_str(item, "type")?;
+    let label = match kind {
+        "commandExecution" => {
+            let cmd = json_str(item, "command")?;
+            format!(
+                "Bash {}",
+                cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        }
+        "mcpToolCall" => {
+            let tool = json_str(item, "tool").unwrap_or("mcp");
+            match json_str(item, "server") {
+                Some(server) if !server.is_empty() => format!("{server}/{tool}"),
+                _ => tool.to_string(),
+            }
+        }
+        "dynamicToolCall" => json_str(item, "tool")?.to_string(),
+        "fileChange" => {
+            let first_path = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .and_then(|changes| changes.first())
+                .and_then(|change| json_str(change, "path"));
+            match first_path {
+                Some(path) => format!("Edit {path}"),
+                None => "Edit".to_string(),
+            }
+        }
+        "webSearch" => match json_str(item, "query") {
+            Some(query) => format!("Search {query}"),
+            None => "Search".to_string(),
+        },
+        _ => return None,
+    };
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let count = trimmed.chars().count();
+    Some(if count <= 240 {
+        trimmed.to_string()
+    } else {
+        let mut head: String = trimmed.chars().take(239).collect();
+        head.push('…');
+        head
+    })
+}
+
+/// 子线程（子代理）在这条连接上的状态。子线程的通知不进父回答，只取：
+/// 最新一条回答（子代理终态没带摘要时补上，新版协议的 `agentsStates` 常为空）、
+/// 工具步骤摘要，以及在跑的 turn（后台任务面板「停止」时打断它）。
 #[derive(Default)]
 struct CodexChildThreads {
     replies: HashMap<String, String>,
+    steps: HashMap<String, Vec<String>>,
     turns: HashMap<String, String>,
 }
 
 impl CodexChildThreads {
-    /// 记下一条子线程通知；子线程的一条回答完成时返回 `(子线程 id, 正文)`。
-    fn observe(&mut self, method: &str, params: &Value) -> Option<(String, String)> {
+    /// 记下一条子线程通知；产生可展示的回答或步骤变化时返回进度快照。
+    fn observe(&mut self, method: &str, params: &Value) -> Option<ChildThreadUpdate> {
         let thread_id = json_str(params, "threadId")?.to_string();
         match method {
             "turn/started" => {
+                self.replies.remove(&thread_id);
+                self.steps.remove(&thread_id);
                 if let Some(turn) = params.pointer("/turn/id").and_then(Value::as_str) {
                     self.turns.insert(thread_id, turn.to_string());
                 }
@@ -1743,6 +1897,26 @@ impl CodexChildThreads {
                 self.turns.remove(&thread_id);
                 None
             }
+            "item/started" => {
+                let item = params.get("item")?;
+                let step = codex_child_tool_step(item)?;
+                let entry = self.steps.entry(thread_id.clone()).or_default();
+                if entry.last() == Some(&step) {
+                    return None;
+                }
+                entry.push(step);
+                if entry.len() > CODEX_CHILD_STEPS_MAX {
+                    let drop = entry.len() - CODEX_CHILD_STEPS_MAX;
+                    entry.drain(0..drop);
+                }
+                let steps = entry.clone();
+                let preview = self.replies.get(&thread_id).cloned().unwrap_or_default();
+                Some(ChildThreadUpdate {
+                    thread_id,
+                    preview,
+                    steps,
+                })
+            }
             "item/completed" => {
                 let item = params.get("item")?;
                 if json_str(item, "type") != Some("agentMessage") {
@@ -1750,7 +1924,12 @@ impl CodexChildThreads {
                 }
                 let text = json_str(item, "text")?.to_string();
                 self.replies.insert(thread_id.clone(), text.clone());
-                Some((thread_id, text))
+                let steps = self.steps.get(&thread_id).cloned().unwrap_or_default();
+                Some(ChildThreadUpdate {
+                    thread_id,
+                    preview: text,
+                    steps,
+                })
             }
             _ => None,
         }
@@ -2030,6 +2209,30 @@ impl CodexAppServerSession {
         resume_thread: Option<&str>,
         mcp: Option<(&str, &str)>,
     ) -> Result<Self, String> {
+        Self::connect_with_instructions(
+            resolved_bin,
+            args,
+            cwd,
+            model,
+            sandbox,
+            resume_thread,
+            mcp,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_with_instructions(
+        resolved_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        model: Option<&str>,
+        sandbox: Option<&str>,
+        resume_thread: Option<&str>,
+        mcp: Option<(&str, &str)>,
+        developer_instructions: Option<&str>,
+    ) -> Result<Self, String> {
         let tier = normalize_codex_sandbox(sandbox);
         let sandbox_mode = codex_thread_sandbox(tier);
         let approval_policy = codex_approval_policy(Some(sandbox_mode));
@@ -2089,13 +2292,14 @@ impl CodexAppServerSession {
                 ensure_windows_sandbox(&mut reader, &mut stdin, &cwd_str, &mut next_id).await;
             }
 
-            let (method, params) = build_codex_thread_params(
+            let (method, params) = build_codex_thread_params_with_instructions(
                 &cwd_str,
                 sandbox_mode,
                 approval_policy,
                 chosen_model,
                 resume_thread.filter(|t| !t.is_empty()),
                 mcp,
+                developer_instructions,
             );
             let thread_rpc_id = next_id;
             next_id += 1;
@@ -2267,6 +2471,12 @@ impl CodexAppServerSession {
         self.child.id()
     }
 
+    pub(crate) fn apply_turn_sandbox(&mut self, sandbox: Option<&str>) {
+        if let Some(sandbox) = sandbox {
+            self.plan_mode = normalize_codex_sandbox(Some(sandbox)) == CODEX_PLAN_MODE;
+        }
+    }
+
     /// Run one turn over the live thread. Emits events into `events`; polls `control` so an
     /// incoming `Cancel` sends `turn/interrupt` (without killing the process). Does NOT close stdin.
     pub async fn run_turn(
@@ -2300,7 +2510,9 @@ impl CodexAppServerSession {
                         break result.map_err(|_| "加载 Codex Skill 超时，请重试。".to_string())??;
                     }
                     command = control.recv() => match command {
-                        Some(SessionCommand::Cancel) => return Err("cancelled".into()),
+                        Some(SessionCommand::Cancel) => {
+                            return Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.into());
+                        }
                         Some(SessionCommand::Close) | None => return Err("closed".into()),
                         Some(SessionCommand::Steer { accepted, .. }) => { let _ = accepted.send(false); }
                         Some(SessionCommand::RunTurn { done, .. }) => { let _ = done.send(Err("session busy".into())); }
@@ -2364,19 +2576,35 @@ impl CodexAppServerSession {
             (String, String, oneshot::Sender<bool>),
         > = std::collections::HashMap::new();
         let mut pending_requests = std::collections::HashMap::<String, CodexPendingRequest>::new();
+        let mut cancel_deadline: Option<tokio::time::Instant> = None;
+        let mut interrupt_rpc_id: Option<u64> = None;
+        let mut interrupt_acked = false;
+        let mut turn_settled = false;
+        let mut turn_rpc_settled = false;
         loop {
             match control.try_recv() {
                 Ok(SessionCommand::Cancel) => {
-                    let iid = self.next_id;
-                    self.next_id += 1;
-                    let _ = write_rpc(
-                        &mut self.stdin,
-                        iid,
-                        "turn/interrupt",
-                        turn_interrupt_params(&self.thread_id, self.active_turn_id.as_deref()),
-                    )
-                    .await;
-                    return Err("cancelled".to_string());
+                    for (_, (_, _, accepted)) in pending_steers.drain() {
+                        let _ = accepted.send(false);
+                    }
+                    for (interaction_id, request) in pending_requests.drain() {
+                        if answer_pending_codex_request(&mut self.stdin, &request, None)
+                            .await
+                            .is_err()
+                        {
+                            return Err(
+                                crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                    .to_string(),
+                            );
+                        }
+                        let _ = events
+                            .send(UnifiedAgentEvent::InteractionResolved { interaction_id })
+                            .await;
+                    }
+                    if cancel_deadline.is_none() {
+                        cancel_deadline =
+                            Some(tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT);
+                    }
                 }
                 Ok(SessionCommand::Close) => return Err("closed".to_string()),
                 Ok(SessionCommand::Steer {
@@ -2391,8 +2619,8 @@ impl CodexAppServerSession {
                     // turn id —— 那是服务端给的字符串，不是我们的 JSON-RPC 请求 id，所以只能
                     // 从通知里抓（每条通知的 params 都带 turnId）。还没抓到就说明这一轮还没
                     // 真正开始，此时无从注入，回 false 让调用方按普通消息在轮末发。
-                    match self.active_turn_id.clone() {
-                        Some(expected_turn_id) => {
+                    match (cancel_deadline, self.active_turn_id.clone()) {
+                        (None, Some(expected_turn_id)) => {
                             let rpc_id = self.next_id;
                             self.next_id += 1;
                             let mut input = vec![json!({ "type": "text", "text": text })];
@@ -2413,7 +2641,7 @@ impl CodexAppServerSession {
                                 }
                             }
                         }
-                        None => {
+                        _ => {
                             let _ = accepted.send(false);
                         }
                     }
@@ -2488,24 +2716,95 @@ impl CodexAppServerSession {
                 }
             }
 
-            let line = match timeout(Duration::from_millis(200), self.reader.next_line()).await {
+            if let Some(deadline) = cancel_deadline {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(
+                        crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string(),
+                    );
+                }
+                if interrupt_rpc_id.is_none() && !turn_settled {
+                    if let Some(active_turn) = self.active_turn_id.clone() {
+                        let iid = self.next_id;
+                        self.next_id += 1;
+                        if write_rpc(
+                            &mut self.stdin,
+                            iid,
+                            "turn/interrupt",
+                            turn_interrupt_params(&self.thread_id, Some(active_turn.as_str())),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return Err(
+                                crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                    .to_string(),
+                            );
+                        }
+                        interrupt_rpc_id = Some(iid);
+                    }
+                }
+            }
+
+            let read_window = cancel_deadline.map_or(Duration::from_millis(200), |deadline| {
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(Duration::from_millis(200))
+            });
+            let line = match timeout(read_window, self.reader.next_line()).await {
                 Ok(Ok(Some(l))) => l,
                 Ok(Ok(None)) => {
+                    if cancel_deadline.is_some() {
+                        return Err(
+                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                .to_string(),
+                        );
+                    }
                     return Err(turn_state
                         .terminal_error
                         .take()
-                        .unwrap_or_else(|| "codex app-server exited mid-turn".to_string()))
+                        .unwrap_or_else(|| "codex app-server exited mid-turn".to_string()));
                 }
-                Ok(Err(e)) => return Err(e.to_string()),
+                Ok(Err(e)) => {
+                    if cancel_deadline.is_some() {
+                        return Err(
+                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                .to_string(),
+                        );
+                    }
+                    return Err(e.to_string());
+                }
                 Err(_) => continue,
             };
             if line.trim().is_empty() {
                 continue;
             }
-            let value: Value = serde_json::from_str(line.trim())
-                .map_err(|error| format!("invalid Codex JSON: {error}"))?;
-            let frame = decode_codex_frame(&value)?;
+            let value: Value = serde_json::from_str(line.trim()).map_err(|error| {
+                if cancel_deadline.is_some() {
+                    crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string()
+                } else {
+                    format!("invalid Codex JSON: {error}")
+                }
+            })?;
+            let frame = decode_codex_frame(&value).map_err(|error| {
+                if cancel_deadline.is_some() {
+                    crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string()
+                } else {
+                    error
+                }
+            })?;
             if let CodexFrame::Request { method, id, params } = frame {
+                if cancel_deadline.is_some() {
+                    if decline_codex_server_request(&mut self.stdin, method, id, params)
+                        .await
+                        .is_err()
+                    {
+                        return Err(
+                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                .to_string(),
+                        );
+                    }
+                    continue;
+                }
                 queue_codex_server_request(
                     &mut self.stdin,
                     method,
@@ -2550,14 +2849,14 @@ impl CodexAppServerSession {
                         "configWarning" | "deprecationNotice" | "account/rateLimits/updated"
                     );
                 if !own_thread && !connection_notice {
-                    if let Some((thread_id, text)) = self.child_threads.observe(method, &params) {
-                        if codex_subagent_known(&self.emitted_tools, &thread_id) {
+                    if let Some(update) = self.child_threads.observe(method, &params) {
+                        if codex_subagent_known(&self.emitted_tools, &update.thread_id) {
                             let _ = events
                                 .send(UnifiedAgentEvent::SubagentProgress {
-                                    task_id: thread_id,
+                                    task_id: update.thread_id,
                                     status: "running".to_string(),
-                                    preview: text,
-                                    steps: Vec::new(),
+                                    preview: update.preview,
+                                    steps: update.steps,
                                 })
                                 .await;
                         }
@@ -2615,11 +2914,27 @@ impl CodexAppServerSession {
                     CodexMapResult::Continue => {}
                     CodexMapResult::TurnEnded => {
                         self.active_turn_id = None;
-                        return Ok(());
+                        if cancel_deadline.is_some() {
+                            turn_settled = true;
+                            if turn_rpc_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked)
+                            {
+                                return Err("cancelled".to_string());
+                            }
+                        } else {
+                            return Ok(());
+                        }
                     }
                     CodexMapResult::TurnFailed(message) => {
                         self.active_turn_id = None;
-                        return Err(message);
+                        if cancel_deadline.is_some() {
+                            turn_settled = true;
+                            if turn_rpc_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked)
+                            {
+                                return Err("cancelled".to_string());
+                            }
+                        } else {
+                            return Err(message);
+                        }
                     }
                 }
                 continue;
@@ -2628,8 +2943,15 @@ impl CodexAppServerSession {
                 unreachable!()
             };
             if let Some(rpc_id) = id.as_u64() {
+                if interrupt_rpc_id == Some(rpc_id) {
+                    interrupt_acked = true;
+                    if turn_settled && turn_rpc_settled {
+                        return Err("cancelled".to_string());
+                    }
+                    continue;
+                }
                 if let Some((steer_id, steer_text, accepted)) = pending_steers.remove(&rpc_id) {
-                    let ok = outcome.is_ok();
+                    let ok = cancel_deadline.is_none() && outcome.is_ok();
                     let _ = accepted.send(ok);
                     if ok {
                         let _ = events
@@ -2643,6 +2965,30 @@ impl CodexAppServerSession {
                 }
             }
             if id != &json!(turn_id) {
+                continue;
+            }
+            turn_rpc_settled = true;
+            if cancel_deadline.is_some() {
+                if let Ok(result) = outcome {
+                    if let Some(turn) = result
+                        .pointer("/turn/id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        if self.active_turn_id.is_none() {
+                            self.seen_turn_ids.insert(turn.to_string());
+                            self.active_turn_id = Some(turn.to_string());
+                        }
+                    }
+                    if turn_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked) {
+                        return Err("cancelled".to_string());
+                    }
+                } else {
+                    turn_settled = true;
+                    if interrupt_rpc_id.is_none_or(|_| interrupt_acked) {
+                        return Err("cancelled".to_string());
+                    }
+                }
                 continue;
             }
             let result = outcome.map_err(|error| codex_error_message(error))?;
@@ -2684,11 +3030,38 @@ impl CodexAppServerSession {
     }
 }
 
+const CODEX_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_200);
+
 struct CodexPendingRequest {
     id: Value,
     method: String,
     params: Value,
     deadline: Option<tokio::time::Instant>,
+}
+
+async fn decline_codex_server_request(
+    stdin: &mut (impl AsyncWrite + Unpin),
+    method: &str,
+    id: &Value,
+    params: &Value,
+) -> Result<(), String> {
+    let interaction = method == "item/tool/requestUserInput" || is_codex_elicitation(method);
+    let approval = is_codex_tool_approval(method);
+    if !interaction && !approval {
+        return write_rpc_result(
+            stdin,
+            id,
+            approval_deny_response(method, false).unwrap_or_else(unknown_server_request_result),
+        )
+        .await;
+    }
+    let request = CodexPendingRequest {
+        id: id.clone(),
+        method: method.to_string(),
+        params: params.clone(),
+        deadline: None,
+    };
+    answer_pending_codex_request(stdin, &request, None).await
 }
 
 async fn queue_codex_server_request(
@@ -3697,6 +4070,7 @@ pub fn spawn_codex_session_actor(
                     prompt,
                     model,
                     reasoning,
+                    sandbox,
                     images,
                     extra_writable_roots,
                     events,
@@ -3709,6 +4083,7 @@ pub fn spawn_codex_session_actor(
                         let _ = done.send(Err("cancelled".into()));
                         continue;
                     }
+                    session.apply_turn_sandbox(sandbox.as_deref());
                     // Invariant (A4): `run_turn` sends every `event` before returning, and mpsc
                     // preserves order, so the caller's post-`done` drain sees them all. `done.send`
                     // stays LAST.
@@ -3726,7 +4101,11 @@ pub fn spawn_codex_session_actor(
                             cancelled.as_ref(),
                         )
                         .await;
-                    let closed = result.as_ref().err().is_some_and(|error| error == "closed");
+                    let closed = result.as_ref().err().is_some_and(|error| {
+                        error == "closed"
+                            || error
+                                == crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                    });
                     let _ = done.send(result);
                     if closed {
                         session.close().await;
@@ -4065,6 +4444,7 @@ mod tests {
                     prompt: "SECRET-prompt".into(),
                     model: None,
                     reasoning: None,
+                    sandbox: None,
                     images: vec![],
                     extra_writable_roots: vec![],
                     events,
@@ -5191,6 +5571,7 @@ mod tests {
                     prompt: prompt.to_string(),
                     model: None,
                     reasoning: None,
+                    sandbox: None,
                     images: vec![],
                     extra_writable_roots: vec![],
                     events: etx,
@@ -5391,6 +5772,18 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| matches!(event, UnifiedAgentEvent::Usage { .. })));
+    }
+
+    #[test]
+    fn thread_name_updated_emits_session_title() {
+        let (events, _) = collect(
+            "thread/name/updated",
+            r#"{"threadId":"t","threadName":"  Fix auth redirect  "}"#,
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::SessionTitle { title } if title == "Fix auth redirect"
+        )));
     }
 
     fn only_usage(events: &[UnifiedAgentEvent]) -> crate::chat::model::ModelUsage {
@@ -5757,6 +6150,7 @@ mod tests {
             UnifiedAgentEvent::BackgroundTask { .. } => "BackgroundTask",
             UnifiedAgentEvent::TodoWrite { .. } => "TodoWrite",
             UnifiedAgentEvent::SubagentProgress { .. } => "SubagentProgress",
+            UnifiedAgentEvent::SessionTitle { .. } => "SessionTitle",
         }
     }
 
@@ -5805,6 +6199,7 @@ mod tests {
                 prompt: prompt.to_string(),
                 model: None,
                 reasoning: None,
+                sandbox: None,
                 images: Vec::new(),
                 extra_writable_roots: Vec::new(),
                 events: events_tx,
@@ -5881,6 +6276,7 @@ mod tests {
                     .to_string(),
                 model: None,
                 reasoning: None,
+                sandbox: None,
                 images: Vec::new(),
                 extra_writable_roots: Vec::new(),
                 events: events_tx,
@@ -6172,6 +6568,50 @@ mod tests {
                 "tool_timeout_sec": 630
             })
         );
+    }
+
+    #[test]
+    fn build_codex_thread_params_attaches_developer_instructions_on_start_and_resume() {
+        let (start_method, start_params) = build_codex_thread_params_with_instructions(
+            "/work",
+            "workspace-write",
+            "on-request",
+            Some("gpt-5.6-sol"),
+            None,
+            None,
+            Some("  kivio standing rules  "),
+        );
+        assert_eq!(start_method, "thread/start");
+        assert_eq!(
+            start_params["developerInstructions"],
+            json!("kivio standing rules")
+        );
+
+        let (resume_method, resume_params) = build_codex_thread_params_with_instructions(
+            "/work",
+            "workspace-write",
+            "on-request",
+            Some("gpt-5.6-sol"),
+            Some("thr_1"),
+            None,
+            Some("updated standing rules"),
+        );
+        assert_eq!(resume_method, "thread/resume");
+        assert_eq!(
+            resume_params["developerInstructions"],
+            json!("updated standing rules")
+        );
+
+        let (_, blank_params) = build_codex_thread_params_with_instructions(
+            "/work",
+            "workspace-write",
+            "on-request",
+            None,
+            Some("thr_1"),
+            None,
+            Some("   "),
+        );
+        assert!(blank_params.get("developerInstructions").is_none());
     }
 
     #[test]
@@ -7125,7 +7565,14 @@ mod tests {
             "item/completed",
             &child(json!({"item": {"type": "agentMessage", "id": "m", "text": "Hello."}})),
         );
-        assert_eq!(reply, Some(("thr_child".to_string(), "Hello.".to_string())));
+        assert_eq!(
+            reply,
+            Some(ChildThreadUpdate {
+                thread_id: "thr_child".to_string(),
+                preview: "Hello.".to_string(),
+                steps: Vec::new(),
+            })
+        );
         children.observe("turn/completed", &child(json!({"turn": {"id": "turn_c"}})));
         assert_eq!(children.interrupt_params("thr_child"), None);
 
@@ -7145,6 +7592,296 @@ mod tests {
                 if text == expected)
             );
         }
+    }
+
+    #[test]
+    fn codex_spawn_updates_late_model_and_send_input_restarts_finished_child() {
+        let events = map_codex_frames(&[
+            (
+                "item/started",
+                json!({"item": {"type": "collabAgentToolCall", "id": "call_spawn",
+                    "tool": "spawnAgent", "status": "inProgress", "receiverThreadIds": [],
+                    "prompt": "Initial check", "agentsStates": {}}}),
+            ),
+            (
+                "item/completed",
+                json!({"item": {"type": "collabAgentToolCall", "id": "call_spawn",
+                    "tool": "spawnAgent", "status": "completed", "receiverThreadIds": ["thr_1"],
+                    "prompt": "Initial check", "model": "gpt-5.6-luna",
+                    "agentsStates": {"thr_1": {"status": "pendingInit", "message": null}}}}),
+            ),
+            (
+                "item/completed",
+                json!({"item": {"type": "collabAgentToolCall", "id": "call_wait_1",
+                    "tool": "wait", "status": "completed", "receiverThreadIds": ["thr_1"],
+                    "agentsStates": {"thr_1": {"status": "completed", "message": "initial subagent response"}}}}),
+            ),
+            // Next turn: sendInput carries stale completed state from turn 1 before child turn starts.
+            (
+                "item/started",
+                json!({"item": {"type": "collabAgentToolCall", "id": "call_send",
+                    "tool": "sendInput", "status": "inProgress", "receiverThreadIds": ["thr_1"],
+                    "prompt": "Continue check", "agentsStates": {}}}),
+            ),
+            (
+                "item/completed",
+                json!({"item": {"type": "collabAgentToolCall", "id": "call_send",
+                    "tool": "sendInput", "status": "completed", "receiverThreadIds": ["thr_1"],
+                    "prompt": "Continue check",
+                    "agentsStates": {"thr_1": {"status": "completed", "message": "initial subagent response"}}}}),
+            ),
+            (
+                "item/completed",
+                json!({"item": {"type": "collabAgentToolCall", "id": "call_wait_2",
+                    "tool": "wait", "status": "completed", "receiverThreadIds": ["thr_1"],
+                    "agentsStates": {"thr_1": {"status": "completed", "message": "continued subagent response"}}}}),
+            ),
+        ]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::ToolInputUpdated { tool_use_id, input }
+                if tool_use_id == "call_spawn" && input["model"] == "gpt-5.6-luna" && input["receiverThreadId"] == "thr_1"
+        )));
+        let cards = subagent_cards(&events);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[1]["prompt"], "Continue check");
+        assert_eq!(
+            finished_subagents(&events),
+            vec![
+                ("thr_1", "completed", Some("initial subagent response")),
+                ("thr_1", "completed", Some("continued subagent response")),
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_cancel_mock_peer() {
+        if std::env::var_os("KIVIO_CODEX_CANCEL_PEER").is_none() {
+            return;
+        }
+        use std::io::{BufRead, Write};
+        println!("KIVIO_REPLAY_READY");
+        std::io::stdout().flush().unwrap();
+        let stdin = std::io::stdin();
+        let mut lines = stdin.lock().lines();
+
+        // Turn 1: client sends turn/start and immediately cancels before turn/started arrives.
+        let start1: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(start1["method"], "turn/start");
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "turn/started",
+                "params": { "threadId": "thr_live", "turn": { "id": "turn_1", "status": "inProgress" } }
+            })
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": start1["id"],
+                "result": { "turn": { "id": "turn_1" } }
+            })
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "srv_perm_1",
+                "method": "item/commandExecution/requestApproval",
+                "params": { "threadId": "thr_live", "turnId": "turn_1", "itemId": "cmd_1", "command": "rm -rf tmp" }
+            })
+        );
+        std::io::stdout().flush().unwrap();
+
+        // Expect both the declined server request and `turn/interrupt` carrying `turnId: "turn_1"`.
+        let mut interrupt_id = None;
+        let mut declined_perm = false;
+        while interrupt_id.is_none() || !declined_perm {
+            let frame: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            if frame.get("method").and_then(Value::as_str) == Some("turn/interrupt") {
+                assert_eq!(frame["params"]["threadId"], "thr_live");
+                assert_eq!(frame["params"]["turnId"], "turn_1");
+                interrupt_id = Some(frame["id"].clone());
+            } else if frame.get("id") == Some(&json!("srv_perm_1")) {
+                assert_eq!(frame["result"]["decision"], "decline");
+                declined_perm = true;
+            }
+        }
+        println!(
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": interrupt_id.unwrap(), "result": {} })
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": { "threadId": "thr_live", "turn": { "id": "turn_1", "status": "interrupted" } }
+            })
+        );
+        std::io::stdout().flush().unwrap();
+
+        // Turn 2 on the same live session: verifies no leftover frames corrupt the next turn,
+        // and verifies collaborationMode switches from plan -> default when sandbox changes.
+        let start2: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(start2["method"], "turn/start");
+        assert_eq!(start2["params"]["collaborationMode"]["mode"], "default");
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": start2["id"],
+                "result": { "turn": { "id": "turn_2" } }
+            })
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "turn/started",
+                "params": { "threadId": "thr_live", "turn": { "id": "turn_2", "status": "inProgress" } }
+            })
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "thr_live", "turnId": "turn_2", "itemId": "msg_2", "delta": "reused ok" }
+            })
+        );
+        println!(
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": { "threadId": "thr_live", "turn": { "id": "turn_2", "status": "completed" } }
+            })
+        );
+        std::io::stdout().flush().unwrap();
+
+        // Turn 3: cancel followed by EOF without turn/completed -> CANCELLED_SESSION_LOST.
+        let start3: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(start3["method"], "turn/start");
+        std::process::exit(0);
+    }
+
+    #[tokio::test]
+    async fn codex_cancel_waits_for_turn_id_drains_cleanly_and_marks_lost_on_eof() {
+        use crate::proc::NoConsoleWindow;
+        let exe = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = crate::external_agents::spawn::AgentChild::spawn(
+            tokio::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "external_agents::session::codex_app_server::tests::codex_cancel_mock_peer",
+                    "--nocapture",
+                ])
+                .env("KIVIO_CODEX_CANCEL_PEER", "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .no_console_window()
+                .kill_on_drop(true),
+        )
+        .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+        crate::external_agents::replay_tests::ready(&mut reader).await;
+
+        let mut session = CodexAppServerSession {
+            stdin,
+            reader,
+            stderr_tail: crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take()),
+            child,
+            thread_id: "thr_live".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            cli_bin: exe,
+            next_id: 10,
+            emitted_tools: HashSet::new(),
+            active_turn_id: None,
+            seen_turn_ids: HashSet::new(),
+            child_threads: CodexChildThreads::default(),
+            approval_policy: "on-request",
+            sandbox_policy: json!({"type": "readOnly"}),
+            plan_mode: true,
+            thread_model: Some("gpt-5.5".into()),
+            service_tier: None,
+        };
+
+        let (commands, mut control) = mpsc::channel(8);
+        let _keep = commands.clone();
+        let (events, mut output) = mpsc::channel(32);
+
+        // Turn 1: queue Cancel before turn/started arrives; must wait for turn_1, send
+        // turn/interrupt, decline srv_perm_1, drain turn/completed, and return "cancelled".
+        commands.send(SessionCommand::Cancel).await.unwrap();
+        let res1 = session
+            .run_turn(
+                &TurnDelivery::default(),
+                "plan something",
+                None,
+                None,
+                &[],
+                &[],
+                &events,
+                &mut control,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(res1, Err("cancelled".to_string()));
+
+        // Turn 2: switch from plan -> read-only in-session and reuse the exact same session.
+        session.apply_turn_sandbox(Some("read-only"));
+        assert!(!session.plan_mode);
+        let res2 = session
+            .run_turn(
+                &TurnDelivery::default(),
+                "continue",
+                None,
+                None,
+                &[],
+                &[],
+                &events,
+                &mut control,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(res2, Ok(()));
+        let mut text = String::new();
+        while let Ok(ev) = output.try_recv() {
+            if let UnifiedAgentEvent::TextItemDelta { delta, .. } = ev {
+                text.push_str(&delta);
+            }
+        }
+        assert_eq!(text, "reused ok");
+
+        // Turn 3: cancel when peer exits before turn/completed -> CANCELLED_SESSION_LOST.
+        commands.send(SessionCommand::Cancel).await.unwrap();
+        let res3 = session
+            .run_turn(
+                &TurnDelivery::default(),
+                "broken cancel",
+                None,
+                None,
+                &[],
+                &[],
+                &events,
+                &mut control,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            res3,
+            Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string())
+        );
+        session.close().await;
     }
 }
 

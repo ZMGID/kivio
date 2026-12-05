@@ -63,6 +63,14 @@ export interface HtmlRenderReference {
   height: number
 }
 
+export interface McpAppReference {
+  serverId: string
+  toolName: string
+  resourceUri: string
+  title: string
+  toolResult: unknown
+}
+
 export function messageFromKivioTool(tool: ToolCallRecord): string | undefined {
   if ((tool.server_id ?? tool.serverId) !== 'Kivio-server') return
   const output = tool.structured_content ?? tool.structuredContent
@@ -88,11 +96,33 @@ export function htmlRenderReferenceFromToolCall(toolCall: ToolCallRecord): HtmlR
   return { attachmentId: structured.attachmentId, title: structured.title.trim() || 'HTML', height: structured.height }
 }
 
+export function mcpAppReferenceFromToolCall(toolCall: ToolCallRecord): McpAppReference | null {
+  if (normalizeToolCallStatus(toolCall.status) !== 'completed') return null
+  const structured = toolCall.structured_content ?? toolCall.structuredContent
+  if (!structured || typeof structured !== 'object' || !('type' in structured) || structured.type !== 'mcp_app') {
+    return null
+  }
+  const value = structured as Record<string, unknown>
+  const serverId = typeof value.serverId === 'string' ? value.serverId.trim() : ''
+  const toolName = typeof value.toolName === 'string' ? value.toolName.trim() : ''
+  const resourceUri = typeof value.resourceUri === 'string' ? value.resourceUri.trim() : ''
+  if (!serverId || !toolName || !resourceUri.startsWith('ui://')) return null
+  const title = typeof value.title === 'string' && value.title.trim() ? value.title.trim() : toolName
+  return {
+    serverId,
+    toolName,
+    resourceUri,
+    title,
+    toolResult: value.toolResult,
+  }
+}
+
 export function isPresentationToolCall(toolCall: ToolCallRecord): boolean {
   if (isNativePresentationTool(toolCall)) return true
   if (normalizeToolCallStatus(toolCall.status) !== 'completed') return false
   const structured = toolCall.structured_content ?? toolCall.structuredContent
   return (!!structured && typeof structured === 'object' && 'type' in structured && structured.type === 'html_render')
+    || mcpAppReferenceFromToolCall(toolCall) !== null
     || artifactPresentationFromToolCall(toolCall) !== null
 }
 

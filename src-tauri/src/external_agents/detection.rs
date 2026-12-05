@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::external_agents::providers::dsh::{DEFAULT_MODEL as DSH_DEFAULT_MODEL, OFFICIAL_MODELS};
-use crate::external_agents::session::acp::detect_acp_models;
+use crate::external_agents::session::acp::{detect_acp_models, detect_antigravity_acp_models};
 use crate::external_agents::session::claude_init::detect_claude_models;
 use crate::external_agents::session::codex_app_server::{
     codex_static_fallback_probe, detect_codex_models, merge_codex_model_catalog,
@@ -455,6 +455,32 @@ impl DshSettings {
             Some(provider) => Some(format!("{provider}:{model}")),
         }
     }
+
+    fn default_reasoning_for(&self, current_model: &str) -> Option<String> {
+        let thinking_disabled = self
+            .llm_deepseek
+            .as_ref()
+            .and_then(|section| section.thinking.as_deref())
+            == Some("disabled");
+        let native_model = self.selected_model();
+        let selected_effort = self
+            .selection()
+            .filter(|_| {
+                native_model
+                    .as_ref()
+                    .is_some_and(|model| model == current_model)
+            })
+            .and_then(|selection| selection.reasoning_effort.clone())
+            .filter(|value| !value.trim().is_empty() && value != "default");
+        selected_effort.or_else(|| {
+            (!current_model.contains(':')).then(|| {
+                self.llm_deepseek
+                    .as_ref()
+                    .and_then(|section| section.reasoning_effort.clone())
+                    .unwrap_or_else(|| if thinking_disabled { "off" } else { "high" }.into())
+            })
+        })
+    }
 }
 
 pub(crate) fn dsh_configured_selection() -> Result<(Option<String>, Option<String>), String> {
@@ -465,6 +491,13 @@ pub(crate) fn dsh_configured_selection() -> Result<(Option<String>, Option<Strin
             .selection()
             .and_then(|value| value.reasoning_effort.clone()),
     ))
+}
+
+pub(crate) fn dsh_default_reasoning_for_model(current_model: &str) -> Option<String> {
+    match read_dsh_settings() {
+        Ok(settings) => settings.default_reasoning_for(current_model),
+        Err(_) => (!current_model.contains(':')).then(|| "high".to_string()),
+    }
 }
 
 const DSH_PI_EFFORT_ORDER: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -676,24 +709,7 @@ fn dsh_settings_models(settings: DshSettings) -> Result<ProbeModelsOutput, Strin
             None,
         );
     }
-    let selected_effort = settings
-        .selection()
-        .filter(|_| {
-            native_model
-                .as_ref()
-                .is_some_and(|model| model == &current_model)
-        })
-        .and_then(|selection| selection.reasoning_effort.clone())
-        .filter(|value| !value.trim().is_empty() && value != "default");
-    let current_reasoning = selected_effort.or_else(|| {
-        (!current_model.contains(':')).then(|| {
-            settings
-                .llm_deepseek
-                .as_ref()
-                .and_then(|section| section.reasoning_effort.clone())
-                .unwrap_or_else(|| if thinking_disabled { "off" } else { "high" }.into())
-        })
-    });
+    let current_reasoning = settings.default_reasoning_for(&current_model);
     // Conversations saved with Auto use the same input capabilities as the resolved model.
     models[0].capabilities = models
         .iter()
@@ -862,7 +878,7 @@ fn unquote_toml_scalar(value: &str) -> Option<String> {
 }
 
 /// 读 pi settings.json 的当前模型与默认思考档。缺文件/键 → None。
-fn read_pi_current_config() -> (Option<String>, Option<String>) {
+pub(crate) fn read_pi_current_config() -> (Option<String>, Option<String>) {
     let Some(agent_dir) = super::provider_profile::pi_agent_dir() else {
         return (None, None);
     };
@@ -1239,6 +1255,28 @@ async fn probe_models(
             merged.reasoning_options,
             merged.reasoning_by_model,
         ));
+    }
+
+    if matches!(def.model_probe, Some(ModelProbeStrategy::AntigravityAcp)) {
+        let args: Vec<&str> = def
+            .model_probe_args
+            .ok_or_else(|| "缺少 ACP 模型探测参数".to_string())?
+            .iter()
+            .copied()
+            .collect();
+        let timeout_secs = def.list_models_timeout_secs.unwrap_or(60);
+        return detect_antigravity_acp_models(def, bin, &args, timeout_secs)
+            .await
+            .map(|probe| {
+                probe_ok(
+                    probe.models,
+                    probe.current_model,
+                    probe.current_reasoning,
+                    probe.reasoning_options,
+                    probe.reasoning_by_model,
+                )
+            })
+            .ok_or_else(|| "ACP 模型探测未返回模型（可能未登录或握手失败）".to_string());
     }
 
     if matches!(
@@ -1798,6 +1836,36 @@ mod tests {
         assert_eq!(models[1].id, "my-model");
         assert_eq!(models[1].label, "My Model");
         assert!(parse_models_list("Authentication required").is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live agy CLI on PATH"]
+    async fn live_antigravity_models_separate_base_models_and_efforts() {
+        use crate::external_agents::registry::get_agent_def;
+        let def = get_agent_def("antigravity").expect("antigravity def");
+        let result = detect_agent_models(def, &std::env::temp_dir()).await;
+        assert_eq!(
+            result.source,
+            ModelSource::Probed,
+            "probe error: {:?}",
+            result.probe_error
+        );
+        for m in &result.models {
+            let efforts: Vec<&str> = result
+                .reasoning_by_model
+                .get(&m.id)
+                .map(|opts| opts.iter().map(|o| o.id.as_str()).collect())
+                .unwrap_or_default();
+            eprintln!("  {} -> {} (efforts: {:?})", m.id, m.label, efforts);
+        }
+        assert!(
+            result.models.iter().any(|m| m.id != "default"),
+            "expected probed Antigravity models"
+        );
+        assert!(
+            !result.reasoning_by_model.is_empty(),
+            "expected per-model thinking levels"
+        );
     }
 
     #[tokio::test]

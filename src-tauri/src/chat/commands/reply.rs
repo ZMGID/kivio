@@ -1,6 +1,6 @@
 use std::{path::PathBuf, time::Instant};
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use crate::chat::agent::execute::truncate_chars;
@@ -55,6 +55,28 @@ pub(super) async fn complete_assistant_reply(
     entry: crate::chat::agent::AgentRunEntry,
     resumed_jobs: Option<&[String]>,
 ) -> Result<Option<String>, String> {
+    let bot_turn_meta = conversation
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|bot_id| {
+            let last_user = conversation
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user");
+            (
+                bot_id.to_string(),
+                conversation.id.clone(),
+                last_user.map(|m| m.id.clone()),
+                last_user.map(|m| m.content.clone()),
+            )
+        });
+    if let Some((ref bot_id, ref conv_id, _, _)) = bot_turn_meta {
+        crate::bots::runtime::on_bot_turn_started(app, bot_id, conv_id);
+    }
+
     let mut outcome = complete_assistant_reply_inner(
         app,
         state,
@@ -138,6 +160,28 @@ pub(super) async fn complete_assistant_reply(
             app,
             state.inner(),
             conversation,
+        );
+    }
+    if let Some((bot_id, conv_id, user_msg_id, user_content)) = bot_turn_meta {
+        let completed_ok = outcome.as_ref().is_ok_and(|reply| reply.error.is_none());
+        let assistant_text = conversation
+            .messages
+            .iter()
+            .rev()
+            .find(|m| {
+                m.role == "assistant"
+                    && m.irc_message.is_none()
+                    && !m.id.starts_with("subagent-result-")
+            })
+            .map(|m| m.content.clone());
+        crate::bots::runtime::on_bot_turn_finished(
+            app,
+            &bot_id,
+            &conv_id,
+            user_msg_id.as_deref(),
+            user_content.as_deref(),
+            assistant_text.as_deref(),
+            completed_ok,
         );
     }
     outcome.map(|reply| reply.error)
@@ -718,6 +762,21 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         if video_plan.model.is_some() {
             tools.push(crate::chat::video_analysis::tool_definition());
         }
+        if conversation.bot_id.is_some() {
+            // Bot conversations never mutate global L1/L2 memory; they own `<home>/MEMORY.md`.
+            tools.retain(|tool| {
+                !(tool.source == "native"
+                    && matches!(
+                        tool.name.as_str(),
+                        "memory_read" | "memory_modify" | "memory_search"
+                    ))
+            });
+            if last_user_api_content.is_some_and(crate::bots::types::is_bot_kickoff_message) {
+                // First-run greeting rule: run no commands, read nothing, reply in 1 short sentence.
+                // Clearing tools makes TTFT sub-second with zero tool schema overhead!
+                tools.clear();
+            }
+        }
         if builder_mode {
             // 搭建会话只暴露 save_assistant,屏蔽文件/命令/MCP/技能等,保持聚焦。
             tools.clear();
@@ -762,12 +821,45 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             builder_mode,
             arm.is_some(),
         );
+        if effective_chat_tools.native_tools.run_command
+            && !chat_mode
+            && !plan_mode
+            && !builder_mode
+            && !is_brain
+            && arm.is_none()
+        {
+            crate::chat::orchestration::append_native_tools(
+                Some(app),
+                Some(&conversation.id),
+                &mut tools,
+            );
+        } else if !chat_mode && !plan_mode && !builder_mode && !is_brain && arm.is_none() {
+            // Even when shell execution is disabled, a delegated child turn must still be able
+            // to submit its requested structured output.
+            if app
+                .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+                .is_some_and(|queue| queue.has_active_output_schema(&conversation.id))
+            {
+                tools.push(crate::chat::orchestration::native_submit_output_definition());
+            }
+        }
         if settings.chat_tools.native_tools.scheduled_tasks
             && !plan_mode
             && !builder_mode
             && arm.is_none()
         {
             crate::scheduled_tasks::tools::append_tools(app, &conversation.id, &mut tools);
+        }
+        if conversation.bot_id.is_some()
+            && !chat_mode
+            && !builder_mode
+            && arm.is_none()
+            && !last_user_api_content.is_some_and(crate::bots::types::is_bot_kickoff_message)
+        {
+            crate::bots::tools::append_tools(app, &conversation.id, &mut tools);
+            if plan_mode {
+                // In plan mode, only read-only actions (`list`/`get`) remain permitted via native_registry.
+            }
         }
         let goal_tools_available = if !chat_mode && !plan_mode && arm.is_none() {
             append_goal_tools(&mut tools, conversation.goal_state.as_ref())
@@ -809,6 +901,23 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         .map(|path| path.display().to_string());
         // 集的系统提示词：按对话 set_id 实时取（不冻结），随集编辑立即对集内对话生效。
         let set_system_prompt = live_set_system_prompt(app, conversation);
+        let prepared_bot_prompts = crate::bots::prepare_bot_turn_prompts(
+            app,
+            conversation,
+            last_user_api_content,
+            memory_prompt.as_deref(),
+        );
+        let effective_set_or_bot_prompt = match (&prepared_bot_prompts, &set_system_prompt) {
+            (Some(bot_p), _) => Some(bot_p.standing_instructions.clone()),
+            (None, Some(set_p)) => Some(set_p.clone()),
+            (None, None) => None,
+        };
+        let effective_memory_prompt = if prepared_bot_prompts.is_some() {
+            // Bot prompt already incorporates global L1 read-only when `inherit_global_l1 = true`.
+            None
+        } else {
+            memory_prompt.as_deref()
+        };
         let knowledge_base_prompt = crate::chat::knowledge_base::mount_system_prompt(
             app,
             &conversation.knowledge_base_ids,
@@ -825,10 +934,10 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             skill_id.as_deref(),
             active_skill_detail.as_ref(),
             conversation.assistant_snapshot.as_ref(),
-            set_system_prompt.as_deref(),
+            effective_set_or_bot_prompt.as_deref(),
             runtime_prompts.custom_system_prompt.as_str(),
             runtime_prompts.is_chat_runtime,
-            memory_prompt.as_deref(),
+            effective_memory_prompt,
             runtime_prompts.agent_plan_prompt.as_deref(),
             Some(&agent_ask_user_prompt),
             project_prompt_context.as_ref(),
@@ -836,8 +945,31 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             knowledge_base_prompt.as_deref(),
             &conversation.additional_directories,
         );
+        if let Some(dynamic_bot_ctx) = prepared_bot_prompts
+            .as_ref()
+            .and_then(|p| p.dynamic_turn_context.as_deref())
+        {
+            prepared_prompt
+                .context
+                .push_str(&format!("\n\n{dynamic_bot_ctx}"));
+        }
         crate::chat::tool_on_demand::update_prompt(&mut prepared_prompt.context, &tools);
         let mut conversation_context = String::new();
+        let has_delegate_task = tools
+            .iter()
+            .any(|tool| tool.source == "native" && tool.name == "delegate_task");
+        let has_submit_output = tools.iter().any(|tool| {
+            tool.source == "native"
+                && tool.name == crate::chat::orchestration::SUBMIT_OUTPUT_TOOL_NAME
+        });
+        if let Some(orchestration_prompt) = crate::chat::orchestration::builtin_runtime_instructions(
+            app,
+            &conversation.id,
+            has_delegate_task,
+            has_submit_output,
+        ) {
+            conversation_context.push_str(&format!("\n\n{orchestration_prompt}"));
+        }
         if !settings.chat.default_language.trim().is_empty() {
             conversation_context.push_str(&format!(
             "\n\nResponse language: answer in {} unless the user explicitly asks for another language; this setting overrides matching the user's language.",
@@ -1101,7 +1233,11 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         });
         let turn_diff_baseline = (!runtime_prompts.is_chat_runtime && arm.is_none())
             .then(|| {
-                crate::chat::turn_diff::spawn_baseline(workbench_dir.as_deref().map(PathBuf::from))
+                crate::chat::turn_diff::spawn_baseline(
+                    &conversation.id,
+                    workbench_dir.as_deref().map(PathBuf::from),
+                    conversation.worktree.is_some(),
+                )
             })
             .flatten();
         Ok(PreparedReply::Session(Box::new(PreparedReplySession {
@@ -1371,7 +1507,7 @@ fn finish_prepared_reply<'a, 'state: 'a>(
             app,
             &conversation.id,
             turn_diff_baseline,
-            crate::chat::turn_diff::has_file_mutation_tool_calls(&tool_records),
+            &tool_records,
         )
         .await;
         push_assistant_message(

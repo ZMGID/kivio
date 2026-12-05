@@ -147,7 +147,7 @@ describe('StreamStatusLine', () => {
     const waiting = vi.spyOn(subagentsApi, 'waiting').mockResolvedValue(true)
     function Status({ active }: { active: boolean }) {
       const stop = useBackgroundTaskWait(active ? null : 'first', 'zh')
-      return <StreamStatusLine active={active} waitingInBackground={Boolean(stop)} lang="zh" />
+      return <StreamStatusLine active={active} backgroundWait={stop ? 'subagent' : undefined} lang="zh" />
     }
     const { rerender } = render(<Status active={false} />)
     await act(async () => {})
@@ -239,5 +239,18 @@ describe('StreamStatusLine', () => {
       vi.advanceTimersByTime(600)
     })
     expect(screen.getByText(STATUS_QUIPS.zh.error[0])).toBeTruthy()
+  })
+
+  it('闲置切入生成态不叠加淡入跳动类名且首帧即显示计时', () => {
+    const { container, rerender } = render(<StreamStatusLine active={false} lang="zh" />)
+    const root = container.firstElementChild as HTMLElement
+    expect(root).toHaveClass('kv-stream-status-idle')
+    expect(root).not.toHaveClass('chat-motion-fade-up')
+
+    patchSnapshot({ streaming: true, startedAt: Date.now() })
+    rerender(<StreamStatusLine active lang="zh" />)
+    expect(container.firstElementChild).toBe(root)
+    expect(root).not.toHaveClass('chat-motion-fade-up')
+    expect(screen.getByText('0s')).toBeVisible()
   })
 })

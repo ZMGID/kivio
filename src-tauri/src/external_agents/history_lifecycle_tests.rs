@@ -158,6 +158,7 @@ async fn dispatch(
         prompt.full_prompt,
         None,
         None,
+        None,
         &[],
         &[],
         &mut |_, _| {},

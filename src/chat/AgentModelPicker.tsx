@@ -168,7 +168,13 @@ function AgentModelPickerBase({
   useLayoutEffect(() => {
     const trigger = triggerRef.current
     if (!open || !trigger) return
-    const update = () => setPosition(pickerPosition(trigger))
+    const update = () => setPosition((prev) => {
+      if (!prev) return prev
+      const next = pickerPosition(trigger)
+      return prev.top === next.top && prev.left === next.left && prev.width === next.width && prev.height === next.height
+        ? prev
+        : next
+    })
     const observer = new ResizeObserver(update)
     observer.observe(trigger)
     const pane = trigger.closest('.chat-main-pane, .chat-titlebar-strip-content')
@@ -266,6 +272,7 @@ function AgentModelPickerBase({
 
   const selectionRequest = useRef<symbol | null>(null)
   const [pendingAgent, setPendingAgent] = useState<string | null>(null)
+  const showPendingAgent = useDelayedFlag(pendingAgent !== null, 150)
   useLayoutEffect(() => {
     setPendingAgent(null)
     return () => { selectionRequest.current = null }
@@ -396,7 +403,7 @@ function AgentModelPickerBase({
                     key={agent.id}
                     label={agent.name}
                     title={agent.version ? `${agent.name} · ${agent.version}` : agent.name}
-                    icon={pendingAgent === agent.id
+                    icon={showPendingAgent && pendingAgent === agent.id
                       ? <Loader2 size={18} role="status" aria-label={t.chatRuntimeFetching} className="animate-spin" />
                       : <AgentIcon id={agent.id} size={18} />}
                     active={active}

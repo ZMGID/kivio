@@ -35,12 +35,17 @@ test('shows Grok subagents during a live chat reply', async ({ page }) => {
   await expect(dialog.getByText('Found three entry points.', { exact: true })).toBeVisible()
 })
 
-for (const [provider, name, args] of [
-  ['grok', 'subagent', { provider: 'grok', description: 'reviewer' }],
-  ['gemini', "Running subagent 'reviewer' with inputs: { task: review public examples }", { sessionUpdate: 'tool_call', kind: 'think' }],
+for (const [provider, name, args, rawResult, expectedReply] of [
+  ['grok', 'subagent', { provider: 'grok', description: 'reviewer' }, 'All examples are current.', 'All examples are current.'],
+  ['gemini', "Running subagent 'reviewer' with inputs: { task: review public examples }", { sessionUpdate: 'tool_call', kind: 'think', rawInput: { objective: 'review public examples' } }, 'All examples are current.', 'All examples are current.'],
+  ['antigravity', 'Run invoke_subagent', { sessionUpdate: 'tool_call', name: 'invoke_subagent', kind: 'other', rawInput: { TypeName: 'research', Role: 'reviewer', Prompt: 'review public examples' } }, 'Run invoke_subagent', 'review public examples'],
+  ['opencode', 'reviewer', { sessionUpdate: 'tool_call', kind: 'think', rawInput: { description: 'reviewer', subagent_type: 'explore', prompt: 'review public examples' }, rawOutput: { metadata: { sessionId: 'ses_oc', model: { providerID: 'anthropic', modelID: 'claude-sonnet-4-6' } } } }, 'task_id: ses_oc (for resuming)\n\n<task_result>\nAll examples are current.\n</task_result>', 'All examples are current.'],
+  ['kimi', 'Launching reviewer agent: reviewer', { sessionUpdate: 'tool_call', kind: 'other', rawInput: { subagent_type: 'reviewer', prompt: 'review public examples' } }, 'agent_id: km_1\nactual_subagent_type: reviewer\nstatus: completed\n\n[summary]\nAll examples are current.\n\nresume_hint: Call Agent(resume="km_1")', 'All examples are current.'],
+  ['hermes', 'delegate_task: reviewer', { sessionUpdate: 'tool_call', kind: 'execute', rawInput: { goal: 'review public examples' } }, 'All examples are current.', 'All examples are current.'],
+  ['pi', 'subagent', { agent: 'reviewer', task: 'review public examples', details: { mode: 'single', results: [{ agent: 'reviewer', task: 'review public examples', model: 'anthropic/claude-haiku-4-5', exitCode: 0, output: 'All examples are current.' }] } }, '', 'All examples are current.'],
 ]) {
   test(`shows a saved ${provider} subagent in the workspace panel`, async ({ page }) => {
-    await page.addInitScript(({ provider, name, args }) => {
+    await page.addInitScript(({ provider, name, args, rawResult }) => {
       localStorage.setItem('kivio-chat-workspace-panel', 'true')
       localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([{
         id: 'cli-workspace', title: 'CLI workspace example', created_at: 1, updated_at: 2,
@@ -49,12 +54,13 @@ for (const [provider, name, args] of [
           { id: 'question', role: 'user', timestamp: 1, content: 'Review the public examples.' },
           { id: 'answer', role: 'assistant', timestamp: 2, content: 'The examples are reviewed.', tool_calls: [{
             id: 'review', name, source: 'external_cli', status: 'success',
-            arguments: JSON.stringify({ title: name, ...args }),
-            started_at: 1796030000, completed_at: 1796030124, result_preview: 'All examples are current.',
+            arguments: JSON.stringify(provider === 'pi' ? args : { title: name, ...args }),
+            started_at: 1796030000, completed_at: 1796030124,
+            result_preview: rawResult,
           }] },
         ],
       }]))
-    }, { provider, name, args })
+    }, { provider, name, args, rawResult })
     await page.goto('/#chat')
     await page.getByRole('button', { name: 'CLI workspace example', exact: true }).click()
     const workspace = page.locator('[data-workspace-panel]')
@@ -64,9 +70,281 @@ for (const [provider, name, args] of [
     const task = workspace.getByRole('button', { name: /reviewer/ })
     await expect(task.getByText('2m 4s', { exact: true })).toBeVisible()
     await task.click()
-    await expect(page.getByRole('dialog', { name: 'reviewer' }).getByText('All examples are current.')).toBeVisible()
+    await expect(page.getByRole('dialog', { name: 'reviewer' }).getByText(expectedReply)).toBeVisible()
   })
 }
+
+test('renders all external CLI subagent cards, brand icons, dialogs, and stopped states on chat timeline', async ({ page }) => {
+  const cases = [
+    {
+      provider: 'codex',
+      title: 'Codex 子代理对话',
+      stream_outcome: 'completed',
+      calls: [
+        {
+          id: 'codex-spawn',
+          name: 'subagent',
+          source: 'external_cli',
+          status: 'success',
+          started_at: 1796030000,
+          completed_at: 1796030018,
+          arguments: JSON.stringify({ provider: 'codex', description: 'Codebase Scout', prompt: 'Inspect session adapters', model: 'gpt-5.6-luna', receiverThreadId: 'thr_1' }),
+          structured_content: { provider: 'codex', description: 'Codebase Scout', prompt: 'Inspect session adapters', model: 'gpt-5.6-luna', backgroundTaskId: 'thr_1', subagentProgress: { status: 'completed', steps: ['Bash rg UnifiedAgentEvent src-tauri'] } },
+          result_preview: 'Codex child verified 6 session adapters.',
+        },
+        {
+          id: 'codex-continue',
+          name: 'subagent',
+          source: 'external_cli',
+          status: 'running',
+          started_at: 1796030020,
+          arguments: JSON.stringify({ provider: 'codex', description: 'Continue check', prompt: 'Verify sendInput continuation', model: 'gpt-5.6-luna', receiverThreadId: 'thr_1' }),
+          structured_content: { provider: 'codex', description: 'Continue check', prompt: 'Verify sendInput continuation', model: 'gpt-5.6-luna', backgroundTaskId: 'thr_1', subagentProgress: { status: 'running', preview: 'Checking Turn 2 state…', steps: ['Edit codex_app_server.rs'] } },
+        },
+      ],
+      verifyDialog: { button: /Codebase Scout (completed|已完成)/i, heading: 'Codebase Scout', model: 'gpt-5.6-luna', text: 'Codex child verified 6 session adapters.', step: 'Bash rg UnifiedAgentEvent src-tauri' },
+    },
+    {
+      provider: 'dsh',
+      title: 'DSH 子代理对话',
+      stream_outcome: 'completed',
+      calls: [
+        {
+          id: 'dsh-named',
+          name: 'subagent',
+          source: 'external_cli',
+          status: 'success',
+          started_at: 1796030000,
+          completed_at: 1796030031,
+          arguments: JSON.stringify({ description: 'Security Auditor', prompt: 'Audit bridge RPC methods', provider: 'anthropic', model: 'claude-sonnet-4-6', agent_preset: 'standard' }),
+          structured_content: { backgroundTaskId: 'agent-1', subagentProgress: { taskId: 'agent-1', status: 'completed', steps: ['read_file kivio-dsh-bridge.mjs'] } },
+          result_preview: 'DSH named subagent agent-1 completed cleanly.',
+        },
+      ],
+      verifyDialog: { button: /Security Auditor (completed|已完成)/i, heading: 'Security Auditor', model: 'standard · anthropic/claude-sonnet-4-6', text: 'DSH named subagent agent-1 completed cleanly.', step: 'read_file kivio-dsh-bridge.mjs' },
+    },
+    {
+      provider: 'claude',
+      title: 'Claude 子代理对话',
+      stream_outcome: 'completed',
+      calls: [
+        {
+          id: 'claude-fg',
+          name: 'Agent',
+          source: 'external_cli',
+          status: 'success',
+          started_at: 1796030000,
+          completed_at: 1796030015,
+          arguments: JSON.stringify({ description: 'Protocol Reviewer', prompt: 'Verify stream-json hand-back', model: 'claude-sonnet-4-6' }),
+          structured_content: { subagentProgress: { status: 'running', steps: ['Read src/stream/claude.rs'] } },
+          result_preview: 'Claude hand-back report preserved unindented code blocks.',
+        },
+        {
+          id: 'claude-resume',
+          name: 'SendMessage',
+          source: 'external_cli',
+          status: 'success',
+          started_at: 1796030016,
+          completed_at: 1796030025,
+          arguments: JSON.stringify({ to: 'a457ca', message: 'Check import_history.rs too' }),
+          structured_content: { resumedSubagent: { taskId: 'a457ca', name: 'Protocol Reviewer (resumed)' } },
+          result_preview: 'Imported Claude history also strips trailers.',
+        },
+      ],
+      verifyDialog: { button: /Protocol Reviewer \(resumed\) (completed|已完成)/i, heading: 'Protocol Reviewer (resumed)', text: 'Imported Claude history also strips trailers.' },
+    },
+    {
+      provider: 'opencode',
+      title: 'OpenCode 子代理对话',
+      stream_outcome: 'cancelled',
+      calls: [
+        {
+          id: 'oc-done',
+          name: 'Explore Architecture',
+          source: 'external_cli',
+          status: 'success',
+          started_at: 1796030000,
+          completed_at: 1796030014,
+          arguments: JSON.stringify({
+            sessionUpdate: 'tool_call',
+            title: 'Explore Architecture',
+            kind: 'think',
+            rawInput: { description: 'Explore Architecture', subagent_type: 'explore', prompt: 'Map ACP child session updates' },
+            rawOutput: { metadata: { sessionId: 'ses_1', model: { providerID: 'anthropic', modelID: 'claude-sonnet-4-6' } } },
+          }),
+          result_preview: 'task_id: ses_1 (for resuming)\n\n<task_result>\nOpenCode 1.18 child session mapped.\n</task_result>',
+        },
+        {
+          id: 'oc-stopped',
+          name: 'Stopped Worker',
+          source: 'external_cli',
+          status: 'running',
+          started_at: 1796030015,
+          arguments: JSON.stringify({
+            sessionUpdate: 'tool_call',
+            title: 'Stopped Worker',
+            kind: 'think',
+            rawInput: { description: 'Stopped Worker', subagent_type: 'general', prompt: 'Long check interrupted by user' },
+          }),
+        },
+      ],
+      verifyDialog: { button: /Explore Architecture (completed|已完成)/i, heading: 'Explore Architecture', model: 'anthropic/claude-sonnet-4-6', text: 'OpenCode 1.18 child session mapped.' },
+      expectCancelled: /Stopped Worker (cancelled|已中断)/i,
+    },
+    {
+      provider: 'kimi',
+      title: 'Kimi 子代理对话',
+      stream_outcome: 'completed',
+      calls: [
+        {
+          id: 'kimi-fg',
+          name: 'Launching coder agent: Parser Check',
+          source: 'external_cli',
+          status: 'success',
+          started_at: 1796030000,
+          completed_at: 1796030019,
+          arguments: JSON.stringify({ sessionUpdate: 'tool_call', title: 'Launching coder agent: Parser Check', kind: 'other', rawInput: { subagent_type: 'coder', prompt: 'Audit Kimi ACP output' } }),
+          result_preview: 'agent_id: k1\nactual_subagent_type: coder\nstatus: completed\n\n[summary]\nKimi summary unwrapped cleanly.\n\nresume_hint: Call Agent(resume="k1")',
+        },
+        {
+          id: 'kimi-swarm',
+          name: 'Launching agent swarm: Batch Audit',
+          source: 'external_cli',
+          status: 'success',
+          started_at: 1796030002,
+          completed_at: 1796030022,
+          arguments: JSON.stringify({ sessionUpdate: 'tool_call', title: 'Launching agent swarm: Batch Audit', kind: 'other', rawInput: { prompt_template: 'Check {item}', resume_agent_ids: { parser: 'ag_1', lexer: 'ag_2' } } }),
+          result_preview: 'Swarm finished 2 modules.',
+        },
+      ],
+      verifyDialog: { button: /Parser Check (completed|已完成)/i, heading: 'Parser Check', text: 'Kimi summary unwrapped cleanly.' },
+    },
+    {
+      provider: 'pi',
+      title: 'Pi 子代理对话',
+      stream_outcome: 'completed',
+      calls: [
+        {
+          id: 'pi-fg',
+          name: 'subagent',
+          source: 'external_cli',
+          status: 'success',
+          started_at: 1796030000,
+          completed_at: 1796030009,
+          arguments: JSON.stringify({
+            agent: 'scout',
+            task: 'Check Pi RPC details',
+            model: 'anthropic/claude-haiku-4-5',
+            details: { mode: 'single', results: [{ agent: 'scout', task: 'Check Pi RPC details', model: 'anthropic/claude-haiku-4-5', exitCode: 0, output: 'Pi details.results rendered.' }] },
+          }),
+          result_preview: 'Pi details.results rendered.',
+        },
+      ],
+      verifyDialog: { button: /scout (completed|已完成)/i, heading: 'scout', model: 'anthropic/claude-haiku-4-5', text: 'Pi details.results rendered.' },
+    },
+    {
+      provider: 'hermes',
+      title: 'Hermes 子代理对话',
+      stream_outcome: 'completed',
+      calls: [
+        {
+          id: 'hermes-del',
+          name: 'delegate_task: Research API',
+          source: 'external_cli',
+          status: 'success',
+          started_at: 1796030000,
+          completed_at: 1796030017,
+          arguments: JSON.stringify({
+            sessionUpdate: 'tool_call',
+            title: 'delegate_task: Research API',
+            kind: 'execute',
+            content: [{ type: 'content', content: { type: 'text', text: 'Delegating task:\nInspect Hermes delegation flow' } }],
+          }),
+          result_preview: 'Hermes delegation completed.',
+        },
+      ],
+      verifyDialog: { button: /Research API (completed|已完成)/i, heading: 'Research API', text: 'Hermes delegation completed.' },
+    },
+  ]
+
+  await page.addInitScript(cases => {
+    localStorage.setItem('kivio-lang', 'zh')
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify(cases.map((entry, idx) => ({
+      id: `conv-sub-${entry.provider}`,
+      title: entry.title,
+      created_at: 10 + idx,
+      updated_at: 100 - idx,
+      provider_id: '',
+      model: '',
+      agent_runtime: { kind: 'external', externalAgentId: entry.provider },
+      messages: [
+        { id: `u-${entry.provider}`, role: 'user', timestamp: 1, content: `测试 ${entry.provider} 子代理展示` },
+        {
+          id: `a-${entry.provider}`,
+          role: 'assistant',
+          timestamp: 2,
+          content: `${entry.provider} 子代理执行完毕。`,
+          stream_outcome: entry.stream_outcome,
+          run_duration_ms: 20000,
+          tool_calls: entry.calls,
+          segments: [
+            ...entry.calls.map((call, order) => ({ id: `seg-${call.id}`, kind: 'tool', phase: 'tool_loop', order, tool_call_id: call.id })),
+            { id: `ans-${entry.provider}`, kind: 'text', phase: 'answer', order: entry.calls.length, text: `${entry.provider} 子代理执行完毕。` },
+          ],
+        },
+      ],
+    }))))
+  }, cases)
+
+  for (const entry of cases) {
+    await page.goto(`/#chat/conv-sub-${entry.provider}`)
+    const work = page.getByRole('button', { name: /^Worked/ })
+    await expect(work).toBeVisible()
+    if (await work.getAttribute('aria-expanded') === 'false') await work.click()
+
+    if (entry.calls.length > 1) {
+      const group = page.getByRole('button', { name: `${entry.calls.length} 个子代理` })
+      await expect(group).toBeVisible()
+      if (await group.getAttribute('aria-expanded') === 'false') await group.click()
+    }
+
+    if (entry.expectCancelled) {
+      await expect(page.getByRole('button', { name: entry.expectCancelled })).toBeVisible()
+    }
+
+    const row = page.getByRole('button', { name: entry.verifyDialog.button })
+    await expect(row).toBeVisible()
+
+    // Verify brand icon actually loaded (either <img> with naturalWidth > 0 or CSS mask icon with non-zero box).
+    const iconHolder = row.locator(`[title="${entry.provider}"]`)
+    await expect(iconHolder).toBeVisible()
+    const iconLoaded = await iconHolder.evaluate(el => {
+      const img = el.querySelector('img')
+      if (img) return img.complete && img.naturalWidth > 0
+      const mono = el.querySelector('.agent-icon-mono')
+      if (mono) {
+        const rect = mono.getBoundingClientRect()
+        const style = getComputedStyle(mono)
+        return rect.width > 0 && rect.height > 0 && (style.maskImage !== 'none' || style.webkitMaskImage !== 'none')
+      }
+      return false
+    })
+    expect(iconLoaded, `${entry.provider} icon should load cleanly`).toBe(true)
+
+    await row.click()
+    const dialog = page.getByRole('dialog', { name: entry.verifyDialog.heading })
+    await expect(dialog).toBeVisible()
+    if (entry.verifyDialog.model) {
+      await expect(dialog.getByText(entry.verifyDialog.model, { exact: true })).toBeVisible()
+    }
+    if (entry.verifyDialog.step) {
+      await expect(dialog.getByText(entry.verifyDialog.step, { exact: true })).toBeVisible()
+    }
+    await expect(dialog.getByText(entry.verifyDialog.text, { exact: true })).toBeVisible()
+    await dialog.getByRole('button', { name: /^(关闭|Close)$/ }).click()
+    await expect(dialog).toHaveCount(0)
+  }
+})
 
 for (const provider of ['Codex', 'Antigravity']) {
   test(`shows the ${provider} schedule call during creation and its reported result`, async ({ page }) => {
@@ -101,7 +379,9 @@ for (const provider of ['Codex', 'Antigravity']) {
       await expect(page.getByText('已创建定时任务', { exact: true })).toHaveCount(0)
     }
     await page.getByRole('button', { name: '查看定时任务' }).click()
-    await expect(page).toHaveURL(/#chat\/schedules$/)
+    await expect(page).toHaveURL(
+      provider === 'Codex' ? /#chat\/schedules\/daily-news$/ : /#chat\/schedules$/,
+    )
   })
 }
 
@@ -368,7 +648,7 @@ test('groups parallel Kivio subagents before any CLI tool receipt arrives', asyn
       { ...child, taskId: 'verify', threadId: 'verify-chat', title: 'Verify with Codex', runtime: 'codex', waitingForInput: true },
     ]
     window.__TAURI_INTERNALS__ = {
-      transformCallback: () => 1,
+      transformCallback: callback => { window.delegationChanged = callback; return 1 },
       invoke: async (command, { conversationId } = {}) =>
         command === 'chat_get_delegation_projection' && conversationId === 'alpha'
           ? { children: structuredClone(window.delegatedChildren), parent: null } : null,
@@ -381,6 +661,7 @@ test('groups parallel Kivio subagents before any CLI tool receipt arrives', asyn
     messages: [
       { id: 'question', role: 'user', content: 'Review and verify in parallel', timestamp: 1 },
       { id: 'dispatch', role: 'assistant', content: 'Both checks have started.', timestamp: 2 },
+      { id: 'wake', role: 'user', delegation_task_id: 'review', content: 'Kivio task completion notification. Delegated task review has ended. Read task_status for the result.', timestamp: 3 },
       { id: 'next-reply', role: 'assistant', content: 'I can continue here.', timestamp: 3 },
     ],
   }))
@@ -412,8 +693,40 @@ test('groups parallel Kivio subagents before any CLI tool receipt arrives', asyn
     Object.assign(window.delegatedChildren[0], {
       status: 'completed', activity: null, result: 'Pi verified the sources.', finishedAt: Date.now(),
     })
+    Object.assign(window.delegatedChildren[1], {
+      status: 'interrupted', waitingForInput: false, error: 'The chat turn stopped', finishedAt: Date.now(),
+    })
   })
   await expect(origin.getByText('Pi verified the sources.')).toBeVisible()
+  const notice = page.locator('[data-message-id="wake"]')
+  await expect(notice.getByText(/task_status/)).toHaveCount(0)
+  await expect(notice).toContainText('Review with Pi')
+  await expect(notice.getByText('Pi verified the sources.')).toBeVisible()
+  await expect(notice.locator('time')).toHaveAttribute('datetime', new Date(3000).toISOString())
+  const status = await notice.getByText(/^(Completed|已完成)$/i).boundingBox()
+  const titleEnd = await notice.getByText('Review with Pi', { exact: true }).evaluate(element => {
+    const range = document.createRange()
+    range.selectNodeContents(element)
+    return range.getBoundingClientRect().right
+  })
+  expect(status.x - titleEnd).toBeGreaterThanOrEqual(0)
+  expect(status.x - titleEnd).toBeLessThan(16)
+  expect((await notice.boundingBox()).height).toBeLessThan(56)
+  await expect(page.getByText('I can continue here.', { exact: true })).toBeVisible()
+
+  await page.evaluate(() => {
+    const review = window.delegatedChildren[0]
+    const { status, result, error, startedAt, finishedAt } = review
+    Object.assign(review, {
+      currentTaskId: 'review-followup', status: 'running', activity: 'Checking updated sources',
+      result: null, startedAt: Date.now(), finishedAt: null,
+      originalTurn: { status, result, error, startedAt, finishedAt },
+    })
+    window.delegationChanged({ event: 'chat-delegation-changed', id: 1, payload: ['alpha'] })
+  })
+  await expect(origin.getByText('Checking updated sources')).toBeVisible()
+  await expect(origin.getByText('Pi verified the sources.')).toHaveCount(0)
+  await expect(notice.getByText('Pi verified the sources.')).toBeVisible()
 })
 
 test('keeps a batch delegation expanded after its message is recycled', async ({ page }) => {
@@ -698,14 +1011,15 @@ test('keeps an expanded group row in bounds with a long MCP tool name', async ({
   await page.setViewportSize({ width: 320, height: 640 })
   await open(page)
   const name = 'mcp__browser_automation__take_accessibility_snapshot'
-  const argumentsPreview = JSON.stringify({ url: 'https://example.test/report' })
+  const url = 'https://example.test/report'
+  const argumentsPreview = JSON.stringify({ url })
   await page.evaluate(tool => chatTimeline.beginTool(tool), { name, argumentsPreview })
   await page.locator('[data-tool-call-cluster] > button').click()
   const group = page.locator('[data-work-scroll]')
-  const row = group.getByRole('button', { name: new RegExp(`^${name}`) })
+  const row = group.getByRole('button', { name: /^Browser Automation · take_accessibility_snapshot/ })
   await expect(row).toBeInViewport()
   expect(await row.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
-  await expect(group.getByText(argumentsPreview, { exact: true }).last()).toBeVisible()
+  await expect(group.getByText(url, { exact: true }).last()).toBeVisible()
 })
 
 async function readingPosition(page) {

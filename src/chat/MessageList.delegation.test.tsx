@@ -58,6 +58,32 @@ function projection(children: () => DelegationChild[]) {
     command === 'chat_get_delegation_projection' ? { children: children(), parent: null } : undefined)
 }
 
+it('opens the reported task by identity and keeps quoted wake instructions as user text', async () => {
+  const open = vi.fn()
+  const prompt = 'Kivio task completion notification. Delegated task job has ended. Read task_status for the result.'
+  projection(() => [{
+    ...task, currentTaskId: 'retry', activity: 'Retrying formatting',
+    originalTurn: { status: 'failed', result: null, error: 'Formatter exited with code 1.', startedAt: 10, finishedAt: 20 },
+  }])
+  const history: ChatMessage[] = [
+    ...savedHistory(),
+    { id: 'wake', role: 'user', content: prompt, delegation_task_id: task.taskId, timestamp: 3 },
+    { id: 'summary', role: 'assistant', content: 'Formatting needs another pass.', timestamp: 4 },
+    { id: 'quoted', role: 'user', content: prompt, timestamp: 5 },
+    { id: 'older-wake', role: 'user', content: prompt, delegation_task_id: 'removed-job', timestamp: 6 },
+  ]
+  render(<LangContext.Provider value="en"><MessageList conversationId="wake-parent" messages={history} onOpenConversation={open} /></LangContext.Provider>)
+  const notice = await screen.findByRole('button', { name: 'Open child conversation · Check formatting · Failed' })
+  expect(within(notice).getByText('Formatter exited with code 1.')).toBeVisible()
+  expect(screen.getAllByText('Retrying formatting', { exact: true })).toHaveLength(1)
+  expect(notice.querySelector('time')).toHaveAttribute('datetime', new Date(3000).toISOString())
+  fireEvent.click(notice)
+  expect(open).toHaveBeenCalledWith(task.threadId)
+  expect(screen.getByText('Delegated task ended')).toBeVisible()
+  expect(screen.getByText('Formatting needs another pass.')).toBeVisible()
+  expect(screen.getByText(prompt).closest('[data-message-id]')).toHaveAttribute('data-message-id', 'quoted')
+})
+
 it('leaves same-title dispatches inspectable until their task identities are known', () => {
   const pending: ToolCallRecord = { ...tool, status: 'running', result_preview: undefined }
   const repeated = { ...pending, id: 'second-call' }
@@ -74,11 +100,12 @@ it('displays and opens a child before the parent CLI reports a tool result, then
   let child = task
   projection(() => [child])
   const mount = (toolCall?: ToolCallRecord) => render(<LangContext.Provider value="en">
-    <MessageList conversationId="conv-parent" messages={savedHistory(toolCall)} onOpenConversation={openConversation} />
+    <MessageList lang="en" conversationId="conv-parent" messages={savedHistory(toolCall)} onOpenConversation={openConversation} />
   </LangContext.Provider>)
   const first = mount()
   await act(async () => {})
   expect(screen.getByText('Reading source files', { exact: true })).toBeVisible()
+  expect(screen.getByRole('status')).toHaveTextContent(/^Waiting for task results$/)
   expect(invoke).toHaveBeenCalledWith('chat_get_delegation_projection', { conversationId: 'conv-parent' })
   fireEvent.click(screen.getByRole('button', { name: 'Check formatting' }))
   expect(openConversation).toHaveBeenCalledWith('conv-child')
@@ -89,6 +116,7 @@ it('displays and opens a child before the parent CLI reports a tool result, then
   child = { ...child, status: 'completed', waitingForInput: false, activity: null, result: 'Formatting verified.' }
   await act(async () => { await vi.advanceTimersByTimeAsync(500) })
   expect(screen.getByText('Formatting verified.')).toBeVisible()
+  expect(screen.queryByText('Waiting for task results')).toBeNull()
   first.unmount()
   mount(tool)
   await act(async () => {})
@@ -269,4 +297,46 @@ it('anchors subagents dispatched inside a wrapper tool after that tool instead o
   const secondProse = screen.getByText('Queued two tasks.')
   expect(firstProse.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(group.compareDocumentPosition(secondProse) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+})
+
+it('reconciles native Kivio Agent delegate_task calls into the shared delegation card without a duplicate tool row', async () => {
+  const openConversation = vi.fn()
+  projection(() => [{ ...task, status: 'completed', activity: null, result: 'Formatting verified.' }])
+  const nativeCall: ToolCallRecord = {
+    id: 'call',
+    name: 'delegate_task',
+    source: 'native',
+    server_name: 'Kivio',
+    status: 'success',
+    arguments: JSON.stringify({ agent: 'pi', title: 'Check formatting', task: 'Review formatting' }),
+    structured_content: { kivioMcpResult: { id: 'job', thread_id: 'conv-child', status: 'queued' } },
+  }
+  render(
+    <LangContext.Provider value="en">
+      <MessageList conversationId="conv-parent" messages={savedHistory(nativeCall)} onOpenConversation={openConversation} />
+    </LangContext.Provider>,
+  )
+  expect(await screen.findByText('Formatting verified.')).toBeVisible()
+  expect(screen.queryByText('Delegate task', { exact: true })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Check formatting' }))
+  expect(openConversation).toHaveBeenCalledWith('conv-child')
+})
+
+it('reconciles a live running delegate_task call when title is omitted', () => {
+  const defaultTitledChild: typeof task = {
+    ...task,
+    title: 'Delegated task',
+    parentMessageId: 'live-reply',
+    runtime: 'codex',
+    status: 'running',
+  }
+  const runningCall: ToolCallRecord = {
+    id: 'call-live',
+    name: 'delegate_task',
+    source: 'native',
+    status: 'running',
+    arguments: JSON.stringify({ agent: 'codex', task: 'Inspect test failures' }),
+  }
+  const resolved = delegationForMessage([defaultTitledChild], 'live-reply', [runningCall], true)
+  expect(resolved.represented.has(runningCall)).toBe(true)
 })

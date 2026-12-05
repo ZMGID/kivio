@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { externalSubagentMember } from './externalSubagentMember'
+import { externalSubagentMember, normalizeStoppedExternalSubagent } from './externalSubagentMember'
 import { lifecycleSubagentProvider } from './segments'
 import type { SharedSubagentMember } from './SharedSubagentGroup'
 import { messageToolCalls } from './streamApply'
@@ -16,8 +16,10 @@ export function useExternalSubagentMembers(conversationId: string | null,
     const members = new Map<string, SharedSubagentMember>()
     if (conversationId) {
       for (const message of messages ?? []) {
+        const stopped = (message.stream_outcome ?? message.streamOutcome) === 'cancelled'
         for (const call of messageToolCalls(message)) {
-          const member = sidebarMember(call, externalAgentId, zh)
+          const normalized = stopped ? normalizeStoppedExternalSubagent(call, externalAgentId) : call
+          const member = sidebarMember(normalized, externalAgentId, zh)
           if (member?.id) members.set(member.id, member)
         }
       }

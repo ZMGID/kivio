@@ -1,3 +1,5 @@
 export { isProviderEnabled } from '../utils'
 export { ProviderOAuthPanel } from '../ProviderOAuthPanel'
+export { applyProviderDraftIntent } from '../providerDraftIntents'
+export { rebaseSettingsDraft } from '../rebaseSettingsDraft'
 export type { SelectOption } from '../utils'

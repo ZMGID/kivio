@@ -12,7 +12,7 @@ type ProviderStepProps = {
   t: I18n
   lang: Lang
   settings: Settings
-  onChange: (settings: Settings) => void
+  onChange: (settings: Settings | ((prev: Settings) => Settings)) => void
   showValidationWarning?: boolean
   onBypassValidation?: () => void
   validationBypassed?: boolean

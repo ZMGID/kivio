@@ -389,7 +389,9 @@ pub async fn chat_mcp_warmup(
     Ok(())
 }
 
-/// Apply the server's explicit per-tool setting. An empty list means all tools.
+/// Apply the server's explicit per-tool setting and SEP-1865 visibility filter.
+/// Tools with `_meta.ui.visibility` omitting `"model"` stay hidden from the LLM
+/// while remaining callable by same-server MCP App views via `mcp_app_call_tool`.
 pub(crate) fn tools_from_mcp(
     server: &ChatMcpServer,
     tools: Vec<crate::mcp::types::McpTool>,
@@ -401,7 +403,10 @@ pub(crate) fn tools_from_mcp(
         .collect::<Vec<_>>();
     tools
         .into_iter()
-        .filter(|tool| allowed.is_empty() || allowed.contains(&tool.name.as_str()))
+        .filter(|tool| {
+            !crate::mcp::types::is_mcp_app_only_tool(tool)
+                && (allowed.is_empty() || allowed.contains(&tool.name.as_str()))
+        })
         .map(|tool| tool_definition_from_mcp(server, tool))
         .collect()
 }
@@ -817,6 +822,158 @@ pub async fn chat_mcp_reload_server(
 ) -> Result<(), String> {
     state.mcp_reload_server(Some(&app), &server_id).await;
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAppLoadedResource {
+    pub preview_id: String,
+    pub mime_type: String,
+    pub prefers_border: bool,
+}
+
+fn find_runtime_mcp_server(state: &AppState, server_id: &str) -> Result<ChatMcpServer, String> {
+    let settings = state.settings_read().clone();
+    settings
+        .chat_tools
+        .servers
+        .iter()
+        .find(|server| server.id == server_id && mcp_server_is_runtime_eligible(server))
+        .cloned()
+        .ok_or_else(|| "MCP server is disabled or missing".to_string())
+}
+
+fn is_mcp_app_html_mime(mime: Option<&str>) -> bool {
+    match mime.map(str::trim) {
+        None | Some("") => true,
+        Some(value) => {
+            let lower = value.to_ascii_lowercase();
+            lower == "text/html" || lower.starts_with("text/html;")
+        }
+    }
+}
+
+pub(crate) fn extract_mcp_app_resource(
+    contents: &[kivio_agent_sdk::mcp::McpResourceContents],
+) -> Result<(String, String, Option<String>, bool), String> {
+    use base64::Engine as _;
+    use kivio_agent_sdk::mcp::McpResourceContents;
+
+    let item = contents
+        .first()
+        .ok_or_else(|| "MCP App resource returned empty contents".to_string())?;
+    let (html, mime_type, meta) = match item {
+        McpResourceContents::Text {
+            mime_type,
+            text,
+            meta,
+            ..
+        } => {
+            if !is_mcp_app_html_mime(mime_type.as_deref()) {
+                return Err(format!(
+                    "Unsupported MCP App MIME type: {}",
+                    mime_type.as_deref().unwrap_or("")
+                ));
+            }
+            (
+                text.clone(),
+                mime_type
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| "text/html;profile=mcp-app".to_string()),
+                meta.as_ref(),
+            )
+        }
+        McpResourceContents::Blob {
+            mime_type,
+            blob,
+            meta,
+            ..
+        } => {
+            if !is_mcp_app_html_mime(mime_type.as_deref()) {
+                return Err(format!(
+                    "Unsupported MCP App MIME type: {}",
+                    mime_type.as_deref().unwrap_or("")
+                ));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(blob.trim())
+                .map_err(|error| format!("Invalid MCP App base64 resource: {error}"))?;
+            let text = String::from_utf8(bytes)
+                .map_err(|error| format!("MCP App resource is not valid UTF-8 HTML: {error}"))?;
+            (
+                text,
+                mime_type
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| "text/html;profile=mcp-app".to_string()),
+                meta.as_ref(),
+            )
+        }
+    };
+    let ui_meta = meta.and_then(|value| value.get("ui"));
+    let csp = Some(crate::html_preview::build_mcp_app_csp(
+        ui_meta.and_then(|ui| ui.get("csp")),
+    ));
+    let prefers_border = ui_meta
+        .and_then(|ui| ui.get("prefersBorder"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((html, mime_type, csp, prefers_border))
+}
+
+/// SEP-1865 Host resource loader: fetches a `ui://` HTML resource from the owning MCP server
+/// and serves it through Kivio's isolated `kivio-preview` sandbox with strict per-resource CSP.
+#[tauri::command]
+pub async fn mcp_app_load_resource(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_id: String,
+    resource_uri: String,
+) -> Result<McpAppLoadedResource, String> {
+    let uri = resource_uri.trim();
+    if !uri.starts_with("ui://") || uri.len() <= "ui://".len() {
+        return Err("MCP App resource URI must start with ui://".to_string());
+    }
+    let server = find_runtime_mcp_server(&state, &server_id)?;
+    let connection = state
+        .mcp_resource_connection(Some(&app), &server, &[server.id.clone()])
+        .await?;
+    let contents = connection.read_resource_once(uri).await?;
+    let (html, mime_type, csp, prefers_border) = extract_mcp_app_resource(&contents)?;
+    let preview_id = crate::html_preview::create_html_preview_with_csp(html, csp)?;
+    Ok(McpAppLoadedResource {
+        preview_id,
+        mime_type,
+        prefers_border,
+    })
+}
+
+/// SEP-1865 Host tool proxy: executes a tool call originating from an MCP App iframe strictly
+/// against its owning `server_id`. Same-server app-only tools (`visibility: ["app"]`) are allowed;
+/// cross-server calls are rejected by construction.
+#[tauri::command]
+pub async fn mcp_app_call_tool(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_id: String,
+    tool_name: String,
+    arguments: Option<Value>,
+) -> Result<Value, String> {
+    let tool_name = tool_name.trim();
+    if tool_name.is_empty() {
+        return Err("Tool name must not be empty".to_string());
+    }
+    let server = find_runtime_mcp_server(&state, &server_id)?;
+    let args = match arguments {
+        None | Some(Value::Null) => serde_json::json!({}),
+        Some(value @ Value::Object(_)) => value,
+        Some(_) => return Err("MCP tool arguments must be a JSON object".to_string()),
+    };
+    let result = state
+        .mcp_call_tool(Some(&app), &server, tool_name, args, None)
+        .await?;
+    Ok(result.raw)
 }
 
 pub async fn call_tool(
@@ -1854,6 +2011,7 @@ mod tests {
                 input_schema: serde_json::json!({"type":"object"}),
                 output_schema: None,
                 annotations: None,
+                meta: None,
             }],
         );
         let (tools, pending) = collect_display_mcp_tool_defs(&state, &settings).await;
@@ -2143,6 +2301,7 @@ while True:
                     input_schema: serde_json::json!({ "type": "object" }),
                     output_schema: None,
                     annotations: None,
+                    meta: None,
                 }],
             );
             let settings = settings_with_servers(vec![server]);
@@ -2465,5 +2624,83 @@ FOO = "bar"
         assert!(opencode.servers.is_empty());
 
         fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn tools_from_mcp_hides_app_only_tools_and_extract_mcp_app_resource_validates_mime() {
+        use base64::Engine as _;
+        let server = ChatMcpServer {
+            id: "srv-app".into(),
+            name: "App Server".into(),
+            enabled: true,
+            transport: "stdio".into(),
+            url: String::new(),
+            command: "app".into(),
+            args: Vec::new(),
+            env: std::collections::HashMap::new(),
+            headers: std::collections::HashMap::new(),
+            cwd: None,
+            enabled_tools: Vec::new(),
+            connector_id: None,
+            auth: None,
+        };
+        let defs = tools_from_mcp(
+            &server,
+            vec![
+                crate::mcp::types::McpTool {
+                    name: "public_widget".into(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                    output_schema: None,
+                    annotations: None,
+                    meta: Some(serde_json::json!({
+                        "ui": { "resourceUri": "ui://app/main", "visibility": ["model", "app"] }
+                    })),
+                },
+                crate::mcp::types::McpTool {
+                    name: "private_refresh".into(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                    output_schema: None,
+                    annotations: None,
+                    meta: Some(serde_json::json!({
+                        "ui": { "visibility": ["app"] }
+                    })),
+                },
+            ],
+        );
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "public_widget");
+        assert_eq!(defs[0].mcp_app_resource_uri(), Some("ui://app/main"));
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode("<h1>Hello</h1>");
+        let (html, mime, csp, prefers_border) = extract_mcp_app_resource(&[
+            kivio_agent_sdk::mcp::McpResourceContents::Blob {
+                uri: "ui://app/main".into(),
+                mime_type: Some("text/html;profile=mcp-app".into()),
+                blob: encoded,
+                meta: Some(serde_json::json!({
+                    "ui": {
+                        "prefersBorder": true,
+                        "csp": { "connectDomains": ["https://api.app.example"] }
+                    }
+                })),
+            },
+        ])
+        .expect("decode valid MCP App blob");
+        assert_eq!(html, "<h1>Hello</h1>");
+        assert_eq!(mime, "text/html;profile=mcp-app");
+        assert!(prefers_border);
+        assert!(csp.unwrap().contains("connect-src https://api.app.example;"));
+
+        assert!(extract_mcp_app_resource(&[
+            kivio_agent_sdk::mcp::McpResourceContents::Text {
+                uri: "ui://app/main".into(),
+                mime_type: Some("application/json".into()),
+                text: "{}".into(),
+                meta: None,
+            },
+        ])
+        .is_err());
     }
 }

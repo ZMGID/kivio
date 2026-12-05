@@ -287,6 +287,7 @@ mod tests {
                 ChatMessage {
                     turn_model: None,
                     turn_diff: None,
+                    delegation_task_id: None,
                     irc_message: None,
                     id: "user_1".to_string(),
                     role: "user".to_string(),
@@ -322,6 +323,7 @@ mod tests {
                 ChatMessage {
                     turn_model: None,
                     turn_diff: None,
+                    delegation_task_id: None,
                     irc_message: None,
                     id: "assistant_1".to_string(),
                     role: "assistant".to_string(),
@@ -366,6 +368,7 @@ mod tests {
             folder: None,
             project_id: None,
             set_id: None,
+            bot_id: None,
             context_state: ConversationContextState::default(),
             agent_todo_state: AgentTodoState::default(),
             agent_plan_state: AgentPlanState::default(),
@@ -417,6 +420,7 @@ mod tests {
         conversation.messages.push(ChatMessage {
             turn_model: None,
             turn_diff: None,
+            delegation_task_id: None,
             irc_message: None,
             id: "assistant_empty".to_string(),
             role: "assistant".to_string(),

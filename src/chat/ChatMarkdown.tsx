@@ -1,16 +1,16 @@
-import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react'
 import { useT } from '../components/i18n'
 import { createPortal } from 'react-dom'
 import { Code2, ExternalLink, Eye, Loader2 } from 'lucide-react'
 import type { BlockProps, Components, UrlTransform } from 'streamdown'
-import { Block, defaultRehypePlugins, defaultRemarkPlugins, normalizeHtmlIndentation, parseMarkdownIntoBlocks, Streamdown } from 'streamdown'
+import { Block, defaultRehypePlugins, defaultRemarkPlugins, normalizeHtmlIndentation, parseMarkdownIntoBlocks } from 'streamdown'
+import 'streamdown/styles.css'
 import remend, { type RemendOptions } from 'remend'
 import type { PluggableList, Plugin } from 'unified'
 import type { Root } from 'hast'
 import { toString as markdownText } from 'mdast-util-to-string'
 import { cjk } from '@streamdown/cjk'
 import remarkCjkFriendlyGfmStrikethrough from 'remark-cjk-friendly-gfm-strikethrough'
-import { code } from '@streamdown/code'
 import remarkBreaks from 'remark-breaks'
 import { markdownMathPlugin, MARKDOWN_MATH_TAG, preloadMarkdownMathWhenIdle } from './markdownMathPlugin'
 import { MarkdownMath } from './MarkdownMath'
@@ -64,6 +64,8 @@ interface ChatMarkdownProps {
   citations?: Map<CitationKey, CitationView>
   /** 已完成助手回答才传入；ChatMarkdown 负责把同一份规范化 Markdown 的标题注册给消息目录。 */
   outlineSource?: ChatMarkdownOutlineSource
+  /** 沙箱页面通过 window.sendPrompt(text) 回传消息时调用的会话发送入口。 */
+  onSendPrompt?: (prompt: string) => void
 }
 
 const EMPTY_ARTIFACTS: ChatToolArtifact[] = []
@@ -528,11 +530,16 @@ function cacheMermaidSvg(key: string, svg: string) {
   }
 }
 
-function MermaidBlock({ code }: { code: string }) {
+function MermaidDiagramInner({
+  normalizedCode,
+  themeKey,
+  cacheKey,
+}: {
+  normalizedCode: string
+  themeKey: string
+  cacheKey: string
+}) {
   const t = useT()
-  const normalizedCode = useMemo(() => normalizeCodeBlockText(code), [code])
-  const themeKey = useThemeKey()
-  const cacheKey = `${themeKey}\n${normalizedCode}`
   const renderBaseId = useRef('')
   const renderSeq = useRef(0)
   const themeKeyRef = useRef(themeKey)
@@ -542,8 +549,6 @@ function MermaidBlock({ code }: { code: string }) {
   const [paintedKey, setPaintedKey] = useState(() => (mermaidSvgCache.has(cacheKey) ? themeKey : ''))
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(() => !mermaidSvgCache.has(cacheKey))
-  // hooks 必须在 early return 之前：源码/错误分支也会走到下面的 eager 语义。
-  const { loading: conversationOpening } = useConversationTransition()
 
   if (!renderBaseId.current) {
     mermaidRenderCounter += 1
@@ -656,16 +661,10 @@ function MermaidBlock({ code }: { code: string }) {
   const diagramReady = !loading && paintedKey === themeKey && svg !== ''
 
   return (
-
-    <ChatHeavyIsland
-      minHeight={112}
-      eager={conversationOpening}
-      fallback={<CodeBlock code={normalizedCode} language="mermaid" actions={toggle} />}
+    <figure
+      data-chat-async-pending={diagramReady ? undefined : 'true'}
+      className="not-prose relative my-3 overflow-hidden rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] text-neutral-950 shadow-sm"
     >
-      <figure
-        data-chat-async-pending={diagramReady ? undefined : 'true'}
-        className="not-prose relative my-3 overflow-hidden rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] text-neutral-950 shadow-sm"
-      >
       <div className="absolute right-1.5 top-1.5 z-10 flex items-center gap-1 rounded-md bg-[var(--bg-input)] pl-2">
         <span className="text-[12px] leading-none text-neutral-400 dark:text-neutral-500">Mermaid</span>
         {toggle}
@@ -681,7 +680,34 @@ function MermaidBlock({ code }: { code: string }) {
           {t.chatMdRenderingDiagram}
         </div>
       )}
-      </figure>
+    </figure>
+  )
+}
+
+function MermaidBlock({ code }: { code: string }) {
+  const normalizedCode = useMemo(() => normalizeCodeBlockText(code), [code])
+  const themeKey = useThemeKey()
+  const cacheKey = `${themeKey}\n${normalizedCode}`
+  const hasCached = mermaidSvgCache.has(cacheKey)
+  const { loading: conversationOpening } = useConversationTransition()
+
+  // 将 import('mermaid') 与 mermaid.render() 放在 ChatHeavyIsland 内部，
+  // 真正把非命中缓存的图表推迟到空闲帧；已缓存图和切会话首屏保持 eager 同步挂载。
+  return (
+    <ChatHeavyIsland
+      minHeight={112}
+      eager={conversationOpening || hasCached}
+      fallback={
+        <pre className="not-prose my-3 overflow-x-auto rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] px-4 py-3 font-mono text-[12px] leading-relaxed text-[var(--text-muted)]">
+          {normalizedCode}
+        </pre>
+      }
+    >
+      <MermaidDiagramInner
+        normalizedCode={normalizedCode}
+        themeKey={themeKey}
+        cacheKey={cacheKey}
+      />
     </ChatHeavyIsland>
   )
 }
@@ -715,12 +741,36 @@ function htmlPreviewSrcDoc(html: string): string {
 
 function HtmlCodePreview({ html }: { html: string }) {
   const t = useT()
+  const { onSendPrompt } = useContext(MarkdownReferencesContext)
   const [view, setView] = useState<'preview' | 'source'>('preview')
+  const [livePreview, setLivePreview] = useState(false)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+  const [livePreviewUrl, setLivePreviewUrl] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
-  // Avoid reloading the frame on every streaming delta.
+  // Avoid reloading the frame on every streaming delta; opt-in live preview streams DOM patches into one frame.
   const streaming = useContext(MarkdownStreamingContext)
   const showPreview = view === 'preview' && !streaming
+  const showLiveStream = view === 'preview' && streaming && livePreview
+
+  useEffect(() => {
+    if (!showLiveStream) {
+      setLivePreviewUrl(null)
+      return
+    }
+    let active = true
+    let id: string | null = null
+    void api.createHtmlPreview('<!doctype html><html><head></head><body></body></html>').then((preview) => {
+      id = preview.id
+      if (active) setLivePreviewUrl(preview.url)
+      else void api.releaseHtmlPreview(preview.id).catch(() => {})
+    }).catch(() => {
+      if (active) setLivePreview(false)
+    })
+    return () => {
+      active = false
+      if (id) void api.releaseHtmlPreview(id).catch(() => {})
+    }
+  }, [showLiveStream])
 
   useEffect(() => {
     if (!showPreview || !html) return
@@ -757,15 +807,30 @@ function HtmlCodePreview({ html }: { html: string }) {
 
   if (streaming) {
     return (
-      <div className="not-prose my-3 flex items-center gap-2 text-[13px] text-[var(--text-muted)]" role="status">
-        <Loader2 size={14} className="animate-spin" />
-        {t.chatMdGeneratingPage.replace('{n}', String(html.split('\n').length))}
+      <div className="not-prose my-3">
+        <div className="flex items-center gap-2 text-[13px] text-[var(--text-muted)]" role="status">
+          <Loader2 size={14} className="animate-spin" />
+          <span>{t.chatMdGeneratingPage.replace('{n}', String(html.split('\n').length))}</span>
+          {!livePreview && (
+            <Button size="sm" variant="ghost" onClick={() => setLivePreview(true)}>
+              {t.chatMdViewPreview}
+            </Button>
+          )}
+        </div>
+        {showLiveStream && (
+          <HtmlFrame
+            src={livePreviewUrl}
+            liveHtml={htmlPreviewSrcDoc(html)}
+            onOpenInBrowser={openInBrowser}
+            onSendPrompt={onSendPrompt}
+          />
+        )}
       </div>
     )
   }
   if (view === 'source') return source(true)
   return <HtmlFrame src={previewUrl} fullscreenHtml={html} onSource={() => setView('source')} onOpenInBrowser={openInBrowser}
-    failed={failed} fallback={source(false)} />
+    onSendPrompt={onSendPrompt} failed={failed} fallback={source(false)} />
 }
 
 /** Decode complete SVG snapshots offscreen; an unfinished delta never clears the last picture. */
@@ -975,12 +1040,113 @@ const captureMarkdownBlock: Plugin<[], Root> = () => (tree, file) => {
     children: tree.children.filter(node => node.type !== 'doctype'),
   }]
 }
-const streamdownRehypePlugins: PluggableList = [...Object.values(defaultRehypePlugins), markLocalImageLinks, captureMarkdownBlock]
+const streamdownRehypePlugins: PluggableList = [
+  ...Object.values(defaultRehypePlugins),
+  markLocalImageLinks,
+  captureMarkdownBlock,
+  markdownMathPlugin.rehypePlugin,
+]
+
+function joinMarkdownClass(base: string, className?: string): string {
+  return className ? `${base} ${className}` : base
+}
+
+type AstElementProps<T extends keyof React.JSX.IntrinsicElements> = ComponentPropsWithoutRef<T> & {
+  node?: unknown
+}
+
+function stripAstNode<T extends { node?: unknown }>(props: T): Omit<T, 'node'> {
+  const next = { ...props }
+  delete next.node
+  return next
+}
+
+// Streamdown 2.5 的内置标签包装器只比较 AST 起止行列（不含文本/children），非前缀修补或等长改写会卡在旧内容；
+// 这里直接用普通无状态标签组件替代，让已挂载块原地更新文本，无需再通过换 key 卸载整块。
+function markdownTag<T extends keyof React.JSX.IntrinsicElements>(
+  Tag: T,
+  baseClass: string,
+  streamdownName: string,
+) {
+  const Element = Tag as React.ElementType
+  return function MarkdownElement(props: AstElementProps<T>) {
+    const { className, ...rest } = stripAstNode(props)
+    return <Element className={joinMarkdownClass(baseClass, className)} data-streamdown={streamdownName} {...rest} />
+  }
+}
+
+const MarkdownOrderedList = markdownTag('ol', 'list-inside list-decimal whitespace-normal [li_&]:pl-6', 'ordered-list')
+
+function isEmptyFootnoteItem(item: ReactNode): boolean {
+  if (!isValidElement<{ children?: ReactNode; 'data-footnote-backref'?: unknown }>(item)) return false
+  const list = Array.isArray(item.props.children) ? item.props.children : [item.props.children]
+  let hasContent = false
+  let hasBackref = false
+  for (const child of list) {
+    if (!child) continue
+    if (typeof child === 'string') {
+      if (child.trim() !== '') hasContent = true
+    } else if (isValidElement<{ children?: ReactNode; 'data-footnote-backref'?: unknown }>(child)) {
+      if (child.props?.['data-footnote-backref'] !== undefined) {
+        hasBackref = true
+      } else {
+        const nested = Array.isArray(child.props.children) ? child.props.children : [child.props.children]
+        for (const grand of nested) {
+          if (typeof grand === 'string' && grand.trim() !== '') { hasContent = true; break }
+          if (isValidElement<{ 'data-footnote-backref'?: unknown }>(grand) && grand.props?.['data-footnote-backref'] === undefined) {
+            hasContent = true
+            break
+          }
+        }
+      }
+    }
+  }
+  return hasBackref && !hasContent
+}
 
 // streamdown Components 的 pre 签名在版本间不完全一致；功能组件只消费 children。
 const markdownComponents = {
   [renderedBlockTag]: RenderedMarkdownBlock,
   pre: MarkdownPre,
+  code: markdownTag('code', 'rounded bg-muted px-1.5 py-0.5 font-mono text-sm', 'inline-code'),
+  p: (props: AstElementProps<'p'>) => {
+    const { children, ...rest } = stripAstNode(props)
+    const items = (Array.isArray(children) ? children : [children]).filter(item => item != null && item !== '')
+    if (items.length === 1 && isValidElement<{ node?: { tagName?: string } }>(items[0]) && items[0].props.node?.tagName === 'img') {
+      return <>{children}</>
+    }
+    return <p {...rest}>{children}</p>
+  },
+  strong: markdownTag('span', 'font-semibold', 'strong'),
+  ol: MarkdownOrderedList,
+  ul: markdownTag('ul', 'list-inside list-disc whitespace-normal [li_&]:pl-6', 'unordered-list'),
+  li: markdownTag('li', 'py-1 [&>p]:inline', 'list-item'),
+  hr: markdownTag('hr', 'my-6 border-border', 'horizontal-rule'),
+  h1: markdownTag('h1', 'mt-6 mb-2 font-semibold text-3xl', 'heading-1'),
+  h2: markdownTag('h2', 'mt-6 mb-2 font-semibold text-2xl', 'heading-2'),
+  h3: markdownTag('h3', 'mt-6 mb-2 font-semibold text-xl', 'heading-3'),
+  h4: markdownTag('h4', 'mt-6 mb-2 font-semibold text-lg', 'heading-4'),
+  h5: markdownTag('h5', 'mt-6 mb-2 font-semibold text-base', 'heading-5'),
+  h6: markdownTag('h6', 'mt-6 mb-2 font-semibold text-sm', 'heading-6'),
+  blockquote: markdownTag('blockquote', 'my-4 border-muted-foreground/30 border-l-4 pl-4 text-muted-foreground italic', 'blockquote'),
+  sup: markdownTag('sup', 'text-sm', 'superscript'),
+  sub: markdownTag('sub', 'text-sm', 'subscript'),
+  section: (props: AstElementProps<'section'> & { 'data-footnotes'?: unknown }) => {
+    const { children, className, ...rest } = stripAstNode(props)
+    if ('data-footnotes' in rest) {
+      const filtered = Array.isArray(children)
+        ? children.map((child) => {
+            if (!isValidElement<{ children?: ReactNode }>(child) || child.type !== MarkdownOrderedList) return child
+            const kept = (Array.isArray(child.props.children) ? child.props.children : [child.props.children])
+              .filter(item => !isEmptyFootnoteItem(item))
+            return kept.length === 0 ? null : { ...child, props: { ...child.props, children: kept } }
+          })
+        : children
+      const hasAny = Array.isArray(filtered) ? filtered.some(item => item !== null) : filtered !== null
+      return hasAny ? <section className={className} {...rest}>{filtered}</section> : null
+    }
+    return <section className={className} {...rest}>{children}</section>
+  },
   [MARKDOWN_MATH_TAG]: ({ children, 'data-math': kind }: { children?: ReactNode; 'data-math'?: string }) => (
     <MarkdownMath tex={codeChildrenToString(children)} display={kind === 'display'} />
   ),
@@ -994,6 +1160,9 @@ const markdownComponents = {
       </table>
     </div>
   ),
+  thead: markdownTag('thead', 'bg-muted/80', 'table-header'),
+  tbody: markdownTag('tbody', 'divide-y divide-border', 'table-body'),
+  tr: markdownTag('tr', 'border-border', 'table-row'),
   // `style` **必须透传**：markdown 的列对齐（`:---:` / `---:`）由 remark-gfm 转成单元格上的
   // `text-align` 内联样式。原来只接 `children`，对齐被整个丢掉 —— 声明了居中/右对齐的表格
   // 全部渲染成左对齐。内联样式优先级高于下面的 `text-left`，两者不冲突。
@@ -1188,7 +1357,7 @@ function CitationChip({ n, hit }: { n: number; hit?: CitationView }) {
           ref={popoverRef}
           role="dialog"
           aria-label={t.chatMdSource.replace('{n}', String(n))}
-          className="fixed z-[200] block max-h-[calc(100vh-1rem)] w-80 max-w-[calc(100vw-1rem)] overflow-auto rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] p-2.5 text-left text-xs shadow-lg"
+          className="custom-scrollbar fixed z-[200] block max-h-[calc(100vh-1rem)] w-80 max-w-[calc(100vw-1rem)] overflow-auto rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] p-2.5 text-left text-xs shadow-lg"
           style={{
             left: popoverPosition?.left ?? 0,
             top: popoverPosition?.top ?? 0,
@@ -1407,6 +1576,7 @@ const MarkdownReferencesContext = createContext<{
   citations?: ReadonlyMap<CitationKey, CitationView>
   conversationId?: string | null
   onImageClick?: ChatMarkdownProps['onImageClick']
+  onSendPrompt?: ChatMarkdownProps['onSendPrompt']
 }>({ artifacts: new Map(), artifactLookup: new Map() })
 
 function MarkdownArtifactReference({ url, label, image }: { url: string; label: string; image: boolean }) {
@@ -1455,22 +1625,14 @@ const referencedMarkdownComponents: Components = {
   },
 }
 
-const streamdownPlugins = {
-  cjk: {
-    ...cjk,
-    remarkPluginsAfter: cjk.remarkPluginsAfter.map<PluggableList[number]>((plugin) => (
-      plugin === remarkCjkFriendlyGfmStrikethrough
-        ? [remarkCjkFriendlyGfmStrikethrough, { singleTilde: false }]
-        : plugin
-    )),
-  },
-  code,
-  // 公式按需排版：解析仍由 remark-math 完成，KaTeX 由 MarkdownMath 首次遇到公式或空闲时加载。
-  math: markdownMathPlugin,
-  // 不注册 streamdown 的 mermaid 插件：代码块由 MarkdownPre 接管，MermaidBlock 按需 import('mermaid')。
-  // 该插件会静态导入 mermaid 核心（约 600 KB），使按需加载失效。
-}
+const cjkRemarkPluginsAfter: PluggableList = cjk.remarkPluginsAfter.map<PluggableList[number]>((plugin) => (
+  plugin === remarkCjkFriendlyGfmStrikethrough
+    ? [remarkCjkFriendlyGfmStrikethrough, { singleTilde: false }]
+    : plugin
+))
+
 const streamdownRemarkPlugins: PluggableList = [
+  ...cjk.remarkPluginsBefore,
   // GFM 和 CJK 都注册删除线解析；两处都只允许 ~~，避免数值范围被划掉。
   ...Object.entries(defaultRemarkPlugins).map<PluggableList[number]>(([name, plugin]) => (
     name === 'gfm' && Array.isArray(plugin)
@@ -1483,6 +1645,9 @@ const streamdownRemarkPlugins: PluggableList = [
   remarkCitations(new Set(Array.from({ length: 1000 }, (_, n) => n))),
   // After GFM, so underscore emphasis/rules are restored from the parsed source.
   remarkLiteralUnderscore,
+  ...cjkRemarkPluginsAfter,
+  // 公式按需排版：解析仍由 remark-math 完成，KaTeX 由 MarkdownMath 首次遇到公式或空闲时加载。
+  markdownMathPlugin.remarkPlugin,
 ]
 
 // remend 的 italic 会给未闭合的 `_` 补一个结尾下划线。下划线不再表示强调，
@@ -1536,9 +1701,6 @@ function renderPlainDataTable({ content, components }: BlockProps) {
   </Table>
 }
 
-// Streamdown 2.5 can leave a block stale after a non-prefix replacement. Scope
-// that recovery to the affected block: resetting the entire document also
-// destroys unchanged code, math, image and preview state on every correction.
 const ChatMarkdownBlock = memo(function ChatMarkdownBlock(props: BlockProps) {
   const streaming = useContext(MarkdownStreamingContext)
   // Only reuse a cached element at mount. A live reply keeps its mounted
@@ -1547,19 +1709,11 @@ const ChatMarkdownBlock = memo(function ChatMarkdownBlock(props: BlockProps) {
     content: props.content,
     children: readSettledBlock(props.shouldNormalizeHtmlIndentation ? normalizeHtmlIndentation(props.content) : props.content),
   })
-  const previousContentRef = useRef(props.content)
-  const revisionRef = useRef(0)
-  const previous = previousContentRef.current
-  if (typeof previous === 'string' && previous
-    && typeof props.content === 'string' && !props.content.startsWith(previous)) {
-    revisionRef.current += 1
-  }
-  previousContentRef.current = props.content
   if (!props.content.trim()) return null
   if (warm?.children != null && warm.content === props.content && !streaming && !props.isIncomplete) return <>{warm.children}</>
   const table = !streaming && !props.isIncomplete && renderPlainDataTable(props)
   if (table) return <RenderedMarkdownBlock source={props.content}>{table}</RenderedMarkdownBlock>
-  return <Block key={revisionRef.current} {...props} />
+  return <Block {...props} />
 })
 
 const MarkdownDocument = memo(function MarkdownDocument({
@@ -1577,6 +1731,7 @@ const MarkdownDocument = memo(function MarkdownDocument({
   outlineSource?: ChatMarkdownOutlineSource
   documentRoot: HTMLDivElement | null
 }) {
+  const blockScopeId = useId()
   const outlineSourceId = outlineSource?.sourceId
   const outlineOwnerMessageId = outlineSource?.ownerMessageId
   const onOutlineSourceChange = outlineSource?.onChange
@@ -1588,6 +1743,12 @@ const MarkdownDocument = memo(function MarkdownDocument({
     }
     return getSettledMarkdownCacheEntry(content, build)
   }, [content, outlineSourceId, streaming])
+  // 同步切块并直接渲染 Block：Streamdown 外壳的 streaming 模式会把块数组延迟到
+  // useEffect + startTransition 提交，导致流式每帧渲染两遍、settle 那一帧测量到旧高度。
+  const blocks = useMemo(
+    () => (streaming ? parseStreamingBlocks : parseMarkdownIntoBlocks)(entry.normalized),
+    [entry.normalized, streaming],
+  )
   const outlineItems = useMemo<MarkdownHeadingOutlineItem[]>(() => {
     if (!outlineSourceId || streaming || !entry.outline) return []
     return outlineItemsForSource(outlineSourceId, entry.outline)
@@ -1596,7 +1757,6 @@ const MarkdownDocument = memo(function MarkdownDocument({
     if (!outlineSourceId || !outlineOwnerMessageId || !outlineItems.length || streaming) return
     const root = documentRoot
     if (!root) return
-    let frame: number | null = null
     let published = false
     const apply = () => {
       // Match the outline parser's root-only heading policy. Nested headings
@@ -1620,11 +1780,7 @@ const MarkdownDocument = memo(function MarkdownDocument({
       : new MutationObserver(apply)
     observer?.observe(root, { childList: true, subtree: true })
     apply()
-    // Streamdown 可在父级 layout effect 之后才提交异步 block；下一帧补一次让目录只在
-    // 可定位的 heading DOM 已存在时注册。
-    frame = requestAnimationFrame(apply)
     return () => {
-      if (frame != null) cancelAnimationFrame(frame)
       observer?.disconnect()
       onOutlineSourceChange?.({ ownerMessageId: outlineOwnerMessageId, sourceId: outlineSourceId, items: null })
     }
@@ -1637,37 +1793,25 @@ const MarkdownDocument = memo(function MarkdownDocument({
     streaming,
   ])
 
-  // Static mode replaces the keyed block tree and remounts code at completion.
-  // Keep that tree stable, but repair incomplete syntax only while generating:
-  // settled/history text must not lose unfinished links, images or delimiters.
+  // Keep one keyed block tree across streaming and completion so code, math,
+  // images and previews stay mounted; repair incomplete syntax only while generating.
   return (
-    <Streamdown
-      mode="streaming"
-      className="chat-markdown-flow"
-      BlockComponent={ChatMarkdownBlock}
-      // The outer shell owns dir="auto". Streamdown's dir wrappers use
-      // display:contents, which breaks the block spacing selectors.
-      // 未闭合语法的修补由 parseStreamingBlocks 只对尾块进行，见其说明。
-      parseIncompleteMarkdown={false}
-      parseMarkdownIntoBlocksFn={streaming ? parseStreamingBlocks : parseMarkdownIntoBlocks}
-      normalizeHtmlIndentation
-      plugins={streamdownPlugins}
-      remarkPlugins={remarkPlugins}
-      rehypePlugins={streamdownRehypePlugins}
-      components={components}
-      shikiTheme={['github-light', 'github-dark']}
-      controls={{
-        code: false,
-        mermaid: { copy: !streaming, download: false, fullscreen: !streaming, panZoom: !streaming },
-        table: false,
-      }}
-      isAnimating={streaming}
-      animated={false}
-      urlTransform={chatMarkdownUrlTransform}
-      linkSafety={{ enabled: false }}
-    >
-      {entry.normalized}
-    </Streamdown>
+    <div className="space-y-4 whitespace-normal [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 chat-markdown-flow">
+      {blocks.map((block, index) => (
+        <ChatMarkdownBlock
+          key={`${blockScopeId}-${index}`}
+          content={block}
+          index={index}
+          isIncomplete={streaming && index === blocks.length - 1}
+          components={components}
+          remarkPlugins={remarkPlugins}
+          rehypePlugins={streamdownRehypePlugins}
+          shouldNormalizeHtmlIndentation
+          shouldParseIncompleteMarkdown={false}
+          urlTransform={chatMarkdownUrlTransform}
+        />
+      ))}
+    </div>
   )
 })
 
@@ -1680,6 +1824,7 @@ function ChatMarkdownComponent({
   variant = 'default',
   citations,
   outlineSource,
+  onSendPrompt,
 }: ChatMarkdownProps) {
   const streaming = useContext(MarkdownStreamingContext)
   // 出字中按节奏显示新增文字；完成或停止时立即显示全文。
@@ -1692,7 +1837,8 @@ function ChatMarkdownComponent({
     citations,
     conversationId,
     onImageClick,
-  }), [artifacts, citations, conversationId, onImageClick])
+    onSendPrompt,
+  }), [artifacts, citations, conversationId, onImageClick, onSendPrompt])
 
   return (
     <div
@@ -1723,7 +1869,8 @@ function ChatMarkdownComponent({
 // replacing an artifact (even with the same ID) must invalidate this boundary.
 export const ChatMarkdown = memo(ChatMarkdownComponent, (previous, next) => {
   if (previous.content !== next.content || previous.conversationId !== next.conversationId
-    || previous.onImageClick !== next.onImageClick || previous.variant !== next.variant) return false
+    || previous.onImageClick !== next.onImageClick || previous.onSendPrompt !== next.onSendPrompt
+    || previous.variant !== next.variant) return false
   const previousArtifacts = previous.artifacts ?? EMPTY_ARTIFACTS
   const nextArtifacts = next.artifacts ?? EMPTY_ARTIFACTS
   if (previousArtifacts !== nextArtifacts && (previousArtifacts.length !== nextArtifacts.length

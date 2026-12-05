@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Kivio Bots E2E</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import React from 'react'
+      import { createRoot } from 'react-dom/client'
+      import { AppNoticeHost } from '/src/components/AppNotice.tsx'
+      import Chat from '/src/chat/Chat.tsx'
+      import '/src/styles/app.css'
+
+      if (!window.location.hash) {
+        window.location.hash = '#chat'
+      }
+
+      createRoot(document.getElementById('root')).render(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(AppNoticeHost),
+          React.createElement(Chat, { onSettingsChange() {} }),
+        ),
+      )
+    </script>
+  </body>
+</html>

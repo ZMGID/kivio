@@ -83,12 +83,14 @@ export function AnnotateToolbar({
             <button
               key={kind}
               type="button"
+              aria-label={label}
+              aria-pressed={active}
               title={label}
               onClick={() => onToolChange(kind)}
               className={`w-9 h-9 rounded-[10px] flex items-center justify-center transition-[background-color,color,box-shadow,transform] ${
                 active
                   ? 'bg-neutral-900 text-neutral-50 scale-100 shadow-sm'
-                  : 'text-neutral-600 hover:bg-neutral-900/[0.05] active:scale-90'
+                  : 'text-neutral-600 hover:bg-neutral-900/[0.05] active:scale-90 motion-reduce:active:scale-100'
               }`}
             >
               <Icon size={16} strokeWidth={1.75} />
@@ -100,12 +102,13 @@ export function AnnotateToolbar({
 
         <button
           type="button"
+          aria-label={labels.undo}
           title={labels.undo}
           onClick={onUndo}
           disabled={!canUndo}
           className={`w-9 h-9 rounded-[10px] flex items-center justify-center transition-[background-color,color,box-shadow,transform] ${
             canUndo
-              ? 'text-neutral-600 hover:bg-neutral-900/[0.05] active:scale-90'
+              ? 'text-neutral-600 hover:bg-neutral-900/[0.05] active:scale-90 motion-reduce:active:scale-100'
               : 'text-neutral-300 dark:text-neutral-600 cursor-not-allowed'
           }`}
         >

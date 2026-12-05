@@ -1,5 +1,6 @@
 import { keepNewerContextMeasurement } from './contextPanel'
 import { keepNewerTodoState } from './agentTodoState'
+import { keepNewerConversationTitle } from './conversationTitle'
 import type { ChatMessage, ChatToolArtifact, Conversation } from './types'
 import { referencedArtifactIds } from './artifactReferences'
 import { artifactId, artifactPresentationFromToolCall } from './artifactPresentation'
@@ -145,7 +146,10 @@ export function isPartialConversation(conversation: Conversation | null): boolea
 /** A metadata-only response does not replace the messages or the paging state of the displayed snapshot. */
 export function mergeConversationMetadata(current: Conversation, updated: Conversation): Conversation {
   return {
-    ...keepNewerContextMeasurement(keepNewerTodoState(updated, current), current),
+    ...keepNewerConversationTitle(
+      keepNewerContextMeasurement(keepNewerTodoState(updated, current), current),
+      current,
+    ),
     messages: current.messages,
     history_gap: current.history_gap,
     history_start: current.history_start,

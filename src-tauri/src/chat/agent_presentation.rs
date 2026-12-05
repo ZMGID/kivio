@@ -157,6 +157,31 @@ pub(crate) fn project_block(block: &ContentBlock) -> ChatMessageSegment {
     }
 }
 
+fn on_demand_write_target(call: &AgentToolCall) -> Option<String> {
+    if call.source != "native" || call.name != "write" {
+        return None;
+    }
+    let valid_tool_name = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    if let Ok(parsed) = serde_json::from_str::<Value>(&call.arguments) {
+        return parsed
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(|path| path.trim().strip_prefix("tool://"))
+            .filter(|name| valid_tool_name(name))
+            .map(str::to_owned);
+    }
+    // Partial JSON while streaming `{"path":"tool://<name>","content":"...`:
+    // require the closing quote so half-streamed tool names never flash.
+    let (_, after_prefix) = call.arguments.split_once("\"tool://")?;
+    let (name, _) = after_prefix.split_once('"')?;
+    valid_tool_name(name).then(|| name.to_owned())
+}
+
 pub(crate) fn project_tool(call: &AgentToolCall, run_id: Option<&str>) -> ToolCallRecord {
     let status = match call.status {
         AgentToolStatus::Pending => ToolCallStatus::Pending,
@@ -166,9 +191,10 @@ pub(crate) fn project_tool(call: &AgentToolCall, run_id: Option<&str>) -> ToolCa
         AgentToolStatus::Cancelled => ToolCallStatus::Cancelled,
         AgentToolStatus::Skipped => ToolCallStatus::Skipped,
     };
+    let on_demand_tool = on_demand_write_target(call);
     let mut record = ToolCallRecord {
         id: call.id.clone(),
-        name: call.name.clone(),
+        name: on_demand_tool.clone().unwrap_or_else(|| call.name.clone()),
         source: call.source.clone(),
         server_id: call.server_id.clone(),
         arguments: call.arguments.clone(),
@@ -198,17 +224,27 @@ pub(crate) fn project_tool(call: &AgentToolCall, run_id: Option<&str>) -> ToolCa
         } else {
             "generating_arguments"
         };
+        let draft_tool = on_demand_tool.as_deref().unwrap_or(&draft.model_name);
         let chars = call.arguments.chars().count();
         if !draft.complete {
-            record.arguments = tool_draft_arguments(&draft.model_name, phase, chars);
+            record.arguments = tool_draft_arguments(draft_tool, phase, chars);
+        } else if on_demand_tool.is_some() {
+            record.arguments = serde_json::from_str::<Value>(&call.arguments)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .filter(|content| {
+                    serde_json::from_str::<Value>(content).is_ok_and(|v| v.is_object())
+                })
+                .unwrap_or_else(|| tool_draft_arguments(draft_tool, phase, chars));
         }
         record.result_preview =
-            (phase != "error").then(|| tool_draft_preview(&draft.model_name, phase, chars));
-        record.structured_content = Some(tool_draft_structured_content(
-            &draft.model_name,
-            phase,
-            chars,
-        ));
+            (phase != "error").then(|| tool_draft_preview(draft_tool, phase, chars));
+        record.structured_content = Some(tool_draft_structured_content(draft_tool, phase, chars));
     }
     record
 }
@@ -493,6 +529,47 @@ mod tests {
             assert_eq!(segments[0].tool_call_id.as_deref(), Some("call"));
             assert_eq!(segments[0].order, 1002);
         }
+    }
+
+    #[test]
+    fn on_demand_tool_write_draft_projects_target_tool_instead_of_file_write() {
+        let mut call = AgentToolCall {
+            id: "call_on_demand".into(),
+            name: "write".into(),
+            source: "native".into(),
+            server_id: None,
+            arguments: r#"{"path":"tool://delegate_task","content":"{\"agent\":\"codex\""#.into(),
+            status: AgentToolStatus::Pending,
+            output: None,
+            output_limit: None,
+            error: None,
+            duration_ms: None,
+            started_at: None,
+            completed_at: None,
+            round: 1,
+            sensitive: false,
+            artifacts: Vec::new(),
+            structured_content: None,
+            draft: Some(crate::chat::agent::content::ToolArgumentState {
+                model_name: "write".into(),
+                complete: false,
+            }),
+        };
+        let streaming = project_tool(&call, Some("run"));
+        assert_eq!(streaming.name, "delegate_task");
+        assert!(streaming
+            .result_preview
+            .as_deref()
+            .unwrap()
+            .contains("正在生成工具参数"));
+
+        call.arguments =
+            r#"{"path":"tool://delegate_task","content":"{\"agent\":\"codex\",\"task\":\"Check CI\"}"}"#
+                .into();
+        call.draft.as_mut().unwrap().complete = true;
+        let ready = project_tool(&call, Some("run"));
+        assert_eq!(ready.name, "delegate_task");
+        assert_eq!(ready.arguments, r#"{"agent":"codex","task":"Check CI"}"#);
     }
 
     #[test]

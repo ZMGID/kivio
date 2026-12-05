@@ -100,12 +100,15 @@ const PdfPage = React.memo(function PdfPage({
     let cancelled = false
     let render: pdfjs.RenderTask | undefined
     let layer: pdfjs.TextLayer | undefined
+    let renderedCanvas: HTMLCanvasElement | undefined
+    let loadedPage: pdfjs.PDFPageProxy | undefined
     const target = el.current
     setError(false)
     void pdf
       .getPage(number)
       .then(async (p) => {
-        if (cancelled) return
+        loadedPage = p
+        if (cancelled) { p.cleanup?.(); return }
         const base = p.getViewport({ scale: 1 })
         setRatio(base.height / base.width)
         const view = p.getViewport({ scale: (width * zoom) / base.width })
@@ -118,6 +121,7 @@ const PdfPage = React.memo(function PdfPage({
         canvas.height = view.height * dpr
         canvas.style.width = `${view.width}px`
         canvas.style.height = `${view.height}px`
+        renderedCanvas = canvas
         target.append(canvas)
         render = p.render({
           canvas,
@@ -146,6 +150,11 @@ const PdfPage = React.memo(function PdfPage({
       cancelled = true
       render?.cancel()
       layer?.cancel()
+      if (renderedCanvas) {
+        renderedCanvas.width = 0
+        renderedCanvas.height = 0
+      }
+      loadedPage?.cleanup?.()
       target.replaceChildren()
     }
   }, [pdf, number, width, zoom, near])
@@ -385,15 +394,25 @@ function ReadingWorkspace({
     },
     [update],
   )
+  const savedSnapshotRef = useRef({ page: doc.page, offset: doc.offset, noteDraft: doc.noteDraft })
+  savedSnapshotRef.current = { page: doc.page, offset: doc.offset, noteDraft: doc.noteDraft }
   useEffect(() => {
     alive.current = true
     return () => {
       alive.current = false
       clearTimeout(pendingPosition.current)
-      persist({ ...position.current, noteDraft: draftRef.current })
+      const saved = savedSnapshotRef.current
+      if (
+        position.current.page !== saved.page
+        || position.current.offset !== saved.offset
+        || draftRef.current !== saved.noteDraft
+      ) {
+        persist({ ...position.current, noteDraft: draftRef.current })
+      }
     }
   }, [persist])
   useEffect(() => {
+    if (noteDraft === savedSnapshotRef.current.noteDraft) return
     const timer = setTimeout(() => persist({ noteDraft }), 400)
     return () => clearTimeout(timer)
   }, [noteDraft, persist])
@@ -490,16 +509,20 @@ function ReadingWorkspace({
         for (let number = 1; number <= pdf.numPages; number++) {
           if (!live) return
           const page = await pdf.getPage(number)
-          const content = await page.getTextContent()
-          extracted.push(
-            content.items
-              .map((item) =>
-                'str' in item
-                  ? item.str + ('hasEOL' in item && item.hasEOL ? '\n' : ' ')
-                  : '',
-              )
-              .join(''),
-          )
+          try {
+            const content = await page.getTextContent()
+            extracted.push(
+              content.items
+                .map((item) =>
+                  'str' in item
+                    ? item.str + ('hasEOL' in item && item.hasEOL ? '\n' : ' ')
+                    : '',
+                )
+                .join(''),
+            )
+          } finally {
+            page.cleanup?.()
+          }
         }
         if (live) {
           setPages(extracted)
@@ -722,12 +745,18 @@ function ReadingWorkspace({
       if (w <= 0 || h <= 0) throw new Error('选区在页面之外，请重新框选')
       const view = source.getViewport({ scale: Math.min(3, 1800 / Math.max(base.width * w, base.height * h)) })
       const canvas = window.document.createElement('canvas')
-      canvas.width = Math.max(1, Math.ceil(view.width * w - 1e-8)); canvas.height = Math.max(1, Math.ceil(view.height * h - 1e-8))
-      await source.render({ canvas, canvasContext: canvas.getContext('2d')!, viewport: view,
-        transform: [1, 0, 0, 1, -x * view.width, -y * view.height], background: 'white' }).promise
+      let dataUrl = ''
+      try {
+        canvas.width = Math.max(1, Math.ceil(view.width * w - 1e-8)); canvas.height = Math.max(1, Math.ceil(view.height * h - 1e-8))
+        await source.render({ canvas, canvasContext: canvas.getContext('2d')!, viewport: view,
+          transform: [1, 0, 0, 1, -x * view.width, -y * view.height], background: 'white' }).promise
+        dataUrl = canvas.toDataURL('image/png')
+      } finally {
+        source.cleanup?.()
+      }
       const label = anchor.view?.kind === 'dual' ? '双语对照' : anchor.view ? '译文' : '原文'
       const name = `${doc.name} · ${label}第 ${anchor.page} 页${anchor.rect ? '选区' : ''}.png`
-      const saved = await savePastedImage(name, 'image/png', canvas.toDataURL('image/png').split(',')[1])
+      const saved = await savePastedImage(name, 'image/png', dataUrl.split(',')[1])
       if (!saved.success || !saved.path) throw new Error(saved.error || '无法保存页面图片')
       updateComposerDraft(scope.key, draft => ({ ...draft, attachments: [...draft.attachments, {
         id: crypto.randomUUID(), type: 'image', name, path: saved.path!,

@@ -1,5 +1,7 @@
 import type { ComponentType } from 'react'
 // Import exact leaf Mono files (never the brand barrel) to stay React-18-clean and avoid antd.
+import AwsMono from '@lobehub/icons/es/Aws/components/Mono'
+import AzureMono from '@lobehub/icons/es/Azure/components/Mono'
 import ClaudeMono from '@lobehub/icons/es/Claude/components/Mono'
 import CloudflareMono from '@lobehub/icons/es/Cloudflare/components/Mono'
 import FigmaMono from '@lobehub/icons/es/Figma/components/Mono'
@@ -7,9 +9,12 @@ import GithubMono from '@lobehub/icons/es/Github/components/Mono'
 import GoogleMono from '@lobehub/icons/es/Google/components/Mono'
 import HuggingFaceMono from '@lobehub/icons/es/HuggingFace/components/Mono'
 import NotionMono from '@lobehub/icons/es/Notion/components/Mono'
+import ObsidianMono from '@lobehub/icons/es/Obsidian/components/Mono'
 import OpenAIMono from '@lobehub/icons/es/OpenAI/components/Mono'
 import PerplexityMono from '@lobehub/icons/es/Perplexity/components/Mono'
+import SnowflakeMono from '@lobehub/icons/es/Snowflake/components/Mono'
 import VercelMono from '@lobehub/icons/es/Vercel/components/Mono'
+import ZapierMono from '@lobehub/icons/es/Zapier/components/Mono'
 
 export type ToolBrandId =
   // 14 Kivio built-in search providers backed by real assets in public/search-icons/
@@ -44,6 +49,11 @@ export type ToolBrandId =
   | 'vercel'
   | 'cloudflare'
   | 'huggingface'
+  | 'aws'
+  | 'azure'
+  | 'obsidian'
+  | 'snowflake'
+  | 'zapier'
 
 /** 与 WebSearchPanel.tsx 复用同一套 public/search-icons 真实官方图标资产。 */
 const SEARCH_ICON_ASSETS: Partial<Record<ToolBrandId, string>> = {
@@ -117,16 +127,21 @@ function KeenableMark({ size = 14, className }: BrandSvgProps) {
 type LobeMonoIcon = ComponentType<{ size?: number; className?: string; 'aria-hidden'?: boolean; 'data-tool-icon'?: string }>
 
 const LOBE_BRAND_ICONS: Partial<Record<ToolBrandId, LobeMonoIcon>> = {
+  aws: AwsMono as LobeMonoIcon,
+  azure: AzureMono as LobeMonoIcon,
   google: GoogleMono as LobeMonoIcon,
   github: GithubMono as LobeMonoIcon,
   notion: NotionMono as LobeMonoIcon,
   figma: FigmaMono as LobeMonoIcon,
+  obsidian: ObsidianMono as LobeMonoIcon,
   perplexity: PerplexityMono as LobeMonoIcon,
   openai: OpenAIMono as LobeMonoIcon,
   claude: ClaudeMono as LobeMonoIcon,
+  snowflake: SnowflakeMono as LobeMonoIcon,
   vercel: VercelMono as LobeMonoIcon,
   cloudflare: CloudflareMono as LobeMonoIcon,
   huggingface: HuggingFaceMono as LobeMonoIcon,
+  zapier: ZapierMono as LobeMonoIcon,
 }
 
 export function ToolBrandIcon({ brand, size = 14, className }: { brand: ToolBrandId; size?: number; className?: string }) {

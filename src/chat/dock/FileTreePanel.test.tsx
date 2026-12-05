@@ -1,14 +1,8 @@
-import type { ReactNode } from 'react'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { FileTreePanel } from './FileTreePanel'
 import { dockApi } from './api'
 
-// jsdom has no viewport geometry; render every virtual row while using the real tree hook.
-vi.mock('virtua', async () => {
-  const { forwardRef } = await import('react')
-  return { VList: forwardRef<HTMLDivElement, { children?: ReactNode }>(({ children }, ref) => <div ref={ref}>{children}</div>) }
-})
 vi.mock('./api', () => {
   const entries = ['README.md', 'App.tsx', 'package.json'].map(path => ({ path, kind: 'file', hidden: false }))
   return { dockApi: {

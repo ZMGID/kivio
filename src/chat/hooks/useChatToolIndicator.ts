@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, type ChatMcpServer, type ChatToolDefinition } from '../../api/tauri'
+import { notifyError } from '../../components/appNoticeStore'
 import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
 import { isPluginManagedServer, preservePluginManagedServers } from '../../settings/public/connectors'
 import { isTauriRuntime } from '../utils'
@@ -106,6 +107,7 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
       onSettingsChange()
     } catch (err) {
       console.error('Failed to update approval policy:', err)
+      notifyError(err instanceof Error ? err.message : String(err))
       void refresh()
     }
   }, [onSettingsChange, refresh])
@@ -140,6 +142,7 @@ export function useChatToolIndicator({ onSettingsChange }: UseChatToolIndicatorO
       await refresh()
     } catch (err) {
       console.error('Failed to toggle MCP server:', err)
+      notifyError(err instanceof Error ? err.message : String(err))
       void refresh()
     }
   }, [mcpServers, onSettingsChange, refresh])

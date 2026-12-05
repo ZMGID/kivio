@@ -594,6 +594,7 @@ pub(crate) async fn chat_get_conversation_page(
 }
 
 pub(crate) fn normalize_history_message(message: &mut ChatMessage) {
+    restore_delegation_notice(message);
     if message.role == "assistant" {
         reconcile_orphan_tool_segments(
             &mut message.tool_calls,
@@ -601,6 +602,16 @@ pub(crate) fn normalize_history_message(message: &mut ChatMessage) {
             &message.api_messages,
         );
         strip_assistant_transcripts(message);
+    }
+}
+
+fn restore_delegation_notice(message: &mut ChatMessage) {
+    if message.role == "user" && message.delegation_task_id.is_none() {
+        message.delegation_task_id = crate::chat::orchestration_queue::local_completion_task_id(
+            &message.id,
+            &message.content,
+        )
+        .map(str::to_owned);
     }
 }
 
@@ -635,12 +646,12 @@ pub(super) fn reconcile_conversation_orphan_tool_segments(conversation: &mut Con
 /// 一条中断草稿的转录，体积有界）。
 pub(crate) fn strip_transcripts_for_frontend(conversation: &mut Conversation) {
     strip_conversation_replay(conversation);
-    for message in conversation
-        .messages
-        .iter_mut()
-        .filter(|message| message.role == "assistant")
-    {
-        strip_assistant_transcripts(message);
+    for message in &mut conversation.messages {
+        if message.role == "assistant" {
+            strip_assistant_transcripts(message);
+        } else {
+            restore_delegation_notice(message);
+        }
     }
 }
 
@@ -806,6 +817,7 @@ pub(crate) struct ConversationLaunch {
     pub thinking_level: Option<String>,
     pub cwd: Option<String>,
     pub worktree: Option<crate::chat::types::ConversationWorktree>,
+    pub bot_id: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -940,6 +952,7 @@ pub(crate) async fn create_chat_conversation_configured(
                 folder,
                 project_id,
                 set_id,
+                bot_id: None,
                 context_state: ConversationContextState::default(),
                 agent_todo_state: AgentTodoState::default(),
                 agent_plan_state: AgentPlanState::default(),
@@ -965,6 +978,12 @@ pub(crate) async fn create_chat_conversation_configured(
                 conversation.thinking_level = launch.thinking_level;
                 conversation.external_cwd = launch.cwd;
                 conversation.worktree = launch.worktree;
+                if let Some(bot_id) = launch.bot_id.filter(|id| !id.trim().is_empty()) {
+                    conversation.bot_id = Some(bot_id);
+                    conversation.project_id = None;
+                    conversation.set_id = None;
+                    conversation.folder = None;
+                }
             }
             crate::chat::repository::repository(app)
                 .create(app, conversation)
@@ -1069,6 +1088,7 @@ pub(crate) async fn chat_import_external_conversation(
         conversation.messages.push(ChatMessage {
             turn_model: None,
             turn_diff: None,
+            delegation_task_id: None,
             irc_message: None,
             id: format!("msg_{}", Uuid::new_v4()),
             role: role.to_string(),
@@ -1373,6 +1393,7 @@ pub(crate) async fn chat_create_builder_conversation(
         folder,
         project_id: resolved_project_id,
         set_id: None,
+        bot_id: None,
         context_state: ConversationContextState::default(),
         agent_todo_state: AgentTodoState::default(),
         agent_plan_state: AgentPlanState::default(),

@@ -51,6 +51,9 @@ fn main_tools(settings: &Settings, mode: Mode) -> Vec<ChatToolDefinition> {
         let agents = crate::agents::builtin_agent_definitions();
         crate::chat::sub_agent::append_tool_definitions(&mut tools, settings, &agents);
     }
+    if settings.chat_tools.native_tools.run_command && !chat_mode && !plan_mode {
+        crate::chat::orchestration::append_native_tools(None, None, &mut tools);
+    }
     if settings.chat_tools.native_tools.scheduled_tasks && !plan_mode {
         tools.extend(scheduled_tools());
     }
@@ -152,6 +155,16 @@ const AGENT_TOOLS: &[&str] = &[
     "task",
     "wait",
     "eval",
+    "orchestrator_capabilities",
+    "delegate_task",
+    "create_threads",
+    "task_status",
+    "task_cancel",
+    "kivio_thread_list",
+    "kivio_thread_read",
+    "kivio_thread_send",
+    "kivio_thread_wait",
+    "kivio_thread_interrupt",
     "schedule",
 ];
 const GOAL_TOOLS: &[&str] = &[
@@ -260,6 +273,16 @@ fn default_tool_list_baseline() {
                             "kivio_inspect",
                             "kivio_configure",
                             "eval",
+                            "orchestrator_capabilities",
+                            "delegate_task",
+                            "create_threads",
+                            "task_status",
+                            "task_cancel",
+                            "kivio_thread_list",
+                            "kivio_thread_read",
+                            "kivio_thread_send",
+                            "kivio_thread_wait",
+                            "kivio_thread_interrupt",
                             "schedule",
                         ]
                         .contains(name)

@@ -5,7 +5,7 @@ import { configureChatProtocolFilter } from '../../api/chatProtocol'
 import { ApprovalCard } from '../ApprovalCard'
 import { AskUserBlock } from '../AskUserBlock'
 import { InputBar } from '../InputBar'
-import { DelegationComposerStatus, DelegationOrigin } from '../DelegationConversationStatus'
+import { DelegationOrigin } from '../DelegationConversationStatus'
 import { useStreamCoarse } from '../streamingStore'
 import { useBackgroundTaskWait } from '../useBackgroundTaskWait'
 import { SubagentSidebar } from '../AgentHub'
@@ -202,8 +202,6 @@ function ChatPopoutBody({
       </Suspense>
       <PopoutPendingSlot session={session} />
       <InputBar {...session.inputBarProps} onStopBackgroundWait={stopBackgroundWait}
-        backgroundTaskSlot={!streaming && !streamFrozen && session.conversation
-          ? <DelegationComposerStatus conversationId={conversationId} lang={lang} /> : undefined}
         goalSlot={visibleGoal && (
           <GoalCard
             goal={visibleGoal}

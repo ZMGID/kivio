@@ -19,6 +19,7 @@ use crate::external_agents::types::{
 mod antigravity;
 mod dsh;
 mod pi;
+pub(crate) use pi::configured_session_dir as pi_configured_session_dir;
 
 /// 一条可导入的原生会话。
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -1468,6 +1469,7 @@ async fn publish_import(
         folder: None,
         project_id: Some(project_id.to_string()),
         set_id: None,
+        bot_id: None,
         context_state: ConversationContextState::default(),
         agent_todo_state: Default::default(),
         agent_plan_state: AgentPlanState::default(),

@@ -63,6 +63,7 @@ pub fn query_conversations(
         "starred" => c.pinned && !c.archived,
         "uncategorized" => {
             !c.archived
+                && c.bot_id.as_deref().map(str::is_empty).unwrap_or(true)
                 && c.set_id.as_deref().map(str::is_empty).unwrap_or(true)
                 && c.project_id.as_deref().map(str::is_empty).unwrap_or(true)
                 && c.folder.as_deref().map(str::is_empty).unwrap_or(true)

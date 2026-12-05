@@ -260,3 +260,15 @@ test('an exact baseline permits only the recorded violation kind and edge', () =
     target: 'src/settings/b.ts',
   }])
 })
+
+test('detects no-substitution template literal dynamic imports and Vite query suffix imports', () => {
+  const root = fixture({
+    'src/onboarding/a.ts': 'export const x = () => import(`../settings/private`); export const y = () => import("../settings/other?raw")',
+    'src/settings/private.ts': 'export const p = 1',
+    'src/settings/other.ts': 'export const o = 2',
+  })
+  assert.deepEqual(newViolations(root, { existingViolations: [] }), [
+    { kind: 'deep_feature_import', source: 'src/onboarding/a.ts', target: 'src/settings/other.ts' },
+    { kind: 'deep_feature_import', source: 'src/onboarding/a.ts', target: 'src/settings/private.ts' },
+  ])
+})

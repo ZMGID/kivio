@@ -1,0 +1,761 @@
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import {
+  Brain,
+  ChevronRight,
+  FolderOpen,
+  ListTodo,
+  MoreHorizontal,
+  Pause,
+  Play,
+  Plus,
+  Settings2,
+  SquarePen,
+  Trash2,
+} from 'lucide-react'
+import { api } from '../../api/tauri'
+import type { BotCreatedResult, BotSummary } from '../../api/botContracts'
+import { IconButton } from '../../components/Button'
+import { notifyError } from '../../components/appNoticeStore'
+import { confirmDialog } from '../../components/dialogQueue'
+import type { Lang } from '../../components/i18n'
+import { applyIdOrder, moveIdToIndex } from '../../utils/pointerReorder'
+import { useInsertionReorder } from '../../utils/insertionReorder'
+import { ConversationList, type SidebarWaitKind } from '../ConversationList'
+import type { ConversationMenuAnchor } from '../ConversationContextMenu'
+import type { ConversationSelectionScope } from '../Sidebar'
+import { applyConversationPins, withPinAt, type ConversationPin } from '../conversationPins'
+import { ChatDockTabContext } from '../dock/dockPreview'
+import type { DockTab } from '../dock/RightDock'
+import type { ConversationRunMark } from '../hooks/useConversationRunMarks'
+import type { ConversationListItem } from '../types'
+import { useClampedMenuPosition } from '../useClampedMenuPosition'
+import { useCloseAnimation } from '../useCloseAnimation'
+import { BotAvatar } from './BotAvatar'
+import { NewBotModal } from './NewBotModal'
+import { botErrorMessage, refreshBotsSnapshot, setBotsSnapshotLocal, useBotsSnapshot } from './botsStore'
+
+const EMPTY_PROJECTS: never[] = []
+const EMPTY_SETS: never[] = []
+const NOOP_ASYNC = async () => {}
+const TOPIC_PREVIEW_LIMIT = 5
+const BOTS_COLLAPSED_STORAGE_KEY = 'kivio-chat-sidebar-bots-collapsed'
+
+function partitionPinnedFirst(conversations: ConversationListItem[]): ConversationListItem[] {
+  const pinned: ConversationListItem[] = []
+  const rest: ConversationListItem[] = []
+  for (const item of conversations) {
+    if (item.pinned) pinned.push(item)
+    else rest.push(item)
+  }
+  return pinned.length === 0 ? conversations : [...pinned, ...rest]
+}
+
+function getRememberedBotsCollapsed(): boolean {
+  try {
+    return window.localStorage?.getItem(BOTS_COLLAPSED_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function rememberBotsCollapsed(collapsed: boolean) {
+  try {
+    window.localStorage?.setItem(BOTS_COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0')
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function BotContextMenu({
+  bot,
+  anchor,
+  lang,
+  onOpenHome,
+  onNewTopic,
+  onOpenDockTab,
+  onTogglePause,
+  onOpenFolder,
+  onDelete,
+  onClose: onCloseProp,
+}: {
+  bot: BotSummary
+  anchor: ConversationMenuAnchor
+  lang: Lang
+  onOpenHome: () => void
+  onNewTopic: () => void
+  onOpenDockTab: (tab: DockTab) => void
+  onTogglePause: () => void
+  onOpenFolder: () => void
+  onDelete: () => void
+  onClose: () => void
+}) {
+  const zh = lang === 'zh'
+  const menuRef = useRef<HTMLDivElement>(null)
+  const pos = useClampedMenuPosition(menuRef, anchor)
+  const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
+  const onClose = startClose
+
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (menuRef.current?.contains(target)) return
+      onClose()
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [onClose])
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      className={`kv-menu ${closing ? 'chat-motion-popover-out' : 'chat-motion-popover chat-motion-menu-cascade'} fixed z-[200] min-w-[188px]`}
+      style={{ left: pos.left, top: pos.top }}
+      role="menu"
+      onAnimationEnd={onAnimationEnd}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        className="kv-menu-item"
+        onClick={() => {
+          onOpenHome()
+          onClose()
+        }}
+      >
+        <SquarePen strokeWidth={1.75} />
+        {zh ? '打开主对话' : 'Open Home Chat'}
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="kv-menu-item"
+        onClick={() => {
+          onNewTopic()
+          onClose()
+        }}
+      >
+        <Plus strokeWidth={1.75} />
+        {zh ? '新建子话题' : 'New Topic Chat'}
+      </button>
+      <div className="my-1 border-t border-neutral-200/80 dark:border-neutral-800" />
+      <button
+        type="button"
+        role="menuitem"
+        className="kv-menu-item"
+        onClick={() => {
+          onOpenDockTab('bot_items')
+          onClose()
+        }}
+      >
+        <ListTodo strokeWidth={1.75} />
+        {zh ? '事项看板' : 'Items Board'}
+        {bot.needsYouCount > 0 && (
+          <span className="ml-auto rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+            {bot.needsYouCount}
+          </span>
+        )}
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="kv-menu-item"
+        onClick={() => {
+          onOpenDockTab('bot_memory')
+          onClose()
+        }}
+      >
+        <Brain strokeWidth={1.75} />
+        {zh ? '记忆与灵魂' : 'Soul & Memory'}
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="kv-menu-item"
+        onClick={() => {
+          onOpenDockTab('bot_settings')
+          onClose()
+        }}
+      >
+        <Settings2 strokeWidth={1.75} />
+        {zh ? 'Bot 设置' : 'Bot Settings'}
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="kv-menu-item"
+        onClick={() => {
+          onTogglePause()
+          onClose()
+        }}
+      >
+        {bot.paused ? <Play strokeWidth={1.75} /> : <Pause strokeWidth={1.75} />}
+        {bot.paused ? (zh ? '恢复运行' : 'Resume Bot') : zh ? '暂停此 Bot' : 'Pause Bot'}
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="kv-menu-item"
+        onClick={() => {
+          onOpenFolder()
+          onClose()
+        }}
+      >
+        <FolderOpen strokeWidth={1.75} />
+        {zh ? '打开家目录' : 'Open Home Folder'}
+      </button>
+      <div className="my-1 border-t border-neutral-200/80 dark:border-neutral-800" />
+      <button
+        type="button"
+        role="menuitem"
+        className="kv-menu-item kv-menu-item--danger"
+        onClick={() => {
+          onDelete()
+          onClose()
+        }}
+      >
+        <Trash2 strokeWidth={1.75} />
+        {zh ? '删除 Bot…' : 'Delete Bot…'}
+      </button>
+    </div>,
+    document.body,
+  )
+}
+
+export interface SidebarBotsSectionProps {
+  lang: Lang
+  conversations: ConversationListItem[]
+  conversationPins: Record<string, ConversationPin[]>
+  onSaveConversationPins: (groupId: string, nextPins: ConversationPin[]) => void
+  currentConversationId?: string
+  generatingConversationIds?: ReadonlySet<string>
+  waitingConversations?: ReadonlyMap<string, SidebarWaitKind>
+  titleGeneratingConversationIds?: ReadonlySet<string>
+  conversationRunMarks?: ReadonlyMap<string, ConversationRunMark>
+  scheduledTaskNamesByConversation?: ReadonlyMap<string, string[]>
+  onSelectConversation: (
+    id: string,
+    conversation?: ConversationListItem,
+    scope?: ConversationSelectionScope,
+  ) => void
+  onOpenInPopout?: (conversationId: string) => void | Promise<void>
+  onRenameConversation: (id: string, title: string) => Promise<void>
+  onRegenerateConversationTitle: (id: string, title?: string) => Promise<void>
+  onTogglePinConversation: (id: string, pinned: boolean) => Promise<void>
+  onArchiveConversation: (id: string) => Promise<void>
+  onExportConversation: (id: string, title: string) => Promise<void>
+  onDeleteConversation: (id: string) => Promise<void>
+  onConversationDeleted?: (id: string) => void
+  onSidebarMutated: () => void
+}
+
+export const SidebarBotsSection = memo(function SidebarBotsSection({
+  lang,
+  conversations,
+  conversationPins,
+  onSaveConversationPins,
+  currentConversationId,
+  generatingConversationIds = new Set(),
+  waitingConversations,
+  titleGeneratingConversationIds,
+  conversationRunMarks,
+  scheduledTaskNamesByConversation,
+  onSelectConversation,
+  onOpenInPopout,
+  onRenameConversation,
+  onRegenerateConversationTitle,
+  onTogglePinConversation,
+  onArchiveConversation,
+  onExportConversation,
+  onDeleteConversation,
+  onConversationDeleted,
+  onSidebarMutated,
+}: SidebarBotsSectionProps) {
+  const zh = lang === 'zh'
+  const showDockTab = useContext(ChatDockTabContext)
+  const { bots } = useBotsSnapshot()
+  const [sectionCollapsed, setSectionCollapsed] = useState(getRememberedBotsCollapsed)
+  const [expandedBotIds, setExpandedBotIds] = useState<Set<string>>(() => new Set())
+  const [showAllTopicBotIds, setShowAllTopicBotIds] = useState<Set<string>>(() => new Set())
+  const [newBotOpen, setNewBotOpen] = useState(false)
+  const [menuState, setMenuState] = useState<{ botId: string; anchor: ConversationMenuAnchor } | null>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+
+  const botIds = useMemo(() => bots.map((b) => b.id), [bots])
+
+  const botDrag = useInsertionReorder({
+    listRef,
+    rowSelector: '.kv-bot-sidebar-group',
+    onDrop: (id, toIndex) => {
+      const nextIds = moveIdToIndex(botIds, id, toIndex)
+      setBotsSnapshotLocal({ bots: applyIdOrder(bots, nextIds) })
+      void api.botsReorder(nextIds).catch((err) => {
+        notifyError(botErrorMessage(err))
+        void refreshBotsSnapshot()
+      })
+    },
+  })
+
+  const topicDrag = useInsertionReorder({
+    listRef,
+    rowSelector: '.kv-conv-row',
+    onDrop: (id, toIndex, groupId) => {
+      if (!groupId) return
+      const nextPins = withPinAt(conversationPins[groupId] ?? [], id, toIndex)
+      onSaveConversationPins(groupId, nextPins)
+    },
+  })
+
+  const topicReorderFor = useCallback(
+    (botId: string) => ({
+      scopeId: `bot:${botId}`,
+      draggingId: topicDrag.draggingId,
+      startDrag: topicDrag.startDrag,
+    }),
+    [topicDrag.draggingId, topicDrag.startDrag],
+  )
+
+  const topicsByBot = useMemo(() => {
+    const map = new Map<string, ConversationListItem[]>()
+    for (const bot of bots) {
+      const raw = conversations.filter((conv) => {
+        const bId = conv.bot_id ?? conv.botId ?? null
+        return bId === bot.id && conv.id !== bot.homeConversationId
+      })
+      const pinScope = `bot:${bot.id}`
+      map.set(
+        bot.id,
+        partitionPinnedFirst(applyConversationPins(raw, conversationPins[pinScope] ?? [])),
+      )
+    }
+    return map
+  }, [bots, conversationPins, conversations])
+
+  // 当当前选中的对话是某个 Bot 的子话题时，自动展开该 Bot 的子话题列表。
+  useEffect(() => {
+    if (!currentConversationId) return
+    const activeConv = conversations.find((c) => c.id === currentConversationId)
+    const activeBotId = activeConv?.bot_id ?? activeConv?.botId ?? null
+    if (!activeBotId) return
+    const owner = bots.find((b) => b.id === activeBotId)
+    if (owner && owner.homeConversationId !== currentConversationId) {
+      setExpandedBotIds((prev) => {
+        if (prev.has(owner.id)) return prev
+        const next = new Set(prev)
+        next.add(owner.id)
+        return next
+      })
+    }
+  }, [bots, conversations, currentConversationId])
+
+  const totalNeedsYou = useMemo(
+    () => bots.reduce((sum, b) => sum + (b.needsYouCount || 0), 0),
+    [bots],
+  )
+
+  const openBotHome = useCallback(
+    async (bot: BotSummary) => {
+      try {
+        if (bot.homeConversationId) {
+          onSelectConversation(bot.homeConversationId, undefined, { project: null, set: null })
+          return
+        }
+        const { conversation } = await api.botsOpenHomeChat(bot.id)
+        onSidebarMutated()
+        onSelectConversation(conversation.id, undefined, { project: null, set: null })
+      } catch (err) {
+        notifyError(botErrorMessage(err))
+      }
+    },
+    [onSelectConversation, onSidebarMutated],
+  )
+
+  const createBotTopic = useCallback(
+    async (bot: BotSummary) => {
+      try {
+        const { conversation } = await api.botsCreateTopicChat(bot.id)
+        setExpandedBotIds((prev) => {
+          const next = new Set(prev)
+          next.add(bot.id)
+          return next
+        })
+        onSidebarMutated()
+        onSelectConversation(conversation.id, undefined, { project: null, set: null })
+      } catch (err) {
+        notifyError(botErrorMessage(err))
+      }
+    },
+    [onSelectConversation, onSidebarMutated],
+  )
+
+  const openBotDockSurface = useCallback(
+    async (bot: BotSummary, tab: DockTab) => {
+      await openBotHome(bot)
+      window.setTimeout(() => {
+        showDockTab?.(tab)
+      }, 0)
+    },
+    [openBotHome, showDockTab],
+  )
+
+  const toggleBotPaused = useCallback(async (bot: BotSummary) => {
+    try {
+      await api.botsUpdate(bot.id, { paused: !bot.paused })
+      await refreshBotsSnapshot()
+    } catch (err) {
+      notifyError(botErrorMessage(err))
+    }
+  }, [])
+
+  const deleteBot = useCallback(
+    async (bot: BotSummary) => {
+      const ok = await confirmDialog({
+        message: zh
+          ? `确定删除数字员工「${bot.name}」吗？它的对话与事项记录将被清理（家目录默认保留在磁盘上以防误删）。`
+          : `Delete bot "${bot.name}"? Its chats and items will be removed (its home folder is kept on disk).`,
+        confirmLabel: zh ? '删除' : 'Delete',
+        danger: true,
+      })
+      if (!ok) return
+      try {
+        const activeConv = conversations.find((c) => c.id === currentConversationId)
+        const activeBelongsToBot =
+          (activeConv?.bot_id ?? activeConv?.botId) === bot.id
+          || currentConversationId === bot.homeConversationId
+        await api.botsDelete(bot.id, false)
+        if (activeBelongsToBot && currentConversationId) {
+          onConversationDeleted?.(currentConversationId)
+        }
+        await refreshBotsSnapshot()
+        onSidebarMutated()
+      } catch (err) {
+        notifyError(botErrorMessage(err))
+      }
+    },
+    [conversations, currentConversationId, onConversationDeleted, onSidebarMutated, zh],
+  )
+
+  const handleBotCreated = useCallback(
+    (result: BotCreatedResult) => {
+      setNewBotOpen(false)
+      if (sectionCollapsed) {
+        setSectionCollapsed(false)
+        rememberBotsCollapsed(false)
+      }
+      void refreshBotsSnapshot()
+      onSidebarMutated()
+      onSelectConversation(result.homeConversation.id, undefined, { project: null, set: null })
+    },
+    [onSelectConversation, onSidebarMutated, sectionCollapsed],
+  )
+
+  const dragGhost = useMemo(() => {
+    if (botDrag.draggingId && botDrag.ghostPos) {
+      const bot = bots.find((b) => b.id === botDrag.draggingId)
+      if (bot) return { label: bot.name, ...botDrag.ghostPos }
+    }
+    if (topicDrag.draggingId && topicDrag.ghostPos) {
+      const conv = conversations.find((c) => c.id === topicDrag.draggingId)
+      if (conv) return { label: conv.title || (zh ? '未命名话题' : 'Untitled'), ...topicDrag.ghostPos }
+    }
+    return null
+  }, [botDrag, bots, conversations, topicDrag, zh])
+
+  const menuBot = menuState ? bots.find((b) => b.id === menuState.botId) : undefined
+
+  return (
+    <>
+      <section
+        className="shrink-0 border-b border-neutral-200/80 px-2 pb-1.5 pt-2 dark:border-neutral-800/80"
+        aria-label="Bots"
+        data-tauri-drag-region="false"
+      >
+        <div className="flex items-center justify-between gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !sectionCollapsed
+              setSectionCollapsed(next)
+              rememberBotsCollapsed(next)
+            }}
+            className="flex min-w-0 items-center gap-1 rounded-md px-1 py-0.5 text-[13px] font-semibold text-neutral-800 transition-colors hover:text-neutral-950 dark:text-neutral-200"
+            aria-expanded={!sectionCollapsed}
+          >
+            <ChevronRight
+              size={13}
+              strokeWidth={2}
+              className={`shrink-0 text-neutral-400 transition-transform dark:text-neutral-500 ${
+                sectionCollapsed ? '' : 'rotate-90'
+              }`}
+            />
+            <span>Bots</span>
+            {sectionCollapsed && totalNeedsYou > 0 && (
+              <span className="ml-1 rounded-full bg-amber-500/15 px-1.5 py-0.2 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                {totalNeedsYou}
+              </span>
+            )}
+          </button>
+
+          <IconButton
+            size="sm"
+            label={zh ? '新建 Bot' : 'New Bot'}
+            onClick={() => setNewBotOpen(true)}
+          >
+            <Plus size={15} strokeWidth={2} />
+          </IconButton>
+        </div>
+
+        {!sectionCollapsed && (
+          <div
+            ref={listRef}
+            className="custom-scrollbar kv-scrollbar-autohide relative mt-1 max-h-[36vh] space-y-0.5 overflow-y-auto"
+          >
+            {(botDrag.lineTop ?? topicDrag.lineTop) !== null && (
+              <div
+                className="kv-reorder-line"
+                style={{ top: `${botDrag.lineTop ?? topicDrag.lineTop ?? 0}px` }}
+              />
+            )}
+            {dragGhost &&
+              createPortal(
+                <div
+                  className="kv-reorder-ghost"
+                  style={{ left: `${dragGhost.x}px`, top: `${dragGhost.y}px` }}
+                >
+                  {dragGhost.label}
+                </div>,
+                document.body,
+              )}
+
+            {bots.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => setNewBotOpen(true)}
+                className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-neutral-500 transition-colors hover:bg-neutral-900/[0.04] hover:text-neutral-800 dark:text-neutral-400"
+              >
+                <Plus size={14} strokeWidth={2} className="shrink-0 text-neutral-400" />
+                <span>{zh ? '创建第一位数字员工' : 'Create your first Bot'}</span>
+              </button>
+            ) : (
+              bots.map((bot) => {
+                const topics = topicsByBot.get(bot.id) ?? []
+                const expandedTopics = expandedBotIds.has(bot.id)
+                const showAllTopics = showAllTopicBotIds.has(bot.id)
+                const previewTopics = showAllTopics ? topics : topics.slice(0, TOPIC_PREVIEW_LIMIT)
+                const isHomeActive =
+                  Boolean(bot.homeConversationId) && currentConversationId === bot.homeConversationId
+                const isTopicActive = topics.some((c) => c.id === currentConversationId)
+                const isBotGenerating =
+                  (Boolean(bot.homeConversationId) && generatingConversationIds.has(bot.homeConversationId!))
+                  || topics.some((c) => generatingConversationIds.has(c.id))
+                const isDragging = botDrag.draggingId === bot.id
+
+                return (
+                  <div
+                    key={bot.id}
+                    data-reorder-id={bot.id}
+                    onPointerDown={(e) => botDrag.startDrag(e, bot.id)}
+                    className={`kv-bot-sidebar-group kv-sidebar-group${isDragging ? ' is-dragging' : ''}`}
+                  >
+                    <div
+                      className={`kv-sidebar-group-row group flex min-w-0 items-center rounded-lg pr-0.5 transition-colors ${
+                        isHomeActive
+                          ? 'bg-neutral-900/[0.065]'
+                          : isTopicActive
+                            ? 'bg-neutral-900/[0.03]'
+                            : 'hover:bg-neutral-900/[0.04]'
+                      }`}
+                    >
+                      {topics.length > 0 ? (
+                        <button
+                          type="button"
+                          data-no-drag
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setExpandedBotIds((prev) => {
+                              const next = new Set(prev)
+                              if (next.has(bot.id)) next.delete(bot.id)
+                              else next.add(bot.id)
+                              return next
+                            })
+                          }}
+                          aria-label={expandedTopics ? (zh ? '收起子话题' : 'Collapse topics') : (zh ? '展开子话题' : 'Expand topics')}
+                          aria-expanded={expandedTopics}
+                          className="ml-1 flex h-5 w-4 shrink-0 items-center justify-center rounded text-neutral-400 hover:text-neutral-700 dark:text-neutral-500"
+                        >
+                          <ChevronRight
+                            size={12}
+                            strokeWidth={2}
+                            className={`transition-transform ${expandedTopics ? 'rotate-90' : ''}`}
+                          />
+                        </button>
+                      ) : (
+                        <span className="w-1.5 shrink-0" />
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => void openBotHome(bot)}
+                        title={bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name}
+                        className={`flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-1 pr-1 text-left text-[13px] ${
+                          isHomeActive
+                            ? 'font-semibold text-neutral-950 dark:text-neutral-100'
+                            : 'font-medium text-neutral-800 dark:text-neutral-200'
+                        }`}
+                      >
+                        <span className="relative shrink-0">
+                          <BotAvatar avatar={bot.avatar} color={bot.color} size={22} paused={bot.paused} />
+                          {isBotGenerating && (
+                            <span
+                              className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-white bg-emerald-500 animate-pulse dark:border-neutral-900"
+                              aria-label={zh ? '运行中' : 'Running'}
+                            />
+                          )}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{bot.name}</span>
+
+                        {bot.paused ? (
+                          <span className="shrink-0 rounded bg-neutral-200/80 px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400">
+                            {zh ? '暂停' : 'Paused'}
+                          </span>
+                        ) : bot.needsYouCount > 0 ? (
+                          <span
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void openBotDockSurface(bot, 'bot_items')
+                            }}
+                            title={zh ? '有事项等待你拍板' : 'Items need your input'}
+                            className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+                          >
+                            {bot.needsYouCount}
+                          </span>
+                        ) : bot.workingCount > 0 ? (
+                          <span
+                            title={zh ? `${bot.workingCount} 项推进中` : `${bot.workingCount} working`}
+                            className="shrink-0 rounded-full bg-sky-500/12 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-sky-700 dark:text-sky-300"
+                          >
+                            {bot.workingCount}
+                          </span>
+                        ) : bot.unseenItemActivity ? (
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500" aria-hidden="true" />
+                        ) : null}
+                      </button>
+
+                      <IconButton
+                        size="xs"
+                        data-no-drag
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          const rect = e.currentTarget.getBoundingClientRect()
+                          setMenuState({
+                            botId: bot.id,
+                            anchor: { left: Math.max(8, rect.right - 180), top: rect.bottom + 4 },
+                          })
+                        }}
+                        className={`shrink-0 transition-opacity ${
+                          menuState?.botId === bot.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                        }`}
+                        label={zh ? 'Bot 菜单' : 'Bot actions'}
+                      >
+                        <MoreHorizontal size={14} />
+                      </IconButton>
+
+                      <IconButton
+                        size="xs"
+                        data-no-drag
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void createBotTopic(bot)
+                        }}
+                        className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
+                        label={zh ? '新建子话题' : 'New topic'}
+                      >
+                        <SquarePen size={13} strokeWidth={1.75} />
+                      </IconButton>
+                    </div>
+
+                    {expandedTopics && previewTopics.length > 0 && (
+                      <div className="pl-3">
+                        <ConversationList
+                          conversations={previewTopics}
+                          reorder={topicReorderFor(bot.id)}
+                          currentConversationId={currentConversationId}
+                          generatingConversationIds={generatingConversationIds}
+                          waitingConversations={waitingConversations}
+                          titleGeneratingConversationIds={titleGeneratingConversationIds}
+                          conversationRunMarks={conversationRunMarks}
+                          scheduledTaskNamesByConversation={scheduledTaskNamesByConversation}
+                          projects={EMPTY_PROJECTS}
+                          sets={EMPTY_SETS}
+                          lang={lang}
+                          compact
+                          showAssistantName={false}
+                          onSelectConversation={(id, conversation) => {
+                            onSelectConversation(id, conversation, { project: null, set: null })
+                          }}
+                          onOpenInPopout={onOpenInPopout}
+                          onRenameConversation={onRenameConversation}
+                          onRegenerateConversationTitle={(id) => onRegenerateConversationTitle(id)}
+                          onTogglePinConversation={onTogglePinConversation}
+                          onArchiveConversation={onArchiveConversation}
+                          onExportConversation={onExportConversation}
+                          onDeleteConversation={onDeleteConversation}
+                          onMoveConversationToProject={NOOP_ASYNC}
+                          onMoveConversationToSet={NOOP_ASYNC}
+                        />
+                        {topics.length > TOPIC_PREVIEW_LIMIT && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowAllTopicBotIds((prev) => {
+                                const next = new Set(prev)
+                                if (next.has(bot.id)) next.delete(bot.id)
+                                else next.add(bot.id)
+                                return next
+                              })
+                            }}
+                            className="ml-4 rounded-md px-1.5 py-0.5 text-left text-[12px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
+                          >
+                            {showAllTopics ? (zh ? '收起' : 'Show less') : zh ? `展开全部 (${topics.length})` : `Show all (${topics.length})`}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })
+            )}
+          </div>
+        )}
+      </section>
+
+      <NewBotModal
+        open={newBotOpen}
+        onClose={() => setNewBotOpen(false)}
+        onCreated={handleBotCreated}
+      />
+
+      {menuState && menuBot && (
+        <BotContextMenu
+          bot={menuBot}
+          anchor={menuState.anchor}
+          lang={lang}
+          onOpenHome={() => void openBotHome(menuBot)}
+          onNewTopic={() => void createBotTopic(menuBot)}
+          onOpenDockTab={(tab) => void openBotDockSurface(menuBot, tab)}
+          onTogglePause={() => void toggleBotPaused(menuBot)}
+          onOpenFolder={() => void api.openLocalFile(menuBot.homePath).catch((err) => notifyError(botErrorMessage(err)))}
+          onDelete={() => void deleteBot(menuBot)}
+          onClose={() => setMenuState(null)}
+        />
+      )}
+    </>
+  )
+})

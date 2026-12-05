@@ -6,9 +6,6 @@
 /* Streamdown 组件里的 Tailwind class 在 node_modules，必须显式 @source，
    否则默认样式（text-2xl / my-6 / border-border 等）不会进包。 */
 @source "../node_modules/streamdown/dist/*.js";
-@source "../node_modules/@streamdown/code/dist/*.js";
-@source "../node_modules/@streamdown/math/dist/*.js";
-@source "../node_modules/@streamdown/mermaid/dist/*.js";
 @source "../node_modules/@streamdown/cjk/dist/*.js";
 
 /* 使用系统默认字体栈（跨 mac + Win，含 CJK 覆盖），不再内嵌字体以节省每窗口内存 */

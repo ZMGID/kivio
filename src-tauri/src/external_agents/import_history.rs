@@ -112,6 +112,7 @@ impl Pending {
             message: ChatMessage {
                 turn_model: None,
                 turn_diff: None,
+                delegation_task_id: None,
                 irc_message: None,
                 id: Uuid::new_v4().to_string(),
                 role: self.role,
@@ -287,7 +288,7 @@ fn apply_user_block(block: &Value, pending: &mut Pending, out: &mut [ImportedMes
             let Some(tool_use_id) = block.get("tool_use_id").and_then(Value::as_str) else {
                 return;
             };
-            let text = truncate_tool_result(&tool_result_text(block));
+            let raw_text = tool_result_text(block);
             let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
             // 结果要回填到**已经收尾**的那条 assistant 消息上——tool_result 总是晚于发起它的
             // assistant 记录到达，此时那条消息多半已经被 flush 进 out 了。
@@ -297,15 +298,23 @@ fn apply_user_block(block: &Value, pending: &mut Pending, out: &mut [ImportedMes
                     .flat_map(|m| m.message.tool_calls.iter_mut()),
             ) {
                 if record.id == tool_use_id {
+                    let cleaned = if !is_error && matches!(record.name.as_str(), "Agent" | "Task") {
+                        crate::external_agents::stream::claude::clean_subagent_result_text(
+                            &raw_text,
+                        )
+                    } else {
+                        raw_text.clone()
+                    };
+                    let text = truncate_tool_result(&cleaned);
                     record.status = if is_error {
                         ToolCallStatus::Error
                     } else {
                         ToolCallStatus::Success
                     };
                     if is_error {
-                        record.error = Some(text.clone());
+                        record.error = Some(text);
                     } else {
-                        record.result_preview = Some(text.clone());
+                        record.result_preview = Some(text);
                     }
                     return;
                 }
@@ -1076,6 +1085,15 @@ fn merge_acp_tool_metadata(record: &mut ToolCallRecord, update: &Value) {
             *target = Value::Object(incoming_meta.clone());
         }
     }
+    if let Some(raw_output_meta) = update
+        .pointer("/rawOutput/metadata")
+        .filter(|value| value.is_object())
+    {
+        meta.insert(
+            "rawOutput".into(),
+            serde_json::json!({ "metadata": raw_output_meta }),
+        );
+    }
     if !meta.is_empty() {
         meta.entry("sessionUpdate".to_string())
             .or_insert_with(|| Value::String("tool_call".into()));
@@ -1088,14 +1106,23 @@ fn apply_acp_tool_status(pending: &mut Pending, out: &mut Vec<ImportedMessage>, 
         return;
     };
     let status = update.get("status").and_then(Value::as_str).unwrap_or("");
-    let text = update
+    let raw_text = update
         .get("content")
-        .map(|value| {
-            crate::external_agents::session::acp::explain_acp_agent_policy_error(
-                &crate::external_agents::session::acp::flatten_acp_tool_content(value),
-            )
+        .map(crate::external_agents::session::acp::flatten_acp_tool_content)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            update
+                .pointer("/rawOutput/output")
+                .or_else(|| update.pointer("/rawOutput/text"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
         })
         .unwrap_or_default();
+    let text = if raw_text.is_empty() {
+        String::new()
+    } else {
+        crate::external_agents::session::acp::explain_acp_agent_policy_error(&raw_text)
+    };
     if status.is_empty() && text.is_empty() {
         return;
     }
@@ -1607,5 +1634,42 @@ mod tests {
                 "出现连续同角色消息，合并逻辑有问题"
             );
         }
+    }
+
+    #[test]
+    fn claude_and_acp_imports_preserve_clean_subagent_results_and_metadata() {
+        use serde_json::json;
+        let claude_raw = jsonl(&[
+            r#"{"type":"user","message":{"role":"user","content":"Audit"}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Agent","input":{"description":"Docs check","prompt":"Read docs"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"<tools-used-before-summary>Read</tools-used-before-summary>\n[Subagent hand-back] The text below is the final report of a subagent. The report follows:\n  IMPORTED_CLAUDE_REPORT\nagentId: a123\n<usage>total_tokens: 10</usage>"}]}]}}"#,
+        ]);
+        let claude_msgs = parse_claude_history(&claude_raw);
+        let claude_call = &claude_msgs[1].message.tool_calls[0];
+        assert_eq!(
+            claude_call.result_preview.as_deref(),
+            Some("IMPORTED_CLAUDE_REPORT")
+        );
+
+        let acp_msgs = parse_acp_updates(&[
+            json!({"sessionUpdate":"user_message_chunk","content":{"text":"Check"}}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"oc_1","title":"Inspect source","kind":"think",
+                "rawInput":{"description":"Inspect source","subagent_type":"explore","prompt":"Read repo"}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"oc_1","status":"completed",
+                "rawOutput":{"output":"<task_result>\nOC_IMPORTED_OK\n</task_result>","metadata":{"sessionId":"ses_child","model":{"providerID":"openai","modelID":"gpt-5.4"}}}}),
+        ]);
+        let acp_call = &acp_msgs[1].message.tool_calls[0];
+        assert_eq!(
+            acp_call.result_preview.as_deref(),
+            Some("<task_result>\nOC_IMPORTED_OK\n</task_result>")
+        );
+        assert_eq!(
+            acp_call
+                .structured_content
+                .as_ref()
+                .and_then(|v| v.pointer("/rawOutput/metadata/sessionId"))
+                .and_then(Value::as_str),
+            Some("ses_child")
+        );
     }
 }

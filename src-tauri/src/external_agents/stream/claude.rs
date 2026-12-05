@@ -724,11 +724,21 @@ const SUBAGENT_LAUNCH_ACK: &str = "Async agent launched successfully.";
 const SUBAGENT_HAND_BACK: &str = "[Subagent hand-back]";
 const SUBAGENT_REPORT_FOLLOWS: &str = "The report follows:\n";
 
+fn strip_leading_tools_used_tag(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("<tools-used-before-summary>") {
+        if let Some((_, after)) = rest.split_once("</tools-used-before-summary>") {
+            return after.trim_start();
+        }
+    }
+    trimmed
+}
+
 /// 后台子代理的派出回执：子代理刚开始跑，结果要等同一任务的 `task_notification`。
 /// 用 `SendMessage` 继续一个子代理时，结果是带 `resumedAgentId` 的 JSON 回执，同样只表示开始跑。
 /// `content` 是本解析器为子代理工具发出的 `ToolResult.content`。
 pub fn is_subagent_launch_ack(content: &str) -> bool {
-    let content = content.trim_start();
+    let content = strip_leading_tools_used_tag(content);
     content.starts_with(SUBAGENT_LAUNCH_ACK)
         || serde_json::from_str::<Value>(content)
             .ok()
@@ -741,10 +751,37 @@ fn is_claude_subagent_call(name: &str) -> bool {
     is_claude_spawn_tool(name) || name == "SendMessage"
 }
 
+/// 清洗 `Agent` / `Task` 工具回报正文：剥离 `<tools-used-before-summary>`、交接外框和末尾
+/// `agentId:` / `<usage>` 机器注记；后台派出回执保持以 `SUBAGENT_LAUNCH_ACK` 开头。
+pub(crate) fn clean_subagent_result_text(text: &str) -> String {
+    if is_subagent_launch_ack(text) {
+        return strip_leading_tools_used_tag(text).to_string();
+    }
+    let body_source = strip_subagent_trailer(strip_leading_tools_used_tag(text));
+    let report = body_source
+        .strip_prefix(SUBAGENT_HAND_BACK)
+        .and_then(|rest| rest.split_once(SUBAGENT_REPORT_FOLLOWS))
+        .map(|(_, body)| {
+            body.lines()
+                .map(|line| line.strip_prefix("  ").unwrap_or(line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|report| !report.trim().is_empty())
+        .unwrap_or_else(|| body_source.to_string());
+    let report = report.trim();
+    if report.is_empty() {
+        text.to_string()
+    } else {
+        report.to_string()
+    }
+}
+
 /// 主线 `Agent` / `Task` 的 tool_result → 子代理自己的回答。
 ///
 /// **协议事实**（真实录制）：`content` 是 text 块数组。前台子代理的回报包在交接框里：
 /// `[Subagent hand-back] … The report follows:\n  <逐行缩进两格的回报>\nagentId: …\n<usage>…</usage>`；
+/// 2.1.x 还可能在前置附上 `<tools-used-before-summary>…</tools-used-before-summary>`。
 /// 旧版没有交接框，只在末尾附 `agentId:` 与 `<usage>`。后台子代理先回
 /// `Async agent launched successfully. …`（帧顶层 `tool_use_result.status` 为
 /// `async_launched`），这种保持以 `SUBAGENT_LAUNCH_ACK` 开头，交给调用方认成回执。
@@ -765,10 +802,13 @@ fn subagent_result_text(content: Option<&Value>, tool_use_result: Option<&Value>
             || result.get("isAsync").and_then(Value::as_bool) == Some(true)
     });
     if is_subagent_launch_ack(&text) {
-        return text;
+        return strip_leading_tools_used_tag(&text).to_string();
     }
     if async_launched {
-        return format!("{SUBAGENT_LAUNCH_ACK}\n{text}");
+        return format!(
+            "{SUBAGENT_LAUNCH_ACK}\n{}",
+            strip_leading_tools_used_tag(&text)
+        );
     }
     // `SendMessage` 继续子代理：以结构化的回执为准。
     if let Some(resumed) = tool_use_result.filter(|result| {
@@ -779,42 +819,28 @@ fn subagent_result_text(content: Option<&Value>, tool_use_result: Option<&Value>
     }) {
         return resumed.to_string();
     }
-    let report = text
-        .strip_prefix(SUBAGENT_HAND_BACK)
-        .and_then(|rest| rest.split_once(SUBAGENT_REPORT_FOLLOWS))
-        .map(|(_, body)| {
-            body.lines()
-                .take_while(|line| line.is_empty() || line.starts_with("  "))
-                .map(|line| line.strip_prefix("  ").unwrap_or(line))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .filter(|report| !report.trim().is_empty())
-        .unwrap_or_else(|| strip_subagent_trailer(&text).to_string());
-    let report = report.trim();
-    if report.is_empty() {
-        text
-    } else {
-        report.to_string()
-    }
+    clean_subagent_result_text(&text)
 }
 
-/// 去掉回报末尾给模型看的 `agentId: …` 行与 `<usage>…</usage>` 块。
+/// 去掉回报末尾给模型看的 `agentId: …` 行与 `<usage>…</usage>` 块（不假设两者固定先后）。
 fn strip_subagent_trailer(text: &str) -> &str {
     let mut head = text.trim_end();
-    if head.ends_with("</usage>") {
-        if let Some(start) = head.rfind("<usage>") {
-            head = head[..start].trim_end();
+    loop {
+        if head.ends_with("</usage>") {
+            if let Some(start) = head.rfind("<usage>") {
+                head = head[..start].trim_end();
+                continue;
+            }
         }
-    }
-    match head.rfind("agentId: ") {
-        Some(start)
-            if (start == 0 || head[..start].ends_with('\n')) && !head[start..].contains('\n') =>
-        {
-            head[..start].trim_end()
+        if let Some(start) = head.rfind("agentId: ") {
+            if (start == 0 || head[..start].ends_with('\n')) && !head[start..].contains('\n') {
+                head = head[..start].trim_end();
+                continue;
+            }
         }
-        _ => head,
+        break;
     }
+    head
 }
 
 fn clip_sidechain_chars(text: &str, max: usize) -> String {
@@ -2093,6 +2119,14 @@ mod tests {
             r#"{"type":"user","parent_tool_use_id":null,"message":{"role":"user","content":[{"tool_use_id":"toolu_agent","type":"tool_result","content":[{"type":"text","text":"NESTED_LEAF_OK"},{"type":"text","text":"agentId: a457 (use SendMessage)\n<usage>total_tokens: 9</usage>"}]}]}}"#,
         );
         assert_eq!(plain, "NESTED_LEAF_OK");
+        // 2.1.3xx 前置 `<tools-used-before-summary>` 且报告内含不缩进代码块行。
+        let with_tools_and_code = spawn_result(
+            r#"{"type":"user","parent_tool_use_id":null,"message":{"role":"user","content":[{"tool_use_id":"toolu_agent","type":"tool_result","content":[{"type":"text","text":"<tools-used-before-summary>Read, Grep</tools-used-before-summary>\n[Subagent hand-back] The text below is the final report of a subagent. The report follows:\n  结论如下：\n```rust\nfn ok() {}\n```\n  收尾说明\n<usage>total_tokens: 42</usage>\nagentId: a999"}]}]}}"#,
+        );
+        assert_eq!(
+            with_tools_and_code,
+            "结论如下：\n```rust\nfn ok() {}\n```\n收尾说明"
+        );
     }
 
     #[test]

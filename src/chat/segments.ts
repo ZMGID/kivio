@@ -6,6 +6,7 @@ import { foldToolName } from './askUserTools'
 import { normalizeToolCallStatus } from './toolStatus'
 import { isImageArtifact } from './artifacts'
 import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
+import { parseMcpToolCall } from './mcpToolDisplay'
 
 export function segmentToolCallId(segment: ChatMessageSegment): string {
   return segment.tool_call_id ?? segment.toolCallId ?? ''
@@ -88,9 +89,11 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   readbackgroundoutput: 'task_output',
   taskoutput: 'task_output',
   waittasks: 'wait_tasks',
+  waitagent: 'wait_tasks',
   waitcommandsorsubagents: 'wait_tasks',
   waitfor: 'wait_tasks',
   killtask: 'kill_task',
+  killcommandorsubagent: 'kill_task',
   killterminalcommand: 'kill_task',
   taskstop: 'kill_task',
   taskget: 'task_get',
@@ -173,7 +176,8 @@ const KNOWN_ACP_RUN_TOOLS = new Set([
   'replace_file_content', 'multi_replace_file_content', 'view_file_outline', 'view_code_item',
   'grep_search', 'find_by_name', 'list_dir', 'search_web', 'read_url_content',
   'run_command', 'command_status', 'send_command_input', 'manage_task',
-  'generate_image', 'browser_subagent', 'update_steps', 'update_focus',
+  'generate_image', 'browser_subagent', 'invoke_subagent', 'start_subagent',
+  'update_steps', 'update_focus',
   'ask_question', 'define_subagent', 'manage_subagents', 'send_message',
   'run_workflow', 'swarm', 'search_marketplace', 'list_plugin_accounts',
   'x_search', 'web_search', 'web_fetch', 'image_gen', 'image_edit', 'video_gen',
@@ -229,6 +233,7 @@ export function canonicalToolName(toolCall: ToolCallRecord): string {
     ?? reportedName
   const raw = resolved.toLowerCase()
   if (toolCall.source === 'native' && (raw === 'native__task' || raw === 'native__wait')) return raw.slice(8)
+  if (raw === 'send_message') return 'send_message'
   const folded = foldToolName(raw)
   if (folded === 'strreplaceeditor') {
     const command = recordString(parsed?.command)
@@ -303,6 +308,12 @@ const BRAND_TOKEN_MAP: Record<string, ToolBrandId> = {
   cloudflare: 'cloudflare',
   huggingface: 'huggingface',
   hf: 'huggingface',
+  aws: 'aws',
+  azure: 'azure',
+  gcp: 'google',
+  obsidian: 'obsidian',
+  snowflake: 'snowflake',
+  zapier: 'zapier',
 }
 
 function matchBrandToken(value: string): ToolBrandId | null {
@@ -339,6 +350,12 @@ export function resolveToolBrand(toolCall: ToolCallRecord): ToolBrandId | null {
     const provider = recordString(structured?.provider)
     return provider ? matchBrandToken(provider) : null
   }
+  const mcp = parseMcpToolCall(toolCall)
+  if (mcp) {
+    const mcpBrand = matchBrandToken(mcp.serverKey) ?? matchBrandToken(mcp.serverDisplayName)
+    if (mcpBrand) return mcpBrand
+    return null
+  }
   const server = recordString(toolCall.server_name || toolCall.serverName || toolCall.server_id || toolCall.serverId)
   if (/^(?:kivio-server|kivio)$/i.test(server)) return null
   if (server) {
@@ -374,14 +391,24 @@ function recordString(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
+const parsedArgsCache = new WeakMap<ToolCallRecord, { raw: unknown; parsed: Record<string, unknown> | null }>()
+
 function parsedToolArguments(toolCall: ToolCallRecord): Record<string, unknown> | null {
   const value = toolCall.arguments ?? toolCall.args ?? toolCall.input
-  if (typeof value !== 'string') return recordObject(value)
-  try {
-    return recordObject(JSON.parse(value))
-  } catch {
-    return null
+  const cached = parsedArgsCache.get(toolCall)
+  if (cached && cached.raw === value) return cached.parsed
+  let parsed: Record<string, unknown> | null
+  if (typeof value !== 'string') {
+    parsed = recordObject(value)
+  } else {
+    try {
+      parsed = recordObject(JSON.parse(value))
+    } catch {
+      parsed = null
+    }
   }
+  parsedArgsCache.set(toolCall, { raw: value, parsed })
+  return parsed
 }
 
 function acpToolFrame(toolCall: ToolCallRecord, parsed?: ReturnType<typeof parsedToolArguments>): Record<string, unknown> | null {
@@ -572,8 +599,22 @@ export interface DiffStats {
  *  外部 CLI 的记录没有统计时，按参数新旧文本（old_string/new_string/edits[]/content）的
  *  行数估算。非文件写入工具、未完成的调用返回 null。
  *  ponytail: replace_all 的多处命中会被低估成一处，参数即所见，够用。 */
+const diffStatsCache = new WeakMap<ToolCallRecord, { status: unknown; args: unknown; structured: unknown; stats: DiffStats | null }>()
+
 export function toolCallDiffStats(toolCall: ToolCallRecord): DiffStats | null {
-  if (!isFileWriteToolName(toolCall)) return null
+  const rawArgs = toolCall.arguments ?? toolCall.args ?? toolCall.input
+  const rawStructured = toolCall.structured_content ?? toolCall.structuredContent
+  const cached = diffStatsCache.get(toolCall)
+  if (cached && cached.status === toolCall.status && cached.args === rawArgs && cached.structured === rawStructured) {
+    return cached.stats
+  }
+  const stats = computeToolCallDiffStats(toolCall)
+  diffStatsCache.set(toolCall, { status: toolCall.status, args: rawArgs, structured: rawStructured, stats })
+  return stats
+}
+
+function computeToolCallDiffStats(toolCall: ToolCallRecord): DiffStats | null {
+  if (!isFileWriteToolName(toolCall) || isOnDemandToolUriCall(toolCall)) return null
   if (normalizeToolCallStatus(toolCall.status) !== 'completed') return null
 
   const structured = recordObject(toolCall.structured_content ?? toolCall.structuredContent)
@@ -729,23 +770,42 @@ export function lifecycleSubagentProvider(toolCall: ToolCallRecord, externalAgen
     if (meta?.is_mcp_tool_call === true || recordObject(meta?.['gemini-cli'])?.mcp) return null
     const title = recordString(args.title) || toolRecordRawName(toolCall)
     const tool = foldToolName(recordString(args.name) || recordString(args.toolName) || name)
-    const rawInput = recordObject(args.rawInput)
+    const rawInput = recordObject(args.rawInput) ?? args
     if (externalAgentId === 'gemini') return args.kind === 'think' && geminiSubagentTitle(title) ? 'gemini' : null
+    if (!externalAgentId && args.kind === 'think' && geminiSubagentTitle(title)) return 'gemini'
     if (externalAgentId === 'kimi') {
-      const agent = typeof rawInput?.description === 'string' && typeof rawInput.prompt === 'string'
+      const kimiLaunchTitle = /^Launching (?:background )?(?:agent swarm|\S+ agent)(?::|$)/i.test(title)
+      const agent = typeof rawInput?.prompt === 'string'
+        && (typeof rawInput.description === 'string'
+          || typeof rawInput.subagent_type === 'string'
+          || typeof rawInput.resume === 'string'
+          || typeof rawInput.run_in_background === 'boolean')
+      const resumeIds = rawInput?.resume_agent_ids
       const swarm = typeof rawInput?.prompt_template === 'string'
-        && (Array.isArray(rawInput.items) || Array.isArray(rawInput.resume_agent_ids))
-      return args.kind === 'other' && (tool === 'agent' || tool === 'agentswarm' || agent || swarm) ? 'kimi' : null
+        && (Array.isArray(rawInput.items) || (resumeIds != null && typeof resumeIds === 'object'))
+      return (!args.kind || args.kind === 'other') && (tool === 'agent' || tool === 'agentswarm' || kimiLaunchTitle || agent || swarm)
+        ? 'kimi' : null
     }
     if (externalAgentId === 'hermes') {
       const action = recordString(rawInput?.action)
-      return /^delegate_task(?:$|:\s)/i.test(title)
+      const hermesDelegate = tool === 'delegatetask' || /^delegate_task(?:$|:\s)/i.test(title)
+      return hermesDelegate
         && !['list', 'steer', 'stop'].includes(action)
         && !/^delegate_task:\s*(?:list|(?:steer|stop)\s+\S+)(?:\s+…)?$/i.test(title) ? 'hermes' : null
     }
+    const antigravitySubagent = (!args.kind || args.kind === 'other')
+      && (tool === 'invokesubagent' || tool === 'startsubagent'
+        || /^(?:Running|Run) (?:start|invoke)_subagent\??$/.test(title))
     if (externalAgentId === 'antigravity') {
-      return (!args.kind || args.kind === 'other') && /^(?:Running (?:start|invoke)_subagent|Run (?:start|invoke)_subagent\?)$/.test(title)
+      const action = recordString(rawInput?.action ?? args.action)
+      return antigravitySubagent || ((!args.kind || args.kind === 'other') && tool === 'swarm' && action === 'add')
         ? 'antigravity' : null
+    }
+    if (!externalAgentId && antigravitySubagent) return 'antigravity'
+    if (externalAgentId === 'opencode') {
+      const opencodeTaskInput = typeof rawInput?.prompt === 'string'
+        && (typeof rawInput.subagent_type === 'string' || typeof rawInput.agent === 'string')
+      return args.kind === 'think' && (tool === 'subagent' || tool === 'task' || opencodeTaskInput) ? 'opencode' : null
     }
     if (args.kind === 'think' && tool === 'subagent') return 'opencode'
     if (args.kind && args.kind !== 'think') return null
@@ -783,6 +843,16 @@ export function isNativeIrcToolCall(toolCall: ToolCallRecord): boolean {
 
 const IMAGE_READ_EXT = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif)$/i
 
+function isOnDemandToolPath(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().startsWith('tool://')
+}
+
+function isOnDemandToolUriCall(toolCall: ToolCallRecord): boolean {
+  const input = toolDisplayArguments(toolCall)
+  const args = recordObject(input?.rawInput) ?? input
+  return isOnDemandToolPath(args?.path ?? args?.file_path ?? args?.filePath)
+}
+
 function toolCallPathList(toolCall: ToolCallRecord): string[] {
   const input = toolDisplayArguments(toolCall)
   const args = recordObject(input?.rawInput) ?? input
@@ -790,11 +860,11 @@ function toolCallPathList(toolCall: ToolCallRecord): string[] {
   const extra = args?.paths
   if (Array.isArray(extra)) {
     for (const item of extra) {
-      if (typeof item === 'string' && item.trim()) paths.push(item.trim())
+      if (typeof item === 'string' && item.trim() && !isOnDemandToolPath(item)) paths.push(item.trim())
     }
   }
   const path = args?.path ?? args?.file_path ?? args?.filePath
-  if (typeof path === 'string' && path.trim() && !paths.includes(path.trim())) {
+  if (typeof path === 'string' && path.trim() && !isOnDemandToolPath(path) && !paths.includes(path.trim())) {
     paths.unshift(path.trim())
   }
   return paths
@@ -1142,14 +1212,42 @@ export type ToolGroupCategory =
 /** 分组头图标用的代表类别：工具类别全集 + 纯思考组的 `'reasoning'`。 */
 export type ToolGroupIcon = ToolGroupCategory | 'reasoning'
 
+const KIVIO_SUBAGENT_ORCHESTRATION_TOOLS = new Set([
+  'orchestrator_capabilities',
+  'delegate_task',
+  'create_threads',
+  'task_status',
+  'task_cancel',
+  'kivio_thread_list',
+  'kivio_thread_read',
+  'kivio_thread_wait',
+  'kivio_thread_launch',
+  'kivio_thread_send',
+  'kivio_thread_interrupt',
+  'kivio_submit_output',
+])
+
 function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
+  const kivioName = kivioMcpInvocation(toolCall)?.name
+  if (kivioName && KIVIO_SUBAGENT_ORCHESTRATION_TOOLS.has(kivioName)) {
+    return 'subAgent'
+  }
+  const mcp = parseMcpToolCall(toolCall)
+  if (mcp) {
+    if (mcp.serverKey.includes('notion') || mcp.serverDisplayName.toLowerCase().includes('notion')) {
+      return 'notion'
+    }
+    return 'mcp'
+  }
   const raw = canonicalToolName(toolCall)
-  if (isNativeTaskToolCall(toolCall) || (toolCall.source === 'external_cli' && (raw === 'agent' || raw === 'task' || raw === 'define_subagent' || raw === 'manage_subagents' || raw === 'swarm' || raw === 'list_subagent_models'))) {
+  if (isNativeTaskToolCall(toolCall) || (toolCall.source === 'external_cli' && (raw === 'agent' || raw === 'task' || raw === 'invoke_subagent' || raw === 'start_subagent' || raw === 'define_subagent' || raw === 'manage_subagents' || raw === 'send_message' || raw === 'swarm' || raw === 'list_subagent_models'))) {
     return 'subAgent'
   }
   switch (raw) {
     case 'read':
     case 'read_file':
+      if (isOnDemandToolUriCall(toolCall)) return 'other'
+      return 'read'
     case 'view_file_outline':
     case 'view_code_item':
       return 'read'
@@ -1164,6 +1262,8 @@ function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
       return 'globFiles'
     case 'write':
     case 'write_file':
+      if (isOnDemandToolUriCall(toolCall)) return 'other'
+      return 'fileWrite'
     case 'edit':
     case 'edit_file':
       return 'fileWrite'
@@ -1353,7 +1453,7 @@ function categoryFragment(category: ToolGroupCategory, count: number, fileCountK
     case 'notion':
       return '检索 Notion'
     case 'mcp':
-      return '调用外部工具'
+      return '调用 MCP 工具'
     case 'other':
     default:
       return '工具调用'
@@ -1463,6 +1563,18 @@ function buildGroupFragments(
         for (const path of toolPaths) paths.add(path)
       }
       return categoryFragment(category, allKnown ? paths.size : categoryTools.length, allKnown)
+    }
+    if (category === 'mcp') {
+      const serverNames = new Set(
+        categoryTools
+          .map((tool) => parseMcpToolCall(tool)?.serverDisplayName ?? '')
+          .filter(Boolean),
+      )
+      if (serverNames.size === 1) {
+        const [only] = serverNames
+        return `使用 ${only} 集成`
+      }
+      return categoryFragment(category, categoryTools.length)
     }
     return categoryFragment(category, categoryTools.length)
   })

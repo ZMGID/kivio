@@ -27,7 +27,7 @@ export function VoiceStage({ lang, sidebarOffset, onOpenConversation }: {
   const t = i18n[lang]
   const rootRef = useRef<HTMLDivElement>(null)
   const open = Boolean(call?.stageOpen && call.state !== 'idle' && call.state !== 'error')
-  const elapsed = useElapsed(call?.activeSince ?? null)
+  const elapsed = useElapsed(open ? (call?.activeSince ?? null) : null)
 
   useLayoutEffect(() => {
     if (!open) return

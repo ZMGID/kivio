@@ -206,6 +206,114 @@ pub fn usage_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TurnUsageSummary {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+/// Aggregates persisted usage rows for one completed conversation turn.
+pub(crate) fn summarize_conversation_turn(
+    state: &AppState,
+    conversation_id: &str,
+    message_id: Option<&str>,
+    since_ts: i64,
+) -> Option<TurnUsageSummary> {
+    if !state.usage_dir.join("usage.sqlite3").exists() {
+        return None;
+    }
+    let db = store::open(&state.usage_dir).ok()?;
+    #[derive(Default)]
+    struct Acc {
+        input_sum: u64,
+        output_sum: u64,
+        total_sum: u64,
+        cost_sum: f64,
+        has_input: bool,
+        has_output: bool,
+        has_total: bool,
+        has_cost: bool,
+        matched: bool,
+    }
+    fn accumulate(acc: &mut Acc, row: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
+        acc.matched = true;
+        if let Some(v) = row
+            .get::<_, Option<i64>>(0)?
+            .and_then(|n| u64::try_from(n).ok())
+        {
+            acc.has_input = true;
+            acc.input_sum = acc.input_sum.saturating_add(v);
+        }
+        if let Some(v) = row
+            .get::<_, Option<i64>>(1)?
+            .and_then(|n| u64::try_from(n).ok())
+        {
+            acc.has_output = true;
+            acc.output_sum = acc.output_sum.saturating_add(v);
+        }
+        if let Some(v) = row
+            .get::<_, Option<i64>>(2)?
+            .and_then(|n| u64::try_from(n).ok())
+        {
+            acc.has_total = true;
+            acc.total_sum = acc.total_sum.saturating_add(v);
+        }
+        if let Some(cost) = row.get::<_, Option<f64>>(3)? {
+            if cost.is_finite() && cost >= 0.0 {
+                acc.has_cost = true;
+                acc.cost_sum += cost;
+            }
+        }
+        Ok(())
+    }
+
+    let mut acc = Acc::default();
+    if let Some(mid) = message_id.filter(|value| !value.trim().is_empty()) {
+        if let Ok(mut stmt) = db.prepare(
+            "SELECT input_tokens, output_tokens, total_tokens, cost_usd
+             FROM records WHERE conversation_id = ?1 AND message_id = ?2",
+        ) {
+            if let Ok(mut rows) = stmt.query(rusqlite::params![conversation_id, mid]) {
+                while let Ok(Some(row)) = rows.next() {
+                    let _ = accumulate(&mut acc, row);
+                }
+            }
+        }
+    }
+
+    if !acc.matched {
+        if let Ok(mut stmt) = db.prepare(
+            "SELECT input_tokens, output_tokens, total_tokens, cost_usd
+             FROM records WHERE conversation_id = ?1 AND completed_at >= ?2",
+        ) {
+            if let Ok(mut rows) = stmt.query(rusqlite::params![conversation_id, since_ts]) {
+                while let Ok(Some(row)) = rows.next() {
+                    let _ = accumulate(&mut acc, row);
+                }
+            }
+        }
+    }
+
+    if !acc.matched {
+        return None;
+    }
+    let total_tokens = if acc.has_total {
+        Some(acc.total_sum)
+    } else if acc.has_input || acc.has_output {
+        Some(acc.input_sum.saturating_add(acc.output_sum))
+    } else {
+        None
+    };
+    Some(TurnUsageSummary {
+        input_tokens: acc.has_input.then_some(acc.input_sum),
+        output_tokens: acc.has_output.then_some(acc.output_sum),
+        total_tokens,
+        cost_usd: acc.has_cost.then_some(acc.cost_sum),
+    })
+}
+
 pub fn record_model_call(state: &AppState, input: UsageRecordInput<'_>) {
     let completed_at = Local::now().timestamp();
     let usage = input.usage;
@@ -522,16 +630,23 @@ pub async fn usage_sync_cli(
     force_prices: Option<bool>,
 ) -> Result<native::ScanReport, String> {
     let dir = app.state::<AppState>().usage_dir.clone();
-    let price_error = pricing::refresh(&dir, force_prices.unwrap_or(false))
-        .await
-        .err();
+    let (prices, account, muse_home) = tokio::join!(
+        pricing::refresh(&dir, force_prices.unwrap_or(false)),
+        native::cursor::read_configured(),
+        native::muse::discover_home()
+    );
     tauri::async_runtime::spawn_blocking(move || {
-        let mut report = native::scan(&dir)?;
+        let mut report = native::scan(&dir, muse_home)?;
+        if let Some(account) = account {
+            report
+                .sources
+                .push(native::cursor::save(&mut store::open(&dir)?, account));
+        }
         let state = app.state::<AppState>();
         let providers = state.settings_read().providers.clone();
         pricing::reprice(&mut store::open(&dir)?, &providers, false)?;
         report.revision = state.usage_ledger.stats_revision(&dir)?;
-        if let Some(error) = price_error {
+        if let Err(error) = prices {
             report.sources.push(native::SourceReport {
                 id: "prices".into(),
                 label: "LiteLLM".into(),

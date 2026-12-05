@@ -20,6 +20,15 @@ import { AskUserBlock } from './AskUserBlock'
 import { ChatMarkdown } from './ChatMarkdown'
 import { messageFromKivioTool } from './artifactPresentation'
 import { kivioMcpInvocation, kivioMcpResultText, kivioMcpWorkLabel, kivioMcpWorkTarget } from './kivioMcpTool'
+import {
+  formatMcpSubtitle,
+  formatMcpToolLabel,
+  mcpArgumentEntries,
+  parseMcpToolCall,
+  summarizeMcpArguments,
+  unwrapMcpResultText,
+  type McpArgumentEntry,
+} from './mcpToolDisplay'
 import { CliIcon, KnowledgeIcon, LensIcon, McpIcon, MediaIcon, MemoryIcon, MixerIcon, NotesIcon, ScheduleIcon, SearchNavIcon, SessionsIcon, SkillIcon, TasksIcon, WebSearchIcon } from '../settings/public/icons'
 import { ToolAccessIcon, ToolAgentIcon, ToolArtifactsIcon, ToolAskUserIcon, ToolBatchIcon, ToolBrowserIcon, ToolCodeEvalIcon, ToolCopyIcon, ToolDeleteIcon, ToolEditIcon, ToolFetchIcon, ToolFlowIcon, ToolFolderIcon, ToolFolderPlusIcon, ToolGenericIcon, ToolGlobIcon, ToolGoalIcon, ToolHtmlIcon, ToolImageEditIcon, ToolImageGenIcon, ToolMonitorIcon, ToolMoveIcon, ToolNotifyIcon, ToolOutlineIcon, ToolReadIcon, ToolRouteIcon, ToolSaveIcon, ToolSendIcon, ToolStopIcon, ToolSymbolIcon, ToolTeamIcon, ToolTriggerIcon, ToolWorktreeIcon, ToolWriteIcon } from '../components/ToolActionIcons'
 import { ToolBrandIcon } from '../components/ToolBrandIcon'
@@ -141,7 +150,13 @@ interface ResolvedToolGlyph {
   iconId?: string
 }
 
+function onDemandToolUri(toolCall: ToolCallRecord): string | null {
+  const path = toolPathArgument(parsedArguments(toolCall)).trim()
+  return path.startsWith('tool://') ? path.slice('tool://'.length).trim() : null
+}
+
 function isDirectoryReadToolCall(toolCall: ToolCallRecord): boolean {
+  if (onDemandToolUri(toolCall) !== null) return false
   const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
   if (Array.isArray(structured?.entries)) return true
   const rawResult = toolCall.result_preview ?? toolCall.resultPreview ?? toolCall.result ?? toolCall.output
@@ -160,6 +175,7 @@ function toolGlyph(toolCall: ToolCallRecord): ResolvedToolGlyph | undefined {
   switch (raw) {
     case 'read':
     case 'read_file':
+      if (onDemandToolUri(toolCall) !== null) return { Icon: SearchNavIcon, iconId: 'search' }
       return isDirectoryReadToolCall(toolCall) ? { Icon: ToolFolderIcon } : { Icon: ToolReadIcon }
     case 'image_view':
       return { Icon: LensIcon, iconId: 'lens' }
@@ -173,6 +189,7 @@ function toolGlyph(toolCall: ToolCallRecord): ResolvedToolGlyph | undefined {
       return { Icon: ToolEditIcon }
     case 'write':
     case 'write_file':
+      if (onDemandToolUri(toolCall) !== null) return { Icon: ToolRouteIcon }
       return { Icon: ToolWriteIcon }
     case 'bash':
     case 'run_command':
@@ -482,7 +499,7 @@ function StreamingToolOutput({ output }: { output: string }) {
     if (ref.current) ref.current.scrollTop = ref.current.scrollHeight
   }, [output])
   return (
-    <pre ref={ref} tabIndex={0} className="custom-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.5] text-neutral-500">
+    <pre ref={ref} tabIndex={0} className="custom-scrollbar max-h-40 overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.5] text-neutral-500">
       {output}
     </pre>
   )
@@ -1028,6 +1045,8 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
   if (kivio && !['web_search', 'web_fetch', 'knowledge_search', 'mixer_generate_image'].includes(raw)) {
     return kivioMcpWorkLabel(kivio.name, kivio.args)
   }
+  const mcp = parseMcpToolCall(toolCall)
+  if (mcp) return formatMcpToolLabel(mcp)
   // default 分支要回落的**原始**名（MCP 工具名大小写有意义，归一化后的名字不能拿来显示）。
   const displayName = toolRecordRawName(toolCall) || 'Tool'
 
@@ -1039,12 +1058,16 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
   // 目标（文件名 + 行号 / 命令 / pattern）由 getToolTarget 追加。
   switch (raw) {
     case 'read':
-    case 'read_file':
+    case 'read_file': {
+      const toolUri = onDemandToolUri(toolCall)
+      if (toolUri !== null) return toolUri ? 'Inspect Kivio tool' : 'Find Kivio tools'
       return 'Read'
+    }
     case 'image_view':
       return 'View image'
     case 'write':
     case 'write_file':
+      if (onDemandToolUri(toolCall) !== null) return 'Call Kivio tool'
       return 'Write'
     case 'edit':
     case 'edit_file':
@@ -1327,6 +1350,14 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
   if (kivio && !['web_search', 'web_fetch', 'knowledge_search', 'mixer_generate_image'].includes(raw)) {
     return compactText(kivioMcpWorkTarget(kivio.name, kivio.args), 140)
   }
+  const mcp = parseMcpToolCall(toolCall)
+  if (mcp) {
+    return summarizeMcpArguments(parsedArguments(toolCall))
+  }
+  if (raw === 'read' || raw === 'read_file' || raw === 'write' || raw === 'write_file') {
+    const toolUri = onDemandToolUri(toolCall)
+    if (toolUri !== null) return compactText(toolUri, 140)
+  }
   const args = parsedArguments(toolCall)
   const path = toolPathArgument(args)
   const primary = ((): string => {
@@ -1454,8 +1485,11 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'clock':
         return compactText(firstString(args?.currentTime) || durationArgLabel(args), 80)
       case 'wait_tasks': {
-        const ids = Array.isArray(args?.task_ids) ? args.task_ids : Array.isArray(args?.taskIds) ? args.taskIds : null
-        const label = ids?.length ? `${ids.length} tasks` : firstString(args?.task_id, args?.taskId)
+        const ids = Array.isArray(args?.task_ids) ? args.task_ids
+          : Array.isArray(args?.taskIds) ? args.taskIds
+          : Array.isArray(args?.agents) ? args.agents
+          : null
+        const label = ids?.length ? `${ids.length} tasks` : firstString(args?.task_id, args?.taskId, args?.agent)
         return compactText([label, durationArgLabel(args)].filter(Boolean).join(' · '), 120)
       }
       case 'task_get':
@@ -1484,7 +1518,10 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'team_delete':
         return compactText(firstString(args?.team_name, args?.name), 120)
       case 'send_message':
-        return compactText(firstString(args?.to, args?.recipient, args?.Recipient, args?.summary), 120)
+        return compactText([
+          firstString(args?.to, args?.agent, args?.recipient, args?.Recipient),
+          firstString(args?.summary, args?.message, args?.Message),
+        ].filter(Boolean).join(' · '), 120)
       case 'list_mcp_resources':
       case 'read_mcp_resource':
         return compactText([firstString(args?.server), firstString(args?.uri)].filter(Boolean).join(' · '), 140)
@@ -1531,8 +1568,11 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
         return compactText(firstString(args?.reason), 140)
       case 'define_subagent':
         return compactText(firstString(args?.Name, args?.name), 120)
-      case 'manage_subagents':
-        return compactText(firstString(args?.Action, args?.action), 120)
+      case 'manage_subagents': {
+        const action = firstString(args?.Action, args?.action)
+        const ids = stringListTarget(args?.ConversationIds ?? args?.conversationIds ?? args?.conversation_ids)
+        return compactText([action, ids].filter(Boolean).join(' · '), 120)
+      }
       case 'run_workflow':
         return compactText(firstString(args?.Description, args?.description, args?.ScriptPath), 140)
       case 'swarm':
@@ -1695,6 +1735,13 @@ function resultPreviewReader(t: I18n, toolCall: ToolCallRecord): (() => string) 
   }
   const kivioText = kivioMcpInvocation(toolCall) ? kivioMcpResultText(toolCall) : undefined
   if (kivioText?.trim()) return () => kivioText
+  if (parseMcpToolCall(toolCall)) {
+    const unwrapped =
+      unwrapMcpResultText(toolCall.result)
+      ?? unwrapMcpResultText(toolCall.output)
+      ?? unwrapMcpResultText(toolCall.result_preview ?? toolCall.resultPreview)
+    if (unwrapped?.trim()) return () => formatToolResultPreview(unwrapped)
+  }
   const stored = toolCall.result_preview || toolCall.resultPreview
   if (stored) return stored.trim() ? () => formatToolResultPreview(stored) : null
   const value = toolCall.result ?? toolCall.output
@@ -1730,11 +1777,25 @@ function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: 
   if (status === 'cancelled') {
     return <XCircle className={`shrink-0${justFailed ? ' chat-motion-pop' : ''}`} size={14} strokeWidth={1.9} />
   }
+  const iconMotion = status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''
+  const mcp = parseMcpToolCall(toolCall)
+  const brand = resolveToolBrand(toolCall)
+  if (mcp) {
+    if (brand) {
+      return <ToolBrandIcon brand={brand} size={14} className={`shrink-0 text-neutral-400 dark:text-neutral-500${iconMotion}`} />
+    }
+    return (
+      <McpIcon
+        className={`shrink-0 text-neutral-400 dark:text-neutral-500${iconMotion}`}
+        size={14}
+        strokeWidth={1.85}
+        data-tool-icon="mcp"
+      />
+    )
+  }
   const resolvedGlyph = toolGlyph(toolCall)
   const raw = toolRawName(toolCall)
-  const brand = resolveToolBrand(toolCall)
   const isBrandPrimary = raw === 'x_search' || raw === 'google_web_search' || raw === 'web_search' || raw === 'search_web'
-  const iconMotion = status === 'running' ? ' animate-pulse' : justCompleted ? ' chat-motion-pop' : ''
   if (brand && isBrandPrimary) {
     return <ToolBrandIcon brand={brand} size={14} className={`shrink-0 text-neutral-400 dark:text-neutral-500${iconMotion}`} />
   }
@@ -1745,13 +1806,8 @@ function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: 
   if (!resolvedGlyph && brand) {
     return <ToolBrandIcon brand={brand} size={14} className={`shrink-0 text-neutral-400 dark:text-neutral-500${iconMotion}`} />
   }
-  const isMcp = toolCall.source === 'mcp' ||
-    ((toolCall.server_name || toolCall.serverName) &&
-      toolCall.source !== 'native' &&
-      toolCall.source !== 'skill' &&
-      toolCall.source !== 'mixer')
-  const Glyph = resolvedGlyph?.Icon ?? (isMcp ? McpIcon : ToolGenericIcon)
-  const iconId = resolvedGlyph ? resolvedGlyph.iconId : (isMcp ? 'mcp' : undefined)
+  const Glyph = resolvedGlyph?.Icon ?? ToolGenericIcon
+  const iconId = resolvedGlyph?.iconId
   if (status === 'running') {
     return (
       <Glyph
@@ -1780,6 +1836,15 @@ function ToolTypeIcon({ toolCall, status }: { toolCall: ToolCallRecord; status: 
       data-tool-icon={iconId}
     />
   )
+}
+
+function sameArrayItems<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
 }
 
 export function ToolCallCluster({
@@ -1812,9 +1877,15 @@ export function ToolCallCluster({
     appliedReveal.current = revealReasoning
     if (!open) setOpen(true)
   }, [open, revealReasoning, setOpen])
+  const stableSegmentsRef = useRef(segments)
+  if (!sameArrayItems(stableSegmentsRef.current, segments)) stableSegmentsRef.current = segments
+  const stableSegments = stableSegmentsRef.current
+  const stableToolCallsRef = useRef(toolCalls)
+  if (!sameArrayItems(stableToolCallsRef.current, toolCalls)) stableToolCallsRef.current = toolCalls
+  const stableToolCalls = stableToolCallsRef.current
   const summary = useMemo(
-    () => summarizeToolGroup(segments, toolCalls, toolCallById, messageStreaming),
-    [segments, toolCalls, toolCallById, messageStreaming],
+    () => summarizeToolGroup(stableSegments, stableToolCalls, toolCallById, messageStreaming),
+    [stableSegments, stableToolCalls, toolCallById, messageStreaming],
   )
   let activeTool: ToolCallRecord | undefined
   if (messageStreaming) {
@@ -1875,9 +1946,29 @@ export function ToolCallCluster({
         <ChevronDown size={12} aria-hidden="true" className={`shrink-0 text-neutral-400 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
       <ChatDisclosureBody open={open}>
-        {() => <div data-work-scroll className="custom-scrollbar mt-1 max-h-80 space-y-1 overflow-y-auto">{children()}</div>}
+        {() => <div data-work-scroll className="custom-scrollbar mt-1 max-h-80 space-y-1 overflow-x-hidden overflow-y-auto">{children()}</div>}
       </ChatDisclosureBody>
     </div>
+  )
+}
+
+function McpArgumentList({ entries }: { entries: McpArgumentEntry[] }) {
+  return (
+    <dl className="mt-0.5 space-y-1">
+      {entries.map((entry) => (
+        <div
+          key={entry.key}
+          className={entry.multiline ? 'space-y-0.5' : 'flex min-w-0 items-baseline gap-2'}
+        >
+          <dt className="shrink-0 font-mono text-[11px] text-neutral-400 dark:text-neutral-500">
+            {entry.key}
+          </dt>
+          <dd className="min-w-0 whitespace-pre-wrap break-words text-neutral-600">
+            {entry.value}
+          </dd>
+        </div>
+      ))}
+    </dl>
   )
 }
 
@@ -1894,14 +1985,19 @@ function DefaultToolCallBlock({
 
   const webSearch = useMemo(() => webSearchCardView(toolCall), [toolCall])
   const advisor = useMemo(() => structuredAdvisor(toolCall), [toolCall])
+  const mcp = useMemo(() => parseMcpToolCall(toolCall), [toolCall])
   const toolName = scheduleCall ? scheduleCallLabel(t, scheduleCall)
     : advisor ? 'Advisor' : webSearch?.provider ? `Web search · ${webSearch.provider}` : getToolName(t, toolCall)
   const args = useMemo(() => parsedArguments(toolCall), [toolCall])
+  const mcpArgEntries = useMemo(
+    () => (mcp && !isKivioToolDraft(toolCall) ? mcpArgumentEntries(args) : []),
+    [mcp, toolCall, args],
+  )
   const raw = toolRawName(toolCall)
   const webSources = webSearch?.citations.length ? webSearch.citations : undefined
   const question = advisor?.question || (raw === 'advisor' ? stringValue(args?.question) : '')
   const searchQuery = webSearch?.queries.join(' · ')
-    || (['web_search', 'search_web', 'google_web_search', 'x_search', 'knowledge_search', 'memory_search'].includes(raw)
+    || (!mcp && ['web_search', 'search_web', 'google_web_search', 'x_search', 'knowledge_search', 'memory_search'].includes(raw)
       ? firstString(args?.query, stringListTarget(args?.queries))
       : '')
   const argumentSummary = question || searchQuery
@@ -1917,9 +2013,10 @@ function DefaultToolCallBlock({
   )
   // 后端没给 diff（外部 CLI）时才用参数拼伪 diff，二者取其一。
   const edits = useMemo(() => {
+    if (mcp) return []
     const name = toolRawName(toolCall)
-    return !fileMutation && isFileMutationTool(name) ? argEditPairs(name, args) : []
-  }, [toolCall, fileMutation, args])
+    return !fileMutation && isFileMutationTool(name) && onDemandToolUri(toolCall) === null ? argEditPairs(name, args) : []
+  }, [mcp, toolCall, fileMutation, args])
   const knowledgeHits = useMemo(() => knowledgeSearchHits(toolCall), [toolCall])
   const partialOutput = externalPartialOutput(toolCall)
   const structuredResult = webSources || knowledgeHits || advisor?.advice
@@ -1930,10 +2027,12 @@ function DefaultToolCallBlock({
   const deferred = !readResult && !partialOutput && !structuredResult ? toolCall.deferredToolResult : undefined
   // 文件类工具（Read/Write/Edit）的目标路径：折叠行文件名可点，跳到右侧 dock 查看器预览。
   const previewPath = useMemo(() => {
+    if (mcp) return ''
     const raw = toolRawName(toolCall)
     if (!['read', 'read_file', 'write', 'write_file', 'edit', 'edit_file'].includes(raw)) return ''
+    if (onDemandToolUri(toolCall) !== null) return ''
     return toolPathArgument(args)
-  }, [toolCall, args])
+  }, [mcp, toolCall, args])
   // +N -N 徽标点击用的完整 diff：真 diff 优先，外部 CLI 的伪 diff 包一层最小 patch 头。
   const nativeDiff = useMemo(() => fileMutation ? mutationDiffText(fileMutation) : '', [fileMutation])
   const hasDiff = Boolean(nativeDiff || edits.length)
@@ -1954,11 +2053,15 @@ function DefaultToolCallBlock({
   )
   const otherDetails = Boolean(readResult || deferred || partialOutput || error || hasFileMutationDetails || structuredResult || advisor?.model || extraDetails || edits.length)
   // Arguments may be the sole detail on a stored or still-running tool.
-  const soleArgumentPreview = useMemo(
-    () => otherDetails ? undefined : argumentSummary || getArgumentPreview(t, toolCall),
-    [otherDetails, argumentSummary, t, toolCall],
-  )
-  const hasDetails = otherDetails || Boolean(soleArgumentPreview)
+  const soleArgumentPreview = useMemo(() => {
+    if (otherDetails) return undefined
+    if (mcp) {
+      if (mcpArgEntries.length > 0) return undefined
+      if (args && Object.keys(args).length === 0) return ''
+    }
+    return argumentSummary || getArgumentPreview(t, toolCall)
+  }, [otherDetails, mcp, mcpArgEntries.length, args, argumentSummary, t, toolCall])
+  const hasDetails = otherDetails || mcpArgEntries.length > 0 || Boolean(soleArgumentPreview)
   const canPreview = Boolean((previewPath && target) || (hasDiff && (target || inlineStats)))
   const stats = inlineStats && <InlineDiffStats {...inlineStats} />
 
@@ -1970,6 +2073,7 @@ function DefaultToolCallBlock({
           disabled={!hasDetails}
           onClick={() => setOpen(!open)}
           aria-expanded={hasDetails ? open : undefined}
+          title={mcp ? formatMcpSubtitle(mcp) : undefined}
           data-chat-disclosure={hasDetails || undefined}
           className="inline-flex min-w-0 items-center gap-1.5 rounded-md text-left text-[15px] leading-6 transition-colors enabled:hover:text-neutral-700 disabled:cursor-default"
         >
@@ -2002,10 +2106,27 @@ function DefaultToolCallBlock({
       {hasDetails && (
         <ChatDisclosureBody open={open}>
           {() => {
-            const argumentPreview = argumentSummary || soleArgumentPreview || getArgumentPreview(t, toolCall)
+            const showStructuredMcpArgs = Boolean(mcp && mcpArgEntries.length > 0)
+            const argumentPreview = showStructuredMcpArgs
+              ? ''
+              : (mcp && args && Object.keys(args).length === 0)
+                ? ''
+                : (argumentSummary || soleArgumentPreview || getArgumentPreview(t, toolCall))
             const argDiff = edits.length ? argEditDiff(edits) : ''
             return <div className="mt-1.5 ml-1.5 space-y-1.5 border-l border-neutral-900/[0.08] pl-2.5">
-              {argumentPreview && (
+              {mcp && (
+                <div className="font-mono text-[11px] text-neutral-400 dark:text-neutral-500">
+                  {formatMcpSubtitle(mcp)}
+                </div>
+              )}
+              {showStructuredMcpArgs ? (
+                <div>
+                  <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
+                    {t.toolCardArgs}
+                  </div>
+                  <McpArgumentList entries={mcpArgEntries} />
+                </div>
+              ) : argumentPreview && (
                 <div>
                   <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
                     {t.toolCardArgs}

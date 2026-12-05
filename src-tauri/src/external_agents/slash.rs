@@ -28,6 +28,10 @@ pub fn cache_key(agent_id: &str, cwd: &str) -> String {
     format!("{agent_id}:{cwd}")
 }
 
+pub(super) fn antigravity_session_key(conversation_id: &str, cwd: &str) -> String {
+    format!("antigravity-session:{conversation_id}:{cwd}")
+}
+
 /// Native CLIs expect their command first. Adapt only a known command from the
 /// same catalog used by the picker, keeping the stored/displayed user text intact.
 pub(super) fn inline_command_prompt(
@@ -182,13 +186,6 @@ pub async fn list_external_cli_slash_commands(
     let def = get_agent_def(agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
 
     // Cheap, dependency-free strategies first — no CLI availability check needed.
-    if def.slash_strategy == SlashStrategy::Antigravity {
-        return Ok((
-            true,
-            crate::external_agents::antigravity_slash::builtin_commands(),
-            None,
-        ));
-    }
     if def.slash_strategy == SlashStrategy::None {
         return Ok((
             false,
@@ -220,8 +217,59 @@ pub async fn list_external_cli_slash_commands(
         ));
     }
 
-    let cwd = resolve_slash_cwd(app, conversation_id)?;
+    let cwd = match (
+        def.slash_strategy,
+        conversation_id.filter(|id| !id.is_empty()),
+    ) {
+        (SlashStrategy::Antigravity, Some(id)) => {
+            super::workspace::ensure_effective_cwd(app, id, None)?
+                .to_string_lossy()
+                .into_owned()
+        }
+        _ => resolve_slash_cwd(app, conversation_id)?,
+    };
     let key = cache_key(agent_id, &cwd);
+    if def.slash_strategy == SlashStrategy::Antigravity {
+        let discovery = state.external_discovery();
+        let live_key = conversation_id.map(|id| antigravity_session_key(id, &cwd));
+        let cached = |key: &str| {
+            discovery.get_cached_external_slash_commands(
+                key,
+                SLASH_COMMANDS_CACHE_TTL,
+                SLASH_COMMANDS_EMPTY_CACHE_TTL,
+            )
+        };
+        let snapshot = || {
+            live_key
+                .as_deref()
+                .and_then(cached)
+                .or_else(|| cached(&key))
+        };
+        let native = match snapshot() {
+            Some(commands) => commands,
+            None => {
+                // The composer and the open picker can request the same workspace concurrently.
+                let _guard = discovery.acquire_model_probe(&format!("slash:{key}")).await;
+                if let Some(commands) = snapshot() {
+                    commands
+                } else {
+                    let commands = match resolve_binary(def).await {
+                        Some(bin) => detect_acp_commands(def, &bin, &["acp"], Path::new(&cwd), 12)
+                            .await
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    discovery.set_cached_external_slash_commands(key.clone(), commands.clone());
+                    live_key.as_deref().and_then(cached).unwrap_or(commands)
+                }
+            }
+        };
+        return Ok((
+            true,
+            super::antigravity_slash::command_catalog(native),
+            None,
+        ));
+    }
     if let Some(cached) = state
         .external_discovery()
         .get_cached_external_slash_commands(
@@ -284,7 +332,7 @@ pub async fn list_external_cli_slash_commands(
                 .ok_or_else(|| format!("无法定位 {} 可执行文件", def.bin))?;
             let args = (def.build_args)(&runtime_ctx, &build_options, None);
             let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
-            detect_acp_commands(&resolved_bin, &args_ref, Path::new(&cwd), 10)
+            detect_acp_commands(def, &resolved_bin, &args_ref, Path::new(&cwd), 10)
                 .await
                 .unwrap_or_default()
         }

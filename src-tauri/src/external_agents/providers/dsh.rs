@@ -184,15 +184,19 @@ pub(crate) fn launch_config(
     sandbox: Option<&str>,
     preset: Option<&str>,
 ) -> crate::external_agents::session::live::LaunchConfig {
-    use crate::external_agents::session::live::LaunchConfig;
+    use crate::external_agents::session::{
+        dsh_jsonrpc::{effective_launch_selection, normalize_sandbox},
+        live::LaunchConfig,
+    };
 
+    let (effective_model, effective_reasoning) = effective_launch_selection(model, reasoning);
     LaunchConfig {
         identity: None,
         flags: format!(
             "{}|{}|{}|{}|{}",
-            model.unwrap_or_default(),
-            reasoning.unwrap_or_default(),
-            sandbox.unwrap_or_default(),
+            effective_model,
+            effective_reasoning,
+            normalize_sandbox(sandbox),
             crate::external_agents::dsh_profile::normalize_agent_preset(preset),
             dsh_provider_fingerprint()
         ),

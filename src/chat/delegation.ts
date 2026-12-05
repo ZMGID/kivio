@@ -2,6 +2,7 @@ import { createContext, useCallback, useSyncExternalStore } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { record, text } from '../api/subagents'
+import { isTauriRuntime } from '../api/tauri'
 import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
 import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
 import { normalizeToolCallStatus } from './toolStatus'
@@ -69,19 +70,24 @@ export function delegationReceipt(tool: ToolCallRecord): Receipt | null {
   return isStatus(status) ? { ...receipt, remote: false, status } : null
 }
 
-export type DelegationChild = TaskIdentity & {
+type DelegationTurn = {
+  status: Status
+  result: string | null
+  error: string | null
+  startedAt: number | null
+  finishedAt: number | null
+}
+
+export type DelegationChild = TaskIdentity & DelegationTurn & {
+  currentTaskId?: string
+  originalTurn?: DelegationTurn
   parentMessageId: string | null
   title: string
   runtime: string | null
   model: string | null
-  status: Status
   waitingForInput: boolean
   activity: string | null
-  result: string | null
-  error: string | null
   createdAt: number
-  startedAt: number | null
-  finishedAt: number | null
 }
 
 type DelegationProjection = {
@@ -100,6 +106,20 @@ type Subscription = {
 const subscriptions = new Map<string, Subscription>()
 const pendingStops = new Map<string, Promise<void>>()
 let projectionEvents: Promise<UnlistenFn | undefined> | undefined
+
+export async function watchPendingDelegationParents(notify: (parents: string[]) => void) {
+  if (!isTauriRuntime()) return () => {}
+  let receivedEvent = false
+  const unlisten = await listen<string[]>('chat-delegation-changed', ({ payload }) => {
+    if (!Array.isArray(payload)) return
+    receivedEvent = true
+    notify(payload)
+  })
+  void invoke<string[]>('chat_get_pending_delegation_parents').then(parents => {
+    if (!receivedEvent && Array.isArray(parents)) notify(parents)
+  }).catch(() => {})
+  return unlisten
+}
 
 function listenForProjectionChanges() {
   if (projectionEvents) return projectionEvents
@@ -342,8 +362,9 @@ export function delegationForMessage(children: readonly DelegationChild[], messa
     // pending dispatch in this reply. Completed calls reconcile by task ID above.
     const titles = tools.flatMap(tool => {
       const call = kivioMcpInvocation(tool)
-      const title = text(call?.args.title).trim()
-      return call?.name === 'delegate_task' && title ? [{ tool, title, args: call.args }] : []
+      if (call?.name !== 'delegate_task') return []
+      const title = text(call.args.title).trim() || 'Delegated task'
+      return [{ tool, title, args: call.args }]
     })
     for (const { tool, title, args } of titles) {
       if (tool.requires_confirmation || tool.requiresConfirmation) continue

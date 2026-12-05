@@ -8,7 +8,9 @@ import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus
 import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
 import { HighlightText } from './searchHighlight'
 import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, PluginIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
-import { ConversationList } from './ConversationList'
+import { ConversationList, type SidebarWaitKind } from './ConversationList'
+import { watchPendingDelegationParents } from './delegation'
+import { useTauriEvent } from './hooks/useTauriEvent'
 import type { ConversationRunMark } from './hooks/useConversationRunMarks'
 import type { ConversationWaitKind } from './runInteractionInbox'
 import { useScheduledTasks } from './scheduledTasks/useScheduledTasks'
@@ -42,6 +44,9 @@ import { displayConversationTitle, isPlaceholderTitle, isProvisionalTitle } from
 import { SwapTitle } from './SwapTitle'
 import { ProjectIcon } from './ProjectIcon'
 import { confirmDialog } from '../components/dialogQueue'
+import { SidebarBotsSection } from './bots/SidebarBotsSection'
+import { useBotsSnapshot } from './bots/botsStore'
+import type { BotSummary } from '../api/botContracts'
 
 function resolveChatUserProfile(
   chat?: { userDisplayName?: string; userAvatar?: string } | null,
@@ -105,6 +110,10 @@ function conversationProjectId(conversation: ConversationListItem): string | nul
   return conversation.project_id ?? conversation.projectId ?? null
 }
 
+function conversationBotId(conversation: ConversationListItem): string | null {
+  return conversation.bot_id ?? conversation.botId ?? null
+}
+
 function conversationBelongsToProject(
   conversation: ConversationListItem,
   project: ChatProject,
@@ -161,15 +170,30 @@ function conversationProjectLabel(
 }
 
 /**
- * 生成中乐观行会盖住真实行。置顶是用户手势，必须以真实列表为准，
- * 否则要点到 run 结束、乐观行卸掉才看得见。
+ * 生成中乐观行会盖住真实行。置顶和后台已生成的真实标题必须以真实列表为准，
+ * 否则要等到 run 结束、乐观行卸掉才看得见。
  */
 function overlayOptimisticConversation(
   optimistic: ConversationListItem,
   real: ConversationListItem | undefined,
 ): ConversationListItem {
-  if (!real || Boolean(real.pinned) === Boolean(optimistic.pinned)) return optimistic
-  return { ...optimistic, pinned: Boolean(real.pinned) }
+  if (!real) return optimistic
+  const nextPinned = Boolean(real.pinned)
+  const pinChanged = nextPinned !== Boolean(optimistic.pinned)
+  const optimisticStillAuto =
+    isPlaceholderTitle(optimistic.title)
+    || isProvisionalTitle(optimistic.title, optimistic.preview)
+  const realHasGeneratedTitle =
+    Boolean(real.title?.trim())
+    && !isPlaceholderTitle(real.title)
+    && !isProvisionalTitle(real.title, real.preview)
+  const titleChanged = optimisticStillAuto && realHasGeneratedTitle && real.title !== optimistic.title
+  if (!pinChanged && !titleChanged) return optimistic
+  return {
+    ...optimistic,
+    pinned: nextPinned,
+    ...(titleChanged ? { title: real.title } : {}),
+  }
 }
 
 function applyPinOverrides(
@@ -459,6 +483,7 @@ function SearchDialog({
   generatingConversationIds = new Set(),
   projects,
   sets,
+  bots,
   onQueryChange,
   onSelectConversation,
   onClose,
@@ -469,6 +494,7 @@ function SearchDialog({
   generatingConversationIds?: ReadonlySet<string>
   projects: ChatProject[]
   sets: ChatSet[]
+  bots: readonly BotSummary[]
   onQueryChange: (query: string) => void
   onSelectConversation: (conversation: ConversationSearchHit) => void
   onClose: () => void
@@ -543,6 +569,8 @@ function SearchDialog({
               const projectLabel = conversationProjectLabel(conversation, projects)
               const setId = conversation.set_id ?? conversation.setId ?? null
               const setLabel = setId ? sets.find((s) => s.id === setId)?.name ?? '' : ''
+              const botId = conversationBotId(conversation)
+              const botLabel = botId ? bots.find((b) => b.id === botId)?.name ?? '' : ''
               const snippet = (conversation.match_snippet ?? conversation.matchSnippet ?? '').trim()
               const showSnippet = Boolean(
                 normalizedQuery
@@ -597,12 +625,17 @@ function SearchDialog({
                           }`}
                         />
                       )}
-                      {setLabel && (
+                      {botLabel && (
+                        <span className="max-w-[100px] shrink-0 truncate text-[12px] text-neutral-400 dark:text-neutral-500">
+                          Bot · {botLabel}
+                        </span>
+                      )}
+                      {!botLabel && setLabel && (
                         <span className="max-w-[100px] shrink-0 truncate text-[12px] text-neutral-400 dark:text-neutral-500">
                           {t.chatSetPrefix} · {setLabel}
                         </span>
                       )}
-                      {!setLabel && projectLabel && (
+                      {!botLabel && !setLabel && projectLabel && (
                         <span className="max-w-[100px] shrink-0 truncate text-[12px] text-neutral-400 dark:text-neutral-500">
                           {projectLabel}
                         </span>
@@ -649,7 +682,7 @@ export const Sidebar = memo(function Sidebar({
   lang,
   currentConversationId,
   generatingConversationIds = new Set(),
-  waitingConversations,
+  waitingConversations: interactionWaits,
   conversationRunMarks,
   optimisticConversations = [],
   openConversation = null,
@@ -747,7 +780,22 @@ export const Sidebar = memo(function Sidebar({
   )
   const [conversations, setConversations] = useState<ConversationListItem[]>([])
   const [delegatedParents, setDelegatedParents] = useState<SidebarConversations['delegatedParents']>({})
+  const [pendingParents, setPendingParents] = useState<string[]>([])
+  useTauriEvent(watchPendingDelegationParents, parents => {
+    setPendingParents(previous => previous.length === parents.length && previous.every((id, i) => id === parents[i])
+      ? previous : parents)
+  }, [])
+  const waitingConversations = useMemo(() => {
+    if (!pendingParents.length) return interactionWaits
+    const waits = new Map<string, SidebarWaitKind>(interactionWaits)
+    for (const id of pendingParents) {
+      const rowId = delegatedParents[id]?.id ?? id
+      if (!waits.has(rowId) && !generatingConversationIds.has(rowId)) waits.set(rowId, 'delegation')
+    }
+    return waits
+  }, [pendingParents, delegatedParents, generatingConversationIds, interactionWaits])
   const { tasks: scheduledTasks } = useScheduledTasks()
+  const { bots } = useBotsSnapshot()
   const scheduledTaskNamesByConversation = useMemo(() => {
     const names = new Map<string, string[]>()
     for (const task of scheduledTasks ?? []) {
@@ -1025,7 +1073,7 @@ export const Sidebar = memo(function Sidebar({
     return ids
   }
 
-  /** 归档：侧栏「最近」不再显示；只在对话库「归档」书架可见。 */
+  /** 归档：侧栏「最近」不再显示；只在对话库「归档」书架可见。立即乐观隐藏防并发刷新回闪，失败则报错并恢复列表。 */
   const handleArchiveConversation = async (id: string) => {
     const affectedIds = delegatedScopeIds(id)
     const affectedSet = new Set(affectedIds)
@@ -1035,22 +1083,18 @@ export const Sidebar = memo(function Sidebar({
       for (const targetId of affectedIds) next.add(targetId)
       return next
     })
-    // 1) 立刻从侧栏真实列表摘掉
     setConversations((items) => items.filter((item) => !affectedSet.has(item.id)))
-    // 2) 清父组件乐观条目 / in-flight，否则 visibleConversations 会因「真实列表没有」又把乐观项并回来
     for (const targetId of affectedIds) {
       onForceDropConversation?.(targetId)
     }
-    // 3) 当前打开的就是这条或其委派子对话 → 主区清空（与删除一致）
     if (currentConversationId && affectedSet.has(currentConversationId)) {
       onConversationDeleted?.(currentConversationId)
     }
     try {
       await chatApi.updateConversation(id, { archived: true })
-      await loadSidebarData({ silent: true })
     } catch (err) {
       console.error('Failed to archive conversation:', err)
-      await loadSidebarData({ silent: true })
+      notifyError(err instanceof Error ? err.message : String(err))
     } finally {
       setSuppressedConversationIds((prev) => {
         if (!affectedIds.some((targetId) => prev.has(targetId))) return prev
@@ -1058,6 +1102,7 @@ export const Sidebar = memo(function Sidebar({
         for (const targetId of affectedIds) next.delete(targetId)
         return next
       })
+      await loadSidebarData({ silent: true })
     }
   }
 
@@ -1277,7 +1322,7 @@ export const Sidebar = memo(function Sidebar({
   const handleClearAllConversations = async () => {
     const targetConversations = flatView ? flatConversations : selectedProject
       ? conversations.filter((conv) => conversationBelongsToProject(conv, selectedProject))
-      : conversations
+      : conversations.filter((conv) => !conversationBotId(conv))
     if (targetConversations.length === 0) return
     const confirmText = flatView
       ? t.chatSidebarClearConfirm
@@ -1466,13 +1511,13 @@ export const Sidebar = memo(function Sidebar({
     return map
   }, [conversationPins, sets, visibleConversations])
 
-  // 「最近」标签：跨集/项目的全部对话，置顶在前、再按更新时间倒序。
+  // 「最近」标签：跨集/项目的全部普通对话（严格排除 Bot 对话），置顶在前、再按更新时间倒序。
   const recentConversations = useMemo(
     () =>
       partitionPinnedFirst(
-        [...visibleConversations].sort(
-          (a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0),
-        ),
+        visibleConversations
+          .filter((c) => !conversationBotId(c))
+          .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)),
       ),
     [visibleConversations],
   )
@@ -1570,7 +1615,7 @@ export const Sidebar = memo(function Sidebar({
 
   const clearableConversationCount = flatView ? flatConversations.length : selectedProject
     ? conversations.filter((conv) => conversationBelongsToProject(conv, selectedProject)).length
-    : conversations.length
+    : conversations.filter((conv) => !conversationBotId(conv)).length
 
   const allVisibleProjectsCollapsed = visibleProjects.length > 0 &&
     visibleProjects.every((project) => collapsedProjectIds.has(project.id))
@@ -1686,11 +1731,42 @@ export const Sidebar = memo(function Sidebar({
 
       <div className="mx-2 border-t border-neutral-200/90" />
 
+      <SidebarBotsSection
+        lang={lang}
+        conversations={visibleConversations}
+        conversationPins={conversationPins}
+        onSaveConversationPins={(groupId, nextPins) => {
+          setConversationPins((previous) => ({ ...previous, [groupId]: nextPins }))
+          void chatApi.setConversationPins(groupId, nextPins).catch((err) => {
+            console.error('Failed to save bot conversation pins:', err)
+            void loadSidebarData({ silent: true })
+          })
+        }}
+        currentConversationId={sidebarConversationId}
+        generatingConversationIds={generatingConversationIds}
+        waitingConversations={waitingConversations}
+        titleGeneratingConversationIds={titleGeneratingIds}
+        conversationRunMarks={conversationRunMarks}
+        scheduledTaskNamesByConversation={scheduledTaskNamesByConversation}
+        onSelectConversation={onSelectConversation}
+        onOpenInPopout={onOpenInPopout}
+        onRenameConversation={handleRenameConversation}
+        onRegenerateConversationTitle={handleRegenerateConversationTitle}
+        onTogglePinConversation={handleTogglePinConversation}
+        onArchiveConversation={handleArchiveConversation}
+        onExportConversation={handleExportConversation}
+        onDeleteConversation={handleDeleteConversation}
+        onConversationDeleted={onConversationDeleted}
+        onSidebarMutated={() => {
+          void loadSidebarData({ silent: true })
+        }}
+      />
+
       <div className="flex min-h-0 flex-1 flex-col" data-tauri-drag-region="false">
         {loading ? (
-          <div className="space-y-2 px-2 py-3" aria-label={t.chatLoading} aria-busy="true">
+          <div className="space-y-1.5 px-1 py-3" aria-label={t.chatLoading} aria-busy="true">
             {[0, 1, 2, 3, 4, 5].map((i) => (
-              <div key={i} className="kv-skeleton h-7 rounded-lg" />
+              <div key={i} className="kv-skeleton h-8 rounded-lg" />
             ))}
           </div>
         ) : (
@@ -1858,7 +1934,7 @@ export const Sidebar = memo(function Sidebar({
                 document.body,
               )}
             {!flatView && activeTab === 'projects' && (
-            <section key="projects" className="chat-motion-tab-in group/projects px-2 pb-2 pt-1">
+            <section key="projects" className="chat-motion-tab-in group/projects px-1 pb-2 pt-1">
                 <div className="mt-1.5 space-y-1">
                   {visibleProjects.map((project) => {
                     const active = selectedProject?.id === project.id
@@ -1984,7 +2060,7 @@ export const Sidebar = memo(function Sidebar({
                               return next
                             })
                           }}
-                          className="ml-8 rounded-md px-2.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
+                          className="ml-5 rounded-md px-1.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
                         >
                           {expanded ? t.chatShowLess : t.chatShowMore}
                         </button>
@@ -1997,7 +2073,7 @@ export const Sidebar = memo(function Sidebar({
             )}
 
             {!flatView && activeTab === 'sets' && (
-            <section key="sets" className="chat-motion-tab-in group/sets px-2 pb-2 pt-1">
+            <section key="sets" className="chat-motion-tab-in group/sets px-1 pb-2 pt-1">
                 <div className="mt-1.5 space-y-1">
                   {sets.length === 0 ? (
                     <button
@@ -2138,7 +2214,7 @@ export const Sidebar = memo(function Sidebar({
                                   return next
                                 })
                               }}
-                              className="ml-8 rounded-md px-2.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
+                              className="ml-5 rounded-md px-1.5 py-0.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-900/[0.035] hover:text-neutral-600 dark:text-neutral-500"
                             >
                               {expanded ? t.chatShowLess : t.chatShowMore}
                             </button>
@@ -2152,7 +2228,7 @@ export const Sidebar = memo(function Sidebar({
             )}
 
             {(flatView || activeTab === 'conversations') && (
-            <section key="conversations" className="chat-motion-tab-in group/conversations px-2 pb-5 pt-1">
+            <section key="conversations" className="chat-motion-tab-in group/conversations px-1 pb-5 pt-1">
               {sectionMenuAnchor && (
                 <ChatSectionMenu
                   anchor={sectionMenuAnchor}
@@ -2304,6 +2380,7 @@ export const Sidebar = memo(function Sidebar({
         generatingConversationIds={generatingConversationIds}
         projects={projects}
         sets={sets}
+        bots={bots}
         onQueryChange={setSearchQuery}
         onSelectConversation={handleSelectSearchConversation}
         onClose={closeSearch}

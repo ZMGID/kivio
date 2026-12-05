@@ -425,8 +425,12 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   }).catch(err => notifyError(String(err))), [acceptSelection, conversationId, saveSelection])
 
   const handleThinkingLevelChange = useCallback(async (level: ThinkingLevel | null) => {
-    const next = await chatApi.updateConversation(conversationId, { thinkingLevel: level })
-    acceptPersistedConversation(next)
+    try {
+      const next = await chatApi.updateConversation(conversationId, { thinkingLevel: level })
+      acceptPersistedConversation(next)
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
+    }
   }, [acceptPersistedConversation, conversationId])
 
   const handleRuntimeChange = useCallback((runtime: AgentRuntimeConfig) => saveSelection(conversationId, async () => {
@@ -445,6 +449,7 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
   }, [conversation, handleRuntimeChange])
 
   const handleApprovalPolicyChange = useCallback(async (nextApprovalPolicy: string) => {
+    const previous = approvalPolicy
     setApprovalPolicy(nextApprovalPolicy)
     try {
       await updateSettingsCached((settings) => ({
@@ -456,8 +461,10 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
       }))
     } catch (err) {
       console.error('Failed to update approval policy:', err)
+      setApprovalPolicy(previous)
+      notifyError(err instanceof Error ? err.message : String(err))
     }
-  }, [])
+  }, [approvalPolicy])
 
   const pendingUserPromptRecord = pendingUserPrompt ? userPromptEventToRecord(pendingUserPrompt) : null
   const runtime = normalizeAgentRuntime(conversation)
@@ -470,13 +477,17 @@ export function usePopoutSession(conversationId: string, lang: Lang) {
     mutation: (id: string) => Promise<Conversation>,
     continueWhenActive = false,
   ) => {
-    const updated = await mutation(conversationId)
-    acceptPersistedConversation(updated)
-    const goal = updated.goal_state ?? updated.goalState
-    if (continueWhenActive && goal && (goal.status === 'active' || goal.status === 'verifying')) {
-      void chatApi.continueGoal(conversationId).then(acceptPersistedConversation).catch((error) => {
-        setStreamCoarse({ streamError: error instanceof Error ? error.message : String(error) })
-      })
+    try {
+      const updated = await mutation(conversationId)
+      acceptPersistedConversation(updated)
+      const goal = updated.goal_state ?? updated.goalState
+      if (continueWhenActive && goal && (goal.status === 'active' || goal.status === 'verifying')) {
+        void chatApi.continueGoal(conversationId).then(acceptPersistedConversation).catch((error) => {
+          setStreamCoarse({ streamError: error instanceof Error ? error.message : String(error) })
+        })
+      }
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : String(err))
     }
   }, [acceptPersistedConversation, conversationId])
 

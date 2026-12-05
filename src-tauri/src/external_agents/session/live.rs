@@ -205,6 +205,40 @@ impl Drop for ResourceLeaseOwner {
 /// / `--resume` that same id. Do not treat this TTL as a context lifetime.
 pub const LIVE_SESSION_IDLE_TTL: Duration = Duration::from_secs(600);
 
+/// ACP / Pi processes pay a heavier cold-start + handshake/replay cost on reconnect,
+/// so keep their idle process warm for 30 minutes after the last turn finishes.
+pub const LIVE_SESSION_ACP_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+pub(super) const MAX_LIVE_SESSIONS: usize = 12;
+
+#[derive(Clone, Debug)]
+pub struct ActivityStamp(Arc<Mutex<Instant>>);
+
+impl ActivityStamp {
+    pub fn now() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    pub fn touch(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    pub fn get(&self) -> Instant {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set(&self, at: Instant) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    }
+}
+
+impl Default for ActivityStamp {
+    fn default() -> Self {
+        Self::now()
+    }
+}
+
 /// 一条待用户答复的工具审批询问（claude 的 `control_request` / `can_use_tool`）。
 ///
 /// 会话侧只负责把它送出去、并在收到 `ApprovalDecision` 后回一条 `control_response`；
@@ -299,6 +333,7 @@ pub enum SessionCommand {
         prompt: String,
         model: Option<String>,
         reasoning: Option<String>,
+        sandbox: Option<String>,
         /// 本轮用户消息的原生图片块（ACP → image content block；Codex → localImage 临时文件）。空=无图。
         images: Vec<crate::external_agents::attachments::ImageBlock>,
         /// Codex `workspace-write` 默认锁在 cwd：附件目录 / 临时图片必须作为
@@ -540,8 +575,8 @@ pub struct LiveSession {
     pub cwd: String,
     /// 会话建立时生效的启动配置。与本轮的指纹不符 ⇒ 不可复用（见 `LaunchConfig`）。
     pub launch_config: LaunchConfig,
-    /// Last time a turn was sent/started; drives idle reclamation + LRU eviction.
-    pub last_activity: Instant,
+    /// Last time a turn started or finished; drives idle reclamation + LRU eviction.
+    pub last_activity: ActivityStamp,
     /// 常驻子进程的 pid。**纯元数据**，注册表不拿它做任何决策（关停一律走 actor 的
     /// `Close`，绝不按 pid 杀）。存它是因为「这两轮是不是同一个进程」在别处根本没有
     /// 可观测信号——不记就只能去数系统进程表。
@@ -550,11 +585,9 @@ pub struct LiveSession {
     pub turns_served: u32,
     /// 本会话当前有没有在飞的轮次。
     ///
-    /// `last_activity` 只在轮**开始**时写一次，轮内的帧不刷新它 —— 而一轮跑十几分钟是
-    /// 合法的（没有轮内超时）。少了这一位，清扫器和 LRU 会把正在干活的会话回收掉：
-    /// 这一轮不会断（调用方自己持着 `control` 克隆），但轮末最后一个 sender 落地 ⇒ actor
-    /// 关掉进程 ⇒ 下一轮白付一次冷启动。结果是**越重度使用的会话越吃不到常驻**，而且
-    /// 没有任何可观测信号。
+    /// 一轮跑十几分钟是合法的（没有轮内超时）：在飞期间清扫器和 LRU 一律跳过；轮末
+    /// `TurnBusyGuard` 落地时先把 `last_activity` 刷新为结束时刻，再清掉 `busy`，
+    /// 确保空闲倒计时严格从「上一轮结束」开始算。
     pub busy: Arc<AtomicBool>,
 }
 
@@ -564,30 +597,78 @@ impl Drop for LiveSession {
     }
 }
 
-/// 轮次期间把会话标成 busy，任何退出路径（含 `?` 与 panic）都会清掉。
-pub struct TurnBusyGuard(Arc<AtomicBool>);
+/// 轮次期间把会话标成 busy，任何退出路径（含 `?` 与 panic）都会刷新 `last_activity` 并清掉 busy。
+pub struct TurnBusyGuard {
+    busy: Arc<AtomicBool>,
+    last_activity: Option<ActivityStamp>,
+}
 
 impl TurnBusyGuard {
     pub fn new(busy: Arc<AtomicBool>) -> Self {
         busy.store(true, Ordering::Release);
-        Self(busy)
+        Self {
+            busy,
+            last_activity: None,
+        }
+    }
+
+    pub fn with_activity(busy: Arc<AtomicBool>, last_activity: ActivityStamp) -> Self {
+        last_activity.touch();
+        busy.store(true, Ordering::Release);
+        Self {
+            busy,
+            last_activity: Some(last_activity),
+        }
     }
 
     pub fn try_new(busy: Arc<AtomicBool>) -> Option<Self> {
         busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
-            .map(|_| Self(busy))
+            .map(|_| Self {
+                busy,
+                last_activity: None,
+            })
+    }
+
+    pub fn try_with_activity(busy: Arc<AtomicBool>, last_activity: ActivityStamp) -> Option<Self> {
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| {
+                last_activity.touch();
+                Self {
+                    busy,
+                    last_activity: Some(last_activity),
+                }
+            })
     }
 }
 
 impl Drop for TurnBusyGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if let Some(last_activity) = &self.last_activity {
+            last_activity.touch();
+        }
+        self.busy.store(false, Ordering::Release);
         RESOURCE_RELEASED.notify_waiters();
     }
 }
 
 impl LiveSession {
+    pub fn default_idle_ttl(&self) -> Duration {
+        use crate::external_agents::types::StreamFormat;
+        match crate::external_agents::registry::get_agent_def(&self.agent_id)
+            .map(|def| def.stream_format)
+        {
+            Some(
+                StreamFormat::AcpJsonRpc
+                | StreamFormat::AntigravityAcp
+                | StreamFormat::PiRpc
+                | StreamFormat::DshJsonRpc,
+            ) => LIVE_SESSION_ACP_IDLE_TTL,
+            _ => LIVE_SESSION_IDLE_TTL,
+        }
+    }
+
     /// A session is reusable only if its actor is still listening, it targets the same
     /// agent + working directory as the incoming turn, and it was launched with a
     /// configuration that still matches what the UI currently shows.
@@ -608,7 +689,7 @@ impl LiveSession {
         if self.busy.load(Ordering::Acquire) {
             return false;
         }
-        Instant::now().saturating_duration_since(self.last_activity) >= ttl
+        Instant::now().saturating_duration_since(self.last_activity.get()) >= ttl
     }
 }
 
@@ -1037,8 +1118,8 @@ impl LiveSessionRegistry {
         }
         let reusable = session.is_reusable(agent_id, cwd, config);
         let busy =
-            TurnBusyGuard::try_new(session.busy.clone()).ok_or("external CLI session is busy")?;
-        session.last_activity = Instant::now();
+            TurnBusyGuard::try_with_activity(session.busy.clone(), session.last_activity.clone())
+                .ok_or("external CLI session is busy")?;
         session.turns_served = session.turns_served.saturating_add(1);
         Ok(Some((session.control.clone(), busy, reusable)))
     }
@@ -1080,7 +1161,9 @@ impl LiveSessionRegistry {
         sessions
             .get(conversation_id)
             .filter(|session| session.control.same_channel(control))
-            .map(|session| TurnBusyGuard::new(session.busy.clone()))
+            .map(|session| {
+                TurnBusyGuard::with_activity(session.busy.clone(), session.last_activity.clone())
+            })
     }
 
     pub(crate) fn control_any(&self, conversation_id: &str) -> Option<SessionControl> {
@@ -1113,16 +1196,15 @@ impl LiveSessionRegistry {
         conversation_id: String,
         session: LiveSession,
     ) {
-        const MAX_LIVE_SESSIONS: usize = 6;
         if sessions.shutting_down {
             return;
         }
-        sessions.retain(|_, existing| !existing.is_idle(LIVE_SESSION_IDLE_TTL));
+        sessions.retain(|_, existing| !existing.is_idle(existing.default_idle_ttl()));
         while sessions.len() >= MAX_LIVE_SESSIONS {
             let Some(oldest) = sessions
                 .iter()
                 .filter(|(_, existing)| !existing.busy.load(Ordering::Acquire))
-                .min_by_key(|(_, existing)| existing.last_activity)
+                .min_by_key(|(_, existing)| existing.last_activity.get())
                 .map(|(key, _)| key.clone())
             else {
                 break;
@@ -1204,12 +1286,22 @@ impl LiveSessionRegistry {
         if sessions.contains_key(destination_conversation_id) {
             return Err("destination conversation already has a live session".to_string());
         }
-        let mut session = sessions
+        let session = sessions
             .remove(source_conversation_id)
             .ok_or_else(|| "source live session disappeared".to_string())?;
-        session.last_activity = Instant::now();
+        session.last_activity.touch();
         sessions.insert(destination_conversation_id.to_string(), session);
         Ok(())
+    }
+
+    pub(crate) fn sweep_default_idle(&self) -> usize {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let before = sessions.len();
+        sessions.retain(|_, session| !session.is_idle(session.default_idle_ttl()));
+        before - sessions.len()
     }
 
     pub(crate) fn sweep_idle(&self, idle_ttl: Duration) -> usize {
@@ -1267,7 +1359,7 @@ mod tests {
                 agent_id: agent.to_string(),
                 cwd: cwd.to_string(),
                 launch_config: LaunchConfig::default(),
-                last_activity: Instant::now(),
+                last_activity: ActivityStamp::now(),
                 child_pid: None,
                 turns_served: 1,
                 busy: Arc::new(AtomicBool::new(false)),
@@ -1865,7 +1957,7 @@ mod tests {
             .mark_busy_exact("busy", &control)
             .expect("registered session");
         assert_eq!(registry.sweep_idle(Duration::ZERO), 0);
-        for index in 0..7 {
+        for index in 0..=MAX_LIVE_SESSIONS {
             let (session, _receiver) = make("pi", "/project");
             registry.register(format!("idle-{index}"), session);
         }
@@ -1921,5 +2013,49 @@ mod tests {
         let (closed, rx3) = make("codex", "/proj");
         drop(rx3);
         assert!(closed.is_idle(Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn turn_completion_refreshes_last_activity_and_acp_uses_extended_idle_ttl() {
+        let registry = LiveSessionRegistry::default();
+        let (antigravity, _rx_agy) = make("antigravity", "/proj");
+        assert_eq!(antigravity.default_idle_ttl(), LIVE_SESSION_ACP_IDLE_TTL);
+        for agent_id in ["gemini", "hermes", "opencode", "kimi", "grok", "pi", "dsh"] {
+            let (session, _rx) = make(agent_id, "/proj");
+            assert_eq!(
+                session.default_idle_ttl(),
+                LIVE_SESSION_ACP_IDLE_TTL,
+                "{agent_id} should keep 30m idle TTL"
+            );
+        }
+        for agent_id in ["codex", "claude"] {
+            let (session, _rx) = make(agent_id, "/proj");
+            assert_eq!(session.default_idle_ttl(), LIVE_SESSION_IDLE_TTL);
+        }
+
+        let control = antigravity.control.clone();
+        let stamp = antigravity.last_activity.clone();
+        registry.register("conv-long-turn".into(), antigravity);
+
+        let guard = registry
+            .mark_busy_exact("conv-long-turn", &control)
+            .expect("registered session");
+        // Simulate a turn that started 40 minutes ago and is only finishing now.
+        stamp.set(Instant::now() - Duration::from_secs(40 * 60));
+        assert_eq!(registry.sweep_default_idle(), 0, "busy turn must not sweep");
+
+        // Finishing the turn must start a fresh idle window instead of immediately expiring.
+        drop(guard);
+        assert_eq!(
+            registry.sweep_default_idle(),
+            0,
+            "just-completed turn must not be evicted within seconds of answering"
+        );
+        assert!(registry.control_any("conv-long-turn").is_some());
+
+        // Once genuinely idle past the 30-minute ACP TTL, sweep_default_idle reclaims it.
+        stamp.set(Instant::now() - LIVE_SESSION_ACP_IDLE_TTL - Duration::from_secs(1));
+        assert_eq!(registry.sweep_default_idle(), 1);
+        assert!(registry.control_any("conv-long-turn").is_none());
     }
 }

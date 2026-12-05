@@ -13,6 +13,9 @@ import {PendingInteractionSlot} from '/src/chat/PendingInteractionSlot.tsx';
 import '/src/styles/app.css';
 import 'streamdown/styles.css';
 
+const WorkspaceMenu = new URLSearchParams(location.search).has('workspace')
+  ? (await import('/src/chat/dock/WorkspaceActionsMenu.tsx')).WorkspaceActionsMenu : null;
+
 const long = (prefix, rows = 18) => Array.from({length: rows}, (_, i) => `${prefix} paragraph ${i + 1}: Testing the timeline with a distinct line of synthetic content to make scroll position observable.`).join('\n\n');
 const build = id => ({id, messages: Array.from({length: 14}, (_, i) => [
   {id:`${id}-user-${i}`, role:'user', timestamp:1, content:`${id} question ${i}`},
@@ -161,6 +164,10 @@ function Harness() {
     events,
   };
   return React.createElement('div', {className:'chat-main-pane', style:{height:'100vh', width:narrow?'740px':'100%', display:'flex', flexDirection:'column'}},
+    WorkspaceMenu && React.createElement(WorkspaceMenu, {
+      workdir: '', projectName: null, dockOpen: false, lang: 'en', conversationId: current.id,
+      onOpenConversation: id => window.chatTimeline.switchTo(id),
+    }),
     React.createElement(MessageList, {
       compactionInProgress: current.compacting, contextState: current.context_state,
       forkOrigin: current.forked_from, onOpenConversation: id => window.chatTimeline.switchTo(id),

@@ -144,6 +144,8 @@
    和导航跳转的 paint 前钉住打架，表现为落地后上下抽一下。 */
 .chat-scroll-viewport {
   overflow-anchor: none;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
   /* Same as T3code's timeline: a scrollbar appearing must not narrow the rows,
      or row heights feed back into scrollHeight and never settle. */
   scrollbar-gutter: stable;
@@ -554,6 +556,7 @@
   width: 100%;
   min-height: 2lh;
   max-height: 160px;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 0;
   border: 0;
@@ -586,31 +589,19 @@
   outline: none;
 }
 .chat-composer-attachment-label {
-  display: inline-block;
-  max-inline-size: calc(100% - 0.4em);
-  margin-inline: 0.2em;
-  padding-inline: 0.4em;
-  border: 1px solid var(--theme-surface-border);
-  border-radius: 0.5em;
-  background: var(--theme-surface-muted);
-  color: var(--text-muted);
-  line-height: normal;
-  vertical-align: baseline;
-  overflow: clip;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  user-select: none;
-}
-.chat-composer-attachment-label.is-image {
   display: inline-flex;
   align-items: baseline;
   gap: 0.2em;
-  padding: 0;
-  border: 0;
+  max-inline-size: calc(100% - 0.4em);
+  margin-inline: 0.2em;
   border-radius: 0.25em;
-  background: transparent;
   color: var(--accent);
   font-weight: 500;
+  line-height: normal;
+  vertical-align: baseline;
+  overflow: clip;
+  white-space: nowrap;
+  user-select: none;
 }
 .chat-composer-attachment-preview {
   inline-size: 1em;
@@ -1648,8 +1639,8 @@ button.chat-composer-status-item:hover {
 
 .kv-conv-title-window {
   container-type: inline-size;
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
-  mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 10px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 10px), transparent);
 }
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
   .kv-conv-row:hover:not(.is-dragging) .kv-conv-title-text:not(:has(.kv-title-caret)) {
@@ -1707,7 +1698,7 @@ button.chat-composer-status-item:hover {
 /* 行尾平时只按状标记占宽（没有就是 0），悬停时撑开到按钮宽度，按钮不压在标题上。 */
 .kv-conv-row:hover .kv-conv-trailing,
 .kv-conv-row:has(:focus-visible) .kv-conv-trailing {
-  min-width: 44px;
+  min-width: 40px;
 }
 
 /* 侧栏归档退场：高度收到 0，下面的行跟着滑上来，而不是瞬间塌洞抽一下。
@@ -2038,21 +2029,6 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
   border-top: 1px solid var(--theme-surface-border);
 }
 
-.kv-context-managed-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 8px;
-  border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--theme-surface-border) 80%, transparent);
-  background: var(--theme-surface-soft);
-  color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.35;
-  white-space: nowrap;
-  cursor: default;
-}
 
 /* ===== 标题栏 CLI 账号与额度弹层 ===== */
 .kv-cli-account-popover {
@@ -2302,6 +2278,11 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
 
 .chat-motion-soft-pulse {
   animation: chat-motion-soft-pulse 1.8s var(--kv-ease-inout) infinite;
+}
+
+/* SVG 描边圆环加载态只做透明度呼吸，绝不能挂带 box-shadow 的脉冲（<svg> 矩形盒会画出直角方框光晕）。 */
+.kv-ring-loading {
+  animation: kv-ring-loading 1.6s var(--kv-ease-inout) infinite;
 }
 
 /* 多模型头像堆叠：新模型加入时从小弹入 */
@@ -2671,6 +2652,15 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
   }
 }
 
+@keyframes kv-ring-loading {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+
 @keyframes chat-motion-search-reveal {
   from {
     opacity: 0;
@@ -2992,6 +2982,7 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
   .chat-motion-popover,
   .chat-motion-row,
   .chat-motion-soft-pulse,
+  .kv-ring-loading,
   .chat-motion-search-reveal,
   .chat-timeline-divider--animate,
   .chat-timeline-divider--animate .chat-timeline-divider-line,

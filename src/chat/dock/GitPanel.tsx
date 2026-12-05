@@ -363,7 +363,7 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
         {branchOpen && (
           <>
             <div className="fixed inset-0 z-[150]" onClick={() => setBranchOpen(false)} />
-            <div className="absolute left-1 right-1 top-full z-[160] mt-1 max-h-64 overflow-auto rounded-lg border border-neutral-200 bg-neutral-50 py-1 shadow-lg">
+            <div className="custom-scrollbar absolute left-1 right-1 top-full z-[160] mt-1 max-h-64 overflow-auto rounded-lg border border-neutral-200 bg-neutral-50 py-1 shadow-lg">
               <div className="flex items-center gap-1 px-2 py-1">
                 <Input
                   value={newBranch}
@@ -440,6 +440,8 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
           </span>
           <button
             type="button"
+            aria-label={t.dockClose}
+            title={t.dockClose}
             className="shrink-0 rounded p-0.5 hover:bg-red-500/20"
             onClick={() => {
               review.clearMutationError()

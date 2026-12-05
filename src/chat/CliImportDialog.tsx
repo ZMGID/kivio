@@ -236,7 +236,7 @@ export function CliImportDialog({
           </Button>
         </div>
 
-        <div className="min-h-[160px] flex-1 overflow-y-auto px-4 py-3">
+        <div className="custom-scrollbar min-h-[160px] flex-1 overflow-y-auto px-4 py-3">
           {loading ? (
             <div className="flex items-center gap-2 py-8 text-[12px] text-neutral-500">
               <Loader2 strokeWidth={1.75} className="animate-spin" />

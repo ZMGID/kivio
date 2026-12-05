@@ -1,8 +1,8 @@
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use super::types::{
-    RunTrigger, ScheduleRule, ScheduledTask, ScheduledTaskInput, ScheduledTasksSnapshot, TaskRun,
-    TaskSource,
+    RunTrigger, ScheduleRule, ScheduledTask, ScheduledTaskInput, ScheduledTasksRunsDashboard,
+    ScheduledTasksSnapshot, TaskRun, TaskSource, WebhookStatusInfo,
 };
 use super::{emit_changed, now_secs, service, start_run};
 
@@ -70,4 +70,46 @@ pub fn scheduled_task_run_delete(
 #[tauri::command]
 pub fn scheduled_task_preview(schedule: ScheduleRule) -> Result<Vec<i64>, String> {
     super::preview(&schedule)
+}
+
+#[tauri::command]
+pub async fn scheduled_task_cancel_run(
+    app: AppHandle,
+    task_id: String,
+    run_id: String,
+) -> Result<Option<TaskRun>, String> {
+    super::cancel_run(&app, &task_id, &run_id).await
+}
+
+#[tauri::command]
+pub fn scheduled_tasks_runs_dashboard(
+    app: AppHandle,
+    limit: Option<usize>,
+) -> Result<ScheduledTasksRunsDashboard, String> {
+    service(&app).runs_dashboard(limit.unwrap_or(200), now_secs())
+}
+
+#[tauri::command]
+pub fn scheduled_task_webhook_status(
+    app: AppHandle,
+    id: String,
+) -> Result<WebhookStatusInfo, String> {
+    app.state::<crate::app_mcp::KivioServer>()
+        .schedule_webhook_status(&app, &id)
+}
+
+#[tauri::command]
+pub async fn scheduled_task_webhook_issue(
+    app: AppHandle,
+    id: String,
+) -> Result<WebhookStatusInfo, String> {
+    app.state::<crate::app_mcp::KivioServer>()
+        .schedule_webhook_issue(&app, &id)
+        .await
+}
+
+#[tauri::command]
+pub fn scheduled_task_webhook_revoke(app: AppHandle, id: String) -> Result<bool, String> {
+    app.state::<crate::app_mcp::KivioServer>()
+        .schedule_webhook_revoke(&app, &id)
 }

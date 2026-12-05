@@ -24,4 +24,6 @@ pub struct McpTool {
     pub output_schema: Option<serde_json::Value>,
     #[serde(default)]
     pub annotations: Option<serde_json::Value>,
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
 }

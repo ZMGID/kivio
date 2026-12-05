@@ -67,12 +67,17 @@ it('shows configured provider logos in the overview and provider breakdown', asy
 
 it('syncs native history, labels estimates and unpriced records, and switches metrics', async () => {
   vi.mocked(api.usageGetStats).mockResolvedValue(report)
-  vi.mocked(api.usageSyncCli).mockResolvedValue({ revision: 1, sources: [{ id: 'codex', label: 'Codex', files: 1, records: 2, skipped: 0, errors: [] }] })
+  vi.mocked(api.usageSyncCli).mockResolvedValue({ revision: 1, sources: [
+    { id: 'codex', label: 'Codex', files: 1, records: 2, skipped: 0, errors: [] },
+    { id: 'cursor', label: 'Grok Build (Cursor)', files: 0, records: 3, skipped: 0, errors: [] },
+  ] })
   render(<UsageStatsPanel lang="zh" view="app" providers={[]} />)
   await waitFor(() => expect(api.usageSyncCli).toHaveBeenCalledTimes(1))
   await waitFor(() => expect(screen.getByRole('button', { name: '刷新' })).not.toBeDisabled())
   expect(screen.getByText('不代表订阅账单或实际扣费。')).toBeTruthy()
   expect(screen.getByText('1 条记录未计价；Token 已计入，费用合计不包含这些记录。')).toBeTruthy()
+  expect(screen.getByText('Cursor 账户账单')).toBeTruthy()
+  expect(screen.getByText('1 个历史文件')).toBeTruthy()
   expect(screen.getByRole('img', { name: '费用趋势图（美元）' })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Tokens' }))
   expect(screen.getByRole('button', { name: 'Tokens' })).toHaveAttribute('aria-pressed', 'true')

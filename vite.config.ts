@@ -20,7 +20,7 @@ function chatProtocolValidators(): Plugin {
     load(id) {
       if (id !== resolvedId) return
       const ajv = new Ajv2020({
-        allErrors: true,
+        allErrors: false,
         strict: false,
         code: {
           source: true,
@@ -41,11 +41,27 @@ function chatProtocolValidators(): Plugin {
 
 /** Serve and bundle PDF.js resources locally; filenames must retain their CMap names. */
 function pdfResources(): Plugin {
-  const root = dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json'))
-  const assets = new Map<string, Buffer>()
-  for (const directory of ['cmaps', 'standard_fonts', 'wasm']) {
-    for (const name of readdirSync(join(root, directory))) {
-      assets.set(`${directory}/${name}`, readFileSync(join(root, directory, name)))
+  const dirs = new Set(['cmaps', 'standard_fonts', 'wasm'])
+  let rootDir: string | null = null
+  const getRoot = () => {
+    rootDir ??= dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json'))
+    return rootDir
+  }
+  const cache = new Map<string, Buffer | null>()
+  const readAsset = (key: string): Buffer | null => {
+    if (cache.has(key)) return cache.get(key) ?? null
+    const slash = key.indexOf('/')
+    if (slash <= 0 || key.includes('..') || key.includes('\\')) return null
+    const dir = key.slice(0, slash)
+    const file = key.slice(slash + 1)
+    if (!dirs.has(dir) || !file || file.includes('/')) return null
+    try {
+      const data = readFileSync(join(getRoot(), dir, file))
+      cache.set(key, data)
+      return data
+    } catch {
+      cache.set(key, null)
+      return null
     }
   }
   return {
@@ -53,15 +69,22 @@ function pdfResources(): Plugin {
     configureServer(server) {
       server.middlewares.use('/pdfjs', (request, response, next) => {
         const key = new URL(request.url ?? '/', 'http://localhost').pathname.slice(1)
-        const data = assets.get(key)
+        const data = readAsset(key)
         if (!data) { next(); return }
         response.setHeader('Content-Type', key.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream')
         response.end(data)
       })
     },
     generateBundle() {
-      for (const [name, source] of assets)
-        this.emitFile({ type: 'asset', fileName: `pdfjs/${name}`, source })
+      const root = getRoot()
+      for (const directory of dirs) {
+        for (const name of readdirSync(join(root, directory))) {
+          // 现代桌面 WebView（WKWebView / WebView2）完整支持 WASM，无需打包 441 KiB 的纯 JS 回退版。
+          if (directory === 'wasm' && name === 'openjpeg_nowasm_fallback.js') continue
+          const source = readFileSync(join(root, directory, name))
+          this.emitFile({ type: 'asset', fileName: `pdfjs/${directory}/${name}`, source })
+        }
+      }
     },
   }
 }

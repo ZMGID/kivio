@@ -144,7 +144,7 @@ export function ContextIndicator({
   const isExternalContext =
     usesExternalRuntime || contextSource === 'external_cli'
   const agentId = externalAgentId ?? contextState?.external_agent_id ?? contextState?.externalAgentId
-  const cliManagesContext = isExternalContext && agentId === 'antigravity'
+  const usesLastRequestUsage = isExternalContext && agentId === 'antigravity'
   const compressedMessageCount = valueFrom(
     contextState?.compressed_message_count,
     contextState?.compressedMessageCount,
@@ -169,10 +169,10 @@ export function ContextIndicator({
       + (usageRatio == null ? '' : ` (${percentFormat.format(usageRatio)})`)
   const sourceLabel = reportedTokens == null
     ? ''
-    : (cliManagesContext ? t.contextSourceCliLastRequest : isExternalContext ? t.contextSourceCliReported : t.contextUsageLastPrompt)
+    : (usesLastRequestUsage ? t.contextSourceCliLastRequest : isExternalContext ? t.contextSourceCliReported : t.contextUsageLastPrompt)
   const shortSourceLabel = reportedTokens == null
     ? ''
-    : (cliManagesContext ? t.contextSourceCliLastRequest : isExternalContext ? t.contextSourceCliReported : t.contextSourceProviderReported)
+    : (usesLastRequestUsage ? t.contextSourceCliLastRequest : isExternalContext ? t.contextSourceCliReported : t.contextSourceProviderReported)
   const ringRatio = usageRatio == null ? 0 : Math.max(0, Math.min(1, usageRatio))
   const segments = contextBreakdown(contextState?.segments, tone).map((segment) => ({
     ...segment, label: t[SEGMENT_LABELS[segment.id]],
@@ -203,7 +203,7 @@ export function ContextIndicator({
     ?? (contextState?.clear_boundaries ?? contextState?.clearBoundaries ?? []).at(-1)?.sourceUntilMessageId
     ?? null
   const liveContextEmpty = lastMessageId != null && lastMessageId === lastClearUntilId
-  const canCompress = !cliManagesContext && Boolean(onCompress) && !compressing && !loading && messageCount > 2 && !liveContextEmpty
+  const canCompress = Boolean(onCompress) && !compressing && !loading && messageCount > 2 && !liveContextEmpty
   const canClear = Boolean(onClear)
     && !compressing
     && !loading
@@ -211,7 +211,7 @@ export function ContextIndicator({
     && messageCount > 0
     && lastMessageId != null
     && !liveContextEmpty
-  const compressLabel = cliManagesContext && !compressing ? t.contextCliManaged : isExternalContext
+  const compressLabel = isExternalContext
     ? (compressing ? t.contextCliCompacting : t.contextCliCompact)
     : (compressing ? t.contextCompressing : t.contextCompress)
   // Automatic compaction runs inside a generation, and stopping it stops that generation.
@@ -457,30 +457,17 @@ export function ContextIndicator({
           </span>
         )}
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          {cliManagesContext && !compressing ? (
-            <button
-              type="button"
-              className="kv-context-managed-pill"
-              aria-label={compressLabel}
-              title={t.contextCliManagedHint}
-              disabled
-            >
-              <Archive size={12} strokeWidth={1.9} aria-hidden="true" />
-              <span>{compressLabel}</span>
-            </button>
-          ) : (
-            <Button
-              variant={compressing && onStopCompression ? 'danger' : 'ghost'}
-              size="sm"
-              aria-label={compressing && onStopCompression ? stopLabel : t.contextCompressAria}
-              title={autoHint ? `${compressLabel} · ${autoHint}` : compressLabel}
-              onClick={compressing && onStopCompression ? onStopCompression : onCompress}
-              disabled={compressing ? !onStopCompression : !canCompress}
-            >
-              {compressing ? <Square size={12} /> : <Archive size={12} strokeWidth={1.9} />}
-              <span>{compressing && onStopCompression ? stopLabel : compressLabel}</span>
-            </Button>
-          )}
+          <Button
+            variant={compressing && onStopCompression ? 'danger' : 'ghost'}
+            size="sm"
+            aria-label={compressing && onStopCompression ? stopLabel : t.contextCompressAria}
+            title={autoHint ? `${compressLabel} · ${autoHint}` : compressLabel}
+            onClick={compressing && onStopCompression ? onStopCompression : onCompress}
+            disabled={compressing ? !onStopCompression : !canCompress}
+          >
+            {compressing ? <Square size={12} /> : <Archive size={12} strokeWidth={1.9} />}
+            <span>{compressing && onStopCompression ? stopLabel : compressLabel}</span>
+          </Button>
           {onClear && (
             <Button
               variant="ghost"
@@ -523,7 +510,7 @@ export function ContextIndicator({
         {/* SVG 描边环，不用 conic-gradient + 白心盖中间：圆心天然透空，底色直接透上来。 */}
         <svg
           viewBox="0 0 20 20"
-          className={`size-[19px] -rotate-90 ${compressing ? 'animate-spin' : loading ? 'chat-motion-soft-pulse' : ''}`}
+          className={`size-[19px] -rotate-90 ${compressing ? 'animate-spin' : loading ? 'kv-ring-loading' : ''}`}
           aria-hidden="true"
         >
           <circle

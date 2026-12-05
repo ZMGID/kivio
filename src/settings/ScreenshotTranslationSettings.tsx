@@ -1,7 +1,6 @@
 import { Download, Pencil, RefreshCw, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { listen } from '@tauri-apps/api/event'
 import { type DefaultPromptTemplates, type OfflineModelProgress, type RapidOcrStatus, type RapidOcrTier, type ReplaceTranslationPackStatus, type Settings } from '../api/tauri'
 import { Button, IconButton } from '../components/Button'
 import { formatBytes } from '../utils/formatBytes'
@@ -63,18 +62,10 @@ export function ScreenshotTranslationSettings({
   const ocrMode = screenshot.ocrMode ?? 'cloud_vision'
   const cardWidth = screenshot.cardWidth ?? 480
   const [widthDraft, setWidthDraft] = useState(String(cardWidth))
-  // 外部改宽（翻译卡右下角拖拽缩放写回设置）时同步草稿，保持设置页与卡片联动。
+  // 外部改宽（翻译卡右下角拖拽缩放写回设置）经由 settingsCache + SettingsEditorController 三路合并同步到 cardWidth。
   useEffect(() => {
     setWidthDraft(String(cardWidth))
   }, [cardWidth])
-  // Lens 拖拽缩放会经 set_translate_card_size 落盘并广播；设置页在开着时同步草稿里的宽度，
-  // 否则随后一次全量 save_settings 会用陈旧草稿把这次拖拽覆盖掉。
-  useEffect(() => {
-    const un = listen<number>('translate-card-width', (e) => {
-      if (typeof e.payload === 'number' && e.payload !== cardWidth) onUpdate({ cardWidth: e.payload })
-    })
-    return () => { void un.then((f) => f()) }
-  }, [cardWidth, onUpdate])
   // 边打字不 clamp（避免输 "5" 立刻跳 360）；失焦/回车时 clamp 到 360–720 再提交。
   const commitCardWidth = () => {
     const n = parseInt(widthDraft, 10)

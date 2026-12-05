@@ -10,6 +10,7 @@ import {
   isUserFollowUpToolCall,
   isUserSteerToolCall,
   positionSubagentTimeline,
+  resolveToolBrand,
   segmentToolCallId,
   summarizeToolGroup,
   userFollowUpId,
@@ -513,6 +514,31 @@ describe('summarizeToolGroup', () => {
     expect(summary.icon).toBe('notion')
   })
 
+  it('summarizes single-server and mixed-server MCP clusters cleanly and resolves wrapped brands', () => {
+    const gh1 = tool({ id: 'g1', name: 'mcp__codex_apps__github.search_branches', source: 'external_cli' })
+    const gh2 = tool({ id: 'g2', name: 'mcp__codex_apps__github.get_file_contents', source: 'external_cli' })
+    const ctx = tool({ id: 'c1', name: 'mcp__context7__query-docs', source: 'external_cli' })
+
+    expect(resolveToolBrand(gh1)).toBe('github')
+    expect(resolveToolBrand(ctx)).toBeNull()
+
+    expect(summarizeToolGroup(
+      [toolSegment('t1', 1, 'g1'), toolSegment('t2', 2, 'g2')],
+      [gh1, gh2],
+    )).toMatchObject({
+      text: '使用 GitHub 集成',
+      icon: 'mcp',
+    })
+
+    expect(summarizeToolGroup(
+      [toolSegment('t1', 1, 'g1'), toolSegment('t2', 2, 'c1')],
+      [gh1, ctx],
+    )).toMatchObject({
+      text: '调用 MCP 工具',
+      icon: 'mcp',
+    })
+  })
+
   it('categorizes Kivio native goal, automation, advisor, and config tools cleanly', () => {
     expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'report_goal_progress', source: 'native' })]).icon).toBe('todo')
     expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'automation', source: 'native' })])).toMatchObject({
@@ -526,6 +552,20 @@ describe('summarizeToolGroup', () => {
     expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'kivio_inspect', source: 'native' })])).toMatchObject({
       text: '配置 Kivio',
       icon: 'config',
+    })
+    expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'orchestrator_capabilities', source: 'native' })])).toMatchObject({
+      text: '调度 Subagent',
+      icon: 'subAgent',
+    })
+    expect(summarizeToolGroup(
+      [toolSegment('t1', 1, 'c1'), toolSegment('t2', 2, 'c2')],
+      [
+        tool({ id: 'c1', name: 'read', source: 'native', arguments: { path: 'tool://' } }),
+        tool({ id: 'c2', name: 'read', source: 'native', arguments: { path: 'src/App.tsx' } }),
+      ],
+    )).toMatchObject({
+      text: '读取 1 个文件和其他 1 项操作',
+      icon: 'read',
     })
   })
 

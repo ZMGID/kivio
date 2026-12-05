@@ -647,7 +647,7 @@ export const chatProtocolTesting = {
     applySnapshot(snapshot)
   },
   validate(payload: unknown) {
-    return validateEvent(payload)
+    return import.meta.env.DEV ? validateEvent(payload) : true
   },
   validateSync(payload: unknown) {
     return validateSync(payload)

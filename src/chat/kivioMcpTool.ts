@@ -4,6 +4,28 @@ import type { ToolCallRecord } from './types'
 const prefix = /^(?:Run |Running |Calling )?(?:(?:mcp__|mcp_)?kivio[-_]server(?:__|[./_])|(?:mcp__|mcp_)?kivio(?:__|[./]))([a-z0-9_]+)(?: \(MCP\))?$/i
 const isKivioServer = (value: unknown) => typeof value === 'string' && /^(kivio[-_]server|kivio)$/i.test(value)
 const geminiDispatcherId = /^mcp_Kivio-server_tool_call__mcp_Kivio-server_tool_call_\d+_\d+$/
+const nativeOrchestrationTools = new Set([
+  'orchestrator_capabilities',
+  'delegate_task',
+  'create_threads',
+  'task_status',
+  'task_cancel',
+  'kivio_thread_list',
+  'kivio_thread_read',
+  'kivio_thread_search',
+  'kivio_thread_update',
+  'kivio_thread_organize',
+  'kivio_thread_configure',
+  'kivio_thread_transfer',
+  'kivio_thread_wait',
+  'kivio_thread_launch',
+  'kivio_thread_send',
+  'kivio_thread_interrupt',
+  'kivio_thread_queue',
+  'kivio_submit_output',
+  'tool_search',
+  'tool_call',
+])
 
 type Invocation = { name: string; args: Record<string, unknown>; nestedStatus?: 'running' | 'completed' | 'error' }
 
@@ -33,12 +55,22 @@ function codeModeSchedule(structured: Record<string, unknown>): Invocation | nul
 export function kivioMcpInvocation(tool: ToolCallRecord): Invocation | null {
   const rawName = tool.tool_name || tool.toolName || tool.name || ''
   const structured = record(tool.structured_content ?? tool.structuredContent)
+  const bareNative = tool.source === 'native' ? rawName.replace(/^native__/, '').toLowerCase() : ''
   const hasKivioServer = tool.source !== 'native'
     && (isKivioServer(tool.server_id ?? tool.serverId)
       || isKivioServer(tool.server_name ?? tool.serverName))
   const acp = structured.sessionUpdate === 'tool_call' || structured.sessionUpdate === 'tool_call_update'
   const input = parsedRecord(tool.arguments ?? tool.args ?? tool.input)
-  const args = record(structured.rawInput ?? input.rawInput ?? (Object.keys(input).length ? input : structured))
+  const args = record(structured.rawInput ?? input.rawInput ?? (Object.keys(input).length || 'kivioMcpResult' in structured ? input : structured))
+  if (bareNative && nativeOrchestrationTools.has(bareNative)) {
+    return invocation(bareNative, args)
+  }
+  if (bareNative === 'write' && typeof input.path === 'string' && input.path.trim().startsWith('tool://')) {
+    const onDemandName = input.path.trim().slice('tool://'.length).trim().toLowerCase()
+    if (nativeOrchestrationTools.has(onDemandName)) {
+      return invocation(onDemandName, parsedRecord(input.content))
+    }
+  }
   if (acp && tool.source === 'external_cli') {
     const metadata = record(record(structured._meta)['x.ai/tool'])
     if (metadata.name === 'use_tool' && metadata.namespace === 'grok_build') {
@@ -161,6 +193,41 @@ export function kivioMcpWorkLabel(name: string, args: Record<string, unknown>): 
 export function kivioMcpWorkTarget(name: string, args: Record<string, unknown>): string {
   const number = pullRequestNumber(name, args)
   if (number) return `#${number}`
-  return [args.title, args.name, args.query, args.url, args.workflow, args.key]
+  if (name === 'delegate_task') {
+    const target = record(args.target)
+    const agent = text(target.agent) || text(args.agent)
+    const subject = text(args.title) || text(args.task)
+    return [agent, subject].filter(Boolean).join(' · ')
+  }
+  if (name === 'create_threads') {
+    const entries = Array.isArray(args.threads) ? args.threads : Array.isArray(args.tasks) ? args.tasks : null
+    if (entries && entries.length > 0) {
+      if (entries.length === 1) {
+        const single = record(entries[0])
+        return [text(single.agent), text(single.title) || text(single.prompt) || text(single.task)].filter(Boolean).join(' · ') || '1 thread'
+      }
+      return `${entries.length} threads`
+    }
+  }
+  if (name === 'kivio_thread_wait' && Array.isArray(args.thread_ids) && args.thread_ids.length > 1) {
+    return `${args.thread_ids.length} threads`
+  }
+  const singleThreadId = Array.isArray(args.thread_ids) && args.thread_ids.length === 1
+    ? args.thread_ids[0]
+    : undefined
+  return [
+    args.title,
+    args.name,
+    args.query,
+    args.search,
+    args.url,
+    args.workflow,
+    args.key,
+    args.view,
+    args.text,
+    args.task_id,
+    args.thread_id,
+    singleThreadId,
+  ]
     .map(text).find(value => value.trim()) ?? ''
 }

@@ -1,7 +1,8 @@
-import { ArrowUpRight, Clock, Keyboard, MessageSquarePlus, Plus, Terminal, Trash2, Workflow } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { ArrowUpRight, Clock, Keyboard, MessageSquarePlus, Play, Plus, Terminal, Trash2, Workflow } from 'lucide-react'
 import { ErrorNotice } from '../../components/AppNotice'
 import { Button, IconButton } from '../../components/Button'
-import { Toggle } from '../../settings/public/controls'
+import { SearchInput, Toggle } from '../../settings/public/controls'
 import { useLang, useT } from '../../components/i18n'
 import { catalogEntry } from './nodeCatalog'
 import { FLOW_NODE_GAP_X, FLOW_NODE_WIDTH, FLOW_ORIGIN, connectNodes, createBlankAutomation, createFlowNode } from './graph'
@@ -23,6 +24,19 @@ function formatUpdatedAt(iso: string, english: boolean): string {
   const diffHour = Math.floor(diffMin / 60)
   if (diffHour < 24) return english ? `${diffHour}h ago` : `${diffHour} 小时前`
   return date.toLocaleDateString(undefined, { month: '2-digit', day: '2-digit' })
+}
+
+function lastRunBadge(
+  status: AutomationMeta['lastRunStatus'],
+  t: ReturnType<typeof useT>,
+): { label: string; tone: string } | null {
+  switch (status) {
+    case 'succeeded': return { label: t.chatAutomationLastRunOk, tone: 'is-succeeded' }
+    case 'failed': return { label: t.chatAutomationLastRunErr, tone: 'is-failed' }
+    case 'running': return { label: t.chatAutomationLastRunRunning, tone: 'is-running' }
+    case 'cancelled': return { label: t.chatSchedulesCancelledSkipped, tone: 'is-muted' }
+    default: return null
+  }
 }
 
 function buildStarterTemplates(t: ReturnType<typeof useT>, english: boolean) {
@@ -139,26 +153,44 @@ export function AutomationList({
   items,
   loading,
   error,
+  runningId = null,
   onCreate,
   onCreateTemplate,
   onCreateByChat,
   onOpen,
+  onRunNow,
   onToggle,
   onDelete,
 }: {
   items: AutomationMeta[]
   loading: boolean
   error: string
+  runningId?: string | null
   onCreate: () => void
   onCreateTemplate?: (draft: Automation) => void
   onCreateByChat: () => void
   onOpen: (id: string) => void
+  onRunNow?: (id: string) => void
   onToggle: (id: string, enabled: boolean) => void
   onDelete: (id: string) => void
 }) {
   const t = useT()
   const english = useLang() === 'en'
   const templates = buildStarterTemplates(t, english)
+  const [search, setSearch] = useState('')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'paused'>('all')
+
+  const visibleItems = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return items.filter((item) => {
+      if (statusFilter === 'enabled' && !item.enabled) return false
+      if (statusFilter === 'paused' && item.enabled) return false
+      if (!q) return true
+      const name = (item.name.trim() || t.chatAutomationUntitled).toLowerCase()
+      const trigger = triggerLabel(item, t).toLowerCase()
+      return name.includes(q) || trigger.includes(q)
+    })
+  }, [items, search, statusFilter, t])
 
   return (
     <div className="kv-tasks-scroll custom-scrollbar">
@@ -217,61 +249,136 @@ export function AutomationList({
             ) : null}
           </div>
         ) : (
-          <ul className="kv-task-list">
-            {items.map((item) => {
-              const Icon = catalogEntry(item.triggerType ?? '')?.icon ?? Workflow
-              const updated = formatUpdatedAt(item.updatedAt, english)
-              return (
-                <li key={item.id} className={`kv-task-card${!item.enabled ? ' is-paused' : ''}`}>
-                  <button
-                    type="button"
-                    className="kv-task-card-main"
-                    onClick={() => onOpen(item.id)}
-                  >
-                    <span className={`kv-task-card-icon${item.enabled ? ' is-active' : ''}`}>
-                      <Icon size={17} strokeWidth={1.75} />
-                    </span>
-                    <span className="kv-task-card-copy">
-                      <span className="kv-task-card-title-row">
-                        <span className="kv-task-card-title">
-                          {item.name.trim() || t.chatAutomationUntitled}
-                        </span>
-                        <span className={`kv-task-pill ${item.enabled ? 'is-succeeded' : 'is-muted'}`}>
-                          <span className="kv-task-pill-dot" aria-hidden="true" />
-                          {item.enabled ? t.chatAutomationEnabled : t.chatAutomationDisabled}
-                        </span>
-                      </span>
-                      <span className="kv-task-card-meta">
-                        <span>{triggerLabel(item, t)}</span>
-                        {updated ? (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>{updated}</span>
-                          </>
-                        ) : null}
-                      </span>
-                    </span>
-                  </button>
-                  <div className="kv-task-card-side">
-                    <Toggle
-                      checked={item.enabled}
-                      onChange={(enabled) => onToggle(item.id, enabled)}
-                      ariaLabel={t.chatAutomationEnabled}
-                    />
-                    <IconButton
-                      size="sm"
-                      variant="ghost"
-                      className="kv-task-card-reveal"
-                      label={t.chatAutomationDelete}
-                      onClick={() => onDelete(item.id)}
+          <>
+            <div className="kv-tasks-toolbar">
+              <div className="kv-tasks-toolbar-left">
+                <div className="kv-tasks-filter-chips" role="group" aria-label={t.chatSchedulesFilterStatus}>
+                  {([
+                    ['all', t.chatSchedulesFilterAll],
+                    ['enabled', t.chatSchedulesFilterEnabled],
+                    ['paused', t.chatSchedulesFilterPaused],
+                  ] as const).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      className="kv-tasks-chip"
+                      aria-pressed={statusFilter === value}
+                      onClick={() => setStatusFilter(value)}
                     >
-                      <Trash2 size={14} strokeWidth={1.75} />
-                    </IconButton>
-                  </div>
-                </li>
-              )
-            })}
-          </ul>
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="kv-tasks-toolbar-right">
+                <div className="kv-tasks-search-wrap">
+                  <SearchInput
+                    value={search}
+                    onChange={setSearch}
+                    clearLabel={t.chatSchedulesClearSearch}
+                    placeholder={t.chatAutomationSearchPlaceholder}
+                    aria-label={t.chatAutomationSearchPlaceholder}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {visibleItems.length === 0 ? (
+              <div className="kv-tasks-empty">
+                <span className="kv-tasks-empty-icon" aria-hidden="true">
+                  <Workflow size={20} strokeWidth={1.6} />
+                </span>
+                <h2>{t.chatAutomationNoMatches}</h2>
+                <Button size="sm" onClick={() => { setSearch(''); setStatusFilter('all') }}>
+                  {t.chatSchedulesFilterClear}
+                </Button>
+              </div>
+            ) : (
+              <ul className="kv-task-list">
+                {visibleItems.map((item) => {
+                  const Icon = catalogEntry(item.triggerType ?? '')?.icon ?? Workflow
+                  const updated = formatUpdatedAt(item.updatedAt, english)
+                  const lastRun = lastRunBadge(item.lastRunStatus, t)
+                  const lastRunTime = item.lastRunAt ? formatUpdatedAt(item.lastRunAt, english) : ''
+                  const isRunning = runningId === item.id || item.lastRunStatus === 'running'
+                  return (
+                    <li key={item.id} className={`kv-task-card${!item.enabled ? ' is-paused' : ''}`}>
+                      <button
+                        type="button"
+                        className="kv-task-card-main"
+                        onClick={() => onOpen(item.id)}
+                      >
+                        <span className={`kv-task-card-icon${item.enabled ? ' is-active' : ''}`}>
+                          <Icon size={17} strokeWidth={1.75} />
+                        </span>
+                        <span className="kv-task-card-copy">
+                          <span className="kv-task-card-title-row">
+                            <span className="kv-task-card-title">
+                              {item.name.trim() || t.chatAutomationUntitled}
+                            </span>
+                            <span className={`kv-task-pill ${item.enabled ? 'is-succeeded' : 'is-muted'}`}>
+                              <span className="kv-task-pill-dot" aria-hidden="true" />
+                              {item.enabled ? t.chatAutomationEnabled : t.chatAutomationDisabled}
+                            </span>
+                            {lastRun && (
+                              <span
+                                className={`kv-task-pill ${lastRun.tone}`}
+                                title={lastRunTime ? `${lastRun.label} · ${lastRunTime}` : lastRun.label}
+                              >
+                                <span className="kv-task-pill-dot" aria-hidden="true" />
+                                {lastRun.label}
+                              </span>
+                            )}
+                          </span>
+                          <span className="kv-task-card-meta">
+                            <span>{triggerLabel(item, t)}</span>
+                            {lastRunTime ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>{t.chatSchedulesLastRun} {lastRunTime}</span>
+                              </>
+                            ) : updated ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>{updated}</span>
+                              </>
+                            ) : null}
+                          </span>
+                        </span>
+                      </button>
+                      <div className="kv-task-card-side">
+                        {onRunNow && (
+                          <IconButton
+                            size="sm"
+                            variant="ghost"
+                            disabled={isRunning}
+                            label={t.chatAutomationRunNow}
+                            onClick={() => onRunNow(item.id)}
+                          >
+                            <Play size={14} strokeWidth={1.75} />
+                          </IconButton>
+                        )}
+                        <Toggle
+                          checked={item.enabled}
+                          onChange={(enabled) => onToggle(item.id, enabled)}
+                          ariaLabel={t.chatAutomationEnabled}
+                        />
+                        <IconButton
+                          size="sm"
+                          variant="ghost"
+                          className="kv-task-card-reveal"
+                          label={t.chatAutomationDelete}
+                          onClick={() => onDelete(item.id)}
+                        >
+                          <Trash2 size={14} strokeWidth={1.75} />
+                        </IconButton>
+                      </div>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </>
         )}
       </div>
     </div>

@@ -111,6 +111,7 @@ pub(crate) async fn chat_send_message(
         active_skill_id,
         plan_message_id,
         user_message_id,
+        None,
         send_reservation.interruption_epoch(),
         None,
         None,
@@ -119,7 +120,12 @@ pub(crate) async fn chat_send_message(
 }
 
 pub(crate) enum QueuedSendOutcome {
-    Sent { user_message_id: String },
+    Sent {
+        user_message_id: String,
+        assistant_message_id: Option<String>,
+        reply_text: String,
+        usage: Option<crate::chat::model::ModelUsage>,
+    },
     Cancelled,
     Interrupted,
 }
@@ -193,6 +199,7 @@ pub(crate) async fn send_user_message_when_idle(
         conversation_id,
         content,
         &user_message_id,
+        None,
         Vec::new(),
         &send_reservation,
         on_user_message_saved,
@@ -200,11 +207,17 @@ pub(crate) async fn send_user_message_when_idle(
     )
     .await?;
     match queued_turn_reply(&reply, &user_message_id)? {
-        QueuedReply::Completed(_) => Ok(QueuedSendOutcome::Sent { user_message_id }),
+        QueuedReply::Completed(completed) => Ok(QueuedSendOutcome::Sent {
+            user_message_id,
+            assistant_message_id: completed.message_id.map(str::to_owned),
+            reply_text: completed.text.to_owned(),
+            usage: completed.usage,
+        }),
         QueuedReply::Interrupted => Ok(QueuedSendOutcome::Interrupted),
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn send_automation_message_when_idle(
     app: &AppHandle,
     conversation_id: &str,
@@ -224,7 +237,13 @@ pub(crate) async fn send_automation_with_inputs(
     check_target: &(dyn Fn(&str, &Conversation) -> Result<(), String> + Send + Sync),
     load_inputs: impl FnOnce(
         &str,
-    ) -> Result<super::super::orchestration::inputs::DeliveryInputs, String>,
+    ) -> Result<
+        (
+            super::super::orchestration::inputs::DeliveryInputs,
+            Option<String>,
+        ),
+        String,
+    >,
 ) -> Result<Option<(String, AutomationTurnOutcome)>, String> {
     let state = app.state::<AppState>();
     let Some((reservation, id, content)) =
@@ -234,7 +253,7 @@ pub(crate) async fn send_automation_with_inputs(
     };
     let outcome = async {
         validate_automation_prompt(&content)?;
-        let inputs = load_inputs(&id)?;
+        let (inputs, delegation_task_id) = load_inputs(&id)?;
         let directory = if inputs.attachments.is_empty() {
             None
         } else {
@@ -251,6 +270,7 @@ pub(crate) async fn send_automation_with_inputs(
             conversation_id,
             content,
             &id,
+            delegation_task_id,
             paths,
             &reservation,
             &|| {},
@@ -281,6 +301,7 @@ async fn send_backend_user_message(
     conversation_id: &str,
     content: String,
     user_message_id: &str,
+    delegation_task_id: Option<String>,
     attachments: Vec<String>,
     reservation: &ChatSendReservation<'_>,
     on_user_message_saved: &(dyn Fn() + Send + Sync),
@@ -296,6 +317,7 @@ async fn send_backend_user_message(
         None,
         None,
         Some(user_message_id.to_string()),
+        delegation_task_id,
         reservation.interruption_epoch(),
         Some(on_user_message_saved),
         check_target,
@@ -320,15 +342,36 @@ pub(crate) fn automation_turn_outcome(
     user_id: &str,
 ) -> Result<AutomationTurnOutcome, String> {
     match queued_turn_reply(outcome, user_id)? {
-        QueuedReply::Completed("") => Err("The queued turn has no completed text reply".into()),
-        QueuedReply::Completed(text) => Ok(AutomationTurnOutcome::Completed(text.to_owned())),
+        QueuedReply::Completed(completed) if completed.text.is_empty() => {
+            Err("The queued turn has no completed text reply".into())
+        }
+        QueuedReply::Completed(completed) => {
+            Ok(AutomationTurnOutcome::Completed(completed.text.to_owned()))
+        }
         QueuedReply::Interrupted => Ok(AutomationTurnOutcome::Interrupted),
     }
 }
 
+struct QueuedCompletedMessage<'a> {
+    message_id: Option<&'a str>,
+    text: &'a str,
+    usage: Option<crate::chat::model::ModelUsage>,
+}
+
 enum QueuedReply<'a> {
-    Completed(&'a str),
+    Completed(QueuedCompletedMessage<'a>),
     Interrupted,
+}
+
+fn completed_message<'a>(
+    message: &'a serde_json::Value,
+    text: &'a str,
+) -> QueuedCompletedMessage<'a> {
+    QueuedCompletedMessage {
+        message_id: message["id"].as_str(),
+        text,
+        usage: serde_json::from_value(message["usage"].clone()).ok(),
+    }
 }
 
 fn queued_turn_reply<'a>(
@@ -353,9 +396,9 @@ fn queued_turn_reply<'a>(
     if interrupted(user) {
         return Ok(QueuedReply::Interrupted);
     }
-    let mut first = None;
+    let mut first: Option<QueuedCompletedMessage<'a>> = None;
     let mut was_interrupted = false;
-    let mut completed_without_text = false;
+    let mut completed_without_text: Option<&'a serde_json::Value> = None;
     for message in messages[user_index + 1..]
         .iter()
         .take_while(|message| message["role"] != "user")
@@ -380,21 +423,23 @@ fn queued_turn_reply<'a>(
             .as_str()
             .filter(|text| !text.trim().is_empty())
         else {
-            completed_without_text = true;
+            completed_without_text.get_or_insert(message);
             continue;
         };
         if message["group_id"]
             .as_str()
             .is_some_and(|group| conversation["group_selections"][group] == message["id"])
         {
-            return Ok(QueuedReply::Completed(text));
+            return Ok(QueuedReply::Completed(completed_message(message, text)));
         }
-        first.get_or_insert(text);
+        if first.is_none() {
+            first = Some(completed_message(message, text));
+        }
     }
-    if let Some(text) = first {
-        Ok(QueuedReply::Completed(text))
-    } else if completed_without_text {
-        Ok(QueuedReply::Completed(""))
+    if let Some(completed) = first {
+        Ok(QueuedReply::Completed(completed))
+    } else if let Some(message) = completed_without_text {
+        Ok(QueuedReply::Completed(completed_message(message, "")))
     } else if was_interrupted {
         Ok(QueuedReply::Interrupted)
     } else {
@@ -887,6 +932,7 @@ async fn send_reserved(
     active_skill_id: Option<String>,
     plan_message_id: Option<String>,
     user_message_id: Option<String>,
+    delegation_task_id: Option<String>,
     interruption_epoch: u64,
     on_user_message_saved: Option<&(dyn Fn() + Send + Sync)>,
     check_target: Option<SendTargetCheck<'_>>,
@@ -1129,6 +1175,7 @@ async fn send_reserved(
     let user_message = ChatMessage {
         turn_model: None,
         turn_diff: None,
+        delegation_task_id,
         irc_message: None,
         id: user_message_id,
         role: "user".to_string(),
@@ -1288,6 +1335,13 @@ async fn send_reserved(
             serde_json::json!({ "success": true, "conversation": conversation, "warning": warning }),
         );
     }
+    // 首条用户消息落盘后立即并行生成标题（内置运行时与外部 CLI 共用），不等待首轮回复结束。
+    super::title::maybe_schedule_initial_auto_title(
+        app.clone(),
+        state.settings_read().clone(),
+        conversation.clone(),
+        title_source.clone(),
+    );
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("message saved; computing context");
     // Usage is a cache. A concurrent refresh/rename must not abort an

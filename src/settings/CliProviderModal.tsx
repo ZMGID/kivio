@@ -23,6 +23,7 @@ import XiaomiMiMo from '@lobehub/icons/es/XiaomiMiMo/components/Mono'
 import OpenAI from '@lobehub/icons/es/OpenAI/components/Mono'
 import { AgentIcon } from '../components/AgentIcon'
 import { Input, Label, Select, SuggestInput, TextArea, Toggle } from './components'
+import { useModalEscape } from './useModalEscape'
 import { Button, IconButton } from '../components/Button'
 import type { SelectOption } from './utils'
 import { externalCliSettingsApi } from '../api/externalCliSettings'
@@ -309,6 +310,8 @@ export function CliProviderModal({
   const [showCodexAdvanced, setShowCodexAdvanced] = useState(false)
   const [showOpenCodeAdvanced, setShowOpenCodeAdvanced] = useState(false)
 
+  useModalEscape(onClose)
+
   const patchEnv = (key: string, value: string) => {
     setEnv((prev) => writeEnv(prev, key, value))
     setJsonDraft(null)
@@ -575,6 +578,10 @@ export function CliProviderModal({
       return
     }
     if (isClaude) {
+      if (jsonError) {
+        setError(jsonError)
+        return
+      }
       if (!baseUrl.trim()) {
         setError(t.externalAgentsProviderUrlRequired)
         return
@@ -2139,6 +2146,7 @@ export function CliProviderModal({
   return createPortal(
     <div
       className="kv-modal-backdrop kv-modal-backdrop--portal"
+      data-own-escape
       data-tauri-drag-region="false"
     >
       <div

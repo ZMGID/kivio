@@ -92,7 +92,7 @@ const TOOLTIP_WIDTH = 204
 function sourceLabel(source: string, lang: string) {
   const zh: Record<string, string> = {
     all: '全部来源',
-    cli: '本地 CLI',
+    cli: 'CLI',
     chat: 'Chat',
     translator: '输入翻译',
     screenshot_translation: '快速翻译',
@@ -106,7 +106,7 @@ function sourceLabel(source: string, lang: string) {
   }
   const en: Record<string, string> = {
     all: 'All sources',
-    cli: 'Local CLI',
+    cli: 'CLI',
     chat: 'Chat',
     translator: 'Input translation',
     screenshot_translation: 'Quick translation',
@@ -777,7 +777,7 @@ function TrendChart({
                           d={barSegmentPath(bx, drawTop, colWidth, drawH, topR, 0)}
                           fill={seg.layer.color}
                           fillOpacity={layerDim ? 0.16 : 0.92}
-                          className="transition-[fill-opacity] duration-150"
+                          className="transition-[fill-opacity]"
                         />
                       )
                     })}
@@ -792,7 +792,7 @@ function TrendChart({
                   d={layer.area}
                   fill={`url(#${gradientPrefix}-grad-${index})`}
                   fillOpacity={stacked ? (dimmedLayer(layer.key) ? 0.12 : highlightId === layer.key ? 1 : 0.9) : 1}
-                  className="transition-[fill-opacity] duration-150"
+                  className="transition-[fill-opacity]"
                 />
               ))}
 
@@ -808,7 +808,7 @@ function TrendChart({
                       strokeOpacity={dimmedLayer(layer.key) ? 0.2 : 0.95}
                       strokeLinecap="round"
                       strokeLinejoin="round"
-                      className="transition-[stroke-opacity] duration-150"
+                      className="transition-[stroke-opacity]"
                     />
                   ))}
                 </g>
@@ -825,7 +825,7 @@ function TrendChart({
 
               {/* 均值参考线与反色峰值胶囊 */}
               {showMarks && (
-                <g className={hoverPoint ? 'opacity-20 transition-opacity duration-150' : 'transition-opacity duration-150'}>
+                <g className={hoverPoint ? 'opacity-20 transition-opacity' : 'transition-opacity'}>
                   <line
                     x1={padLeft}
                     x2={padLeft + plotWidth}
@@ -1512,7 +1512,7 @@ function GroupTable({
   if (rows.length === 0) {
     return (
       <EmptyRows action={emptyAction}>
-        {zh ? '这个范围内暂无用量，试试更长的时间范围或刷新本地 CLI。' : 'No usage in this range. Try a longer range or refresh local CLI history.'}
+        {zh ? '这个范围内暂无用量，试试更长的时间范围或刷新 CLI 用量。' : 'No usage in this range. Try a longer range or refresh CLI usage.'}
       </EmptyRows>
     )
   }
@@ -2291,7 +2291,7 @@ export function UsageStatsPanel({ lang, view, providers, providerIcons }: UsageS
         )}
         <details>
           <summary className="w-fit cursor-pointer select-none font-medium text-[var(--text-muted)] hover:text-[var(--text)]">
-            {syncing ? (zh ? '正在同步本地 CLI…' : 'Syncing local CLI…') : (zh ? '本地 CLI 数据来源' : 'Local CLI data sources')}
+            {syncing ? (zh ? '正在同步 CLI 用量…' : 'Syncing CLI usage…') : (zh ? 'CLI 用量来源' : 'CLI usage sources')}
           </summary>
           {scan?.sources && scan.sources.length > 0 && (
             <div className="usage-notes-sources" role="status">
@@ -2299,7 +2299,9 @@ export function UsageStatsPanel({ lang, view, providers, providerIcons }: UsageS
                 <div key={item.id} className="usage-source-chip">
                   <span className="font-medium text-[var(--text)]">{item.label}</span>
                   <span>
-                    {item.files} {zh ? '个历史文件' : 'history files'}
+                    {item.id === 'cursor'
+                      ? (zh ? 'Cursor 账户账单' : 'Cursor account billing history')
+                      : `${item.files} ${zh ? '个历史文件' : 'history files'}`}
                     {item.skipped > 0 ? ` · ${item.skipped} ${zh ? '行无法读取' : 'unreadable lines'}` : ''}
                   </span>
                   {item.errors.map(message => <span key={message} className="break-all text-[var(--danger)]">{message}</span>)}
@@ -2309,8 +2311,8 @@ export function UsageStatsPanel({ lang, view, providers, providerIcons }: UsageS
           )}
           <p className="mb-0 mt-1.5">
             {zh
-              ? '读取本机原生历史，刷新时同步。未找到记录不表示零用量。Cursor、Antigravity 等尚未接入此历史扫描。'
-              : 'Reads local native history on refresh. Missing history does not mean zero usage. Cursor, Antigravity and other sources are not scanned yet.'}
+              ? '刷新会同步本机历史，包括 Antigravity CLI、桌面端和 T3 托管会话。配置 CURSOR_API_KEY 后也会同步该账户的用量。'
+              : 'Refresh syncs local history, including Antigravity CLI, desktop, and T3-managed sessions. Set CURSOR_API_KEY to include usage from that account.'}
           </p>
         </details>
       </div>

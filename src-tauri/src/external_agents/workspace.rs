@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::chat::storage::{
     conversations_dir, find_project_by_id, load_conversation, resolve_conversation_project,
@@ -57,12 +57,24 @@ fn resolve_cwd(
     if legacy.exists() {
         return Ok(legacy);
     }
-    let settings = crate::settings::load_settings(app);
-    crate::native_tools::ordinary_workspace_directory(
-        &settings.chat_tools.native_tools.working_directory,
-        conversation_id,
-    )
-    .map(strip_windows_verbatim_prefix)
+    let working_directory = configured_working_directory(app);
+    crate::native_tools::ordinary_workspace_directory(&working_directory, conversation_id)
+        .map(strip_windows_verbatim_prefix)
+}
+
+fn configured_working_directory(app: &AppHandle) -> String {
+    if let Some(state) = app.try_state::<crate::state::AppState>() {
+        return state
+            .settings_read()
+            .chat_tools
+            .native_tools
+            .working_directory
+            .clone();
+    }
+    crate::settings::load_settings(app)
+        .chat_tools
+        .native_tools
+        .working_directory
 }
 
 pub(crate) fn bound_original_cwd(app: &AppHandle, id: &str) -> Result<Option<String>, String> {
@@ -147,6 +159,18 @@ fn project_cli_root_for_conversation(
                 .map(Some)
                 .ok_or_else(|| format!("worktree 目录不存在：{}", worktree.path));
         }
+        if let Some(bot_id) = conversation
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if let Ok(home) = crate::bots::resolve_bot_home(app, bot_id) {
+                if let Some(dir) = cli_dir_if_exists(home) {
+                    return Ok(Some(dir));
+                }
+            }
+        }
         if let Some(project) = resolve_conversation_project(app, conversation)? {
             return project_cli_root(project).map(Some);
         }
@@ -230,10 +254,8 @@ pub fn resolve_detection_cwd(
             return Ok(path);
         }
     }
-    let settings = crate::settings::load_settings(app);
-    let base = crate::native_tools::default_working_directory(
-        &settings.chat_tools.native_tools.working_directory,
-    )?;
+    let working_directory = configured_working_directory(app);
+    let base = crate::native_tools::default_working_directory(&working_directory)?;
     let base = strip_windows_verbatim_prefix(base);
     std::fs::create_dir_all(&base).map_err(|e| format!("create detection workspace: {e}"))?;
     Ok(base)

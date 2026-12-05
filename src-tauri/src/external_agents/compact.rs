@@ -23,9 +23,6 @@ pub async fn request_external_compaction(
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| "未选择外部 Agent".to_string())?;
     let compact_prompt = compact_prompt_for_agent(&agent_id).ok_or_else(|| {
-        if agent_id == "antigravity" {
-            return "Antigravity CLI 自动管理上下文；当前流式接口不支持手动压缩。/context 是交互式终端中的用量面板。".to_string();
-        }
         format!(
             "{} 不支持从 Kivio 手动触发压缩，请在该 CLI 内使用其自带的 context 命令。",
             get_agent_def(&agent_id)
@@ -34,6 +31,23 @@ pub async fn request_external_compaction(
         )
     })?;
 
+    if agent_id == "antigravity" {
+        let (_, commands, _) = super::slash::list_external_cli_slash_commands(
+            app,
+            state,
+            &agent_id,
+            Some(&conversation.id),
+        )
+        .await?;
+        if !commands
+            .iter()
+            .any(|command| command.slash == compact_prompt)
+        {
+            return Err(
+                "当前 Antigravity 会话未公布 /compact；可在 agy 终端中查看可用命令。".into(),
+            );
+        }
+    }
     run_external_cli_slash_command(app, state, conversation, compact_prompt)
         .await?
         .require_completed()?;
@@ -59,6 +73,7 @@ mod tests {
         assert_eq!(compact_prompt_for_agent("grok"), Some("/compact"));
         assert_eq!(compact_prompt_for_agent("codex"), Some("/compact"));
         assert_eq!(compact_prompt_for_agent("dsh"), Some("/compact"));
+        assert_eq!(compact_prompt_for_agent("antigravity"), Some("/compact"));
         assert!(compact_prompt_for_agent("kimi").is_none());
     }
 }
