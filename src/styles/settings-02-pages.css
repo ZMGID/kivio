@@ -951,7 +951,7 @@ input[type="search"]::-webkit-search-decoration {
 }
 .kv-textarea {
   padding: 7px 9px;
-  resize: vertical;
+  resize: none;
   line-height: 1.5;
 }
 

@@ -728,7 +728,7 @@ export function AskUserBlock({ toolCall, interactionId, variant = 'inline', onRe
                       else if (allAnswered) void submit(false)
                     }}
                     placeholder={t.chatAskCustomPlaceholder}
-                    className="custom-scrollbar min-w-0 flex-1 resize-y bg-transparent text-[13px] leading-5 outline-none placeholder:text-neutral-400 dark:placeholder:text-neutral-500"
+                    className="custom-scrollbar min-w-0 flex-1 resize-none bg-transparent text-[13px] leading-5 outline-none placeholder:text-neutral-400 dark:placeholder:text-neutral-500"
                   />
                 </div>
               )}

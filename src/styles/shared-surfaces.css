@@ -22,6 +22,15 @@
   }
 }
 
+/* 全项目禁止多行文本框出现右下角手动拖拽缩放柄。 */
+textarea {
+  resize: none;
+}
+
+textarea::-webkit-resizer {
+  display: none;
+}
+
 /* 透明窗口外壳：填满 Tauri window，但内边留 16px 给卡片阴影"散开"用。
    不留这层 padding 的话，box-shadow 会被 window 矩形边缘裁掉 → 四个角无光晕。 */
 .window-container {

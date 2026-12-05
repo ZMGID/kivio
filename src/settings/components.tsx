@@ -628,7 +628,7 @@ export function TextArea({
         placeholder={placeholder}
         rows={rows}
         className={`kv-textarea custom-scrollbar ${variant === 'plain' ? 'plain' : ''} ${mono ? 'mono' : ''} ${className}`}
-        style={{ ...props.style, ...(maxRows === undefined ? {} : { resize: 'none' }) }}
+        style={props.style}
         data-tauri-drag-region="false"
         onContextMenu={(event) => {
           onContextMenu?.(event)
