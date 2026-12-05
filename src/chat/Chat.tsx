@@ -2471,6 +2471,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     workdir: dockWorkdir,
     toggle: handleToggleDock,
     openGit: handleOpenDockGit,
+    openTasks: handleOpenDockTasks,
   } = dock
 
   // The backend resolves a saved conversation's skill directory itself.
@@ -2716,6 +2717,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       workspaceReadOnly={dock.workspaceReadOnly}
       projectName={selectedProject?.name || conversationProject?.name || null}
       onOpenGitPanel={handleOpenDockGit}
+      onOpenTasks={handleOpenDockTasks}
       onOpenConversation={handleSidebarSelectConversation}
       historyBranches={currentConversation && !usesExternalRuntime ? {
         revision: currentConversation.revision,
@@ -2762,6 +2764,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     dock.workspaceWorkdir,
     dock.workspaceReadOnly,
     handleOpenDockGit,
+    handleOpenDockTasks,
     handleSidebarSelectConversation,
     handleSwitchBranch,
     isCurrentConversationBusy,
