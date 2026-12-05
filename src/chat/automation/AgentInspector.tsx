@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Sparkles } from 'lucide-react'
 import { api, isTauriRuntime, type ChatToolDefinition, type ModelProvider } from '../../api/tauri'
 import { getSettingsCached } from '../../api/settingsCache'
 import { FieldBlock, Select, TextArea } from '../../settings/public/controls'
@@ -339,6 +340,23 @@ export function AgentInspector({
           placeholder={t.chatAutomationNodePromptPlaceholder}
           onChange={(prompt) => patch({ ...agent, prompt })}
         />
+        <div className="kv-automation-quick-vars">
+          <button
+            type="button"
+            className="kv-automation-quick-var"
+            onClick={() => {
+              const cur = agent.prompt
+              if (cur.endsWith('{{output}}')) return
+              const next = cur
+                ? `${cur}${cur.endsWith('\n') || cur.endsWith(' ') ? '' : '\n\n'}{{output}}`
+                : '{{output}}'
+              patch({ ...agent, prompt: next })
+            }}
+          >
+            <Sparkles size={11} strokeWidth={2} aria-hidden />
+            <span>{zh ? '+ 插入 {{output}}（上一步结果）' : '+ {{output}} (previous step)'}</span>
+          </button>
+        </div>
         <p className="kv-automation-inspector-note">{t.chatAutomationVarsHint}</p>
       </Section>
       ) : null}

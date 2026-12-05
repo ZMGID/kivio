@@ -3,6 +3,8 @@ import { Handle, Position, type Node, type NodeProps } from '@xyflow/react'
 import { Check, Loader2, Minus, Play, Plus, Power, Trash2, X } from 'lucide-react'
 import { IconButton } from '../../../components/Button'
 import { useT } from '../../../components/i18n'
+import { BotAvatar } from '../../bots/BotAvatar'
+import { resolveBotByRef, useBotsSnapshot } from '../../bots/botsStore'
 import { catalogEntry, nodeSummary, nodeVisualTone } from '../nodeCatalog'
 import {
   AGENT_SLOTS,
@@ -165,11 +167,19 @@ function StatusBadge({ status }: { status: NodeRunStatus }) {
 
 export function FlowNode({ id, data, selected, type }: NodeProps<AutomationRfNode>) {
   const t = useT()
+  const { bots } = useBotsSnapshot()
   const trigger = isTriggerType(type ?? '')
   const branching = isIfType(type ?? '') || isSwitchType(type ?? '')
   const handles = branchHandles(type ?? '', data)
   const attach = isAttachmentType(type ?? '')
   const agent = type === 'action.agent'
+  const isBotNode = type === 'action.bot'
+  const botRefId = isBotNode
+    ? data.bot?.botId
+    : type === 'agent.runtime' && data.agent?.runtimeKind === 'bot'
+      ? data.agent.botId
+      : null
+  const activeBot = botRefId ? resolveBotByRef(bots, { id: botRefId, name: botRefId }) ?? null : null
   const entry = catalogEntry(type ?? '')
   const Icon = entry?.icon
   const tone = nodeVisualTone(type ?? '')
@@ -180,11 +190,12 @@ export function FlowNode({ id, data, selected, type }: NodeProps<AutomationRfNod
   const taken = chrome.occupied.get(id)
   const filledSlots = chrome.occupiedSlots.get(id)
   const summary = nodeSummary(type ?? '', data, t)
+  const displayTitle = data.label?.trim() || activeBot?.name || entry?.label(t) || ''
   return (
     <div
       className={[
         'kv-automation-node',
-        trigger ? 'is-trigger' : branching ? 'is-logic' : agent ? 'is-agent' : attach ? 'is-attach' : 'is-action',
+        trigger ? 'is-trigger' : branching ? 'is-logic' : agent ? 'is-agent' : isBotNode ? 'is-bot' : attach ? 'is-attach' : 'is-action',
         selected ? 'is-selected' : '',
         status ? `is-${status}` : '',
         data.disabled ? 'is-disabled' : '',
@@ -262,6 +273,10 @@ export function FlowNode({ id, data, selected, type }: NodeProps<AutomationRfNod
               </div>
             </div>
           </div>
+        ) : activeBot ? (
+          <span className="kv-automation-node-icon kv-automation-bot-avatar-badge" aria-hidden>
+            <BotAvatar avatar={activeBot.avatar} color={activeBot.color} size={attach ? 24 : 36} paused={activeBot.paused} />
+          </span>
         ) : Icon ? (
           <span className={`kv-automation-node-icon kv-automation-tone-badge is-tone-${tone}`} aria-hidden>
             <Icon size={attach ? 18 : 20} strokeWidth={1.75} />
@@ -311,7 +326,7 @@ export function FlowNode({ id, data, selected, type }: NodeProps<AutomationRfNod
       {agent ? <AgentSlots nodeId={id} /> : null}
       {!agent ? (
         <div className="kv-automation-node-caption">
-          <span className="kv-automation-node-title">{data.label}</span>
+          <span className="kv-automation-node-title">{displayTitle}</span>
           {summary ? <span className="kv-automation-node-sub">{summary}</span> : null}
         </div>
       ) : null}

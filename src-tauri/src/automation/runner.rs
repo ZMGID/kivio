@@ -200,19 +200,27 @@ pub fn cancel(app: &AppHandle, id: &str) -> Result<(), String> {
         .unwrap_or_default();
     let agent_node_ids = nodes
         .iter()
-        .filter(|node| node.node_type == "action.agent")
+        .filter(|node| node.node_type == "action.agent" || node.node_type == "action.bot")
         .map(|node| node.id.clone());
     let bot_ids: Vec<String> = nodes
         .iter()
-        .filter(|node| node.node_type == "action.agent" || node.node_type == "agent.runtime")
         .filter_map(|node| {
-            node.data
-                .get("agent")
-                .and_then(|a| a.get("botId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
+            if node.node_type == "action.bot" {
+                node.data
+                    .get("bot")
+                    .and_then(|b| b.get("botId"))
+                    .and_then(Value::as_str)
+            } else if node.node_type == "action.agent" || node.node_type == "agent.runtime" {
+                node.data
+                    .get("agent")
+                    .and_then(|a| a.get("botId"))
+                    .and_then(Value::as_str)
+            } else {
+                None
+            }
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
         })
         .collect();
     application::cancel_agent_generations(app, id, agent_node_ids);
@@ -521,6 +529,54 @@ async fn execute_node(
     match node.node_type.as_str() {
         t if t.starts_with("trigger.") => Ok((trigger_output(origin, t, prev), None)),
         t if t.starts_with("agent.") => Ok((prev.clone(), None)),
+        "action.bot" => {
+            let bot = node.data.get("bot").cloned().unwrap_or(Value::Null);
+            let bot_id = bot
+                .get("botId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Select a Bot for this step".to_string())?
+                .to_string();
+            let mode = bot
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("inline")
+                .to_string();
+            let raw_prompt = bot
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("{{output}}");
+            let prompt = interpolate(raw_prompt, prev);
+            let subject = bot
+                .get("subject")
+                .and_then(Value::as_str)
+                .map(|s| interpolate(s, prev))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let new_topic = bot
+                .get("newTopic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let output = application::run_bot_node(
+                app,
+                super::types::BotNodeRequest {
+                    automation_id: automation_id.to_string(),
+                    automation_name: automation.name.clone(),
+                    run_id: run_id.to_string(),
+                    node_id: node.id.clone(),
+                    bot_id,
+                    mode,
+                    prompt,
+                    subject,
+                    new_topic,
+                },
+            )
+            .await?;
+            Ok((output, None))
+        }
         "action.agent" => {
             let mut spec = compose_agent_spec(automation, node);
             check_references(&spec, prev)?;

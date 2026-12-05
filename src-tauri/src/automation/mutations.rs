@@ -26,7 +26,7 @@ pub(super) fn delete(app: &AppHandle, id: &str) -> Result<(), String> {
         .map(|auto| {
             auto.nodes
                 .into_iter()
-                .filter(|n| n.node_type == "action.agent")
+                .filter(|n| n.node_type == "action.agent" || n.node_type == "action.bot")
                 .map(|n| n.id)
                 .collect()
         })

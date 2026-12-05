@@ -4,6 +4,7 @@ export type AutomationNodeType =
   | 'trigger.manual'
   | 'trigger.schedule'
   | 'trigger.hotkey'
+  | 'action.bot'
   | 'action.agent'
   | 'action.notify'
   | 'action.http'
@@ -33,6 +34,16 @@ export interface HotkeyData {
 }
 
 export type AgentRuntimeKind = 'builtin' | 'chat' | 'external' | 'bot'
+
+export type BotNodeMode = 'inline' | 'handoff'
+
+export interface BotNodeData {
+  botId: string
+  mode?: BotNodeMode
+  prompt: string
+  subject?: string
+  newTopic?: boolean
+}
 
 export type AgentSlot = 'runtime' | 'context' | 'tool' | 'skill'
 
@@ -123,6 +134,7 @@ export interface FlowNodeData {
   disabled?: boolean
   schedule?: ScheduleData
   hotkey?: HotkeyData
+  bot?: BotNodeData
   agent?: AgentData
   notify?: NotifyData
   http?: HttpData
@@ -170,6 +182,7 @@ export interface AutomationMeta {
   name: string
   enabled: boolean
   triggerType: string | null
+  triggerDetail?: string | null
   botIds?: string[]
   updatedAt: string
   lastRunStatus?: AutomationRunStatus | string | null

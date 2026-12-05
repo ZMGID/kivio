@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createBlankAutomation, createFlowNode, connectNodes } from './graph'
-import { dataFields, insertReference, mergeValidationIssues, upstreamNodes, workflowIssues } from './workflowData'
+import { dataFields, insertReference, localizeValidationIssue, mergeValidationIssues, templateFields, upstreamNodes, workflowIssues } from './workflowData'
 
 describe('workflow data mapping', () => {
   it('limits a context slot to its owning Agent’s upstream path', () => {
@@ -67,5 +67,35 @@ describe('workflow data mapping', () => {
       { nodeId: 'n2', severity: 'error', message: '填写请求地址' },
       { nodeId: 'n1', severity: 'warning', message: '尚未连接输入' },
     ])
+  })
+
+  it('validates action.bot nodes, exposes template fields, and localizes backend issues', () => {
+    const trigger = createFlowNode('trigger.manual', { label: 'start' }, { x: 0, y: 0 })
+    const botStep = createFlowNode('action.bot', {
+      label: 'Bot 1',
+      bot: { botId: '', mode: 'handoff', prompt: '', subject: '{{output}}', newTopic: false },
+    }, { x: 0, y: 0 })
+    const graph = {
+      ...createBlankAutomation(),
+      nodes: [trigger, botStep],
+      edges: [connectNodes(trigger.id, botStep.id)],
+    }
+    const issues = workflowIssues(graph)
+    expect(issues).toContainEqual(expect.objectContaining({
+      nodeId: botStep.id,
+      severity: 'error',
+      message: '选择一个数字员工（Bot）',
+    }))
+    expect(issues).toContainEqual(expect.objectContaining({
+      nodeId: botStep.id,
+      severity: 'warning',
+      message: '填写给数字员工的指令或 {{output}}',
+    }))
+    expect(templateFields(botStep).map((f) => f.path)).toEqual(['bot.prompt', 'bot.subject'])
+    expect(localizeValidationIssue({
+      nodeId: botStep.id,
+      severity: 'error',
+      message: 'bot.botId is empty; select a Bot for this step',
+    }).message).toBe('选择一个数字员工（Bot）')
   })
 })

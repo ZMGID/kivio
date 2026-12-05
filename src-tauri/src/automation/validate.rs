@@ -583,6 +583,43 @@ fn lint_node_data(issues: &mut Vec<ValidationIssue>, automation: &Automation, no
                 ));
             }
         }
+        "action.bot" => {
+            let bot = node.data.get("bot").cloned().unwrap_or(Value::Null);
+            let bot_id = bot
+                .get("botId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if bot_id.is_empty() {
+                issues.push(ValidationIssue::error(
+                    id.clone(),
+                    "bot.botId is empty; select a Bot for this step",
+                ));
+            }
+            let mode = bot
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("inline");
+            if mode != "inline" && mode != "handoff" {
+                issues.push(ValidationIssue::error(
+                    id.clone(),
+                    format!("bot.mode must be inline or handoff (got '{mode}')"),
+                ));
+            }
+            let prompt = bot
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if prompt.is_empty() {
+                issues.push(ValidationIssue::warning(
+                    id,
+                    "bot.prompt is empty; add instructions or {{output}} for this Bot",
+                ));
+            }
+        }
         "action.agent" => {
             let own_prompt = node
                 .data
@@ -979,5 +1016,36 @@ mod tests {
             ],
         );
         assert!(!has_errors(&validate(&ok)));
+    }
+
+    #[test]
+    fn action_bot_validates_bot_id_mode_and_prompt_warning() {
+        let mut missing = node("b1", "action.bot");
+        missing.data = json!({ "bot": { "botId": "", "mode": "inline", "prompt": "hi" } });
+        let g1 = graph(
+            vec![node("t", "trigger.manual"), missing],
+            vec![edge("t", "b1", None)],
+        );
+        assert!(errors_of(&g1).iter().any(|m| m.contains("bot.botId")));
+
+        let mut bad_mode = node("b1", "action.bot");
+        bad_mode.data = json!({ "bot": { "botId": "bot_1", "mode": "ping", "prompt": "hi" } });
+        let g2 = graph(
+            vec![node("t", "trigger.manual"), bad_mode],
+            vec![edge("t", "b1", None)],
+        );
+        assert!(errors_of(&g2).iter().any(|m| m.contains("bot.mode")));
+
+        let mut ok_bot = node("b1", "action.bot");
+        ok_bot.data = json!({ "bot": { "botId": "bot_1", "mode": "handoff", "prompt": "" } });
+        let g3 = graph(
+            vec![node("t", "trigger.manual"), ok_bot],
+            vec![edge("t", "b1", None)],
+        );
+        let issues = validate(&g3);
+        assert!(!has_errors(&issues));
+        assert!(issues
+            .iter()
+            .any(|i| i.severity == "warning" && i.message.contains("bot.prompt")));
     }
 }

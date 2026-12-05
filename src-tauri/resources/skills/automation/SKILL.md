@@ -92,7 +92,25 @@ Modifiers: `CommandOrControl`, `Control`, `Alt`, `Shift`, `Super`.
 
 ### Actions
 
-**`action.agent`** — unattended model step. Put prompt/runtime/tools/skills on **slot nodes**, not inline.
+**`action.bot`** — dedicated Bot (数字员工) step, no slot nodes needed. Prefer this over `action.agent` whenever a workflow step is owned by one of the user's Bots (including multi-Bot relay chains like `Trigger -> Bot 1 -> Bot 2 -> Notify`).
+
+```json
+"data": {
+  "label": "Daily Chief",
+  "bot": {
+    "botId": "bot_xxx",
+    "mode": "inline",
+    "prompt": "Summarize and analyze:\n\n{{output}}",
+    "subject": "",
+    "newTopic": false
+  }
+}
+```
+
+- `botId`: required (use `bot_send action=list` to find Bot IDs or `@slug`).
+- `mode`: `"inline"` (default — runs headlessly in the Bot's home directory with its brain, `SOUL.md`, guarded `MEMORY.md`, skills, and `bot_items`/`bot_send` tools, passing its text conclusion as `{{output}}` to the next node) or `"handoff"` (delivers `prompt` as a formal handoff into the Bot's Home Chat — or a new Topic Chat when `newTopic: true` — with optional `subject`, waking the Bot in chat).
+
+**`action.agent`** — unattended model step with fine-grained tool/skill customization. Put prompt/runtime/tools/skills on **slot nodes**, not inline.
 
 **`action.notify`** — `{ "notify": { "body": "{{output}}" } }`
 

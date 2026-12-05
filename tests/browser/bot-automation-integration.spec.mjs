@@ -96,6 +96,36 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
       unseenItemActivity: false,
     }
 
+    const bot2Record = {
+      id: 'bot_ops_2',
+      slug: 'ops-specialist',
+      name: '执行跟进专员',
+      avatar: { kind: 'emoji', emoji: '🚀' },
+      color: '#bbf7d0',
+      homeConversationId: 'conv_bot_home_2',
+      runtime: { followDefault: true, agentRuntime: { kind: 'builtin' } },
+      inheritGlobalL1: true,
+      paused: false,
+      firstRun: false,
+      templateId: 'daily_chief',
+      tidyUp: { enabled: true, every: 'night', consecutiveFailures: 0 },
+      itemsStaleDays: 7,
+      itemsSeenEventId: 0,
+      connector: null,
+      sortOrder: 1,
+      createdAt: 1700000120,
+      updatedAt: 1700000220,
+      homePath: '/Users/zmair/Library/Application Support/com.zmair.kivio/bots/ops-specialist',
+      soulSummary: '承接上游分析结论并推进落地',
+      soulSignature: 'sig_s2',
+      memorySignature: 'sig_m2',
+      itemsLastEventId: 0,
+      needsYouCount: 0,
+      workingCount: 0,
+      waitingCount: 0,
+      unseenItemActivity: false,
+    }
+
     const botItems = [
       {
         uid: 'item_wait_auto_1',
@@ -217,7 +247,10 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
       const ids = []
       for (const n of auto.nodes || []) {
         if (n.data?.disabled) continue
-        if ((n.type === 'agent.runtime' || n.type === 'action.agent') && n.data?.agent?.runtimeKind === 'bot') {
+        if (n.type === 'action.bot' && n.data?.bot?.botId) {
+          const bid = n.data.bot.botId
+          if (bid && !ids.includes(bid)) ids.push(bid)
+        } else if ((n.type === 'agent.runtime' || n.type === 'action.agent') && n.data?.agent?.runtimeKind === 'bot') {
           const bid = n.data.agent.botId
           if (bid && !ids.includes(bid)) ids.push(bid)
         }
@@ -225,11 +258,25 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
       return ids
     }
 
+    const computeTriggerDetail = (auto) => {
+      const trig = (auto.nodes || []).find((n) => n.type.startsWith('trigger.') && !n.data?.disabled)
+        || (auto.nodes || []).find((n) => n.type.startsWith('trigger.'))
+      if (!trig) return null
+      if (trig.type === 'trigger.schedule' && trig.data?.schedule) {
+        const s = trig.data.schedule
+        if (s.kind === 'interval') return `interval:${s.intervalMinutes ?? 60}`
+        return `${s.kind ?? 'daily'}:${String(s.hour ?? 9).padStart(2, '0')}:${String(s.minute ?? 0).padStart(2, '0')}`
+      }
+      if (trig.type === 'trigger.hotkey') return trig.data?.hotkey?.accelerator || null
+      return null
+    }
+
     const toMeta = (auto) => ({
       id: auto.id,
       name: auto.name,
       enabled: auto.enabled,
       triggerType: auto.nodes.find((n) => n.type.startsWith('trigger.'))?.type || null,
+      triggerDetail: computeTriggerDetail(auto),
       botIds: computeBotIds(auto),
       updatedAt: auto.updatedAt,
       lastRunStatus: auto.lastRunStatus ?? null,
@@ -410,7 +457,7 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
 
           // ===== Bots IPC =====
           case 'bots_get_snapshot':
-            return { bots: [structuredClone(botRecord)] }
+            return { bots: [structuredClone(botRecord), structuredClone(bot2Record)] }
           case 'bots_list_templates':
             return []
           case 'bots_list_items':
@@ -475,6 +522,7 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
   // 1. 打开「任务 → 自动化」列表：验证「上次成功」与「上次失败」徽标真实渲染（修复 Bug 1）
   await page.goto('/scripts/fixtures/chat-bots.html#chat/automations')
   await expect(page.getByText('早间情报抓取工作流')).toBeVisible()
+  await expect(page.getByText('每隔 15 分钟')).toBeVisible()
   await expect(page.getByText('接口健康检查流')).toBeVisible()
   await expect(page.getByText('上次成功')).toBeVisible()
   await expect(page.getByText('上次失败')).toBeVisible()
@@ -540,4 +588,47 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
   await page.getByText('等待早间情报自动化产出').click()
   await page.getByRole('button', { name: '早间情报抓取工作流', exact: true }).click()
   await expect(page).toHaveURL(/#chat\/automations\/auto_brief_1$/)
+
+  // 5. 返回自动化列表，新建一条「双数字员工接力流程」：验证独立 `action.bot` 节点、头像渲染、单面板接力/移交切换、热键录制与画布撤销重做！
+  await page.getByRole('button', { name: '返回' }).click()
+  await expect(page.getByText('每隔 1 分钟')).toBeVisible()
+  await page.getByRole('button', { name: '手动创建' }).click()
+
+  // 5a. 选择「热键」触发器并测试录制控件
+  await page.locator('.kv-automation-empty-trigger', { hasText: '热键' }).click()
+  await page.getByRole('button', { name: '录制' }).click()
+  await page.keyboard.press('Control+Shift+B')
+  await expect(page.locator('.kv-hotkey')).toBeVisible()
+
+  // 5b. 点击触发器节点右侧 `+`（快速追加）-> 选择「数字员工」(#1 自动绑定第一位员工「首席日常助理」)
+  await page.locator('.kv-automation-node-plus').first().click()
+  await page.locator('.kv-automation-picker-item', { hasText: '数字员工' }).click()
+  await expect(page.locator('.kv-automation-node.is-bot', { hasText: '首席日常助理' })).toBeVisible()
+  await page.locator('.kv-automation-inspector textarea').fill('先搜集重点数据并形成结构化初稿。')
+
+  // 5c. 再点顶栏「添加节点」-> 选择「数字员工」(#2 自动选择第二位员工「执行跟进专员」并自动填入 {{output}} 交接提示词！)
+  await page.getByText('添加节点').click()
+  await page.locator('.kv-automation-picker-item', { hasText: '数字员工' }).click()
+  await expect(page.locator('.kv-automation-node.is-bot', { hasText: '执行跟进专员' })).toBeVisible()
+  await page.getByRole('radio', { name: '移交到对话跟进' }).click()
+  await expect(page.locator('.kv-automation-node.is-bot', { hasText: '移交对话' })).toBeVisible()
+
+  // 5d. 修改流程名称并截图浅色主题下的双 Bot 串联画布
+  await page.locator('.kv-automation-title-input').fill('晨间调研交接流水线')
+  await page.getByRole('button', { name: '适应画布' }).click()
+  await page.waitForTimeout(300)
+  await page.screenshot({ path: testInfo.outputPath('04-bot-relay-canvas-light.png') })
+
+  // 5e. 测试底栏「撤销」与「重做」按钮
+  await page.getByRole('button', { name: /撤销/ }).click()
+  await page.getByRole('button', { name: /重做/ }).click()
+  await expect(page.locator('.kv-automation-node.is-bot', { hasText: '执行跟进专员' })).toBeVisible()
+
+  // 5f. 返回列表，验证新流程行直接展示两位参与数字员工（首席日常助理、执行跟进专员）与热键触发详情
+  await page.getByRole('button', { name: '返回' }).click()
+  const relayRow = page.locator('.kv-task-card', { hasText: '晨间调研交接流水线' })
+  await expect(relayRow).toBeVisible()
+  await expect(relayRow.getByText('首席日常助理')).toBeVisible()
+  await expect(relayRow.getByText('执行跟进专员')).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('05-automation-list-bot-pills.png') })
 })

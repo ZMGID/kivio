@@ -3,6 +3,8 @@ import { AlertCircle, AlertTriangle, ChevronDown, Plus, Sparkles, X } from 'luci
 import { useLang, useT } from '../../components/i18n'
 import { Button, IconButton } from '../../components/Button'
 import { Select, TextArea } from '../../settings/public/controls'
+import { BotAvatar } from '../bots/BotAvatar'
+import { resolveBotByRef, useBotsSnapshot } from '../bots/botsStore'
 import { catalogEntry, nodeVisualTone } from './nodeCatalog'
 import { slotForNodeType } from './agentModel'
 import { dataFields, insertReference, templateFields, upstreamNodes } from './workflowData'
@@ -36,9 +38,13 @@ export function WorkflowWorkbench({ graph, node, run, running, issues, onChange,
   const [target, setTarget] = useState('')
   const [pending, setPending] = useState(false)
 
+  const { bots } = useBotsSnapshot()
   const entry = catalogEntry(node.type)
   const Icon = entry?.icon
   const tone = nodeVisualTone(node.type)
+  const selectedBot = node.type === 'action.bot' && node.data.bot?.botId
+    ? resolveBotByRef(bots, { id: node.data.bot.botId, name: node.data.bot.botId }) ?? null
+    : null
   const slot = slotForNodeType(node.type)
   const kind = isTriggerType(node.type)
     ? t.chatAutomationKindTrigger
@@ -61,6 +67,7 @@ export function WorkflowWorkbench({ graph, node, run, running, issues, onChange,
       'http.url': say('请求地址', 'Request URL'), 'http.headers': say('请求头', 'Headers'), 'http.body': say('请求正文', 'Request body'),
       'notify.body': say('通知内容', 'Notification body'), 'file.path': say('文件路径', 'File path'), 'file.content': say('文件内容', 'File content'),
       'command.command': say('执行命令', 'Command'), 'command.cwd': say('工作目录', 'Working directory'), 'clipboard.text': say('剪贴板文本', 'Clipboard text'),
+      'bot.prompt': say('任务指令', 'Instructions'), 'bot.subject': say('移交主题', 'Handoff subject'),
       'agent.prompt': say('Agent 提示词', 'Agent prompt'), 'if.value': say('比较值', 'Comparison value'),
     }
     const index = path.match(/\.(\d+)\.value$/)?.[1]
@@ -87,7 +94,11 @@ export function WorkflowWorkbench({ graph, node, run, running, issues, onChange,
       <header className="kv-automation-sheet-top">
         <div className="kv-automation-side-head">
           <div className="kv-automation-side-head-main">
-            {Icon ? (
+            {selectedBot ? (
+              <span className="kv-automation-inspector-icon kv-automation-bot-avatar-badge" aria-hidden>
+                <BotAvatar avatar={selectedBot.avatar} color={selectedBot.color} size={26} paused={selectedBot.paused} />
+              </span>
+            ) : Icon ? (
               <span className={`kv-automation-tone-badge kv-automation-inspector-icon is-tone-${tone}`} aria-hidden>
                 <Icon size={16} strokeWidth={1.75} />
               </span>

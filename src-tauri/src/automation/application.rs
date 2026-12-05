@@ -26,7 +26,7 @@ use crate::mcp::ChatToolDefinition;
 use crate::skills;
 use crate::state::AppState;
 
-use super::types::{AgentNodeRequest, NodeOutput};
+use super::types::{AgentNodeRequest, BotNodeRequest, NodeOutput};
 use super::workspace;
 
 pub(crate) fn begin_run(app: &AppHandle, automation_id: &str, run_id: &str) -> Result<(), String> {
@@ -148,8 +148,19 @@ pub(crate) fn cancel_bot_agent_generations(
     bot_ids: impl IntoIterator<Item = String>,
 ) {
     let state = app.state::<AppState>();
-    for bot_id in bot_ids {
-        state.cancel_chat_generation(&workspace::bot_conversation_id(automation_id, &bot_id));
+    let bots_svc = crate::bots::try_service(app);
+    for raw_id in bot_ids {
+        state.cancel_chat_generation(&workspace::bot_conversation_id(automation_id, &raw_id));
+        if let Some(bots) = bots_svc.as_ref() {
+            if let Some(resolved) = bots.store.find_bot_by_name_or_id(&raw_id) {
+                if resolved.id != raw_id {
+                    state.cancel_chat_generation(&workspace::bot_conversation_id(
+                        automation_id,
+                        &resolved.id,
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -336,6 +347,109 @@ struct BotExternalRunContext<'a> {
     home_dir: &'a Path,
 }
 
+pub(crate) async fn run_bot_node(
+    app: &AppHandle,
+    request: BotNodeRequest,
+) -> Result<NodeOutput, String> {
+    let prompt = request.prompt.trim();
+    if prompt.is_empty() {
+        return Err("Bot prompt is empty".to_string());
+    }
+    if is_run_cancelled(app, &request.run_id) {
+        return Err("cancelled".to_string());
+    }
+    let bots = crate::bots::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
+    let bot_ref = request.bot_id.trim();
+    let bot = bots
+        .store
+        .get_bot(bot_ref)
+        .ok()
+        .or_else(|| bots.store.find_bot_by_name_or_id(bot_ref))
+        .ok_or_else(|| format!("找不到数字员工「{bot_ref}」"))?;
+    if bot.paused {
+        return Err(format!(
+            "数字员工「{}」当前已暂停，跳过本次自动化执行",
+            bot.name
+        ));
+    }
+
+    let mode = match request.mode.trim() {
+        "" => "inline",
+        other => other,
+    };
+    match mode {
+        "inline" => {
+            run_agent_node(
+                app,
+                AgentNodeRequest {
+                    automation_id: request.automation_id,
+                    run_id: request.run_id,
+                    node_id: request.node_id,
+                    spec: serde_json::json!({
+                        "runtimeKind": "bot",
+                        "botId": bot.id,
+                        "prompt": prompt,
+                    }),
+                },
+            )
+            .await
+        }
+        "handoff" => {
+            let auto_name = request.automation_name.trim();
+            let subject = request
+                .subject
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if auto_name.is_empty() {
+                        "自动化流程移交".to_string()
+                    } else {
+                        format!("自动化移交 · {auto_name}")
+                    }
+                });
+            let from_label = if auto_name.is_empty() {
+                "自动化流程".to_string()
+            } else {
+                format!("自动化 · {auto_name}")
+            };
+            let from_conversation_id = format!(
+                "{}__{}",
+                workspace::conversation_id(&request.automation_id),
+                request.run_id
+            );
+            let receipt = crate::bots::peer::dispatch_peer_send(
+                app,
+                &bots.store,
+                crate::bots::peer::PeerSendArgs {
+                    from_bot_id: None,
+                    from_label: Some(from_label),
+                    from_conversation_id,
+                    triggering_message_id: None,
+                    to_target: bot.id.clone(),
+                    purpose: "handoff".to_string(),
+                    subject,
+                    body: prompt.to_string(),
+                    item_number: None,
+                    new_topic: request.new_topic,
+                },
+            )
+            .await?;
+            crate::bots::emit_changed(app);
+            let json_val = serde_json::to_value(&receipt).unwrap_or_else(|_| {
+                serde_json::json!({
+                    "status": receipt.status,
+                    "toBotId": receipt.to_bot_id,
+                    "toBotName": receipt.to_bot_name,
+                })
+            });
+            Ok(NodeOutput::with_json(receipt.note, json_val))
+        }
+        other => Err(format!("Unsupported Bot node mode: {other}")),
+    }
+}
+
 pub(crate) async fn run_agent_node(
     app: &AppHandle,
     request: AgentNodeRequest,
@@ -352,7 +466,12 @@ pub(crate) async fn run_agent_node(
             .ok_or_else(|| "Select a Bot on the Agent runtime slot".to_string())?;
         let bots =
             crate::bots::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
-        let bot = bots.store.get_bot(bot_id)?;
+        let bot = bots
+            .store
+            .get_bot(bot_id)
+            .ok()
+            .or_else(|| bots.store.find_bot_by_name_or_id(bot_id))
+            .ok_or_else(|| format!("找不到数字员工「{}」", bot_id.trim()))?;
         if bot.paused {
             return Err(format!(
                 "数字员工「{}」当前已暂停，跳过本次自动化执行",

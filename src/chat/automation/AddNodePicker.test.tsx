@@ -3,10 +3,12 @@ import { describe, expect, it, vi } from 'vitest'
 import { AddNodePicker } from './AddNodePicker'
 
 describe('AddNodePicker', () => {
-  it('lists action nodes and reports the pick', () => {
+  it('lists action nodes including dedicated Bot step and reports the pick', () => {
     const onPick = vi.fn()
     render(<AddNodePicker kind="action" presentTypes={['trigger.manual']} onPick={onPick} />)
     expect(screen.getByLabelText('接下来做什么？')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /数字员工/ }))
+    expect(onPick).toHaveBeenCalledWith(expect.objectContaining({ type: 'action.bot' }))
     fireEvent.click(screen.getByRole('button', { name: /执行命令/ }))
     expect(onPick).toHaveBeenCalledWith(expect.objectContaining({ type: 'action.command' }))
   })

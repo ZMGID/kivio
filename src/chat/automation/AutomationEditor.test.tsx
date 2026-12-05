@@ -7,6 +7,7 @@ import type { AutomationRfNode } from './nodes/FlowNode'
 import type { Automation } from '../../api/automationContracts'
 import { AutomationEditor } from './AutomationEditor'
 import { createBlankAutomation, ensureNodeSpacing } from './graph'
+import { setBotsSnapshotLocal } from '../bots/botsStore'
 
 const capture = vi.hoisted(() => ({ flow: null as ReactFlowProps<AutomationRfNode> | null, saved: vi.fn() }))
 vi.mock('@xyflow/react', async (importOriginal) => {
@@ -38,7 +39,11 @@ function fixture(): Automation {
   }
 }
 
-beforeEach(() => { capture.saved.mockClear(); capture.flow = null })
+beforeEach(() => {
+  capture.saved.mockClear()
+  capture.flow = null
+  setBotsSnapshotLocal({ bots: [] })
+})
 
 describe('AutomationEditor spacing persistence', () => {
   it('persists corrected imported positions and preserves them when reopened', async () => {
@@ -87,4 +92,104 @@ it('lets the user pick a trigger starter directly from the empty canvas', () => 
   const saved = capture.saved.mock.lastCall![0] as Automation
   expect(saved.nodes).toHaveLength(1)
   expect(saved.nodes[0].type).toBe('trigger.manual')
+})
+
+it('chains action.bot steps with smart Bot handoff defaults and supports Undo / Redo', () => {
+  setBotsSnapshotLocal({
+    bots: [
+      {
+        id: 'bot_1',
+        slug: 'chief',
+        name: '早报总管',
+        avatar: { kind: 'mascot', id: 'momo-default' },
+        color: '#2563eb',
+        homeConversationId: 'conv_1',
+        runtime: { followDefault: true, agentRuntime: { kind: 'builtin' } },
+        inheritGlobalL1: true,
+        paused: false,
+        firstRun: false,
+        tidyUp: { enabled: false, every: 'night', consecutiveFailures: 0 },
+        itemsStaleDays: 7,
+        itemsSeenEventId: 0,
+        sortOrder: 0,
+        createdAt: 1,
+        updatedAt: 1,
+        homePath: '/tmp/bot_1',
+        soulSummary: '负责早报',
+        needsYouCount: 0,
+        workingCount: 0,
+        waitingCount: 0,
+        unseenItemActivity: false,
+      },
+      {
+        id: 'bot_2',
+        slug: 'ops',
+        name: '运营专员',
+        avatar: { kind: 'emoji', emoji: '🚀' },
+        color: '#16a34a',
+        homeConversationId: 'conv_2',
+        runtime: { followDefault: true, agentRuntime: { kind: 'builtin' } },
+        inheritGlobalL1: true,
+        paused: false,
+        firstRun: false,
+        tidyUp: { enabled: false, every: 'night', consecutiveFailures: 0 },
+        itemsStaleDays: 7,
+        itemsSeenEventId: 0,
+        sortOrder: 1,
+        createdAt: 2,
+        updatedAt: 2,
+        homePath: '/tmp/bot_2',
+        soulSummary: '负责执行',
+        needsYouCount: 0,
+        workingCount: 0,
+        waitingCount: 0,
+        unseenItemActivity: false,
+      },
+    ],
+  })
+  render(<Host initial={createBlankAutomation()} />)
+  // 1. Add manual trigger
+  fireEvent.click(screen.getAllByRole('button', { name: /手动/ })[0])
+  // 2. Add first Bot step
+  fireEvent.click(screen.getByRole('button', { name: '添加节点' }))
+  fireEvent.click(screen.getByRole('button', { name: /数字员工/ }))
+  // 3. Add second Bot step — should automatically pick Bot 2 and relay {{output}}!
+  fireEvent.click(screen.getByRole('button', { name: '添加节点' }))
+  fireEvent.click(screen.getByRole('button', { name: /数字员工/ }))
+
+  let saved = capture.saved.mock.lastCall![0] as Automation
+  expect(saved.nodes.map((n) => n.type)).toEqual(['trigger.manual', 'action.bot', 'action.bot'])
+  expect(saved.nodes[1].data.bot?.botId).toBe('bot_1')
+  expect(saved.nodes[1].data.label).toBe('早报总管')
+  expect(saved.nodes[2].data.bot?.botId).toBe('bot_2')
+  expect(saved.nodes[2].data.label).toBe('运营专员')
+  expect(saved.nodes[2].data.bot?.prompt).toContain('{{output}}')
+  expect(saved.edges).toHaveLength(2)
+
+  // 4. Undo removes the second Bot step; Redo restores it
+  fireEvent.keyDown(window, { key: 'z', ctrlKey: true })
+  saved = capture.saved.mock.lastCall![0] as Automation
+  expect(saved.nodes).toHaveLength(2)
+
+  fireEvent.keyDown(window, { key: 'z', ctrlKey: true, shiftKey: true })
+  saved = capture.saved.mock.lastCall![0] as Automation
+  expect(saved.nodes).toHaveLength(3)
+  expect(saved.nodes[2].data.bot?.botId).toBe('bot_2')
+})
+
+it('auto-attaches default runtime and context slots when adding action.agent', () => {
+  render(<Host initial={createBlankAutomation()} />)
+  fireEvent.click(screen.getAllByRole('button', { name: /手动/ })[0])
+  fireEvent.click(screen.getByRole('button', { name: '添加节点' }))
+  fireEvent.click(screen.getByRole('button', { name: /^Agent\b/ }))
+
+  const saved = capture.saved.mock.lastCall![0] as Automation
+  expect(saved.nodes.map((n) => n.type)).toEqual([
+    'trigger.manual',
+    'action.agent',
+    'agent.runtime',
+    'agent.context',
+  ])
+  expect(saved.edges.some((e) => e.targetHandle === 'runtime')).toBe(true)
+  expect(saved.edges.some((e) => e.targetHandle === 'context')).toBe(true)
 })
