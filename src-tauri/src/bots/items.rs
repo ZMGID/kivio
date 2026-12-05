@@ -1289,6 +1289,64 @@ mod tests {
     use crate::bots::types::{BotCreateInput, BotItemAsk};
 
     #[test]
+    fn item_numbers_recover_from_an_old_counter_and_do_not_reuse_deleted_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_owned()).unwrap();
+        let make_bot = |name: &str| {
+            store
+                .create_bot(BotCreateInput {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0
+        };
+        let a = make_bot("甲");
+        let b = make_bot("乙");
+        let add = |store: &BotStore, bot: &str| {
+            save_item(
+                store,
+                bot,
+                "conv_home",
+                SaveBotItemArgs {
+                    title: Some("核对编号".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .number
+        };
+        assert_eq!(add(&store, &a.id), 1);
+        assert_eq!(add(&store, &b.id), 2);
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE bot_meta SET value = 2 WHERE key = 'next_item_number'",
+                    [],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        let other = BotStore::open(dir.path().to_owned()).unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let mut numbers = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                gate.wait();
+                add(&other, &b.id)
+            });
+            gate.wait();
+            [add(&store, &a.id), worker.join().unwrap()]
+        });
+        numbers.sort_unstable();
+        assert_eq!(numbers, [3, 4]);
+
+        assert_eq!(add(&store, &b.id), 5);
+        store.delete_bot(&b.id, false).unwrap();
+        assert_eq!(add(&store, &a.id), 6);
+    }
+
+    #[test]
     fn items_lifecycle_optimistic_lock_idempotent_answer_and_monthly_journal() {
         let dir = tempfile::tempdir().unwrap();
         let store = BotStore::open(dir.path().to_path_buf()).unwrap();

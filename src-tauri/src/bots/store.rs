@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use parking_lot::{Mutex, RwLock};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -1430,23 +1430,18 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
     Ok(out)
 }
 
-pub(crate) fn allocate_next_item_number(conn: &Connection) -> Result<i64, String> {
-    let current: i64 = conn
-        .query_row(
-            "SELECT value FROM bot_meta WHERE key = 'next_item_number'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| format!("read next_item_number: {e}"))?
-        .unwrap_or(1);
-    conn.execute(
-        "INSERT INTO bot_meta (key, value) VALUES ('next_item_number', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![current + 1],
+pub(crate) fn allocate_next_item_number(tx: &rusqlite::Transaction<'_>) -> Result<i64, String> {
+    // Restored or older databases may have item numbers beyond the saved counter.
+    // Keep the high-water mark even when the Bot owning the last item was deleted.
+    tx.query_row(
+        "INSERT INTO bot_meta (key, value)
+         VALUES ('next_item_number', (SELECT COALESCE(MAX(number), 0) + 2 FROM bot_items))
+         ON CONFLICT(key) DO UPDATE SET value = MAX(bot_meta.value + 1, excluded.value)
+         RETURNING value - 1",
+        [],
+        |row| row.get(0),
     )
-    .map_err(|e| format!("increment next_item_number: {e}"))?;
-    Ok(current)
+    .map_err(|e| format!("allocate item number: {e}"))
 }
 
 pub(crate) fn now_secs() -> i64 {
