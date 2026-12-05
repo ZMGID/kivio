@@ -1453,6 +1453,8 @@ export const Sidebar = memo(function Sidebar({
   const conversationDrag = useInsertionReorder({
     listRef: groupScrollRef,
     rowSelector: '.kv-conv-row',
+    // 会话标题主要用来点击切换，给触控板按下时的轻微滑动留出余量。
+    verticalDragThreshold: 12,
     onDrop: (id, toIndex, groupId) => {
       if (!groupId) return
       const nextPins = withPinAt(conversationPins[groupId] ?? [], id, toIndex)
@@ -1779,7 +1781,7 @@ export const Sidebar = memo(function Sidebar({
           </div>
         ) : (
           <>
-            <div className={flatView ? 'flex items-center justify-between px-2 py-1' : 'flex flex-wrap items-center justify-between gap-y-1 px-2 pb-1 pt-3'}>
+            <div className={flatView ? 'flex items-center justify-between px-2 py-1' : 'flex flex-wrap items-center justify-between gap-y-1 px-2 pt-1.5'}>
               {flatView ? (
                 <Select
                   className="min-w-0 flex-1"

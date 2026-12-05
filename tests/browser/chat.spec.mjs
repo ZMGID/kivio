@@ -3,6 +3,59 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-performance.html'
 const viewport = '.chat-scroll-viewport'
 
+test.describe('project sidebar conversation gestures', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem('kivio-chat-dev-projects', JSON.stringify([
+        { id: 'gesture-project', name: '手势验收项目', created_at: 1, updated_at: 1 },
+      ]))
+      localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([
+        { id: 'gesture-first', title: '第一条对话', updated_at: 2 },
+        { id: 'gesture-second', title: '第二条对话', updated_at: 1 },
+      ].map(conversation => ({
+        ...conversation,
+        provider_id: 'demo', model: 'dev-model', project_id: 'gesture-project',
+        agent_runtime: { kind: 'native' }, revision: 1, created_at: 1,
+        messages: [{ id: `${conversation.id}-message`, role: 'user', content: '先前的问题', timestamp: 1 }],
+      }))))
+    })
+    await page.goto('/#chat/gesture-first')
+    await page.getByRole('button', { name: '项目', exact: true }).click()
+  })
+
+  for (const { name, dx, dy } of [
+    { name: 'a small vertical slip', dx: 0, dy: 8 },
+    { name: 'a horizontal slip', dx: 20, dy: 0 },
+  ]) {
+    test(`switches conversations after ${name}`, async ({ page }) => {
+      const title = page.getByRole('button', { name: '第二条对话', exact: true })
+      const { x, y, height } = await title.boundingBox()
+      const pointerX = x + 40
+      const pointerY = y + height / 2
+      await page.mouse.move(pointerX, pointerY)
+      await page.mouse.down()
+      await page.mouse.move(pointerX + dx, pointerY + dy)
+      await page.mouse.up()
+      await expect(page).toHaveURL(/#chat\/gesture-second$/)
+    })
+  }
+
+  test('a deliberate vertical drag reorders the conversation within its project', async ({ page }) => {
+    const first = page.getByRole('button', { name: '第一条对话', exact: true })
+    const second = page.getByRole('button', { name: '第二条对话', exact: true })
+    const from = await second.boundingBox()
+    const to = await first.boundingBox()
+    const x = from.x + 40
+    await page.mouse.move(x, from.y + from.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(x, to.y + to.height / 4, { steps: 4 })
+    await expect(page.locator('.kv-reorder-ghost')).toHaveText('第二条对话')
+    await page.mouse.up()
+    await expect.poll(async () => (await second.boundingBox()).y).toBeLessThan(to.y + to.height / 2)
+    await expect(page).toHaveURL(/#chat\/gesture-first$/)
+  })
+})
+
 async function show(page, id) {
   await page.evaluate(id => window.chatAcceptance.show(id), id)
 }
