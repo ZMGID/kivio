@@ -95,7 +95,7 @@ export function BotTemplatesModal({
     >
       {/* 左侧栏：搜索 + 分类 + 模板列表 */}
       <div className="kv-tpl-nav flex min-h-0 flex-col border-r border-[var(--divider)]">
-        <div className="space-y-2.5 border-b border-neutral-200/70 p-3 dark:border-neutral-800">
+        <div className="space-y-2.5 border-b border-[var(--divider)] p-3">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-[var(--text)]">
               {zh ? '选择数字员工模板' : 'Choose a Bot template'}
@@ -166,7 +166,7 @@ export function BotTemplatesModal({
                   className={`group flex cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 transition-colors ${
                     selected
                       ? 'kv-tpl-card kv-tpl-card--active shadow-2xs'
-                      : 'hover:bg-neutral-200/45 dark:hover:bg-neutral-800/50'
+                      : 'hover:bg-[color-mix(in_srgb,var(--text)_10%,var(--theme-surface))]'
                   }`}
                 >
                   <BotAvatar
@@ -191,7 +191,7 @@ export function BotTemplatesModal({
 
       {/* 右侧详情预览区 */}
       <div className="kv-tpl-detail flex min-h-0 flex-col">
-        <div className="flex items-start justify-between border-b border-neutral-200/70 px-6 py-4 dark:border-neutral-800">
+        <div className="flex items-start justify-between border-b border-[var(--divider)] px-6 py-4">
           {activeTemplate ? (
             <div className="flex min-w-0 items-center gap-3.5">
               <BotAvatar
@@ -227,19 +227,19 @@ export function BotTemplatesModal({
               </p>
 
               {/* 对话效果预览 */}
-              <section className="rounded-xl border border-neutral-200/80 bg-neutral-50/75 p-3.5 dark:border-neutral-800 dark:bg-neutral-800/40">
-                <div className="mb-2 flex items-center gap-1.5 text-[11.5px] text-neutral-500">
+              <section className="rounded-xl border border-[var(--divider)] bg-[color-mix(in_srgb,var(--text)_4%,var(--theme-surface))] p-3.5">
+                <div className="mb-2 flex items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
                   <BotAvatar
                     avatar={{ kind: 'mascot', id: activeTemplate.mascot }}
                     color={activeTemplate.color}
                     size={18}
                   />
-                  <span className="font-medium text-neutral-800 dark:text-neutral-200">
+                  <span className="font-medium text-[var(--text)]">
                     {activeTemplate.name}
                   </span>
                   <span>{zh ? '在主对话中的汇报示例' : 'Sample update in the main chat'}</span>
                 </div>
-                <div className="space-y-1.5 text-[12.5px] leading-relaxed text-neutral-700 dark:text-neutral-200">
+                <div className="space-y-1.5 text-[12.5px] leading-relaxed text-[var(--text)]">
                   {activeTemplate.examples.map((ex, idx) => (
                     <p key={idx}>• {ex}</p>
                   ))}
@@ -248,8 +248,8 @@ export function BotTemplatesModal({
 
               {/* 首次对话会先做什么 */}
               <section className="space-y-1">
-                <h3 className="text-[12px] font-medium text-neutral-500">{zh ? '创建后首轮交互' : 'First conversation after creation'}</h3>
-                <p className="text-[13px] leading-relaxed text-neutral-800 dark:text-neutral-200">
+                <h3 className="text-[12px] font-medium text-[var(--text-muted)]">{zh ? '创建后首轮交互' : 'First conversation after creation'}</h3>
+                <p className="text-[13px] leading-relaxed text-[var(--text)]">
                   {activeTemplate.firstChat}
                 </p>
               </section>
@@ -257,22 +257,22 @@ export function BotTemplatesModal({
               {/* 随附技能与预置定时任务 */}
               {(activeTemplate.skills.length > 0 || activeTemplate.schedules.length > 0) && (
                 <section className="space-y-2">
-                  <h3 className="text-[12px] font-medium text-neutral-500">
+                  <h3 className="text-[12px] font-medium text-[var(--text-muted)]">
                     {zh ? '随附配置（定时任务默认关闭，聊清楚后再开启）' : 'Included setup (scheduled tasks stay off until you turn them on)'}
                   </h3>
-                  <ul className="divide-y divide-neutral-200/70 rounded-xl border border-neutral-200/80 px-3.5 dark:divide-neutral-800 dark:border-neutral-800">
+                  <ul className="divide-y divide-[var(--divider)] rounded-xl border border-[var(--divider)] px-3.5">
                     {activeTemplate.skills.map((skill) => (
                       <li key={skill.id} className="flex items-start justify-between gap-3 py-2.5">
                         <div className="flex items-start gap-2.5">
                           <Sparkles size={14} className="mt-0.5 shrink-0 text-blue-500" />
                           <div>
-                            <div className="font-mono text-[12px] font-medium text-neutral-900 dark:text-neutral-100">
+                            <div className="font-mono text-[12px] font-medium text-[var(--text)]">
                               {skill.name}
                             </div>
-                            <div className="text-[11.5px] text-neutral-500">{skill.line}</div>
+                            <div className="text-[11.5px] text-[var(--text-muted)]">{skill.line}</div>
                           </div>
                         </div>
-                        <span className="shrink-0 text-[11px] text-neutral-400">{zh ? '专属技能' : 'Bot skill'}</span>
+                        <span className="shrink-0 text-[11px] text-[var(--text-muted)]">{zh ? '专属技能' : 'Bot skill'}</span>
                       </li>
                     ))}
                     {activeTemplate.schedules.map((sched) => (
@@ -280,13 +280,13 @@ export function BotTemplatesModal({
                         <div className="flex items-start gap-2.5">
                           <Clock size={14} className="mt-0.5 shrink-0 text-amber-500" />
                           <div>
-                            <div className="text-[12.5px] font-medium text-neutral-900 dark:text-neutral-100">
+                            <div className="text-[12.5px] font-medium text-[var(--text)]">
                               {sched.whenLabel} · {sched.name}
                             </div>
-                            <div className="text-[11.5px] text-neutral-500">{sched.whatLabel}</div>
+                            <div className="text-[11.5px] text-[var(--text-muted)]">{sched.whatLabel}</div>
                           </div>
                         </div>
-                        <span className="shrink-0 rounded-full bg-neutral-100 px-2 py-0.5 text-[11px] text-neutral-500 dark:bg-neutral-800">
+                        <span className="shrink-0 rounded-full bg-[color-mix(in_srgb,var(--text)_7%,var(--theme-surface))] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
                           {zh ? '默认关闭' : 'Off by default'}
                         </span>
                       </li>
@@ -296,7 +296,7 @@ export function BotTemplatesModal({
               )}
             </div>
 
-            <div className="flex items-center justify-end gap-2 border-t border-neutral-200/70 px-6 py-3.5 dark:border-neutral-800">
+            <div className="flex items-center justify-end gap-2 border-t border-[var(--divider)] px-6 py-3.5">
               <Button variant="ghost" onClick={onClose}>
                 {zh ? '取消' : 'Cancel'}
               </Button>
