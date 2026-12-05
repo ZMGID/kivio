@@ -3128,13 +3128,12 @@ impl CodexAppServerSession {
                 }
             }
 
-            if terminal_result.is_some() && turn_rpc_settled {
-                if cancel_deadline.is_some() {
-                    if !goal.owns_work() && interrupt_rpc_id.is_none_or(|_| interrupt_acked) {
-                        return goal.stop_result.unwrap_or_else(|| Err("cancelled".into()));
-                    }
-                } else if !goal.owns_work() {
+            if terminal_result.is_some() && !goal.owns_work() {
+                if cancel_deadline.is_none() {
                     return terminal_result.take().unwrap();
+                }
+                if turn_rpc_settled && interrupt_rpc_id.is_none_or(|_| interrupt_acked) {
+                    return goal.stop_result.unwrap_or_else(|| Err("cancelled".into()));
                 }
             }
 
