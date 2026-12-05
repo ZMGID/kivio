@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { peekSettings, subscribeSettings } from '../../api/settingsCache'
 import { notifyError } from '../../components/appNoticeStore'
 import { useT } from '../../components/i18n'
@@ -116,15 +116,9 @@ export function useRightDock({
   const openGit = useCallback(() => showTab('git'), [showTab])
   /** 标题栏后台任务状态灯（用户主动点击时才开 dock）。 */
   const openTasks = useCallback(() => showTab('tasks'), [showTab])
-  // 子代理点击：dock 已经开着就切到「任务」页签，没开就只记住选中项——不替用户展开侧边
-  // （工作区卡片里已经能看到子代理列表，自动弹侧边会抢走正在看的文件/Git 面板）。
-  const openRef = useRef(open)
-  openRef.current = open
-  const revealSubagentTasks = useCallback(() => {
-    if (!openRef.current) return
-    showTab('tasks')
-  }, [showTab])
-  const subagent = useDockSubagent(conversationId, revealSubagentTasks)
+  // 子代理点击：恢复原来的行为——打开 dock 的「任务」页签展示 transcript。
+  // （工作区卡片里的子代理行改成在卡片内弹 SubagentDialog，不再借道侧栏。）
+  const subagent = useDockSubagent(conversationId, openTasks)
 
   const setWidth = useCallback((nextWidth: number) => {
     setWidthState(nextWidth)

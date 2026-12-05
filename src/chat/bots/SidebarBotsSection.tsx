@@ -538,9 +538,9 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
               <button
                 type="button"
                 onClick={() => setNewBotOpen(true)}
-                className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-neutral-500 transition-colors hover:bg-neutral-900/[0.04] hover:text-neutral-800 dark:text-neutral-400"
+                className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-[var(--text-muted)] transition-colors hover:bg-neutral-900/[0.04] hover:text-[var(--text)] dark:hover:bg-white/[0.06]"
               >
-                <Plus size={14} strokeWidth={2} className="shrink-0 text-neutral-400" />
+                <Plus size={14} strokeWidth={2} className="shrink-0 text-[var(--text-muted)]" />
                 <span>{zh ? '创建第一位数字员工' : 'Create your first Bot'}</span>
               </button>
             ) : (

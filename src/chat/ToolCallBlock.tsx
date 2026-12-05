@@ -2067,7 +2067,10 @@ function CommandDialog({ title, command, output, deferred, onClose }: {
     }
   }, [])
 
-  const mono = 'whitespace-pre-wrap break-words rounded-md bg-neutral-900/[0.04] p-2 font-mono text-[12px] leading-[1.5] text-neutral-700 dark:bg-white/[0.06] dark:text-neutral-200'
+  // 用主题变量而不是 neutral 色号 + dark: 变体：这两块 <pre> 在 `<dialog>` 顶层里，
+  // 暗色下曾出现「浅底浅字 / 深底深字」的对比失效。
+  const mono = 'whitespace-pre-wrap break-words rounded-md p-2 font-mono text-[12px] leading-[1.5]'
+  const monoStyle = { background: 'color-mix(in srgb, var(--text) 6%, transparent)', color: 'var(--text)' } as const
 
   return (
     <dialog
@@ -2103,7 +2106,7 @@ function CommandDialog({ title, command, output, deferred, onClose }: {
               copiedLabel={zh ? '已复制' : 'Copied'}
             />
           </div>
-          <pre data-testid="command-text" className={`custom-scrollbar max-h-[30vh] overflow-auto ${mono}`}>{command}</pre>
+          <pre data-testid="command-text" style={monoStyle} className={`custom-scrollbar max-h-[30vh] overflow-auto ${mono}`}>{command}</pre>
         </div>
         <div className="space-y-1">
           <div className="flex items-center justify-between gap-2">
@@ -2114,7 +2117,7 @@ function CommandDialog({ title, command, output, deferred, onClose }: {
               copiedLabel={zh ? '已复制' : 'Copied'}
             />
           </div>
-          <pre data-testid="command-output" className={`custom-scrollbar max-h-[60vh] overflow-auto ${mono}`}>{outputLabel}</pre>
+          <pre data-testid="command-output" style={monoStyle} className={`custom-scrollbar max-h-[60vh] overflow-auto ${mono}`}>{outputLabel}</pre>
         </div>
       </div>
     </dialog>
