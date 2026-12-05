@@ -24,7 +24,7 @@ import type { ChatMessage, ConversationContextState } from '../types'
 import { dockApi } from './api'
 import { PANEL_ICON, PANEL_SCOPE_ATTR, PanelRow, PanelSection, PanelSkeletonRows, SplitRow } from './WorkspacePanelParts'
 import { motionClass, usePresence } from './workspacePanelMotion'
-import { SubagentDialog, SubagentSidebar } from '../AgentHub'
+import { requestDockSubagent } from './dockPreview'
 import { AgentAvatar } from '../AgentAvatar'
 import { BackgroundTaskIcon } from './BackgroundTaskIcon'
 import { AgentStatus } from '../AgentProgress'
@@ -213,7 +213,6 @@ function WorkspaceActionsPanel({
   const [previousConversationId, setPreviousConversationId] = useState(conversationId)
   const [popoverOpen, setPopoverOpen] = useState(false)
   // 卡片内的子代理详情：在卡片里弹浮层，不再打开右侧 dock（用户只要求「面板不要单开侧栏」）。
-  const [subagentPeek, setSubagentPeek] = useState<{ agentId: string; title: string } | null>(null)
   const [itemsMenu, setItemsMenu] = useState<{ x: number; y: number } | null>(null)
   const [publishing, setPublishing] = useState(false)
   const conversationChanged = previousConversationId !== conversationId
@@ -512,7 +511,7 @@ function WorkspaceActionsPanel({
       <PanelRow
         icon={<AgentAvatar agentId={agent.id} />}
         title={agent.activity ?? undefined}
-        onClick={() => { setPopoverOpen(false); if (conversationId) setSubagentPeek({ agentId: agent.id, title: agent.displayName || agent.id }) }}
+        onClick={() => { setPopoverOpen(false); if (conversationId) requestDockSubagent({ conversationId, agentId: agent.id }) }}
       >
         <span className="min-w-0 flex-1 truncate">{agent.displayName || agent.id}</span>
         <AgentStatus state={agent.status} zh={lang === 'zh'} />
@@ -831,11 +830,6 @@ function WorkspaceActionsPanel({
           {show.context && <WorkspaceContextSection contextState={contextState ?? null} lang={lang} />}
         </div>,
         document.body)}
-      {subagentPeek && conversationId && (
-        <SubagentDialog title={subagentPeek.title} onClose={() => setSubagentPeek(null)}>
-          <SubagentSidebar target={{ conversationId, agentId: subagentPeek.agentId }} />
-        </SubagentDialog>
-      )}
     </div>
   )
 }

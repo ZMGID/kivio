@@ -97,7 +97,7 @@ export function BotTemplatesModal({
       <div className="kv-tpl-nav flex min-h-0 flex-col border-r border-[var(--divider)]">
         <div className="space-y-2.5 border-b border-neutral-200/70 p-3 dark:border-neutral-800">
           <div className="flex items-center justify-between">
-            <span className="text-[13px] font-semibold text-neutral-900 dark:text-neutral-100">
+            <span className="text-[13px] font-semibold text-[var(--text)]">
               {zh ? '选择数字员工模板' : 'Choose a Bot template'}
             </span>
           </div>
@@ -115,8 +115,8 @@ export function BotTemplatesModal({
                 onClick={() => setCategory(cat)}
                 className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                   category === cat
-                    ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900'
-                    : 'bg-neutral-200/60 text-neutral-600 hover:bg-neutral-200 dark:bg-neutral-800 dark:text-neutral-400'
+                    ? 'bg-[var(--text)] text-[var(--theme-surface)]'
+                    : 'bg-[color-mix(in_srgb,var(--text)_8%,transparent)] text-[var(--text-muted)] hover:text-[var(--text)]'
                 }`}
               >
                 {categoryLabel(cat, zh)}
@@ -128,10 +128,10 @@ export function BotTemplatesModal({
         <div className="custom-scrollbar flex-1 space-y-1 overflow-y-auto p-2">
           {filtered.length === 0 ? (
             <div className="flex flex-col items-center gap-2.5 px-4 py-10 text-center">
-              <p className="text-[13px] font-medium text-neutral-700 dark:text-neutral-300">
+              <p className="text-[13px] font-medium text-[var(--text)]">
                 {zh ? `没有匹配「${query.trim()}」的模板` : `No templates match “${query.trim()}”`}
               </p>
-              <p className="text-[12px] text-neutral-500">
+              <p className="text-[12px] text-[var(--text-muted)]">
                 {zh
                   ? '可以直接创建一个空白数字员工，把你的需求填进职责框即可。'
                   : 'You can also start from a blank Bot and describe what you need in the purpose field.'}
@@ -175,10 +175,10 @@ export function BotTemplatesModal({
                     size={34}
                   />
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium text-neutral-900 dark:text-neutral-100">
+                    <div className="truncate text-[13px] font-medium text-[var(--text)]">
                       {tpl.name}
                     </div>
-                    <div className="truncate text-[11.5px] text-neutral-500">
+                    <div className="truncate text-[11.5px] text-[var(--text-muted)]">
                       {tpl.line}
                     </div>
                   </div>
@@ -201,12 +201,12 @@ export function BotTemplatesModal({
               />
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
-                  <h2 className="truncate text-[16px] font-semibold text-neutral-900 dark:text-neutral-100">
+                  <h2 className="truncate text-[16px] font-semibold text-[var(--text)]">
                     {activeTemplate.name}
                   </h2>
                   <BadgeCheck size={15} className="shrink-0 text-blue-500" aria-label={zh ? '内置精选模板' : 'Built-in curated template'} />
                 </div>
-                <p className="mt-0.5 text-[12px] text-neutral-500">
+                <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">
                   {categoryLabel(activeTemplate.category, zh)} · {zh ? '内置精选模板' : 'Built-in curated template'}
                 </p>
               </div>
@@ -222,7 +222,7 @@ export function BotTemplatesModal({
         {activeTemplate ? (
           <>
             <div className="custom-scrollbar flex-1 space-y-5 overflow-y-auto px-6 py-5">
-              <p className="text-[13.5px] leading-relaxed text-neutral-700 dark:text-neutral-200">
+              <p className="text-[13.5px] leading-relaxed text-[var(--text)]">
                 {activeTemplate.purpose}
               </p>
 
