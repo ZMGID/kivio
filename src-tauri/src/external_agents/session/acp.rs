@@ -3674,13 +3674,13 @@ impl AntigravityWake {
                         steps: Vec::new(),
                     }
                 }
-                // 非取消类失败（协议错误、会话中途退出、唤醒超时）说明子代理从未上报结果，
-                // 不能折成 is_error: false 的「Started」，否则卡片会显示“已完成”。
-                Err(_) => UnifiedAgentEvent::SubagentProgress {
-                    task_id: id,
-                    status: "failed".to_string(),
-                    preview: String::new(),
-                    steps: Vec::new(),
+                // 会话中途退出不等于子代理失败：它可能仍在后台跑，所以保持上游语义
+                // （发一条 is_error:false 的「Started」，卡片留在“运行中”）。
+                Err(_) => UnifiedAgentEvent::ToolResult {
+                    tool_use_id: id,
+                    content: "Started".to_string(),
+                    structured_content: None,
+                    is_error: false,
                 },
             })
             .collect()
