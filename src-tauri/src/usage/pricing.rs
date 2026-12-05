@@ -344,9 +344,10 @@ async fn refresh_with_urls(dir: &Path, force: bool, urls: &[&str]) -> Result<i64
         }) {
             Ok((document, table)) => {
                 let db = store::open(dir)?;
-                db.execute("INSERT INTO price_cache VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET fetched_at=excluded.fetched_at,document=excluded.document",rusqlite::params![Local::now().timestamp(),document.to_string()]).map_err(|e|e.to_string())?;
-                install_rates(dir, now, table)?;
-                return Ok(now);
+                let fetched_at = Local::now().timestamp();
+                db.execute("INSERT INTO price_cache VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET fetched_at=excluded.fetched_at,document=excluded.document",rusqlite::params![fetched_at,document.to_string()]).map_err(|e|e.to_string())?;
+                install_rates(dir, fetched_at, table)?;
+                return Ok(fetched_at);
             }
             Err(e) => error = e,
         }
@@ -669,10 +670,17 @@ mod tests {
         let document = serde_json::json!({"refresh-test":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002}});
         let body = document.to_string();
         let server = tokio::spawn(async move {
-            for body in ["{}".to_owned(), body] {
+            for (index, body) in ["{}".to_owned(), body].into_iter().enumerate() {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buffer = [0; 4096];
                 assert!(stream.read(&mut buffer).await.unwrap() > 0);
+                if index == 0 {
+                    // Cross a wall-clock second between the refresh attempt and its successful write.
+                    let received_at = Local::now().timestamp();
+                    while Local::now().timestamp() <= received_at {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
             }
         });
