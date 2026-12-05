@@ -210,7 +210,7 @@ export function NewBotModal({
 
         {/* 标题行 */}
         <div className="relative z-10 flex items-center justify-between">
-          <h2 className="text-[15px] font-semibold text-neutral-900 dark:text-neutral-100">
+          <h2 className="text-[15px] font-semibold text-[var(--text)]">
             {zh ? '新建 bot' : 'New bot'}
           </h2>
           <IconButton size="sm" variant="ghost" label={zh ? '关闭' : 'Close'} onClick={handleClose}>
