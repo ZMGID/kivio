@@ -11,7 +11,7 @@ import { copyToClipboard } from '../../utils/clipboard'
 import { BotAvatarEditor } from './BotAvatar'
 import { BotRuntimeFields } from './BotRuntimeFields'
 import { SmoothCollapse } from './SmoothCollapse'
-import { botErrorMessage, findBotById, refreshBotsSnapshot, saveBotRuntime, useBotsSnapshot, usePendingBotRuntime } from './botsStore'
+import { botErrorMessage, botUsingLook, findBotById, refreshBotsSnapshot, saveBotRuntime, useBotsSnapshot, usePendingBotRuntime } from './botsStore'
 
 export function BotSettingsPanel({
   botId,
@@ -149,7 +149,13 @@ export function BotSettingsPanel({
           color={bot.color}
           size={52}
           onChange={(nextAvatar, nextColor) => {
-            void savePatch({ avatar: nextAvatar, color: nextColor })
+            const look = { avatar: nextAvatar, color: nextColor }
+            const conflict = botUsingLook(bots, look, bot.id)
+            if (conflict) {
+              notifyError(zh ? `「${conflict.name}」正在使用这个头像，请换一个。` : `${conflict.name} already uses this avatar. Choose another.`)
+              return
+            }
+            void savePatch(look)
           }}
         />
         <div className="min-w-0 flex-1">

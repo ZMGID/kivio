@@ -840,6 +840,33 @@ test('Bot chat receipts open the exact original message and preserve the main ch
   await expect(privateChat).toHaveCount(0)
 })
 
+test('Bots sharing the same mascot get distinct, consistent avatars in private chat', async ({ page }, testInfo) => {
+  await page.goto('/scripts/fixtures/chat-bots.html#chat/automations')
+  await page.getByRole('region', { name: 'Bots' }).getByText('首席日常助理').first().click()
+  await page.getByRole('button', { name: /消息来自.*执行跟进专员/ }).click()
+
+  // Reproduce the legacy pastel and current blue that render identically.
+  await page.evaluate(async () => {
+    const { bots } = await window.__TAURI_INTERNALS__.invoke('bots_get_snapshot')
+    for (const [index, bot] of bots.slice(0, 2).entries()) {
+      bot.avatar = { kind: 'mascot', id: 'seahorse' }
+      bot.color = index ? '#1d6bf0' : '#bae6fd'
+    }
+    window.__emitTauriEvent('bots-changed', { bots: bots.reverse() })
+  })
+  const heading = page.getByRole('heading', { name: '首席日常助理 ⇄ 执行跟进专员' })
+  const bodies = heading.locator('.kv-bot-momo-rig > path:first-child')
+  await expect(bodies).toHaveCount(2)
+  const privateChat = page.getByRole('region', { name: '首席日常助理 ⇄ 执行跟进专员' })
+  const shapes = await bodies.evaluateAll(paths => paths.map(path => path.getAttribute('d')))
+  expect(shapes[0]).not.toBe(shapes[1])
+  for (const [index, text] of ['今天的注册邮件到了吗？', '工作邮箱十点收到确认信。'].entries()) {
+    const row = privateChat.getByRole('article').filter({ hasText: text })
+    await expect(row.locator('.kv-bot-momo-rig > path:first-child')).toHaveAttribute('d', shapes[index])
+  }
+  await page.screenshot({ path: testInfo.outputPath('distinct-bot-avatars.png') })
+})
+
 test('An archived receiving topic can be replaced from the original private message', async ({ page }) => {
   await page.goto('/scripts/fixtures/chat-bots.html#chat/automations')
   await page.getByRole('region', { name: 'Bots' }).getByText('首席日常助理').first().click()

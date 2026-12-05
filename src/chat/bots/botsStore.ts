@@ -64,6 +64,58 @@ export function resolveBotInkColor(color?: string | null, mascotId?: string | nu
   return '#1d6bf0'
 }
 
+type BotLook = Pick<BotSummary, 'avatar' | 'color'>
+
+function appearanceKey({ avatar, color }: BotLook): string {
+  if (avatar.kind === 'image') return 'image:' + avatar.dataUrl
+  const mascot = avatar.kind === 'mascot' ? avatar.id : null
+  const ink = resolveBotInkColor(color, mascot).toLowerCase().replace(/^#([a-f0-9])([a-f0-9])([a-f0-9])$/, '#$1$1$2$2$3$3')
+  if (avatar.kind === 'emoji') return `emoji:${avatar.emoji}:${ink}`
+  const shape = BOT_MASCOTS.some(preset => preset.id === mascot) ? mascot : 'seahorse'
+  return `mascot:${shape}:${ink}`
+}
+
+export function botUsingLook(bots: readonly BotSummary[], look: BotLook, exceptId?: string) {
+  const key = appearanceKey(look)
+  return bots.find(bot => bot.id !== exceptId && appearanceKey(bot) === key)
+}
+
+function* availableMascots(occupied: Set<string>): Generator<BotLook, never> {
+  for (let round = 0; ; round++) {
+    for (const mascot of BOT_MASCOTS) {
+      const color = round === 0 ? mascot.defaultColor : BOT_COLORS[round - 1]
+        ?? '#' + ((round * 0x9e3779) % 0x1000000).toString(16).padStart(6, '0')
+      const look: BotLook = { avatar: { kind: 'mascot', id: mascot.id }, color }
+      if (!occupied.has(appearanceKey(look))) yield look
+    }
+  }
+}
+
+export function suggestBotLook(bots: readonly BotSummary[], preferred?: BotLook): BotLook {
+  const occupied = new Set(bots.map(appearanceKey))
+  if (preferred && !occupied.has(appearanceKey(preferred))) return preferred
+  return availableMascots(occupied).next().value
+}
+
+function distinctBotLooks(bots: BotSummary[]): BotSummary[] {
+  // Reserve unique configured looks first. Sidebar order must not decide who keeps an avatar.
+  const occupied = new Set(bots.map(appearanceKey))
+  if (occupied.size === bots.length) return bots
+  const candidates = availableMascots(occupied)
+  const seen = new Set<string>()
+  const replacements = new Map<string, BotLook>()
+  for (const bot of [...bots].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))) {
+    const key = appearanceKey(bot)
+    if (seen.has(key)) {
+      const look: BotLook = candidates.next().value
+      occupied.add(appearanceKey(look))
+      replacements.set(bot.id, look)
+    }
+    seen.add(key)
+  }
+  return bots.map(bot => replacements.has(bot.id) ? { ...bot, ...replacements.get(bot.id) } : bot)
+}
+
 export const BOT_EMOJIS = [
   '🤖',
   '🧠',
@@ -110,7 +162,7 @@ function emit() {
 
 export function setBotsSnapshotLocal(next: BotsSnapshot) {
   snapshotEpoch += 1
-  currentSnapshot = next && Array.isArray(next.bots) ? next : { bots: [] }
+  currentSnapshot = { bots: distinctBotLooks(Array.isArray(next?.bots) ? next.bots : []) }
   emit()
 }
 
@@ -128,9 +180,7 @@ export async function refreshBotsSnapshot(): Promise<BotsSnapshot> {
     const req = Promise.resolve(api.botsGetSnapshot())
       .then((snapshot) => {
         if (snapshot && Array.isArray(snapshot.bots) && snapshotEpoch === startEpoch) {
-          snapshotEpoch += 1
-          currentSnapshot = snapshot
-          emit()
+          setBotsSnapshotLocal(snapshot)
         }
         return currentSnapshot
       })
@@ -155,9 +205,7 @@ function ensureInitialized() {
     void Promise.resolve(
       api.onBotsChanged((snapshot) => {
         if (snapshot && Array.isArray(snapshot.bots)) {
-          snapshotEpoch += 1
-          currentSnapshot = snapshot
-          emit()
+          setBotsSnapshotLocal(snapshot)
         }
       }),
     ).catch(() => {})

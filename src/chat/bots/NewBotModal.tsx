@@ -22,7 +22,7 @@ import { BotAvatarEditor } from './BotAvatar'
 import { readAvatarImageFile } from './botAvatarUtils'
 import { BotRuntimeFields } from './BotRuntimeFields'
 import { BotTemplatesModal } from './BotTemplatesModal'
-import { BOT_MASCOTS, botErrorMessage, resolveBotInkColor } from './botsStore'
+import { botErrorMessage, botUsingLook, resolveBotInkColor, suggestBotLook, useBotsSnapshot } from './botsStore'
 import './bots.css'
 
 const DEFAULT_RUNTIME_SELECTION: BotRuntimeSelection = {
@@ -31,14 +31,6 @@ const DEFAULT_RUNTIME_SELECTION: BotRuntimeSelection = {
   providerId: null,
   model: null,
   thinkingLevel: null,
-}
-
-function pickInitialMascot(seed: number) {
-  const entry = BOT_MASCOTS[seed % BOT_MASCOTS.length]
-  return {
-    avatar: { kind: 'mascot' as const, id: entry.id },
-    color: entry.defaultColor,
-  }
 }
 
 export function NewBotModal({
@@ -53,15 +45,16 @@ export function NewBotModal({
   const dialogRef = useRef<HTMLDialogElement>(null)
   const nameInputRef = useRef<HTMLInputElement>(null)
   const dragDepthRef = useRef(0)
-  const [seedCounter, setSeedCounter] = useState(0)
-  const initialLook = useMemo(() => pickInitialMascot(seedCounter), [seedCounter])
-
+  const { bots } = useBotsSnapshot()
   const [name, setName] = useState('')
   const [purpose, setPurpose] = useState('')
-  const [avatar, setAvatar] = useState<BotAvatarType>(initialLook.avatar)
-  const [color, setColor] = useState<string>(initialLook.color)
+  const [chosenLook, setChosenLook] = useState<{ avatar: BotAvatarType; color: string }>()
   const [runtime, setRuntime] = useState<BotRuntimeSelection>(DEFAULT_RUNTIME_SELECTION)
   const [template, setTemplate] = useState<BotTemplate | null>(null)
+  const initialLook = useMemo(() => suggestBotLook(bots, template ? {
+    avatar: { kind: 'mascot', id: template.mascot }, color: template.color,
+  } : undefined), [bots, template])
+  const { avatar, color } = chosenLook ?? initialLook
   const [keptSkills, setKeptSkills] = useState<Set<string>>(() => new Set())
   const [includeSchedules, setIncludeSchedules] = useState(true)
   const [templatesOpen, setTemplatesOpen] = useState(false)
@@ -81,13 +74,9 @@ export function NewBotModal({
   }, [open])
 
   const resetForm = () => {
-    const nextSeed = seedCounter + 1
-    setSeedCounter(nextSeed)
-    const look = pickInitialMascot(nextSeed)
     setName('')
     setPurpose('')
-    setAvatar(look.avatar)
-    setColor(look.color)
+    setChosenLook(undefined)
     setRuntime(DEFAULT_RUNTIME_SELECTION)
     setTemplate(null)
     setKeptSkills(new Set())
@@ -107,8 +96,7 @@ export function NewBotModal({
     setTemplate(tpl)
     setName(tpl.name)
     setPurpose(tpl.purpose)
-    setAvatar({ kind: 'mascot', id: tpl.mascot })
-    setColor(tpl.color)
+    setChosenLook(undefined)
     setKeptSkills(new Set(tpl.skills.map((s) => s.id)))
     setIncludeSchedules(true)
     setNameError(false)
@@ -122,6 +110,11 @@ export function NewBotModal({
     if (!trimmedName) {
       setNameError(true)
       nameInputRef.current?.focus()
+      return
+    }
+    const conflict = botUsingLook(bots, { avatar, color })
+    if (conflict) {
+      notifyError(`「${conflict.name}」正在使用这个头像，请换一个。`)
       return
     }
     setSubmitting(true)
@@ -171,7 +164,7 @@ export function NewBotModal({
     const file = e.dataTransfer.files?.[0]
     if (!file) return
     readAvatarImageFile(file, (dataUrl) => {
-      setAvatar({ kind: 'image', dataUrl })
+      setChosenLook({ avatar: { kind: 'image', dataUrl }, color })
     })
   }
 
@@ -182,7 +175,7 @@ export function NewBotModal({
     if (!file) return
     e.preventDefault()
     readAvatarImageFile(file, (dataUrl) => {
-      setAvatar({ kind: 'image', dataUrl })
+      setChosenLook({ avatar: { kind: 'image', dataUrl }, color })
     })
   }
 
@@ -253,8 +246,7 @@ export function NewBotModal({
                 size={60}
                 disabled={submitting}
                 onChange={(nextAvatar, nextColor) => {
-                  setAvatar(nextAvatar)
-                  setColor(nextColor)
+                  setChosenLook({ avatar: nextAvatar, color: nextColor })
                 }}
               />
               <div className="min-w-0 flex-1">
