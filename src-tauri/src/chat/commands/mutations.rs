@@ -1762,7 +1762,7 @@ pub(crate) async fn chat_update_conversation(
     thinking_level: Option<String>,
     web_search_mode: Option<String>,
     reply_models: Option<Vec<crate::chat::ModelRef>>,
-    /// 会话级搜索/Fetch 供应商覆盖：传 `{provider, fetchProvider}` 设置，两个都为空则清除（回退设置）。
+    // 会话级搜索/Fetch 供应商覆盖：传 `{provider, fetchProvider}` 设置，两个都为空则清除（回退设置）。
     web_search_providers: Option<crate::chat::types::WebSearchProviderOverride>,
 ) -> Result<serde_json::Value, String> {
     let pauses_goal = project_id.is_some()
