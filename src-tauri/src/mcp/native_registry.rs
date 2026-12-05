@@ -1325,9 +1325,16 @@ fn call_web_search(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
                 )?)
             }
         };
+        // 会话级搜索供应商覆盖（输入框旁的选择器）优先于设置里的默认；未选则原样用设置值。
+        let search_config = crate::web_search::with_conversation_override(
+            &ctx.settings.lens.web_search,
+            ctx.native_ctx.and_then(|native| {
+                crate::web_search::conversation_overrides(ctx.app, &native.conversation_id)
+            }),
+        );
         let results = crate::web_search::search_web(
             ctx.state,
-            &ctx.settings.lens.web_search,
+            &search_config,
             &query,
             image.as_deref(),
             retry_attempts,
@@ -1336,7 +1343,7 @@ fn call_web_search(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
         .await?;
         let raw = serde_json::to_value(&results).unwrap_or(Value::Null);
         // 带上实际使用的搜索服务名，供前端工具卡片显示「Web search · <provider>」。
-        let provider = crate::web_search::provider_label(ctx.settings.lens.web_search.provider);
+        let provider = crate::web_search::provider_label(search_config.provider);
         // 与内置搜索卡同构的富引用列表（title/url 必有；snippet/published_date 尽力而为），
         // 前端据此渲染可点来源目录，并把答案里的 [n] 锚到对应来源。
         let citations: Vec<serde_json::Value> = results
@@ -1382,9 +1389,15 @@ fn call_web_fetch(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
             } else {
                 1
             };
+            let fetch_config = crate::web_search::with_conversation_override(
+                &ctx.settings.lens.web_search,
+                ctx.native_ctx.and_then(|native| {
+                    crate::web_search::conversation_overrides(ctx.app, &native.conversation_id)
+                }),
+            );
             if let Ok(page) = crate::web_search::fetch_web(
                 ctx.state,
-                &ctx.settings.lens.web_search,
+                &fetch_config,
                 url,
                 retry_attempts,
                 Some(ctx.app),

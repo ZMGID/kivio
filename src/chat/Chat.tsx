@@ -127,6 +127,8 @@ import {
   builtinWebSearchSupported,
   resolveProviderWebSearchMode,
   type ChatHookPayload,
+  type Settings,
+  type WebSearchConfig,
 } from '../api/tauri'
 import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../api/settingsCache'
 import { knownChatConversationRevision, recordChatConversationRevision, setExclusiveConversationIds } from '../api/chatProtocol'
@@ -462,6 +464,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     return 'chat'
   })
   const [uiLang, setUiLang] = useState<Lang>('zh')
+  // 输入栏搜索源选择器的全局默认（settings.lens.webSearch）：设置页改完立刻跟上。
+  const [webSearchConfig, setWebSearchConfig] = useState<WebSearchConfig | undefined>(undefined)
   // 给只建一次的 controller 回调读当前语言用，免得把 uiLang 塞进它们的依赖而重建。
   const uiLangRef = useRef(uiLang)
   uiLangRef.current = uiLang
@@ -849,6 +853,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     changeModel: handleModelChange,
     changeThinkingLevel: handleThinkingLevelChange,
     setWebSearchMode: handleSetWebSearchMode,
+    setWebSearchProviders: handleSetWebSearchProviders,
     changeReplyModels: handleChangeReplyModels,
     changeKnowledgeBaseIds: handleChangeKnowledgeBaseIds,
     changeAdditionalDirectories: handleChangeAdditionalDirectories,
@@ -1219,9 +1224,20 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [loadDefaultModel])
 
   useEffect(() => {
-    return subscribeSettings((next) => {
+    let active = true
+    const apply = (next: Settings) => {
       setUiLang((next.settingsLanguage as Lang) || 'zh')
-    })
+      setWebSearchConfig(next.lens?.webSearch)
+    }
+    const unsubscribe = subscribeSettings(apply)
+    // 首屏主动读一次：缓存命中时不发通知，只靠订阅会一直停在 undefined。
+    void getSettingsCached()
+      .then((next) => { if (active) apply(next) })
+      .catch((error) => console.error('Failed to load web search settings:', error))
+    return () => {
+      active = false
+      unsubscribe()
+    }
   }, [])
 
   // Only warm the timeline at chat startup. Center pages load when their routes are opened.
@@ -1305,7 +1321,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       if (payload.reason === 'error') {
         setStreamErrorForConversation(
           conversationId,
-          streamErrorsRef.current[conversationId] || '回复生成失败，请稍后重试。',
+          streamErrorsRef.current[conversationId] || i18n[uiLangRef.current].chatReplyFailedRetry,
         )
       }
       if (currentConversationIdRef.current === conversationId) {
@@ -1372,7 +1388,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         } else if (reason === 'error' && canPresent()) {
           setStreamErrorForConversation(
             conversationId,
-            streamErrorsRef.current[conversationId] || '回复生成失败，请稍后重试。',
+            streamErrorsRef.current[conversationId] || i18n[uiLangRef.current].chatReplyFailedRetry,
           )
         }
         refreshSidebar()
@@ -2830,6 +2846,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     onToggleMcpServer: handleToggleMcpServer,
     webSearchMode: activeWebSearchMode,
     onSetWebSearchMode: handleSetWebSearchMode,
+    webSearch: webSearchConfig,
+    webSearchProviders: currentConversation?.webSearchProviders ?? currentConversation?.web_search_providers ?? null,
+    onSetWebSearchProviders: handleSetWebSearchProviders,
     builtinWebSearchSupported: activeBuiltinWebSearchSupported,
     replyModels: activeReplyModels,
     onChangeReplyModels: handleChangeReplyModels,
@@ -2875,6 +2894,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     handleSelectAssistant,
     handleSendMessage,
     handleSetWebSearchMode,
+    handleSetWebSearchProviders,
     handleSidebarSelectSet,
     handleToggleForceKnowledgeSearch,
     handleToggleMcpServer,
@@ -2894,6 +2914,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     uiLang,
     usesChatRuntime,
     usesExternalRuntime,
+    webSearchConfig,
   ])
 
   const messageListProps = useMemo<MessageListProps>(() => {

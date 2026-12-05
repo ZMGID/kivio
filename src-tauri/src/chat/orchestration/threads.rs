@@ -590,6 +590,7 @@ pub(super) async fn organize(
         None,
         None,
         None,
+        None,
     )
     .await?;
     let current = load_conversation(app, &thread.id)?;
@@ -998,6 +999,7 @@ pub(super) async fn configure(
                 None,
                 None,
                 Some(selection.reasoning.unwrap_or_default()),
+                None,
                 None,
                 None,
             )

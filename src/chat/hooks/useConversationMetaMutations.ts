@@ -12,6 +12,7 @@ import type {
   ModelRef,
   ThinkingLevel,
   WebSearchMode,
+  WebSearchProviderOverride,
 } from '../types'
 import type { ComposerDraftSetters } from './useComposerDraft'
 
@@ -123,6 +124,12 @@ export function useConversationMetaMutations({
     await updateMeta({ webSearchMode: mode }, 'change web search mode', '联网搜索模式切换失败')
   }, [draft, updateMeta])
 
+  // 搜索源覆盖（本对话）：不走草稿——欢迎页还没有会话，选择没有落点，只在有会话时写库。
+  // 传空对象＝清除覆盖，回退设置默认。
+  const setWebSearchProviders = useCallback(async (next: WebSearchProviderOverride) => {
+    await updateMeta({ webSearchProviders: next }, 'change search provider', '搜索供应商切换失败')
+  }, [updateMeta])
+
   // 多模型一问多答：上限 4 由 UI 侧约束。
   const changeReplyModels = useCallback(async (models: ModelRef[]) => {
     draft.setReplyModels(models)
@@ -218,6 +225,7 @@ export function useConversationMetaMutations({
     changeModel,
     changeThinkingLevel,
     setWebSearchMode,
+    setWebSearchProviders,
     changeReplyModels,
     changeKnowledgeBaseIds,
     changeAdditionalDirectories,

@@ -1479,6 +1479,7 @@ async fn publish_import(
         additional_directories: Vec::new(),
         thinking_level: None,
         web_search_mode: None,
+        web_search_providers: None,
         reply_models: Vec::new(),
         group_selections: std::collections::HashMap::new(),
         forked_from: None,

@@ -738,6 +738,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
 
       <NewBotModal
         open={newBotOpen}
+        lang={lang}
         onClose={() => setNewBotOpen(false)}
         onCreated={handleBotCreated}
       />

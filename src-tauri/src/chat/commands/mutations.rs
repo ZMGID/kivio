@@ -1073,6 +1073,7 @@ pub(crate) async fn fork_conversation_snapshot(
         additional_directories: source.additional_directories.clone(),
         thinking_level: source.thinking_level.clone(),
         web_search_mode: source.web_search_mode,
+        web_search_providers: source.web_search_providers,
         reply_models: source.reply_models.clone(),
         group_selections,
         forked_from: Some(ForkOrigin {
@@ -1761,6 +1762,8 @@ pub(crate) async fn chat_update_conversation(
     thinking_level: Option<String>,
     web_search_mode: Option<String>,
     reply_models: Option<Vec<crate::chat::ModelRef>>,
+    /// 会话级搜索/Fetch 供应商覆盖：传 `{provider, fetchProvider}` 设置，两个都为空则清除（回退设置）。
+    web_search_providers: Option<crate::chat::types::WebSearchProviderOverride>,
 ) -> Result<serde_json::Value, String> {
     let pauses_goal = project_id.is_some()
         || set_id.is_some()
@@ -1946,6 +1949,25 @@ pub(crate) async fn chat_update_conversation(
                     "builtin" => Some(WebSearchMode::Builtin),
                     "third_party" => Some(WebSearchMode::ThirdParty),
                     _ => None,
+                };
+            }
+            if let Some(overrides) = web_search_providers {
+                // 会话级供应商覆盖：只影响本对话的 web_search / web_fetch，不改全局设置。
+                // 未知/占位服务商（前端列表可能含未接入项）归一为 None，避免存进无效值。
+                use crate::settings::WebSearchProvider;
+                let clean = |provider: Option<WebSearchProvider>| {
+                    provider.filter(|value| *value != WebSearchProvider::Unknown)
+                };
+                let next = crate::chat::types::WebSearchProviderOverride {
+                    provider: clean(overrides.provider),
+                    fetch_provider: clean(overrides.fetch_provider),
+                };
+                conversation.web_search_providers = if next.provider.is_some()
+                    || next.fetch_provider.is_some()
+                {
+                    Some(next)
+                } else {
+                    None
                 };
             }
             if let Some(reply_models) = reply_models {

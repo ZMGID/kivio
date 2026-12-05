@@ -3,7 +3,20 @@ import { Pencil, Upload } from 'lucide-react'
 import type { BotAvatar as BotAvatarType } from '../../api/botContracts'
 import { Button } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
+import type { Lang } from '../../components/i18n'
 import { BOT_COLORS, BOT_MASCOTS } from './botsStore'
+
+// 形象名在 botsStore 里只有中文，这里补一份英文别名，避免英文界面 hover 到中文 tooltip
+const MASCOT_LABELS_EN: Record<string, string> = {
+  seahorse: 'Seahorse',
+  sunbird: 'Sunbird',
+  otter: 'Otter',
+  owl: 'Owl',
+  fox: 'Fox',
+  beaver: 'Beaver',
+  penguin: 'Penguin',
+  dolphin: 'Dolphin',
+}
 
 function MascotGlyph({ id }: { id: string }) {
   switch (id) {
@@ -145,14 +158,17 @@ export function BotAvatar({
 export function BotAvatarEditor({
   avatar,
   color,
+  lang,
   disabled,
   onChange,
 }: {
   avatar: BotAvatarType
   color: string
+  lang: Lang
   disabled?: boolean
   onChange: (avatar: BotAvatarType, color: string) => void
 }) {
+  const zh = lang === 'zh'
   const [open, setOpen] = useState(false)
   const wrapRef = useRef<HTMLDivElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -173,7 +189,7 @@ export function BotAvatarEditor({
     e.target.value = ''
     if (!file) return
     if (file.size > 2 * 1024 * 1024) {
-      notifyError('头像图片大小不能超过 2 MB')
+      notifyError(zh ? '头像图片大小不能超过 2 MB' : 'Avatar image must be 2 MB or smaller')
       return
     }
     const reader = new FileReader()
@@ -192,7 +208,7 @@ export function BotAvatarEditor({
         type="button"
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
-        aria-label="编辑 Bot 头像"
+        aria-label={zh ? '编辑 Bot 头像' : 'Edit Bot avatar'}
         className="group relative rounded-2xl focus-visible:outline-none"
       >
         <BotAvatar avatar={avatar} color={color} size={60} />
@@ -203,7 +219,7 @@ export function BotAvatarEditor({
 
       {open && (
         <div className="absolute left-0 top-[68px] z-30 w-64 rounded-xl border border-neutral-200 bg-white p-3 shadow-lg dark:border-neutral-700 dark:bg-neutral-900">
-          <p className="mb-2 text-[11px] font-medium text-neutral-500">选择形象</p>
+          <p className="mb-2 text-[11px] font-medium text-neutral-500">{zh ? '选择形象' : 'Pick an avatar'}</p>
           <div className="grid grid-cols-4 gap-2">
             {BOT_MASCOTS.map((m) => {
               const selected = avatar.kind === 'mascot' && avatar.id === m.id
@@ -211,7 +227,7 @@ export function BotAvatarEditor({
                 <button
                   key={m.id}
                   type="button"
-                  title={m.label}
+                  title={zh ? m.label : MASCOT_LABELS_EN[m.id] ?? m.label}
                   onClick={() => onChange({ kind: 'mascot', id: m.id }, m.defaultColor)}
                   className={`flex items-center justify-center rounded-xl p-1 transition-colors ${
                     selected
@@ -225,13 +241,13 @@ export function BotAvatarEditor({
             })}
           </div>
 
-          <p className="mb-1.5 mt-3 text-[11px] font-medium text-neutral-500">底色</p>
+          <p className="mb-1.5 mt-3 text-[11px] font-medium text-neutral-500">{zh ? '底色' : 'Background'}</p>
           <div className="flex flex-wrap gap-1.5">
             {BOT_COLORS.map((c) => (
               <button
                 key={c}
                 type="button"
-                aria-label={`颜色 ${c}`}
+                aria-label={zh ? `颜色 ${c}` : `Color ${c}`}
                 onClick={() => onChange(avatar, c)}
                 className={`h-5 w-5 rounded-full border border-black/10 ${
                   color === c ? 'ring-2 ring-blue-500 ring-offset-1' : ''
@@ -251,7 +267,7 @@ export function BotAvatarEditor({
             />
             <Button size="sm" fullWidth onClick={() => fileRef.current?.click()}>
               <Upload size={13} />
-              <span>上传本地图片</span>
+              <span>{zh ? '上传本地图片' : 'Upload image'}</span>
             </Button>
           </div>
         </div>

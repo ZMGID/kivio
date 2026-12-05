@@ -14,6 +14,7 @@ import type {
 import { Button, IconButton } from '../../components/Button'
 import { KeyBadge, Select, TextArea, Toggle } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
+import type { Lang } from '../../components/i18n'
 import { BotAvatarEditor } from './BotAvatar'
 import { BotTemplatesModal } from './BotTemplatesModal'
 import { BOT_MASCOTS, botErrorMessage } from './botsStore'
@@ -29,13 +30,16 @@ function pickInitialMascot(seed: number) {
 
 export function NewBotModal({
   open,
+  lang,
   onClose,
   onCreated,
 }: {
   open: boolean
+  lang: Lang
   onClose: () => void
   onCreated: (result: BotCreatedResult) => void
 }) {
+  const zh = lang === 'zh'
   const dialogRef = useRef<HTMLDialogElement>(null)
   const nameInputRef = useRef<HTMLInputElement>(null)
   const [seedCounter, setSeedCounter] = useState(0)
@@ -105,8 +109,8 @@ export function NewBotModal({
 
   const runtimeOptions = useMemo(() => {
     const base = [
-      { value: 'default', label: '聊天默认' },
-      { value: 'builtin', label: 'Kivio Agent（内置运行时）' },
+      { value: 'default', label: zh ? '聊天默认' : 'Chat default' },
+      { value: 'builtin', label: zh ? 'Kivio Agent（内置运行时）' : 'Kivio Agent (Built-in)' },
     ]
     for (const cli of cliAgents) {
       base.push({
@@ -115,7 +119,7 @@ export function NewBotModal({
       })
     }
     return base
-  }, [cliAgents])
+  }, [cliAgents, zh])
 
   const buildRuntimeSelection = (): BotRuntimeSelection => {
     if (runtimeChoice === 'default') {
@@ -187,7 +191,7 @@ export function NewBotModal({
         ref={dialogRef}
         className="kv-modal kv-bot-create-modal"
         style={{ ['--new-bot-band' as string]: color }}
-        aria-label="新建 bot"
+        aria-label={zh ? '新建 bot' : 'New bot'}
         onCancel={(e) => {
           e.preventDefault()
           handleClose()
@@ -207,9 +211,9 @@ export function NewBotModal({
         {/* 标题行 */}
         <div className="relative z-10 flex items-center justify-between">
           <h2 className="text-[15px] font-semibold text-neutral-900 dark:text-neutral-100">
-            新建 bot
+            {zh ? '新建 bot' : 'New bot'}
           </h2>
-          <IconButton size="sm" variant="ghost" label="关闭" onClick={handleClose}>
+          <IconButton size="sm" variant="ghost" label={zh ? '关闭' : 'Close'} onClick={handleClose}>
             <X size={15} />
           </IconButton>
         </div>
@@ -220,6 +224,7 @@ export function NewBotModal({
             <BotAvatarEditor
               avatar={avatar}
               color={color}
+              lang={lang}
               disabled={submitting}
               onChange={(nextAvatar, nextColor) => {
                 setAvatar(nextAvatar)
@@ -232,8 +237,8 @@ export function NewBotModal({
                 type="text"
                 maxLength={64}
                 value={name}
-                placeholder="名称"
-                aria-label="Bot 名称"
+                placeholder={zh ? '名称' : 'Name'}
+                aria-label={zh ? 'Bot 名称' : 'Bot name'}
                 aria-invalid={nameError || undefined}
                 onChange={(e) => {
                   setName(e.target.value)
@@ -243,7 +248,7 @@ export function NewBotModal({
               />
               {nameError && (
                 <p role="alert" className="mt-1 px-1 text-[11.5px] text-red-500">
-                  请先填写一个名称
+                  {zh ? '请先填写一个名称' : 'Please enter a name first'}
                 </p>
               )}
             </div>
@@ -255,7 +260,7 @@ export function NewBotModal({
               rows={4}
               value={purpose}
               onChange={setPurpose}
-              placeholder="它是谁，负责做什么（留空也可直接创建，首轮对话会自动引导建档）"
+              placeholder={zh ? '它是谁，负责做什么（留空也可直接创建，首轮对话会自动引导建档）' : 'Who is it and what does it handle? (Leave blank to create now — the first chat will help set it up.)'}
             />
             {purpose.length >= 800 && (
               <p className="mt-1 text-right text-[11px] tabular-nums text-neutral-400">
@@ -266,9 +271,9 @@ export function NewBotModal({
 
           {/* 智能体选择 */}
           <div className="space-y-1">
-            <span className="block text-[11.5px] font-medium text-neutral-500">智能体</span>
+            <span className="block text-[11.5px] font-medium text-neutral-500">{zh ? '智能体' : 'Agent'}</span>
             <Select
-              ariaLabel="选择底层智能体运行时"
+              ariaLabel={zh ? '选择底层智能体运行时' : 'Select agent runtime'}
               value={runtimeChoice}
               onChange={setRuntimeChoice}
               options={runtimeOptions}
@@ -279,13 +284,13 @@ export function NewBotModal({
           {template && (template.skills.length > 0 || template.schedules.length > 0) && (
             <div className="space-y-2 rounded-xl border border-neutral-200/80 bg-neutral-50/70 p-3 dark:border-neutral-800 dark:bg-neutral-800/40">
               <div className="flex items-center justify-between text-[11.5px] text-neutral-500">
-                <span>来自模板「{template.name}」的随附配置</span>
+                <span>{zh ? `来自模板「${template.name}」的随附配置` : `Included with the “${template.name}” template`}</span>
                 <button
                   type="button"
                   onClick={() => setTemplate(null)}
                   className="text-neutral-400 hover:text-neutral-600"
                 >
-                  清除模板标记
+                  {zh ? '清除模板标记' : 'Clear template'}
                 </button>
               </div>
               {template.skills.map((skill) => (
@@ -295,7 +300,7 @@ export function NewBotModal({
                     <span className="font-mono">{skill.name}</span>
                   </span>
                   <Toggle
-                    ariaLabel={`启用技能 ${skill.name}`}
+                    ariaLabel={zh ? `启用技能 ${skill.name}` : `Enable skill ${skill.name}`}
                     checked={keptSkills.has(skill.id)}
                     onChange={(checked) => {
                       setKeptSkills((prev) => {
@@ -312,10 +317,14 @@ export function NewBotModal({
                 <div className="flex items-center justify-between gap-2 text-[12px]">
                   <span className="flex min-w-0 items-center gap-1.5 truncate text-neutral-700 dark:text-neutral-200">
                     <Clock size={13} className="shrink-0 text-amber-500" />
-                    <span>预置 {template.schedules.length} 项定时任务（默认关闭）</span>
+                    <span>
+                      {zh
+                        ? `预置 ${template.schedules.length} 项定时任务（默认关闭）`
+                        : `${template.schedules.length} preset scheduled task${template.schedules.length > 1 ? 's' : ''} (off by default)`}
+                    </span>
                   </span>
                   <Toggle
-                    ariaLabel="创建预置定时任务"
+                    ariaLabel={zh ? '创建预置定时任务' : 'Create preset scheduled tasks'}
                     checked={includeSchedules}
                     onChange={setIncludeSchedules}
                   />
@@ -333,7 +342,7 @@ export function NewBotModal({
               onClick={() => setTemplatesOpen(true)}
             >
               <LayoutGrid size={14} />
-              <span>{template ? '更换模板' : '模板'}</span>
+              <span>{template ? (zh ? '更换模板' : 'Change template') : zh ? '模板' : 'Templates'}</span>
             </Button>
             <Button
               type="submit"
@@ -341,7 +350,7 @@ export function NewBotModal({
               size="sm"
               disabled={submitting}
             >
-              <span>{submitting ? '创建中…' : '创建'}</span>
+              <span>{submitting ? (zh ? '创建中…' : 'Creating…') : zh ? '创建' : 'Create'}</span>
               <KeyBadge>{submitKeys.join('')}</KeyBadge>
             </Button>
           </div>
@@ -350,6 +359,7 @@ export function NewBotModal({
 
       <BotTemplatesModal
         open={templatesOpen}
+        lang={lang}
         onClose={() => setTemplatesOpen(false)}
         onSelectTemplate={applyTemplate}
         onBlankWithQuery={(q) => {

@@ -2,7 +2,14 @@ import { createContext, useContext } from 'react'
 
 export type Lang = 'zh' | 'en'
 
-const scheduledWakeLabels = {
+// 两个语言各一份：之前把同一份英文对象 spread 进 zh，中文界面会直接显示英文。
+const scheduledWakeLabelsZh = {
+  chatNativeSchedule: '定时唤醒',
+  chatNativeScheduleDelay: '{n} 秒后',
+  chatWaitingForScheduledWake: '等待定时唤醒',
+}
+
+const scheduledWakeLabelsEn = {
   chatNativeSchedule: 'Scheduled wake',
   chatNativeScheduleDelay: 'In {n}s',
   chatWaitingForScheduledWake: 'Waiting for scheduled wake',
@@ -2073,6 +2080,7 @@ export const i18n = {
     chatWorktreeBranch: 'Worktree 分支：',
     chatReplyUnread: '回复已生成，未读',
     chatReplyFailed: '回复生成失败',
+    chatReplyFailedRetry: '回复生成失败，请稍后重试。',
     chatConversationActions: '对话操作',
     chatOpenProjectFolder: '打开项目文件夹',
     chatPickFolderFirst: '请先在项目设置中选择文件夹',
@@ -2162,6 +2170,13 @@ export const i18n = {
     chatOptimizePromptEmpty: '先输入要优化的问题',
     chatOptimizePromptSlash: '斜杠命令无需优化',
     chatOptimizePromptFailed: '问题优化失败',
+    chatSearchProvider: '搜索供应商',
+    chatSearchProviderSearchGroup: '搜索',
+    chatSearchProviderFetchGroup: 'Fetch 抓取',
+    chatSearchProviderFollowSearch: '跟随搜索源',
+    chatSearchProviderFollowSettings: '跟随设置默认',
+    chatSearchProviderNoneConfigured: '尚未配置任何搜索源，可在设置 → 网络搜索中添加',
+    chatSearchProviderReset: '本对话已覆盖搜索供应商，可在列表底部恢复默认',
     chatStopping: '正在停止',
     chatStopGenerating: '停止生成（Esc）',
     chatStopGeneratingShort: '停止生成',
@@ -2227,7 +2242,7 @@ export const i18n = {
     chatToolWarnings: '警告',
     chatToolDiagnostics: '诊断',
     chatToolActivitiesCount: '{n} 项活动',
-    ...scheduledWakeLabels,
+    ...scheduledWakeLabelsZh,
     chatToolStoppedCount: '{n} 项已停止',
     chatMdErrorDetails: '错误详情',
     chatMdCopyCode: '复制代码',
@@ -4949,6 +4964,7 @@ export const i18n = {
     chatWorktreeBranch: 'Worktree branch: ',
     chatReplyUnread: 'New reply, unread',
     chatReplyFailed: 'Reply failed',
+    chatReplyFailedRetry: 'The reply failed. Please try again.',
     chatConversationActions: 'Chat actions',
     chatOpenProjectFolder: 'Open project folder',
     chatPickFolderFirst: 'Pick a folder in project settings first',
@@ -5038,6 +5054,13 @@ export const i18n = {
     chatOptimizePromptEmpty: 'Type a question to optimize',
     chatOptimizePromptSlash: "Slash commands don't need optimizing",
     chatOptimizePromptFailed: 'Could not optimize the question',
+    chatSearchProvider: 'Search provider',
+    chatSearchProviderSearchGroup: 'Search',
+    chatSearchProviderFetchGroup: 'Fetch',
+    chatSearchProviderFollowSearch: 'Follow search provider',
+    chatSearchProviderFollowSettings: 'Follow settings default',
+    chatSearchProviderNoneConfigured: 'No search provider configured yet. Add one in Settings → Web search.',
+    chatSearchProviderReset: 'This conversation overrides the search provider; reset it at the bottom of the list.',
     chatStopping: 'Stopping',
     chatStopGenerating: 'Stop generating (Esc)',
     chatStopGeneratingShort: 'Stop generating',
@@ -5106,7 +5129,7 @@ export const i18n = {
     chatToolWarnings: 'Warnings',
     chatToolDiagnostics: 'Diagnostics',
     chatToolActivitiesCount: '{n} activities',
-    ...scheduledWakeLabels,
+    ...scheduledWakeLabelsEn,
     chatToolStoppedCount: '{n} stopped',
     chatMdErrorDetails: 'Error details',
     chatMdCopyCode: 'Copy code',

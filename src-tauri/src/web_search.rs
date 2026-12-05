@@ -15,6 +15,41 @@ pub use fetch::{
     fetch_web, format_web_fetch, provider_supports_fetch, resolved_fetch_provider, WebFetchPage,
 };
 
+/// 会话级搜索/Fetch 供应商覆盖：输入框旁选过之后，本对话优先于设置里的默认。
+/// 未选（`None`）时原样返回设置值，保证旧行为逐字节不变；未知/占位服务商不参与覆盖。
+pub fn with_conversation_override(
+    base: &LensWebSearchConfig,
+    overrides: Option<crate::chat::types::WebSearchProviderOverride>,
+) -> LensWebSearchConfig {
+    let Some(overrides) = overrides else {
+        return base.clone();
+    };
+    let usable = |provider: WebSearchProvider| {
+        (provider != WebSearchProvider::Unknown).then_some(provider)
+    };
+    let mut next = base.clone();
+    if let Some(provider) = overrides.provider.and_then(usable) {
+        next.provider = provider;
+    }
+    if let Some(fetch) = overrides.fetch_provider.and_then(usable) {
+        // 会话级 Fetch 覆盖只对真正支持抓取的供应商生效，否则回退到「跟随搜索源」。
+        if provider_supports_fetch(fetch) {
+            next.fetch_provider = Some(fetch);
+        }
+    }
+    next
+}
+
+/// 读会话上保存的覆盖值。读不到（已删/损坏）就当没选过。
+pub fn conversation_overrides(
+    app: &tauri::AppHandle,
+    conversation_id: &str,
+) -> Option<crate::chat::types::WebSearchProviderOverride> {
+    crate::chat::storage::load_conversation(app, conversation_id)
+        .ok()
+        .and_then(|conversation| conversation.web_search_providers)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebSearchResult {

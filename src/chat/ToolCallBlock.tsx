@@ -1,4 +1,4 @@
-import { type ComponentType, type ReactNode, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentType, type ReactNode, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useWorkDisclosure } from './workDisclosure'
 import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { Button } from '../components/Button'
@@ -11,7 +11,7 @@ import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import { normalizeToolCallStatus } from './toolStatus'
 import { formatToolResultPreview } from './toolResultPreview'
 import { hasAskUserStructuredContent, isAskUserToolName } from './askUserTools'
-import { antigravitySchedule, canonicalToolName, formatWorkDuration, isAcpToolCall, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, resolveToolBrand, summarizeToolGroup, toolCallDiffStats, toolDisplayArguments, toolRecordRawName, toolRecordId } from './segments'
+import { COMMAND_ARGUMENT_FIELDS, antigravitySchedule, canonicalToolName, formatWorkDuration, isAcpToolCall, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, resolveToolBrand, summarizeToolGroup, toolCallDiffStats, toolCommandText, toolDisplayArguments, toolRecordRawName, toolRecordId } from './segments'
 import { requestDockDiffPreview, requestDockPreview } from './dock/dockPreview'
 import { DiffView } from './dock/DiffView'
 import { knowledgeSearchHits, type KbHitView } from './knowledgeBaseHits'
@@ -34,6 +34,7 @@ import { ToolAccessIcon, ToolAgentIcon, ToolArtifactsIcon, ToolAskUserIcon, Tool
 import { ToolBrandIcon } from '../components/ToolBrandIcon'
 import { api } from '../api/tauri'
 import { HistoricalToolResult } from './HistoricalToolResult'
+import { useDeferredToolResultText } from './deferredToolResult'
 import { useLang, useT, type I18n } from '../components/i18n'
 import { automationHash, setHash } from './chatRoutes'
 import { loadAttachmentDataUrl } from './attachmentPreview'
@@ -1261,6 +1262,37 @@ function shellToolArguments(toolCall: ToolCallRecord, args: Record<string, unkno
     : null)
 }
 
+/** 命令类工具：内置 `bash` 与别名表归一到它的 `run_command`（execute / shell_command / container.exec …）。 */
+function isCommandTool(toolCall: ToolCallRecord): boolean {
+  const raw = toolRawName(toolCall)
+  return raw === 'bash' || raw === 'run_command'
+}
+
+/** 本次调用真正执行的命令（字符串或 argv 数组）；非命令工具返回空串。 */
+function toolInvocationCommand(toolCall: ToolCallRecord, args: Record<string, unknown> | null): string {
+  return isCommandTool(toolCall) ? toolCommandText(shellToolArguments(toolCall, args)).trim() : ''
+}
+
+/** 命令以外的参数：删掉 `command` / `cmd` / `script` 等同义字段，免得命令在参数里再重复一遍。 */
+function commandOptionArguments(args: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!args) return null
+  const options: Record<string, unknown> = { ...args }
+  for (const field of COMMAND_ARGUMENT_FIELDS) delete options[field]
+  return Object.keys(options).length ? options : null
+}
+
+/** 完整命令/输出弹窗里的输出原文：刻意不经过 formatToolResultPreview（那会把输出压成一行并截到 220 字）。 */
+function rawToolResultText(toolCall: ToolCallRecord): string {
+  const value = toolCall.result_preview ?? toolCall.resultPreview ?? toolCall.result ?? toolCall.output
+  if (value == null) return ''
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value, null, 2)
+  } catch {
+    return String(value)
+  }
+}
+
 /** 只取路径最后一段（Cursor 行内用文件名而非全路径）：`src/a/Lens.tsx` → `Lens.tsx`。 */
 function basename(path: string): string {
   const trimmed = path.trim().replace(/[\\/]+$/, '')
@@ -1391,9 +1423,10 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'bash':
       case 'run_command': {
         const commandArgs = shellToolArguments(toolCall, args)
+        // 命令可能是 argv 数组（codex 的 `shell`）或 `cmd` / `script`（其它 CLI），统一交给 toolCommandText。
         return compactText(firstString(
           commandArgs?.description,
-          unwrapShellCommand(firstString(commandArgs?.command)),
+          unwrapShellCommand(toolCommandText(commandArgs)),
           commandArgs?.job_id,
           commandArgs?.jobId,
           !toolCall.sensitive && isAcpToolCall(toolCall) ? toolRecordRawName(toolCall) : '',
@@ -1656,11 +1689,15 @@ function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
       return Object.keys(options).length ? `${target}\n\n${previewValue(options, 800)}` : target
     }
   }
-  if (!toolCall.sensitive && (rawName === 'bash' || rawName === 'run_command')) {
+  if (isCommandTool(toolCall)) {
     const commandArgs = shellToolArguments(toolCall, args)
-    if (typeof commandArgs?.command === 'string' && commandArgs.command.trim()) {
-      const { command, ...options } = commandArgs
-      return Object.keys(options).length ? `${command}\n\n${previewValue(options, 800)}` : command
+    const command = toolCommandText(commandArgs).trim()
+    if (command) {
+      // 内置 bash 自身 sensitive=true：命令始终展示，其余参数才受敏感度影响
+      // （敏感调用不展开额外参数，避免把 env 之类的东西印出来）。
+      if (toolCall.sensitive) return command
+      const options = commandOptionArguments(commandArgs)
+      return options ? `${command}\n\n${previewValue(options, 800)}` : command
     }
   }
   if (rawName === 'todo_write') {
@@ -1972,6 +2009,118 @@ function McpArgumentList({ entries }: { entries: McpArgumentEntry[] }) {
   )
 }
 
+function CopyTextButton({ text, label, copiedLabel }: { text: string; label: string; copiedLabel: string }) {
+  const [copied, setCopied] = useState(false)
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 1200)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+  return (
+    <Button
+      variant="ghost"
+      size="sm"
+      disabled={!text}
+      onClick={() => {
+        // 剪贴板在无权限 / 非安全上下文下不可用：静默失败，不打断阅读。
+        void navigator.clipboard?.writeText(text).then(() => setCopied(true), () => {})
+      }}
+    >
+      {copied ? copiedLabel : label}
+    </Button>
+  )
+}
+
+/** 「完整命令 + 完整输出」弹窗：命令与输出都按原文原样铺开（保留换行、不截断、不压行）。
+ *
+ *  命令太长、输出被折叠行压成一行时靠它看全貌；沿用 AppDialog 的 `.kv-modal` 外观与
+ *  showModal/焦点归还行为（AppDialog 只支持标题 + 纯文本消息，装不下两个等宽区块）。 */
+function CommandDialog({ title, command, output, deferred, onClose }: {
+  title: string
+  command: string
+  output: string
+  deferred?: ToolCallRecord['deferredToolResult']
+  onClose: () => void
+}) {
+  const zh = useLang() === 'zh'
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+  // 历史记录只存了引用：没读到原文时复用折叠预览那套懒加载（同一请求，不重复拉取）。
+  const { result: deferredResult } = useDeferredToolResultText(output ? undefined : deferred)
+  const deferredText = deferredResult && 'text' in deferredResult ? deferredResult.text : ''
+  const deferredError = deferredResult && 'error' in deferredResult ? deferredResult.error : ''
+  const outputText = output || deferredText || deferredError
+  const outputLabel = outputText
+    ? outputText
+    : deferred
+      ? (zh ? '加载中…' : 'Loading…')
+      : (zh ? '暂无输出' : 'No output yet')
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    if (!dialog.open) dialog.showModal()
+    return () => {
+      if (dialog.open) dialog.close()
+      previous?.focus()
+    }
+  }, [])
+
+  const mono = 'whitespace-pre-wrap break-words rounded-md bg-neutral-900/[0.04] p-2 font-mono text-[12px] leading-[1.5] text-neutral-700 dark:bg-white/[0.06] dark:text-neutral-200'
+
+  return (
+    <dialog
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      data-tauri-drag-region="false"
+      className="kv-modal"
+      // .kv-modal 默认 340px：这里要比它宽，用内联样式盖过类选择器的级联顺序问题。
+      style={{ width: 'min(880px, calc(100vw - 48px))', maxWidth: 'min(880px, calc(100vw - 48px))', maxHeight: 'calc(100vh - 64px)', overflow: 'auto' }}
+      onKeyDown={(event) => event.stopPropagation()}
+      onCancel={(event) => {
+        // Esc：交给 onClose 统一卸载，避免原生 dialog 自行关掉后状态不同步。
+        event.preventDefault()
+        onClose()
+      }}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <div className="flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-3">
+          <h2 id={titleId} className="kv-app-dialog-title">{title}</h2>
+          <Button variant="ghost" size="sm" onClick={onClose}>{zh ? '关闭' : 'Close'}</Button>
+        </div>
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">{zh ? '命令' : 'Command'}</div>
+            <CopyTextButton
+              text={command}
+              label={zh ? '复制命令' : 'Copy command'}
+              copiedLabel={zh ? '已复制' : 'Copied'}
+            />
+          </div>
+          <pre data-testid="command-text" className={`custom-scrollbar max-h-[30vh] overflow-auto ${mono}`}>{command}</pre>
+        </div>
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">{zh ? '输出' : 'Output'}</div>
+            <CopyTextButton
+              text={outputText}
+              label={zh ? '复制输出' : 'Copy output'}
+              copiedLabel={zh ? '已复制' : 'Copied'}
+            />
+          </div>
+          <pre data-testid="command-output" className={`custom-scrollbar max-h-[60vh] overflow-auto ${mono}`}>{outputLabel}</pre>
+        </div>
+      </div>
+    </dialog>
+  )
+}
+
 function DefaultToolCallBlock({
   toolCall,
   defaultOpen = false,
@@ -1989,6 +2138,18 @@ function DefaultToolCallBlock({
   const toolName = scheduleCall ? scheduleCallLabel(t, scheduleCall)
     : advisor ? 'Advisor' : webSearch?.provider ? `Web search · ${webSearch.provider}` : getToolName(t, toolCall)
   const args = useMemo(() => parsedArguments(toolCall), [toolCall])
+  // 命令类工具：命令单独成块（可点开完整命令/输出），参数区只留其余参数。
+  const command = useMemo(() => toolInvocationCommand(toolCall, args), [toolCall, args])
+  // 敏感调用的额外参数不展开（保持原有处理，不新印 env / 密钥）。
+  const commandOptionsPreview = useMemo(
+    () => (command && !toolCall.sensitive
+      ? previewValue(commandOptionArguments(shellToolArguments(toolCall, args)), 800)
+      : ''),
+    [command, toolCall, args],
+  )
+  const [commandDialogOpen, setCommandDialogOpen] = useState(false)
+  const zh = useLang() === 'zh'
+  const commandActionLabel = zh ? '查看完整命令与输出' : 'View full command and output'
   const mcpArgEntries = useMemo(
     () => (mcp && !isKivioToolDraft(toolCall) ? mcpArgumentEntries(args) : []),
     [mcp, toolCall, args],
@@ -2063,6 +2224,9 @@ function DefaultToolCallBlock({
   }, [otherDetails, mcp, mcpArgEntries.length, args, argumentSummary, t, toolCall])
   const hasDetails = otherDetails || mcpArgEntries.length > 0 || Boolean(soleArgumentPreview)
   const canPreview = Boolean((previewPath && target) || (hasDiff && (target || inlineStats)))
+  // 折叠行里显示的正是命令本身时，才把这段文本做成可点按钮：有 description 时行内显示的是人话，
+  // 命令只在展开体里出现（否则同一行里会同时挂两段文字）。
+  const rowCommand = command && !canPreview && target === compactText(unwrapShellCommand(command), 160) ? command : ''
   const stats = inlineStats && <InlineDiffStats {...inlineStats} />
 
   return (
@@ -2082,10 +2246,22 @@ function DefaultToolCallBlock({
             <span className={`font-medium text-neutral-700${status === 'running' ? ' chat-motion-tool-shimmer' : ''}`}>
               {toolName || t.toolCardFallbackName}
             </span>
-            {target && !canPreview && <span className="ms-1.5 text-neutral-400 dark:text-neutral-500">{' '}{target}</span>}
+            {target && !canPreview && !rowCommand && <span className="ms-1.5 text-neutral-400 dark:text-neutral-500">{' '}{target}</span>}
           </span>
           {hasDetails && <ChevronDown aria-hidden size={12} className={`shrink-0 text-neutral-400 transition-transform ${open ? 'rotate-180' : ''}`} />}
         </button>
+        {rowCommand && (
+          // 同行内的命令可点开（button 不能在 disclosure 的 button 里，故做成兄弟节点，间距与 ms-1.5 等价）。
+          <button
+            type="button"
+            title={rowCommand}
+            aria-label={`${commandActionLabel}: ${target}`}
+            onClick={() => setCommandDialogOpen(true)}
+            className="min-w-0 truncate rounded-md font-mono text-[13px]/5 text-neutral-400 transition-colors hover:text-neutral-700 focus-visible:text-neutral-700 dark:text-neutral-500 dark:hover:text-neutral-300"
+          >
+            {target}
+          </button>
+        )}
         {canPreview ? (
           <Button
             variant="ghost"
@@ -2111,12 +2287,31 @@ function DefaultToolCallBlock({
               ? ''
               : (mcp && args && Object.keys(args).length === 0)
                 ? ''
-                : (argumentSummary || soleArgumentPreview || getArgumentPreview(t, toolCall))
+                // 命令单独成块展示，参数区只留其余参数（避免命令重复）。
+                : command
+                  ? commandOptionsPreview
+                  : (argumentSummary || soleArgumentPreview || getArgumentPreview(t, toolCall))
             const argDiff = edits.length ? argEditDiff(edits) : ''
             return <div className="mt-1.5 ml-1.5 space-y-1.5 border-l border-neutral-900/[0.08] pl-2.5">
               {mcp && (
                 <div className="font-mono text-[11px] text-neutral-400 dark:text-neutral-500">
                   {formatMcpSubtitle(mcp)}
+                </div>
+              )}
+              {command && (
+                <div>
+                  <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
+                    {zh ? '命令' : 'Command'}
+                  </div>
+                  <button
+                    type="button"
+                    title={command}
+                    aria-label={`${commandActionLabel}: ${command}`}
+                    onClick={() => setCommandDialogOpen(true)}
+                    className="block w-full whitespace-pre-wrap break-words rounded-md text-left font-mono text-[12px] leading-[1.5] text-neutral-500 transition-colors hover:text-neutral-700 focus-visible:text-neutral-700 dark:text-neutral-400 dark:hover:text-neutral-200"
+                  >
+                    {command}
+                  </button>
                 </div>
               )}
               {showStructuredMcpArgs ? (
@@ -2189,6 +2384,16 @@ function DefaultToolCallBlock({
             </div>
           }}
         </ChatDisclosureBody>
+      )}
+
+      {commandDialogOpen && command && (
+        <CommandDialog
+          title={toolName || t.toolCardFallbackName}
+          command={command}
+          output={rawToolResultText(toolCall)}
+          deferred={toolCall.deferredToolResult}
+          onClose={() => setCommandDialogOpen(false)}
+        />
       )}
     </div>
   )

@@ -33,6 +33,7 @@ import type {
   PendingAttachment,
 } from './types'
 import type { ThinkingLevel, WebSearchMode, ModelRef, AdditionalDirectory } from './types'
+import type { WebSearchProviderOverride } from './types'
 import { assistantToolPolicy, type CliImportResult, type ImportableCliSession } from './types'
 
 export type { AgentRuntimeConfig }
@@ -849,6 +850,7 @@ const mockChatApi = {
       knowledgeBaseIds?: string[]
       attachKnowledgeBaseIds?: string[]
       additionalDirectories?: AdditionalDirectory[]
+      webSearchProviders?: WebSearchProviderOverride | null
     }
   ): Promise<Conversation> {
     const conversations = loadMockConversations()
@@ -923,6 +925,18 @@ const mockChatApi = {
     if (updates.additionalDirectories !== undefined) {
       conversation.additional_directories = updates.additionalDirectories
       conversation.additionalDirectories = updates.additionalDirectories
+    }
+    if (updates.webSearchProviders) {
+      // 空对象 / 字段全空 = 清除覆盖，回退设置默认（与后端语义一致）；null = 不动。
+      const next = updates.webSearchProviders
+      const override = next?.provider || next?.fetchProvider
+        ? {
+            ...(next.provider ? { provider: next.provider } : {}),
+            ...(next.fetchProvider ? { fetchProvider: next.fetchProvider } : {}),
+          }
+        : null
+      conversation.web_search_providers = override
+      conversation.webSearchProviders = override
     }
     if (updates.providerId !== undefined || updates.model !== undefined) recordMockHandoff(conversations[index], conversation)
     const contextState = estimateMockContext(conversation)
@@ -1904,6 +1918,8 @@ export const chatApi = {
       additionalDirectories?: AdditionalDirectory[]
       thinkingLevel?: ThinkingLevel | null
       webSearchMode?: WebSearchMode | null
+      /** 本对话的搜索源覆盖：`{}` = 清除回退设置默认；未传 / null = 不动。 */
+      webSearchProviders?: WebSearchProviderOverride | null
       replyModels?: ModelRef[]
     }
   ): Promise<Conversation> {
@@ -1913,6 +1929,7 @@ export const chatApi = {
     const hasSetUpdate = 'setId' in updates
     const hasThinkingUpdate = 'thinkingLevel' in updates
     const hasWebSearchUpdate = 'webSearchMode' in updates
+    const hasWebSearchProvidersUpdate = 'webSearchProviders' in updates
     const result = await invoke<{ success: boolean; conversation: Conversation }>(
       'chat_update_conversation',
       {
@@ -1935,6 +1952,8 @@ export const chatApi = {
         thinkingLevel: hasThinkingUpdate ? updates.thinkingLevel ?? '' : undefined,
         // 会话级三态联网搜索（任务 07-23）：null/未知 → 空串，后端回退全局开关。
         webSearchMode: hasWebSearchUpdate ? updates.webSearchMode ?? '' : undefined,
+        // 本对话的搜索源覆盖：`{}` 会序列化后到达后端并清空；未传 / null = 不动。
+        webSearchProviders: hasWebSearchProvidersUpdate ? updates.webSearchProviders ?? undefined : undefined,
         // 多模型一问多答（任务 06-30）：持久化会话级多答模型集（决策 D2/D4）。
         replyModels: updates.replyModels,
       }

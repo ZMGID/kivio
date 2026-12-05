@@ -192,7 +192,11 @@ describe('RightDock tabs', () => {
     render(<DockHarness />)
     act(() => requestDockSubagent({ conversationId: 'another', agentId: 'Scout' }))
     expect(screen.queryByRole('region', { name: 'Review tests' })).not.toBeInTheDocument()
+    // 取消自动弹侧边后：点时间线里的子代理只记住选中项，不替用户展开 dock。
     fireEvent.click(screen.getByRole('button', { name: 'Review tests 已完成' }))
+    expect(screen.queryByRole('region', { name: 'Review tests' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Toggle dock' }))
+    fireEvent.click(screen.getByText('任务'))
     expect(await screen.findByText('Checked the tests.')).toBeVisible()
     expect(screen.getByRole('region', { name: 'Review tests' }).closest('aside')).not.toBeNull()
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()

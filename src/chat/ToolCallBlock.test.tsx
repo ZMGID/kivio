@@ -226,7 +226,8 @@ describe('Kivio-server tool icons', () => {
       toolCalls: [{ tool: 'Kivio-server.html_render', status: 'running' }],
     } } } },
   ] satisfies Partial<ToolCallRecord>[])('recognizes server identity from record metadata: %j', metadata => {
-    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'execute', source: 'external_cli', ...metadata })} />)
+    // 工具名取一个未归类的名字：`execute` 现在别名到 bash（有自己的终端图标），不再是「无图标」样本。
+    const { container } = render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'custom_tool', source: 'external_cli', ...metadata })} />)
     expect(container.querySelector('img')).toHaveAttribute('src', '/kivio-server.png')
   })
 
@@ -698,10 +699,78 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    const button = screen.getByRole('button', { name: /Run/ })
-    expect(within(button).getByText('Run')).toBeInTheDocument()
-    expect(within(button).getByText('npm test')).toBeInTheDocument()
-    expect(within(button).queryByText(/exit_code/)).not.toBeInTheDocument()
+    const row = screen.getByRole('button', { name: /Run/ })
+    expect(within(row).getByText('Run')).toBeInTheDocument()
+    expect(within(row).queryByText(/exit_code/)).not.toBeInTheDocument()
+    // 命令是可点开完整命令/输出的独立按钮（button 不能套在 disclosure 的 button 里）。
+    expect(screen.getByRole('button', { name: '查看完整命令与输出: npm test' })).toHaveTextContent('npm test')
+  })
+
+  it.each([
+    { command: ['bash', '-lc', 'git status --short'], label: 'git status --short' },
+    { command: ['npm', 'run', 'build'], label: 'npm run build' },
+  ])('shows the argv command $label as the bash target', ({ command, label }) => {
+    render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'bash', source: 'native', arguments: { command } })} />)
+    expect(screen.getByText(label, { exact: true })).toBeVisible()
+  })
+
+  it.each(['execute_command', 'container.exec'])('treats %s as a command tool instead of a JSON fallback', async (toolName) => {
+    const user = userEvent.setup()
+    render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName,
+          source: 'native',
+          arguments: { command: 'pnpm lint' },
+          result_preview: 'exit_code: 0',
+        })}
+      />,
+    )
+    expect(screen.queryByText(/"command"/)).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Run' }))
+    // 折叠行与展开体的命令块都显示命令原文。
+    expect(screen.getAllByText('pnpm lint')).toHaveLength(2)
+  })
+
+  it('keeps a sensitive bash command visible without exposing its extra arguments', () => {
+    const { container } = render(
+      <ToolCallBlock
+        defaultOpen
+        toolCall={buildToolCall({
+          toolName: 'bash',
+          source: 'native',
+          sensitive: true,
+          arguments: { command: 'rm -rf dist && npm run build', env: { GITHUB_TOKEN: 'secret-token' } },
+        })}
+      />,
+    )
+    expect(screen.getAllByText('rm -rf dist && npm run build').length).toBeGreaterThan(0)
+    expect(container).not.toHaveTextContent('secret-token')
+    expect(container).not.toHaveTextContent('GITHUB_TOKEN')
+  })
+
+  it('opens the full command and untruncated output from the command in the collapsed row', async () => {
+    const user = userEvent.setup()
+    const command = 'for f in src/**/*.ts; do echo "$f"; done'
+    const output = Array.from({ length: 30 }, (_, index) => `line ${index}: ${'x'.repeat(60)}`).join('\n')
+    render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'bash',
+          source: 'native',
+          arguments: { command },
+          result_preview: output,
+        })}
+      />,
+    )
+    await user.click(screen.getByRole('button', { name: '查看完整命令与输出: for f in src/**/*.ts; do echo "$f"; done' }))
+    const dialog = screen.getByRole('dialog')
+    expect(dialog).toHaveAccessibleName('Run')
+    expect(within(dialog).getByTestId('command-text').textContent).toBe(command)
+    // 折叠行把输出压成一行；弹窗里必须是逐字原文，不被截断。
+    expect(within(dialog).getByTestId('command-output').textContent).toBe(output)
+    expect(within(dialog).getByRole('button', { name: '复制命令' })).toBeVisible()
+    expect(within(dialog).getByRole('button', { name: '复制输出' })).toBeVisible()
   })
 
   it('updates a Claude Code Task row from live subagent events through completion', async () => {
@@ -1193,9 +1262,10 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    const button = screen.getByRole('button')
-    expect(within(button).getByText('git log --oneline -5')).toBeInTheDocument()
-    expect(within(button).queryByText(/pwsh\.exe/)).not.toBeInTheDocument()
+    // 命令是折叠行里独立的可点按钮（title 里保留原始包装，可见文本只留真正的命令）。
+    const command = screen.getByRole('button', { name: '查看完整命令与输出: git log --oneline -5' })
+    expect(command).toHaveTextContent('git log --oneline -5')
+    expect(command).not.toHaveTextContent(/pwsh\.exe/)
   })
 
   it('maps claude Bash to Run + the command', () => {

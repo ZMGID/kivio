@@ -684,6 +684,16 @@ pub struct AgentHandoff {
     pub to: AgentIdentity,
 }
 
+/// 会话级搜索/Fetch 供应商覆盖。两个字段各自独立：只选搜索源时 `fetch_provider` 仍跟随设置。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WebSearchProviderOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::settings::WebSearchProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_provider: Option<crate::settings::WebSearchProvider>,
+}
+
 /// 会话级联网搜索模式（任务 07-23）。
 /// - `Off`：不联网。
 /// - `Builtin`：模型原生内置搜索（仅部分 provider 支持，按 `api_format` 判定）。
@@ -877,6 +887,10 @@ pub struct Conversation {
     /// 会话级联网搜索模式（任务 07-23）。`None` = 未设置，运行时回退全局 `nativeTools.webSearch`。
     #[serde(default)]
     pub web_search_mode: Option<WebSearchMode>,
+    /// 会话级搜索/Fetch 供应商覆盖（输入框旁的选择器）。`None` = 完全跟随设置里的默认。
+    /// 只影响本对话的 `web_search` / `web_fetch` 工具，不改全局设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search_providers: Option<WebSearchProviderOverride>,
     /// 多模型一问多答（任务 06-30，决策 D2）：会话级持久化的多答模型集合（上限 4）。
     /// 空或单元素 = 单模型现状。一条 user 消息会 fan-out 给这些模型并发回答。
     #[serde(default)]

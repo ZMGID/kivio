@@ -27,7 +27,8 @@ describe('tool activity in the message timeline', () => {
     expect(row).toHaveTextContent('npm test')
     expect(screen.queryByText('First contents')).not.toBeInTheDocument()
     fireEvent.click(row)
-    fireEvent.click(screen.getByRole('button', { name: 'Run npm test' }))
+    // 命令在折叠行里是独立的按钮，展开要点工具名那一行。
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
     expect(screen.getByText('Tests running')).toBeVisible()
     rerender(<MessageBubble message={{ ...pending, content: 'Done', stream_outcome: 'completed',
       tool_calls: [{ ...command, status: 'completed', result_preview: 'Tests passed' }, read],
@@ -38,7 +39,8 @@ describe('tool activity in the message timeline', () => {
     expect(screen.queryByText('Tests passed')).not.toBeInTheDocument()
     fireEvent.click(work)
     fireEvent.click(activityButton(container))
-    fireEvent.click(screen.getByRole('button', { name: 'Run npm test' }))
+    // 命令在折叠行里是独立的按钮，展开要点工具名那一行。
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
     expect(screen.getByText('Tests passed')).toBeVisible()
     expect(screen.getByText('Done').closest('[aria-label="过程分组"]')).toBeNull()
   })
@@ -129,6 +131,6 @@ describe('tool activity in the message timeline', () => {
     expect(activityButton(container)).toBe(row)
     expect(screen.getByTestId('reasoning-text')).toBe(fullThought)
     expect(fullThought).toBeVisible()
-    expect(screen.getByRole('button', { name: 'Run npm test' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Run' })).toBeVisible()
   })
 })

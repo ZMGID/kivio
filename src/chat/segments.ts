@@ -73,6 +73,17 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   runshellcommand: 'bash',
   runterminalcmd: 'bash',
   runterminalcommand: 'bash',
+  // 各家 CLI 的命令执行工具名：opencode `execute_command`、codex 容器 `container.exec`（折叠后仍带点）、
+  // gemini `local_shell`、通用 `exec` / `execute`。`run` / `command` / `spawn` 太宽泛，不收。
+  execute: 'bash',
+  exec: 'bash',
+  executecommand: 'bash',
+  shellcommand: 'bash',
+  shellexec: 'bash',
+  localshell: 'bash',
+  commandexecution: 'bash',
+  containerexec: 'bash',
+  'container.exec': 'bash',
   executecode: 'eval',
   writestdin: 'write_stdin',
   commandstatus: 'command_status',
@@ -482,9 +493,32 @@ function acpToolAction(frame: Record<string, unknown> | null, title: string): st
   }
 }
 
+/** 命令参数可能是字符串，也可能是 argv 数组（codex 的 `shell` 传 `["bash","-lc","ls"]`）。 */
+export function commandText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (!Array.isArray(value)) return ''
+  return value
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map(item => item.trim())
+    .join(' ')
+}
+
+/** 可能承载命令的参数名，按优先级排列（`CommandLine` 是 Gemini ACP 的原始字段）。 */
+export const COMMAND_ARGUMENT_FIELDS = ['command', 'CommandLine', 'commandLine', 'command_line', 'cmd', 'script'] as const
+
+/** 参数里的完整命令：`command` 优先，再退到 `cmd` / `script` / `commandLine`（字符串或 argv 数组）。 */
+export function toolCommandText(args: Record<string, unknown> | null | undefined): string {
+  if (!args) return ''
+  for (const field of COMMAND_ARGUMENT_FIELDS) {
+    const text = commandText(args[field])
+    if (text.trim()) return text
+  }
+  return ''
+}
+
 function acpCommand(input: Record<string, unknown>): string | undefined {
-  return [input.CommandLine, input.command, input.commandLine, input.command_line]
-    .map(recordString).find(value => value.trim())
+  const command = toolCommandText(input)
+  return command.trim() ? command : undefined
 }
 
 function joinedStringList(value: unknown): string {
@@ -535,8 +569,11 @@ export function toolDisplayArguments(toolCall: ToolCallRecord): Record<string, u
   if (input) {
     const command = acpCommand(input)
     if (command) {
+      // 归一到 `command`，其余同义字段删掉，参数预览里不会重复出现同一条命令。
       args.command = command
-      for (const key of ['CommandLine', 'commandLine', 'command_line']) delete args[key]
+      for (const field of COMMAND_ARGUMENT_FIELDS) {
+        if (field !== 'command') delete args[field]
+      }
     }
     if (input.Query && !args.query) args.query = input.Query
     if (input.search_term && !args.query) args.query = input.search_term

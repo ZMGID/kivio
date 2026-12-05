@@ -5,23 +5,31 @@ import type { BotTemplate, BotTemplateCategory } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
 import { SearchInput } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
+import type { Lang } from '../../components/i18n'
 import { BotAvatar } from './BotAvatar'
 import { botErrorMessage } from './botsStore'
 
-const CATEGORY_LABELS: Record<'all' | BotTemplateCategory, string> = {
-  all: '全部',
-  daily: '日常与效率',
-  coding: '研发与项目',
-  content: '内容与数据',
+const CATEGORY_LABELS: Record<'all' | BotTemplateCategory, { zh: string; en: string }> = {
+  all: { zh: '全部', en: 'All' },
+  daily: { zh: '日常与效率', en: 'Everyday & Productivity' },
+  coding: { zh: '研发与项目', en: 'Engineering & Projects' },
+  content: { zh: '内容与数据', en: 'Content & Data' },
+}
+
+function categoryLabel(cat: 'all' | BotTemplateCategory, zh: boolean): string {
+  const entry = CATEGORY_LABELS[cat]
+  return zh ? entry.zh : entry.en
 }
 
 export function BotTemplatesModal({
   open,
+  lang,
   onClose,
   onSelectTemplate,
   onBlankWithQuery,
 }: {
   open: boolean
+  lang: Lang
   onClose: () => void
   onSelectTemplate: (template: BotTemplate) => void
   onBlankWithQuery?: (query: string) => void
@@ -31,6 +39,7 @@ export function BotTemplatesModal({
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState<'all' | BotTemplateCategory>('all')
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const zh = lang === 'zh'
 
   useEffect(() => {
     const node = dialogRef.current
@@ -75,7 +84,7 @@ export function BotTemplatesModal({
     <dialog
       ref={dialogRef}
       className="kv-modal kv-bot-templates-modal"
-      aria-label="Bot 模板库"
+      aria-label={zh ? 'Bot 模板库' : 'Bot template library'}
       onCancel={(e) => {
         e.preventDefault()
         onClose()
@@ -89,14 +98,14 @@ export function BotTemplatesModal({
         <div className="space-y-2.5 border-b border-neutral-200/70 p-3 dark:border-neutral-800">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-neutral-900 dark:text-neutral-100">
-              选择数字员工模板
+              {zh ? '选择数字员工模板' : 'Choose a Bot template'}
             </span>
           </div>
           <SearchInput
             value={query}
             onChange={setQuery}
-            clearLabel="清空搜索"
-            placeholder="搜索模板职责…"
+            clearLabel={zh ? '清空搜索' : 'Clear search'}
+            placeholder={zh ? '搜索模板职责…' : 'Search templates…'}
           />
           <div className="flex flex-wrap gap-1">
             {(['all', 'daily', 'coding', 'content'] as const).map((cat) => (
@@ -110,7 +119,7 @@ export function BotTemplatesModal({
                     : 'bg-neutral-200/60 text-neutral-600 hover:bg-neutral-200 dark:bg-neutral-800 dark:text-neutral-400'
                 }`}
               >
-                {CATEGORY_LABELS[cat]}
+                {categoryLabel(cat, zh)}
               </button>
             ))}
           </div>
@@ -120,10 +129,12 @@ export function BotTemplatesModal({
           {filtered.length === 0 ? (
             <div className="flex flex-col items-center gap-2.5 px-4 py-10 text-center">
               <p className="text-[13px] font-medium text-neutral-700 dark:text-neutral-300">
-                没有匹配「{query.trim()}」的模板
+                {zh ? `没有匹配「${query.trim()}」的模板` : `No templates match “${query.trim()}”`}
               </p>
               <p className="text-[12px] text-neutral-500">
-                可以直接创建一个空白数字员工，把你的需求填进职责框即可。
+                {zh
+                  ? '可以直接创建一个空白数字员工，把你的需求填进职责框即可。'
+                  : 'You can also start from a blank Bot and describe what you need in the purpose field.'}
               </p>
               <div className="flex gap-2">
                 {onBlankWithQuery && query.trim() && (
@@ -134,11 +145,11 @@ export function BotTemplatesModal({
                       onClose()
                     }}
                   >
-                    用「{query.trim()}」直接创建
+                    {zh ? `用「${query.trim()}」直接创建` : `Create with “${query.trim()}”`}
                   </Button>
                 )}
                 <Button size="sm" variant="ghost" onClick={() => setQuery('')}>
-                  清空搜索
+                  {zh ? '清空搜索' : 'Clear search'}
                 </Button>
               </div>
             </div>
@@ -193,17 +204,17 @@ export function BotTemplatesModal({
                   <h2 className="truncate text-[16px] font-semibold text-neutral-900 dark:text-neutral-100">
                     {activeTemplate.name}
                   </h2>
-                  <BadgeCheck size={15} className="shrink-0 text-blue-500" aria-label="内置精选模板" />
+                  <BadgeCheck size={15} className="shrink-0 text-blue-500" aria-label={zh ? '内置精选模板' : 'Built-in curated template'} />
                 </div>
                 <p className="mt-0.5 text-[12px] text-neutral-500">
-                  {CATEGORY_LABELS[activeTemplate.category]} · 内置精选模板
+                  {categoryLabel(activeTemplate.category, zh)} · {zh ? '内置精选模板' : 'Built-in curated template'}
                 </p>
               </div>
             </div>
           ) : (
             <div />
           )}
-          <IconButton size="sm" variant="ghost" label="关闭模板库" onClick={onClose}>
+          <IconButton size="sm" variant="ghost" label={zh ? '关闭模板库' : 'Close template library'} onClick={onClose}>
             <X size={15} />
           </IconButton>
         </div>
@@ -226,7 +237,7 @@ export function BotTemplatesModal({
                   <span className="font-medium text-neutral-800 dark:text-neutral-200">
                     {activeTemplate.name}
                   </span>
-                  <span>在主对话中的汇报示例</span>
+                  <span>{zh ? '在主对话中的汇报示例' : 'Sample update in the main chat'}</span>
                 </div>
                 <div className="space-y-1.5 text-[12.5px] leading-relaxed text-neutral-700 dark:text-neutral-200">
                   {activeTemplate.examples.map((ex, idx) => (
@@ -237,7 +248,7 @@ export function BotTemplatesModal({
 
               {/* 首次对话会先做什么 */}
               <section className="space-y-1">
-                <h3 className="text-[12px] font-medium text-neutral-500">创建后首轮交互</h3>
+                <h3 className="text-[12px] font-medium text-neutral-500">{zh ? '创建后首轮交互' : 'First conversation after creation'}</h3>
                 <p className="text-[13px] leading-relaxed text-neutral-800 dark:text-neutral-200">
                   {activeTemplate.firstChat}
                 </p>
@@ -247,7 +258,7 @@ export function BotTemplatesModal({
               {(activeTemplate.skills.length > 0 || activeTemplate.schedules.length > 0) && (
                 <section className="space-y-2">
                   <h3 className="text-[12px] font-medium text-neutral-500">
-                    随附配置（定时任务默认关闭，聊清楚后再开启）
+                    {zh ? '随附配置（定时任务默认关闭，聊清楚后再开启）' : 'Included setup (scheduled tasks stay off until you turn them on)'}
                   </h3>
                   <ul className="divide-y divide-neutral-200/70 rounded-xl border border-neutral-200/80 px-3.5 dark:divide-neutral-800 dark:border-neutral-800">
                     {activeTemplate.skills.map((skill) => (
@@ -261,7 +272,7 @@ export function BotTemplatesModal({
                             <div className="text-[11.5px] text-neutral-500">{skill.line}</div>
                           </div>
                         </div>
-                        <span className="shrink-0 text-[11px] text-neutral-400">专属技能</span>
+                        <span className="shrink-0 text-[11px] text-neutral-400">{zh ? '专属技能' : 'Bot skill'}</span>
                       </li>
                     ))}
                     {activeTemplate.schedules.map((sched) => (
@@ -276,7 +287,7 @@ export function BotTemplatesModal({
                           </div>
                         </div>
                         <span className="shrink-0 rounded-full bg-neutral-100 px-2 py-0.5 text-[11px] text-neutral-500 dark:bg-neutral-800">
-                          默认关闭
+                          {zh ? '默认关闭' : 'Off by default'}
                         </span>
                       </li>
                     ))}
@@ -287,10 +298,10 @@ export function BotTemplatesModal({
 
             <div className="flex items-center justify-end gap-2 border-t border-neutral-200/70 px-6 py-3.5 dark:border-neutral-800">
               <Button variant="ghost" onClick={onClose}>
-                取消
+                {zh ? '取消' : 'Cancel'}
               </Button>
               <Button variant="primary" onClick={() => onSelectTemplate(activeTemplate)}>
-                使用此模板…
+                {zh ? '使用此模板…' : 'Use this template…'}
               </Button>
             </div>
           </>
