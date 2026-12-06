@@ -234,16 +234,6 @@ pub fn chat_window_apply_mica(window: WebviewWindow, dark: bool) -> bool {
                 }
             }
         };
-        // 先试 Blur-behind：DWM 直接模糊窗口背后的桌面，深色壁纸下比 Mica（只取壁纸平均色、
-        // 与主题深灰几乎同色）明显得多——这也是「开关打开只有颜色变化、透不出壁纸」的正面解法。
-        let blur_tint = if dark { (0u8, 0u8, 0u8, 0u8) } else { (255u8, 255u8, 255u8, 0u8) };
-        match window_vibrancy::apply_blur(&window, Some(blur_tint)) {
-            Ok(()) => {
-                log(&format!("blur ok (dark={dark})"));
-                return true;
-            }
-            Err(error) => log(&format!("blur failed: {error}")),
-        }
         match window_vibrancy::apply_mica(&window, Some(dark)) {
             Ok(()) => {
                 log(&format!("mica ok (dark={dark})"));
