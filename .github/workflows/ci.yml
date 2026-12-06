@@ -7,8 +7,6 @@ on:
         description: Commit verified and built by the release workflow
         type: string
         required: true
-  # 手动跑一遍完整门禁（任意分支）：发布流程只跑 tag/main，日常分支没地方验证。
-  workflow_dispatch:
   pull_request:
     paths-ignore:
       - '**.md'

@@ -195,22 +195,8 @@ pub fn chat_window_apply_mica(window: WebviewWindow, dark: bool) -> bool {
         match window_vibrancy::apply_mica(&window, Some(dark)) {
             Ok(()) => true,
             Err(error) => {
-                // Mica 在部分 Win11 机器/显卡驱动/远程会话上会被 DWM 拒绝，但 Acrylic 常常还能上。
-                // 以前这里只打一行 stderr（便携版没控制台＝完全不可见），用户侧表现就是
-                // 「半透明开关打开了、闪一下、再没有任何变化」。按 Mica → Acrylic 降级。
-                eprintln!("[chat-window] failed to apply Mica: {error}; trying Acrylic");
-                let tint = if dark {
-                    (18u8, 18u8, 18u8, 170u8)
-                } else {
-                    (240u8, 240u8, 240u8, 170u8)
-                };
-                match window_vibrancy::apply_acrylic(&window, Some(tint)) {
-                    Ok(()) => true,
-                    Err(fallback) => {
-                        eprintln!("[chat-window] failed to apply Acrylic: {fallback}");
-                        false
-                    }
-                }
+                eprintln!("[chat-window] failed to apply Mica: {error}");
+                false
             }
         }
     }
