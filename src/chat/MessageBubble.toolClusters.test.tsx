@@ -27,18 +27,20 @@ describe('tool activity in the message timeline', () => {
     expect(row).toHaveTextContent('npm test')
     expect(screen.queryByText('First contents')).not.toBeInTheDocument()
     fireEvent.click(row)
-    fireEvent.click(screen.getByRole('button', { name: 'Run npm test' }))
+    // 命令在折叠行里是独立的按钮，展开要点工具名那一行。
+    fireEvent.click(screen.getByRole('button', { name: /^Run( |$)/ }))
     expect(screen.getByText('Tests running')).toBeVisible()
     rerender(<MessageBubble message={{ ...pending, content: 'Done', stream_outcome: 'completed',
       tool_calls: [{ ...command, status: 'completed', result_preview: 'Tests passed' }, read],
       segments: [...pending.segments!, { id: 'final', kind: 'text', phase: 'synthesis', order: 2, text: 'Done' }],
     }} />)
-    const work = screen.getByRole('button', { name: /^Worked/ })
+    const work = screen.getByRole('button', { name: /^已工作/ })
     expect(work).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByText('Tests passed')).not.toBeInTheDocument()
     fireEvent.click(work)
     fireEvent.click(activityButton(container))
-    fireEvent.click(screen.getByRole('button', { name: 'Run npm test' }))
+    // 命令在折叠行里是独立的按钮，展开要点工具名那一行。
+    fireEvent.click(screen.getByRole('button', { name: /^Run( |$)/ }))
     expect(screen.getByText('Tests passed')).toBeVisible()
     expect(screen.getByText('Done').closest('[aria-label="过程分组"]')).toBeNull()
   })
@@ -50,7 +52,7 @@ describe('tool activity in the message timeline', () => {
       tool_calls: [pending.tool_calls![0], { ...command, status: 'cancelled' }],
       segments: [...pending.segments!, { id: 'final', kind: 'text', phase: 'synthesis', order: 2, text: 'Unable to finish' }],
     }} />)
-    const work = screen.getByRole('button', { name: /^Worked/ })
+    const work = screen.getByRole('button', { name: /^已工作/ })
     expect(work).toHaveAttribute('aria-expanded', 'false')
     expect(within(work).queryByText(/失败/)).toBeNull()
     expect(within(work).getByText('1 项已停止或跳过')).toBeVisible()
@@ -66,7 +68,7 @@ describe('tool activity in the message timeline', () => {
     const segments = message([...reads, last]).segments!
     segments.splice(128, 0, { id: 'boundary', kind: 'text', phase: 'tool_loop', order: 127.5, text: 'Moving on' })
     const { container } = render(<MessageBubble message={message([...reads, last], segments)} />)
-    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
     const first = activityButton(container)
     const second = activityButton(container, 1)
     expect(first).toHaveTextContent('读取 8 个文件，1 项已停止')
@@ -82,7 +84,7 @@ describe('tool activity in the message timeline', () => {
     } }
     const permission: ToolCallRecord = { id: 'permit', name: 'deploy', status: 'pending', requires_confirmation: true }
     render(<MessageBubble message={message([read, question, permission, command])} messageStreaming />)
-    fireEvent.click(screen.getByRole('button', { name: /^Working/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^正在工作/ }))
     expect(screen.getByText('等待你回答（在下方面板里选）')).toBeVisible()
     expect(screen.getByText('deploy')).toBeVisible()
     expect(screen.getByText('deploy').closest('[data-tool-call-cluster]')).toBeNull()
@@ -129,6 +131,6 @@ describe('tool activity in the message timeline', () => {
     expect(activityButton(container)).toBe(row)
     expect(screen.getByTestId('reasoning-text')).toBe(fullThought)
     expect(fullThought).toBeVisible()
-    expect(screen.getByRole('button', { name: 'Run npm test' })).toBeVisible()
+    expect(screen.getByRole('button', { name: /^Run( |$)/ })).toBeVisible()
   })
 })

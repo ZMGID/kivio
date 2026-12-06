@@ -763,6 +763,23 @@ export function BotItemsPanel({
   const [detailCache, setDetailCache] = useState<Record<number, BotItemDetail>>({})
   const [commentDraft, setCommentDraft] = useState('')
   const [sendingComment, setSendingComment] = useState(false)
+  // 请求序号：只有最新一次 list 请求的结果才允许写入状态，避免旧响应覆盖新 Bot 的数据
+  const itemsRequestSeq = useRef(0)
+
+  // 切换 Bot 时统一复位所有按 Bot 作用域的状态，避免上一个 Bot 的事项/详情/草稿串到新 Bot。
+  // 这里刻意不依赖 active：切换 dock 标签不应丢弃正在编辑的内容。
+  useEffect(() => {
+    itemsRequestSeq.current += 1
+    setItems([])
+    setLoading(false)
+    setExpandedNumber(null)
+    setDetailCache({})
+    setCommentDraft('')
+    setCreating(false)
+    setNewTitle('')
+    setNewDoneMeans('')
+    setNewDescription('')
+  }, [botId])
 
   const [menuOpen, setMenuOpen] = useState(false)
   const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 })
@@ -857,9 +874,12 @@ export function BotItemsPanel({
 
   const loadItems = useCallback(async () => {
     if (!botId) return
+    // 只有最新一次 list 请求的结果才允许写入状态，避免旧响应覆盖新 Bot 的数据
+    const seq = ++itemsRequestSeq.current
     setLoading(true)
     try {
       const list = await api.botsListItems(botId, showClosed)
+      if (seq !== itemsRequestSeq.current) return
       setItems(list)
       if (active && bot?.unseenItemActivity) {
         const maxLoaded = list.reduce((mx, it) => Math.max(mx, it.lastEventId || 0), 0)
@@ -868,9 +888,10 @@ export function BotItemsPanel({
           .catch(() => {})
       }
     } catch (err) {
+      if (seq !== itemsRequestSeq.current) return
       notifyError(botErrorMessage(err))
     } finally {
-      setLoading(false)
+      if (seq === itemsRequestSeq.current) setLoading(false)
     }
   }, [active, bot?.unseenItemActivity, botId, showClosed])
 

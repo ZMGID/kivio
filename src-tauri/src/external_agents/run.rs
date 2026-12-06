@@ -2942,11 +2942,12 @@ fn is_cancellation(err: &str) -> bool {
 /// **claude / dsh / Pi**：协议级取消会一直读到当前活动完整回到 idle，流位置停在轮次边界、
 /// 进程与原生 session 完好，可以直接继续下一轮。
 ///
-/// **ACP / codex**：`session/cancel` / `turn/interrupt` 发出后立刻返回，reader 停在流中间
-/// （未消费的 prompt 响应 + 后续 update），复用会读到上一轮的残帧，因此丢弃 live 进程，
-/// 下一轮从落盘 handle 原生 resume。
+/// **ACP / codex**：取消后会排空到本轮 prompt 响应为止（`drain_cancelled_acp_prompt` /
+/// `turn/interrupt` 的应答），同样停在轮次边界，因此保留会话；但排空做不到的尾段取消
+/// （用量遥测 / Antigravity 唤醒结算）会以 `CANCELLED_SESSION_LOST` 出口，落在下一行。
 ///
-/// `CANCELLED_SESSION_LOST`（进程死了 / 取消超时被硬 Close）任何协议都不保留。
+/// `CANCELLED_SESSION_LOST`（进程死了 / 取消超时被硬 Close / 无法排空的尾段取消）
+/// 任何协议都不保留。
 fn cancel_keeps_live_session(err: &str, protocol: StreamFormat) -> bool {
     err == "cancelled"
         && matches!(

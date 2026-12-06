@@ -164,7 +164,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
                     hour: 16,
                     minute: 30,
                 },
-                prompt: "检查当前所有未完结的事项（调用 bot_items 的 action=\"list\"）：挑出今天到期、等待超时或需要主人拍板的事项，按紧急度用几行精炼提醒主人；若全部正常推进且无紧急项，一句简报即可。".to_string(),
+                prompt: "检查当前所有未完结的事项（`bot_items` 的 `action=\"list\"`）：挑出今天到期、等待超时或需要主人拍板的事项，按紧急度用几行精炼提醒主人；若全部正常推进且无紧急项，一句简报即可。".to_string(),
             }],
         },
         BotTemplate {

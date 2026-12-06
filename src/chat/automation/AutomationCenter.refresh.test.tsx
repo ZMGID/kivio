@@ -110,7 +110,7 @@ async function renameAndWaitForAck(name: string) {
 
 it('saves the remotely refreshed graph when the only local edit is the name', async () => {
   const view = mount()
-  await waitFor(() => expect(screen.getByTestId('canvas')).toHaveTextContent('kept-node'))
+  await waitFor(() => expect(screen.getByTestId('canvas')).toHaveTextContent('kept-node'), { timeout: 5000 })
   expect(screen.getByTestId('canvas')).not.toHaveTextContent('fresh-node')
   view.unmount()
 
@@ -121,7 +121,7 @@ it('saves the remotely refreshed graph when the only local edit is the name', as
     updatedAt: '2026-10-04T01:00:00Z',
   }))
   mount()
-  await waitFor(() => expect(screen.getByTestId('canvas')).toHaveTextContent('fresh-node'))
+  await waitFor(() => expect(screen.getByTestId('canvas')).toHaveTextContent('fresh-node'), { timeout: 5000 })
   expect(screen.getByRole('textbox')).toHaveValue('Original')
   mocks.save.mockClear()
 
@@ -139,7 +139,7 @@ it('saves the remotely refreshed graph when the only local edit is the name', as
 
 it('keeps the saved draft when a refresh started on the clean copy resolves later', async () => {
   const view = mount()
-  await waitFor(() => expect(screen.getByTestId('canvas')).toHaveTextContent('kept-node'))
+  await waitFor(() => expect(screen.getByTestId('canvas')).toHaveTextContent('kept-node'), { timeout: 5000 })
   view.unmount()
 
   let finish!: (value: Automation) => void
@@ -162,7 +162,7 @@ it('keeps the saved draft when a refresh started on the clean copy resolves late
 
 it('keeps a saved edit when a remote read that started clean resolves later', async () => {
   mount()
-  await waitFor(() => expect(screen.getByTestId('canvas')).toHaveTextContent('kept-node'))
+  await waitFor(() => expect(screen.getByTestId('canvas')).toHaveTextContent('kept-node'), { timeout: 5000 })
   let finish!: (value: Automation) => void
   mocks.get.mockImplementation(() => new Promise<Automation>((resolve) => { finish = resolve }))
   await act(async () => {

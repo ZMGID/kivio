@@ -148,13 +148,21 @@ describe('StreamStatusLine', () => {
     const timer = { ...tool('Running schedule', 'running'), source: 'external_cli' }
     patchSnapshot({ startedAt: Date.now(), toolCalls: [timer] })
     render(<StreamStatusLine active lang="zh" />)
-    expect(screen.getByText('0s · Waiting for scheduled wake')).toBeVisible()
+    // 中文界面必须用中文词条（之前 zh 误 spread 了英文 labels）。
+    expect(screen.getByText('0s · 等待定时唤醒')).toBeVisible()
     expect(screen.getByTestId('blob')).toHaveAttribute('data-mood', 'wait')
 
     patchSnapshot({ toolCalls: [{ ...timer, status: 'success' }, tool('run_command', 'running')] })
     act(() => { vi.advanceTimersByTime(250) })
-    expect(screen.queryByText(/Waiting for scheduled wake/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/等待定时唤醒/)).not.toBeInTheDocument()
     expect(screen.getByText(/1 running/)).toBeVisible()
+  })
+
+  it('uses English scheduled-wake labels under lang="en"', () => {
+    const timer = { ...tool('Running schedule', 'running'), source: 'external_cli' }
+    patchSnapshot({ startedAt: Date.now(), toolCalls: [timer] })
+    render(<StreamStatusLine active lang="en" />)
+    expect(screen.getByText('0s · Waiting for scheduled wake')).toBeVisible()
   })
 
   it('shows idle background waiting only for the current conversation', async () => {

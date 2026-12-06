@@ -104,7 +104,7 @@ describe('OpenCode subagent timeline', () => {
         { id: 'b', kind: 'tool', phase: 'tool_loop', order: 2, tool_call_id: 'oc-b' },
       ],
     }} />)
-    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
     expect(screen.queryByText(/Inspect source: shell|opencode\/child-session/)).not.toBeInTheDocument()
     const group = screen.getByRole('button', { name: '2 个子代理' })
     expect(group).toHaveAttribute('aria-expanded', 'false')

@@ -28,6 +28,8 @@
   animation: chat-motion-fade var(--kv-dur-fast) var(--kv-ease-out) backwards;
 }
 
+/* 顶部彩带：跟 bot 主题色走的柔和渐变。用 color-mix + 主题变量，深浅色共用一套
+   （`.dark .kv-bot-create-band` 只微调透明度；`dark:` 变体在本项目不会生成，别再用）。 */
 .kv-bot-create-band {
   pointer-events: none;
   position: absolute;
@@ -40,6 +42,21 @@
     transparent
   );
   transition: background var(--kv-dur-normal) var(--kv-ease-out);
+}
+
+/* 模板弹窗的表面：原先三者都是 bg-white / bg-neutral-*/ + dark: 变体，暗色下会整块发白。 */
+.kv-tpl-nav {
+  background: color-mix(in srgb, var(--text) 3%, var(--theme-surface));
+}
+.kv-tpl-detail {
+  background: var(--theme-surface);
+}
+.kv-tpl-card {
+  background: color-mix(in srgb, var(--text) 4%, var(--theme-surface));
+  border: 1px solid var(--divider);
+}
+.kv-tpl-card--active {
+  background: color-mix(in srgb, var(--text) 8%, var(--theme-surface));
 }
 
 .dark .kv-bot-create-band {

@@ -13,9 +13,9 @@ it('shows the elapsed time from live and stored tool timestamps in Unix seconds'
       arguments: { provider: 'grok', description: '检查耗时' }, startedAt: now - 12,
     }
     const { rerender } = render(<ToolCallBlock toolCall={call} />)
-    expect(screen.getByText('12s')).toBeVisible()
+    expect(screen.getByText('12 秒')).toBeVisible()
     rerender(<ToolCallBlock toolCall={{ ...call, startedAt: undefined, started_at: now - 12, completed_at: now - 2, status: 'success' }} />)
-    expect(screen.getByText('10s')).toBeVisible()
+    expect(screen.getByText('10 秒')).toBeVisible()
   } finally {
     clock.mockRestore()
   }

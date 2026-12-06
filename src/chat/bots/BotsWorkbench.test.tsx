@@ -15,6 +15,7 @@ import { hasEstablishedRuntime, isPlainBlankConversation } from '../conversation
 import type { Conversation } from '../types'
 import { BotChatsPanel } from './BotChatsPanel'
 import { BotItemsPanel } from './BotItemsPanel'
+import { BotSettingsPanel } from './BotSettingsPanel'
 import { BotSoulMemoryPanel } from './BotSoulMemoryPanel'
 import { NewBotModal } from './NewBotModal'
 import { setBotsSnapshotLocal } from './botsStore'
@@ -573,6 +574,102 @@ describe('BotsWorkbench', () => {
     })
 
     expect(api.botsUndoMemoryChange).toHaveBeenCalledWith('bot_1', 'hist_1')
+  })
+
+  it('keeps the name draft across snapshot refreshes and resets delete-home option when switching bots', async () => {
+    const bot2: BotSummary = {
+      ...sampleBot,
+      id: 'bot_2',
+      name: '小助手',
+      homeConversationId: 'conv_home_2',
+    }
+    const { rerender } = render(<BotSettingsPanel botId="bot_1" active lang="zh" />)
+
+    fireEvent.change(screen.getByPlaceholderText('Bot 名称'), {
+      target: { value: '改了一半的名字' },
+    })
+
+    // 模拟 bots-changed 快照刷新：同一 Bot 的新对象不应重置名称草稿
+    act(() => {
+      setBotsSnapshotLocal({ bots: [{ ...sampleBot, name: '服务端新名字' }] })
+    })
+    expect(screen.getByPlaceholderText('Bot 名称')).toHaveValue('改了一半的名字')
+
+    fireEvent.click(screen.getByRole('checkbox'))
+    expect(screen.getByRole('checkbox')).toBeChecked()
+
+    act(() => {
+      setBotsSnapshotLocal({ bots: [{ ...sampleBot, name: '服务端新名字' }, bot2] })
+    })
+    rerender(<BotSettingsPanel botId="bot_2" active lang="zh" />)
+
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText('Bot 名称')).toHaveValue('小助手')
+    })
+    expect(screen.getByRole('checkbox')).not.toBeChecked()
+  })
+
+  it('navigates schedule links and ignores stale item lists after switching bots', async () => {
+    const itemA: BotItem = {
+      uid: 'item_uid_a',
+      number: 7,
+      ownerBotId: 'bot_1',
+      conversationId: 'conv_home_1',
+      title: 'A 事项',
+      description: '',
+      doneMeans: '',
+      status: 'planned',
+      question: null,
+      version: 1,
+      lastEventId: 1,
+      lastActivityAt: 1700000050,
+      createdAt: 1700000000,
+      updatedAt: 1700000050,
+      links: [],
+    }
+    const itemB: BotItem = {
+      ...itemA,
+      uid: 'item_uid_b',
+      ownerBotId: 'bot_2',
+      conversationId: 'conv_home_2',
+      title: 'B 事项',
+      links: [{ kind: 'schedule', ref: 'task_1', label: '每日 09:00 晨报', addedEventId: 2 }],
+    }
+    const bot2: BotSummary = {
+      ...sampleBot,
+      id: 'bot_2',
+      name: '小助手',
+      homeConversationId: 'conv_home_2',
+    }
+
+    let resolveBot1: (items: BotItem[]) => void = () => {}
+    const pendingBot1 = new Promise<BotItem[]>((resolve) => {
+      resolveBot1 = resolve
+    })
+    vi.mocked(api.botsListItems).mockImplementation((id: string) =>
+      id === 'bot_1' ? pendingBot1 : Promise.resolve([itemB]),
+    )
+    vi.mocked(api.botsGetItemDetail).mockResolvedValue({ item: itemB, events: [] })
+
+    const { rerender } = render(<BotItemsPanel botId="bot_1" active lang="zh" />)
+    act(() => {
+      setBotsSnapshotLocal({ bots: [sampleBot, bot2] })
+    })
+    rerender(<BotItemsPanel botId="bot_2" active lang="zh" />)
+
+    expect(await screen.findByText('B 事项')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('B 事项'))
+
+    expect(await screen.findByText('每日 09:00 晨报')).toBeInTheDocument()
+    // 上游给定时任务关联补了跳转路由，因此这里是有目标可跳的按钮（不再是死按钮）。
+    fireEvent.click(screen.getByRole('button', { name: /每日 09:00 晨报/ }))
+    expect(window.location.hash).toBe('#chat/schedules/task_1')
+
+    // 旧 Bot 的响应晚到，也不能覆盖当前 Bot 的列表
+    await act(async () => {
+      resolveBot1([itemA])
+    })
+    expect(screen.queryByText('A 事项')).toBeNull()
   })
 
   it('auto-reloads SOUL.md live when soulSignature advances and renders aligned item event kinds', async () => {

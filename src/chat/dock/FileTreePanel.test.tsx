@@ -38,4 +38,22 @@ describe('file tree icons', () => {
       expect(row?.querySelector('use')).toHaveAttribute('href', `#file-tree-builtin-${token}`)
     }
   })
+
+  it('编辑行出错时行高可自然增长，不再被固定行高裁掉', async () => {
+    render(<FileTreePanel workdir="/project" active lang="zh" expandedPaths={[]} onExpandedChange={() => {}} />)
+    await screen.findByText('README.md')
+    fireEvent.click(screen.getByRole('button', { name: '新建文件' }))
+    const input = await screen.findByPlaceholderText('输入名称…')
+    fireEvent.change(input, { target: { value: 'a/b' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(await screen.findByText('名称不能包含路径分隔符')).toBeInTheDocument()
+
+    // 编辑行外层：minHeight 保留 ROW_HEIGHT，但不再写死 height，让错误文案把行撑高。
+    const virtualRow = input.closest('[data-index]') as HTMLElement
+    const rowBox = virtualRow.firstElementChild as HTMLElement
+    expect(rowBox.style.height).toBe('')
+    expect(rowBox.style.minHeight).not.toBe('')
+    // 虚拟行本身也不再写死高度（measure 模式由 react-virtual 测量）。
+    expect(virtualRow.style.height).toBe('')
+  })
 })

@@ -1,4 +1,5 @@
 import type { ChatMessageSegment, ToolCallRecord } from './types'
+import type { Lang } from '../components/i18n'
 import type { ToolBrandId } from '../components/ToolBrandIcon'
 import remarkParse from 'remark-parse'
 import { unified } from 'unified'
@@ -1169,7 +1170,25 @@ function matchedGroupTools(
   return matched
 }
 
-export function formatWorkDuration(ms: number): string {
+/**
+ * 工作耗时文案。英文单位保持 `1h 30s` 这种紧凑写法；中文按「1 小时 30 秒」逐级出单位。
+ * 默认 `en`：真正的界面文案由组件把自己的界面语言传进来（LangContext 默认 zh 只影响文案，不该悄悄换单位）。
+ */
+export function formatWorkDuration(ms: number, lang: Lang = 'en'): string {
+  if (lang === 'zh') {
+    if (ms < 1000) return `${Math.max(1, Math.round(ms))} 毫秒`
+    if (ms < 10_000) return `${Math.round(ms / 100) / 10} 秒`
+    const totalSeconds = Math.round(ms / 1000)
+    if (totalSeconds < 60) return `${totalSeconds} 秒`
+    const hours = Math.floor(totalSeconds / 3600)
+    const minutes = Math.floor(totalSeconds / 60) % 60
+    const seconds = totalSeconds % 60
+    const parts = []
+    if (hours > 0) parts.push(`${hours} 小时`)
+    if (minutes > 0) parts.push(`${minutes} 分`)
+    if (seconds > 0 || minutes > 0) parts.push(`${seconds} 秒`)
+    return parts.join(' ')
+  }
   if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`
   if (ms < 10_000) return `${Math.round(ms / 100) / 10}s`
   const totalSeconds = Math.round(ms / 1000)

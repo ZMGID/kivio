@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, List } from 'lucide-react'
 import { subagentProgress } from '../api/subagents'
 import { AgentIcon } from '../components/AgentIcon'
 import { IconButton } from '../components/Button'
-import { useLang } from '../components/i18n'
+import { useLang, type Lang } from '../components/i18n'
 import { SubagentDialog } from './AgentHub'
 import { AgentOutput, AgentProgress, AgentStatus } from './AgentProgress'
 import { formatWorkDuration } from './segments'
@@ -86,15 +86,16 @@ function groupElapsed(members: readonly SharedSubagentMember[], elapsed: readonl
   return Math.max(...spans.map(span => span.duration))
 }
 
-function Elapsed({ duration, decorative }: { duration?: number; decorative?: boolean }) {
+function Elapsed({ duration, decorative, lang }: { duration?: number; decorative?: boolean; lang: Lang }) {
   if (duration == null || !Number.isFinite(duration)) return null
-  return <span className="kv-subagent-elapsed" aria-hidden={decorative}>{duration < 1000 ? '<1s' : formatWorkDuration(duration)}</span>
+  return <span className="kv-subagent-elapsed" aria-hidden={decorative}>{duration < 1000 ? (lang === 'zh' ? '<1 秒' : '<1s') : formatWorkDuration(duration, lang)}</span>
 }
 
 export function SharedSubagentGroup({ members, live = false, disclosureId, flat = false }: {
   members: readonly SharedSubagentMember[]; live?: boolean; disclosureId?: string; flat?: boolean
 }) {
-  const zh = useLang() === 'zh'
+  const lang = useLang()
+  const zh = lang === 'zh'
   const [expanded, setExpanded] = useWorkDisclosure('subagent-group', disclosureId)
   const [openId, setOpenId] = useState<string | null>(null)
   const [hoverId, setHoverId] = useState<string | null>(null)
@@ -143,7 +144,7 @@ export function SharedSubagentGroup({ members, live = false, disclosureId, flat 
           <GroupStatus members={members} zh={zh} />
         </span>
       </span>
-      <Elapsed duration={groupElapsed(members, elapsed)} />
+      <Elapsed lang={lang} duration={groupElapsed(members, elapsed)} />
       <ChevronDown size={16} aria-hidden="true" className="kv-subagent-chevron" />
     </button>}
     <ul id={bodyId} hidden={!showMembers} className="kv-subagent-rows">
@@ -184,7 +185,7 @@ export function SharedSubagentGroup({ members, live = false, disclosureId, flat 
             {!isCompletionNotice && preview && <span className={member.state === 'completed' && member.provider ? 'sr-only' : 'shrink-0'}>{status}</span>}
             {member.reportedAt != null
               ? <time className="kv-subagent-elapsed" dateTime={new Date(member.reportedAt).toISOString()}>{timeLabel(member.reportedAt, zh)}</time>
-              : <Elapsed duration={elapsed[index]} decorative />}
+              : <Elapsed lang={lang} duration={elapsed[index]} decorative />}
             <ChevronRight size={14} className="kv-subagent-chevron" aria-hidden="true" />
           </button>
           {member.onOpen && member.reportedAt == null && <IconButton label={detailsLabel} variant="ghost" size="xs" className="kv-subagent-details" aria-haspopup="dialog" onClick={showDetails}>
@@ -205,7 +206,7 @@ export function SharedSubagentGroup({ members, live = false, disclosureId, flat 
           <div className="flex flex-wrap items-center gap-2">
             <SubagentProvider provider={opened.provider} />
             <AgentStatus state={opened.state} zh={zh} label={opened.statusLabel} />
-            {subagentProgress(opened.progress)?.durationMs == null && <Elapsed duration={elapsed[members.indexOf(opened)]} />}
+            {subagentProgress(opened.progress)?.durationMs == null && <Elapsed lang={lang} duration={elapsed[members.indexOf(opened)]} />}
           </div>
           {opened.model && <p className="break-words text-xs text-[var(--text-muted)]">{opened.model}</p>}
           {opened.task && <div><span className="text-xs text-[var(--text-muted)]">{zh ? '任务' : 'Task'}</span><AgentOutput content={opened.task} /></div>}

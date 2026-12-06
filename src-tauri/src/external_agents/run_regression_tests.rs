@@ -2564,7 +2564,6 @@ fn first_history_handoff_keeps_prefix_when_unsent_config_failure_resumes_empty_n
             .unwrap();
             let branch = crate::chat::commands::mutations::chat_fork_conversation(
                 app.clone(),
-                app.state(),
                 "conv_history_source".into(),
                 "prefix-answer".into(),
                 None,

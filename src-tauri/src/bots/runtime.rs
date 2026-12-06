@@ -504,11 +504,19 @@ pub fn on_bot_turn_finished(
         }
     }
 
-    // 3. Settle incoming peer-bot `question` requests if this turn answered one.
-    if completed_ok {
-        if let (Some(msg_id), Some(reply)) = (last_user_message_id, assistant_reply_text) {
-            super::peer::settle_incoming_peer_turn(app, &bots.store, msg_id, reply);
-        }
+    // 3. Settle incoming peer-bot `question` requests. 失败/被中断的回合也要结算（传 None），
+    // 否则 `awaiting` 永远停在 1，发起方永远等不到回执也拿不到任何失败提示。
+    if let Some(msg_id) = last_user_message_id {
+        super::peer::settle_incoming_peer_turn(
+            app,
+            &bots.store,
+            msg_id,
+            if completed_ok {
+                assistant_reply_text
+            } else {
+                None
+            },
+        );
     }
 
     super::emit_changed(app);

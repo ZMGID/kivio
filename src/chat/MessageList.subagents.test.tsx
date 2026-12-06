@@ -31,8 +31,8 @@ describe('sub-agent result receipts in the parent timeline', () => {
           arguments: { path: 'report.txt', content: 'Report' }, argument_preview: 'report.txt' },
       ],
     }]} />)
-    const worked = screen.getByRole('button', { name: /^Worked/ })
-    expect(worked).toHaveTextContent('Worked+1-0')
+    const worked = screen.getByRole('button', { name: /^已工作/ })
+    expect(worked).toHaveTextContent('已工作+1-0')
     fireEvent.click(worked)
     expect(screen.queryByText(/agent:\/\/Scout|Peer evidence/)).not.toBeInTheDocument()
   })
@@ -71,7 +71,7 @@ describe('sub-agent result receipts in the parent timeline', () => {
     const { container, rerender } = render(<MessageList conversationId="subagent-history" messages={reloaded} />)
     expect(screen.getByText('汇总结论')).toBeVisible()
     expect(screen.queryByRole('button', { name: 'Inline 已完成' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
     const completed = screen.getByRole('button', { name: 'Inline 已完成' })
     expect(completed).not.toHaveAttribute('aria-haspopup')
     expect(screen.getByRole('button', { name: 'Background 失败' })).toBeVisible()
@@ -113,7 +113,7 @@ describe('sub-agent result receipts in the parent timeline', () => {
       { id: 'answer', role: 'assistant', timestamp: 4, content: 'Here is the result.' },
     ]
     render(<MessageList conversationId="subagent-late-finish" messages={messages} />)
-    const worked = screen.getByRole('button', { name: /^Worked/ })
+    const worked = screen.getByRole('button', { name: /^已工作/ })
     const answer = screen.getByText('Here is the result.')
     expect(screen.queryByRole('button', { name: /^DelayedProbe/ })).not.toBeInTheDocument()
     expect(screen.queryByText('I handed off the check.')).not.toBeInTheDocument()
@@ -146,16 +146,16 @@ describe('sub-agent result receipts in the parent timeline', () => {
     ]
     const { rerender } = render(<MessageList conversationId="subagent-whole-turn"
       messages={messages.slice(0, 2)} waitingForBackgroundTasks />)
-    const working = screen.getByRole('button', { name: 'Working' })
+    const working = screen.getByRole('button', { name: '正在工作' })
     expect(working).toHaveAttribute('aria-expanded', 'true')
     fireEvent.click(working)
     expect(working).toHaveAttribute('aria-expanded', 'false')
     fireEvent.click(working)
     expect(screen.getByText('Audit handed off.')).toBeVisible()
     rerender(<MessageList conversationId="subagent-whole-turn" messages={messages} />)
-    const [first, second] = screen.getAllByRole('button', { name: /^Worked/ })
+    const [first, second] = screen.getAllByRole('button', { name: /^已工作/ })
     expect(first).toHaveAttribute('aria-expanded', 'false')
-    expect(screen.getAllByRole('button', { name: /^Worked/ })).toHaveLength(2)
+    expect(screen.getAllByRole('button', { name: /^已工作/ })).toHaveLength(2)
     expect(screen.getByText('Final audit result.')).toBeVisible()
     expect(screen.getByText('Second result.')).toBeVisible()
     expect(screen.queryByText('Audit handed off.')).not.toBeInTheDocument()
