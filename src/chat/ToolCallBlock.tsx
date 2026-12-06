@@ -1438,7 +1438,8 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
       case 'find': {
         const pattern = compactText(firstString(args?.pattern, args?.glob), 140)
         const dir = firstString(args?.path, args?.SearchDirectory)
-        return dir && dir !== '.' ? `${pattern} in ${basename(dir)}` : pattern
+        // 用语言无关的分隔符：英文 "in" 在中文界面里会漏成未翻译词。
+        return dir && dir !== '.' ? `${pattern} · ${basename(dir)}` : pattern
       }
       case 'ls':
       case 'list_dir':
@@ -2289,6 +2290,18 @@ function DefaultToolCallBlock({
         <ChatDisclosureBody open={open}>
           {() => {
             const showStructuredMcpArgs = Boolean(mcp && mcpArgEntries.length > 0)
+            // 完整参数原文：只要本次调用带参数就给，不按工具名逐个适配。
+            const argumentDetail = showStructuredMcpArgs
+              ? ''
+              : (() => {
+                  const source = command ? commandOptionArguments(args) : args
+                  if (!source || Object.keys(source).length === 0) return ''
+                  try {
+                    return JSON.stringify(source, null, 2)
+                  } catch {
+                    return ''
+                  }
+                })()
             const argumentPreview = showStructuredMcpArgs
               ? ''
               : (mcp && args && Object.keys(args).length === 0)
@@ -2297,6 +2310,10 @@ function DefaultToolCallBlock({
                 : command
                   ? commandOptionsPreview
                   : (argumentSummary || soleArgumentPreview || getArgumentPreview(t, toolCall))
+            // 预览被压成一行且截断时，才额外给完整参数，避免和预览重复渲染同一段文本。
+            const argumentPreviewTruncated =
+              Boolean(argumentDetail) &&
+              (argumentPreview.endsWith('…') || argumentPreview.length >= 150)
             const argDiff = edits.length ? argEditDiff(edits) : ''
             return <div className="mt-1.5 ml-1.5 space-y-1.5 border-l border-neutral-900/[0.08] pl-2.5">
               {mcp && (
@@ -2332,9 +2349,21 @@ function DefaultToolCallBlock({
                   <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
                     {t.toolCardArgs}
                   </div>
-                  <div className="whitespace-pre-wrap break-words text-neutral-500">
-                    {argumentPreview}
-                  </div>
+                  {!argumentPreviewTruncated && (
+                    <div className="whitespace-pre-wrap break-words text-neutral-500">
+                      {argumentPreview}
+                    </div>
+                  )}
+                  {argumentDetail && argumentPreviewTruncated && (
+                    <details className="mt-1">
+                      <summary className="cursor-pointer select-none text-[11px] text-neutral-400 transition-colors hover:text-neutral-600">
+                        {zh ? '查看完整参数' : 'Show full arguments'}
+                      </summary>
+                      <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md bg-neutral-500/5 p-2 text-[11px] leading-[1.5] text-neutral-500">
+                        {argumentDetail}
+                      </pre>
+                    </details>
+                  )})
                 </div>
               )}
               {advisor?.model && <div className="text-neutral-500">{advisor.model}</div>}

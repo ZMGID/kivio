@@ -629,7 +629,7 @@ describe('ToolCallBlock', () => {
     expect(within(button).queryByText(/agent\.ts/)).not.toBeInTheDocument()
   })
 
-  it('renders glob as "Glob <pattern> in <dir>"', () => {
+  it('renders glob as "Glob <pattern> · <dir>"', () => {
     render(
       <ToolCallBlock
         toolCall={buildToolCall({
@@ -641,7 +641,21 @@ describe('ToolCallBlock', () => {
     )
     const button = screen.getByRole('button', { name: /Glob/ })
     expect(within(button).getByText('Glob')).toBeInTheDocument()
-    expect(within(button).getByText('**/*overlay* in lens')).toBeInTheDocument()
+    expect(within(button).getByText('**/*overlay* · lens')).toBeInTheDocument()
+  })
+
+  it('offers the complete arguments once the one-line preview is truncated', async () => {
+    render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'find',
+          result_preview: '',
+          arguments: { pattern: '**/*' + 'x'.repeat(200), path: '/tmp/project' },
+        })}
+      />,
+    )
+    await userEvent.click(screen.getByRole('button', { name: /Glob/ }))
+    expect(screen.getByText('查看完整参数')).toBeInTheDocument()
   })
 
   it('falls back to stored grep argument preview when parsed arguments are unavailable', () => {
@@ -2157,7 +2171,7 @@ describe('ToolCallBlock', () => {
       { cli: 'dsh', toolName: 'schedule_view', args: { id: 'daily-brief' }, label: 'View schedule', target: 'daily-brief', icon: 'svg[data-tool-icon="schedule"]' },
       { cli: 'dsh', toolName: 'present', args: { paths: ['/tmp/report.pdf'] }, label: 'Present files', target: 'report.pdf', icon: 'svg[data-tool-icon="artifacts"]' },
       { cli: 'dsh', toolName: 'list_subagent_models', args: { provider: 'deepseek' }, label: 'Subagent models', target: 'deepseek', icon: 'svg[data-tool-icon="agent"]' },
-      { cli: 'Pi', toolName: 'find', args: { pattern: '*.rs', path: 'src-tauri' }, label: 'Glob', target: '*.rs in src-tauri', icon: 'svg[data-tool-icon="glob"]' },
+      { cli: 'Pi', toolName: 'find', args: { pattern: '*.rs', path: 'src-tauri' }, label: 'Glob', target: '*.rs · src-tauri', icon: 'svg[data-tool-icon="glob"]' },
     ])('adapts $cli tool $toolName -> $label', ({ toolName, args, label, target, icon }) => {
       const frame = { sessionUpdate: 'tool_call', title: toolName, kind: 'other', rawInput: args }
       const { container } = render(
