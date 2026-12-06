@@ -174,7 +174,7 @@ describe('RightDock tabs', () => {
     const tasks = within(screen.getByRole('region', { name: '子代理' }))
     fireEvent.click(tasks.getByText('已结束 · 1'))
     const row = tasks.getByRole('button', { name: 'reviewer 已完成' })
-    expect(within(row).getByText('12s')).toBeVisible()
+    expect(within(row).getByText('12 秒')).toBeVisible()
     fireEvent.click(row)
     expect(within(screen.getByRole('dialog', { name: 'reviewer' })).getByText('Tests verified')).toBeVisible()
   })

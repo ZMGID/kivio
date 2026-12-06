@@ -1,8 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
+import type { ReactNode } from 'react'
 import { api } from '../api/tauri'
 import { dismissNotice, getNotices } from '../components/appNoticeStore'
+import { LangContext, type Lang } from '../components/i18n'
 import { MessageBubble } from './MessageBubble'
 import type { ChatMessage } from './types'
 
@@ -70,7 +72,7 @@ describe('assistant body visibility', () => {
     expect(screen.getByText('live_step_29')).toBeVisible()
     expect(screen.queryByRole('button', { name: /显示更早的过程/ })).not.toBeInTheDocument()
     rerender(<MessageBubble message={make(30, 'Settled answer')} conversationId="growing-process" />)
-    const worked = screen.getByRole('button', { name: /^Worked/ })
+    const worked = screen.getByRole('button', { name: /^已工作/ })
     expect(worked).toHaveAttribute('aria-expanded', 'false')
     expect(screen.getByText('Settled answer')).toBeVisible()
     fireEvent.click(worked)
@@ -110,7 +112,7 @@ describe('assistant body visibility', () => {
     render(<MessageBubble message={message} messageStreaming reasoningStreaming />)
     expect(screen.getByText('等待你回答（在下方面板里选）')).toBeVisible()
     expect(screen.getByText('approve_deploy')).toBeVisible()
-    expect(screen.getByRole('button', { name: /Thought/ })).toBeVisible()
+    expect(screen.getByRole('button', { name: /思考/ })).toBeVisible()
     expect(screen.queryByText('live_step_0')).not.toBeInTheDocument()
     expect(screen.getByText('live_step_23')).toBeVisible()
     expect(screen.getByText('窗口外的最终答复')).toBeVisible()
@@ -125,7 +127,7 @@ describe('assistant body visibility', () => {
     }} />)
     expect(screen.queryByText('已停止生成。')).not.toBeInTheDocument()
     expect(screen.queryByText('已停止后继续')).not.toBeInTheDocument()
-    if (reasoning) expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'true')
+    if (reasoning) expect(screen.getByRole('button', { name: /^已工作/ })).toHaveAttribute('aria-expanded', 'true')
   })
 
   it.each(['cancelled', undefined])('keeps cancelled progress and partial answer visible with outcome %s', outcome => {
@@ -157,7 +159,7 @@ describe('assistant body visibility', () => {
         { id: 'seg_7_cancelled_synthesis', kind: 'text', phase: 'synthesis', order: 7, text: '已停止生成。' },
       ],
     }} />)
-    const worked = screen.getByRole('button', { name: /^Worked/ })
+    const worked = screen.getByRole('button', { name: /^已工作/ })
     expect(worked).toHaveAttribute('aria-expanded', 'true')
     for (const text of progress) expect(screen.getByText(text)).toBeVisible()
     expect(screen.getByText('正在检查日志。')).toBeVisible()
@@ -189,15 +191,15 @@ describe('assistant body visibility', () => {
       ],
     }
     const { rerender } = render(<MessageBubble message={message} messageStreaming />)
-    const work = screen.getByRole('button', { name: 'Working' })
-    expect(screen.getAllByRole('button', { name: 'Working' })).toHaveLength(1)
+    const work = screen.getByRole('button', { name: '正在工作' })
+    expect(screen.getAllByRole('button', { name: '正在工作' })).toHaveLength(1)
     expect(screen.getByText('先启动子代理，我来读 README。')).toBeVisible()
     rerender(<MessageBubble message={{ ...message, segments: [...message.segments!,
       { id: 'final', kind: 'text', phase: 'plain', order: 9, text: '最终项目汇总' },
     ] }} />)
     expect(screen.getByText('最终项目汇总')).toBeVisible()
     expect(screen.getAllByLabelText('过程分组')).toHaveLength(1)
-    expect(screen.getByRole('button', { name: /^Worked/ })).toBe(work)
+    expect(screen.getByRole('button', { name: /^已工作/ })).toBe(work)
     expect(work).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByRole('button', { name: /^A / })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /^B / })).not.toBeInTheDocument()
@@ -232,7 +234,7 @@ describe('assistant body visibility', () => {
       ],
     }
     render(<MessageBubble message={message} conversationId="root" />)
-    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
     const group = screen.getByRole('button', { name: '2 个子代理' })
     expect(group).toHaveTextContent('1 运行中')
     expect(group).toHaveTextContent('1 已完成')
@@ -275,7 +277,7 @@ describe('assistant body visibility', () => {
       ],
     }
     render(<MessageBubble message={message} conversationId="root" />)
-    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
     const group = screen.getByRole('button', { name: '3 个子代理' })
     expect(group).toHaveTextContent('2 已完成')
     expect(group).toHaveTextContent('1 状态未知')
@@ -344,7 +346,7 @@ describe('assistant body visibility', () => {
     expect(screen.queryByText(before)).not.toBeInTheDocument()
     expect(screen.getByText('任务结束。')).toBeVisible()
     expect(screen.getByText('继续整理。')).toBeVisible()
-    const worked = screen.getByRole('button', { name: /^Worked/ })
+    const worked = screen.getByRole('button', { name: /^已工作/ })
     fireEvent.click(worked)
     const atlasStart = screen.getByRole('button', { name: 'Atlas 开始工作' })
     const beaconStart = screen.getByRole('button', { name: 'Beacon 开始工作' })
@@ -387,7 +389,7 @@ describe('assistant body visibility', () => {
     expect(screen.getByText('Run stopped')).toBeVisible()
     rerender(<MessageBubble message={{ ...message, stream_outcome: undefined, streamOutcome: outcome }} />)
     expect(screen.queryByText('Partial findings')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
     expect(screen.getByText('Partial findings')).toBeVisible()
   })
 
@@ -410,7 +412,7 @@ describe('assistant body visibility', () => {
     rerender(<MessageBubble message={message} />)
     expect(screen.getByText('最终新闻汇总')).toBeVisible()
     expect(screen.queryByText('再补两条其他方向的。')).not.toBeInTheDocument()
-    const worked = screen.getByRole('button', { name: /^Worked/ })
+    const worked = screen.getByRole('button', { name: /^已工作/ })
     expect(worked).toHaveAttribute('aria-expanded', 'false')
     fireEvent.click(worked)
     expect(screen.getByText('先搜一圈最近几天的 AI 新闻，稍等。')).toBeVisible()
@@ -439,12 +441,12 @@ describe('assistant body visibility', () => {
       segments: [{ id: 'questions', kind: 'text', phase: 'tool_loop', order: 1, text: questions }],
     }
     const { rerender } = render(<MessageBubble message={{ ...message, segments: [] }} messageStreaming />)
-    expect(screen.getByText('Working')).toBeVisible()
+    expect(screen.getByText('正在工作')).toBeVisible()
     rerender(<MessageBubble message={message} messageStreaming />)
     const expectWorkingFirst = () => {
       const note = screen.getByText(questions)
       expect(note).toBeVisible()
-      expect(screen.getByText('Working').compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(screen.getByText('正在工作').compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     }
     expectWorkingFirst()
     const completed: ChatMessage = {
@@ -461,8 +463,8 @@ describe('assistant body visibility', () => {
     expectWorkingFirst()
     rerender(<MessageBubble message={completed} />)
     expect(screen.queryByText(questions)).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'false')
-    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+    expect(screen.getByRole('button', { name: /^已工作/ })).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
     expect(screen.getByText(questions)).toBeVisible()
   })
 })
@@ -575,7 +577,7 @@ describe('MessageBubble thinking', () => {
         messageStreaming
       />,
     )
-    expect(screen.queryByLabelText('Thinking')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('思考过程')).not.toBeInTheDocument()
   })
 })
 
@@ -739,7 +741,7 @@ describe('MessageBubble timeline orphan tools', () => {
 
     const { container } = render(<MessageBubble message={message} />)
     expect(screen.queryByText('Read')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
     openActivity(container)
     expect(screen.getByText('Read')).toBeInTheDocument()
   })
@@ -752,7 +754,7 @@ describe('MessageBubble timeline grouping', () => {
     ] }
     const { rerender } = render(<MessageBubble message={message} messageStreaming reasoningStreaming />)
     expect(screen.getByTestId('reasoning-preview')).toBeVisible()
-    const work = screen.getByRole('button', { name: /^Working/ })
+    const work = screen.getByRole('button', { name: /^正在工作/ })
     if (mode === 'manual-open') {
       fireEvent.click(work)
       fireEvent.click(work)
@@ -769,11 +771,11 @@ describe('MessageBubble timeline grouping', () => {
     rerender(<MessageBubble message={answered} messageStreaming />)
     expect(work).toHaveAttribute('aria-expanded', 'true')
     rerender(<MessageBubble message={answered} />)
-    expect(screen.getByRole('button', { name: /^Worked/ })).toBe(work)
+    expect(screen.getByRole('button', { name: /^已工作/ })).toBe(work)
     expect(work).toHaveAttribute('aria-expanded', 'false')
     expect(screen.getByText('The final answer')).toBeVisible()
     expect(screen.queryByText('Reading the source file')).not.toBeInTheDocument()
-    expect(screen.queryByLabelText('Thinking')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('思考过程')).not.toBeInTheDocument()
     fireEvent.click(work)
     expect(screen.getByText('Reading the source file')).toBeVisible()
   })
@@ -791,10 +793,10 @@ describe('MessageBubble timeline grouping', () => {
     expect(preview).toBeVisible()
     rerender(<MessageBubble message={answered} />)
     expect(screen.queryByTestId('reasoning-preview')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: /^已工作/ })).toHaveAttribute('aria-expanded', 'false')
     expect(screen.getByText('Final answer')).toBeVisible()
-    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
-    expect(screen.getByRole('button', { name: /^Thought/ })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
+    expect(screen.getByRole('button', { name: /^思考/ })).toBeVisible()
   })
 
   it.each([true, false])('folds a thinking-only turn whether live Work was reopened (%s)', (reopened) => {
@@ -802,7 +804,7 @@ describe('MessageBubble timeline grouping', () => {
       { id: 'thought', kind: 'reasoning', phase: 'plain', order: 0, text: 'Thinking details' },
     ] }
     const { rerender } = render(<MessageBubble message={message} messageStreaming reasoningStreaming />)
-    const work = screen.getByRole('button', { name: /^Working/ })
+    const work = screen.getByRole('button', { name: /^正在工作/ })
     fireEvent.click(work)
     if (reopened) fireEvent.click(work)
     rerender(<MessageBubble message={{ ...message, content: 'Final answer', stream_outcome: 'completed', segments: [
@@ -810,7 +812,7 @@ describe('MessageBubble timeline grouping', () => {
     ] }} />)
     expect(work).toHaveAttribute('aria-expanded', 'false')
     expect(screen.getByText('Final answer')).toBeVisible()
-    expect(screen.queryByLabelText('Thinking')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('思考过程')).not.toBeInTheDocument()
   })
 
   it('folds Work on completion after the reader opens live reasoning details', () => {
@@ -818,14 +820,14 @@ describe('MessageBubble timeline grouping', () => {
       { id: 'thought', kind: 'reasoning', phase: 'plain', order: 0, text: 'Full thinking details' },
     ] }
     const { rerender } = render(<MessageBubble message={message} messageStreaming reasoningStreaming />)
-    fireEvent.click(screen.getByRole('button', { name: /^Thinking/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^思考中/ }))
     expect(screen.getByTestId('reasoning-text')).toBeVisible()
     rerender(<MessageBubble message={{ ...message, stream_outcome: 'completed' }} />)
-    const worked = screen.getByRole('button', { name: /^Worked/ })
+    const worked = screen.getByRole('button', { name: /^已工作/ })
     expect(worked).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByTestId('reasoning-text')).not.toBeInTheDocument()
     fireEvent.click(worked)
-    expect(screen.getByRole('button', { name: /^Thought/ })).toBeVisible()
+    expect(screen.getByRole('button', { name: /^思考/ })).toBeVisible()
   })
 
   it('restores the live thought preview when a failed cancellation resumes the answer', () => {
@@ -845,7 +847,7 @@ describe('MessageBubble timeline grouping', () => {
     expect(screen.getByTestId('reasoning-preview')).toBeVisible()
     expect(screen.getByText('Answer in progress')).toBeVisible()
     rerender(<MessageBubble message={{ ...answer, stream_outcome: 'completed' }} />)
-    expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: /^已工作/ })).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByTestId('reasoning-preview')).not.toBeInTheDocument()
   })
 
@@ -872,7 +874,7 @@ describe('MessageBubble timeline grouping', () => {
     }
 
     render(<MessageBubble message={message} />)
-    expect(screen.getByRole('button', { name: /Worked/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /已工作/ })).toBeInTheDocument()
     // collapsed historical groups keep only the summary mounted
     expect(screen.getByLabelText('过程分组')).toHaveAttribute('aria-label', '过程分组')
     expect(screen.queryByText('planning')).not.toBeInTheDocument()
@@ -882,9 +884,11 @@ describe('MessageBubble timeline grouping', () => {
   })
 
   it.each([
-    { duration: 93_000, title: 'Worked for 1m 33s' },
-    { duration: undefined, title: 'Worked' },
-  ])('shows $title with the recorded reply duration $duration', ({ duration, title }) => {
+    { duration: 93_000, working: '正在工作', title: '已工作 1 分 33 秒' },
+    { duration: undefined, working: '正在工作', title: '已工作' },
+    { duration: 93_000, lang: 'en' as const, working: 'Working', title: 'Worked for 1m 33s' },
+  ])('shows $title with the recorded reply duration $duration', ({ duration, lang, working, title }) => {
+    const wrap = (node: ReactNode) => lang ? <LangContext.Provider value={lang as Lang}>{node}</LangContext.Provider> : node
     const message: ChatMessage = {
       id: 'msg-worked',
       role: 'assistant',
@@ -907,11 +911,11 @@ describe('MessageBubble timeline grouping', () => {
       timestamp: 1,
     }
 
-    const { rerender } = render(<MessageBubble message={message} messageStreaming />)
-    expect(screen.getByText('Working')).toBeInTheDocument()
-    rerender(<MessageBubble message={message} reasoningDurationMs={4000} />)
+    const { rerender } = render(wrap(<MessageBubble message={message} messageStreaming />))
+    expect(screen.getByText(working)).toBeInTheDocument()
+    rerender(wrap(<MessageBubble message={message} reasoningDurationMs={4000} />))
     expect(screen.getByText(title, { exact: true })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: title })).toHaveAttribute('aria-expanded', 'false')
     expect(screen.getByText('answer')).toBeInTheDocument()
   })
 
@@ -942,7 +946,7 @@ describe('MessageBubble timeline grouping', () => {
     expect(screen.getByText('answer')).toBeInTheDocument()
     expect(screen.getAllByLabelText('过程分组')).toHaveLength(1)
 
-    await user.click(screen.getByRole('button', { name: /Worked/ }))
+    await user.click(screen.getByRole('button', { name: /已工作/ }))
     expect(screen.getByText('looking around')).toBeInTheDocument()
   })
 
@@ -970,7 +974,7 @@ describe('MessageBubble timeline grouping', () => {
     }
 
     const { container } = render(<MessageBubble message={message} />)
-    const toggle = screen.getByRole('button', { name: /Worked/ })
+    const toggle = screen.getByRole('button', { name: /已工作/ })
     expect(toggle).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByText('planning details')).not.toBeInTheDocument()
     expect(screen.queryByText('read_file')).not.toBeInTheDocument()
@@ -979,7 +983,7 @@ describe('MessageBubble timeline grouping', () => {
 
     expect(toggle).toHaveAttribute('aria-expanded', 'true')
     openActivity(container)
-    await user.click(screen.getByRole('button', { name: /^Thought/ }))
+    await user.click(screen.getByRole('button', { name: /^思考/ }))
     expect(screen.getByText('planning details')).toBeInTheDocument()
     // 展开后组内工具块挂载：Cursor 式动词 Read + 目标（文件名）
     expect(screen.getByText('a.ts')).toBeInTheDocument()
@@ -1032,7 +1036,7 @@ describe('MessageBubble timeline grouping', () => {
 
     const { container } = render(<MessageBubble message={message} />)
 
-    expect(screen.getByRole('button', { name: /Worked/ })).toHaveAttribute(
+    expect(screen.getByRole('button', { name: /已工作/ })).toHaveAttribute(
       'aria-expanded',
       'false',
     )
@@ -1040,7 +1044,7 @@ describe('MessageBubble timeline grouping', () => {
     expect(screen.queryByText('diff payload 0')).not.toBeInTheDocument()
     expect(screen.getByText('final answer')).toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: /Worked/ }))
+    await user.click(screen.getByRole('button', { name: /已工作/ }))
     openActivity(container)
 
     expect(screen.getAllByText('Write')).toHaveLength(toolCount)
@@ -1091,10 +1095,10 @@ describe('MessageBubble timeline grouping', () => {
     }
 
     render(<MessageBubble message={message} messageStreaming />)
-    expect(screen.getByText('Working')).toBeInTheDocument()
+    expect(screen.getByText('正在工作')).toBeInTheDocument()
     // 展开态：组内工具块细节仍渲染（动词 Run）
     expect(screen.getByText('Run')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Working' })).toHaveAttribute(
+    expect(screen.getByRole('button', { name: '正在工作' })).toHaveAttribute(
       'aria-expanded',
       'true',
     )
@@ -1123,7 +1127,7 @@ describe('MessageBubble timeline grouping', () => {
 
     expect(screen.queryByText('live details')).not.toBeInTheDocument()
     expect(screen.queryByText('Run')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Worked/ })).toHaveAttribute(
+    expect(screen.getByRole('button', { name: /已工作/ })).toHaveAttribute(
       'aria-expanded',
       'false',
     )
@@ -1156,9 +1160,9 @@ describe('MessageBubble timeline grouping', () => {
     render(<MessageBubble message={message} messageStreaming />)
     const groups = screen.getAllByLabelText('过程分组')
     expect(groups).toHaveLength(2)
-    expect(screen.getAllByRole('button', { name: 'Working' })).toHaveLength(1)
-    expect(screen.queryByRole('button', { name: /^Worked/ })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Working' })).toHaveAttribute(
+    expect(screen.getAllByRole('button', { name: '正在工作' })).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: /^已工作/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '正在工作' })).toHaveAttribute(
       'aria-expanded',
       'true',
     )
@@ -1180,7 +1184,7 @@ describe('MessageBubble timeline grouping', () => {
 
     // messageStreaming 默认 false（历史消息）→ 末组也折叠
     render(<MessageBubble message={message} />)
-    expect(screen.getByRole('button', { name: /Worked/ })).toHaveAttribute(
+    expect(screen.getByRole('button', { name: /已工作/ })).toHaveAttribute(
       'aria-expanded',
       'false',
     )
@@ -1299,7 +1303,7 @@ describe('MessageBubble explicit artifact presentation', () => {
     }
     const { container, rerender } = render(<MessageBubble message={message} messageStreaming />)
     const preview = container.querySelector('img')!
-    const work = screen.getByRole('button', { name: 'Working' })
+    const work = screen.getByRole('button', { name: '正在工作' })
     const continuing: ChatMessage = { ...message, segments: [...message.segments!,
       { id: 'after', kind: 'text', phase: 'tool_loop', order: 2, text: 'Verify video after delivery' },
       { id: 'verify', kind: 'tool', phase: 'tool_loop', order: 3, tool_call_id: 'verify' },
@@ -1321,7 +1325,7 @@ describe('MessageBubble explicit artifact presentation', () => {
     }
     rerender(<MessageBubble message={continuing} messageStreaming />)
     assertOrder()
-    expect(screen.getAllByRole('button', { name: 'Working' })).toEqual([work])
+    expect(screen.getAllByRole('button', { name: '正在工作' })).toEqual([work])
     fireEvent.click(work)
     expect(screen.getByText('Verify video after delivery')).toBeVisible()
     expect(screen.getByText('Cleanup after second delivery')).toBeVisible()
@@ -1331,7 +1335,7 @@ describe('MessageBubble explicit artifact presentation', () => {
       { id: 'final', kind: 'text', phase: 'plain', order: 7, text: 'Final test results' },
     ] }
     rerender(<MessageBubble message={finished} />)
-    expect(screen.getByRole('button', { name: /^Worked/ })).toBe(work)
+    expect(screen.getByRole('button', { name: /^已工作/ })).toBe(work)
     expect(screen.getByText('Final test results')).toBeVisible()
     expect(container.querySelector('img')).toBe(preview)
     fireEvent.click(work)
@@ -1375,7 +1379,7 @@ describe('MessageBubble explicit artifact presentation', () => {
       ],
     }
     const { container, rerender } = render(<MessageBubble message={message} messageStreaming />)
-    const work = screen.getByRole('button', { name: 'Working' })
+    const work = screen.getByRole('button', { name: '正在工作' })
     fireEvent.click(work)
     const presented: ChatMessage = { ...message, toolCalls: [message.toolCalls![0], {
       ...message.toolCalls![1], status: 'completed',
@@ -1394,7 +1398,7 @@ describe('MessageBubble explicit artifact presentation', () => {
     expect(screen.getByText('动画已完成。')).toBeVisible()
     expect(screen.queryByText(/个文件不可用/)).not.toBeInTheDocument()
     rerender(<MessageBubble message={{ ...delivered, streamOutcome: outcome }} />)
-    expect(screen.getByRole('button', { name: /^Worked/ })).toBe(work)
+    expect(screen.getByRole('button', { name: /^已工作/ })).toBe(work)
     expect(work).toHaveAttribute('aria-expanded', 'false')
     expect(screen.getByText('动画已完成。')).toBeVisible()
     expect(screen.getByRole('button', { name: /pelican-bike\.html/ })).toBeVisible()
@@ -1430,7 +1434,7 @@ describe('MessageBubble explicit artifact presentation', () => {
     expect(screen.getByRole('button', { name: /pelican-bike\.html/ })).toBeVisible()
     expect(container.querySelector('img')).toBeVisible()
     expect(screen.getByText('动画与预览')).toBeVisible()
-    const worked = screen.getByRole('button', { name: /^Worked/ })
+    const worked = screen.getByRole('button', { name: /^已工作/ })
     expect(worked).toHaveAttribute('aria-expanded', 'false')
     fireEvent.click(worked)
     expect(screen.getAllByRole('button', { name: /pelican-bike\.html/ })).toHaveLength(1)

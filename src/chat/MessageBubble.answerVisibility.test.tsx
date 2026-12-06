@@ -11,7 +11,7 @@ it('keeps live text in normal body typography through subsequent tools', () => {
   const { rerender } = render(<MessageBubble message={message} messageStreaming />)
   const body = screen.getByText('正在核对结果。').closest('.chat-markdown')
   expect(body).toHaveClass('text-[15px]')
-  fireEvent.click(screen.getByRole('button', { name: /^Working/ }))
+  fireEvent.click(screen.getByRole('button', { name: /^正在工作/ }))
   expect(screen.getByText('正在核对结果。')).toBeVisible()
   rerender(<MessageBubble message={{ ...message, stream_outcome: 'completed' }} />)
   expect(screen.getByText('正在核对结果。')).toBeVisible()
@@ -26,7 +26,7 @@ it.each(['answer', 'plain', 'synthesis'] as const)('preserves %s body before a t
   const { unmount } = render(<MessageBubble message={message} />)
   expect(screen.getByText('完整分析结果。')).toBeVisible()
   expect(screen.getByText('全部完成。')).toBeVisible()
-  expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'false')
+  expect(screen.getByRole('button', { name: /^已工作/ })).toHaveAttribute('aria-expanded', 'false')
   unmount()
   render(<MessageBubble message={message} />)
   expect(screen.getByText('完整分析结果。')).toBeVisible()
@@ -44,7 +44,7 @@ it('keeps unphased CLI text visible live and folds the preamble once a later rep
     tool_calls: [{ id: 'read', name: 'Read', source: 'external_cli', status: 'success' }],
   }
   const { rerender, unmount } = render(<MessageBubble message={message} messageStreaming />)
-  expect(screen.getByText('Working').compareDocumentPosition(screen.getByText(intro))
+  expect(screen.getByText('正在工作').compareDocumentPosition(screen.getByText(intro))
     & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   rerender(<MessageBubble message={message} />)
   expect(screen.getByText(intro)).toBeVisible()
@@ -58,7 +58,7 @@ it('keeps unphased CLI text visible live and folds the preamble once a later rep
   render(<MessageBubble message={delivered} />)
   expect(screen.getByText(final)).toBeVisible()
   expect(screen.queryByText(intro)).not.toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+  fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
   expect(screen.getByText(intro)).toBeVisible()
 })
 
@@ -87,7 +87,7 @@ it('folds progress around explicit delivered answers together with tools after c
     { id: 'final-answer', kind: 'text', phase: 'answer', order: 6, text: '修复已完成。' },
   ] }
   rerender(<MessageBubble message={completed} />)
-  const worked = screen.getByRole('button', { name: /^Worked/ })
+  const worked = screen.getByRole('button', { name: /^已工作/ })
   expect(worked).toHaveAttribute('aria-expanded', 'false')
   for (const text of notes) expect(screen.queryByText(text)).not.toBeInTheDocument()
   expect(screen.getByText('已确认问题的位置。')).toBeVisible()
@@ -115,7 +115,7 @@ it('shows the imported final reply once and keeps a later tool failure visible w
     tool_calls: [{ id: 'check', name: 'verify_output', source: 'external_cli', status: 'error', error: 'verification failed' }],
   }
   render(<MessageBubble message={message} />)
-  const worked = screen.getByRole('button', { name: /^Worked/ })
+  const worked = screen.getByRole('button', { name: /^已工作/ })
   expect(worked).toHaveAttribute('aria-expanded', 'false')
   expect(screen.queryByText(new RegExp(note))).not.toBeInTheDocument()
   expect(screen.getByText(answer)).toBeVisible()
@@ -131,7 +131,7 @@ it.each(['error', 'cancelled', 'interrupted'])('shows every partial Codex answer
       { id: 'second', kind: 'text', phase: 'partial_answer', order: 2, text: 'Second finding.' },
     ],
   }} />)
-  const worked = screen.getByRole('button', { name: /^Worked/ })
+  const worked = screen.getByRole('button', { name: /^已工作/ })
   if (worked.getAttribute('aria-expanded') === 'true') fireEvent.click(worked)
   expect(screen.getByText('First finding.')).toBeVisible()
   expect(screen.getByText('Second finding.')).toBeVisible()
@@ -140,7 +140,7 @@ it.each(['error', 'cancelled', 'interrupted'])('shows every partial Codex answer
 it('replaces the pre-token Working placeholder when a direct answer starts so completion does not drop a header above text', () => {
   const base: ChatMessage = { id: 'direct-reply', role: 'assistant', timestamp: 1, content: '', segments: [] }
   const { rerender } = render(<MessageBubble message={base} messageStreaming />)
-  expect(screen.getByText('Working')).toBeVisible()
+  expect(screen.getByText('正在工作')).toBeVisible()
 
   const streamingAnswer: ChatMessage = {
     ...base,
@@ -149,9 +149,9 @@ it('replaces the pre-token Working placeholder when a direct answer starts so co
   }
   rerender(<MessageBubble message={streamingAnswer} messageStreaming />)
   expect(screen.getByText('直接回答第一段。')).toBeVisible()
-  expect(screen.queryByText('Working')).toBeNull()
+  expect(screen.queryByText('正在工作')).toBeNull()
 
   rerender(<MessageBubble message={{ ...streamingAnswer, stream_outcome: 'completed' }} />)
   expect(screen.getByText('直接回答第一段。')).toBeVisible()
-  expect(screen.queryByRole('button', { name: /^(Working|Worked)/ })).toBeNull()
+  expect(screen.queryByRole('button', { name: /^(正在工作|已工作)/ })).toBeNull()
 })

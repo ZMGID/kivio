@@ -325,11 +325,11 @@ describe('ToolCallCluster', () => {
         <ToolCallCluster segments={[segment]} toolCalls={[]} toolCallById={toolIndex()} messageStreaming latestReasoning={{ text: 'private thought', streaming: true }}>{() => null}</ToolCallCluster>
       </ReasoningPreviewContext.Provider>,
     )
-    expect(screen.getByRole('button')).toHaveTextContent('Thinking…')
+    expect(screen.getByRole('button')).toHaveTextContent('思考中')
     expect(screen.getByRole('button')).toHaveAttribute('title', '展开完整思考')
     expect(screen.queryByText('private thought')).not.toBeInTheDocument()
     rerender(<ToolCallCluster segments={[segment]} toolCalls={[]} toolCallById={toolIndex()} messageStreaming={false}>{() => null}</ToolCallCluster>)
-    expect(screen.getByRole('button')).toHaveTextContent('Thought')
+    expect(screen.getByRole('button')).toHaveTextContent('思考')
   })
 })
 
@@ -772,6 +772,81 @@ describe('ToolCallBlock', () => {
     expect(within(dialog).getByTestId('command-output').textContent).toBe(output)
     expect(within(dialog).getByRole('button', { name: '复制命令' })).toBeVisible()
     expect(within(dialog).getByRole('button', { name: '复制输出' })).toBeVisible()
+  })
+
+  // 命令直接从调用参数里取：不看工具名，也不再猜它是不是「标准 shell」。
+  describe('command text from raw arguments', () => {
+    const cases: Array<{
+      label: string
+      toolName: string
+      source?: 'external_cli'
+      field: string
+      command: string
+    }> = [
+      {
+        label: 'a piped command',
+        toolName: 'custom_exec',
+        field: 'command',
+        command: 'git log --oneline --all | grep -i fix | head -n 20',
+      },
+      {
+        label: 'a multi-line heredoc',
+        toolName: 'custom_exec',
+        field: 'command',
+        command: "psql -U postgres <<'SQL'\nselect count(*) from runs;\nselect ok from runs;\nSQL",
+      },
+      {
+        label: 'a non-bash multi-line command',
+        toolName: 'ops_shell',
+        source: 'external_cli',
+        field: 'cmd',
+        command: 'Get-ChildItem -Recurse | Measure-Object\nWrite-Output done',
+      },
+      {
+        label: 'a script field',
+        toolName: 'sandbox_run',
+        field: 'script',
+        command: 'set -eu\nnpm run build\nnpm test',
+      },
+    ]
+
+    it.each(cases)('shows $label in the row and in the full-command dialog', async ({ toolName, source, field, command }) => {
+      const user = userEvent.setup()
+      render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName,
+            source,
+            arguments: { [field]: command },
+            result_preview: 'exit_code: 0',
+          })}
+        />,
+      )
+      // 折叠行拿命令当目标（压成一行），不再退化成空行或参数 JSON。
+      const row = screen.getByRole('button', { name: new RegExp(`^${toolName}\\b`) })
+      expect(row).toHaveTextContent(command.replace(/\s+/g, ' ').trim())
+      expect(row).not.toHaveTextContent(`"${field}"`)
+      // 行尾入口打开弹窗：命令逐字原文，换行 / 管道 / heredoc 都不动。
+      await user.click(screen.getByRole('button', { name: /^查看完整命令与输出: / }))
+      expect(within(screen.getByRole('dialog')).getByTestId('command-text').textContent).toBe(command)
+    })
+
+    it('keeps every line of the command in the expanded body', async () => {
+      const user = userEvent.setup()
+      const command = "kubectl exec -i api-0 -- sh -c 'cat <<EOF > /tmp/app.yaml\nreplicas: 3\ntimeout: 30s\nEOF'"
+      render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'custom_exec', arguments: { command }, result_preview: 'ok' })} />)
+      await user.click(screen.getByRole('button', { name: /^custom_exec/ }))
+      // 展开体里的命令块是原文（不截断、不缩成首行）。
+      expect(screen.getAllByRole('button').some(button => button.textContent === command)).toBe(true)
+    })
+
+    it('shows an argv command for a tool name outside the shell aliases', async () => {
+      const user = userEvent.setup()
+      const argv = ['bash', '-lc', 'for f in *.md; do wc -l "$f"; done']
+      render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'custom_exec', arguments: { command: argv } })} />)
+      await user.click(screen.getByRole('button', { name: /^查看完整命令与输出: / }))
+      expect(within(screen.getByRole('dialog')).getByTestId('command-text').textContent).toBe(argv.join(' '))
+    })
   })
 
   it('updates a Claude Code Task row from live subagent events through completion', async () => {
@@ -1925,7 +2000,7 @@ describe('ToolCallBlock', () => {
 
     it.each([
       { toolName: 'image_generation', args: { prompt: 'an isometric icon' }, label: 'Generate image', target: 'an isometric icon', icon: 'svg[data-tool-icon="image-gen"]' },
-      { toolName: 'sleep', args: { durationMs: 1500 }, label: 'Wait', target: '1.5s', icon: 'svg[data-tool-icon="schedule"]' },
+      { toolName: 'sleep', args: { durationMs: 1500 }, label: 'Wait', target: '1.5 秒', icon: 'svg[data-tool-icon="schedule"]' },
       { toolName: 'clock', args: { currentTime: '2026-12-01T01:00:00Z' }, label: 'Clock', target: '2026-12-01T01:00:00Z', icon: 'svg[data-tool-icon="schedule"]' },
       { toolName: 'web_search', args: { action: 'openPage', url: 'https://openai.com/docs', query: 'https://openai.com/docs' }, label: 'Fetch', target: 'https://openai.com/docs', icon: 'svg[data-tool-icon="fetch"]' },
       { toolName: 'web_search', args: { action: 'findInPage', pattern: 'ThreadItem', url: 'https://developers.openai.com/codex' }, label: 'Find in page', target: 'ThreadItem · developers.openai.com', icon: 'svg[data-tool-icon="search"]' },

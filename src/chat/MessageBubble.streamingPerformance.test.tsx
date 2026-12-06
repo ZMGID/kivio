@@ -57,7 +57,7 @@ describe('live message Markdown render boundary', () => {
       ...longRun().segments!,
     ] }
     const { rerender } = render(<MessageBubble message={message} messageStreaming reasoningDurationMs={2000} />)
-    fireEvent.click(screen.getByRole('button', { name: /Thought/ }))
+    fireEvent.click(screen.getByRole('button', { name: /思考/ }))
     reasoningRender.mockClear()
     const next = { ...message, segments: message.segments!.map(segment => segment.id === 'active'
       ? { ...segment, text: 'Current next' } : segment) }
@@ -75,7 +75,7 @@ describe('live message Markdown render boundary', () => {
     const thought = { id: 'thought', kind: 'reasoning' as const, order: 0, phase: 'tool_loop' as const, text: 'First line\nLatest thought' }
     const message: ChatMessage = { id: 'thinking', role: 'assistant', timestamp: 1, content: '', segments: [thought] }
     const { rerender } = render(<MessageBubble message={message} messageStreaming reasoningStreaming />)
-    expect(screen.getByText('Thinking…')).toBeVisible()
+    expect(screen.getByText('思考中')).toBeVisible()
     fireEvent.click(screen.getByTitle('展开完整思考'))
     const fullThought = screen.getByTestId('reasoning-text')
     const next: ChatMessage = { ...message, segments: [thought,
@@ -83,12 +83,12 @@ describe('live message Markdown render boundary', () => {
       { id: 'tool', kind: 'tool', phase: 'tool_loop', order: 2, tool_call_id: 'read' },
     ] }
     rerender(<MessageBubble message={next} messageStreaming reasoningStreaming />)
-    expect(screen.queryByText('Thinking…')).toBeNull()
-    expect(screen.getByText('Thought')).toBeVisible()
+    expect(screen.queryByText('思考中')).toBeNull()
+    expect(screen.getByText('思考')).toBeVisible()
     expect(screen.getByTestId('reasoning-text')).toBe(fullThought)
     expect(fullThought).toBeVisible()
     rerender(<MessageBubble message={next} />)
-    expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: /^已工作/ })).toHaveAttribute('aria-expanded', 'false')
     expect(fullThought).not.toBeInTheDocument()
   })
 

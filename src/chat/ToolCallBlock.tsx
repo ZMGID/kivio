@@ -35,7 +35,7 @@ import { ToolBrandIcon } from '../components/ToolBrandIcon'
 import { api } from '../api/tauri'
 import { HistoricalToolResult } from './HistoricalToolResult'
 import { useDeferredToolResultText } from './deferredToolResult'
-import { useLang, useT, type I18n } from '../components/i18n'
+import { useLang, useT, type I18n, type Lang } from '../components/i18n'
 import { automationHash, setHash } from './chatRoutes'
 import { loadAttachmentDataUrl } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
@@ -1214,19 +1214,19 @@ function stringListTarget(value: unknown): string {
     .join(' · ')
 }
 
-function durationArgLabel(args: Record<string, unknown> | null): string {
+function durationArgLabel(lang: Lang, args: Record<string, unknown> | null): string {
   const ms = typeof args?.durationMs === 'number' && Number.isFinite(args.durationMs)
     ? args.durationMs
     : typeof args?.duration_ms === 'number' && Number.isFinite(args.duration_ms)
       ? args.duration_ms
       : undefined
-  if (ms !== undefined && ms >= 0) return formatWorkDuration(ms)
+  if (ms !== undefined && ms >= 0) return formatWorkDuration(ms, lang)
   const seconds = typeof args?.delaySeconds === 'number' && Number.isFinite(args.delaySeconds)
     ? args.delaySeconds
     : typeof args?.seconds === 'number' && Number.isFinite(args.seconds)
       ? args.seconds
       : undefined
-  if (seconds !== undefined && seconds >= 0) return formatWorkDuration(seconds * 1000)
+  if (seconds !== undefined && seconds >= 0) return formatWorkDuration(seconds * 1000, lang)
   return firstString(args?.duration)
 }
 
@@ -1255,22 +1255,18 @@ function unwrapShellCommand(command: string): string {
   return /^(["'])[\s\S]*\1$/.test(inner) ? inner.slice(1, -1).replace(/\\(["\\])/g, '$1') : inner
 }
 
-function shellToolArguments(toolCall: ToolCallRecord, args: Record<string, unknown> | null) {
-  // The live preview may end mid-JSON. External shell calls also carry the original input.
+function commandArguments(toolCall: ToolCallRecord, args: Record<string, unknown> | null) {
+  // The live preview may end mid-JSON. External CLI calls also carry the original input.
   return args ?? (toolCall.source === 'external_cli' && !toolCall.sensitive
     ? objectValue(toolCall.structured_content ?? toolCall.structuredContent)
     : null)
 }
 
-/** 命令类工具：内置 `bash` 与别名表归一到它的 `run_command`（execute / shell_command / container.exec …）。 */
-function isCommandTool(toolCall: ToolCallRecord): boolean {
-  const raw = toolRawName(toolCall)
-  return raw === 'bash' || raw === 'run_command'
-}
-
-/** 本次调用真正执行的命令（字符串或 argv 数组）；非命令工具返回空串。 */
+/** 本次调用参数里的命令原文：只看参数里的命令字段（`command` / `CommandLine` / `cmd` / `script` …），
+ *  不看工具名、也不猜它是不是「标准 shell」——带管道、heredoc、多行、非 bash 的命令一样是命令。
+ *  原文原样返回（内部换行保留、不截断），只去掉首尾空白。 */
 function toolInvocationCommand(toolCall: ToolCallRecord, args: Record<string, unknown> | null): string {
-  return isCommandTool(toolCall) ? toolCommandText(shellToolArguments(toolCall, args)).trim() : ''
+  return toolCommandText(commandArguments(toolCall, args)).trim()
 }
 
 /** 命令以外的参数：删掉 `command` / `cmd` / `script` 等同义字段，免得命令在参数里再重复一遍。 */
@@ -1371,7 +1367,7 @@ function formatReadFilePreview(t: I18n, view: ReadFileView): string {
 
 /** 折叠行的「目标」：以输入参数为主（文件名 / 命令 / pattern / url），不含动词、不含结果。
  *  Cursor 风格 —— 行内只呈现「动词 + 目标」，其余细节（结果、diff、错误）放展开区。 */
-function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
+function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
   const schedule = antigravitySchedule(toolCall)
   if (schedule) {
     const delay = schedule.seconds === undefined ? '' : fill(t.chatNativeScheduleDelay, 'n', schedule.seconds)
@@ -1392,6 +1388,8 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
   }
   const args = parsedArguments(toolCall)
   const path = toolPathArgument(args)
+  // 命令与工具名无关：参数里有命令字段就用它（行内先压成一行，完整原文在展开体与弹窗里）。
+  const command = toolInvocationCommand(toolCall, args)
   const primary = ((): string => {
     switch (raw) {
       case 'skill':
@@ -1422,11 +1420,11 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       }
       case 'bash':
       case 'run_command': {
-        const commandArgs = shellToolArguments(toolCall, args)
+        const commandArgs = commandArguments(toolCall, args)
         // 命令可能是 argv 数组（codex 的 `shell`）或 `cmd` / `script`（其它 CLI），统一交给 toolCommandText。
         return compactText(firstString(
           commandArgs?.description,
-          unwrapShellCommand(toolCommandText(commandArgs)),
+          unwrapShellCommand(command),
           commandArgs?.job_id,
           commandArgs?.jobId,
           !toolCall.sensitive && isAcpToolCall(toolCall) ? toolRecordRawName(toolCall) : '',
@@ -1512,18 +1510,18 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'cron_list':
         return compactText(firstString(args?.cron, args?.schedule, args?.prompt, args?.id), 140)
       case 'schedule_wakeup':
-        return compactText([durationArgLabel(args), firstString(args?.reason, args?.prompt)].filter(Boolean).join(' · '), 140)
+        return compactText([durationArgLabel(lang, args), firstString(args?.reason, args?.prompt)].filter(Boolean).join(' · '), 140)
       case 'sleep':
-        return compactText(durationArgLabel(args), 80)
+        return compactText(durationArgLabel(lang, args), 80)
       case 'clock':
-        return compactText(firstString(args?.currentTime) || durationArgLabel(args), 80)
+        return compactText(firstString(args?.currentTime) || durationArgLabel(lang, args), 80)
       case 'wait_tasks': {
         const ids = Array.isArray(args?.task_ids) ? args.task_ids
           : Array.isArray(args?.taskIds) ? args.taskIds
           : Array.isArray(args?.agents) ? args.agents
           : null
         const label = ids?.length ? `${ids.length} tasks` : firstString(args?.task_id, args?.taskId, args?.agent)
-        return compactText([label, durationArgLabel(args)].filter(Boolean).join(' · '), 120)
+        return compactText([label, durationArgLabel(lang, args)].filter(Boolean).join(' · '), 120)
       }
       case 'task_get':
       case 'task_output':
@@ -1671,6 +1669,8 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
         return formatTodoCounts(structuredTodoState(toolCall)?.items)
     }
   })()
+  // 工具名没认出来（自定义 CLI、MCP 里的 shell 工具）也不漏：参数带命令字段就把它当行内目标。
+  if (!primary && command) return compactText(unwrapShellCommand(command), 160)
   return primary || (isAcpToolCall(toolCall) ? '' : getArgumentPreview(t, toolCall))
 }
 
@@ -1689,16 +1689,13 @@ function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
       return Object.keys(options).length ? `${target}\n\n${previewValue(options, 800)}` : target
     }
   }
-  if (isCommandTool(toolCall)) {
-    const commandArgs = shellToolArguments(toolCall, args)
-    const command = toolCommandText(commandArgs).trim()
-    if (command) {
-      // 内置 bash 自身 sensitive=true：命令始终展示，其余参数才受敏感度影响
-      // （敏感调用不展开额外参数，避免把 env 之类的东西印出来）。
-      if (toolCall.sensitive) return command
-      const options = commandOptionArguments(commandArgs)
-      return options ? `${command}\n\n${previewValue(options, 800)}` : command
-    }
+  const command = toolInvocationCommand(toolCall, args)
+  if (command) {
+    // 内置 bash 自身 sensitive=true：命令始终展示，其余参数才受敏感度影响
+    // （敏感调用不展开额外参数，避免把 env 之类的东西印出来）。
+    if (toolCall.sensitive) return command
+    const options = commandOptionArguments(commandArguments(toolCall, args))
+    return options ? `${command}\n\n${previewValue(options, 800)}` : command
   }
   if (rawName === 'todo_write') {
     const todos = normalizeTodoItems(args?.todos ?? args?.steps)
@@ -1906,6 +1903,7 @@ export function ToolCallCluster({
   children: () => ReactNode
 }) {
   const t = useT()
+  const lang = useLang()
   const previewEnabled = useContext(ReasoningPreviewContext)
   const [open, setOpen] = useWorkDisclosure('cluster', segments[0]?.id)
   const appliedReveal = useRef<number>()
@@ -1944,7 +1942,7 @@ export function ToolCallCluster({
     ? 'completed' : currentStatus
   const showLiveTool = !open && !showReasoning && messageStreaming && currentTool
   const imageRead = showLiveTool && isImageReadToolCall(currentTool)
-  const target = showLiveTool && !imageRead ? getToolTarget(t, currentTool) : ''
+  const target = showLiveTool && !imageRead ? getToolTarget(t, lang, currentTool) : ''
   // Codex-style summaries title each step as **heading**; the one-line preview shows plain text.
   const reasoningPreview = !open && showReasoning && messageStreaming && previewEnabled
     ? latestReasoning?.text.trimEnd().split(/[\r\n]/).pop()?.replace(/\*\*/g, '').trim()
@@ -1968,7 +1966,7 @@ export function ToolCallCluster({
           currentTool && displayStatus ? <ToolTypeIcon toolCall={currentTool} status={displayStatus} /> : <ToolGenericIcon size={14} className="shrink-0" />}
         <span className={`min-w-0 truncate${target || reasoningPreview ? ' max-w-[60%] shrink-0' : ''}${activeTool && currentStatus === 'running' ? ' chat-motion-tool-shimmer' : ''}`}>
           {open ? t.chatToolActivitiesCount.replace('{n}', String(activityCount ?? segments.length)) :
-            showReasoning ? (messageStreaming && latestReasoning?.streaming ? 'Thinking…' : 'Thought') :
+            showReasoning ? (messageStreaming && latestReasoning?.streaming ? t.chatMsgThinking : t.chatMsgThought) :
               messageStreaming && currentTool ? (imageRead
                 ? fill(activeTool ? t.chatViewingImages : t.chatViewedImages, 'n', imageReadCount(currentTool))
                 : getToolName(t, currentTool)) : summary.text}
@@ -2132,6 +2130,7 @@ function DefaultToolCallBlock({
   extraDetails,
 }: ToolCallBlockProps & { target?: string; extraDetails?: ReactNode; scheduleCall?: ScheduleCall }) {
   const t = useT()
+  const lang = useLang()
   const status = scheduleCall?.status ?? normalizeToolCallStatus(toolCall.status)
   const [open, setOpen] = useWorkDisclosure('tool', toolRecordId(toolCall), defaultOpen)
 
@@ -2146,12 +2145,12 @@ function DefaultToolCallBlock({
   // 敏感调用的额外参数不展开（保持原有处理，不新印 env / 密钥）。
   const commandOptionsPreview = useMemo(
     () => (command && !toolCall.sensitive
-      ? previewValue(commandOptionArguments(shellToolArguments(toolCall, args)), 800)
+      ? previewValue(commandOptionArguments(commandArguments(toolCall, args)), 800)
       : ''),
     [command, toolCall, args],
   )
   const [commandDialogOpen, setCommandDialogOpen] = useState(false)
-  const zh = useLang() === 'zh'
+  const zh = lang === 'zh'
   const commandActionLabel = zh ? '查看完整命令与输出' : 'View full command and output'
   const mcpArgEntries = useMemo(
     () => (mcp && !isKivioToolDraft(toolCall) ? mcpArgumentEntries(args) : []),
@@ -2167,7 +2166,7 @@ function DefaultToolCallBlock({
   const argumentSummary = question || searchQuery
   const target = useMemo(
     () => scheduleCall ? compactText(scheduleCall.target, 140)
-      : automationTarget || compactText(argumentSummary, 140) || getToolTarget(t, toolCall),
+      : automationTarget || compactText(argumentSummary, 140) || getToolTarget(t, lang, toolCall),
     [scheduleCall, automationTarget, argumentSummary, t, toolCall],
   )
   const fileMutation = useMemo(() => structuredFileMutation(toolCall), [toolCall])
@@ -2229,9 +2228,10 @@ function DefaultToolCallBlock({
   const canPreview = Boolean((previewPath && target) || (hasDiff && (target || inlineStats)))
   // 命令行不再把命令文本拆成独立按钮：disclosure 按钮的 accessible name 仍是「Run <command>」，
   // 完整命令/输出改由行尾的小按钮入口（button 不能嵌套 button）。
-  // 只要这一轮拿到了命令文本，就给「完整命令 + 输出」入口：以前要求折叠行显示的恰好是命令
-  // （target === compactText(...)），于是带 description 的调用、被判定成非标准 shell 的调用都没有入口。
-  const rowCommand = command && !canPreview ? command : ''
+  // 只要参数里有命令文本就给入口：不看工具名，也不看它是不是标准 shell。
+  const rowCommand = command
+  // 入口按钮的名字用命令本身（不是行内目标）：目标可能是描述/文件名，命令才说明这按钮开什么。
+  const commandActionTarget = compactText(unwrapShellCommand(command), 140)
   const stats = inlineStats && <InlineDiffStats {...inlineStats} />
 
   return (
@@ -2261,7 +2261,7 @@ function DefaultToolCallBlock({
           <button
             type="button"
             title={rowCommand}
-            aria-label={`${commandActionLabel}: ${target}`}
+            aria-label={`${commandActionLabel}: ${commandActionTarget}`}
             onClick={() => setCommandDialogOpen(true)}
             className="inline-flex shrink-0 items-center rounded-md p-0.5 text-neutral-400 transition-colors hover:text-neutral-700 focus-visible:text-neutral-700 dark:text-neutral-500 dark:hover:text-neutral-300"
           >
