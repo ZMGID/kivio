@@ -1118,8 +1118,10 @@ pub struct ConversationListItem {
 pub struct ConversationSearchHit {
     #[serde(flatten)]
     pub item: ConversationListItem,
-    /// title | preview | folder | content | reasoning
+    /// title | preview | folder | assistant | model | content | reasoning
     pub match_field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_message_id: Option<String>,
     /// 围绕关键词的上下文片段（已折叠空白）；标题/文件夹命中时可能为空。

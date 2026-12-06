@@ -737,6 +737,8 @@ export interface ConversationListItem {
 export interface ConversationSearchHit extends ConversationListItem {
   match_field?: string
   matchField?: string
+  match_role?: string | null
+  matchRole?: string | null
   match_message_id?: string | null
   matchMessageId?: string | null
   match_snippet?: string | null

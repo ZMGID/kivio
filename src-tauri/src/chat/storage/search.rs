@@ -124,23 +124,13 @@ pub fn query_conversations(
         .map(|s| s.to_lowercase());
 
     if let Some(needle) = needle.as_deref() {
+        let tokens = split_search_tokens(needle);
         let full_text = query.full_text;
         items.retain(|c| {
-            let meta_hit = c.title.to_lowercase().contains(needle)
-                || c.preview.to_lowercase().contains(needle)
-                || c.folder
-                    .as_deref()
-                    .map(|f| f.to_lowercase().contains(needle))
-                    .unwrap_or(false)
-                || c.assistant_name
-                    .as_deref()
-                    .map(|n| n.to_lowercase().contains(needle))
-                    .unwrap_or(false)
-                || c.model.to_lowercase().contains(needle);
-            if meta_hit {
+            if item_meta_matches(c, needle, &tokens) {
                 return true;
             }
-            full_text && conversation_content_matches(app, &c.id, needle)
+            full_text && conversation_matches_with_meta(app, c, needle, &tokens)
         });
     }
 
@@ -165,6 +155,7 @@ pub fn query_conversations(
                     ConversationSearchHit {
                         item: item.clone(),
                         match_field: "meta".into(),
+                        match_role: None,
                         match_message_id: None,
                         match_snippet: None,
                     }
@@ -173,6 +164,7 @@ pub fn query_conversations(
                 ConversationSearchHit {
                     item: item.clone(),
                     match_field: String::new(),
+                    match_role: None,
                     match_message_id: None,
                     match_snippet: None,
                 }
@@ -279,6 +271,55 @@ fn match_conversation_for_search(
     })
 }
 
+fn split_search_tokens(needle: &str) -> Vec<&str> {
+    needle.split_whitespace().filter(|tok| !tok.is_empty()).collect()
+}
+
+fn text_matches_tokens(lower_text: &str, needle: &str, tokens: &[&str]) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    if lower_text.contains(needle) {
+        return true;
+    }
+    tokens.len() > 1 && tokens.iter().all(|tok| lower_text.contains(tok))
+}
+
+fn item_meta_matches(item: &ConversationListItem, needle: &str, tokens: &[&str]) -> bool {
+    let title = if crate::chat::commands::title::is_placeholder_title(&item.title) {
+        String::new()
+    } else {
+        item.title.to_lowercase()
+    };
+    let preview = item.preview.to_lowercase();
+    let folder = item.folder.as_deref().unwrap_or_default().to_lowercase();
+    let assistant = item
+        .assistant_name
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    let model = item.model.to_lowercase();
+
+    if text_matches_tokens(&title, needle, tokens)
+        || text_matches_tokens(&preview, needle, tokens)
+        || text_matches_tokens(&folder, needle, tokens)
+        || text_matches_tokens(&assistant, needle, tokens)
+        || text_matches_tokens(&model, needle, tokens)
+    {
+        return true;
+    }
+    if tokens.len() <= 1 {
+        return false;
+    }
+    tokens.iter().all(|tok| {
+        title.contains(tok)
+            || preview.contains(tok)
+            || folder.contains(tok)
+            || assistant.contains(tok)
+            || model.contains(tok)
+    })
+}
+
 fn match_conversation_with_loader<F>(
     item: ConversationListItem,
     needle: &str,
@@ -287,70 +328,166 @@ fn match_conversation_with_loader<F>(
 where
     F: FnMut(&str, &str) -> Option<Conversation>,
 {
-    if item.title.to_lowercase().contains(needle)
-        && !crate::chat::commands::title::is_placeholder_title(&item.title)
-    {
+    let tokens = split_search_tokens(needle);
+    let usable_title = !crate::chat::commands::title::is_placeholder_title(&item.title);
+    let title_lower = if usable_title {
+        item.title.to_lowercase()
+    } else {
+        String::new()
+    };
+    if usable_title && text_matches_tokens(&title_lower, needle, &tokens) {
         return Some(ConversationSearchHit {
             match_field: "title".into(),
+            match_role: None,
             match_message_id: None,
             match_snippet: Some(item.title.clone()),
             item,
         });
     }
-    if item.preview.to_lowercase().contains(needle) {
+    let preview_lower = item.preview.to_lowercase();
+    if text_matches_tokens(&preview_lower, needle, &tokens) {
         return Some(ConversationSearchHit {
             match_snippet: Some(make_search_snippet(&item.preview, needle)),
             match_field: "preview".into(),
+            match_role: None,
             match_message_id: None,
             item,
         });
     }
-    if item
-        .folder
-        .as_deref()
-        .map(|f| f.to_lowercase().contains(needle))
-        .unwrap_or(false)
-    {
+    let folder_lower = item.folder.as_deref().unwrap_or_default().to_lowercase();
+    if !folder_lower.is_empty() && text_matches_tokens(&folder_lower, needle, &tokens) {
         return Some(ConversationSearchHit {
             match_snippet: item.folder.clone(),
             match_field: "folder".into(),
+            match_role: None,
             match_message_id: None,
             item,
         });
     }
-    if item
+    let assistant_lower = item
         .assistant_name
         .as_deref()
-        .map(|n| n.to_lowercase().contains(needle))
-        .unwrap_or(false)
-    {
+        .unwrap_or_default()
+        .to_lowercase();
+    if !assistant_lower.is_empty() && text_matches_tokens(&assistant_lower, needle, &tokens) {
         return Some(ConversationSearchHit {
             match_snippet: item.assistant_name.clone(),
             match_field: "assistant".into(),
+            match_role: None,
             match_message_id: None,
             item,
         });
     }
-    if item.model.to_lowercase().contains(needle) {
+    let model_lower = item.model.to_lowercase();
+    if !model_lower.is_empty() && text_matches_tokens(&model_lower, needle, &tokens) {
         return Some(ConversationSearchHit {
             match_snippet: Some(item.model.clone()),
             match_field: "model".into(),
+            match_role: None,
             match_message_id: None,
             item,
         });
     }
 
+    if tokens.len() > 1 && item_meta_matches(&item, needle, &tokens) {
+        let snippet = if !preview_lower.is_empty() && tokens.iter().any(|t| preview_lower.contains(t)) {
+            Some(make_search_snippet(&item.preview, needle))
+        } else {
+            item.folder.clone().or_else(|| item.assistant_name.clone())
+        };
+        return Some(ConversationSearchHit {
+            match_field: "preview".into(),
+            match_role: None,
+            match_message_id: None,
+            match_snippet: snippet,
+            item,
+        });
+    }
+
+    if tokens.len() > 1 {
+        let missing_tokens: Vec<&str> = tokens
+            .iter()
+            .copied()
+            .filter(|tok| {
+                !title_lower.contains(tok)
+                    && !preview_lower.contains(tok)
+                    && !folder_lower.contains(tok)
+                    && !assistant_lower.contains(tok)
+                    && !model_lower.contains(tok)
+            })
+            .collect();
+        let raw_hint = missing_tokens.first().copied().unwrap_or(needle);
+        let conv = load(&item.id, raw_hint)?;
+        if let Some((field, role, message_id, snippet)) = first_message_match(&conv, needle) {
+            return Some(ConversationSearchHit {
+                item,
+                match_field: field,
+                match_role: Some(role),
+                match_message_id: Some(message_id),
+                match_snippet: Some(snippet),
+            });
+        }
+        return cross_message_token_match(&conv, &missing_tokens, needle).map(
+            |(field, role, message_id, snippet)| ConversationSearchHit {
+                item,
+                match_field: field,
+                match_role: Some(role),
+                match_message_id: Some(message_id),
+                match_snippet: Some(snippet),
+            },
+        );
+    }
+
     let conv = load(&item.id, needle)?;
-    first_message_match(&conv, needle).map(|(field, message_id, snippet)| ConversationSearchHit {
-        item,
-        match_field: field,
-        match_message_id: Some(message_id),
-        match_snippet: Some(snippet),
+    first_message_match(&conv, needle).map(|(field, role, message_id, snippet)| {
+        ConversationSearchHit {
+            item,
+            match_field: field,
+            match_role: Some(role),
+            match_message_id: Some(message_id),
+            match_snippet: Some(snippet),
+        }
     })
 }
 
-fn conversation_content_matches(app: &AppHandle, id: &str, needle: &str) -> bool {
-    load_conversation_for_search(app, id, needle).is_some_and(|conv| messages_match(&conv, needle))
+fn conversation_matches_with_meta(
+    app: &AppHandle,
+    item: &ConversationListItem,
+    needle: &str,
+    tokens: &[&str],
+) -> bool {
+    if tokens.len() <= 1 {
+        return load_conversation_for_search(app, &item.id, needle)
+            .is_some_and(|conv| messages_match(&conv, needle));
+    }
+    let title_lower = if crate::chat::commands::title::is_placeholder_title(&item.title) {
+        String::new()
+    } else {
+        item.title.to_lowercase()
+    };
+    let preview_lower = item.preview.to_lowercase();
+    let folder_lower = item.folder.as_deref().unwrap_or_default().to_lowercase();
+    let assistant_lower = item
+        .assistant_name
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    let model_lower = item.model.to_lowercase();
+    let missing_tokens: Vec<&str> = tokens
+        .iter()
+        .copied()
+        .filter(|tok| {
+            !title_lower.contains(tok)
+                && !preview_lower.contains(tok)
+                && !folder_lower.contains(tok)
+                && !assistant_lower.contains(tok)
+                && !model_lower.contains(tok)
+        })
+        .collect();
+    let raw_hint = missing_tokens.first().copied().unwrap_or(needle);
+    load_conversation_for_search(app, &item.id, raw_hint).is_some_and(|conv| {
+        messages_match(&conv, needle) || cross_message_token_match(&conv, &missing_tokens, needle).is_some()
+    })
 }
 
 fn load_conversation_for_search(
@@ -374,14 +511,13 @@ fn load_conversation_file_for_search(
     serde_json::from_str(&raw).ok()
 }
 
-/// 保守预筛：只有确定解码后的正文也不可能匹配时，才跳过反序列化。
-pub(super) fn conversation_raw_might_contain(raw: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
+fn single_token_raw_might_contain(raw: &str, raw_lower: &mut Option<String>, token: &str) -> bool {
+    if token.is_empty() {
         return false;
     }
     if raw.contains('\\')
         && (raw.contains(r"\u")
-            || needle_lower.chars().any(|c| {
+            || token.chars().any(|c| {
                 matches!(c, '"' | '\\' | '/')
                     || c.is_control()
                     || (!c.is_ascii() && (c.is_lowercase() || c.is_uppercase()))
@@ -389,7 +525,27 @@ pub(super) fn conversation_raw_might_contain(raw: &str, needle_lower: &str) -> b
     {
         return true;
     }
-    raw.contains(needle_lower) || raw.to_lowercase().contains(needle_lower)
+    if raw.contains(token) {
+        return true;
+    }
+    raw_lower
+        .get_or_insert_with(|| raw.to_lowercase())
+        .contains(token)
+}
+
+/// 保守预筛：只有确定解码后的正文也不可能匹配时，才跳过反序列化。
+pub(super) fn conversation_raw_might_contain(raw: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let tokens = split_search_tokens(needle_lower);
+    let mut raw_lower = None;
+    if tokens.len() <= 1 {
+        return single_token_raw_might_contain(raw, &mut raw_lower, needle_lower);
+    }
+    tokens
+        .iter()
+        .all(|tok| single_token_raw_might_contain(raw, &mut raw_lower, tok))
 }
 
 pub(super) fn messages_match(conv: &Conversation, needle: &str) -> bool {
@@ -399,23 +555,87 @@ pub(super) fn messages_match(conv: &Conversation, needle: &str) -> bool {
 pub(super) fn first_message_match(
     conv: &Conversation,
     needle: &str,
-) -> Option<(String, String, String)> {
+) -> Option<(String, String, String, String)> {
+    let tokens = split_search_tokens(needle);
     for message in &conv.messages {
-        if message.content.to_lowercase().contains(needle) {
+        let content_lower = message.content.to_lowercase();
+        if text_matches_tokens(&content_lower, needle, &tokens) {
             return Some((
                 "content".into(),
+                message.role.clone(),
                 message.id.clone(),
                 make_search_snippet(&message.content, needle),
             ));
         }
         if let Some(reasoning) = message.reasoning.as_deref() {
-            if reasoning.to_lowercase().contains(needle) {
+            let reasoning_lower = reasoning.to_lowercase();
+            if text_matches_tokens(&reasoning_lower, needle, &tokens) {
                 return Some((
                     "reasoning".into(),
+                    message.role.clone(),
                     message.id.clone(),
                     make_search_snippet(reasoning, needle),
                 ));
             }
+        }
+    }
+    None
+}
+
+fn cross_message_token_match(
+    conv: &Conversation,
+    required_tokens: &[&str],
+    needle: &str,
+) -> Option<(String, String, String, String)> {
+    if required_tokens.is_empty() {
+        return None;
+    }
+    let mut remaining: HashSet<&str> = required_tokens.iter().copied().collect();
+    let mut first_hit: Option<(String, String, String, String)> = None;
+
+    for message in &conv.messages {
+        let content_lower = message.content.to_lowercase();
+        let matched_content = remaining
+            .iter()
+            .copied()
+            .filter(|tok| content_lower.contains(tok))
+            .collect::<Vec<_>>();
+        if !matched_content.is_empty() {
+            for tok in matched_content {
+                remaining.remove(tok);
+            }
+            if first_hit.is_none() {
+                first_hit = Some((
+                    "content".into(),
+                    message.role.clone(),
+                    message.id.clone(),
+                    make_search_snippet(&message.content, needle),
+                ));
+            }
+        }
+        if let Some(reasoning) = message.reasoning.as_deref() {
+            let reasoning_lower = reasoning.to_lowercase();
+            let matched_reasoning = remaining
+                .iter()
+                .copied()
+                .filter(|tok| reasoning_lower.contains(tok))
+                .collect::<Vec<_>>();
+            if !matched_reasoning.is_empty() {
+                for tok in matched_reasoning {
+                    remaining.remove(tok);
+                }
+                if first_hit.is_none() {
+                    first_hit = Some((
+                        "reasoning".into(),
+                        message.role.clone(),
+                        message.id.clone(),
+                        make_search_snippet(reasoning, needle),
+                    ));
+                }
+            }
+        }
+        if remaining.is_empty() {
+            return first_hit;
         }
     }
     None
@@ -431,11 +651,20 @@ pub(super) fn make_search_snippet(text: &str, needle_lower: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let lower = flat.to_lowercase();
-    let Some(pos) = lower.find(needle_lower) else {
+    let hit = lower
+        .find(needle_lower)
+        .map(|pos| (pos, needle_lower.len()))
+        .or_else(|| {
+            split_search_tokens(needle_lower)
+                .into_iter()
+                .filter_map(|tok| lower.find(tok).map(|pos| (pos, tok.len())))
+                .min_by_key(|(pos, _)| *pos)
+        });
+    let Some((pos, match_len)) = hit else {
         return crate::chat::agent::execute::truncate_chars(&flat, 140);
     };
     let start = flat.floor_char_boundary(pos.saturating_sub(48));
-    let end = flat.ceil_char_boundary((pos + needle_lower.len() + 72).min(flat.len()));
+    let end = flat.ceil_char_boundary((pos + match_len + 72).min(flat.len()));
     let mut out = String::new();
     if start > 0 {
         out.push('…');
@@ -615,11 +844,33 @@ mod tests {
         }))
         .unwrap();
 
-        let (field, message_id, snippet) = first_message_match(&conv, "知识库").unwrap();
-        assert_eq!((field.as_str(), message_id.as_str()), ("content", "m2"));
+        let (field, role, message_id, snippet) = first_message_match(&conv, "知识库").unwrap();
+        assert_eq!(
+            (field.as_str(), role.as_str(), message_id.as_str()),
+            ("content", "assistant", "m2")
+        );
         assert!(snippet.contains("知识库"));
-        let (field, message_id, _) = first_message_match(&conv, "wasm 加载").unwrap();
-        assert_eq!((field.as_str(), message_id.as_str()), ("reasoning", "m2"));
+        let (field, role, message_id, _) = first_message_match(&conv, "wasm 加载").unwrap();
+        assert_eq!(
+            (field.as_str(), role.as_str(), message_id.as_str()),
+            ("reasoning", "assistant", "m2")
+        );
+    }
+
+    #[test]
+    fn multi_token_search_matches_across_title_and_messages() {
+        let mut item = search_item("conv_multi", 10, false);
+        item.title = "Kivio子代理与Bot头像差异".into();
+        let hit = match_conversation_with_loader(item.clone(), "kivio 头像", |_, _| None).unwrap();
+        assert_eq!(hit.match_field, "title");
+
+        let cross_hit = match_conversation_with_loader(item, "kivio 知识库", |_, _| {
+            Some(conversation("conv_multi", "这里讨论知识库同步策略"))
+        })
+        .unwrap();
+        assert_eq!(cross_hit.match_field, "content");
+        assert_eq!(cross_hit.match_role.as_deref(), Some("user"));
+        assert!(cross_hit.match_snippet.as_deref().unwrap_or("").contains("知识库"));
     }
 
     #[test]

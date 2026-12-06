@@ -2585,7 +2585,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     runAfterLeavingEditors(() => openExtensionsItem(item))
   }, [openExtensionsItem, runAfterLeavingEditors])
 
-  const handleSidebarOpenSettings = useCallback((tab?: 'about') => {
+  const handleSidebarOpenSettings = useCallback((tab?: 'about' | 'sessions') => {
     if (settingsPanelActive && !tab) {
       if (settingsRef.current) {
         settingsRef.current.requestClose()

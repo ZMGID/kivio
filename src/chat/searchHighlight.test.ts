@@ -34,4 +34,20 @@ describe('splitHighlightParts', () => {
     ])
   })
 
+  it('highlights multiple space-separated tokens across non-adjacent positions', () => {
+    expect(splitHighlightParts('Kivio子代理与Bot头像差异', 'kivio 头像')).toEqual([
+      { text: 'Kivio', match: true },
+      { text: '子代理与Bot', match: false },
+      { text: '头像', match: true },
+      { text: '差异', match: false },
+    ])
+  })
+
+  it('keeps contiguous multi-word phrases merged as one highlight segment', () => {
+    expect(splitHighlightParts('需要检查 WASM 加载流程', 'wasm 加载')).toEqual([
+      { text: '需要检查 ', match: false },
+      { text: 'WASM 加载', match: true },
+      { text: '流程', match: false },
+    ])
+  })
 })

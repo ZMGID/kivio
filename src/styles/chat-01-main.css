@@ -3053,3 +3053,7 @@ html[data-focus-source="keyboard"] .kv-context-trigger:focus-visible {
 /* HTML 预览全屏：沿用 kv-modal 外观，只放大尺寸。 */
 .kv-modal.kv-html-preview-full { display: none; flex-direction: column; gap: 6px; width: 92vw; max-width: 92vw; height: 90vh; max-height: 90vh; padding: 8px 12px 12px; }
 .kv-modal.kv-html-preview-full[open] { display: flex; }
+
+/* 全局对话搜索：沿用 kv-modal 纸面与阴影，放宽为命令面板比例并锚定在视口上三分之一。 */
+.kv-modal-backdrop.kv-search-backdrop { align-items: flex-start; padding: min(11vh, 84px) 20px 20px; }
+.kv-modal.kv-search-dialog { display: flex; flex-direction: column; width: min(680px, calc(100vw - 32px)); max-width: min(680px, calc(100vw - 32px)); max-height: min(74vh, 620px); padding: 0; border-radius: 14px; overflow: hidden; }
