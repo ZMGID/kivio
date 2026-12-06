@@ -1928,6 +1928,169 @@ dock_git_mutation!(dock_git_add_to_gitignore, git_add_to_gitignore_sync, (path: 
 
 // ---- 查询命令（status） ----
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoveredGitWorktree {
+    pub path: String,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub detached: bool,
+    pub is_primary: bool,
+    pub prunable: bool,
+    pub exists_on_disk: bool,
+    pub changed_files: u32,
+    pub conflicted_files: u32,
+    pub ahead: i32,
+    pub behind: i32,
+}
+
+fn parse_porcelain_v2_counts(stdout: &str) -> (u32, u32, i32, i32) {
+    let mut changed = 0u32;
+    let mut conflicted = 0u32;
+    let mut ahead = 0i32;
+    let mut behind = 0i32;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            let mut parts = rest.split_whitespace();
+            if let Some(plus) = parts.next().and_then(|s| s.strip_prefix('+')) {
+                ahead = plus.parse::<i32>().unwrap_or(0);
+            }
+            if let Some(minus) = parts.next().and_then(|s| s.strip_prefix('-')) {
+                behind = minus.parse::<i32>().unwrap_or(0);
+            }
+        } else if line.starts_with("1 ") || line.starts_with("2 ") {
+            changed += 1;
+        } else if line.starts_with("u ") {
+            changed += 1;
+            conflicted += 1;
+        }
+    }
+    (changed, conflicted, ahead, behind)
+}
+
+fn parse_worktree_list_porcelain(stdout: &str) -> Vec<DiscoveredGitWorktree> {
+    let mut items = Vec::new();
+    let mut path = String::new();
+    let mut branch: Option<String> = None;
+    let mut head_sha: Option<String> = None;
+    let mut detached = false;
+    let mut bare = false;
+    let mut prunable = false;
+
+    let flush = |items: &mut Vec<DiscoveredGitWorktree>,
+                 path: &mut String,
+                 branch: &mut Option<String>,
+                 head_sha: &mut Option<String>,
+                 detached: &mut bool,
+                 bare: &mut bool,
+                 prunable: &mut bool| {
+        if !path.is_empty() && !*bare {
+            let cleaned = crate::utils::strip_windows_verbatim_prefix(PathBuf::from(path.as_str()))
+                .to_string_lossy()
+                .into_owned();
+            let is_primary = items.is_empty();
+            let exists_on_disk = Path::new(&cleaned).is_dir();
+            items.push(DiscoveredGitWorktree {
+                path: cleaned,
+                branch: branch.take(),
+                head_sha: head_sha.take(),
+                detached: *detached,
+                is_primary,
+                prunable: *prunable,
+                exists_on_disk,
+                changed_files: 0,
+                conflicted_files: 0,
+                ahead: 0,
+                behind: 0,
+            });
+        } else {
+            *branch = None;
+            *head_sha = None;
+        }
+        path.clear();
+        *detached = false;
+        *bare = false;
+        *prunable = false;
+    };
+
+    for line in stdout.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            flush(
+                &mut items,
+                &mut path,
+                &mut branch,
+                &mut head_sha,
+                &mut detached,
+                &mut bare,
+                &mut prunable,
+            );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("worktree ") {
+            path = rest.trim().to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("HEAD ") {
+            let sha = rest.trim();
+            if !sha.is_empty() {
+                head_sha = Some(sha.chars().take(7).collect());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("branch ") {
+            let b = rest.trim();
+            branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+        } else if trimmed == "detached" {
+            detached = true;
+        } else if trimmed == "bare" {
+            bare = true;
+        } else if trimmed == "prunable" || trimmed.starts_with("prunable ") {
+            prunable = true;
+        }
+    }
+    flush(
+        &mut items,
+        &mut path,
+        &mut branch,
+        &mut head_sha,
+        &mut detached,
+        &mut bare,
+        &mut prunable,
+    );
+    items
+}
+
+/// 列出仓库的主目录及所有附加 Git worktree，并附带轻量级已跟踪改动计数与上游超前/落后数。
+/// 非 Git 目录返回 `None`。使用 `-uno` 与 `GIT_OPTIONAL_LOCKS=0`，避免扫描海量未跟踪文件或抢锁。
+pub(crate) fn list_repo_worktrees_summary(workdir: &str) -> Option<Vec<DiscoveredGitWorktree>> {
+    let trimmed = workdir.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
+        return None;
+    }
+    let output = run_git(trimmed, &["worktree", "list", "--porcelain"]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut worktrees = parse_worktree_list_porcelain(&stdout);
+    if worktrees.is_empty() {
+        return None;
+    }
+    for wt in &mut worktrees {
+        if !wt.exists_on_disk {
+            continue;
+        }
+        if let Ok(status_out) = run_git(&wt.path, &["status", "--porcelain=v2", "--branch", "-uno"])
+        {
+            if status_out.status.success() {
+                let text = String::from_utf8_lossy(&status_out.stdout);
+                let (changed, conflicted, ahead, behind) = parse_porcelain_v2_counts(&text);
+                wt.changed_files = changed;
+                wt.conflicted_files = conflicted;
+                wt.ahead = ahead;
+                wt.behind = behind;
+            }
+        }
+    }
+    Some(worktrees)
+}
+
 #[tauri::command]
 pub async fn dock_git_status(workdir: String) -> Result<GitRepoState, String> {
     tauri::async_runtime::spawn_blocking(move || git_status_sync(&workdir))
@@ -2441,5 +2604,38 @@ mod tests {
             (1, 2, 0)
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_worktree_porcelain_and_status_counts() {
+        let porcelain = "\
+worktree /tmp/repo-main
+HEAD 1234567890abcdef
+branch refs/heads/main
+
+worktree /tmp/repo-wt
+HEAD fedcba0987654321
+detached
+prunable gitdir file points to non-existent location
+";
+        let list = parse_worktree_list_porcelain(porcelain);
+        assert_eq!(list.len(), 2);
+        assert!(list[0].is_primary);
+        assert_eq!(list[0].branch.as_deref(), Some("main"));
+        assert_eq!(list[0].head_sha.as_deref(), Some("1234567"));
+        assert!(!list[0].detached);
+        assert!(!list[1].is_primary);
+        assert_eq!(list[1].branch, None);
+        assert!(list[1].detached);
+        assert!(list[1].prunable);
+
+        let status = "\
+# branch.oid 1234567
+# branch.head main
+# branch.ab +3 -2
+1 .M N... 100644 100644 100644 abc def src/main.rs
+u UU N... 100644 100644 100644 100644 a b c conflict.rs
+";
+        assert_eq!(parse_porcelain_v2_counts(status), (2, 1, 3, 2));
     }
 }

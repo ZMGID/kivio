@@ -58,6 +58,7 @@ pub(crate) mod video_generation;
 mod vision;
 pub(crate) mod voice_orchestrator;
 pub mod workflow_hooks;
+pub mod workspace_board;
 
 pub use types::*;
 

@@ -47,6 +47,14 @@ import type {
   TidyUpOutcome,
 } from './botContracts'
 import type { GoalState } from './goalContracts'
+import type {
+  CreateBoardWorkspaceInput,
+  CreateBoardWorkspaceResult,
+  WorkspaceBoardConfig,
+  WorkspaceBoardConfigPatch,
+  WorkspaceBoardItemPatch,
+  WorkspaceBoardSnapshot,
+} from './workspaceBoardContracts'
 import { normalizeGitDiffStat, normalizeGitRepoState, type GitSnapshot } from './dockContracts'
 import type { ThemeDefinition } from '../theme/types'
 
@@ -2888,4 +2896,15 @@ export const api = {
     invoke<TidyUpOutcome>('bots_run_tidy_up_now', { botId }),
   onBotsChanged: (listener: (snapshot: BotsSnapshot) => void) =>
     on<BotsSnapshot>('bots-changed', (payload) => listener(payload)),
+
+  // ========== 工作区看板（Workspace Board） ==========
+  workspaceBoardSnapshot: () => invoke<WorkspaceBoardSnapshot>('workspace_board_snapshot'),
+  workspaceBoardUpdateConfig: (patch: WorkspaceBoardConfigPatch) =>
+    invoke<WorkspaceBoardConfig>('workspace_board_update_config', { patch }),
+  workspaceBoardUpdateItems: (updates: WorkspaceBoardItemPatch[]) =>
+    invoke<void>('workspace_board_update_items', { updates }),
+  workspaceBoardCreateWorkspace: (input: CreateBoardWorkspaceInput) =>
+    invoke<CreateBoardWorkspaceResult>('workspace_board_create_workspace', { input }),
+  onWorkspaceBoardChanged: (listener: (payload: void) => void) =>
+    on<void>('workspace-board-changed', payload => listener(payload)),
 }
