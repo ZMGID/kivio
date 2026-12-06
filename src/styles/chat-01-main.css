@@ -1136,16 +1136,16 @@ button.chat-composer-status-item:hover {
 .chat-window-host--native-effect .chat-sidebar-shell,
 .chat-window-host--native-effect .chat-titlebar-panel-bg,
 .chat-window-host--native-effect .chat-dock-shell {
-  background: color-mix(in srgb, var(--theme-surface-soft) 34%, transparent);
+  background: transparent;
 }
 
-/* 暗色 scrim 一路压薄：48% 完全读不出材质 → 26% 只是「颜色变了」→ 12% 才看得出背后是模糊桌面。
-   材质本身（Blur-behind）已确认生效，剩下的只是这层遮罩厚度。 */
+/* 试验：侧栏完全不铺底，只保留 DWM 的 Blur-behind 模糊。用来确认「材质链路是否真的通」——
+   如果这时能看见背后模糊的桌面，说明链路没问题，之前只是 scrim 太厚；若仍是纯色，则材质没上。 */
 .dark .chat-window-host--native-effect .settings-embedded-nav,
 .dark .chat-window-host--native-effect .chat-sidebar-shell,
 .dark .chat-window-host--native-effect .chat-titlebar-panel-bg,
 .dark .chat-window-host--native-effect .chat-dock-shell {
-  background: color-mix(in srgb, var(--theme-surface-soft) 12%, transparent);
+  background: transparent;
 }
 
 /* Menu 材质比 Mica 更容易透出窗口后的亮色；macOS 用更厚的主题底色稳定对比度。 */
