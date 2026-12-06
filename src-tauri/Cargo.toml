@@ -181,6 +181,9 @@ winapi-util = "0.1.11"
 # 直接调用以拿到 Mica 的真实结果。0.8+ 会传播 DwmSetWindowAttribute 的 HRESULT；
 # 旧版只按系统 build 判支持并丢弃调用失败，前端会误把透明外壳打开。
 window-vibrancy = "0.8"
+# 直接拿 ICoreWebView2Controller2 设 DefaultBackgroundColor：只设窗口背景不等于 WebView2 的绘制
+# 表面透明——不然 DWM 材质在底下，WebView2 的深色 canvas 盖在上面（拖动时能闪见材质）。
+webview2-com = "0.39"
 windows = { version = "0.61.3", features = [
   "Foundation",
   "Graphics_Imaging",
