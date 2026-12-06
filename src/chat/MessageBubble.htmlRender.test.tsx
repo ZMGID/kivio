@@ -35,7 +35,7 @@ describe('HTML render timeline', () => {
     const open = vi.spyOn(api, 'openHtmlRender').mockResolvedValue()
     const { container } = render(<MessageBubble message={message} conversationId="conv_1" />)
     const frame = screen.getByTitle('Interactive chart') as HTMLIFrameElement
-    const work = screen.getByRole('button', { name: /^Worked/ })
+    const work = screen.getByRole('button', { name: /^已工作/ })
     const answer = screen.getByText('Final answer')
     expect(frame.getAttribute('src')).toContain(`kivio-preview://localhost/${encodeURIComponent(`render/conv_1/${attachmentId}`)}#kivio-theme=`)
     expect(convertFileSrc).toHaveBeenCalledWith(`render/conv_1/${attachmentId}`, 'kivio-preview')

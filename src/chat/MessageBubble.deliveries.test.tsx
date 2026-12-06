@@ -98,7 +98,7 @@ describe('selected final deliverables', () => {
       expect(screen.getByRole('img').closest('[aria-label="过程分组"]')).toBeNull()
     }
     // Explicitly close the process while the answer is still streaming.
-    fireEvent.click(screen.getByRole('button', { name: 'Working' }))
+    fireEvent.click(screen.getByRole('button', { name: '正在工作' }))
     rerender(<MessageBubble message={final} messageStreaming />)
     assertFinal()
     rerender(<MessageBubble message={final} />)
@@ -120,7 +120,7 @@ describe('selected final deliverables', () => {
   it.each(['cancelled', 'error'])('keeps prepared files accessible inside Work after %s without claiming final delivery', outcome => {
     render(<MessageBubble message={{ ...prepared, stream_outcome: outcome }} />)
     expect(screen.queryByLabelText('交付文件')).not.toBeInTheDocument()
-    const work = screen.getByRole('button', { name: /^Worked/ })
+    const work = screen.getByRole('button', { name: /^已工作/ })
     expect(work).toHaveAttribute('aria-expanded', outcome === 'cancelled' ? 'true' : 'false')
     if (outcome !== 'cancelled') fireEvent.click(work)
     const summary = screen.getByText('已准备 2 个文件')

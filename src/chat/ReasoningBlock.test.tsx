@@ -78,7 +78,7 @@ describe('ReasoningBlock', () => {
 
   it('renders section shell without a scroll body for empty reasoning', () => {
     render(<ReasoningBlock reasoning="" />)
-    const section = screen.getByLabelText('Thinking')
+    const section = screen.getByLabelText('思考过程')
     expect(within(section).queryByTestId('reasoning-scroll')).not.toBeInTheDocument()
   })
 
@@ -97,7 +97,7 @@ describe('ReasoningBlock', () => {
   it('renders markdown and code fences as plain thinking text', () => {
     render(<ReasoningBlock reasoning={'Before\n```ts\nconst x = 1\n```\nAfter'} streaming />)
     fireEvent.click(screen.getByRole('button'))
-    const section = screen.getByLabelText('Thinking')
+    const section = screen.getByLabelText('思考过程')
     expect(section.querySelector('pre')).toBeNull()
     expect(section.querySelector('code')).toBeNull()
     expect(within(section).getByTestId('reasoning-text')).toHaveTextContent('```ts')
@@ -105,16 +105,16 @@ describe('ReasoningBlock', () => {
 
   it('shows thinking duration beside the title when provided', () => {
     render(<ReasoningBlock reasoning="alpha" durationMs={65000} />)
-    const section = screen.getByLabelText('Thinking')
-    expect(within(section).getByRole('button', { name: /Thought/i })).toHaveTextContent('1m 5s')
+    const section = screen.getByLabelText('思考过程')
+    expect(within(section).getByRole('button', { name: /思考/ })).toHaveTextContent('1 分 5 秒')
   })
 
   it('expands full reasoning after toggle', async () => {
     const user = userEvent.setup()
     const reasoning = 'alpha\nbeta\ngamma'
     render(<ReasoningBlock reasoning={reasoning} />)
-    const section = screen.getByLabelText('Thinking')
-    await user.click(within(section).getByRole('button', { name: /Thought/i }))
+    const section = screen.getByLabelText('思考过程')
+    await user.click(within(section).getByRole('button', { name: /思考/ }))
     const text = within(section).getByTestId('reasoning-text')
     expect(within(section).getByTestId('reasoning-scroll')).toBeVisible()
     expect(text.textContent).toContain('alpha')
@@ -149,9 +149,9 @@ describe('ReasoningBlock', () => {
     const { rerender } = render(<ReasoningBlock reasoning="alpha" streaming />)
     act(() => vi.advanceTimersByTime(3000))
     rerender(<ReasoningBlock reasoning="alpha" />)
-    expect(screen.getByRole('button')).toHaveTextContent('3s')
+    expect(screen.getByRole('button')).toHaveTextContent('3 秒')
     act(() => vi.advanceTimersByTime(3000))
-    expect(screen.getByRole('button')).toHaveTextContent('3s')
+    expect(screen.getByRole('button')).toHaveTextContent('3 秒')
   })
 
   it('follows content growth, pauses for reading, and resumes only at the bottom', () => {

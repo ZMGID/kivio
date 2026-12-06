@@ -57,7 +57,7 @@ it('groups consecutive Gemini dispatches in the chat timeline', () => {
       ],
     }} />
   </ExternalSubagentRuntimeContext.Provider>)
-  fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+  fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
   fireEvent.click(screen.getByRole('button', { name: '2 个子代理' }))
   expect(screen.getByRole('button', { name: 'reviewer 运行中' })).toBeVisible()
   expect(screen.getByRole('button', { name: 'scout 已完成' })).toBeVisible()
@@ -112,7 +112,7 @@ it('groups parallel Antigravity invoke_subagent dispatches, settles completed/im
       ],
     }} />
   </ExternalSubagentRuntimeContext.Provider>)
-  fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+  fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
   fireEvent.click(screen.getByRole('button', { name: '3 个子代理' }))
   expect(screen.getByRole('button', { name: 'Root Docs Auditor 已完成' })).toBeVisible()
   expect(screen.getByRole('button', { name: 'Architecture Docs Auditor 已完成' })).toBeVisible()
