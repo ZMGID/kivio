@@ -17,6 +17,8 @@ export const WORKSPACE_BOARD_COLUMN_WIDTH_MAX = 520
 export const WORKSPACE_BOARD_COLUMN_WIDTH_STEP = 20
 export const DEFAULT_WORKSPACE_STATUS_ID = 'in-progress'
 export const LEGACY_STORAGE_PREFIX = 'kivio.workspace-board.v1.'
+export const FALLBACK_CONFIG_STORAGE_KEY = 'kivio.workspace-board.v2.config'
+export const FALLBACK_ITEMS_STORAGE_KEY = 'kivio.workspace-board.v2.items'
 
 export const STATUS_COLOR_IDS: readonly WorkspaceStatusColorId[] = [
   'neutral',
@@ -387,6 +389,67 @@ export function computeDropUpdates({
   }
 }
 
+export function readFallbackBoardConfig(): WorkspaceBoardConfig | null {
+  try {
+    const raw = window.localStorage.getItem(FALLBACK_CONFIG_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<WorkspaceBoardConfig>
+    const defaults = createDefaultBoardConfig()
+    return {
+      statuses: Array.isArray(parsed.statuses) && parsed.statuses.length > 0
+        ? parsed.statuses
+        : defaults.statuses,
+      columnWidth: typeof parsed.columnWidth === 'number'
+        ? clampBoardColumnWidth(parsed.columnWidth)
+        : defaults.columnWidth,
+      sortBy: parsed.sortBy === 'manual' ? 'manual' : 'recent',
+      showArchived: Boolean(parsed.showArchived),
+      hideEmptyWorkspaces: Boolean(parsed.hideEmptyWorkspaces),
+    }
+  } catch {
+    return null
+  }
+}
+
+export function writeFallbackBoardConfig(config: WorkspaceBoardConfig): void {
+  try {
+    window.localStorage.setItem(FALLBACK_CONFIG_STORAGE_KEY, JSON.stringify(config))
+  } catch {
+    // Ignore storage quota errors in fallback cache.
+  }
+}
+
+export function readFallbackBoardItems(): Map<string, WorkspaceBoardItemPatch> {
+  const byId = new Map<string, WorkspaceBoardItemPatch>()
+  for (const patch of readLegacyLocalStorageMigration()) {
+    byId.set(patch.id, patch)
+  }
+  try {
+    const raw = window.localStorage.getItem(FALLBACK_ITEMS_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as WorkspaceBoardItemPatch[]
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item.id === 'string' && item.id) {
+            byId.set(item.id, { ...byId.get(item.id), ...item })
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed fallback entries.
+  }
+  return byId
+}
+
+export function writeFallbackBoardItems(items: ReadonlyMap<string, WorkspaceBoardItemPatch>): void {
+  try {
+    window.localStorage.setItem(FALLBACK_ITEMS_STORAGE_KEY, JSON.stringify([...items.values()]))
+  } catch {
+    // Ignore storage quota errors in fallback cache.
+  }
+}
+
 export function readLegacyLocalStorageMigration(): WorkspaceBoardItemPatch[] {
   const byId = new Map<string, WorkspaceBoardItemPatch>()
   try {
@@ -411,6 +474,17 @@ export function readLegacyLocalStorageMigration(): WorkspaceBoardItemPatch[] {
         byId.set(id, current)
       }
     }
+    const v2Raw = storage.getItem(FALLBACK_ITEMS_STORAGE_KEY)
+    if (v2Raw) {
+      const parsed = JSON.parse(v2Raw) as WorkspaceBoardItemPatch[]
+      if (Array.isArray(parsed)) {
+        for (const patch of parsed) {
+          if (patch && typeof patch.id === 'string' && patch.id) {
+            byId.set(patch.id, { ...byId.get(patch.id), ...patch })
+          }
+        }
+      }
+    }
   } catch {
     return []
   }
@@ -420,7 +494,7 @@ export function readLegacyLocalStorageMigration(): WorkspaceBoardItemPatch[] {
 export function clearLegacyLocalStorageMigration(): void {
   try {
     const storage = window.localStorage
-    const keysToRemove: string[] = []
+    const keysToRemove: string[] = [FALLBACK_CONFIG_STORAGE_KEY, FALLBACK_ITEMS_STORAGE_KEY]
     for (let index = 0; index < storage.length; index++) {
       const key = storage.key(index)
       if (key?.startsWith(LEGACY_STORAGE_PREFIX)) keysToRemove.push(key)

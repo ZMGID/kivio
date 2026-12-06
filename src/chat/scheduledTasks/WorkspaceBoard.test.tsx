@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
 import type { WorkspaceBoardSnapshot } from '../../api/workspaceBoardContracts'
+import { chatApi } from '../api'
 import { dockApi } from '../dock/api'
 import { WorkspaceBoardPanel } from './WorkspaceBoardPanel'
 import {
@@ -307,5 +308,55 @@ describe('WorkspaceBoardPanel & WorkspaceBoard', () => {
       { id: wsId, pinned: true, status: 'todo' },
     ]))
     expect(window.localStorage.getItem(`kivio.workspace-board.v1.pin.${wsId}`)).toBeNull()
+  })
+
+  it('falls back cleanly to existing catalog commands when host binary lacks workspace_board_snapshot', async () => {
+    vi.spyOn(api, 'onWorkspaceBoardChanged').mockResolvedValue(() => {})
+    vi.spyOn(api, 'workspaceBoardSnapshot').mockRejectedValue(
+      new Error('Command workspace_board_snapshot not found'),
+    )
+    vi.spyOn(dockApi, 'availableEditors').mockResolvedValue([])
+    vi.spyOn(chatApi, 'getProjects').mockResolvedValue([
+      {
+        id: 'proj-probe',
+        name: 'Chat Probe',
+        root_path: '/Users/zmair/ZM database/Chat Probe',
+        created_at: 1,
+        updated_at: 10,
+      },
+    ])
+    vi.spyOn(chatApi, 'getConversations').mockResolvedValue([
+      {
+        id: 'conv-probe',
+        title: '查看上下文',
+        project_id: 'proj-probe',
+        revision: 0,
+        provider_id: '',
+        model: '',
+        agent_runtime: { kind: 'external', externalAgentId: 'claude', externalModel: 'sonnet' },
+        message_count: 2,
+        preview: '',
+        created_at: 5,
+        updated_at: 20,
+      },
+    ])
+
+    render(
+      <WorkspaceBoardPanel
+        refreshKey={0}
+        activeConversationIds={new Set()}
+        onOpenConversation={vi.fn()}
+        onNewProjectChat={vi.fn()}
+      />,
+    )
+
+    const card = await screen.findByRole('article', { name: 'Chat Probe' })
+    expect(within(card).getByText('查看上下文')).toBeVisible()
+    expect(screen.queryByText(/工作区板加载失败/)).toBeNull()
+
+    // Editing status in fallback mode persists into v2 localStorage without error
+    fireEvent.contextMenu(card)
+    fireEvent.click(within(await screen.findByRole('menu')).getByRole('menuitemradio', { name: '待办' }))
+    expect(window.localStorage.getItem('kivio.workspace-board.v2.items')).toContain('"status":"todo"')
   })
 })

@@ -4,6 +4,7 @@ import type {
   CreateBoardWorkspaceInput,
   CreateBoardWorkspaceResult,
   WorkspaceBoardConfigPatch,
+  WorkspaceBoardEntry,
   WorkspaceBoardItemPatch,
   WorkspaceBoardSnapshot,
 } from '../../api/workspaceBoardContracts'
@@ -22,9 +23,17 @@ import {
   clampBoardColumnWidth,
   clearLegacyLocalStorageMigration,
   createDefaultBoardConfig,
+  readFallbackBoardConfig,
+  readFallbackBoardItems,
   readLegacyLocalStorageMigration,
   resolveWorkspaceStatusId,
+  writeFallbackBoardConfig,
+  writeFallbackBoardItems,
 } from './workspaceBoardModel'
+
+function isMissingWorkspaceBoardCommand(err: unknown): boolean {
+  return /\bCommand\s+workspace_board_\w+\s+not\s+found\b/i.test(String(err))
+}
 
 function applyOptimisticConfigPatch(
   snapshot: WorkspaceBoardSnapshot,
@@ -97,7 +106,34 @@ function applyOptimisticItemPatches(
   }
 }
 
-function canUseBackendBoardApi(): boolean {
+async function enrichWorkspacesWithGitStatus(
+  workspaces: readonly WorkspaceBoardEntry[],
+): Promise<WorkspaceBoardEntry[]> {
+  if (!isTauriRuntime() || !workspaces.length) return [...workspaces]
+  return Promise.all(workspaces.map(async ws => {
+    try {
+      const state = await dockApi.gitStatus(ws.path)
+      if (state.status !== 'ready') return ws
+      const detached = state.head === '(detached)' || !state.head
+      const trackedChanged = state.entries.filter(entry => !entry.untracked).length
+      const conflicted = state.entries.filter(entry => entry.conflicted).length
+      return {
+        ...ws,
+        isGitRepo: true,
+        branch: detached ? ws.branch : state.head,
+        detached,
+        changedFiles: trackedChanged,
+        conflictedFiles: conflicted,
+        ahead: state.ahead,
+        behind: state.behind,
+      }
+    } catch {
+      return ws
+    }
+  }))
+}
+
+function hasBackendBoardCandidate(): boolean {
   if (isTauriRuntime()) return true
   const fn = api.workspaceBoardSnapshot as unknown as { mock?: unknown } | undefined
   return Boolean(fn && typeof fn === 'function' && 'mock' in fn)
@@ -123,50 +159,66 @@ export function WorkspaceBoardPanel({
   const [retry, setRetry] = useState(0)
   const loadGenRef = useRef(0)
   const migratedRef = useRef(false)
-  const fallbackConfigRef = useRef(createDefaultBoardConfig())
-  const fallbackItemsRef = useRef<Map<string, WorkspaceBoardItemPatch>>(new Map())
+  const backendUnsupportedRef = useRef(false)
+  const fallbackConfigRef = useRef(readFallbackBoardConfig() ?? createDefaultBoardConfig())
+  const fallbackItemsRef = useRef<Map<string, WorkspaceBoardItemPatch>>(readFallbackBoardItems())
 
   const reload = useCallback(() => setRetry(value => value + 1), [])
+
+  const loadFallbackCatalogSnapshot = useCallback(async (gen: number) => {
+    fallbackConfigRef.current = readFallbackBoardConfig() ?? fallbackConfigRef.current
+    fallbackItemsRef.current = readFallbackBoardItems()
+    const [projects, conversations] = await Promise.all([
+      chatApi.getProjects(),
+      chatApi.getConversations(0, Number.MAX_SAFE_INTEGER),
+    ])
+    if (gen !== loadGenRef.current) return
+    const base = buildBoardSnapshotFromCatalog({
+      projects,
+      conversations,
+      config: fallbackConfigRef.current,
+      itemOverrides: fallbackItemsRef.current,
+    })
+    setSnapshot(base)
+    const enriched = await enrichWorkspacesWithGitStatus(base.workspaces)
+    if (gen === loadGenRef.current) {
+      setSnapshot(current => current ? { ...current, workspaces: enriched } : { ...base, workspaces: enriched })
+    }
+  }, [])
 
   const loadSnapshot = useCallback(async () => {
     const gen = ++loadGenRef.current
     setError('')
     try {
-      if (canUseBackendBoardApi()) {
-        if (!migratedRef.current) {
-          migratedRef.current = true
-          const legacyPatches = readLegacyLocalStorageMigration()
-          if (legacyPatches.length > 0 && typeof api.workspaceBoardUpdateItems === 'function') {
-            await api.workspaceBoardUpdateItems(legacyPatches)
-            clearLegacyLocalStorageMigration()
+      if (hasBackendBoardCandidate() && !backendUnsupportedRef.current) {
+        try {
+          if (!migratedRef.current) {
+            const legacyConfig = readFallbackBoardConfig()
+            const legacyPatches = readLegacyLocalStorageMigration()
+            if (legacyConfig && typeof api.workspaceBoardUpdateConfig === 'function') {
+              await api.workspaceBoardUpdateConfig(legacyConfig)
+            }
+            if (legacyPatches.length > 0 && typeof api.workspaceBoardUpdateItems === 'function') {
+              await api.workspaceBoardUpdateItems(legacyPatches)
+            }
+            migratedRef.current = true
           }
+          const next = await api.workspaceBoardSnapshot()
+          clearLegacyLocalStorageMigration()
+          if (gen === loadGenRef.current) setSnapshot(next)
+          return
+        } catch (err) {
+          if (!isMissingWorkspaceBoardCommand(err)) throw err
+          // 热重载场景：前端已加载新版本而宿主二进制尚未重启编译，无缝降级到既有项目/对话/Git 命令。
+          backendUnsupportedRef.current = true
         }
-        const next = await api.workspaceBoardSnapshot()
-        if (gen === loadGenRef.current) setSnapshot(next)
-        return
       }
 
-      if (!migratedRef.current) {
-        migratedRef.current = true
-        for (const patch of readLegacyLocalStorageMigration()) {
-          fallbackItemsRef.current.set(patch.id, { ...fallbackItemsRef.current.get(patch.id), ...patch })
-        }
-      }
-      const [projects, conversations] = await Promise.all([
-        chatApi.getProjects(),
-        chatApi.getConversations(0, Number.MAX_SAFE_INTEGER),
-      ])
-      if (gen !== loadGenRef.current) return
-      setSnapshot(buildBoardSnapshotFromCatalog({
-        projects,
-        conversations,
-        config: fallbackConfigRef.current,
-        itemOverrides: fallbackItemsRef.current,
-      }))
+      await loadFallbackCatalogSnapshot(gen)
     } catch (err) {
       if (gen === loadGenRef.current) setError(String(err))
     }
-  }, [])
+  }, [loadFallbackCatalogSnapshot])
 
   useEffect(() => {
     void loadSnapshot()
@@ -185,26 +237,44 @@ export function WorkspaceBoardPanel({
     return () => { cancelled = true }
   }, [])
 
+  const persistFallbackConfig = useCallback((next: WorkspaceBoardSnapshot) => {
+    fallbackConfigRef.current = next.config
+    writeFallbackBoardConfig(next.config)
+  }, [])
+
+  const persistFallbackItems = useCallback((updates: readonly WorkspaceBoardItemPatch[]) => {
+    for (const patch of updates) {
+      const existing = fallbackItemsRef.current.get(patch.id) ?? { id: patch.id }
+      fallbackItemsRef.current.set(patch.id, { ...existing, ...patch })
+    }
+    writeFallbackBoardItems(fallbackItemsRef.current)
+  }, [])
+
   const handleUpdateConfig = useCallback(async (patch: WorkspaceBoardConfigPatch) => {
     let previous: WorkspaceBoardSnapshot | null = null
+    let optimisticNext: WorkspaceBoardSnapshot | null = null
     setSnapshot(current => {
       previous = current
-      return current ? applyOptimisticConfigPatch(current, patch) : current
+      optimisticNext = current ? applyOptimisticConfigPatch(current, patch) : current
+      return optimisticNext
     })
-    if (!canUseBackendBoardApi()) {
-      if (previous) {
-        fallbackConfigRef.current = applyOptimisticConfigPatch(previous, patch).config
-      }
+    if (!hasBackendBoardCandidate() || backendUnsupportedRef.current) {
+      if (optimisticNext) persistFallbackConfig(optimisticNext)
       return
     }
     try {
       const updatedConfig = await api.workspaceBoardUpdateConfig(patch)
       setSnapshot(current => current ? { ...current, config: updatedConfig } : current)
     } catch (err) {
+      if (isMissingWorkspaceBoardCommand(err)) {
+        backendUnsupportedRef.current = true
+        if (optimisticNext) persistFallbackConfig(optimisticNext)
+        return
+      }
       if (previous) setSnapshot(previous)
       notifyError(`${t.chatWorkspaceBoardSaveFailed}\n${String(err)}`)
     }
-  }, [t.chatWorkspaceBoardSaveFailed])
+  }, [persistFallbackConfig, t.chatWorkspaceBoardSaveFailed])
 
   const handleUpdateItems = useCallback(async (updates: WorkspaceBoardItemPatch[]) => {
     if (!updates.length) return
@@ -213,43 +283,79 @@ export function WorkspaceBoardPanel({
       previous = current
       return current ? applyOptimisticItemPatches(current, updates) : current
     })
-    if (!canUseBackendBoardApi()) {
-      for (const patch of updates) {
-        const existing = fallbackItemsRef.current.get(patch.id) ?? { id: patch.id }
-        fallbackItemsRef.current.set(patch.id, { ...existing, ...patch })
-      }
+    if (!hasBackendBoardCandidate() || backendUnsupportedRef.current) {
+      persistFallbackItems(updates)
       return
     }
     try {
       await api.workspaceBoardUpdateItems(updates)
     } catch (err) {
+      if (isMissingWorkspaceBoardCommand(err)) {
+        backendUnsupportedRef.current = true
+        persistFallbackItems(updates)
+        return
+      }
       if (previous) setSnapshot(previous)
       notifyError(`${t.chatWorkspaceBoardSaveFailed}\n${String(err)}`)
     }
-  }, [t.chatWorkspaceBoardSaveFailed])
+  }, [persistFallbackItems, t.chatWorkspaceBoardSaveFailed])
 
   const handleCreateWorkspace = useCallback(async (
     input: CreateBoardWorkspaceInput,
   ): Promise<CreateBoardWorkspaceResult | null> => {
-    if (!canUseBackendBoardApi()) {
-      const project = snapshot?.projects.find(item => item.id === input.projectId)
-      if (project && input.openChat !== false) {
-        onNewProjectChat(project as ChatProject)
+    if (hasBackendBoardCandidate() && !backendUnsupportedRef.current) {
+      try {
+        const result = await api.workspaceBoardCreateWorkspace(input)
+        await loadSnapshot()
+        if (result.conversationId && input.openChat !== false) {
+          onOpenConversation(result.conversationId)
+        }
+        return result
+      } catch (err) {
+        if (!isMissingWorkspaceBoardCommand(err)) {
+          notifyError(String(err))
+          return null
+        }
+        backendUnsupportedRef.current = true
       }
-      return null
     }
-    try {
-      const result = await api.workspaceBoardCreateWorkspace(input)
-      await loadSnapshot()
-      if (result.conversationId && input.openChat !== false) {
-        onOpenConversation(result.conversationId)
+
+    const project = snapshot?.projects.find(item => item.id === input.projectId)
+    if (!project) return null
+
+    if (input.mode === 'new_worktree' && isTauriRuntime()) {
+      try {
+        let conv = await chatApi.createConversation(undefined, undefined, project.name, project.id)
+        conv = await chatApi.createConversationWorktree(conv.id, input.baseBranch)
+        const wtPath = conv.worktree?.path ?? (project.root_path ?? project.rootPath ?? '')
+        const wsId = JSON.stringify([project.id, wtPath])
+        persistFallbackItems([{
+          id: wsId,
+          status: input.status,
+          displayName: input.displayName,
+        }])
+        await loadSnapshot()
+        if (input.openChat !== false) onOpenConversation(conv.id)
+        return {
+          workspaceId: wsId,
+          path: wtPath,
+          branch: conv.worktree?.branch ?? null,
+          conversationId: conv.id,
+        }
+      } catch (err) {
+        notifyError(String(err))
+        return null
       }
-      return result
-    } catch (err) {
-      notifyError(String(err))
-      return null
     }
-  }, [loadSnapshot, onNewProjectChat, onOpenConversation, snapshot?.projects])
+
+    if (input.openChat !== false) {
+      onNewProjectChat(project as ChatProject)
+    }
+    return {
+      workspaceId: JSON.stringify([project.id, project.root_path ?? project.rootPath ?? '']),
+      path: project.root_path ?? project.rootPath ?? '',
+    }
+  }, [loadSnapshot, onNewProjectChat, onOpenConversation, persistFallbackItems, snapshot?.projects])
 
   const effectiveSnapshot = snapshot ?? {
     config: createDefaultBoardConfig(),
