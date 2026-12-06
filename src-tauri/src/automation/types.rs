@@ -6,6 +6,7 @@ pub const ALLOWED_NODE_TYPES: &[&str] = &[
     "trigger.manual",
     "trigger.schedule",
     "trigger.hotkey",
+    "action.bot",
     "action.agent",
     "action.notify",
     "action.http",
@@ -55,6 +56,7 @@ Node data:\n\
 - trigger.manual: {{}}\n\
 - trigger.schedule: data.schedule {{kind: daily|weekdays|interval, hour 0-23, minute 0-59, intervalMinutes}}\n\
 - trigger.hotkey: data.hotkey {{accelerator e.g. CommandOrControl+Shift+B}}\n\
+- action.bot: data.bot {{botId, mode: inline|handoff, prompt, subject?, newTopic?}} — preferred single-node way to run a Kivio Bot inline in the pipeline or hand off to its chat!\n\
 - action.agent: label only. Put prompt/runtime/tools/skills on slot nodes (agent.context / agent.runtime / agent.tool / agent.skill) with edges sourceHandle=slot, targetHandle=runtime|context|tool|skill, target=the action.agent id.\n\
 - action.notify: data.notify {{body}}  action.http: data.http {{method GET|POST|PUT|PATCH|DELETE, url, headers, body}}\n\
 - action.set: data.set {{fields:[{{key,value}}]}}  action.clipboard: data.clipboard {{op: copy|read, text}}\n\
@@ -62,9 +64,9 @@ Node data:\n\
 - logic.if: data.if {{op: contains|equals|notEmpty, value}}; outgoing sourceHandle true|false\n\
 - logic.switch: data.switch {{cases:[{{id, op, value}}]}}; handles = case ids + default\n\
 - logic.delay: data.delay {{seconds>=1}}\n\
-- agent.runtime: data.agent {{runtimeKind: builtin|chat|external, providerId, model, externalAgentId}}\n\
+- agent.runtime: data.agent {{runtimeKind: builtin|chat|external|bot, botId, providerId, model, externalAgentId}}\n\
 - agent.context: data.agent {{prompt}}  agent.tool: data.agent {{toolIds}}  agent.skill: data.agent {{skillIds}}\n\
-Main edges: {{id, source, target}}. Templates: {{{{output}}}} previous text; {{{{json.path}}}} previous JSON; automation action=run input is {{{{json.input.*}}}}.\n\
+Main edges: {{id, source, target}}. Templates: {{{{output}}}} previous text; {{{{json.path}}}} previous JSON; {{{{nodes.<nodeId>#/json/path}}}} upstream node JSON pointer; automation action=run input is {{{{json.input.*}}}}.\n\
 Omit node positions (auto-layout). Leave enabled=false until the user wants schedule/hotkey live. PDF/Word/Excel output = action.agent; attach an installed document skill with agent.skill if one exists — there is no dedicated output node.\n\
 Minimal example: {example}",
         types = allowed_node_types_csv(),
@@ -157,6 +159,10 @@ pub struct AutomationMeta {
     pub name: String,
     pub enabled: bool,
     pub trigger_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_ids: Vec<String>,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_status: Option<String>,
@@ -206,6 +212,19 @@ pub(crate) struct AgentNodeRequest {
     pub run_id: String,
     pub node_id: String,
     pub spec: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BotNodeRequest {
+    pub automation_id: String,
+    pub automation_name: String,
+    pub run_id: String,
+    pub node_id: String,
+    pub bot_id: String,
+    pub mode: String,
+    pub prompt: String,
+    pub subject: Option<String>,
+    pub new_topic: bool,
 }
 
 impl NodeOutput {
@@ -296,16 +315,89 @@ pub struct AutomationRunStarted {
 
 impl Automation {
     pub fn meta(&self) -> AutomationMeta {
-        let trigger_type = self
+        let first_trigger = self
             .nodes
             .iter()
-            .find(|node| node.node_type.starts_with("trigger."))
-            .map(|node| node.node_type.clone());
+            .find(|node| {
+                node.node_type.starts_with("trigger.")
+                    && !node
+                        .data
+                        .get("disabled")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+            })
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .find(|node| node.node_type.starts_with("trigger."))
+            });
+        let trigger_type = first_trigger.map(|node| node.node_type.clone());
+        let trigger_detail = first_trigger.and_then(|node| match node.node_type.as_str() {
+            "trigger.schedule" => {
+                let sched = node.data.get("schedule")?;
+                let kind = sched
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("daily");
+                if kind == "interval" {
+                    let mins = sched
+                        .get("intervalMinutes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(60);
+                    Some(format!("interval:{mins}"))
+                } else {
+                    let hour = sched.get("hour").and_then(|v| v.as_u64()).unwrap_or(9);
+                    let minute = sched.get("minute").and_then(|v| v.as_u64()).unwrap_or(0);
+                    Some(format!("{kind}:{hour:02}:{minute:02}"))
+                }
+            }
+            "trigger.hotkey" => node
+                .data
+                .get("hotkey")
+                .and_then(|h| h.get("accelerator"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            _ => None,
+        });
+        let mut bot_ids = Vec::new();
+        for node in &self.nodes {
+            if node
+                .data
+                .get("disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let candidate = if node.node_type == "action.bot" {
+                node.data
+                    .get("bot")
+                    .and_then(|b| b.get("botId"))
+                    .and_then(|v| v.as_str())
+            } else if node.node_type == "agent.runtime" || node.node_type == "action.agent" {
+                node.data
+                    .get("agent")
+                    .filter(|a| a.get("runtimeKind").and_then(|v| v.as_str()) == Some("bot"))
+                    .and_then(|a| a.get("botId"))
+                    .and_then(|v| v.as_str())
+            } else {
+                None
+            };
+            if let Some(bot_id) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+                if !bot_ids.iter().any(|existing| existing == bot_id) {
+                    bot_ids.push(bot_id.to_string());
+                }
+            }
+        }
         AutomationMeta {
             id: self.id.clone(),
             name: self.name.clone(),
             enabled: self.enabled,
             trigger_type,
+            trigger_detail,
+            bot_ids,
             updated_at: self.updated_at.clone(),
             last_run_status: None,
             last_run_at: None,
@@ -386,6 +478,87 @@ mod tests {
         assert_eq!(
             automation.meta().trigger_type.as_deref(),
             Some("trigger.hotkey")
+        );
+    }
+
+    #[test]
+    fn meta_collects_enabled_bot_runtime_ids() {
+        let automation = Automation {
+            schema_version: SCHEMA_VERSION,
+            id: "a1".into(),
+            name: "bot-flow".into(),
+            enabled: true,
+            nodes: vec![
+                FlowNode {
+                    id: "rt1".into(),
+                    node_type: "agent.runtime".into(),
+                    position: Vec2::default(),
+                    data: serde_json::json!({ "agent": { "runtimeKind": "bot", "botId": "bot_a" } }),
+                },
+                FlowNode {
+                    id: "rt2".into(),
+                    node_type: "agent.runtime".into(),
+                    position: Vec2::default(),
+                    data: serde_json::json!({ "disabled": true, "agent": { "runtimeKind": "bot", "botId": "bot_disabled" } }),
+                },
+                FlowNode {
+                    id: "rt3".into(),
+                    node_type: "agent.runtime".into(),
+                    position: Vec2::default(),
+                    data: serde_json::json!({ "agent": { "runtimeKind": "builtin", "botId": "leftover" } }),
+                },
+            ],
+            edges: vec![],
+            viewport: Viewport::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(automation.meta().bot_ids, vec!["bot_a".to_string()]);
+    }
+
+    #[test]
+    fn meta_collects_action_bot_and_trigger_detail() {
+        let automation = Automation {
+            schema_version: SCHEMA_VERSION,
+            id: "a2".into(),
+            name: "relay".into(),
+            enabled: true,
+            nodes: vec![
+                FlowNode {
+                    id: "t1".into(),
+                    node_type: "trigger.schedule".into(),
+                    position: Vec2::default(),
+                    data: serde_json::json!({
+                        "schedule": { "kind": "weekdays", "hour": 8, "minute": 30 }
+                    }),
+                },
+                FlowNode {
+                    id: "b1".into(),
+                    node_type: "action.bot".into(),
+                    position: Vec2::default(),
+                    data: serde_json::json!({
+                        "bot": { "botId": "bot_first", "mode": "inline", "prompt": "step 1" }
+                    }),
+                },
+                FlowNode {
+                    id: "b2".into(),
+                    node_type: "action.bot".into(),
+                    position: Vec2::default(),
+                    data: serde_json::json!({
+                        "bot": { "botId": "bot_second", "mode": "handoff", "prompt": "{{output}}" }
+                    }),
+                },
+            ],
+            edges: vec![],
+            viewport: Viewport::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let meta = automation.meta();
+        assert_eq!(meta.trigger_detail.as_deref(), Some("weekdays:08:30"));
+        assert_eq!(
+            meta.bot_ids,
+            vec!["bot_first".to_string(), "bot_second".to_string()]
         );
     }
 

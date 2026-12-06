@@ -45,6 +45,8 @@ export function optimisticConversationListItem(
     forked_from: conversation.forked_from ?? conversation.forkedFrom ?? null,
     forkedFrom: conversation.forked_from ?? conversation.forkedFrom ?? null,
     worktree: conversation.worktree ?? null,
+    bot_id: conversation.bot_id ?? conversation.botId ?? null,
+    botId: conversation.bot_id ?? conversation.botId ?? null,
   }
 }
 

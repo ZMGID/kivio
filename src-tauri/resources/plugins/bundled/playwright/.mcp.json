@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_DATA}/cli/node_modules/@playwright/mcp/cli.js"
+      ],
+      "description": "Microsoft 官方 Playwright MCP"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "name": "airtable",
+  "version": "1.0.0",
+  "description": "Airtable 官方远程 MCP，可搜索数据表、读取和更新记录。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Kivio",
+    "homepage": "https://support.airtable.com/articles/9897799762-using-the-airtable-mcp-server"
+  }
+}

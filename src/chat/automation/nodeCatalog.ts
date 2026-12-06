@@ -1,6 +1,7 @@
 import type { LucideIcon } from 'lucide-react'
-import { Bell, Bot, Clipboard, Clock, FileText, FolderOpen, GitBranch, Globe, Keyboard, MousePointerClick, Sparkles, Split, SquarePen, Terminal, Timer, Wrench } from 'lucide-react'
+import { Bell, Bot, Clipboard, Clock, Cpu, FileText, FolderOpen, GitBranch, Globe, Keyboard, MousePointerClick, Sparkles, Split, SquarePen, Terminal, Timer, Wrench } from 'lucide-react'
 import { agentSelectedModel, normalizeAgent } from './agentModel'
+import { formatHotkey, getPlatform } from '../../settings/public/hotkeys'
 import type { I18n } from '../../components/i18n'
 import type { AgentSlot, AutomationNodeType, FlowNodeData } from '../../api/automationContracts'
 
@@ -24,12 +25,29 @@ export function nodeSummary(type: string, data: FlowNodeData, t: I18n): string {
         : t.chatAutomationScheduleDaily
       return `${kind} ${time}`
     }
-    case 'trigger.hotkey':
-      return data.hotkey?.accelerator?.trim() ?? ''
+    case 'trigger.hotkey': {
+      const acc = data.hotkey?.accelerator?.trim() ?? ''
+      if (!acc) return ''
+      return formatHotkey(acc, getPlatform()).join(' + ') || acc
+    }
+    case 'action.bot': {
+      const english = t.chatAutomationActionBot === 'Bot'
+      const mode = data.bot?.mode === 'handoff'
+        ? (english ? 'Handoff' : '移交对话')
+        : (english ? 'Inline' : '流程接力')
+      const rawDetail = data.bot?.mode === 'handoff' && data.bot?.subject?.trim()
+        ? data.bot.subject
+        : (data.bot?.prompt ?? '')
+      const detail = clip(rawDetail, 18)
+      return detail && detail !== '{{output}}' ? `${mode} · ${detail}` : mode
+    }
     case 'action.agent':
       return ''
-    case 'agent.runtime':
-      return agentSelectedModel(normalizeAgent(data.agent))
+    case 'agent.runtime': {
+      const normalized = normalizeAgent(data.agent)
+      if (normalized.runtimeKind === 'bot') return 'Bot'
+      return agentSelectedModel(normalized)
+    }
     case 'agent.context':
       return clip(normalizeAgent(data.agent).prompt)
     case 'agent.tool': {
@@ -129,6 +147,23 @@ export const TRIGGER_CATALOG: NodeCatalogEntry[] = [
 
 export const CORE_CATALOG: NodeCatalogEntry[] = [
   {
+    type: 'action.bot',
+    kind: 'action',
+    icon: Bot,
+    label: (t) => t.chatAutomationActionBot,
+    hint: (t) => t.chatAutomationActionBotHint,
+    defaultData: (t) => ({
+      label: t.chatAutomationActionBot,
+      bot: {
+        botId: '',
+        mode: 'inline',
+        prompt: '{{output}}',
+        subject: '',
+        newTopic: false,
+      },
+    }),
+  },
+  {
     type: 'action.command',
     kind: 'action',
     icon: Terminal,
@@ -142,7 +177,7 @@ export const CORE_CATALOG: NodeCatalogEntry[] = [
   {
     type: 'action.agent',
     kind: 'action',
-    icon: Bot,
+    icon: Cpu,
     label: (t) => t.chatAutomationActionAgent,
     hint: (t) => t.chatAutomationActionAgentHint,
     defaultData: (t) => ({
@@ -347,7 +382,7 @@ export type NodeVisualTone = 'trigger' | 'agent' | 'logic' | 'action' | 'slot'
 
 export function nodeVisualTone(type: string): NodeVisualTone {
   if (type.startsWith('trigger.')) return 'trigger'
-  if (type === 'action.agent') return 'agent'
+  if (type === 'action.agent' || type === 'action.bot') return 'agent'
   if (type.startsWith('logic.')) return 'logic'
   if (type.startsWith('agent.')) return 'slot'
   return 'action'

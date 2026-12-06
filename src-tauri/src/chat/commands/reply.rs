@@ -163,17 +163,25 @@ pub(super) async fn complete_assistant_reply(
         );
     }
     if let Some((bot_id, conv_id, user_msg_id, user_content)) = bot_turn_meta {
-        let completed_ok = outcome.as_ref().is_ok_and(|reply| reply.error.is_none());
-        let assistant_text = conversation
-            .messages
-            .iter()
-            .rev()
-            .find(|m| {
+        let user_pos = user_msg_id
+            .as_deref()
+            .and_then(|uid| conversation.messages.iter().rposition(|m| m.id == uid));
+        let assistant_after_user = match user_pos {
+            Some(pos) => conversation.messages[pos + 1..].iter().rev().find(|m| {
                 m.role == "assistant"
                     && m.irc_message.is_none()
                     && !m.id.starts_with("subagent-result-")
-            })
-            .map(|m| m.content.clone());
+            }),
+            None => None,
+        };
+        let completed_ok = outcome.as_ref().is_ok_and(|reply| reply.error.is_none())
+            && assistant_after_user.is_some_and(|m| {
+                !matches!(
+                    m.stream_outcome.as_deref(),
+                    Some("cancelled" | "error" | "failed")
+                )
+            });
+        let assistant_text = assistant_after_user.map(|m| m.content.clone());
         crate::bots::runtime::on_bot_turn_finished(
             app,
             &bot_id,
@@ -335,11 +343,21 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 .map(|m| {
                     let text_attachments = text_attachments_from_attachments(&m.attachments);
                     if text_attachments.is_empty() {
-                        m.content.clone()
-                    } else {
-                        compose_text_attachments_for_api(&m.content, &text_attachments)
+                        return Ok(m.content.clone());
                     }
+                    if conversation.agent_runtime.external_agent_id.as_deref() == Some("codex")
+                        && crate::external_agents::session::codex_app_server::is_codex_goal_command(
+                            &m.content,
+                        )
+                    {
+                        return Err("请单独发送 Codex /goal 命令，附件可以另发。".to_string());
+                    }
+                    Ok(compose_text_attachments_for_api(
+                        &m.content,
+                        &text_attachments,
+                    ))
                 })
+                .transpose()?
                 .unwrap_or_default();
             // 外部 CLI 也要带附件：图片走各协议原生块 / 降级，文件走路径说明。图片路径已由调用方
             // 算好（last_user_image_paths）；文件路径从最后一条 user 消息现解析（best-effort）。
@@ -850,16 +868,15 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         {
             crate::scheduled_tasks::tools::append_tools(app, &conversation.id, &mut tools);
         }
-        if conversation.bot_id.is_some()
-            && !chat_mode
-            && !builder_mode
+        if !builder_mode
+            && !is_brain
             && arm.is_none()
-            && !last_user_api_content.is_some_and(crate::bots::types::is_bot_kickoff_message)
+            && !(conversation.bot_id.is_some()
+                && (chat_mode
+                    || last_user_api_content
+                        .is_some_and(crate::bots::types::is_bot_kickoff_message)))
         {
-            crate::bots::tools::append_tools(app, &conversation.id, &mut tools);
-            if plan_mode {
-                // In plan mode, only read-only actions (`list`/`get`) remain permitted via native_registry.
-            }
+            crate::bots::tools::append_tools(app, &conversation.id, plan_mode, &mut tools);
         }
         let goal_tools_available = if !chat_mode && !plan_mode && arm.is_none() {
             append_goal_tools(&mut tools, conversation.goal_state.as_ref())
@@ -970,6 +987,16 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         ) {
             conversation_context.push_str(&format!("\n\n{orchestration_prompt}"));
         }
+        if tools
+            .iter()
+            .any(|tool| tool.source == "native" && tool.name == crate::bots::tools::BOT_SEND_TOOL)
+        {
+            if let Some(bots_roster_ctx) =
+                crate::bots::ordinary_chat_bots_context(app, conversation, last_user_api_content)
+            {
+                conversation_context.push_str(&format!("\n\n{bots_roster_ctx}"));
+            }
+        }
         if !settings.chat.default_language.trim().is_empty() {
             conversation_context.push_str(&format!(
             "\n\nResponse language: answer in {} unless the user explicitly asks for another language; this setting overrides matching the user's language.",
@@ -1047,10 +1074,10 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             skill_id.as_deref(),
             active_skill_detail.as_ref(),
             conversation.assistant_snapshot.as_ref(),
-            set_system_prompt.as_deref(),
+            effective_set_or_bot_prompt.as_deref(),
             runtime_prompts.custom_system_prompt.as_str(),
             runtime_prompts.is_chat_runtime,
-            memory_prompt.as_deref(),
+            effective_memory_prompt,
             fallback_plan_prompt.as_deref(),
             Some(&crate::chat::ask_user::format_prompt(false)),
             project_prompt_context.as_ref(),

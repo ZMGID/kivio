@@ -68,12 +68,12 @@ describe('useSettingsExit', () => {
     expect(action).toHaveBeenCalledOnce()
   })
 
-  it('refreshes when returning from skill/mcp/assistants/knowledge/settings, but not notes', () => {
-    const { result, onReturnedToConversation } = setup('skill')
+  it('refreshes when returning from assistants/knowledge/settings, but not notes', () => {
+    const { result, onReturnedToConversation } = setup('assistants')
     act(() => { result.current.setChatView('conversation') })
     expect(onReturnedToConversation).toHaveBeenCalledTimes(1)
 
-    for (const view of ['mcp', 'assistants', 'knowledge', 'settings'] as const) {
+    for (const view of ['knowledge', 'settings'] as const) {
       act(() => { result.current.setChatView(view) })
       onReturnedToConversation.mockClear()
       act(() => { result.current.setChatView('conversation') })
@@ -98,10 +98,10 @@ describe('useSettingsExit', () => {
   it('does not refresh conversation tools when the queued action opens another center', () => {
     const { result, onReturnedToConversation } = setup()
     act(() => {
-      result.current.exit.runAfterLeavingSettings(() => result.current.setChatView('mcp'))
+      result.current.exit.runAfterLeavingSettings(() => result.current.setChatView('knowledge'))
       result.current.exit.closeSettings()
     })
-    expect(result.current.chatView).toBe('mcp')
+    expect(result.current.chatView).toBe('knowledge')
     expect(onReturnedToConversation).not.toHaveBeenCalled()
     act(() => { result.current.setChatView('conversation') })
     expect(onReturnedToConversation).toHaveBeenCalledOnce()

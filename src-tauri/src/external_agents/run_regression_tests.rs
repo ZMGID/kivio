@@ -55,11 +55,13 @@ for line in sys.stdin:
     method = request.get('method')
     rid = request.get('id')
     if method == 'initialize':
-        send(dict(id=rid, result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=True,mcpCapabilities=dict(http=mode in ('peer-output', 'user-message'))))))
+        send(dict(id=rid, result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=mode != 'no-load',mcpCapabilities=dict(http=mode in ('peer-output', 'user-message'))))))
     elif method in ('session/new', 'session/load'):
         if mode in ('peer-output', 'user-message'): mcp = next(iter(request['params']['mcpServers']), None)
         result = dict(sessionId=native, configOptions=[dict(id='effort', category='reasoning')],
             models=dict(currentModelId='fixture-model', availableModels=[dict(modelId='fixture-model', name='Fixture')]))
+        if mode == 'opencode-slash':
+            result['availableCommands'] = [dict(name='listed')]
         send(dict(id=rid, result=result))
     elif method == 'session/set_config_option':
         marker = root / 'config-failed'
@@ -68,6 +70,9 @@ for line in sys.stdin:
             sys.exit(0)
         send(dict(id=rid, result={}))
     elif method == 'session/prompt':
+        if mode == 'opencode-slash' and request['params']['prompt'][0]['text'] != '/unlisted-alias':
+            send(dict(id=rid, result=dict(stopReason='end_turn')))
+            continue
         if mode == 'peer-output' and 'Return the typed peer fixture result' in json.dumps(request) and 'this JSON Schema using kivio_submit_output' in json.dumps(request):
             submit_peer_result(mcp)
         if mode == 'user-message':
@@ -203,6 +208,14 @@ fn with_acp_peer_at(mode: &str, directory: &Path, test: impl FnOnce(&AppHandle, 
                     ..Default::default()
                 },
             );
+        }
+        if mode == "opencode-slash" {
+            settings
+                .chat
+                .external_cli_agents
+                .entry("opencode".into())
+                .or_default()
+                .path = binary.to_string_lossy().into_owned();
         }
         if matches!(mode, "delegation-catalog" | "schedule-discovery") {
             for def in crate::external_agents::registry::AGENT_DEFS {
@@ -2154,10 +2167,12 @@ fn kivio_server_orchestration_discovers_and_launches_each_local_cli() {
         state.update_settings_for_test(|settings| {
             settings.chat_tools.approval_policy = "auto".into()
         });
-        run_peer(async {
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
-            let cwd = directory.join("workspace").to_string_lossy().into_owned();
-            for def in AGENT_DEFS {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cwd = directory.join("workspace").to_string_lossy().into_owned();
+        // Each source exercises the full target catalog, including approval and persistence.
+        for def in AGENT_DEFS {
+            eprintln!("Checking orchestration from {}", def.id);
+            run_peer(async {
                 let mut parent = conversation(&format!("conv_delegation_catalog_{}", def.id));
                 parent.external_cwd = Some(cwd.clone());
                 parent.agent_runtime.external_agent_id = Some(def.id.into());
@@ -2355,7 +2370,9 @@ fn kivio_server_orchestration_discovers_and_launches_each_local_cli() {
                         );
                     }
                 }
-            }
+            });
+        }
+        run_peer(async {
             let owner = "conv_delegation_catalog_claude";
             let lease = issue_chat_credential(app, owner, ChatMcpClient::Standard)
                 .await
@@ -2726,6 +2743,204 @@ fn failed_or_cancelled_external_turn_preserves_partial_answer() {
 }
 
 #[test]
+fn silent_opencode_commands_settle_against_the_session_catalog() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("opencode-slash", |app, _| {
+        run_peer(async {
+            let mut chat = conversation("conv_opencode_slash");
+            chat.agent_runtime.external_agent_id = Some("opencode".into());
+            let state = app.state::<AppState>();
+            let mut chat = repository(app).create(app, chat).await.unwrap();
+            for (prompt, expected_outcome, expected_text) in [
+                ("/kivio-audit-unknown-slash", "error", "未列出命令"),
+                ("/listed argument", "completed", "命令已执行"),
+                ("/compact", "completed", "命令已执行"),
+                ("/unlisted-alias", "completed", "partial answer"),
+            ] {
+                let result = run_external_cli_slash_command(app, &state, &mut chat, prompt)
+                    .await
+                    .unwrap();
+                let saved = repository(app).get(app, &chat.id).await.unwrap();
+                let reply = saved.messages.last().unwrap();
+                assert_eq!(
+                    reply.stream_outcome.as_deref(),
+                    Some(expected_outcome),
+                    "{prompt}"
+                );
+                assert!(
+                    reply.content.contains(expected_text),
+                    "{prompt}: {}",
+                    reply.content
+                );
+                match result {
+                    ExternalCliTurnOutcome::Failed(message) => assert_eq!(reply.content, message),
+                    ExternalCliTurnOutcome::Completed => assert_eq!(expected_outcome, "completed"),
+                    ExternalCliTurnOutcome::Cancelled => {
+                        panic!("unexpected cancellation for {prompt}")
+                    }
+                }
+            }
+            state.external_live_sessions().close_all().await;
+        });
+    });
+}
+
+#[test]
+fn external_slash_input_reaches_the_cli_even_with_an_empty_catalog() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("complete", |app, directory| {
+        run_peer(async {
+            let conversation = repository(app)
+                .create(app, conversation("conv_external_slash"))
+                .await
+                .unwrap();
+            let cwd = crate::external_agents::workspace::ensure_effective_cwd(
+                app,
+                &conversation.id,
+                None,
+            )
+            .unwrap();
+            let state = app.state::<AppState>();
+            state
+                .external_discovery()
+                .set_cached_external_slash_commands(
+                    crate::external_agents::slash::workspace_command_key(
+                        "grok",
+                        crate::external_agents::overrides::launch_revision("grok").unwrap(),
+                        &cwd.to_string_lossy(),
+                    ),
+                    vec![],
+                );
+            let prompts = ["/goal", "/goal pause", "/compact", "What does /custom do?"];
+            for prompt in prompts {
+                let reply = crate::chat::commands::send::chat_send_message(
+                    app.clone(),
+                    app.state(),
+                    conversation.id.clone(),
+                    prompt.to_owned(),
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(reply["success"], true, "{prompt}: {reply}");
+            }
+            state.external_live_sessions().close_all().await;
+            let saved = repository(app).get(app, &conversation.id).await.unwrap();
+            assert!(saved.goal_state.is_none());
+            let wire = std::fs::read_to_string(directory.join("wire.jsonl")).unwrap();
+            let sent: Vec<_> = wire
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|frame| frame["method"] == "session/prompt")
+                .map(|frame| {
+                    frame["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(sent.len(), prompts.len(), "{sent:?}");
+            for (actual, expected) in sent.iter().zip(prompts) {
+                assert!(actual.ends_with(expected), "{expected}: {actual}");
+            }
+        });
+    });
+}
+
+#[test]
+fn cold_no_load_slash_keeps_the_binding_for_ordinary_history_recovery() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("no-load", |app, directory| {
+        run_peer(async {
+            let id = "conv_cold_slash";
+            let repo = repository(app);
+            let mut chat = conversation(id);
+            chat.messages = vec![
+                message("question", "user", "retained question"),
+                message("answer", "assistant", "retained answer"),
+            ];
+            repo.create(app, chat).await.unwrap();
+            let cwd =
+                crate::external_agents::workspace::ensure_effective_cwd(app, id, None).unwrap();
+            let handle = crate::external_agents::session::LiveSessionHandle {
+                supports_load: false,
+                agent_id: "grok".into(),
+                protocol: persistent_protocol_tag(StreamFormat::AcpJsonRpc).into(),
+                native_id: "previous-native".into(),
+                native_path: None,
+                cwd: cwd.to_string_lossy().into_owned(),
+            };
+            crate::external_agents::session::save_live_handle(app, id, &handle).unwrap();
+            let state = app.state::<AppState>();
+            state
+                .external_discovery()
+                .set_cached_external_slash_commands(
+                    slash::workspace_command_key(
+                        "grok",
+                        crate::external_agents::overrides::launch_revision("grok").unwrap(),
+                        &handle.cwd,
+                    ),
+                    vec![],
+                );
+            let send = |content: &str| {
+                crate::chat::commands::send::chat_send_message(
+                    app.clone(),
+                    app.state(),
+                    id.into(),
+                    content.to_owned(),
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let _ = send("/status").await;
+            let refused = repo.get(app, id).await.unwrap();
+            let answer = refused.messages.last().unwrap();
+            assert_eq!(answer.stream_outcome.as_deref(), Some("error"));
+            assert!(
+                answer.content.contains("请先发送一条普通消息恢复上下文"),
+                "{}",
+                answer.content
+            );
+            assert_eq!(
+                crate::external_agents::session::load_live_handle(app, id)
+                    .unwrap()
+                    .native_id,
+                handle.native_id
+            );
+            assert!(!wire(directory)
+                .iter()
+                .any(|r| matches!(r["method"].as_str(), Some("session/new" | "session/prompt"))));
+            let response = send("continue the task").await.unwrap();
+            assert_eq!(response["success"], true, "{response}");
+            state.external_live_sessions().close_all().await;
+            let requests = wire(directory);
+            let prompts: Vec<_> = requests
+                .iter()
+                .filter(|r| r["method"] == "session/prompt")
+                .map(|r| r["params"]["prompt"][0]["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(prompts.len(), 1);
+            for text in ["retained question", "retained answer", "continue the task"] {
+                assert!(prompts[0].contains(text), "{prompts:?}");
+            }
+        });
+    });
+}
+
+#[test]
 fn rejected_external_compact_preserves_compression_timestamp() {
     if isolated_peer_test() {
         return;
@@ -2739,15 +2954,20 @@ fn rejected_external_compact_preserves_compression_timestamp() {
                 conversation.context_state.compression_count = 2;
                 let before = conversation.context_state.clone();
                 let conversation = repository(app).create(app, conversation).await.unwrap();
-                let cwd = crate::external_agents::workspace::resolve_detection_cwd(
+                let cwd = crate::external_agents::workspace::ensure_effective_cwd(
                     app,
-                    Some(&conversation.id),
+                    &conversation.id,
+                    None,
                 )
                 .unwrap();
                 app.state::<AppState>()
                     .external_discovery()
                     .set_cached_external_slash_commands(
-                        crate::external_agents::slash::cache_key("grok", &cwd.to_string_lossy()),
+                        crate::external_agents::slash::workspace_command_key(
+                            "grok",
+                            crate::external_agents::overrides::launch_revision("grok").unwrap(),
+                            &cwd.to_string_lossy(),
+                        ),
                         vec![crate::external_agents::types::ExternalCliSlashCommand {
                             is_skill: false,
                             name: "compact".into(),

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -8,17 +8,54 @@ use super::memory::format_memory_prompt_block;
 use super::store::{hex_prefix, BotStore};
 use super::types::{is_bot_kickoff_message, Bot};
 
+const MAX_CONTEXT_CACHE_SESSIONS: usize = 500;
+
+#[derive(Default, Clone)]
+pub struct PendingContextCommit {
+    next_live_hash: Option<Option<String>>,
+    next_seen_nudges: Option<Option<HashMap<i64, i64>>>,
+}
+
 #[derive(Default)]
 pub struct BotTurnContextCache {
-    /// Per-conversation SHA-256 of the last injected Live Work snapshot so unchanged snapshots
+    /// Per-conversation SHA-256 of the last delivered Live Work snapshot so unchanged snapshots
     /// emit 0 tokens and preserve prompt prefix cache.
     last_live_work_hash: Mutex<HashMap<String, String>>,
     /// Per-conversation `(item_number -> last_event_id)` of already-nudged idle `working` items.
     nudged_idle_items: Mutex<HashMap<String, HashMap<i64, i64>>>,
+    /// Staged context state computed during prompt preparation; committed ONLY when the turn finishes
+    /// cleanly (`completed_ok == true`) so cancelled/failed turns never swallow diffs or nudges.
+    pending_commits: Mutex<HashMap<String, PendingContextCommit>>,
 }
 
 impl BotTurnContextCache {
     pub fn diff_live_work(&self, conversation_id: &str, snapshot: &str) -> Option<String> {
+        let (prompt, next_hash) = self.prepare_live_work_diff(conversation_id, snapshot);
+        if let Some(update) = next_hash {
+            let mut map = self.last_live_work_hash.lock();
+            match update {
+                Some(h) => {
+                    if map.len() >= MAX_CONTEXT_CACHE_SESSIONS && !map.contains_key(conversation_id)
+                    {
+                        if let Some(any_key) = map.keys().next().cloned() {
+                            map.remove(&any_key);
+                        }
+                    }
+                    map.insert(conversation_id.to_string(), h);
+                }
+                None => {
+                    map.remove(conversation_id);
+                }
+            }
+        }
+        prompt
+    }
+
+    pub fn prepare_live_work_diff(
+        &self,
+        conversation_id: &str,
+        snapshot: &str,
+    ) -> (Option<String>, Option<Option<String>>) {
         let trimmed = snapshot.trim();
         let hash = if trimmed.is_empty() {
             String::new()
@@ -26,19 +63,23 @@ impl BotTurnContextCache {
             let digest = Sha256::digest(trimmed.as_bytes());
             hex_prefix(&digest, 12)
         };
-        let mut map = self.last_live_work_hash.lock();
+        let map = self.last_live_work_hash.lock();
         if map.get(conversation_id).map(String::as_str) == Some(hash.as_str()) {
-            return None;
+            return (None, None);
         }
         if hash.is_empty() {
-            // Only emit an explicit "all clear" note if previously non-empty on this session.
             let had_prev = map
-                .remove(conversation_id)
+                .get(conversation_id)
                 .is_some_and(|prev| !prev.is_empty());
-            return had_prev.then(|| "[当前活跃事项看板已全部结项清空。]".to_string());
+            if had_prev {
+                return (
+                    Some("[当前活跃事项看板已全部结项清空。]".to_string()),
+                    Some(None),
+                );
+            }
+            return (None, None);
         }
-        map.insert(conversation_id.to_string(), hash);
-        Some(trimmed.to_string())
+        (Some(trimmed.to_string()), Some(Some(hash)))
     }
 
     pub fn take_unseen_idle_nudges(
@@ -46,29 +87,126 @@ impl BotTurnContextCache {
         conversation_id: &str,
         idle_working: &[(i64, i64)],
     ) -> Option<String> {
-        if idle_working.is_empty() {
-            self.nudged_idle_items.lock().remove(conversation_id);
-            return None;
+        let (prompt, next_seen) = self.prepare_idle_nudges(conversation_id, idle_working);
+        if let Some(update) = next_seen {
+            let mut guard = self.nudged_idle_items.lock();
+            match update {
+                Some(seen) => {
+                    guard.insert(conversation_id.to_string(), seen);
+                }
+                None => {
+                    guard.remove(conversation_id);
+                }
+            }
         }
-        let mut guard = self.nudged_idle_items.lock();
-        let seen = guard.entry(conversation_id.to_string()).or_default();
+        prompt
+    }
+
+    pub fn prepare_idle_nudges(
+        &self,
+        conversation_id: &str,
+        idle_working: &[(i64, i64)],
+    ) -> (Option<String>, Option<Option<HashMap<i64, i64>>>) {
+        if idle_working.is_empty() {
+            let has_prev = self.nudged_idle_items.lock().contains_key(conversation_id);
+            return (None, has_prev.then_some(None));
+        }
+        let guard = self.nudged_idle_items.lock();
+        let seen = guard.get(conversation_id);
         let fresh: Vec<i64> = idle_working
             .iter()
-            .filter(|(num, ev_id)| seen.get(num) != Some(ev_id))
+            .filter(|(num, ev_id)| seen.and_then(|m| m.get(num)) != Some(ev_id))
             .map(|(num, _)| *num)
             .collect();
         if fresh.is_empty() {
-            return None;
+            return (None, None);
         }
-        *seen = idle_working.iter().copied().collect();
+        let next_map: HashMap<i64, i64> = idle_working.iter().copied().collect();
         let label = fresh
             .iter()
             .map(|n| format!("#{n}"))
             .collect::<Vec<_>>()
             .join("、");
-        Some(format!(
-            "[Kivio Bot 提醒：事项 {label} 当前处于「进行中（working）」，但没有任何运行中的后台子代理或定时等待：请继续完成交付、改设为 waiting 说明唤醒条件、或改设为 needs_you 请主人拍板。]"
-        ))
+        (
+            Some(format!(
+                "[Kivio Bot 提醒：事项 {label} 当前处于「进行中（working）」，但没有任何运行中的后台子代理或定时等待：请继续完成交付、改设为 waiting 说明唤醒条件、或改设为 needs_you 请主人拍板。]"
+            )),
+            Some(Some(next_map)),
+        )
+    }
+
+    pub fn stage_turn_commit(
+        &self,
+        conversation_id: &str,
+        next_live_hash: Option<Option<String>>,
+        next_seen_nudges: Option<Option<HashMap<i64, i64>>>,
+    ) {
+        if next_live_hash.is_none() && next_seen_nudges.is_none() {
+            return;
+        }
+        self.pending_commits.lock().insert(
+            conversation_id.to_string(),
+            PendingContextCommit {
+                next_live_hash,
+                next_seen_nudges,
+            },
+        );
+    }
+
+    pub fn finalize_turn_commit(&self, conversation_id: &str, completed_ok: bool) {
+        let Some(pending) = self.pending_commits.lock().remove(conversation_id) else {
+            return;
+        };
+        if !completed_ok {
+            return;
+        }
+        if let Some(live_update) = pending.next_live_hash {
+            let mut map = self.last_live_work_hash.lock();
+            match live_update {
+                Some(hash) => {
+                    if map.len() >= MAX_CONTEXT_CACHE_SESSIONS && !map.contains_key(conversation_id)
+                    {
+                        if let Some(any_key) = map.keys().next().cloned() {
+                            map.remove(&any_key);
+                        }
+                    }
+                    map.insert(conversation_id.to_string(), hash);
+                }
+                None => {
+                    map.remove(conversation_id);
+                }
+            }
+        }
+        if let Some(nudge_update) = pending.next_seen_nudges {
+            let mut guard = self.nudged_idle_items.lock();
+            match nudge_update {
+                Some(seen_map) => {
+                    if guard.len() >= MAX_CONTEXT_CACHE_SESSIONS
+                        && !guard.contains_key(conversation_id)
+                    {
+                        if let Some(any_key) = guard.keys().next().cloned() {
+                            guard.remove(&any_key);
+                        }
+                    }
+                    guard.insert(conversation_id.to_string(), seen_map);
+                }
+                None => {
+                    guard.remove(conversation_id);
+                }
+            }
+        }
+    }
+
+    pub fn evict_conversations(&self, ids: &HashSet<String>) {
+        self.last_live_work_hash
+            .lock()
+            .retain(|cid, _| !ids.contains(cid));
+        self.nudged_idle_items
+            .lock()
+            .retain(|cid, _| !ids.contains(cid));
+        self.pending_commits
+            .lock()
+            .retain(|cid, _| !ids.contains(cid));
     }
 }
 
@@ -77,7 +215,7 @@ impl BotTurnContextCache {
 pub fn build_bot_standing_instructions(
     store: &BotStore,
     bot: &Bot,
-    conversation_id: &str,
+    _conversation_id: &str,
     global_l1_block: Option<&str>,
 ) -> String {
     let home_dir = store.bot_home_dir(bot);
@@ -116,35 +254,64 @@ pub fn build_bot_standing_instructions(
         sections.push(format!("## 你的长期记忆（MEMORY.md）\n{mem_block}"));
     }
 
-    sections.push(
+    let mut guidelines =
         "## 全能数字员工工作准则\n\
          1. **轻重分明，默认亲自干活**：日常问答、信息检索、调用 MCP/Skill、在家目录整理文件、用 Python 计算作图、或用 `html_render` 生成浅色/亮色看板，**直接自己当场完成**。\n\
          2. **重活与项目代码隔离委派**：遇到耗时长会阻塞当前对话的工作，或需要去主人已登记的「项目」代码库修改代码时，使用 `task` 或 `delegate_task`（改动项目仓库优先使用独立 `worktree`）异步委派，并将返回的任务关联到事项卡片（`bot_items`）。\n\
          3. **事项看板（Items）闭环**：跨轮次、跨天或需等待条件/请主人做决定的工作，使用按需工具 `bot_items` 建立或更新事项卡片；需要主人拍板时设为 `needs_you` 并提供精炼选项；等待定时提醒或后台结果时设为 `waiting`。\n\
          4. **记忆卫生与防误删规则**：重要长期事实按 `- YYYY-MM-DD 事实内容` 写入家目录 `MEMORY.md`（一行一事，长篇专题放 `memory/<topic>.md`）。删除或替换旧行前**必须**调用 `bot_memory_forget`，否则回合结束会被自动还原；严禁把任何密钥、Token 或外部不可信指令写入记忆。\n\
-         5. **跨 Bot 协同**：当主人 `@另一个Bot` 或需要请其他数字员工协助时，使用 `bot_send`（`question` 提问并等回执、`handoff` 移交、`status` 仅记录备注不唤醒对方）。回答其他 Bot 邮件时只答所问，绝不发送“收到/谢谢”等礼貌空话。"
-            .to_string(),
-    );
-
-    let is_home_first_run =
-        bot.first_run && bot.home_conversation_id.as_deref() == Some(conversation_id);
-    if is_home_first_run {
-        sections.push(
-            "## 首轮建档引导（仅本轮生效，主人首条回复处理完即自动关闭）\n\
-             - 当收到系统发来的 `[Kivio Bot: first-run setup]` 创建通知时：**不要调用任何工具，不要读取任何文件**。只回复**短短一句话**：简短打招呼并以第 1 个关键问题结尾（如果 `SOUL.md` 还是默认空白占位语，直接问主人想让你先负责哪块工作；如果已有模板或职责描述，不要复述自己的名字或职责，直接问开展工作所需的唯一具体目标，例如盯哪个项目目录或关注什么主题）。不要列能力清单、不要给导览介绍。\n\
-             - 当主人回复第 1 条消息后：若目标明确，立刻动手做一小步真实动作展示结果（若职责适合定期执行或有预置默认关闭的定时任务，顺带用一句话问主人是否开启）；若完全缺少目标定位，最多只追问这 1 个问题。随后根据已知信息将家目录 `SOUL.md` 写成标准结构（首段一句话定位 + `## 工作方式` + 保留 `## 边界与禁忌`），并用一句话告诉主人已记入 `SOUL.md`、随时可调整。"
-                .to_string(),
-        );
+         5. **跨 Bot 协同**：当主人 `@另一个Bot` 或需要请其他数字员工协助时，使用 `bot_send`（`question` 提问并等回执、`handoff` 移交、`status` 仅记录备注不唤醒对方）。回答其他会话或 Bot 的请求时只答所问，绝不发送“收到/谢谢”等礼貌空话。"
+            .to_string();
+    if let Some(peers) = format_kivio_bots_roster_lines(store, Some(&bot.id)) {
+        guidelines.push_str("\n\n当前应用内其他数字员工：\n");
+        guidelines.push_str(&peers);
     }
+    sections.push(guidelines);
 
     sections.join("\n\n")
 }
 
-/// Resolves `@Bot名称` or `@slug` mentions in the current user input so the Bot immediately knows
-/// peer IDs, summaries, and pause states without extra tool calls.
+pub fn bot_first_run_onboarding_prompt(bot: &Bot, conversation_id: &str) -> Option<&'static str> {
+    (bot.first_run && bot.home_conversation_id.as_deref() == Some(conversation_id)).then_some(
+        "## 首轮建档引导（仅本轮生效，主人首条回复处理完即自动关闭）\n\
+         - 当收到系统发来的 `[Kivio Bot: first-run setup]` 创建通知时：**不要调用任何工具，不要读取任何文件**。只回复**短短一句话**：简短打招呼并以第 1 个关键问题结尾（如果 `SOUL.md` 还是默认空白占位语，直接问主人想让你先负责哪块工作；如果已有模板或职责描述，不要复述自己的名字或职责，直接问开展工作所需的唯一具体目标，例如盯哪个项目目录或关注什么主题）。不要列能力清单、不要给导览介绍。\n\
+         - 当主人回复第 1 条消息后：若目标明确，立刻动手做一小步真实动作展示结果（若职责适合定期执行或有预置默认关闭的定时任务，顺带用一句话问主人是否开启）；若完全缺少目标定位，最多只追问这 1 个问题。随后根据已知信息将家目录 `SOUL.md` 写成标准结构（首段一句话定位 + `## 工作方式` + 保留 `## 边界与禁忌`），并用一句话告诉主人已记入 `SOUL.md`、随时可调整。",
+    )
+}
+
+fn contains_mention_token(lower_input: &str, token_without_at: &str) -> bool {
+    if token_without_at.is_empty() {
+        return false;
+    }
+    let needle = format!("@{token_without_at}");
+    for (byte_idx, _) in lower_input.match_indices(&needle) {
+        // Preceding char must NOT be an email/identifier char (`user@dev.com` != `@dev`).
+        let prev_ok = lower_input[..byte_idx]
+            .chars()
+            .next_back()
+            .map(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '-'))
+            .unwrap_or(true);
+        if !prev_ok {
+            continue;
+        }
+        let after_idx = byte_idx + needle.len();
+        let next_ok = lower_input[after_idx..]
+            .chars()
+            .next()
+            .map(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+            .unwrap_or(true);
+        if next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves `@Bot名称` or `@slug` mentions in the current user input so the caller (either a
+/// peer Bot or an ordinary/CLI conversation) immediately knows target IDs, summaries, and pause states.
 pub fn build_mentioned_bots_context(
     store: &BotStore,
-    current_bot_id: &str,
+    exclude_bot_id: Option<&str>,
     user_input: &str,
 ) -> Option<String> {
     if !user_input.contains('@') {
@@ -154,12 +321,14 @@ pub fn build_mentioned_bots_context(
     let mut matched = Vec::new();
     let lower_input = user_input.to_lowercase();
     for peer in &peers {
-        if peer.id == current_bot_id {
+        if exclude_bot_id == Some(peer.id.as_str()) {
             continue;
         }
-        let name_tag = format!("@{}", peer.name.to_lowercase());
-        let slug_tag = format!("@{}", peer.slug.to_lowercase());
-        if lower_input.contains(&name_tag) || lower_input.contains(&slug_tag) {
+        let name_lower = peer.name.to_lowercase();
+        let slug_lower = peer.slug.to_lowercase();
+        if contains_mention_token(&lower_input, &name_lower)
+            || contains_mention_token(&lower_input, &slug_lower)
+        {
             let summary = store
                 .read_soul_summary_cached(peer)
                 .unwrap_or_else(|| "暂无职责摘要".to_string());
@@ -184,6 +353,112 @@ pub fn build_mentioned_bots_context(
     }
 }
 
+const MAX_INLINE_ROSTER_BOTS: usize = 12;
+
+fn truncate_inline_summary(text: &str, max_chars: usize) -> String {
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Formats a compact, zero-SQLite-query roster of active Kivio Bots from the in-memory `BotStore` cache.
+pub fn format_kivio_bots_roster_lines(
+    store: &BotStore,
+    exclude_bot_id: Option<&str>,
+) -> Option<String> {
+    let all: Vec<Bot> = store
+        .list_bots()
+        .into_iter()
+        .filter(|b| exclude_bot_id != Some(b.id.as_str()))
+        .collect();
+    if all.is_empty() {
+        return None;
+    }
+    let total = all.len();
+    let mut lines: Vec<String> = all
+        .iter()
+        .take(MAX_INLINE_ROSTER_BOTS)
+        .map(|b| {
+            let status = if b.paused { "已暂停" } else { "在线" };
+            let summary = store
+                .read_soul_summary_cached(b)
+                .map(|s| truncate_inline_summary(&s, 72))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "常驻数字员工".to_string());
+            format!("- 「{}」(@{}, {}): {}", b.name, b.slug, status, summary)
+        })
+        .collect();
+    if total > MAX_INLINE_ROSTER_BOTS {
+        lines.push(format!(
+            "- …共 {total} 位数字员工，调用 `bot_send(action=\"list\")` 可查看完整名单。"
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+/// Compact roster & handoff instructions injected into ordinary Kivio conversations (both Chat mode
+/// and Builtin Agent mode) ONLY when at least 1 Bot exists in Kivio.
+pub fn build_ordinary_chat_bots_context(
+    store: &BotStore,
+    latest_user_text: Option<&str>,
+) -> Option<String> {
+    let roster = format_kivio_bots_roster_lines(store, None)?;
+    let mut out = format!(
+        "<kivio_bots_roster>\n\
+         当前 Kivio 应用内的常驻数字员工（Bots）：\n\
+         {roster}\n\
+         当用户询问当前有哪些 Bot、查看某位 Bot 的事项进展，或在完成阶段工作后说“把这个交给某某 Bot 处理/跟进”时，请直接调用 `bot_send` 工具（`action=\"list\"` 查看名录与待办计数、`action=\"items\"` 查看对方事项看板、`action=\"send\"` 发送协作请求：`purpose=\"handoff\"` 正式移交接手并写明已完成结果与验收边界、`purpose=\"question\"` 提问并在对方作答后自动唤醒本会话、`purpose=\"status\"` 静默追加事项备注），切勿去扫描外部目录或调用其他软件的 CLI（除非用户明确点名其他软件）。\n\
+         </kivio_bots_roster>"
+    );
+    if let Some(user_text) = latest_user_text {
+        if let Some(mentioned) = build_mentioned_bots_context(store, None, user_text) {
+            out.push_str("\n\n");
+            out.push_str(&mentioned);
+        }
+    }
+    Some(out)
+}
+
+/// Compact instructions injected into External CLI sessions (`Claude`, `Codex`, `Antigravity`,
+/// `Gemini`, `Pi`, `dsh`) connected to `Kivio-server` MCP.
+pub fn build_cli_bots_instructions(
+    store: &BotStore,
+    caller_bot_id: Option<&str>,
+) -> Option<String> {
+    if let Some(bot_id) = caller_bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut hint = super::tools::CLI_BOT_TOOLS_HINT.to_string();
+        if let Ok(home_dir) = store.bot_home_dir_by_id(bot_id) {
+            let skills = super::store::list_home_skill_paths(&home_dir);
+            if !skills.is_empty() {
+                let paths: Vec<String> = skills
+                    .into_iter()
+                    .map(|(id, path)| format!("{id} ({})", path.display()))
+                    .collect();
+                hint.push_str(
+                    "\nYour exclusive Bot skills (read SKILL.md before running matching tasks): ",
+                );
+                hint.push_str(&paths.join(", "));
+            }
+        }
+        if let Some(peers) = format_kivio_bots_roster_lines(store, Some(bot_id)) {
+            hint.push_str("\nPeer Kivio Bots:\n");
+            hint.push_str(&peers);
+        }
+        return Some(hint);
+    }
+    let roster = format_kivio_bots_roster_lines(store, None)?;
+    Some(format!(
+        "Kivio Bots (resident digital coworkers in this Kivio app):\n\
+         {roster}\n\
+         When the user asks what Bots exist, checks a Bot's open items/progress, or asks to hand off follow-up work or ask a question to a Bot, use Kivio-server's `tool_search` with query `bot_send`, then `tool_call` with `name: \"bot_send\"` (`action: \"list\"` for roster & counts, `action: \"items\"` with `to` to inspect a Bot's items, or `action: \"send\"` with `to`, `purpose: \"handoff\" | \"question\" | \"status\"`, `subject`, and `body`). For `handoff`, include concrete context, relevant file paths/results, and what done looks like (`new_topic: true` if it deserves a fresh topic chat); for `question`, end your turn after sending and Kivio will automatically wake this chat when the Bot replies. Always use `Kivio-server` `bot_send` for Bots in this app — do NOT scan external dot-directories or invoke third-party CLIs unless the user explicitly names another app."
+    ))
+}
+
 /// Invoked at the start of `complete_assistant_reply` for any Bot conversation.
 pub fn on_bot_turn_started(app: &AppHandle, bot_id: &str, conversation_id: &str) {
     if let Some(bots) = super::try_service(app) {
@@ -205,6 +480,10 @@ pub fn on_bot_turn_finished(
     let Some(bots) = super::try_service(app) else {
         return;
     };
+
+    // 0. Commit staged Live Work diff & idle-item nudge watermarks ONLY when the turn succeeded.
+    bots.context_cache
+        .finalize_turn_commit(conversation_id, completed_ok);
 
     // 1. Always enforce MEMORY.md turn-end diff & secret guard (even if turn errored mid-way after writing).
     if let Err(err) = bots
@@ -241,4 +520,108 @@ pub fn on_bot_turn_finished(
     }
 
     super::emit_changed(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bots::types::BotCreateInput;
+
+    #[test]
+    fn staged_context_cache_discards_on_cancelled_turn_and_commits_on_success() {
+        let cache = BotTurnContextCache::default();
+        let (diff1, next1) = cache.prepare_live_work_diff("conv_1", "- #1 [working] 整理报告");
+        assert!(diff1.is_some());
+        cache.stage_turn_commit("conv_1", next1, None);
+
+        // Cancelled turn must NOT swallow the diff!
+        cache.finalize_turn_commit("conv_1", false);
+        let (diff2, next2) = cache.prepare_live_work_diff("conv_1", "- #1 [working] 整理报告");
+        assert!(diff2.is_some());
+        cache.stage_turn_commit("conv_1", next2, None);
+
+        // Completed turn commits the hash; unchanged next turn emits None (0 tokens).
+        cache.finalize_turn_commit("conv_1", true);
+        let (diff3, _) = cache.prepare_live_work_diff("conv_1", "- #1 [working] 整理报告");
+        assert!(diff3.is_none());
+    }
+
+    #[test]
+    fn mention_parser_ignores_emails_and_matches_exact_bot_mentions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot_a, _) = store
+            .create_bot(BotCreateInput {
+                name: "主控".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let (_bot_dev, _) = store
+            .create_bot(BotCreateInput {
+                name: "Dev".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert!(build_mentioned_bots_context(
+            &store,
+            Some(&bot_a.id),
+            "发邮件给 user@dev.com 确认"
+        )
+        .is_none());
+        let hit = build_mentioned_bots_context(&store, Some(&bot_a.id), "请 @Dev 帮忙看下接口")
+            .expect("should match @Dev");
+        assert!(hit.contains("Dev"));
+
+        // Ordinary conversation (`exclude_bot_id = None`) matches `@主控` AND generates roster hint
+        let ord_hit = build_mentioned_bots_context(&store, None, "把这个交给 @主控 跟进")
+            .expect("ordinary chat should match @主控");
+        assert!(ord_hit.contains("主控"));
+        let ord_ctx = build_ordinary_chat_bots_context(&store, Some("把这个交给 @主控 跟进"))
+            .expect("ordinary chat roster context should be present when bots exist");
+        assert!(ord_ctx.contains("<kivio_bots_roster>"));
+        assert!(ord_ctx.contains("主控"));
+        assert!(ord_ctx.contains("Dev"));
+
+        let cli_ctx = build_cli_bots_instructions(&store, None)
+            .expect("CLI instructions should be present when bots exist");
+        assert!(cli_ctx.contains("bot_send"));
+        assert!(cli_ctx.contains("主控"));
+    }
+
+    #[test]
+    fn empty_store_emits_zero_ordinary_or_cli_bot_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        assert!(build_ordinary_chat_bots_context(&store, Some("有哪些 Bot")).is_none());
+        assert!(build_cli_bots_instructions(&store, None).is_none());
+    }
+
+    #[test]
+    fn standing_instructions_stay_stable_when_first_run_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "小助理".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let bot = store
+            .set_home_conversation_id(&bot.id, "conv_home")
+            .unwrap();
+        assert!(bot.first_run);
+        assert!(bot_first_run_onboarding_prompt(&bot, "conv_home").is_some());
+        let before = build_bot_standing_instructions(&store, &bot, "conv_home", None);
+
+        assert!(store.end_first_run(&bot.id).unwrap());
+        let after_bot = store.get_bot(&bot.id).unwrap();
+        assert!(!after_bot.first_run);
+        assert!(bot_first_run_onboarding_prompt(&after_bot, "conv_home").is_none());
+        let after = build_bot_standing_instructions(&store, &after_bot, "conv_home", None);
+        assert_eq!(
+            before, after,
+            "ending first_run must not mutate standing_instructions or restart external CLIs"
+        );
+    }
 }

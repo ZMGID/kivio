@@ -1,5 +1,5 @@
-import { act, render, screen } from '@testing-library/react'
-import { afterEach, expect, it } from 'vitest'
+import { act, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, expect, it, vi } from 'vitest'
 import { MessageList } from './MessageList'
 import { reset, setCoarse } from './streamingStore'
 
@@ -53,6 +53,23 @@ it('shows the saved provider failure when the send also reports it', () => {
   expect(card).toHaveAttribute('data-degraded-kind', 'provider_unavailable')
   expect(card).toHaveTextContent(detail)
   expect(screen.getAllByText(detail)).toHaveLength(1)
+})
+
+it.each([
+  { streaming: true, streamFrozen: false },
+  { streaming: false, streamFrozen: true },
+])('lets the failure card retry while the stream view is $streaming / $streamFrozen', (previewState) => {
+  const detail = 'This model is currently experiencing high demand. Please try again later. (UNAVAILABLE)'
+  act(() => setCoarse({ ...previewState, streamError: detail }))
+  const regenerate = vi.fn(async () => {})
+  render(<MessageList conversationId="retry-unavailable" onRegenerateMessage={regenerate} messages={[
+    { id: 'question', role: 'user', content: '问题', timestamp: 1 },
+  ]} />)
+  expect(screen.getByRole('status')).toHaveTextContent(detail)
+  const retry = screen.getByRole('button', { name: '重试' })
+  expect(retry).toBeEnabled()
+  fireEvent.click(retry)
+  expect(regenerate.mock.calls).toEqual([['question']])
 })
 
 it('does not offer a whole-turn retry when another model answered successfully', () => {

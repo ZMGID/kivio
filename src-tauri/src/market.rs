@@ -2,6 +2,7 @@
 //!
 //! 新目录的 `bundled` 条目使用原生 Kivio 包，配置与业务 Skills 随包安装，
 //! 组件、命名空间和启停由 `plugins::packages` 统一管理，不绑定主 Skill。
+//! `official` 在导入暂存区准备固定版本的上游 Skill 和 CLI，再统一启用组件。
 //! 旧条目保留以下兼容路径，Skill 写进 `~/.kivio/skills`：
 //! - `<id>-setup`：随应用发布的环境检查 Skill（带 `kivio-market-managed: true` 标记）；
 //! - `entry`：可选，随应用发布的主 Skill；
@@ -11,6 +12,8 @@
 //!
 //! 安装状态记在 `{app_data}/market/<id>-state.json`；“加载”开关通过
 //! `chatTools.disabledSkillIds` 让这些 Skill 在对话中可见或隐藏。
+mod official;
+
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,6 +51,7 @@ struct BuiltIn {
     preset_plugin_id: Option<String>,
     bundled: Option<PathBuf>,
     details: Option<crate::plugins::packages::details::Details>,
+    official: Option<official::Package>,
 }
 
 struct Catalog {
@@ -101,6 +105,8 @@ struct CatalogPlugin {
     preset_plugin_id: Option<String>,
     #[serde(default)]
     bundled: Option<String>,
+    #[serde(default)]
+    official: Option<official::Package>,
 }
 
 fn default_unpack() -> String {
@@ -155,6 +161,12 @@ fn load_catalog_from(dir: &Path) -> Result<Catalog, String> {
             .as_deref()
             .map(|path| crate::plugins::packages::contained(dir, path))
             .transpose()?;
+        if let Some(official) = &plugin.official {
+            if bundled.is_none() {
+                return Err(format!("官方来源需要内置插件清单：{}", plugin.id));
+            }
+            official.validate(&plugin.repository)?;
+        }
         let details = bundled
             .as_deref()
             .map(crate::plugins::packages::details::describe_bundled)
@@ -186,6 +198,7 @@ fn load_catalog_from(dir: &Path) -> Result<Catalog, String> {
             },
             bundled,
             details,
+            official: plugin.official,
             entry: plugin
                 .entry
                 .as_deref()
@@ -418,10 +431,19 @@ fn catalog_icon(dir: &Path, relative: &str) -> Result<String, String> {
     ))
 }
 
-fn built_in_manifest(item: &BuiltIn) -> Value {
+fn built_in_manifest(item: &BuiltIn, installed_id: Option<&str>) -> Value {
     let mut skill_ids = item.skills.clone();
     if item.entry.is_some() {
         skill_ids.insert(0, item.skill_id.clone());
+    }
+    let mut details = installed_id
+        .filter(|_| item.official.is_some())
+        .and_then(|id| crate::plugins::packages::details::describe_installed(id).ok())
+        .or_else(|| item.details.clone());
+    if let (Some(details), Some(official)) = (&mut details, &item.official) {
+        if let Some(group) = official.cli_details() {
+            details.groups.push(group);
+        }
     }
     json!({
         "id": item.id,
@@ -434,7 +456,7 @@ fn built_in_manifest(item: &BuiltIn) -> Value {
         "startPrompt": item.start_prompt,
         "setupSkillId": if item.bundled.is_some() { format!("{}:setup", item.id) } else { built_in_setup_id(item) },
         "mainSkillId": if item.bundled.is_some() { None } else { Some(&item.skill_id) },
-        "details": item.details,
+        "details": details,
         "skillIds": skill_ids,
         "checkCommand": item.command,
         "repository": (!item.repository.is_empty()).then(|| item.repository.clone()),
@@ -487,7 +509,7 @@ fn snapshot_of(catalog: &Catalog, disabled_skill_ids: &[String]) -> Value {
                     && bundled_installed(item, &state, &packages).ok().flatten().is_some_and(|package| bundled_complete(item, &package))
             } else { built_in_ready(item, &state) };
             json!({
-                "manifest": built_in_manifest(item),
+                "manifest": built_in_manifest(item, if installed { state.plugin_id.as_deref() } else { None }),
                 "local": built_in_local(item, &state, installed, disabled_skill_ids),
             })
         }).collect::<Vec<_>>(),
@@ -525,6 +547,46 @@ async fn download(url: &str, limit: usize) -> Result<Vec<u8>, String> {
 }
 
 fn unpack_built_in_skills(item: &BuiltIn, bytes: Vec<u8>, stage: &Path) -> Result<(), String> {
+    unpack_archive(bytes, stage, |archive_path| {
+        if item.unpack == "root" {
+            if item
+                .skip
+                .iter()
+                .any(|prefix| archive_path.starts_with(prefix))
+            {
+                return None;
+            }
+            Some(format!("{}/{archive_path}", item.skill_id))
+        } else {
+            let path = archive_path.strip_prefix("skills/")?;
+            let skill = path.split('/').next()?;
+            item.skills
+                .iter()
+                .any(|name| name == skill)
+                .then(|| path.to_string())
+        }
+    })?;
+    for skill in &item.skills {
+        if !stage.join(skill).join("SKILL.md").is_file() {
+            return Err(format!("官方包缺少 {skill}/SKILL.md"));
+        }
+    }
+    if item.unpack == "root" {
+        let dir = stage.join(&item.skill_id);
+        for relative in &item.required_files {
+            if !dir.join(relative).is_file() {
+                return Err(format!("官方包缺少 {relative}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpack_archive(
+    bytes: Vec<u8>,
+    stage: &Path,
+    select: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let mut total = 0u64;
     let mut count = 0usize;
@@ -534,27 +596,11 @@ fn unpack_built_in_skills(item: &BuiltIn, bytes: Vec<u8>, stage: &Path) -> Resul
         let Some((_, archive_path)) = name.split_once('/') else {
             continue;
         };
-        let selected = if item.unpack == "root" {
-            if archive_path.is_empty()
-                || item
-                    .skip
-                    .iter()
-                    .any(|prefix| archive_path.starts_with(prefix))
-            {
-                continue;
-            }
-            format!("{}/{archive_path}", item.skill_id)
-        } else {
-            let Some(path) = archive_path.strip_prefix("skills/") else {
-                continue;
-            };
-            let Some(skill) = path.split('/').next() else {
-                continue;
-            };
-            if !item.skills.iter().any(|name| name == skill) {
-                continue;
-            }
-            path.to_string()
+        if archive_path.is_empty() {
+            continue;
+        }
+        let Some(selected) = select(archive_path) else {
+            continue;
         };
         if selected.starts_with('/')
             || selected.contains('\\')
@@ -577,20 +623,18 @@ fn unpack_built_in_skills(item: &BuiltIn, bytes: Vec<u8>, stage: &Path) -> Resul
             return Err("Skill 内容超过限制".into());
         }
         fs::create_dir_all(target.parent().ok_or("无效 Skill 路径")?).map_err(|e| e.to_string())?;
-        let mut output = fs::File::create(&target).map_err(|e| e.to_string())?;
+        let mut output = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&target)
+            .map_err(|e| e.to_string())?;
         std::io::copy(&mut file, &mut output).map_err(|e| e.to_string())?;
-    }
-    for skill in &item.skills {
-        if !stage.join(skill).join("SKILL.md").is_file() {
-            return Err(format!("官方包缺少 {skill}/SKILL.md"));
-        }
-    }
-    if item.unpack == "root" {
-        let dir = stage.join(&item.skill_id);
-        for relative in &item.required_files {
-            if !dir.join(relative).is_file() {
-                return Err(format!("官方包缺少 {relative}"));
-            }
+        #[cfg(unix)]
+        if let Some(mode) = file.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            output
+                .set_permissions(fs::Permissions::from_mode(mode & 0o777))
+                .map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -703,31 +747,56 @@ fn bundled_complete(item: &BuiltIn, package: &crate::plugins::packages::Package)
     package.name == item.id
         && package.version == details.version
         && package.diagnostics.is_empty()
+        && item
+            .official
+            .as_ref()
+            .is_none_or(|official| official.cli_ready(&package.id))
         && details.groups.iter().all(|group| {
+            let additional = if group.kind == "skills" {
+                item.official
+                    .as_ref()
+                    .map_or(0, official::Package::skill_count)
+            } else {
+                0
+            };
             package
                 .components
                 .get(&group.kind)
                 .copied()
                 .unwrap_or_default()
-                == group.items.len()
+                == group.items.len() + additional
         })
 }
 
 async fn install_bundled(app: &AppHandle, item: &BuiltIn) -> Result<(), String> {
     use crate::plugins::packages::{
-        plugin_packages_import, plugin_packages_remove, plugin_packages_set_enabled,
+        import_catalog_package, plugin_packages_remove, plugin_packages_set_enabled,
     };
     let previous = built_in_state(item);
     let old = bundled_installed(item, &previous, &crate::plugins::packages::list()?)?;
     if old.as_ref().is_some_and(|p| bundled_complete(item, p))
         && previous.revision.as_deref() == Some(&item.revision)
     {
-        let id = old.as_ref().unwrap().id.clone();
-        plugin_packages_set_enabled(app.clone(), app.state::<AppState>(), id, true).await?;
+        let package = old.as_ref().unwrap();
+        if !package.enabled {
+            plugin_packages_set_enabled(
+                app.clone(),
+                app.state::<AppState>(),
+                package.id.clone(),
+                true,
+            )
+            .await?;
+        }
         return Ok(());
     }
     let source = item.bundled.as_ref().ok_or("缺少内置插件包")?;
-    let new = plugin_packages_import(source.display().to_string(), None).await?;
+    let new = import_catalog_package(source, |content, data| async move {
+        if let Some(official) = &item.official {
+            official.prepare(&item.repository, &content, &data).await?;
+        }
+        Ok(())
+    })
+    .await?;
     let result = async {
         if !bundled_complete(item, &new) {
             return Err("插件组件未完整导入".to_string());
@@ -1184,7 +1253,7 @@ mod tests {
         );
         for item in &catalog.plugins {
             if item.bundled.is_some() {
-                let manifest = built_in_manifest(item);
+                let manifest = built_in_manifest(item, None);
                 assert!(manifest["mainSkillId"].is_null());
                 assert!(item.entry.is_none());
                 assert!(item
@@ -1224,7 +1293,7 @@ mod tests {
         for item in catalog()
             .plugins
             .into_iter()
-            .filter(|item| item.bundled.is_some())
+            .filter(|item| item.bundled.is_some() && item.official.is_none())
         {
             let source = item.bundled.as_ref().unwrap();
             let package = crate::plugins::packages::plugin_packages_import(
@@ -1255,12 +1324,13 @@ mod tests {
                 .unwrap();
             assert!(skills.items.iter().any(|skill| skill.name == "setup"));
             assert!(
-                skills
-                    .items
-                    .iter()
-                    .filter(|skill| skill.name != "setup")
-                    .count()
-                    >= 1
+                skills.items.iter().any(|skill| skill.name != "setup")
+                    || details
+                        .groups
+                        .iter()
+                        .any(|group| group.kind == "mcp" && !group.items.is_empty()),
+                "{} must expose a skill or MCP beyond setup",
+                item.id
             );
             let state = BuiltInState {
                 revision: Some(item.revision.clone()),

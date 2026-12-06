@@ -418,9 +418,11 @@ pub async fn chat_list_external_cli_slash_commands(
     state: tauri::State<'_, AppState>,
     agent_id: String,
     conversation_id: Option<String>,
+    project_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let cwd = super::slash::picker_cwd(&app, conversation_id.as_deref(), project_id.as_deref())?;
     let (supports, commands, message) =
-        list_external_cli_slash_commands(&app, &state, &agent_id, conversation_id.as_deref())
+        list_external_cli_slash_commands(&state, &agent_id, conversation_id.as_deref(), &cwd)
             .await?;
     Ok(serde_json::json!({
         "success": true,

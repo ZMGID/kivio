@@ -27,7 +27,7 @@ async fn offline_replay_dsh_two_prompts_and_disconnect_keep_native_delivery() {
             context_window: None,
             map_state: MapSessionState::default(),
             idle_wake: IdleWakeState::default(),
-            slash_commands: Vec::new(),
+            slash_commands: None,
         };
         let (events, mut output) = mpsc::channel(64);
         let (commands, mut control) = mpsc::channel(8);

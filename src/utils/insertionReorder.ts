@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from 'react'
  * - 一张跟着指针走的浮起小卡片表示"你正在搬的是这个"；
  * - 目标位置画一条插入线。
  *
- * 没有拖动把手：**按住行本身**移动超过 `DRAG_THRESHOLD` 才进入拖拽，否则算普通点击
+ * 没有拖动把手：**按住行本身**移动达到起拖阈值才进入拖拽，否则算普通点击
  * （所以 pointerdown 时不能 preventDefault，会连点击和聚焦一起废掉）。真的拖过之后
  * 吞掉紧随其后的那次 click，否则放手瞬间会顺手把这一行选中。
  * 行上带 `data-no-drag` 的控件（菜单、新建等）不触发拖拽。
@@ -23,6 +23,8 @@ export type InsertionReorderOptions = {
   listRef: React.RefObject<HTMLElement | null>
   /** 行元素选择器，行上须带 `data-reorder-id`。 */
   rowSelector: string
+  /** 设置后，起拖只看纵向位移（CSS px）。 */
+  verticalDragThreshold?: number
   /**
    * 放手时回调，`toIndex` 是移除拖动项之后的最终下标。原地不动时不触发。
    * `scopeId` 是最近的 `[data-reorder-scope]` 祖先的值（没有则为空串）——
@@ -35,7 +37,7 @@ type Row = { id: string; top: number; height: number }
 
 const DRAG_THRESHOLD = 5
 
-export function useInsertionReorder({ listRef, rowSelector, onDrop }: InsertionReorderOptions) {
+export function useInsertionReorder({ listRef, rowSelector, verticalDragThreshold, onDrop }: InsertionReorderOptions) {
   const [draggingId, setDraggingId] = useState<string | null>(null)
   /** 插入位置（0..n），null = 不显示线。 */
   const [dropSlot, setDropSlot] = useState<number | null>(null)
@@ -126,9 +128,11 @@ export function useInsertionReorder({ listRef, rowSelector, onDrop }: InsertionR
       lastY = ev.clientY
       lastX = ev.clientX
       if (!active) {
-        if (Math.abs(lastY - startY) < DRAG_THRESHOLD && Math.abs(lastX - startX) < DRAG_THRESHOLD) {
-          return
-        }
+        const verticalDistance = Math.abs(lastY - startY)
+        const distance = verticalDragThreshold === undefined
+          ? Math.max(verticalDistance, Math.abs(lastX - startX))
+          : verticalDistance
+        if (distance < (verticalDragThreshold ?? DRAG_THRESHOLD)) return
         if (!begin()) {
           cleanup()
           return

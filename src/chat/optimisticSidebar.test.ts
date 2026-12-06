@@ -29,9 +29,9 @@ describe('optimisticConversationListItem', () => {
     expect(item.preview).toBe(`${'x'.repeat(100)}...`)
   })
 
-  it('mirrors project / set / assistant identity in both field spellings', () => {
+  it('mirrors project / set / assistant / bot identity in both field spellings', () => {
     const item = optimisticConversationListItem(conversation({
-      projectId: 'proj', set_id: 'set', assistant_snapshot: { id: 'a', name: '专家' },
+      projectId: 'proj', set_id: 'set', assistant_snapshot: { id: 'a', name: '专家' }, bot_id: 'bot_1',
     } as Partial<Conversation>), 'hi')
     expect(item.project_id).toBe('proj')
     expect(item.projectId).toBe('proj')
@@ -39,6 +39,8 @@ describe('optimisticConversationListItem', () => {
     expect(item.setId).toBe('set')
     expect(item.assistant_name).toBe('专家')
     expect(item.assistantName).toBe('专家')
+    expect(item.bot_id).toBe('bot_1')
+    expect(item.botId).toBe('bot_1')
   })
 })
 

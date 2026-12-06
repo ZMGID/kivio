@@ -1,7 +1,8 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { KivioBlob } from './KivioBlob'
-import { KivioBlobSim } from './kivioBlobSim'
+import { BLOB_BLUE, KivioBlobSim } from './kivioBlobSim'
+import { getMomoBlobCharacter } from './bots/botAvatarUtils'
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
@@ -128,5 +129,34 @@ it('follows only nearby local movement, returns on leave, and leaves small icons
   expect(restored).toHaveLength(original.length)
   expect(Math.max(...restored.map((v, i) => Math.abs(v - original[i])))).toBeLessThan(0.03)
   expect(vi.getTimerCount()).toBe(1)
+  view.unmount()
+})
+
+it('renders custom Bot Momo characters and repaints immediately when switching characters at rest', () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => window.setTimeout(() => fn(performance.now()), 16))
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id))
+
+  const otter = getMomoBlobCharacter('otter', '#1d8f65')
+  const fox = getMomoBlobCharacter('fox', '#d94e34')
+  const view = render(<KivioBlob character={otter} label="小D" />)
+
+  const bodyPath = () => view.container.querySelector('svg > g > path')!
+  expect(screen.getByRole('button', { name: '小D' })).toBeInTheDocument()
+  expect(bodyPath().getAttribute('fill')).toBe('#1d8f65')
+  expect(bodyPath().getAttribute('d')).toBe(otter.restBodyD)
+
+  // Switching to another Bot while idle must repaint synchronously without waiting for user input.
+  view.rerender(<KivioBlob character={fox} label="小F" />)
+  expect(screen.getByRole('button', { name: '小F' })).toBeInTheDocument()
+  expect(bodyPath().getAttribute('fill')).toBe('#d94e34')
+  expect(bodyPath().getAttribute('d')).toBe(fox.restBodyD)
+
+  // Switching back to an ordinary non-Bot chat restores default Momo.
+  view.rerender(<KivioBlob character={null} />)
+  expect(screen.getByRole('button', { name: '墨墨 · Momo' })).toBeInTheDocument()
+  expect(bodyPath().getAttribute('fill')).toBe(BLOB_BLUE)
+  expect(bodyPath().getAttribute('d')).not.toBe(fox.restBodyD)
   view.unmount()
 })

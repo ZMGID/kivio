@@ -58,6 +58,30 @@ export function formatPrecheckTimeout(seconds: number, lang: Lang): string {
   return lang === 'zh' ? `${minutes} 分钟` : `${minutes} min`
 }
 
+export function formatCountdownUntil(
+  nextRunAt: number | null | undefined,
+  lang: Lang,
+  nowSec = Math.floor(Date.now() / 1000),
+): string | null {
+  if (nextRunAt === null || nextRunAt === undefined) return null
+  const diff = nextRunAt - nowSec
+  if (diff < 60) return lang === 'zh' ? '即将触发' : '<1m'
+  const totalMins = Math.floor(diff / 60)
+  if (totalMins < 60) {
+    return lang === 'zh' ? `${totalMins} 分钟后` : `in ${totalMins}m`
+  }
+  if (totalMins < 1440) {
+    const hours = Math.floor(totalMins / 60)
+    const mins = totalMins % 60
+    if (mins === 0) return lang === 'zh' ? `${hours} 小时后` : `in ${hours}h`
+    return lang === 'zh' ? `${hours} 小时 ${mins} 分后` : `in ${hours}h ${mins}m`
+  }
+  const days = Math.floor(totalMins / 1440)
+  const remHours = Math.floor((totalMins % 1440) / 60)
+  if (remHours === 0) return lang === 'zh' ? `${days} 天后` : `in ${days}d`
+  return lang === 'zh' ? `${days} 天 ${remHours} 小时后` : `in ${days}d ${remHours}h`
+}
+
 export function formatRelativeScheduleTime(at: number | null | undefined, lang: Lang, nowSec = Math.floor(Date.now() / 1000)): string {
   if (at === null || at === undefined) return '—'
   const diff = at - nowSec

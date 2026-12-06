@@ -1,7 +1,7 @@
 import { useLang } from '../../components/i18n'
 import './market.css'
 
-type PluginSection = 'plugins' | 'skill' | 'mcp' | 'extensions'
+export type PluginSection = 'plugins' | 'skill' | 'mcp' | 'extensions'
 
 export function PluginCenterHeading({ value, onChange }: {
   value: PluginSection

@@ -1479,6 +1479,7 @@ fn pi_selection_commands(
     reasoning: Option<&str>,
 ) -> Result<Vec<Value>, String> {
     let mut commands = Vec::new();
+    let mut model_changed = false;
     let desired_model = normalize_pi_selection(model).or(defaults.model.as_deref());
     if let Some(model) = desired_model {
         if current.model.as_deref() != Some(model) {
@@ -1487,11 +1488,19 @@ fn pi_selection_commands(
                 return Err("Invalid Pi model id".to_string());
             }
             commands.push(json!({"type": "set_model", "provider": provider, "modelId": model_id}));
+            model_changed = true;
         }
     }
-    let desired_reasoning = normalize_pi_selection(reasoning).or(defaults.reasoning.as_deref());
+    let desired_reasoning = normalize_pi_selection(reasoning)
+        .or(defaults.reasoning.as_deref())
+        .or_else(|| {
+            model_changed
+                .then_some(current.reasoning.as_deref())
+                .flatten()
+        });
     if let Some(reasoning) = desired_reasoning {
-        if current.reasoning.as_deref() != Some(reasoning) {
+        // Pi RPC resets thinking level when switching models; re-apply the active level after `set_model`.
+        if current.reasoning.as_deref() != Some(reasoning) || model_changed {
             commands.push(json!({"type": "set_thinking_level", "level": reasoning}));
         }
     }
@@ -3132,7 +3141,10 @@ pub fn spawn_pi_rpc_session_actor(
                                     Some(SessionCommand::RunTurn { done, .. }) => {
                                         let _ = done.send(Err("Pi RPC session is busy".to_string()));
                                     }
-                                    Some(SessionCommand::StopTask { .. }) => {}
+                                    Some(
+                                        SessionCommand::StopTask { .. }
+                                        | SessionCommand::StageCodexTurnOptions { .. },
+                                    ) => {}
                                 }
                             }
                         }
@@ -3154,7 +3166,7 @@ pub fn spawn_pi_rpc_session_actor(
                     let _ = accepted.send(false);
                 }
                 SessionCommand::Cancel => {}
-                SessionCommand::StopTask { .. } => {}
+                SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. } => {}
                 SessionCommand::Close => {
                     session.close().await;
                     return;
@@ -3324,6 +3336,14 @@ mod tests {
             pi_selection_commands(&current, &defaults, Some(" old/model "), Some("low"))
                 .unwrap()
                 .is_empty()
+        );
+        // Switching models invalidates Pi's active thinking level; re-apply even when the level matches `current`.
+        assert_eq!(
+            pi_selection_commands(&current, &defaults, Some("new/model"), Some("low")).unwrap(),
+            vec![
+                json!({"type":"set_model", "provider":"new", "modelId":"model"}),
+                json!({"type":"set_thinking_level", "level":"low"}),
+            ]
         );
         // Resetting to "default" restores baseline settings when current differs, and sends
         // zero redundant RPCs when Turn-2 catalog backfill matches the baseline settings.

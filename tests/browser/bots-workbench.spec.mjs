@@ -1,15 +1,8 @@
-import fs from 'node:fs'
-import path from 'node:path'
 import { expect, test } from '@playwright/test'
-
-// 截图目录改成仓库内可写路径（原先写死在作者机器的绝对路径下，CI 上必然 ENOENT）。
-// 需要留档时用 KIVIO_SCREENSHOT_DIR 覆盖。
-const SCREENSHOT_DIR = process.env.KIVIO_SCREENSHOT_DIR ?? path.join('output', 'browser-tests', 'screenshots')
-fs.mkdirSync(SCREENSHOT_DIR, { recursive: true })
 
 test('full Bot lifecycle in real browser: create from template, kickoff folding, Needs You wakeup, Soul/Memory CAS & Undo, and Settings', async ({
   page,
-}) => {
+}, testInfo) => {
   await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' })
   await page.setViewportSize({ width: 1360, height: 880 })
 
@@ -47,6 +40,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
 
     const conversations = new Map([[ordinaryConv.id, ordinaryConv]])
     const bots = []
+    const runtimeGate = new Promise(resolve => { window.__releaseRuntimeUpdates = resolve })
     const itemsByBot = new Map()
     const docsByBot = new Map()
     const historyByBot = new Map()
@@ -104,6 +98,9 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
         const list = itemsByBot.get(b.id) || []
         return {
           ...b,
+          soulSignature: docsByBot.get(`${b.id}:SOUL.md`)?.signature || '',
+          memorySignature: docsByBot.get(`${b.id}:MEMORY.md`)?.signature || '',
+          itemsLastEventId: list.reduce((m, i) => Math.max(m, i.lastEventId || 0), 0),
           needsYouCount: list.filter((i) => i.status === 'needs_you').length,
           workingCount: list.filter((i) => i.status === 'working').length,
           waitingCount: list.filter((i) => i.status === 'waiting').length,
@@ -221,13 +218,17 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
           case 'scheduled_tasks_snapshot':
             return { tasks: [], activeRuns: [] }
           case 'chat_detect_external_agents':
-            return [
+            return { success: true, agents: [
               {
                 id: 'codex',
                 name: 'Codex',
                 available: true,
                 disabled: false,
                 capabilities: { steering: 'native', account: 'native' },
+                sandboxOptions: [
+                  { id: 'plan', label: '计划 (只读)' },
+                  { id: 'workspace-write', label: '编辑' },
+                ],
               },
               {
                 id: 'claude',
@@ -236,7 +237,17 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
                 disabled: false,
                 capabilities: { steering: 'none', account: 'none' },
               },
-            ]
+            ] }
+          case 'chat_detect_external_agent_models':
+            return {
+              source: 'probed',
+              models: [
+                { id: 'gpt-5.4', label: 'GPT-5.4' },
+                { id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini' },
+              ],
+              reasoningOptions: [],
+              currentModel: 'gpt-5.4',
+            }
           case 'chat_dsh_custom_presets':
             return []
           case 'chat_tool_indicator_snapshot':
@@ -401,6 +412,39 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
           }
           case 'bots_list_items':
             return structuredClone(itemsByBot.get(args.botId) || [])
+          case 'bots_get_item_detail': {
+            const list = itemsByBot.get(args.botId) || []
+            const item = list.find((i) => i.number === args.number) || list[0]
+            return {
+              item: structuredClone(item),
+              events: [
+                {
+                  id: 3,
+                  itemUid: item?.uid || 'item_uid_101',
+                  actor: { kind: 'owner', name: '你' },
+                  kind: 'commented',
+                  data: { resolvedLines: ['本次周报同步给谁？ -> 全员同步（含亮色 HTML 看板）'] },
+                  createdAt: 1700000560,
+                },
+                {
+                  id: 2,
+                  itemUid: item?.uid || 'item_uid_101',
+                  actor: { kind: 'bot', name: '首席日常助理' },
+                  kind: 'status',
+                  data: { from: 'planned', to: 'working' },
+                  createdAt: 1700000520,
+                },
+                {
+                  id: 1,
+                  itemUid: item?.uid || 'item_uid_101',
+                  actor: { kind: 'bot', name: '首席日常助理' },
+                  kind: 'made',
+                  data: { status: 'planned' },
+                  createdAt: 1700000400,
+                },
+              ],
+            }
+          }
           case 'bots_mark_items_seen':
             return { success: true }
           case 'bots_answer_needs_you': {
@@ -440,6 +484,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
             return structuredClone(docsByBot.get(`${args.botId}:MEMORY.md`))
           }
           case 'bots_update': {
+            if (args.patch.runtime) await runtimeGate
             const target = bots.find((b) => b.id === args.botId)
             if (target) Object.assign(target, args.patch)
             emitEvent('bots-changed', structuredClone(buildSnapshot()))
@@ -455,62 +500,96 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
 
   await page.goto('/scripts/fixtures/chat-bots.html#chat')
 
-  // 1. 验证侧栏一级 Bots 分区展示，且普通「最近」包含日常对话
+  // 1. 验证侧栏一级 Bots 分区展示（三小动物空态卡片），且普通「最近」包含日常对话
   const botsSection = page.getByRole('region', { name: 'Bots' })
   await expect(botsSection).toBeVisible()
   await expect(botsSection.getByText('创建第一位数字员工')).toBeVisible()
   await expect(page.getByText('今天查北京天气')).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('00-bot-sidebar-empty.png') })
 
-  // 2. 点击「新建 Bot」打开弹窗 -> 打开「模板」选择「首席日常助理」
+  // 2. 点击「新建 Bot」打开弹窗 -> 预览空白灵感卡 -> 打开「模板」选择「首席日常助理」
   await botsSection.getByRole('button', { name: '新建 Bot' }).click()
   const createDialog = page.getByRole('dialog', { name: '新建 bot' })
   await expect(createDialog).toBeVisible()
+  await expect(createDialog.getByPlaceholder('给它起个名字…')).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('00b-new-bot-blank.png') })
 
   await createDialog.getByRole('button', { name: '模板' }).click()
   const tplDialog = page.getByRole('dialog', { name: 'Bot 模板库' })
   await expect(tplDialog).toBeVisible()
   await tplDialog.getByRole('button', { name: '日常与效率' }).click()
   await expect(tplDialog.getByText('默认关闭', { exact: true })).toBeVisible()
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '01-bot-templates-modal.png') })
+  await page.screenshot({ path: testInfo.outputPath('01-bot-templates-modal.png') })
 
   await tplDialog.getByRole('button', { name: '使用此模板…' }).click()
   await expect(createDialog.getByLabel('Bot 名称')).toHaveValue('首席日常助理')
   await expect(createDialog.getByText('daily-briefing')).toBeVisible()
   await expect(createDialog.getByText('预置 1 项定时任务（默认关闭）')).toBeVisible()
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '02-new-bot-modal.png') })
+  await page.screenshot({ path: testInfo.outputPath('02-new-bot-modal.png') })
 
-  // 3. 提交创建 -> 自动跳入主对话，验证首轮引导消息已折叠为「正在准备就绪…」，且不污染「最近」列表
+  // 3. 提交创建 -> 自动跳入主对话，验证已回复的首轮引导消息折叠为「已完成初始建档引导」，且不污染「最近」列表
+  await createDialog.getByRole('button', { name: '智能体' }).click()
+  await page.getByRole('radio', { name: 'Codex' }).click()
+  await page.getByRole('button', { name: '权限' }).click()
+  await page.getByRole('menuitemradio', { name: /编辑/ }).click()
+  await page.getByRole('button', { name: 'GPT-5.4', exact: true }).click()
   await createDialog.getByRole('button', { name: /创建/ }).click()
-  await expect(page.getByRole('status').filter({ hasText: '正在准备就绪…' })).toBeVisible()
+  await expect(page.getByRole('status').filter({ hasText: '已完成初始建档引导' })).toBeVisible()
   await expect(page.getByText('[Kivio Bot: first-run setup]')).toHaveCount(0)
   await expect(page.getByText(/平时你最常希望我先接手哪一类日常事务/)).toBeVisible()
+
+  // 验证侧栏 Bot 行支持右键打开操作菜单（含事项看板、重命名等），且 Bot 对话隐藏不支持的「换模型回答」
+  await expect(page.getByRole('button', { name: '换模型回答' })).toHaveCount(0)
+  await botsSection.getByText('首席日常助理').first().click({ button: 'right' })
+  const ctxMenu = page.getByRole('menu')
+  await expect(ctxMenu.getByRole('menuitem', { name: '事项看板' })).toBeVisible()
+  await expect(ctxMenu.getByRole('menuitem', { name: '重命名' })).toBeVisible()
+  await page.keyboard.press('Escape')
 
   // 验证普通「最近」分区绝不混入「首席日常助理」对话（严格互斥隔离）
   const recentSection = page.locator('section.group\\/conversations')
   await expect(recentSection.getByText('今天查北京天气')).toBeVisible()
   await expect(recentSection.getByText('首席日常助理')).toHaveCount(0)
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '03-bot-home-kickoff.png') })
+  await page.screenshot({ path: testInfo.outputPath('03-bot-home-kickoff.png') })
 
-  // 4. 推送 Needs You 事项 -> 验证侧栏与顶栏同时亮起琥珀色「1」徽标 -> 打开右侧「事项」工作台拍板唤醒
+  // 3b. 打开右侧面板验证顶部四枚固定胶囊（主页 / 记忆 / 聊天 / 文件）、身份栏与「还没有事项」空态
+  const titlebarItemsBtn = page.getByTitle('打开事项看板')
+  await titlebarItemsBtn.click()
+  await page.mouse.move(12, 12)
+  await expect(page.getByText('还没有事项')).toBeVisible()
+  await expect(page.getByText('定时与自动化', { exact: true })).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('03c-bot-home-panel-empty.png') })
+
+  // 4. 推送 Needs You 事项 -> 验证侧栏与顶栏同时亮起琥珀色「1」徽标，且侧栏折叠态仍透出琥珀色头像胶囊条 -> 拍板唤醒
   await page.evaluate(() => window.__pushNeedsYouItem('bot_chief_1'))
   await expect(botsSection.getByTitle('有事项等待你拍板')).toHaveText('1')
-  const titlebarItemsBtn = page.getByTitle('打开事项看板')
+  const botsToggleBtn = botsSection.getByRole('button', { name: 'Bots', exact: true })
+  await botsToggleBtn.click()
+  await page.screenshot({ path: testInfo.outputPath('03b-bot-sidebar-collapsed.png') })
+  await botsToggleBtn.click()
   await expect(titlebarItemsBtn).toContainText('1')
-  await titlebarItemsBtn.click()
 
   await expect(page.getByText('确认周报分发范围与图表形式')).toBeVisible()
   const fullSyncOption = page.getByRole('button', { name: /全员同步（含亮色 HTML 看板）/ })
   await fullSyncOption.click()
   await expect(fullSyncOption).toHaveClass(/border-amber-500/)
+  // 单选项支持再次点击取消选中，再重新选中
+  await fullSyncOption.click()
+  await expect(fullSyncOption).not.toHaveClass(/border-amber-500/)
+  await fullSyncOption.click()
+  await expect(fullSyncOption).toHaveClass(/border-amber-500/)
   await page.getByPlaceholder('补充说明或直接输入指令…').fill('顺便附上上周对比曲线')
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '04-bot-items-needs-you.png') })
+  await page.screenshot({ path: testInfo.outputPath('04-bot-items-needs-you.png') })
 
   await page.getByRole('button', { name: '提交拍板并唤醒' }).click()
-  // 拍板后状态流转为「进行中」，待拍板徽标清零
+  // 拍板后状态流转为「进行中」，待拍板徽标清零；展开事项查看串联动态时间线
   await expect(page.getByText('进行中')).toBeVisible()
   await expect(botsSection.getByTitle('有事项等待你拍板')).toHaveCount(0)
+  await page.getByText('确认周报分发范围与图表形式').click()
+  await expect(page.getByText('动态记录')).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('04b-bot-item-timeline.png') })
 
-  // 5. 切到「记忆」标签 -> CAS 保存 SOUL.md -> 查看变更历史并执行「一键撤销」
+  // 5. 切到「记忆」标签 -> CAS 保存 SOUL.md -> 预览 MEMORY 容量条与单行快速追加 -> 查看变更历史并执行「一键撤销」
   const dock = page.locator('.chat-dock-shell')
   // 工具栏在 Windows/Linux 布局下会 portal 到标题栏带，不在 .chat-dock-shell 内，故按页签条定位。
   const dockTabs = page.locator('[data-dock-tabs]')
@@ -521,18 +600,42 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await dock.getByRole('button', { name: '保存' }).click()
   await expect(dock.getByText('已保存')).toBeVisible()
 
-  await dock.getByRole('button', { name: '变更历史' }).click()
+  await dock.getByRole('button', { name: '记忆 MEMORY', exact: true }).click()
+  const quickInput = dock.getByPlaceholder('+ 快速记住一条新偏好或事实，按 Enter 追加…')
+  await expect(quickInput).toBeVisible()
+  await quickInput.fill('偏好结构化一页结论卡')
+  await quickInput.press('Enter')
+  await expect(dock.locator('textarea').first()).toHaveValue(/偏好结构化一页结论卡/)
+  await page.screenshot({ path: testInfo.outputPath('05a-bot-memory-editor.png') })
+
+  await dock.getByRole('button', { name: '变更历史', exact: true }).click()
   await expect(dock.getByText('夜间整理 (Tidy-Up)')).toBeVisible()
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '05-bot-memory-history.png') })
+  await page.screenshot({ path: testInfo.outputPath('05-bot-memory-history.png') })
   await dock.getByRole('button', { name: '一键撤销' }).click()
   await expect(dock.getByText('已撤销', { exact: true })).toBeVisible()
 
-  // 6. 切到「Bot 设置」标签 -> 验证大脑选择器、L1 只读开关、Tidy-Up 开关与单槽位连接器预留卡
+  // 6. 切到「Bot 设置」标签 -> 验证大脑/模型选择器、家目录复制路径、L1 只读开关、Tidy-Up 开关与单槽位连接器预留卡
   await dockTabs.getByRole('button', { name: 'Bot 设置', exact: true }).click()
+  await expect(dock.getByRole('button', { name: '复制路径' })).toBeVisible()
   await expect(dock.getByText('继承全局个人偏好（L1 只读）')).toBeVisible()
   await expect(dock.getByText('夜间无工具记忆整理（Tidy-Up）')).toBeVisible()
   await expect(dock.getByText('外部渠道连接器（单槽位）')).toBeVisible()
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '06-bot-settings.png') })
+  await page.screenshot({ path: testInfo.outputPath('06-bot-settings.png') })
+
+  const runtimeTrigger = dock.getByRole('button', { name: '代理', exact: true })
+  await expect(runtimeTrigger).toHaveText(/Codex.*编辑/)
+  await runtimeTrigger.click()
+  const runtime = page.getByRole('dialog', { name: '代理', exact: true })
+  await runtime.getByRole('button', { name: '权限' }).click()
+  await page.getByRole('menuitemradio', { name: /计划 \(只读\)/ }).click()
+  await runtime.getByRole('button', { name: 'GPT-5.4 Mini' }).click()
+  const writtenModes = () => page.evaluate(() => window.__botTestCalls
+    .filter(call => call.command === 'bots_update' && call.args.patch.runtime)
+    .map(call => call.args.patch.runtime.agentRuntime.externalSandbox))
+  expect(await writtenModes()).toEqual(['plan'])
+  await page.evaluate(() => window.__releaseRuntimeUpdates())
+  await expect.poll(writtenModes).toEqual(['plan', 'plan'])
+  await expect(runtimeTrigger).toHaveText(/GPT-5.4 Mini.*计划/)
 
   // 校验关键 IPC 载荷完整性
   const calls = await page.evaluate(() => window.__botTestCalls)

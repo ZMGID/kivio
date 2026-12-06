@@ -2,7 +2,7 @@
 // 宽度通过 CSS 变量 --chat-dock-width 直写（拖拽过程不触发 React 重渲），松手才持久化。
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, Brain, FolderTree, GitBranch, GitPullRequest, ListTodo, Monitor, Plus, Settings2, Smartphone, Terminal, X } from 'lucide-react'
+import { Activity, Brain, Files, FolderTree, GitBranch, GitPullRequest, House, ListTodo, MessageSquare, Monitor, Plus, Settings2, Smartphone, Terminal, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
@@ -15,6 +15,7 @@ import { DevicePanel } from './DevicePanel'
 import { PreviewPanel } from './PreviewPanel'
 import { BotItemsPanel } from '../bots/BotItemsPanel'
 import { BotSoulMemoryPanel } from '../bots/BotSoulMemoryPanel'
+import { BotChatsPanel } from '../bots/BotChatsPanel'
 import { BotSettingsPanel } from '../bots/BotSettingsPanel'
 import { findBotById, useBotsSnapshot } from '../bots/botsStore'
 import { SidebarToggleIcon } from '../SidebarToggleIcon'
@@ -25,6 +26,7 @@ import type { DockSubagent } from './dockPreview'
 export type DockTab =
   | 'bot_items'
   | 'bot_memory'
+  | 'bot_chats'
   | 'bot_settings'
   | 'files'
   | 'git'
@@ -34,6 +36,13 @@ export type DockTab =
   | 'devices'
   | 'preview'
 export type DockOpenTabRequest = { tab: DockTab }
+
+const BOT_PILL_TABS = [
+  { tab: 'bot_items' as const, icon: House, zh: '主页', en: 'Home' },
+  { tab: 'bot_memory' as const, icon: Brain, zh: '记忆', en: 'Memory' },
+  { tab: 'bot_chats' as const, icon: MessageSquare, zh: '聊天', en: 'Chats' },
+  { tab: 'files' as const, icon: Files, zh: '文件', en: 'Files' },
+] as const
 
 const BOT_DOCK_ENTRIES = [
   { tab: 'bot_items', key: 'i', icon: ListTodo, label: 'dockTabBotItems' },
@@ -84,6 +93,7 @@ type RightDockProps = {
   lang: Lang
   /** 当前对话归属的 Bot id（非 Bot 对话为 null/undefined）。 */
   botId?: string | null
+  onBotUpdated?: (botId: string) => void
   onBotDeleted?: (botId: string) => void
   /** 当前对话 id（任务页按对话隔离）。null = 还没有对话。 */
   conversationId: string | null
@@ -153,7 +163,7 @@ function BotNeedsYouBadge({ botId }: { botId: string }) {
   const count = findBotById(bots, botId)?.needsYouCount ?? 0
   if (count <= 0) return null
   return (
-    <span className="rounded-full bg-amber-500/15 px-1.5 py-0.2 text-[10.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
+    <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
       {count}
     </span>
   )
@@ -169,6 +179,7 @@ export const RightDock = memo(function RightDock({
   workdir,
   lang,
   botId,
+  onBotUpdated,
   onBotDeleted,
   conversationId,
   conversationMessages,
@@ -276,7 +287,7 @@ export const RightDock = memo(function RightDock({
       return [...botOrder, ...rest]
     })
     setLauncher(false)
-    if (!activeTab.startsWith('bot_')) {
+    if (!activeTab.startsWith('bot_') && activeTab !== 'files') {
       onToggleTab('bot_items')
     }
   }, [activeTab, botId, onToggleTab])
@@ -285,8 +296,10 @@ export const RightDock = memo(function RightDock({
   const effectiveActiveTab: DockTab =
     !botId && activeTab.startsWith('bot_')
       ? (visibleOpenTabs[visibleOpenTabs.length - 1] ?? 'files')
-      : activeTab
-  const showLauncher = launcher || visibleOpenTabs.length === 0
+      : botId && !activeTab.startsWith('bot_') && activeTab !== 'files' && !openTabs.includes(activeTab)
+        ? 'bot_items'
+        : activeTab
+  const showLauncher = !botId && (launcher || visibleOpenTabs.length === 0)
   const shown = showLauncher ? null : effectiveActiveTab
   const filesActive = open && shown === 'files'
   const gitActive = open && shown === 'git'
@@ -322,12 +335,15 @@ export const RightDock = memo(function RightDock({
   }
   useEffect(() => {
     if (!openTabRequest) return
-    if (open && activeTab === openTabRequest.tab) {
-      setOpenTabs((prev) => (prev.includes(activeTab) ? prev : [...prev, activeTab]))
-      setLauncher(false)
+    if (!open) return
+    if (openTabRequest.tab.startsWith('bot_') && !botId) return
+    if (activeTab !== openTabRequest.tab) {
+      onToggleTab(openTabRequest.tab)
     }
+    setOpenTabs((prev) => (prev.includes(openTabRequest.tab) ? prev : [...prev, openTabRequest.tab]))
+    setLauncher(false)
     onOpenTabRequestHandled(openTabRequest)
-  }, [activeTab, open, openTabRequest, onOpenTabRequestHandled])
+  }, [activeTab, botId, open, openTabRequest, onOpenTabRequestHandled, onToggleTab])
   useEffect(() => {
     if (!open || !showLauncher) return
     const onKey = (e: KeyboardEvent) => {
@@ -341,7 +357,50 @@ export const RightDock = memo(function RightDock({
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [open, showLauncher, chooseEntry, dockEntries])
-  const toolbar = (
+  const toolbar = botId ? (
+      <div
+        className={`flex shrink-0 items-center justify-between gap-1 border-b border-[color-mix(in_srgb,var(--text)_8%,transparent)] ${
+          toolbarInTitlebar ? 'min-h-10 px-2 py-1' : 'h-[52px] pl-2.5 pr-3'
+        }`}
+        data-tauri-drag-region
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden">
+          {BOT_PILL_TABS.map(({ tab, icon: Icon, zh: labelZh, en: labelEn }) => {
+            const isTabActive =
+              shown === tab || (tab === 'bot_items' && shown === 'bot_settings')
+            return (
+              <button
+                key={tab}
+                type="button"
+                aria-pressed={isTabActive}
+                onClick={() => chooseEntry(tab)}
+                className={`kv-bot-ghost-hover inline-flex shrink-0 items-center gap-1.5 rounded-[9px] px-2.5 py-1.5 text-[12.5px] ${
+                  isTabActive
+                    ? 'is-selected font-medium text-[var(--text)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                <Icon size={14} strokeWidth={1.8} />
+                <span>{lang === 'zh' ? labelZh : labelEn}</span>
+                {tab === 'bot_items' && <BotNeedsYouBadge botId={botId} />}
+              </button>
+            )
+          })}
+        </div>
+        {!toolbarInTitlebar && (
+          <IconButton
+            label={t.dockClose}
+            size="sm"
+            variant="ghost"
+            className="group shrink-0"
+            aria-expanded={open}
+            onClick={onClose}
+          >
+            <SidebarToggleIcon side="right" open={open} />
+          </IconButton>
+        )}
+      </div>
+  ) : (
       /* 原生标题栏（macOS）下工具栏留在 Dock 内，与主区 52px 顶栏同高、同右缩进，
          开合按钮从主区顶栏移到这里时位置不变。并入标题栏带时沿用带的高度。 */
       <div
@@ -369,7 +428,6 @@ export const RightDock = memo(function RightDock({
               <button type="button" className="flex items-center gap-1.5 py-1.5" onClick={() => chooseEntry(tab)}>
                 <Icon size={13} strokeWidth={1.75} />
                 {t[entry.label]}
-                {tab === 'bot_items' && botId && <BotNeedsYouBadge botId={botId} />}
               </button>
               <button
                 type="button"
@@ -428,10 +486,12 @@ export const RightDock = memo(function RightDock({
         <>
           <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_items'}>
             <BotItemsPanel
+              key={botId}
               botId={botId}
               active={open && shown === 'bot_items'}
               lang={lang}
               onOpenConversation={onOpenConversation}
+              onOpenSettings={() => chooseEntry('bot_settings')}
             />
           </div>
           <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_memory'}>
@@ -441,11 +501,23 @@ export const RightDock = memo(function RightDock({
               lang={lang}
             />
           </div>
+          <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_chats'}>
+            <BotChatsPanel
+              key={botId}
+              botId={botId}
+              active={open && shown === 'bot_chats'}
+              currentConversationId={conversationId}
+              lang={lang}
+              onOpenConversation={onOpenConversation}
+            />
+          </div>
           <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_settings'}>
             <BotSettingsPanel
               botId={botId}
               active={open && shown === 'bot_settings'}
               lang={lang}
+              onBack={() => chooseEntry('bot_items')}
+              onBotUpdated={onBotUpdated}
               onBotDeleted={onBotDeleted}
             />
           </div>

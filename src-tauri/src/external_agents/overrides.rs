@@ -257,6 +257,10 @@ impl LaunchIdentity {
     }
 }
 impl LaunchOwner {
+    pub(crate) fn revision(&self) -> Option<u64> {
+        self.revision
+    }
+
     pub(super) fn binary_for(&self, agent: &str) -> Option<&Path> {
         (self.agent == agent).then_some(self.binary.as_path())
     }
@@ -525,7 +529,7 @@ mod tests {
         let first = capture();
         std::fs::write(
             &config,
-            "[tui]\nscreen_reader_detection_done = true\n\n[desktop]\nfollowUpQueueMode = 'queue'\n\n[notice]\nhide_full_access_warning = true\n",
+            "model = 'gpt-5.5'\nmodel_reasoning_effort = 'high'\nservice_tier = 'ultrafast'\n\n[tui]\nscreen_reader_detection_done = true\n\n[desktop]\nfollowUpQueueMode = 'queue'\n\n[notice]\nhide_full_access_warning = true\n",
         )
         .unwrap();
         assert_eq!(first, capture());
@@ -637,6 +641,39 @@ mod tests {
         std::fs::write(&auth, unidentified.to_string()).unwrap();
         assert_ne!(unknown, capture());
         std::fs::remove_file(&auth).unwrap();
+        assert_ne!(first, capture());
+    }
+
+    #[test]
+    fn launch_identity_ignores_claude_model_and_effort_in_settings() {
+        let def = crate::external_agents::registry::get_agent_def("claude").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("claude");
+        let settings = temp.path().join("settings.json");
+        std::fs::write(&bin, b"claude-bin").unwrap();
+        let environment = [(
+            "CLAUDE_CONFIG_DIR".into(),
+            temp.path().as_os_str().to_owned(),
+        )]
+        .into();
+        let capture = || LaunchIdentity::from_environment(def, &bin, Some(0), None, &environment);
+        let first = capture();
+
+        std::fs::write(
+            &settings,
+            r#"{"model":"opus","effortLevel":"high","ultracode":true}"#,
+        )
+        .unwrap();
+        assert_eq!(first, capture());
+
+        std::fs::write(&settings, r#"{"model":"sonnet","effortLevel":"low"}"#).unwrap();
+        assert_eq!(first, capture());
+
+        std::fs::write(
+            &settings,
+            r#"{"effortLevel":"low","env":{"ANTHROPIC_BASE_URL":"https://relay.example"}}"#,
+        )
+        .unwrap();
         assert_ne!(first, capture());
     }
 

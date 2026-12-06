@@ -1,3 +1,4 @@
+import { summarizeBotSystemTurnPreview } from '../api/botContracts'
 import type { CompactionBoundaryView } from './compactionBoundary'
 import type { ContextClearBoundaryView } from './contextClearBoundary'
 import { compactionRecordTokens } from './compactionBoundary'
@@ -34,6 +35,8 @@ export type MessageNavigatorNode =
 const PREVIEW_CHAR_LIMIT = 280
 
 export function normalizeMessageNavigatorPreview(content: string): string {
+  const botSummary = summarizeBotSystemTurnPreview(content)
+  if (botSummary) return botSummary
   const normalized = content.replace(/\s+/g, ' ').trim()
   if (normalized.length <= PREVIEW_CHAR_LIMIT) return normalized
   return `${normalized.slice(0, PREVIEW_CHAR_LIMIT).trimEnd()}…`

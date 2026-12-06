@@ -43,6 +43,7 @@ export function ModelSearchField({
   inputRef,
   placeholder,
   trailing,
+  compact = false,
 }: {
   value: string
   onChange: (value: string) => void
@@ -51,11 +52,16 @@ export function ModelSearchField({
   placeholder: string
   /** 搜索框右侧的附加信息（如「已绑定」标记）。 */
   trailing?: ReactNode
+  /** 表单弹层等紧凑上下文：收紧高度与左右留白以对齐下方列表项。 */
+  compact?: boolean
 }) {
   const t = useT()
   return (
-    <div className="-mx-1 -mt-1 mb-1 flex h-10 shrink-0 items-center gap-2 border-b border-[var(--theme-surface-border)] px-4 text-neutral-400 dark:text-neutral-500">
-      <Search size={14} strokeWidth={1.8} className="shrink-0" aria-hidden="true" />
+    <div className={compact
+      ? 'mb-1 flex h-[34px] shrink-0 items-center gap-2 border-b border-[var(--theme-surface-border)] px-2.5 text-neutral-400 dark:text-neutral-500'
+      : '-mx-1 -mt-1 mb-1 flex h-10 shrink-0 items-center gap-2 border-b border-[var(--theme-surface-border)] px-4 text-neutral-400 dark:text-neutral-500'}
+    >
+      <Search size={compact ? 13 : 14} strokeWidth={1.85} className="shrink-0" aria-hidden="true" />
       <input
         ref={inputRef}
         value={value}
@@ -77,7 +83,7 @@ export function ModelSearchField({
         }}
         placeholder={placeholder}
         aria-label={placeholder}
-        className="min-w-0 flex-1 border-0 bg-transparent text-[13px] text-[var(--text)] outline-none placeholder:text-neutral-400 dark:placeholder:text-neutral-500"
+        className={`min-w-0 flex-1 border-0 bg-transparent ${compact ? 'text-[12.5px]' : 'text-[13px]'} text-[var(--text)] outline-none placeholder:text-neutral-400 dark:placeholder:text-neutral-500`}
         data-tauri-drag-region="false"
       />
       {value && (
@@ -115,6 +121,8 @@ export function BuiltinModelList({
   alwaysShowSearch = false,
   searchPlaceholder,
   searchTrailing,
+  leadingRow,
+  compactSearch = false,
 }: {
   catalog: BuiltinModelCatalog
   currentProviderId: string
@@ -126,6 +134,9 @@ export function BuiltinModelList({
   alwaysShowSearch?: boolean
   searchPlaceholder?: string
   searchTrailing?: ReactNode
+  /** 未输入搜索词时置顶展示的附加行（如 Bot 配置中的「默认模型」）。 */
+  leadingRow?: ReactNode
+  compactSearch?: boolean
 }) {
   const t = useT()
   const [query, setQuery] = useState('')
@@ -207,12 +218,14 @@ export function BuiltinModelList({
           inputRef={searchRef}
           placeholder={searchPlaceholder ?? t.chatSearchModels}
           trailing={searchTrailing}
+          compact={compactSearch}
           onSubmit={() => {
             if (firstAvailable) onSelect(firstAvailable.providerId, firstAvailable.model)
           }}
         />
       )}
       <div ref={listRef} className="custom-scrollbar min-h-0 flex-1 overflow-y-auto px-1 pb-1">
+        {!normalizedQuery && leadingRow}
         {sections.map((section, index) => (
           <div
             key={section.key}

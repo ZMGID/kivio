@@ -530,17 +530,34 @@ pub async fn run_tidy_up_now(app: &AppHandle, bot_id: &str) -> Result<TidyUpOutc
         GenerateRequestContext::new(None, None),
     );
 
-    let run_res = async {
+    let run_res: Result<TidyUpOutcome, String> = async {
         let output = generate_via_stream_collect(state.inner(), &provider, 1, request)
             .await
             .map_err(|e| e.to_string())?;
         let ops = parse_tidy_ops_json(&output.text)?;
-        validate_and_apply_tidy_ops(&bots.store, bot_id, &doc.signature, &ops)
+        let mutex = bots.memory_turns.bot_mutex(bot_id);
+        let _serial = mutex.lock();
+        let outcome = validate_and_apply_tidy_ops(&bots.store, bot_id, &doc.signature, &ops)?;
+        if outcome.applied_ops > 0 {
+            if let Ok(updated_doc) = bots.store.read_memory_document(bot_id) {
+                bots.memory_turns.reconcile_external_change(
+                    bot_id,
+                    None,
+                    &doc.content,
+                    &updated_doc.content,
+                );
+            }
+        }
+        Ok(outcome)
     }
     .await;
 
     let now = now_secs();
-    let mut next_cfg = bot.tidy_up.clone();
+    let mut next_cfg = bots
+        .store
+        .get_bot(bot_id)
+        .map(|latest| latest.tidy_up)
+        .unwrap_or_else(|_| bot.tidy_up.clone());
     match &run_res {
         Ok(_) => {
             next_cfg.last_run_at = Some(now);
@@ -614,18 +631,45 @@ pub fn spawn_scheduler(app: AppHandle) {
                 if !should_auto_run_tidy_up(&bot, fact_count, now) {
                     continue;
                 }
-                // Skip if Home Chat is currently running a turn
-                if let Some(home_id) = bot.home_conversation_id.as_deref() {
+                if bots_svc.memory_turns.has_active_turn_for_bot(&bot.id) {
+                    continue;
+                }
+                // Skip silently when no built-in HTTP provider is configured (e.g. External-CLI-only user)
+                // so `consecutive_failures` never disables `tidy_up.enabled` prematurely.
+                {
                     let state = app.state::<AppState>();
-                    if crate::chat::commands::ChatSendReservation::try_acquire(
-                        state.inner(),
-                        home_id,
-                    )
-                    .is_none()
-                    {
+                    let settings = state.settings_read().clone();
+                    let session = bot
+                        .runtime
+                        .provider_id
+                        .as_deref()
+                        .zip(bot.runtime.model.as_deref())
+                        .filter(|(p, m)| !p.trim().is_empty() && !m.trim().is_empty())
+                        .map(|(provider_id, model)| crate::settings::SessionModel {
+                            provider_id,
+                            model,
+                        });
+                    let (pid, model) = settings.effective_title_summary_model_for_session(session);
+                    let ready = !model.trim().is_empty()
+                        && settings
+                            .get_provider(&pid)
+                            .is_some_and(|p| p.authentication_ready());
+                    if !ready {
                         continue;
                     }
                 }
+                // Hold the Home Chat send reservation across the entire Tidy-Up run!
+                let state = app.state::<AppState>();
+                let _home_hold = match bot.home_conversation_id.as_deref() {
+                    Some(home_id) => match crate::chat::commands::ChatSendReservation::try_acquire(
+                        state.inner(),
+                        home_id,
+                    ) {
+                        Some(guard) => Some(guard),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 let _ = run_tidy_up_now(&app, &bot.id).await;
             }
         }

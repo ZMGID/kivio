@@ -1,12 +1,16 @@
 {
   "schemaVersion": 1,
   "name": "github",
-  "version": "1.0.0",
-  "description": "通过 gh 处理 Pull Request、Issue 和 Actions；需要 GitHub 账号授权。",
-  "skills": "./skills/",
+  "version": "1.1.0",
+  "description": "GitHub 官方远程 MCP、原版 Skills、gh 和本地 MCP 二进制，覆盖 Pull Request、Issue 与 Actions。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
   "metadata": {
     "author": "Kivio",
-    "license": "GPL-3.0-or-later",
-    "homepage": "https://cli.github.com/manual/"
+    "homepage": "https://github.com/github/github-mcp-server",
+    "license": "MIT",
+    "upstreamRevision": "0f01201313c2858dd127010aa04262747054463c"
   }
 }

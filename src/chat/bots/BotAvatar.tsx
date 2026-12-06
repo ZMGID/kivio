@@ -1,119 +1,55 @@
-import { useEffect, useRef, useState, type ChangeEvent } from 'react'
-import { Pencil, Upload } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent } from 'react'
+import { createPortal } from 'react-dom'
+import { Palette, Pencil, Upload } from 'lucide-react'
 import type { BotAvatar as BotAvatarType } from '../../api/botContracts'
 import { Button } from '../../components/Button'
-import { notifyError } from '../../components/appNoticeStore'
-import type { Lang } from '../../components/i18n'
-import { BOT_COLORS, BOT_MASCOTS } from './botsStore'
+import { BLOB_EYE } from '../kivioBlobSim'
+import { getMomoGeometry, isVeryLightHex, readAvatarImageFile } from './botAvatarUtils'
+import { BOT_COLORS, BOT_EMOJIS, BOT_MASCOTS, resolveBotInkColor } from './botsStore'
 
-// 形象名在 botsStore 里只有中文，这里补一份英文别名，避免英文界面 hover 到中文 tooltip
-const MASCOT_LABELS_EN: Record<string, string> = {
-  seahorse: 'Seahorse',
-  sunbird: 'Sunbird',
-  otter: 'Otter',
-  owl: 'Owl',
-  fox: 'Fox',
-  beaver: 'Beaver',
-  penguin: 'Penguin',
-  dolphin: 'Dolphin',
-}
+function MomoAvatarSvg({
+  id,
+  inkColor,
+  halo,
+}: {
+  id: string
+  inkColor: string
+  halo?: boolean
+}) {
+  const { bodyD, eyes } = getMomoGeometry(id)
+  const lightBody = isVeryLightHex(inkColor)
+  const eyeFill = lightBody ? '#1e293b' : BLOB_EYE
 
-function MascotGlyph({ id }: { id: string }) {
-  switch (id) {
-    case 'sunbird':
-      return (
-        <svg viewBox="0 0 40 40" className="h-[76%] w-[76%]" aria-hidden="true">
-          <circle cx="21" cy="22" r="11" fill="#f59e0b" />
-          <ellipse cx="19" cy="24" rx="7" ry="6" fill="#fef3c7" />
-          <path d="M29 18 L36 16 L30 22 Z" fill="#ea580c" />
-          <circle cx="24" cy="18" r="2.1" fill="#1e293b" />
-          <circle cx="24.6" cy="17.4" r="0.7" fill="#fff" />
-          <path d="M12 20 Q7 15 14 14" stroke="#d97706" strokeWidth="3" strokeLinecap="round" fill="none" />
-        </svg>
-      )
-    case 'otter':
-      return (
-        <svg viewBox="0 0 40 40" className="h-[76%] w-[76%]" aria-hidden="true">
-          <circle cx="11" cy="15" r="4" fill="#92400e" />
-          <circle cx="29" cy="15" r="4" fill="#92400e" />
-          <circle cx="20" cy="21" r="12" fill="#b45309" />
-          <ellipse cx="20" cy="24" rx="7.5" ry="5.5" fill="#fde68a" />
-          <circle cx="15.5" cy="19" r="2" fill="#1e293b" />
-          <circle cx="24.5" cy="19" r="2" fill="#1e293b" />
-          <ellipse cx="20" cy="22.5" rx="2.4" ry="1.6" fill="#451a03" />
-        </svg>
-      )
-    case 'owl':
-      return (
-        <svg viewBox="0 0 40 40" className="h-[76%] w-[76%]" aria-hidden="true">
-          <path d="M11 12 L15 16 L25 16 L29 12 L31 24 C31 31 26 34 20 34 C14 34 9 31 9 24 Z" fill="#6d28d9" />
-          <circle cx="15.5" cy="21" r="5" fill="#f5f3ff" />
-          <circle cx="24.5" cy="21" r="5" fill="#f5f3ff" />
-          <circle cx="15.5" cy="21" r="2.2" fill="#1e293b" />
-          <circle cx="24.5" cy="21" r="2.2" fill="#1e293b" />
-          <path d="M18.5 24.5 L21.5 24.5 L20 27.5 Z" fill="#f59e0b" />
-        </svg>
-      )
-    case 'fox':
-      return (
-        <svg viewBox="0 0 40 40" className="h-[76%] w-[76%]" aria-hidden="true">
-          <path d="M9 10 L16 18 L9 24 Z" fill="#ea580c" />
-          <path d="M31 10 L24 18 L31 24 Z" fill="#ea580c" />
-          <ellipse cx="20" cy="23" rx="12" ry="10.5" fill="#f97316" />
-          <path d="M10 24 Q20 34 30 24 Q25 22 20 27 Q15 22 10 24 Z" fill="#fff7ed" />
-          <circle cx="15.5" cy="21" r="1.9" fill="#1e293b" />
-          <circle cx="24.5" cy="21" r="1.9" fill="#1e293b" />
-          <circle cx="20" cy="26.5" r="2" fill="#1e293b" />
-        </svg>
-      )
-    case 'beaver':
-      return (
-        <svg viewBox="0 0 40 40" className="h-[76%] w-[76%]" aria-hidden="true">
-          <circle cx="12" cy="14" r="3.8" fill="#78350f" />
-          <circle cx="28" cy="14" r="3.8" fill="#78350f" />
-          <circle cx="20" cy="22" r="11.5" fill="#92400e" />
-          <rect x="17.5" y="26.5" width="2.3" height="4" rx="0.8" fill="#fff" />
-          <rect x="20.2" y="26.5" width="2.3" height="4" rx="0.8" fill="#fff" />
-          <circle cx="15.5" cy="20" r="2" fill="#1e293b" />
-          <circle cx="24.5" cy="20" r="2" fill="#1e293b" />
-          <ellipse cx="20" cy="24" rx="3" ry="2" fill="#451a03" />
-        </svg>
-      )
-    case 'penguin':
-      return (
-        <svg viewBox="0 0 40 40" className="h-[76%] w-[76%]" aria-hidden="true">
-          <ellipse cx="20" cy="22" rx="11.5" ry="13" fill="#334155" />
-          <ellipse cx="20" cy="24.5" rx="7.5" ry="9" fill="#f8fafc" />
-          <circle cx="16" cy="18.5" r="1.9" fill="#0f172a" />
-          <circle cx="24" cy="18.5" r="1.9" fill="#0f122a" />
-          <path d="M17.5 21.5 L22.5 21.5 L20 24.5 Z" fill="#f59e0b" />
-        </svg>
-      )
-    case 'dolphin':
-      return (
-        <svg viewBox="0 0 40 40" className="h-[76%] w-[76%]" aria-hidden="true">
-          <path d="M10 26 C10 15 21 11 29 16 C33 18 35 21 31 22 C27 23 24 22 21 25 C18 28 16 32 12 31 C11 29 10 28 10 26 Z" fill="#0284c7" />
-          <path d="M19 13 L23 8 L24 14 Z" fill="#0369a1" />
-          <circle cx="25.5" cy="18.5" r="1.8" fill="#0f172a" />
-          <circle cx="26" cy="18" r="0.6" fill="#fff" />
-        </svg>
-      )
-    case 'seahorse':
-    default:
-      return (
-        <svg viewBox="0 0 40 40" className="h-[80%] w-[80%]" aria-hidden="true">
+  return (
+    <svg
+      viewBox="16 16 208 208"
+      className="kv-bot-momo-svg h-full w-full overflow-visible"
+      aria-hidden="true"
+    >
+      <g className="kv-bot-momo-rig">
+        {halo && (
           <path
-            d="M17 9 C11 9 9 14 12 19 C14 22 16 23 14 27 C12 30 9 30 10 33 C11 35 16 35 19 32 C22 29 22 23 20 19 L28 18 C30 18 30 15 28 15 L21 14 C21 11 19 9 17 9 Z"
-            fill="#eab308"
-            stroke="#a16207"
-            strokeWidth="1.2"
+            d={bodyD}
+            fill="none"
+            stroke="var(--theme-surface)"
+            strokeWidth="22"
+            strokeLinejoin="round"
           />
-          <path d="M16 18 C18 21 18 27 16 31" stroke="#334155" strokeWidth="2.4" strokeLinecap="round" fill="none" />
-          <circle cx="18" cy="14" r="1.9" fill="#1e293b" />
-          <circle cx="18.5" cy="13.5" r="0.6" fill="#fff" />
-        </svg>
-      )
-  }
+        )}
+        <path
+          d={bodyD}
+          fill={inkColor}
+          stroke={lightBody ? 'rgba(15, 23, 42, 0.14)' : undefined}
+          strokeWidth={lightBody ? 4 : undefined}
+        />
+        <g className="kv-bot-momo-eyes" fill={eyeFill}>
+          {eyes.map((d, idx) => (
+            <path key={idx} d={d} />
+          ))}
+        </g>
+      </g>
+    </svg>
+  )
 }
 
 export function BotAvatar({
@@ -121,36 +57,72 @@ export function BotAvatar({
   color,
   size = 32,
   paused = false,
+  cutout = false,
+  halo = false,
+  roundedFull = false,
   className = '',
 }: {
   avatar: BotAvatarType
   color?: string
   size?: number
   paused?: boolean
+  cutout?: boolean
+  halo?: boolean
+  roundedFull?: boolean
   className?: string
 }) {
-  const bg = color || '#bae6fd'
-  const radius = Math.max(8, Math.round(size * 0.28))
+  const mascotId = avatar.kind === 'mascot' ? avatar.id : null
+  const inkColor = resolveBotInkColor(color, mascotId)
+
+  if (avatar.kind === 'mascot') {
+    return (
+      <span
+        className={`kv-bot-avatar-momo inline-flex shrink-0 select-none items-center justify-center transition-[opacity,filter,transform] duration-[var(--kv-dur-normal)] ease-[var(--kv-ease-out)] ${
+          paused ? 'opacity-55 grayscale' : ''
+        } ${cutout ? 'kv-bot-avatar-cutout' : ''} ${className}`}
+        style={{
+          width: `${size}px`,
+          height: `${size}px`,
+        }}
+      >
+        <MomoAvatarSvg id={avatar.id} inkColor={inkColor} halo={halo} />
+      </span>
+    )
+  }
+
+  const radius = roundedFull ? 999 : Math.max(7, Math.round(size * 0.28))
+
+  if (avatar.kind === 'emoji') {
+    return (
+      <span
+        className={`kv-bot-avatar-tile inline-flex shrink-0 select-none items-center justify-center overflow-hidden transition-[background-color,opacity,filter] duration-[var(--kv-dur-normal)] ease-[var(--kv-ease-out)] ${
+          paused ? 'opacity-55 grayscale' : ''
+        } ${cutout ? 'kv-bot-avatar-cutout' : ''} ${className}`}
+        style={{
+          width: `${size}px`,
+          height: `${size}px`,
+          borderRadius: `${radius}px`,
+          backgroundColor: `color-mix(in srgb, ${inkColor} 12%, var(--theme-surface))`,
+          boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${inkColor} 22%, var(--theme-surface-border))`,
+        }}
+      >
+        <span style={{ fontSize: `${Math.round(size * 0.56)}px`, lineHeight: 1 }}>{avatar.emoji}</span>
+      </span>
+    )
+  }
 
   return (
     <span
-      className={`inline-flex shrink-0 select-none items-center justify-center overflow-hidden border border-black/5 shadow-2xs ${
+      className={`kv-bot-avatar-tile inline-flex shrink-0 select-none items-center justify-center overflow-hidden ring-1 ring-black/8 transition-[opacity,filter] duration-[var(--kv-dur-normal)] ease-[var(--kv-ease-out)] dark:ring-white/12 ${
         paused ? 'opacity-55 grayscale' : ''
-      } ${className}`}
+      } ${cutout ? 'kv-bot-avatar-cutout' : ''} ${className}`}
       style={{
         width: `${size}px`,
         height: `${size}px`,
         borderRadius: `${radius}px`,
-        backgroundColor: bg,
       }}
     >
-      {avatar.kind === 'image' ? (
-        <img src={avatar.dataUrl} alt="" className="h-full w-full object-cover" />
-      ) : avatar.kind === 'emoji' ? (
-        <span style={{ fontSize: `${Math.round(size * 0.56)}px`, lineHeight: 1 }}>{avatar.emoji}</span>
-      ) : (
-        <MascotGlyph id={avatar.id} />
-      )}
+      <img src={avatar.dataUrl} alt="" className="h-full w-full object-cover" />
     </span>
   )
 }
@@ -158,120 +130,283 @@ export function BotAvatar({
 export function BotAvatarEditor({
   avatar,
   color,
-  lang,
+  size = 64,
   disabled,
   onChange,
 }: {
   avatar: BotAvatarType
   color: string
-  lang: Lang
+  size?: number
   disabled?: boolean
   onChange: (avatar: BotAvatarType, color: string) => void
 }) {
-  const zh = lang === 'zh'
   const [open, setOpen] = useState(false)
+  const [tab, setTab] = useState<'mascot' | 'emoji'>(avatar.kind === 'emoji' ? 'emoji' : 'mascot')
+  const [hoveredLabel, setHoveredLabel] = useState<string | null>(null)
+  const [popoverPos, setPopoverPos] = useState<{ left: number; top: number }>({ left: 16, top: 80 })
   const wrapRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const popoverRef = useRef<HTMLDivElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  const colorInputRef = useRef<HTMLInputElement>(null)
+
+  const resolvedColor = resolveBotInkColor(color, avatar.kind === 'mascot' ? avatar.id : null)
+
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current) return
+    const updatePos = () => {
+      const btn = triggerRef.current
+      const pop = popoverRef.current
+      if (!btn) return
+      const rect = btn.getBoundingClientRect()
+      const popW = pop?.offsetWidth || 292
+      const popH = pop?.offsetHeight || 324
+      const hostDialog = btn.closest('dialog[open]')
+      if (hostDialog) {
+        const dRect = hostDialog.getBoundingClientRect()
+        const relRight = rect.right - dRect.left + 10
+        const relLeft = rect.left - dRect.left
+        const fitsBelow = rect.bottom - dRect.top + 8 + popH <= dRect.height - 10
+        if (fitsBelow) {
+          const left = Math.max(12, Math.min(relLeft, dRect.width - popW - 12))
+          const top = Math.max(10, rect.bottom - dRect.top + 8)
+          setPopoverPos({ left, top })
+        } else {
+          const left =
+            relRight + popW <= dRect.width - 12
+              ? relRight
+              : Math.max(12, Math.min(relLeft, dRect.width - popW - 12))
+          const top = Math.max(10, Math.min(rect.top - dRect.top - 6, dRect.height - popH - 10))
+          setPopoverPos({ left, top })
+        }
+      } else {
+        const left = Math.max(12, Math.min(rect.left, window.innerWidth - popW - 12))
+        const top = Math.max(12, Math.min(rect.bottom + 8, window.innerHeight - popH - 12))
+        setPopoverPos({ left, top })
+      }
+    }
+    updatePos()
+    window.addEventListener('resize', updatePos)
+    return () => window.removeEventListener('resize', updatePos)
+  }, [open, tab])
 
   useEffect(() => {
     if (!open) return
     const onDown = (e: PointerEvent) => {
-      if (!wrapRef.current?.contains(e.target as Node)) {
+      const target = e.target as Node
+      if (!wrapRef.current?.contains(target) && !popoverRef.current?.contains(target)) {
+        setOpen(false)
+      }
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
         setOpen(false)
       }
     }
     document.addEventListener('pointerdown', onDown)
-    return () => document.removeEventListener('pointerdown', onDown)
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('keydown', onKey, true)
+    }
   }, [open])
 
   const handleUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
-    if (file.size > 2 * 1024 * 1024) {
-      notifyError(zh ? '头像图片大小不能超过 2 MB' : 'Avatar image must be 2 MB or smaller')
-      return
-    }
-    const reader = new FileReader()
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        onChange({ kind: 'image', dataUrl: reader.result }, color)
-        setOpen(false)
-      }
-    }
-    reader.readAsDataURL(file)
+    readAvatarImageFile(file, (dataUrl) => {
+      onChange({ kind: 'image', dataUrl }, color)
+      setOpen(false)
+    })
   }
+
+  const portalHost = triggerRef.current?.closest('dialog[open]') ?? document.body
+  const isInsideDialog = Boolean(triggerRef.current?.closest('dialog[open]'))
+  const currentMascotLabel =
+    hoveredLabel
+    ?? (avatar.kind === 'mascot'
+      ? BOT_MASCOTS.find((m) => m.id === m.id && m.id === avatar.id)?.label
+      : avatar.kind === 'emoji'
+        ? `Emoji ${avatar.emoji}`
+        : '自定义图片')
 
   return (
     <div ref={wrapRef} className="relative shrink-0">
       <button
+        ref={triggerRef}
         type="button"
         disabled={disabled}
-        onClick={() => setOpen((v) => !v)}
-        aria-label={zh ? '编辑 Bot 头像' : 'Edit Bot avatar'}
-        className="group relative rounded-2xl focus-visible:outline-none"
+        onClick={() => {
+          setOpen((v) => {
+            const next = !v
+            if (next) {
+              setTab(avatar.kind === 'emoji' ? 'emoji' : 'mascot')
+              setHoveredLabel(null)
+            }
+            return next
+          })
+        }}
+        aria-label="编辑 Bot 头像"
+        aria-expanded={open}
+        className={`group relative inline-flex items-center justify-center rounded-[18px] transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-[1.04] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+          avatar.kind === 'mascot' ? '' : 'shadow-[0_0_0_3px_var(--theme-surface)]'
+        }`}
       >
-        <BotAvatar avatar={avatar} color={color} size={60} />
-        <span className="absolute -bottom-1 -right-1 flex h-6 w-6 items-center justify-center rounded-full border border-neutral-200 bg-white text-neutral-600 shadow-xs transition-transform group-hover:scale-105 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
-          <Pencil size={12} strokeWidth={2} />
+        <BotAvatar avatar={avatar} color={color} size={size} />
+        <span className="absolute -bottom-0.5 -right-0.5 flex h-6 w-6 items-center justify-center rounded-full border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] text-[var(--text-muted)] shadow-xs transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] group-hover:scale-110 group-hover:text-[var(--text)]">
+          <Pencil size={11.5} strokeWidth={2} />
         </span>
       </button>
 
-      {open && (
-        <div className="absolute left-0 top-[68px] z-30 w-64 rounded-xl border border-neutral-200 bg-white p-3 shadow-lg dark:border-neutral-700 dark:bg-neutral-900">
-          <p className="mb-2 text-[11px] font-medium text-neutral-500">{zh ? '选择形象' : 'Pick an avatar'}</p>
-          <div className="grid grid-cols-4 gap-2">
-            {BOT_MASCOTS.map((m) => {
-              const selected = avatar.kind === 'mascot' && avatar.id === m.id
-              return (
+      {open &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            style={{
+              position: isInsideDialog ? 'absolute' : 'fixed',
+              left: `${popoverPos.left}px`,
+              top: `${popoverPos.top}px`,
+            }}
+            className="kv-bot-popover-in z-[220] w-[292px] rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] p-3 shadow-xl"
+          >
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div
+                className="kv-bot-segment"
+                role="tablist"
+                aria-label="头像类型"
+                style={{
+                  ['--seg-count' as string]: 2,
+                  ['--seg-index' as string]: tab === 'mascot' ? 0 : 1,
+                }}
+              >
+                <span className="kv-bot-segment-thumb" aria-hidden="true" />
                 <button
-                  key={m.id}
                   type="button"
-                  title={zh ? m.label : MASCOT_LABELS_EN[m.id] ?? m.label}
-                  onClick={() => onChange({ kind: 'mascot', id: m.id }, m.defaultColor)}
-                  className={`flex items-center justify-center rounded-xl p-1 transition-colors ${
-                    selected
-                      ? 'ring-2 ring-blue-500'
-                      : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
-                  }`}
+                  role="tab"
+                  aria-selected={tab === 'mascot'}
+                  onClick={() => setTab('mascot')}
+                  className="kv-bot-segment-btn px-2.5"
                 >
-                  <BotAvatar avatar={{ kind: 'mascot', id: m.id }} color={m.defaultColor} size={38} />
+                  墨团形象
                 </button>
-              )
-            })}
-          </div>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'emoji'}
+                  onClick={() => setTab('emoji')}
+                  className="kv-bot-segment-btn px-2.5"
+                >
+                  Emoji
+                </button>
+              </div>
+              <span className="truncate text-[11px] text-[var(--text-muted)]">
+                {currentMascotLabel}
+              </span>
+            </div>
 
-          <p className="mb-1.5 mt-3 text-[11px] font-medium text-neutral-500">{zh ? '底色' : 'Background'}</p>
-          <div className="flex flex-wrap gap-1.5">
-            {BOT_COLORS.map((c) => (
+            {tab === 'mascot' ? (
+              <div
+                className="grid grid-cols-5 gap-1.5"
+                onMouseLeave={() => setHoveredLabel(null)}
+              >
+                {BOT_MASCOTS.map((m) => {
+                  const selected = avatar.kind === 'mascot' && avatar.id === m.id
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      title={m.label}
+                      onMouseEnter={() => setHoveredLabel(m.label)}
+                      onFocus={() => setHoveredLabel(m.label)}
+                      onClick={() => onChange({ kind: 'mascot', id: m.id }, m.defaultColor)}
+                      className={`group flex h-[43px] items-center justify-center rounded-xl p-1 transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-105 ${
+                        selected
+                          ? 'bg-[var(--theme-surface-active)] ring-2 ring-[var(--accent)]'
+                          : 'hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <BotAvatar avatar={{ kind: 'mascot', id: m.id }} color={m.defaultColor} size={35} />
+                    </button>
+                  )
+                })}
+              </div>
+            ) : (
+              <div className="grid grid-cols-6 gap-1.5">
+                {BOT_EMOJIS.map((emoji) => {
+                  const selected = avatar.kind === 'emoji' && avatar.emoji === emoji
+                  return (
+                    <button
+                      key={emoji}
+                      type="button"
+                      onClick={() => onChange({ kind: 'emoji', emoji }, resolvedColor)}
+                      className={`flex h-[43px] items-center justify-center rounded-xl text-[18px] transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-110 ${
+                        selected
+                          ? 'bg-[var(--theme-surface-active)] ring-2 ring-[var(--accent)]'
+                          : 'hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      {emoji}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
+            <p className="mb-1 mt-2.5 text-[11px] font-medium text-[var(--text-muted)]">专属墨色</p>
+            <div className="flex items-center justify-between">
+              {BOT_COLORS.map((c) => {
+                const isSelected = resolvedColor.toLowerCase() === c.toLowerCase()
+                return (
+                  <button
+                    key={c}
+                    type="button"
+                    aria-label={`颜色 ${c}`}
+                    onClick={() => onChange(avatar, c)}
+                    className={`h-[18px] w-[18px] rounded-full border border-black/10 transition-transform duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-115 dark:border-white/15 ${
+                      isSelected ? 'scale-110 ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--theme-surface)]' : ''
+                    }`}
+                    style={{ backgroundColor: c }}
+                  />
+                )
+              })}
               <button
-                key={c}
                 type="button"
-                aria-label={zh ? `颜色 ${c}` : `Color ${c}`}
-                onClick={() => onChange(avatar, c)}
-                className={`h-5 w-5 rounded-full border border-black/10 ${
-                  color === c ? 'ring-2 ring-blue-500 ring-offset-1' : ''
-                }`}
-                style={{ backgroundColor: c }}
+                title="自定义墨色"
+                aria-label="自定义墨色"
+                onClick={() => colorInputRef.current?.click()}
+                className="flex h-[18px] w-[18px] items-center justify-center rounded-full border border-dashed border-[var(--theme-surface-border)] text-[var(--text-muted)] transition-colors hover:border-[var(--text-muted)] hover:text-[var(--text)]"
+              >
+                <Palette size={10.5} />
+              </button>
+              <input
+                ref={colorInputRef}
+                type="color"
+                value={resolvedColor.startsWith('#') && resolvedColor.length === 7 ? resolvedColor : '#1d6bf0'}
+                onChange={(e) => onChange(avatar, e.target.value)}
+                className="sr-only"
+                tabIndex={-1}
               />
-            ))}
-          </div>
+            </div>
 
-          <div className="mt-3 border-t border-neutral-100 pt-2.5 dark:border-neutral-800">
-            <input
-              ref={fileRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif"
-              className="hidden"
-              onChange={handleUpload}
-            />
-            <Button size="sm" fullWidth onClick={() => fileRef.current?.click()}>
-              <Upload size={13} />
-              <span>{zh ? '上传本地图片' : 'Upload image'}</span>
-            </Button>
-          </div>
-        </div>
-      )}
+            <div className="mt-2.5 border-t border-[var(--theme-surface-border)] pt-2">
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                className="hidden"
+                onChange={handleUpload}
+              />
+              <Button size="sm" fullWidth onClick={() => fileRef.current?.click()}>
+                <Upload size={13} />
+                <span>上传图片（或拖入弹窗）</span>
+              </Button>
+            </div>
+          </div>,
+          portalHost,
+        )}
     </div>
   )
 }

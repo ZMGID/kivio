@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "name": "notion",
+  "version": "1.0.0",
+  "description": "官方 Notion Skills、远程 MCP 和 Notion CLI，可查询工作区并处理文档与项目。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Notion",
+    "homepage": "https://developers.notion.com/guides/mcp/get-started-with-mcp",
+    "upstreamRevision": "8d1057e90ecb0cc69e2ac48b1680093b3dbe7f6f"
+  }
+}

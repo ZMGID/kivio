@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "figma": {
+      "type": "http",
+      "url": "https://mcp.figma.com/mcp",
+      "headers": {
+        "X-Figma-Plugin-Bundle": "figma_prod@2_2_211"
+      },
+      "description": "Figma 官方 MCP"
+    }
+  }
+}

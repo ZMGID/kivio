@@ -517,11 +517,20 @@ impl Backend for AppBackend {
                         .then(webhook::definition),
                 )
                 .chain(
-                    writable
+                    (readable
+                        && crate::automation::tools::mcp_enabled_for_conversation(
+                            app,
+                            conversation_id,
+                        ))
+                    .then(|| crate::automation::tools::mcp_definition(writable)),
+                )
+                .chain(
+                    readable
                         .then(|| {
                             crate::bots::tools::mcp_definitions_for_conversation(
                                 app,
                                 conversation_id,
+                                writable,
                             )
                         })
                         .into_iter()
@@ -595,12 +604,33 @@ impl Backend for AppBackend {
                         .await?
                         .into());
                 }
-                if crate::bots::tools::is_bot_tool_name(name) {
+                if name == crate::automation::tools::TOOL_NAME {
+                    let require_writable =
+                        !crate::automation::tools::is_read_only_action(arguments);
                     crate::chat::orchestration::workspace_source(
                         app,
                         conversation_id,
                         grant,
-                        true,
+                        require_writable,
+                    )?;
+                    let (text, structured) =
+                        crate::automation::tools::execute_mcp_tool(app, conversation_id, arguments)
+                            .await?;
+                    return Ok(ToolOutput {
+                        text,
+                        structured,
+                        image_png_base64: None,
+                        pending_image: None,
+                    });
+                }
+                if crate::bots::tools::is_bot_tool_name(name) {
+                    let require_writable =
+                        !crate::bots::tools::is_read_only_bot_tool_call(name, arguments);
+                    crate::chat::orchestration::workspace_source(
+                        app,
+                        conversation_id,
+                        grant,
+                        require_writable,
                     )?;
                     return crate::bots::tools::execute_bot_tool(
                         app,

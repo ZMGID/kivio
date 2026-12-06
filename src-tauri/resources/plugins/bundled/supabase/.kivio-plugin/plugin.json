@@ -1,12 +1,15 @@
 {
   "schemaVersion": 1,
   "name": "supabase",
-  "version": "1.0.0",
-  "description": "管理 Supabase 本地开发、迁移和 Edge Functions；本地栈需要 Docker。",
-  "skills": "./skills/",
+  "version": "1.1.0",
+  "description": "官方 Supabase Skills、远程 MCP 和 CLI，用于数据库、迁移、认证与 Edge Functions。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
   "metadata": {
-    "author": "Kivio",
-    "license": "GPL-3.0-or-later",
-    "homepage": "https://supabase.com/docs/reference/cli/"
+    "author": "Supabase",
+    "homepage": "https://supabase.com/docs/guides/ai-tools/plugins",
+    "upstreamRevision": "016bf5b36670f7ad189ca90223513bd10406392d"
   }
 }

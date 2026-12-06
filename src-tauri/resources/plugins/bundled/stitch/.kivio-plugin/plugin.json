@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "name": "stitch",
+  "version": "1.1.0",
+  "description": "Google Labs 官方 Stitch Skills 的 Kivio 插件包，包含 Design、Build 和 Utilities 三组技能。",
+  "skills": [
+    "./skills/",
+    "./.upstream/plugins/stitch-design/skills/",
+    "./.upstream/plugins/stitch-build/skills/",
+    "./.upstream/plugins/stitch-utilities/skills/"
+  ],
+  "metadata": {
+    "author": "Google Labs",
+    "license": "Apache-2.0",
+    "homepage": "https://github.com/google-labs-code/stitch-skills",
+    "upstreamRevision": "15545974e710467808243266def9f8e6184a3678"
+  }
+}

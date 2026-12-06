@@ -837,7 +837,16 @@ async fn inject_running_message(
     text_attachments: Option<Vec<TextAttachmentInput>>,
     kind: crate::external_agents::session::live::MessageInjectionKind,
 ) -> Result<bool, String> {
-    if defer_command_injection(&content) {
+    let deferred = defer_command_injection(&content);
+    let goal_control = deferred
+        && matches!(
+            kind,
+            crate::external_agents::session::live::MessageInjectionKind::Steer
+        )
+        && attachments.is_empty()
+        && text_attachments.as_ref().is_none_or(Vec::is_empty)
+        && crate::external_agents::session::codex_app_server::is_codex_goal_control(&content);
+    if deferred && !goal_control {
         return Ok(false);
     }
     let mut content =
@@ -850,6 +859,9 @@ async fn inject_running_message(
         .external_live_sessions()
         .injection_control(&conversation_id)
     {
+        if goal_control && definition.id != "codex" {
+            return Ok(false);
+        }
         let support = match kind {
             crate::external_agents::session::live::MessageInjectionKind::Steer => {
                 definition.steering
@@ -898,6 +910,9 @@ async fn inject_running_message(
             return Ok(false);
         }
         return Ok(accepted_rx.await.unwrap_or(false));
+    }
+    if goal_control {
+        return Ok(false);
     }
     // 内置循环只接文本（含虚拟文本附件）。磁盘/图片走轮末普通发送，避免静默丢附件。
     if !image_paths.is_empty() || !file_paths.is_empty() {

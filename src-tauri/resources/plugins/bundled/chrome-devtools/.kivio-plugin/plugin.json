@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "name": "chrome-devtools",
+  "version": "1.0.0",
+  "description": "官方 Chrome DevTools Skills、MCP 和 CLI，用于查看控制台、网络请求与页面性能。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Chrome DevTools",
+    "homepage": "https://developer.chrome.com/docs/devtools/agents/get-started",
+    "upstreamRevision": "dff6128a7aca57ad2b8655285adeacd00a1b4d5f",
+    "license": "Apache-2.0"
+  }
+}

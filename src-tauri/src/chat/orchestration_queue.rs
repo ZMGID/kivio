@@ -1808,6 +1808,37 @@ impl OrchestrationQueue {
             .reported(&state.snapshot.threads[&thread].messages[index]))
     }
 
+    pub(crate) fn is_delegation_ref_active(&self, owner: &str, target_ref: &str) -> bool {
+        if let Ok(msg) = self.get(owner, target_ref) {
+            if msg.status.is_pending() {
+                return true;
+            }
+        }
+        if let Ok(msgs) = self.list(owner, target_ref) {
+            if msgs.iter().any(|m| m.status.is_pending()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn delegation_thread_id(&self, target_ref: &str) -> Option<String> {
+        let trimmed = target_ref.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("conv_") {
+            return Some(trimmed.to_string());
+        }
+        let state = self.state.lock().unwrap();
+        for (thread_id, record) in &state.snapshot.threads {
+            if record.messages.iter().any(|m| m.id == trimmed) {
+                return Some(thread_id.clone());
+            }
+        }
+        None
+    }
+
     pub(crate) async fn wait(
         &self,
         owner: &str,

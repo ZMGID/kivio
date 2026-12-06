@@ -55,6 +55,7 @@ impl SummaryOptions {
 
 pub enum CompactOutcome {
     Compacted(CompactionPlan, String),
+    /// No eligible history, or a manual summary would not shrink the context.
     Skipped,
     Cancelled,
     Failed,

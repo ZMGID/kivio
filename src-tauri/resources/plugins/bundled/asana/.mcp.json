@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "asana": {
+      "type": "http",
+      "url": "https://mcp.asana.com/v2/mcp",
+      "description": "Asana 官方远程 MCP v2",
+      "auth": {
+        "redirectUri": "http://localhost:3334/oauth/callback"
+      }
+    }
+  }
+}

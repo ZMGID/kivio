@@ -1,12 +1,16 @@
 {
   "schemaVersion": 1,
   "name": "cloudflare",
-  "version": "1.0.0",
-  "description": "开发与部署 Cloudflare Workers，检查 KV/R2；需要目标账户权限。",
-  "skills": "./skills/",
+  "version": "1.1.0",
+  "description": "官方 Cloudflare Skills 和远程 MCP，随插件安装 Wrangler 与 Cloudflare CLI。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
   "metadata": {
-    "author": "Kivio",
-    "license": "GPL-3.0-or-later",
-    "homepage": "https://developers.cloudflare.com/workers/wrangler/"
+    "author": "Cloudflare",
+    "homepage": "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/",
+    "upstreamRevision": "47dfc2ce969bf62acf8bc231198ade4bb02712e0",
+    "license": "MIT"
   }
 }

@@ -40,13 +40,25 @@ vi.mock('../api/tauri', async (importOriginal) => {
 })
 
 describe('SettingsShell session center language slot', () => {
-  it('omits retired connector and duplicate plugin settings entries', async () => {
-    render(<SettingsShell variant="embedded" onClose={vi.fn()} onSettingsChange={vi.fn()} renderReleaseNotes={() => null} />)
+  it('includes the Plugins settings tab and omits retired connector entry', async () => {
+    const user = userEvent.setup()
+    const renderPluginCenter = (lang: 'zh' | 'en') => <p data-testid="plugin-center-slot">{lang}</p>
+    render(
+      <SettingsShell
+        variant="embedded"
+        onClose={vi.fn()}
+        onSettingsChange={vi.fn()}
+        renderPluginCenter={renderPluginCenter}
+        renderReleaseNotes={() => null}
+      />,
+    )
     expect(await screen.findByRole('button', { name: i18n.zh.tabSessions })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '连接器' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: '插件' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('tab', { name: '插件' })).not.toBeInTheDocument()
-    expect(screen.queryByLabelText('插件来源')).not.toBeInTheDocument()
+    const pluginsButton = screen.getByRole('button', { name: i18n.zh.chatNavPlugins })
+    expect(pluginsButton).toBeInTheDocument()
+
+    await user.click(pluginsButton)
+    expect(screen.getByTestId('plugin-center-slot')).toHaveTextContent('zh')
   })
 
   it('renders the unsaved language draft before the canonical snapshot changes', async () => {

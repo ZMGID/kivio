@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "slack": {
+      "type": "http",
+      "url": "https://mcp.slack.com/mcp",
+      "description": "Slack 官方远程 MCP",
+      "auth": {
+        "redirectUri": "http://localhost:3118/callback"
+      }
+    }
+  }
+}

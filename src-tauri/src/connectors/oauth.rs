@@ -50,6 +50,7 @@ pub struct OAuthClientConfig {
     pub client_id: String,
     pub client_secret: Option<String>,
     pub scopes: Option<Vec<String>>,
+    pub redirect_uri: Option<String>,
 }
 
 /// PKCE 一对：verifier 发往 token 端点，challenge 发往 authorize 端点。
@@ -338,6 +339,7 @@ pub fn prefer_live_oauth_auth(
     match (incoming, live) {
         (None, _) => None,
         (Some(incoming), None) => Some(incoming.clone()),
+        (Some(incoming), Some(_)) if incoming.kind != "oauth" => Some(incoming.clone()),
         (Some(incoming), Some(live)) => {
             if incoming.access_token.trim() == live.access_token.trim() {
                 Some(incoming.clone())
@@ -532,6 +534,7 @@ pub fn materialize_server(
         client_id: Some(client_id.to_string()),
         client_secret: None,
         scopes,
+        redirect_uri: None,
         account: token.account.clone(),
     };
     ChatMcpServer {
@@ -570,15 +573,9 @@ pub async fn run_oauth_connect(
     resource_url: &str,
     client: Option<&OAuthClientConfig>,
 ) -> Result<ChatMcpServer, String> {
-    // 1. 起 loopback 监听，拿真实端口 → redirect_uri。
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|err| format!("Failed to bind loopback listener: {err}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|err| format!("Failed to read loopback port: {err}"))?
-        .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let registered_redirect = client.and_then(|client| client.redirect_uri.as_deref());
+    let (listener, redirect) = bind_oauth_callback(registered_redirect).await?;
+    let redirect_uri = redirect.as_str();
 
     // 2. 发现授权服务器与端点。
     let mut metadata = discover_auth_server(http, resource_url).await?;
@@ -589,7 +586,7 @@ pub async fn run_oauth_connect(
             .filter(|scope| !scope.is_empty())
             .collect();
     }
-    let client_id = resolve_client_id(http, &metadata, &redirect_uri, client).await?;
+    let client_id = resolve_client_id(http, &metadata, redirect_uri, client).await?;
     let client_secret = client
         .and_then(|client| client.client_secret.as_deref())
         .filter(|secret| !secret.is_empty());
@@ -601,7 +598,7 @@ pub async fn run_oauth_connect(
     let authorize_url = build_authorize_url(
         &metadata.authorization_endpoint,
         &client_id,
-        &redirect_uri,
+        redirect_uri,
         &state,
         &pkce.challenge,
         &metadata.scopes_supported,
@@ -613,14 +610,14 @@ pub async fn run_oauth_connect(
     app.shell()
         .open(authorize_url, None)
         .map_err(|err| format!("Failed to open browser for authorization: {err}"))?;
-    let code = wait_for_callback(listener, &state).await?;
+    let code = wait_for_callback(listener, redirect.path(), &state).await?;
 
     // 6. 换 token。
     let mut token = exchange_code(
         http,
         &metadata.token_endpoint,
         &code,
-        &redirect_uri,
+        redirect_uri,
         &client_id,
         &pkce.verifier,
         &resource,
@@ -652,8 +649,37 @@ pub async fn run_oauth_connect(
     );
     if let Some(auth) = server.auth.as_mut() {
         auth.client_secret = client_secret.map(str::to_string);
+        auth.redirect_uri = registered_redirect.map(str::to_string);
     }
     Ok(server)
+}
+
+async fn bind_oauth_callback(registered: Option<&str>) -> Result<(TcpListener, url::Url), String> {
+    let mut redirect = url::Url::parse(registered.unwrap_or("http://127.0.0.1:0/callback"))
+        .map_err(|error| format!("Invalid OAuth redirect URL: {error}"))?;
+    let port = redirect
+        .port()
+        .filter(|port| registered.is_none() || *port > 0)
+        .ok_or("OAuth redirect URL requires an explicit port")?;
+    if redirect.scheme() != "http"
+        || !matches!(redirect.host_str(), Some("127.0.0.1" | "localhost"))
+        || !redirect.username().is_empty()
+        || redirect.password().is_some()
+        || redirect.query().is_some()
+        || redirect.fragment().is_some()
+    {
+        return Err("OAuth redirect URL must be a local HTTP loopback URL".into());
+    }
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .map_err(|error| format!("Failed to bind OAuth callback on port {port}: {error}"))?;
+    if registered.is_none() {
+        let local = listener.local_addr().map_err(|error| error.to_string())?;
+        redirect
+            .set_port(Some(local.port()))
+            .map_err(|_| "Invalid OAuth callback port")?;
+    }
+    Ok((listener, redirect))
 }
 
 async fn resolve_client_id(
@@ -784,7 +810,11 @@ async fn register_client(
 }
 
 /// 等 loopback 回调请求，解析 code 并校验 state；给浏览器回简短 HTML。带整体超时。
-async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Result<String, String> {
+async fn wait_for_callback(
+    listener: TcpListener,
+    callback_path: &str,
+    expected_state: &str,
+) -> Result<String, String> {
     let result = timeout(CALLBACK_TIMEOUT, async {
         loop {
             let (mut stream, _) = listener
@@ -815,7 +845,7 @@ async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Resul
 
             // 非回调路径（如浏览器探测 /favicon.ico）：回 404 继续等。
             let target = request_line.split_whitespace().nth(1).unwrap_or_default();
-            if !target.starts_with("/callback") {
+            if target.split('?').next() != Some(callback_path) {
                 let _ = stream
                     .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     .await;
@@ -1018,6 +1048,36 @@ mod tests {
             String::from_utf8(bytes).unwrap()
         });
         (url, request)
+    }
+
+    #[tokio::test]
+    async fn registered_oauth_callback_accepts_only_its_configured_path() {
+        let (initial, address) = bind_oauth_callback(None).await.unwrap();
+        let redirect = format!(
+            "http://127.0.0.1:{}/oauth/callback",
+            address.port().unwrap()
+        );
+        drop(initial);
+        let (listener, bound) = bind_oauth_callback(Some(&redirect)).await.unwrap();
+        assert_eq!(bound.as_str(), redirect);
+        let callback =
+            tokio::spawn(
+                async move { wait_for_callback(listener, bound.path(), "test-state").await },
+            );
+        let http = reqwest::Client::new();
+        let wrong = http
+            .get(format!("{redirect}-wrong?code=invalid&state=test-state"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), 404);
+        let valid = http
+            .get(format!("{redirect}?code=valid&state=test-state"))
+            .send()
+            .await
+            .unwrap();
+        assert!(valid.status().is_success());
+        assert_eq!(callback.await.unwrap().unwrap(), "valid");
     }
 
     #[tokio::test]
@@ -1295,6 +1355,7 @@ mod tests {
             client_id: Some("client-1".to_string()),
             client_secret: None,
             scopes: Vec::new(),
+            redirect_uri: None,
             account: None,
         }
     }
@@ -1346,6 +1407,9 @@ mod tests {
         let picked = prefer_live_oauth_auth(Some(&stale), Some(&fresh)).expect("auth");
         assert_eq!(picked.access_token, "new");
         assert!(prefer_live_oauth_auth(None, Some(&fresh)).is_none());
+        let manual = ConnectorAuth::default();
+        let picked = prefer_live_oauth_auth(Some(&manual), Some(&fresh)).expect("auth");
+        assert!(picked.access_token.is_empty());
         let mut reauth = oauth_auth(Some("rt"), Some(12_000));
         reauth.access_token = "reauth".to_string();
         let picked = prefer_live_oauth_auth(Some(&reauth), Some(&fresh)).expect("auth");

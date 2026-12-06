@@ -37,6 +37,10 @@ import type { WebSearchProviderOverride } from './types'
 import { assistantToolPolicy, type CliImportResult, type ImportableCliSession } from './types'
 
 export type { AgentRuntimeConfig }
+
+type CompressContextResponse =
+  | { status: 'completed'; contextState: ConversationContextState; conversation: Conversation }
+  | { status: 'skipped'; message: string }
 export interface ConversationBranch {
   id: string
   label: string
@@ -322,6 +326,7 @@ function toListItem(conversation: Conversation): ConversationListItem {
     created_at: conversation.created_at,
     updated_at: conversation.updated_at,
     pinned: conversation.pinned,
+    archived: conversation.archived,
     folder: conversation.folder,
     project_id: conversation.project_id ?? conversation.projectId ?? null,
     projectId: conversation.project_id ?? conversation.projectId ?? null,
@@ -333,6 +338,8 @@ function toListItem(conversation: Conversation): ConversationListItem {
     agent_runtime: conversation.agent_runtime ?? conversation.agentRuntime,
     agentRuntime: conversation.agent_runtime ?? conversation.agentRuntime,
     forked_from: conversation.forked_from ?? conversation.forkedFrom ?? null,
+    bot_id: conversation.bot_id ?? conversation.botId ?? null,
+    botId: conversation.bot_id ?? conversation.botId ?? null,
     forkedFrom: conversation.forked_from ?? conversation.forkedFrom ?? null,
     worktree: conversation.worktree ?? null,
   }
@@ -1140,7 +1147,7 @@ const mockChatApi = {
     return { contextState: conversation.context_state ?? {} }
   },
 
-  async compressContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
+  async compressContext(conversationId: string): Promise<CompressContextResponse> {
     const conversations = loadMockConversations()
     const index = conversations.findIndex((item) => item.id === conversationId)
     if (index < 0) throw new Error('Conversation not found')
@@ -1148,7 +1155,7 @@ const mockChatApi = {
     const cutoff = Math.max(0, conversation.messages.length - 8)
     const source = conversation.messages.slice(0, cutoff)
     if (source.length < 2) {
-      throw new Error('没有足够的旧消息可以压缩')
+      return { status: 'skipped', message: '本次没有缩短上下文，已保留原有历史' }
     }
     const summary = {
       id: `ctxsum_dev_${crypto.randomUUID()}`,
@@ -1194,7 +1201,7 @@ const mockChatApi = {
     conversation.contextState = conversation.context_state
     conversations[index] = conversation
     saveMockConversations(conversations)
-    return { contextState: conversation.context_state, conversation }
+    return { status: 'completed', contextState: conversation.context_state, conversation }
   },
 
   async clearContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
@@ -1249,6 +1256,20 @@ export const chatApi = {
     )
     if (!result.success) throw new Error('Failed to get sidebar conversations')
     return { conversations: result.conversations, delegatedParents: result.delegatedParents ?? {} }
+  },
+
+  async getBotConversations(botId: string): Promise<ConversationListItem[]> {
+    if (!isTauriRuntime()) {
+      return loadMockConversations()
+        .filter(c => !c.archived && (c.bot_id ?? c.botId) === botId)
+        .sort((a, b) => b.updated_at - a.updated_at)
+        .map(toListItem)
+    }
+    const result = await invoke<{ success: boolean; conversations: ConversationListItem[] }>(
+      'chat_get_conversations', { offset: 0, limit: Number.MAX_SAFE_INTEGER, botId },
+    )
+    if (!result.success) throw new Error('Failed to get bot conversations')
+    return result.conversations
   },
 
   // 获取对话列表
@@ -2163,18 +2184,22 @@ export const chatApi = {
     return { contextState: result.contextState }
   },
 
-  async compressContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
+  async compressContext(conversationId: string): Promise<CompressContextResponse> {
     if (!isTauriRuntime()) return mockChatApi.compressContext(conversationId)
     const result = await invoke<{
       success: boolean
       contextState?: ConversationContextState
       conversation?: Conversation
+      skipped?: string
       error?: string
     }>('chat_compress_context', { conversationId })
+    if (result.success && result.skipped) {
+      return { status: 'skipped', message: result.skipped }
+    }
     if (!result.success || !result.contextState || !result.conversation) {
       throw new Error(result.error || 'Failed to compress context')
     }
-    return { contextState: result.contextState, conversation: result.conversation }
+    return { status: 'completed', contextState: result.contextState, conversation: result.conversation }
   },
 
   async clearContext(conversationId: string): Promise<{ contextState: ConversationContextState; conversation: Conversation }> {
@@ -2250,6 +2275,7 @@ export const chatApi = {
   async listExternalCliSlashCommands(
     agentId: string,
     conversationId?: string | null,
+    projectId?: string | null,
   ): Promise<import('./externalCliSlashCommands').ExternalCliSlashCommandsResult> {
     if (!isTauriRuntime()) {
       return { supportsSlashCommands: false, commands: [], message: 'CLI slash commands unavailable in browser preview' }
@@ -2262,6 +2288,7 @@ export const chatApi = {
     }>('chat_list_external_cli_slash_commands', {
       agentId,
       conversationId: conversationId ?? null,
+      projectId: projectId ?? null,
     })
     return {
       supportsSlashCommands: result.supportsSlashCommands,

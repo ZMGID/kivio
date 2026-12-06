@@ -4,17 +4,17 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tauri::{AppHandle, State};
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::external_agents::detection::detect_availability_single;
 use crate::external_agents::registry::get_agent_def;
 use crate::external_agents::session::acp::detect_acp_commands;
 use crate::external_agents::spawn::{
-    parse_json_line, resolve_binary, spawn_agent, write_probe_stdin,
+    parse_json_line, resolve_binary, spawn_agent, spawn_stderr_tail,
 };
 use crate::external_agents::types::{
-    ExternalCliSlashCommand, RuntimeBuildOptions, RuntimeContext, SlashStrategy, UnifiedAgentEvent,
+    ExternalCliSlashCommand, RuntimeBuildOptions, RuntimeContext, SlashStrategy,
 };
 use crate::external_agents::workspace::resolve_detection_cwd;
 use crate::state::AppState;
@@ -28,8 +28,8 @@ pub fn cache_key(agent_id: &str, cwd: &str) -> String {
     format!("{agent_id}:{cwd}")
 }
 
-pub(super) fn antigravity_session_key(conversation_id: &str, cwd: &str) -> String {
-    format!("antigravity-session:{conversation_id}:{cwd}")
+pub(super) fn workspace_command_key(agent_id: &str, revision: u64, cwd: &str) -> String {
+    format!("slash-workspace:{agent_id}:{revision}:{cwd}")
 }
 
 /// Native CLIs expect their command first. Adapt only a known command from the
@@ -40,24 +40,30 @@ pub(super) fn inline_command_prompt(
 ) -> Result<Option<String>, String> {
     let matches: Vec<_> = crate::chat::slash_commands::command_ranges(content)
         .into_iter()
-        .filter(|range| {
+        .filter_map(|range| {
+            let spelling = &content[range.clone()];
             commands
                 .iter()
-                .any(|command| command.slash.eq_ignore_ascii_case(&content[range.clone()]))
+                .find(|command| command.slash == spelling)
+                .or_else(|| {
+                    commands
+                        .iter()
+                        .find(|command| command.slash.eq_ignore_ascii_case(spelling))
+                })
+                .map(|command| (range, command.slash.as_str()))
         })
         .collect();
     if matches.len() > 1 {
         return Err("一次只能执行一个外部 CLI 斜杠命令，请拆成多条消息发送。".into());
     }
-    let Some(range) = matches.first() else {
+    let Some((range, command)) = matches.into_iter().next() else {
         return Ok(None);
     };
     let prefix = content[..range.start].trim();
-    let command = &content[range.clone()];
     let suffix = content[range.end..].trim();
     if prefix.is_empty() {
         let normalized = if suffix.is_empty() {
-            command.to_owned()
+            command.to_string()
         } else {
             format!("{command} {suffix}")
         };
@@ -76,14 +82,24 @@ pub fn parse_slash_commands_from_init(value: &Value) -> Vec<ExternalCliSlashComm
     let Some(items) = value.get("slash_commands").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
+    claude_command_catalog(items, value.get("skills"))
+}
+
+fn claude_command_catalog(items: &[Value], skills: Option<&Value>) -> Vec<ExternalCliSlashCommand> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let skills: std::collections::HashSet<&str> = value
-        .get("skills")
+    let skills: std::collections::HashSet<&str> = skills
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(Value::as_str)
+        .flat_map(|skill| {
+            [
+                skill.as_str(),
+                skill["name"].as_str(),
+                skill["display_name"].as_str(),
+            ]
+        })
+        .flatten()
         .collect();
     for item in items {
         let parsed = parse_slash_command_item(item);
@@ -99,33 +115,23 @@ pub fn parse_slash_commands_from_init(value: &Value) -> Vec<ExternalCliSlashComm
 }
 
 fn parse_slash_command_item(item: &Value) -> Option<ExternalCliSlashCommand> {
-    if let Some(name) = item.as_str().filter(|s| !s.trim().is_empty()) {
-        return Some(ExternalCliSlashCommand {
-            is_skill: false,
-            slash: format!("/{name}"),
-            name: name.to_string(),
-            description: None,
-            argument_hint: None,
-        });
+    let name = item.as_str().or_else(|| item["name"].as_str())?.trim();
+    if name.is_empty() {
+        return None;
     }
-    let obj = item.as_object()?;
-    let name = obj
-        .get("name")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())?;
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     Some(ExternalCliSlashCommand {
         is_skill: false,
         slash: format!("/{name}"),
         name: name.to_string(),
-        description: obj
-            .get("description")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        argument_hint: obj
-            .get("argument_hint")
-            .or_else(|| obj.get("argumentHint"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
+        description: text(&item["description"]),
+        argument_hint: text(&item["argumentHint"]).or_else(|| text(&item["argument_hint"])),
     })
 }
 
@@ -142,143 +148,191 @@ pub async fn probe_claude_slash_commands(
     let def = get_agent_def("claude").ok_or_else(|| "Claude agent def missing".to_string())?;
     let extra_env = HashMap::new();
     let mut spawned = spawn_agent(def, resolved_bin, args, cwd, &extra_env).await?;
-    write_probe_stdin(&mut spawned.child).await?;
-
-    let mut init_value: Option<Value> = None;
-    let stdout = spawned
-        .child
-        .stdout
-        .take()
-        .ok_or_else(|| "stdout unavailable".to_string())?;
+    let _stderr = spawn_stderr_tail(spawned.child.stderr.take());
+    let mut stdin = spawned.child.stdin.take().ok_or("stdin unavailable")?;
+    let stdout = spawned.child.stdout.take().ok_or("stdout unavailable")?;
+    // Both requests only read metadata. Closing stdin lets older CLIs finish even
+    // when they don't implement the optional get_skills_dialog request.
+    for subtype in ["initialize", "get_skills_dialog"] {
+        let request = serde_json::json!({
+            "type": "control_request", "request_id": subtype, "request": { "subtype": subtype }
+        });
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    drop(stdin);
     let mut reader = tokio::io::BufReader::new(stdout).lines();
+    let mut commands = None;
+    let mut skills = None;
+    let mut live_init = None;
+    let mut received_skill_reply = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_millis(500), reader.next_line()).await {
-            Ok(Ok(Some(line))) => {
-                if line.trim().is_empty() {
-                    continue;
+    while let Ok(line) = tokio::time::timeout_at(deadline, reader.next_line()).await {
+        let Some(line) = line.map_err(|e| e.to_string())? else {
+            break;
+        };
+        let Some(frame) = parse_json_line(&line) else {
+            continue;
+        };
+        if is_claude_init(&frame) {
+            live_init = Some(frame);
+        } else if frame["type"] == "control_response" {
+            let reply = &frame["response"];
+            let data = (reply["subtype"] == "success").then_some(&reply["response"]);
+            match reply["request_id"].as_str() {
+                Some("initialize") => {
+                    commands = data.and_then(|v| v["commands"].as_array()).cloned()
                 }
-                if let Some(value) = parse_json_line(&line) {
-                    if is_claude_init(&value) {
-                        init_value = Some(value);
-                        break;
-                    }
+                Some("get_skills_dialog") => {
+                    skills = data.and_then(|v| v.get("skills")).cloned();
+                    received_skill_reply = true;
                 }
+                _ => {}
             }
-            Ok(Ok(None)) => break,
-            Ok(Err(e)) => return Err(e.to_string()),
-            Err(_) => continue,
+            if commands.is_some() && received_skill_reply {
+                break;
+            }
         }
     }
     let _ = spawned.child.start_kill();
     let _ = spawned.child.wait().await;
-
-    let value = init_value.ok_or_else(|| "Claude slash 探测未收到 init".to_string())?;
-    Ok(parse_slash_commands_from_init(&value))
+    if let Some(commands) = commands {
+        let skills = skills
+            .as_ref()
+            .or_else(|| live_init.as_ref()?.get("skills"));
+        return Ok(claude_command_catalog(&commands, skills));
+    }
+    live_init
+        .as_ref()
+        .map(parse_slash_commands_from_init)
+        .ok_or_else(|| "Claude 未上报斜杠命令列表".to_string())
 }
 
-pub async fn list_external_cli_slash_commands(
+pub(super) fn picker_cwd(
     app: &AppHandle,
+    conversation_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(id) = conversation_id {
+        let conversation = crate::chat::history_projection::get_metadata(app, id)?;
+        let cwd = super::workspace::resolve_loaded_cwd(app, &conversation)?;
+        if cwd.is_dir() {
+            return Ok(cwd);
+        }
+        // An untouched conversation may not have a directory yet. Don't create
+        // it just to open a picker; use the default probe workspace until it does.
+        return resolve_detection_cwd(app, Some(id));
+    }
+    if let Some(id) = project_id {
+        return super::workspace::project_cli_root_by_id(app, id);
+    }
+    resolve_detection_cwd(app, None)
+}
+
+pub(super) async fn list_external_cli_slash_commands(
     state: &State<'_, AppState>,
     agent_id: &str,
     conversation_id: Option<&str>,
+    cwd: &Path,
 ) -> Result<(bool, Vec<ExternalCliSlashCommand>, Option<String>), String> {
     let def = get_agent_def(agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
-
-    // Cheap, dependency-free strategies first — no CLI availability check needed.
     if def.slash_strategy == SlashStrategy::None {
         return Ok((
             false,
             Vec::new(),
             Some(format!(
-                "{} 以一次性模式运行，斜杠命令仅在其交互式终端中可用；可直接输入指令。",
-                def.name
+                "{} 的斜杠命令仅在其交互式终端中可用；这里可以直接输入任务。",
+                def.name,
             )),
         ));
     }
-    if def.slash_strategy == SlashStrategy::Dsh {
-        if let Ok(cwd) = resolve_slash_cwd(app, conversation_id) {
-            let key = cache_key(agent_id, &cwd);
-            if let Some(cached) = state
-                .external_discovery()
-                .get_cached_external_slash_commands(
-                    &key,
-                    SLASH_COMMANDS_CACHE_TTL,
-                    SLASH_COMMANDS_EMPTY_CACHE_TTL,
-                )
-            {
-                return Ok((true, cached, None));
-            }
-        }
-        return Ok((
-            true,
-            crate::external_agents::providers::dsh::builtin_slash_commands(),
-            None,
-        ));
-    }
-
-    let cwd = match (
-        def.slash_strategy,
-        conversation_id.filter(|id| !id.is_empty()),
-    ) {
-        (SlashStrategy::Antigravity, Some(id)) => {
-            super::workspace::ensure_effective_cwd(app, id, None)?
-                .to_string_lossy()
-                .into_owned()
-        }
-        _ => resolve_slash_cwd(app, conversation_id)?,
-    };
-    let key = cache_key(agent_id, &cwd);
-    if def.slash_strategy == SlashStrategy::Antigravity {
-        let discovery = state.external_discovery();
-        let live_key = conversation_id.map(|id| antigravity_session_key(id, &cwd));
-        let cached = |key: &str| {
-            discovery.get_cached_external_slash_commands(
-                key,
-                SLASH_COMMANDS_CACHE_TTL,
-                SLASH_COMMANDS_EMPTY_CACHE_TTL,
-            )
-        };
-        let snapshot = || {
-            live_key
-                .as_deref()
-                .and_then(cached)
-                .or_else(|| cached(&key))
-        };
-        let native = match snapshot() {
-            Some(commands) => commands,
-            None => {
-                // The composer and the open picker can request the same workspace concurrently.
-                let _guard = discovery.acquire_model_probe(&format!("slash:{key}")).await;
-                if let Some(commands) = snapshot() {
-                    commands
-                } else {
-                    let commands = match resolve_binary(def).await {
-                        Some(bin) => detect_acp_commands(def, &bin, &["acp"], Path::new(&cwd), 12)
-                            .await
-                            .unwrap_or_default(),
-                        None => Vec::new(),
-                    };
-                    discovery.set_cached_external_slash_commands(key.clone(), commands.clone());
-                    live_key.as_deref().and_then(cached).unwrap_or(commands)
-                }
-            }
-        };
-        return Ok((
-            true,
-            super::antigravity_slash::command_catalog(native),
-            None,
-        ));
-    }
-    if let Some(cached) = state
-        .external_discovery()
-        .get_cached_external_slash_commands(
-            &key,
+    let revision =
+        super::overrides::launch_revision(agent_id).ok_or("外部 CLI 配置正在更新，请重试。")?;
+    let cwd_text = cwd.to_string_lossy();
+    let key = workspace_command_key(agent_id, revision, &cwd_text);
+    let discovery = state.external_discovery();
+    let cached = |key: &str| {
+        discovery.get_cached_external_slash_commands(
+            key,
             SLASH_COMMANDS_CACHE_TTL,
             SLASH_COMMANDS_EMPTY_CACHE_TTL,
         )
-    {
-        return Ok((true, cached, None));
+    };
+    let live = || {
+        let mut commands = state.external_live_sessions().slash_commands(
+            conversation_id?,
+            agent_id,
+            &cwd_text,
+            revision,
+        )?;
+        // A live Claude session owns the list and skill flags. Its system/init
+        // names can reuse descriptions already probed in this exact workspace.
+        if def.slash_strategy == SlashStrategy::ClaudeInit {
+            if let Some(metadata) = cached(&key) {
+                for command in &mut commands {
+                    if let Some(other) = metadata.iter().find(|other| other.name == command.name) {
+                        command.description = command
+                            .description
+                            .take()
+                            .or_else(|| other.description.clone());
+                        command.argument_hint = command
+                            .argument_hint
+                            .take()
+                            .or_else(|| other.argument_hint.clone());
+                    }
+                }
+            }
+        }
+        Some(commands)
+    };
+    let present = |mut commands: Vec<ExternalCliSlashCommand>| {
+        let commands = if def.slash_strategy == SlashStrategy::Antigravity {
+            super::antigravity_slash::command_catalog(commands)
+        } else {
+            // Older OpenCode ACP versions execute /compact but omit it from the catalog.
+            if let Some(slash) = def.compact_prompt.filter(|slash| {
+                def.id == "opencode"
+                    && !commands
+                        .iter()
+                        .any(|command| command.slash.eq_ignore_ascii_case(slash))
+            }) {
+                commands.insert(
+                    0,
+                    ExternalCliSlashCommand {
+                        name: slash.trim_start_matches('/').into(),
+                        slash: slash.into(),
+                        description: Some("压缩对话历史".into()),
+                        argument_hint: None,
+                        is_skill: false,
+                    },
+                );
+            }
+            commands
+        };
+        let message = commands
+            .is_empty()
+            .then(|| format!("{} 未上报任何斜杠命令。", def.name));
+        (true, commands, message)
+    };
+    if let Some(commands) = live() {
+        return Ok(present(commands));
+    }
+    if def.slash_strategy == SlashStrategy::Dsh {
+        return Ok(present(super::providers::dsh::builtin_slash_commands()));
+    }
+    if let Some(commands) = cached(&key) {
+        return Ok(present(commands));
+    }
+    // Multiple pickers and sends can ask for the same workspace; none should
+    // spawn a second probe while the first populates this exact scope.
+    let _guard = discovery.acquire_model_probe(&key).await;
+    if super::overrides::launch_revision(agent_id) != Some(revision) {
+        return Err("外部 CLI 配置已更改，请重试。".into());
+    }
+    if let Some(commands) = live().or_else(|| cached(&key)) {
+        return Ok(present(commands));
     }
 
     // ClaudeInit / Acp / PiRpc all probe with an identical fresh runtime context + empty build
@@ -315,7 +369,7 @@ pub async fn list_external_cli_slash_commands(
                 &build_options,
                 None,
             ));
-            probe_claude_slash_commands(&resolved_bin, Path::new(&cwd), &args).await?
+            probe_claude_slash_commands(&resolved_bin, cwd, &args).await?
         }
         SlashStrategy::Acp => {
             let detected = detect_availability_single(def)
@@ -332,7 +386,7 @@ pub async fn list_external_cli_slash_commands(
                 .ok_or_else(|| format!("无法定位 {} 可执行文件", def.bin))?;
             let args = (def.build_args)(&runtime_ctx, &build_options, None);
             let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
-            detect_acp_commands(def, &resolved_bin, &args_ref, Path::new(&cwd), 10)
+            detect_acp_commands(def, &resolved_bin, &args_ref, cwd, 10)
                 .await
                 .unwrap_or_default()
         }
@@ -342,7 +396,7 @@ pub async fn list_external_cli_slash_commands(
                 .ok_or_else(|| format!("无法定位 {} 可执行文件", def.bin))?;
             crate::external_agents::session::codex_app_server::detect_codex_commands(
                 &resolved_bin,
-                Path::new(&cwd),
+                cwd,
                 12,
             )
             .await
@@ -357,59 +411,44 @@ pub async fn list_external_cli_slash_commands(
             crate::external_agents::session::pi_rpc::detect_pi_commands(
                 &resolved_bin,
                 &args_ref,
-                Path::new(&cwd),
+                cwd,
                 10,
             )
             .await
             .unwrap_or_default()
         }
-        SlashStrategy::Dsh | SlashStrategy::Antigravity | SlashStrategy::None => {
-            unreachable!("cheap strategies handled above")
-        }
+        SlashStrategy::Antigravity => match resolve_binary(def).await {
+            Some(bin) => detect_acp_commands(def, &bin, &["acp"], cwd, 12)
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        },
+        SlashStrategy::Dsh | SlashStrategy::None => unreachable!("handled above"),
     };
-
-    // R1: cache the result even when empty (negative cache) so切会话/切 agent 不再每次重探。
-    // 空列表由 get 的 short TTL 兜底；非空走长 TTL。
-    state
-        .external_discovery()
-        .set_cached_external_slash_commands(key, commands.clone());
-
-    if commands.is_empty()
-        && matches!(
-            def.slash_strategy,
-            SlashStrategy::Acp | SlashStrategy::CodexAppServer | SlashStrategy::PiRpc
-        )
-    {
-        return Ok((
-            true,
-            Vec::new(),
-            Some(format!("{} 未上报任何斜杠命令。", def.name)),
-        ));
+    if super::overrides::launch_revision(agent_id) != Some(revision) {
+        return Err("外部 CLI 配置已更改，请重试。".into());
     }
-
-    Ok((true, commands, None))
-}
-
-/// 斜杠命令探测用 cwd：与模型探测对齐用全局 scope（`resolve_detection_cwd` → `__global__`），
-/// 而非每会话独立 workspace。斜杠命令是 CLI 全局命令，与 cwd 无关；用全局 scope 后残渣不再散落
-/// 各会话工作区、缓存键全 App 共享（切会话即命中）。只有绑定项目的会话落到项目根。
-fn resolve_slash_cwd(app: &AppHandle, conversation_id: Option<&str>) -> Result<String, String> {
-    let cwd = resolve_detection_cwd(app, conversation_id)?;
-    Ok(cwd.to_string_lossy().into_owned())
-}
-
-pub fn slash_commands_from_event(
-    event: &UnifiedAgentEvent,
-) -> Option<Vec<ExternalCliSlashCommand>> {
-    match event {
-        UnifiedAgentEvent::SlashCommands { commands } => Some(commands.clone()),
-        _ => None,
-    }
+    discovery.set_cached_external_slash_commands(key.clone(), commands.clone());
+    // The requested session may have published a more precise catalog while
+    // the workspace probe was running. Never overwrite it with probe output.
+    Ok(present(live().unwrap_or(commands)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_keys_separate_all_registered_agents_workspaces_and_revisions() {
+        let mut keys = std::collections::HashSet::new();
+        for agent in super::super::registry::AGENT_DEFS {
+            for cwd in ["/project", "/worktree"] {
+                for revision in [0, 1] {
+                    assert!(keys.insert(workspace_command_key(agent.id, revision, cwd)));
+                }
+            }
+        }
+    }
 
     #[test]
     fn inline_cli_command_is_adapted_only_from_the_known_catalog() {
@@ -425,6 +464,12 @@ mod tests {
         assert_eq!(
             inline_command_prompt("/commit fix login", &commands).unwrap(),
             None
+        );
+        assert_eq!(
+            inline_command_prompt("/COMPACT", &commands)
+                .unwrap()
+                .as_deref(),
+            Some("/compact")
         );
         for text in [
             "please /unknown args",
@@ -475,6 +520,40 @@ mod tests {
         assert!(commands
             .iter()
             .any(|c| c.slash == "/frontend-design:frontend-design" && c.is_skill));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_slash_probe_reads_commands_and_optional_skills_without_a_user_turn() {
+        let script = r#"
+          while IFS= read -r frame; do
+            case "$frame" in *'"type":"control_request"'*) ;; *) exit 1 ;; esac
+            id=$(echo "$frame" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            case "$frame" in
+              *'"subtype":"initialize"'*) data='{"commands":[{"name":"review","description":"Review changes","argumentHint":"<path>"}]}' ;;
+              *'"subtype":"get_skills_dialog"'*)
+                if [ "$1" = legacy ]; then
+                  echo "{\"type\":\"control_response\",\"response\":{\"request_id\":\"$id\",\"subtype\":\"error\"}}"
+                  continue
+                fi
+                data='{"skills":[{"name":"review"}]}' ;;
+              *) exit 1 ;;
+            esac
+            echo "{\"type\":\"control_response\",\"response\":{\"request_id\":\"$id\",\"subtype\":\"success\",\"response\":$data}}"
+          done
+        "#;
+        let cwd = tempfile::tempdir().unwrap();
+        for version in ["current", "legacy"] {
+            let args = ["-c", script, "claude", version].map(str::to_owned);
+            let commands = probe_claude_slash_commands(Path::new("/bin/sh"), cwd.path(), &args)
+                .await
+                .unwrap();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].slash, "/review");
+            assert_eq!(commands[0].description.as_deref(), Some("Review changes"));
+            assert_eq!(commands[0].argument_hint.as_deref(), Some("<path>"));
+            assert_eq!(commands[0].is_skill, version == "current");
+        }
     }
 
     #[test]

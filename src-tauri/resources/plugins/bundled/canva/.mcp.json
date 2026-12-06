@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "canva": {
+      "type": "http",
+      "url": "https://mcp.canva.com/mcp",
+      "description": "Canva 官方远程 MCP"
+    }
+  }
+}

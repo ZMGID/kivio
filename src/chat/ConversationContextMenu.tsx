@@ -17,6 +17,7 @@ interface ConversationContextMenuProps {
   conversationFolder?: string
   conversationProjectId?: string | null
   conversationSetId?: string | null
+  isBotConversation?: boolean
   projects: ChatProject[]
   sets: ChatSet[]
   lang: Lang
@@ -61,6 +62,7 @@ export function ConversationContextMenu({
   conversationFolder,
   conversationProjectId,
   conversationSetId,
+  isBotConversation = false,
   projects,
   sets,
   lang,
@@ -144,6 +146,7 @@ export function ConversationContextMenu({
         </button>
       )}
 
+      {!isBotConversation && (
       <div>
         <button
           type="button"
@@ -205,7 +208,9 @@ export function ConversationContextMenu({
           </ConversationSubmenu>
         )}
       </div>
+      )}
 
+      {!isBotConversation && (
       <div>
         <button
           type="button"
@@ -265,6 +270,7 @@ export function ConversationContextMenu({
           </ConversationSubmenu>
         )}
       </div>
+      )}
 
       <button
         type="button"

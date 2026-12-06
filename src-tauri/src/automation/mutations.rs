@@ -21,8 +21,19 @@ pub(super) fn save(app: &AppHandle, automation: Automation) -> Result<Automation
 }
 
 pub(super) fn delete(app: &AppHandle, id: &str) -> Result<(), String> {
+    let agent_node_ids: Vec<String> = storage::get(app, id)
+        .ok()
+        .map(|auto| {
+            auto.nodes
+                .into_iter()
+                .filter(|n| n.node_type == "action.agent" || n.node_type == "action.bot")
+                .map(|n| n.id)
+                .collect()
+        })
+        .unwrap_or_default();
     runner::cancel(app, id)?;
     storage::delete(app, id)?;
+    super::application::cleanup_deleted_automation(app, id, agent_node_ids);
     refresh_hotkeys(app);
     Ok(())
 }

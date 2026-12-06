@@ -638,19 +638,27 @@ mod tests {
         assert!(!csp.contains("insecure.example.com"));
         assert!(!csp.contains("unsafe-eval"));
         assert!(!csp.contains("ipc:"));
-        assert!(csp.contains("script-src 'unsafe-inline' https://cdn.example.com https://*.static.example.com;"));
+        assert!(csp.contains(
+            "script-src 'unsafe-inline' https://cdn.example.com https://*.static.example.com;"
+        ));
         assert!(csp.contains("frame-src 'none';"));
         assert!(csp.contains("sandbox allow-scripts"));
         assert!(!csp.contains("allow-same-origin"));
 
-        let id = super::create_html_preview_with_csp("<p>app</p>".into(), Some(csp.clone())).unwrap();
+        let id =
+            super::create_html_preview_with_csp("<p>app</p>".into(), Some(csp.clone())).unwrap();
         let req = tauri::http::Request::builder()
             .uri(format!("kivio-preview://localhost/{id}"))
             .body(Vec::new())
             .unwrap();
         let response = serve(req);
         assert_eq!(response.status(), 200);
-        assert_eq!(response.headers()["Content-Security-Policy"].to_str().unwrap(), csp);
+        assert_eq!(
+            response.headers()["Content-Security-Policy"]
+                .to_str()
+                .unwrap(),
+            csp
+        );
         super::release_html_preview(id);
     }
 }

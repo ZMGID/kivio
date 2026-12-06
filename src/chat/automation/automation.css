@@ -1091,6 +1091,38 @@
   margin-top: 6px;
 }
 
+.kv-automation-quick-vars {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.kv-automation-quick-var {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--theme-surface-border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--theme-surface));
+  color: var(--accent);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition:
+    background-color var(--kv-dur-fast) var(--kv-ease-out),
+    border-color var(--kv-dur-fast) var(--kv-ease-out);
+}
+
+.kv-automation-quick-var:hover {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--theme-surface-border));
+  background: color-mix(in srgb, var(--accent) 13%, var(--theme-surface));
+}
+
 .kv-automation-time {
   display: flex;
   align-items: center;
@@ -1806,6 +1838,18 @@
   height: 42px;
   border-radius: 11px;
   flex-shrink: 0;
+}
+
+.kv-automation-bot-avatar-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--theme-surface-soft));
+}
+
+.kv-automation-node.is-bot .kv-automation-node-card {
+  border-radius: 18px;
 }
 
 .kv-automation-node.is-trigger .kv-automation-node-icon {

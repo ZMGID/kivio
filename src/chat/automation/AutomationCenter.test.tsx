@@ -19,6 +19,7 @@ vi.mock('../../api/tauri', () => ({
       mocks.changed = cb
       return () => {}
     },
+    onAutomationRun: async () => () => {},
   },
 }))
 vi.mock('./api', () => ({ automationApi: { save: mocks.save, get: mocks.get, run: mocks.run } }))

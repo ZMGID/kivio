@@ -21,12 +21,12 @@ class ExtensionBoundary extends Component<{ children: ReactNode; zh: boolean }, 
   }
 }
 
-export function ExtensionCenter({ id, host, onOpen, heading }: { heading: ReactNode; id: string | null; host: ExtensionPageProps; onOpen: (id: string) => void }) {
+export function ExtensionCenter({ id, host, onOpen, heading }: { heading: ReactNode; id: string | null; host?: ExtensionPageProps; onOpen: (id: string) => void }) {
   const zh = useLang() === 'zh'
   const state = useExtensions()
-  const Page = id && state.enabled.includes(id) ? extensionPage(id) : undefined
-  if (Page) return <ExtensionBoundary key={id} zh={zh}><Suspense fallback={null}><Page {...host} {...bindExtensionHost(id!, host)} /></Suspense></ExtensionBoundary>
-  return <>{host.headerControls}<section className="kv-market" data-tauri-drag-region="false">
+  const Page = id && host && state.enabled.includes(id) ? extensionPage(id) : undefined
+  if (Page && host) return <ExtensionBoundary key={id} zh={zh}><Suspense fallback={null}><Page {...host} {...bindExtensionHost(id!, host)} /></Suspense></ExtensionBoundary>
+  return <>{host?.headerControls}<section className="kv-market" data-tauri-drag-region="false">
     <div className="kv-market-scroll custom-scrollbar">
       <div>
         <header className="kv-market-heading">

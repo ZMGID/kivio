@@ -1,0 +1,28 @@
+{
+  "name": "stitch-build",
+  "displayName": "Stitch Build",
+  "description": "Code generation and build tools for Google Stitch — convert designs to React components, generate walkthrough videos with Remotion, and integrate shadcn/ui.",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Convert this Stitch screen into modular React components in my repo",
+    "Build a responsive React Vite dashboard from my Stitch designs with shadcn/ui",
+    "Create a Remotion walkthrough video showcasing my Stitch project screens"
+  ],
+  "author": {
+    "name": "google-labs-code"
+  },
+  "homepage": "https://github.com/google-labs-code/stitch-skills",
+  "repository": "https://github.com/google-labs-code/stitch-skills",
+  "license": "Apache-2.0",
+  "keywords": [
+    "stitch",
+    "react",
+    "components",
+    "remotion",
+    "shadcn-ui",
+    "react-vite-dashboard",
+    "code-generation",
+    "video"
+  ]
+}

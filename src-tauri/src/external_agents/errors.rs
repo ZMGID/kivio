@@ -69,7 +69,21 @@ impl ClassifiedError {
 }
 
 const STDERR_DETAIL_CAP: usize = 2000;
+pub(super) const ACP_SLASH_NEEDS_HISTORY: &str = "ACP slash requires history recovery";
+pub(super) const ACP_COMPACT_NOT_ADVERTISED: &str = "ACP compact command not advertised";
+pub(super) const CODEX_TERMINAL_COMMAND_PREFIX: &str = "Codex terminal-only command: ";
 pub(super) const DSH_CONTENT_REFUSED_PREFIX: &str = "dsh CONTENT_REFUSED: ";
+
+/// These host-side rejections occur before dispatch. The resident session can serve the next turn.
+pub(super) fn command_rejection(raw: &str, name: &str) -> Option<String> {
+    if raw == ACP_COMPACT_NOT_ADVERTISED {
+        return Some(format!(
+            "当前 {name} 会话未公布 /compact，无法从 Kivio 手动压缩。"
+        ));
+    }
+    raw.strip_prefix(CODEX_TERMINAL_COMMAND_PREFIX)
+        .map(|command| format!("Codex 的 /{command} 尚未接入 Kivio，请在 Codex 交互式终端中使用。"))
+}
 
 fn agent_error_policy(agent_id: &str) -> (&'static str, AgentErrorPolicy) {
     get_agent_def(agent_id)
@@ -202,6 +216,22 @@ pub fn classify(
     agent_id: &str,
 ) -> ClassifiedError {
     let (name, policy) = agent_error_policy(agent_id);
+    if let Some(user_message) = command_rejection(raw, name) {
+        return ClassifiedError {
+            kind: ExternalAgentErrorKind::Protocol,
+            user_message,
+            detail: String::new(),
+        };
+    }
+    if raw == ACP_SLASH_NEEDS_HISTORY {
+        return ClassifiedError {
+            kind: ExternalAgentErrorKind::Protocol,
+            user_message: format!(
+                "{name} 无法恢复原生会话。请先发送一条普通消息恢复上下文，再运行命令。"
+            ),
+            detail: String::new(),
+        };
+    }
     let raw = strip_control_chars(raw);
     let stderr_tail = strip_control_chars(stderr_tail);
     let kind = detect_kind(&raw, exit_code, &stderr_tail, policy);
@@ -322,6 +352,31 @@ pub fn is_archived_codex_thread_error(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_slash_errors_show_the_recovery_action_in_the_visible_message() {
+        for (agent, raw, action) in [
+            (
+                "gemini",
+                ACP_SLASH_NEEDS_HISTORY,
+                "请先发送一条普通消息恢复上下文",
+            ),
+            ("gemini", ACP_COMPACT_NOT_ADVERTISED, "未公布 /compact"),
+            (
+                "codex",
+                "Codex terminal-only command: goal",
+                "请在 Codex 交互式终端中使用",
+            ),
+        ] {
+            let error = classify(raw, None, "", agent);
+            assert!(
+                error.user_message.contains(action),
+                "{}",
+                error.user_message
+            );
+            assert_eq!(error.render_bubble(), error.user_message);
+        }
+    }
 
     #[test]
     fn launch_changes_explain_unsent_messages_without_a_login_hint() {

@@ -2,6 +2,7 @@ import { requestDockPreview } from './dock/dockPreview'
 import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import {
   AlertCircle,
+  ArrowUpRight,
   Check,
   ChevronRight,
   Copy,
@@ -14,7 +15,9 @@ import { Button, IconButton } from '../components/Button'
 import { useLang, useT, type I18n, type Lang } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
 import { api } from '../api/tauri'
-import { isBotKickoffMessage } from '../api/botContracts'
+import { isBotKickoffMessage, parseBotSystemTurnMessage, type ParsedBotSystemTurn } from '../api/botContracts'
+import { BotAvatar } from './bots/BotAvatar'
+import { resolveBotByRef, useBotsSnapshot } from './bots/botsStore'
 import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
 import { messageBodySegments, messageBodyText } from './messageBody'
@@ -140,6 +143,9 @@ interface MessageBubbleProps {
   onSaveMessageToNote?: (messageId: string) => Promise<boolean>
   agentPlanOverride?: AgentPlanState | null
   onExecuteAgentPlan?: (messageId: string) => Promise<void> | void
+  /** 仅当该 user 消息位于时间线最末尾且尚无后续回复时为 true（用于区分 Bot 首轮建档态）。 */
+  isTrailingUserTurn?: boolean
+  conversationStreaming?: boolean
   /** 仅已落库助手消息注册标题来源；live 行必须保持目录静默到 twin 提交。 */
   outlineEligible?: boolean
   onOutlineSourceChange?: (update: MarkdownOutlineSourceUpdate) => void
@@ -382,11 +388,14 @@ function ToolPresentationBlock({
       fallback={<div className="my-3 text-[13px] text-[var(--text-muted)]" role="status">{t.chatMsgPageUnavailable}</div>} />
   }
   const mcpApp = mcpAppReferenceFromToolCall(toolCall)
-  if (mcpApp) {
+  if (mcpApp && conversationId && toolCall.id) {
     return (
       <McpAppFrame
+        key={`${conversationId}:${toolCall.id}:${mcpApp.serverId}:${mcpApp.resourceUri}`}
         reference={mcpApp}
+        conversationId={conversationId}
         toolCallId={toolCall.toolCallId ?? toolCall.call_id ?? toolCall.callId ?? toolCall.id}
+        originToolCallId={toolCall.id}
         toolArguments={toolCall.arguments ?? toolCall.args ?? toolCall.input}
         onSendPrompt={onSendPrompt}
         fallback={(
@@ -1417,6 +1426,147 @@ function TimelineSegments({
   )
 }
 
+function estimateSystemCardLines(text: string): number {
+  let lines = 0
+  for (const rawLine of text.split('\n')) {
+    let units = 0
+    for (let i = 0; i < rawLine.length; i++) {
+      units += rawLine.charCodeAt(i) > 0x2e7f ? 2 : 1
+    }
+    lines += Math.max(1, Math.ceil(units / 90))
+  }
+  return lines
+}
+
+export function BotSystemTurnCard({
+  turn,
+  zh,
+  onOpenSourceConversation,
+}: {
+  turn: Exclude<ParsedBotSystemTurn, { kind: 'kickoff' }>
+  zh: boolean
+  onOpenSourceConversation?: ((conversationId: string) => void) | null
+}) {
+  const t = useT()
+  const { bots } = useBotsSnapshot()
+  const [expanded, setExpanded] = useState(false)
+  const bodyId = useId()
+
+  if (turn.kind === 'item_wakeup') {
+    const wakeupBody = turn.lines.join('\n')
+    const collapsible = wakeupBody.length > 240 || estimateSystemCardLines(wakeupBody) > 5
+    return (
+      <div className="kv-bot-card-in my-1.5 rounded-xl border border-amber-200/75 bg-amber-50/55 px-3.5 py-2.5 text-[12px] dark:border-amber-800/50 dark:bg-amber-950/25">
+        <div className="flex items-center gap-2 font-medium text-amber-900 dark:text-amber-200">
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300" aria-hidden="true">
+            <ListChecks size={11.5} />
+          </span>
+          <span>{turn.header}</span>
+        </div>
+        {wakeupBody.length > 0 && (
+          <>
+            <div
+              id={bodyId}
+              className={`chat-bot-system-body mt-1.5 select-text whitespace-pre-wrap [overflow-wrap:anywhere] pl-7 text-[11.5px] leading-relaxed text-[var(--text)]${collapsible && !expanded ? ' is-collapsed' : ''}`}
+            >
+              {wakeupBody}
+            </div>
+            {collapsible && (
+              <div className="mt-1 flex justify-end">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-expanded={expanded}
+                  aria-controls={bodyId}
+                  onClick={() => setExpanded((v) => !v)}
+                >
+                  {expanded ? t.chatShowLess : t.chatMessageExpand}
+                </Button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    )
+  }
+
+  const canMatchBot = turn.kind === 'peer_reply' || turn.senderKind !== 'conversation'
+  const senderBot = canMatchBot
+    ? resolveBotByRef(bots, { id: turn.senderBotId, name: turn.senderName })
+    : undefined
+
+  const senderPrefix =
+    turn.kind === 'peer_request' && turn.senderKind === 'conversation'
+      ? zh ? `来自对话「${turn.senderName}」` : `From chat "${turn.senderName}"`
+      : zh ? `来自「${turn.senderName}」` : `From ${turn.senderName}`
+  const badgeLabel =
+    turn.kind === 'peer_reply'
+      ? zh
+        ? `${senderPrefix}的协同答复`
+        : `Reply · ${senderPrefix}`
+      : turn.purpose === 'handoff'
+        ? zh
+          ? `${senderPrefix}的任务移交${turn.subject ? ` · ${turn.subject}` : ''}`
+          : `Handoff · ${senderPrefix}`
+        : zh
+          ? `${senderPrefix}的协同提问${turn.subject ? ` · ${turn.subject}` : ''}`
+          : `Question · ${senderPrefix}`
+  const sourceConvId = turn.kind === 'peer_request' ? turn.sourceConversationId : undefined
+  const collapsible = turn.body.length > 240 || estimateSystemCardLines(turn.body) > 5
+
+  return (
+    <div className="kv-bot-card-in my-1.5 rounded-xl border border-sky-200/75 bg-sky-50/55 px-3.5 py-2.5 text-[12px] dark:border-sky-800/50 dark:bg-sky-950/25">
+      <div className="flex flex-wrap items-center gap-2 font-medium text-sky-900 dark:text-sky-200">
+        {senderBot ? (
+          <BotAvatar avatar={senderBot.avatar} color={senderBot.color} size={20} paused={senderBot.paused} />
+        ) : (
+          <span
+            data-testid="bot-system-fallback-icon"
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-700 dark:text-sky-300"
+            aria-hidden="true"
+          >
+            <GitBranch size={11.5} />
+          </span>
+        )}
+        <span className="min-w-0 flex-1">{badgeLabel}</span>
+        {sourceConvId && onOpenSourceConversation && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => onOpenSourceConversation(sourceConvId)}
+          >
+            <ArrowUpRight size={13} aria-hidden />
+            {zh ? '查看来源对话' : 'Open source chat'}
+          </Button>
+        )}
+      </div>
+      {turn.body && (
+        <>
+          <div
+            id={bodyId}
+            className={`chat-bot-system-body mt-1.5 select-text whitespace-pre-wrap [overflow-wrap:anywhere] pl-7 text-[12px] leading-relaxed text-[var(--text)]${collapsible && !expanded ? ' is-collapsed' : ''}`}
+          >
+            {turn.body}
+          </div>
+          {collapsible && (
+            <div className="mt-1 flex justify-end">
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-expanded={expanded}
+                aria-controls={bodyId}
+                onClick={() => setExpanded((v) => !v)}
+              >
+                {expanded ? t.chatShowLess : t.chatMessageExpand}
+              </Button>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
 function UserMessageText({ text }: { text: string }) {
   const t = useT()
   const [expanded, setExpanded] = useState(false)
@@ -1471,6 +1621,8 @@ function MessageBubbleComponent({
   onSaveMessageToNote,
   agentPlanOverride = null,
   onExecuteAgentPlan,
+  isTrailingUserTurn = false,
+  conversationStreaming = false,
   outlineEligible = false,
   onOutlineSourceChange,
   onSendPrompt,
@@ -1745,16 +1897,77 @@ function MessageBubbleComponent({
     window.setTimeout(() => setCopied(false), 2000)
   }
 
+  const [kickoffGraceExpired, setKickoffGraceExpired] = useState(false)
+  const parsedBotSystemTurn = useMemo(
+    () => (isUser ? parseBotSystemTurnMessage(message.content) : null),
+    [isUser, message.content],
+  )
+  const isKickoff = isUser && isBotKickoffMessage(message.content)
+  useEffect(() => {
+    if (!isKickoff || !isTrailingUserTurn || conversationStreaming) {
+      setKickoffGraceExpired(false)
+      return
+    }
+    const ageMs = Math.max(0, Date.now() - (message.timestamp || 0) * 1000)
+    if (ageMs >= 4000) {
+      setKickoffGraceExpired(true)
+      return
+    }
+    const timer = window.setTimeout(() => setKickoffGraceExpired(true), 4000 - ageMs)
+    return () => window.clearTimeout(timer)
+  }, [conversationStreaming, isKickoff, isTrailingUserTurn, message.timestamp])
+
   if (isUser) {
-    if (isBotKickoffMessage(message.content)) {
+    if (isKickoff) {
+      if (!isTrailingUserTurn) {
+        return (
+          <div
+            className="flex items-center gap-2 py-1.5 text-[11.5px] text-[var(--text-muted)]"
+            role="status"
+          >
+            <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400" aria-hidden="true">
+              <Check size={10} strokeWidth={2.5} />
+            </span>
+            <span>{zh ? '已完成初始建档引导' : 'Initial setup'}</span>
+            <span className="h-px max-w-16 flex-1 bg-[var(--theme-surface-border)]" aria-hidden="true" />
+          </div>
+        )
+      }
+      if (!conversationStreaming && kickoffGraceExpired) {
+        return (
+          <div
+            className="kv-bot-card-in my-1 flex flex-wrap items-center gap-2 rounded-xl border border-amber-200/80 bg-amber-50/60 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-800/50 dark:bg-amber-950/25 dark:text-amber-200"
+            role="status"
+          >
+            <AlertCircle size={13.5} className="shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+            <span>{zh ? '首轮招呼未完成，请检查智能体或模型配置' : 'Initial setup greeting did not complete'}</span>
+            {onRegenerateMessage && (
+              <Button size="sm" variant="ghost" onClick={() => void onRegenerateMessage(message.id)}>
+                {zh ? '重试' : 'Retry'}
+              </Button>
+            )}
+          </div>
+        )
+      }
       return (
         <div
-          className="flex items-center gap-2 py-2 text-[12px] text-neutral-400 dark:text-neutral-500"
+          className="flex items-center gap-2 py-2 text-[12px] text-[var(--text-muted)]"
           role="status"
         >
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500/80" aria-hidden="true" />
+          <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500/85 animate-pulse" aria-hidden="true" />
           <span>{zh ? '正在准备就绪…' : 'Getting set up…'}</span>
         </div>
+      )
+    }
+
+    if (parsedBotSystemTurn && parsedBotSystemTurn.kind !== 'kickoff') {
+      return (
+        <BotSystemTurnCard
+          key={message.id}
+          turn={parsedBotSystemTurn}
+          zh={zh}
+          onOpenSourceConversation={openDelegatedConversation}
+        />
       )
     }
     const hasText = message.content.trim().length > 0

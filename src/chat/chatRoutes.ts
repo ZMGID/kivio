@@ -24,11 +24,12 @@ export function isChatOnboardingRoute(path: string): boolean {
   return chatRouteKind(path) === 'onboarding'
 }
 
+/** @deprecated 技能页已迁入设置 → 插件；保留判定用于旧 `#chat/skill` 重定向。 */
 export function isChatSkillCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'skill'
 }
 
-/** 插件市场：`#chat/plugins`，详情页 `#chat/plugins/{id}`。 */
+/** @deprecated 插件市场已迁入设置 → 插件；保留判定用于旧 `#chat/plugins` 与 `#chat/plugins/{id}` 重定向。 */
 export function isChatPluginCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'plugins'
 }
@@ -52,14 +53,16 @@ export function getRouteAutomationId(): string | null {
   return decodeChatRouteId('chat/automations/', path)
 }
 
-/** `#chat/schedules` 子路径解析：列表页 / 全局运行看板 / 某条任务详情。 */
+/** `#chat/schedules` 下的任务列表、运行看板、工作区板和任务详情。 */
 export type ScheduleRoute =
   | { view: 'list' }
   | { view: 'runs' }
+  | { view: 'workspaces' }
   | { view: 'detail'; taskId: string }
 
 export function getScheduleRoute(path = hashPath()): ScheduleRoute {
   if (path === 'chat/schedules/runs') return { view: 'runs' }
+  if (path === 'chat/schedules/workspaces') return { view: 'workspaces' }
   const id = decodeChatRouteId('chat/schedules/', path)
   if (id) return { view: 'detail', taskId: id }
   return { view: 'list' }
@@ -114,12 +117,8 @@ export type ChatExtensionsNavItem = 'extensions' | `extension:${string}` | 'assi
 
 export function extensionsNavItemForView(chatView: string): ChatExtensionsNavItem | null {
   if (chatView === 'media') return 'media'
-  if (chatView === 'plugins') return 'plugins'
   if (chatView === 'assistants') return 'assistants'
-  if (chatView === 'skill') return 'plugins'
-  if (chatView === 'mcp') return 'plugins'
   if (chatView === 'knowledge') return 'knowledge'
-  if (chatView === 'extensions') return 'plugins'
   if (chatView === 'reading') return 'reading'
   if (chatView === 'notes') return 'notes'
   if (chatView === 'automations' || chatView === 'schedules') return 'tasks'
@@ -140,4 +139,8 @@ export function scheduleHash(taskId: string): string {
 
 export function scheduleRunsHash(): string {
   return '#chat/schedules/runs'
+}
+
+export function workspaceBoardHash(): string {
+  return '#chat/schedules/workspaces'
 }

@@ -37,14 +37,17 @@ import {
   Minus,
   Play,
   Plus,
+  Redo2,
   Square,
+  Undo2,
   Workflow,
 } from 'lucide-react'
-import { isTauriRuntime } from '../../api/tauri'
+import { api, isTauriRuntime } from '../../api/tauri'
 import { Button, IconButton } from '../../components/Button'
 import { Toggle } from '../../settings/public/controls'
 import { useT, useLang } from '../../components/i18n'
 import { useDocumentDark } from '../../theme/useDocumentDark'
+import { getBotsSnapshotSync } from '../bots/botsStore'
 import { WorkflowWorkbench } from './WorkflowWorkbench'
 import { localizeValidationIssue, mergeValidationIssues, workflowIssues } from './workflowData'
 import { ValidationContext } from './nodes/chrome'
@@ -107,6 +110,7 @@ const nodeTypes = {
   'trigger.manual': FlowNode,
   'trigger.schedule': FlowNode,
   'trigger.hotkey': FlowNode,
+  'action.bot': FlowNode,
   'action.agent': FlowNode,
   'action.notify': FlowNode,
   'action.http': FlowNode,
@@ -197,19 +201,51 @@ function persist(
 
 function CanvasDock({
   hasNodes,
+  sheetOpen,
   english,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   onTidyLayout,
 }: {
   hasNodes: boolean
+  sheetOpen: boolean
   english: boolean
+  canUndo: boolean
+  canRedo: boolean
+  onUndo: () => void
+  onRedo: () => void
   onTidyLayout: () => void
 }) {
   const { zoomIn, zoomOut, zoomTo, fitView } = useReactFlow()
   const { zoom } = useViewport()
   const say = (zh: string, en: string) => (english ? en : zh)
+  const fitPadding = sheetOpen
+    ? { top: '72px' as const, bottom: '68px' as const, left: '48px' as const, right: '368px' as const }
+    : 0.22
   return (
     <Panel position="bottom-left">
       <div className="kv-automation-canvas-dock" role="toolbar" aria-label={say('画布视图控制', 'Canvas view controls')}>
+        <IconButton
+          size="xs"
+          variant="ghost"
+          label={say('撤销 (⌘/Ctrl+Z)', 'Undo (Cmd/Ctrl+Z)')}
+          disabled={!canUndo}
+          onClick={onUndo}
+        >
+          <Undo2 size={13} strokeWidth={2} />
+        </IconButton>
+        <IconButton
+          size="xs"
+          variant="ghost"
+          label={say('重做 (⌘/Ctrl+⇧+Z)', 'Redo (Cmd/Ctrl+Shift+Z)')}
+          disabled={!canRedo}
+          onClick={onRedo}
+        >
+          <Redo2 size={13} strokeWidth={2} />
+        </IconButton>
+        <span className="kv-automation-canvas-dock-rule" aria-hidden />
         <IconButton
           size="xs"
           variant="ghost"
@@ -240,7 +276,7 @@ function CanvasDock({
           variant="ghost"
           label={say('适应画布', 'Fit view')}
           disabled={!hasNodes}
-          onClick={() => void fitView({ padding: 0.22, duration: 220, maxZoom: 1.1 })}
+          onClick={() => void fitView({ padding: fitPadding, duration: 220, maxZoom: 1.1 })}
         >
           <Maximize2 size={12} strokeWidth={2} />
         </IconButton>
@@ -389,13 +425,148 @@ function EditorInner({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [automation.id])
 
-  const commit = useCallback((nextNodes: AutomationRfNode[], nextEdges: Edge[]) => {
+  type GraphSnapshot = { nodes: FlowNodeModel[], edges: Automation['edges'] }
+  const historyRef = useRef<{
+    automationId: string
+    past: GraphSnapshot[]
+    future: GraphSnapshot[]
+    lastPushAt: number
+  }>({ automationId: automation.id, past: [], future: [], lastPushAt: 0 })
+  const [historyMeta, setHistoryMeta] = useState({ canUndo: false, canRedo: false })
+
+  useEffect(() => {
+    if (historyRef.current.automationId === automation.id) return
+    historyRef.current = { automationId: automation.id, past: [], future: [], lastPushAt: 0 }
+    setHistoryMeta({ canUndo: false, canRedo: false })
+  }, [automation.id])
+
+  useEffect(() => {
+    if (!isTauriRuntime() || typeof api.onHotkeyWarning !== 'function') return
+    let unlisten: (() => void) | undefined
+    let cancelled = false
+    void api.onHotkeyWarning((raw) => {
+      if (!cancelled && raw?.trim()) {
+        void notifyError(raw)
+      }
+    }).then((fn) => {
+      if (cancelled) fn()
+      else unlisten = fn
+    }).catch(() => {})
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [])
+
+  const syncHistoryMeta = useCallback(() => {
+    setHistoryMeta({
+      canUndo: historyRef.current.past.length > 0,
+      canRedo: historyRef.current.future.length > 0,
+    })
+  }, [])
+
+  const commit = useCallback((
+    nextNodes: AutomationRfNode[],
+    nextEdges: Edge[],
+    options?: { discrete?: boolean },
+  ) => {
     const spaced = ensureNodeSpacing(nextNodes)
+    const prev = latestAutomationRef.current
+    const persisted = persist(automation, spaced, nextEdges, viewportRef.current)
+    const changed = JSON.stringify(prev.nodes) !== JSON.stringify(persisted.nodes)
+      || JSON.stringify(prev.edges) !== JSON.stringify(persisted.edges)
+    if (changed) {
+      const now = Date.now()
+      const h = historyRef.current
+      const coalesce = !options?.discrete && h.past.length > 0 && now - h.lastPushAt < 600
+      if (!coalesce) {
+        h.past.push({
+          nodes: structuredClone(prev.nodes),
+          edges: structuredClone(prev.edges),
+        })
+        if (h.past.length > 40) h.past.shift()
+      }
+      h.lastPushAt = now
+      h.future = []
+      syncHistoryMeta()
+    }
     nodesRef.current = spaced
     edgesRef.current = nextEdges
     setNodes(spaced)
-    onChange(persist(automation, spaced, nextEdges, viewportRef.current))
-  }, [automation, onChange, setNodes])
+    onChange(persisted)
+  }, [automation, onChange, setNodes, syncHistoryMeta])
+
+  const undo = useCallback(() => {
+    const h = historyRef.current
+    const prevSnap = h.past.pop()
+    if (!prevSnap) return
+    const cur = latestAutomationRef.current
+    h.future.push({
+      nodes: structuredClone(cur.nodes),
+      edges: structuredClone(cur.edges),
+    })
+    h.lastPushAt = 0
+    const rfNodes = toRfNodes(prevSnap.nodes)
+    const rfEdges = prevSnap.edges.map(withEdgeChrome)
+    nodesRef.current = rfNodes
+    edgesRef.current = rfEdges
+    setNodes(rfNodes)
+    setEdges(rfEdges)
+    setSelectedId((sel) => (sel && rfNodes.some((n) => n.id === sel) ? sel : null))
+    syncHistoryMeta()
+    onChange({ ...cur, nodes: prevSnap.nodes, edges: prevSnap.edges, viewport: viewportRef.current })
+  }, [onChange, setEdges, setNodes, syncHistoryMeta])
+
+  const redo = useCallback(() => {
+    const h = historyRef.current
+    const nextSnap = h.future.pop()
+    if (!nextSnap) return
+    const cur = latestAutomationRef.current
+    h.past.push({
+      nodes: structuredClone(cur.nodes),
+      edges: structuredClone(cur.edges),
+    })
+    h.lastPushAt = 0
+    const rfNodes = toRfNodes(nextSnap.nodes)
+    const rfEdges = nextSnap.edges.map(withEdgeChrome)
+    nodesRef.current = rfNodes
+    edgesRef.current = rfEdges
+    setNodes(rfNodes)
+    setEdges(rfEdges)
+    setSelectedId((sel) => (sel && rfNodes.some((n) => n.id === sel) ? sel : null))
+    syncHistoryMeta()
+    onChange({ ...cur, nodes: nextSnap.nodes, edges: nextSnap.edges, viewport: viewportRef.current })
+  }, [onChange, setEdges, setNodes, syncHistoryMeta])
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return
+      const target = event.target as HTMLElement | null
+      if (
+        target
+        && (target.tagName === 'INPUT'
+          || target.tagName === 'TEXTAREA'
+          || target.tagName === 'SELECT'
+          || target.isContentEditable)
+      ) {
+        return
+      }
+      const key = event.key.toLowerCase()
+      if (key === 'z' && !event.shiftKey) {
+        if (historyRef.current.past.length > 0) {
+          event.preventDefault()
+          undo()
+        }
+      } else if ((key === 'z' && event.shiftKey) || (key === 'y' && !event.shiftKey)) {
+        if (historyRef.current.future.length > 0) {
+          event.preventDefault()
+          redo()
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [redo, undo])
 
   const onNodesChange: OnNodesChange<AutomationRfNode> = useCallback((changes) => {
     const moving = new Set(changes.filter((change) => change.type === 'position').map((change) => change.id))
@@ -431,7 +602,7 @@ function EditorInner({
     )
     const nextEdges = addEdge(withEdgeChrome(edge), currentEdges)
     setEdges(nextEdges)
-    commit(currentNodes, nextEdges)
+    commit(currentNodes, nextEdges, { discrete: true })
   }, [automation, commit, setEdges])
 
   const isValidConnection = useCallback((connection: Edge | Connection) => {
@@ -452,16 +623,85 @@ function EditorInner({
     setPicker(null)
     setSelectedId(nodeId)
     setNodes((current) => current.map((node) => ({ ...node, selected: node.id === nodeId })))
-    void rf.fitView?.({ nodes: [{ id: nodeId }], duration: 240, maxZoom: 1.05 })
+    void rf.fitView?.({
+      nodes: [{ id: nodeId }],
+      padding: { top: '80px', bottom: '80px', left: '60px', right: '368px' },
+      duration: 240,
+      maxZoom: 1.05,
+    })
   }, [rf, setNodes])
 
   const tidyLayout = useCallback(() => {
     const nextNodes = autoLayoutNodes(nodesRef.current, edgesRef.current)
-    commit(nextNodes, edgesRef.current)
+    commit(nextNodes, edgesRef.current, { discrete: true })
+    const hasSide = Boolean(historyRunId || picker || selectedId)
     window.requestAnimationFrame(() => {
-      void rf.fitView?.({ padding: 0.22, duration: 240, maxZoom: 1.1 })
+      void rf.fitView?.({
+        padding: hasSide
+          ? { top: '72px', bottom: '68px', left: '48px', right: '368px' }
+          : 0.22,
+        duration: 240,
+        maxZoom: 1.1,
+      })
     })
-  }, [commit, rf])
+  }, [commit, historyRunId, picker, rf, selectedId])
+
+  const buildInitialActionData = useCallback((
+    entry: NodeCatalogEntry,
+    upstreamNode: FlowNodeModel | undefined,
+  ): FlowNodeModel['data'] => {
+    const base = entry.defaultData(t)
+    if (entry.type !== 'action.bot') return base
+    const bots = getBotsSnapshotSync().bots
+    const upstreamBotId = upstreamNode?.type === 'action.bot' ? upstreamNode.data.bot?.botId : undefined
+    const picked = (upstreamBotId ? bots.find((b) => b.id !== upstreamBotId && !b.paused) : undefined)
+      ?? bots.find((b) => !b.paused)
+      ?? bots[0]
+    const defaultPrompt = !upstreamNode || isTriggerType(upstreamNode.type)
+      ? ''
+      : upstreamNode.type === 'action.bot'
+        ? (english
+            ? 'Continue based on the upstream Bot output:\n\n{{output}}'
+            : '请基于上一位数字员工的处理结果继续推进：\n\n{{output}}')
+        : '{{output}}'
+    return {
+      ...base,
+      label: picked?.name ?? base.label,
+      bot: {
+        botId: picked?.id ?? '',
+        mode: 'inline',
+        prompt: defaultPrompt,
+        subject: '',
+        newTopic: false,
+      },
+    }
+  }, [english, t])
+
+  const attachDefaultAgentSlots = useCallback((agentNode: FlowNodeModel) => {
+    if (agentNode.type !== 'action.agent') return { slotNodes: [] as AutomationRfNode[], slotEdges: [] as Edge[] }
+    const rtModel = createFlowNode(
+      'agent.runtime',
+      SLOT_CATALOG.runtime.defaultData(t),
+      slotAttachPosition(agentNode.position, 'runtime', 0),
+    )
+    const ctxModel = createFlowNode(
+      'agent.context',
+      SLOT_CATALOG.context.defaultData(t),
+      slotAttachPosition(agentNode.position, 'context', 0),
+    )
+    return {
+      slotNodes: [rtModel, ctxModel].map((item) => ({
+        id: item.id,
+        type: item.type,
+        position: item.position,
+        data: item.data,
+      })),
+      slotEdges: [
+        withEdgeChrome(connectSlotEdge(rtModel.id, agentNode.id, 'runtime')),
+        withEdgeChrome(connectSlotEdge(ctxModel.id, agentNode.id, 'context')),
+      ],
+    }
+  }, [t])
 
   const addFromCatalog = useCallback((entry: NodeCatalogEntry) => {
     const currentNodes = nodesRef.current
@@ -485,7 +725,7 @@ function EditorInner({
       setSelectedId(node.id)
       setPicker(null)
       pendingAddRef.current = null
-      commit(nextNodes, currentEdges)
+      commit(nextNodes, currentEdges, { discrete: true })
       return
     }
     let intent = pendingAddRef.current
@@ -500,24 +740,26 @@ function EditorInner({
         const at = src && tgt
           ? { x: (src.position.x + tgt.position.x) / 2, y: (src.position.y + tgt.position.y) / 2 }
           : nextNodePosition(model.nodes)
-        const node = createFlowNode(entry.type, entry.defaultData(t), at)
+        const node = createFlowNode(entry.type, buildInitialActionData(entry, src), at)
+        const { slotNodes, slotEdges } = attachDefaultAgentSlots(node)
         const nextNodes: AutomationRfNode[] = [...currentNodes, {
           id: node.id,
           type: node.type,
           position: node.position,
           data: node.data,
-        }]
+        }, ...slotNodes]
         const kept = currentEdges.filter((item) => item.id !== splitEdge.id)
         const nextEdges: Edge[] = [
           ...kept,
           withEdgeChrome(connectNodes(splitEdge.source, node.id, splitEdge.sourceHandle)),
           withEdgeChrome(connectNodes(node.id, splitEdge.target, branchHandles(node.type, node.data)?.[0])),
+          ...slotEdges,
         ]
         setNodes(nextNodes)
         setEdges(nextEdges)
         setSelectedId(node.id)
         setPicker(null)
-        commit(nextNodes, nextEdges)
+        commit(nextNodes, nextEdges, { discrete: true })
         return
       }
       intent = null
@@ -529,27 +771,29 @@ function EditorInner({
     }
 
     const after = intent?.kind === 'after' ? intent : null
+    const upstreamNode = after ? model.nodes.find((item) => item.id === after.nodeId) : undefined
     const node = createFlowNode(
       entry.type,
-      entry.defaultData(t),
+      buildInitialActionData(entry, upstreamNode),
       after?.at ?? nextNodePosition(model.nodes, after?.nodeId, after?.handle),
     )
+    const { slotNodes, slotEdges } = attachDefaultAgentSlots(node)
     const nextNodes: AutomationRfNode[] = [...currentNodes, {
       id: node.id,
       type: node.type,
       position: node.position,
       data: node.data,
-    }]
-    let nextEdges = currentEdges
+    }, ...slotNodes]
+    let nextEdges = slotEdges.length ? [...currentEdges, ...slotEdges] : currentEdges
     if (after && canConnect(after.nodeId, node.id, [...model.nodes, node], model.edges, after.handle)) {
-      nextEdges = [...currentEdges, withEdgeChrome(connectNodes(after.nodeId, node.id, after.handle))]
-      setEdges(nextEdges)
+      nextEdges = [...nextEdges, withEdgeChrome(connectNodes(after.nodeId, node.id, after.handle))]
     }
+    if (nextEdges !== currentEdges) setEdges(nextEdges)
     setNodes(nextNodes)
     setSelectedId(node.id)
     setPicker(null)
-    commit(nextNodes, nextEdges)
-  }, [automation, commit, selectedId, setEdges, setNodes, t])
+    commit(nextNodes, nextEdges, { discrete: true })
+  }, [attachDefaultAgentSlots, automation, buildInitialActionData, commit, selectedId, setEdges, setNodes, t])
 
   const patchSelected = useCallback((next: FlowNodeModel) => {
     const nextNodes = nodesRef.current.map((node) =>
@@ -576,7 +820,7 @@ function EditorInner({
     setNodes(nextNodes)
     setEdges(nextEdges)
     setSelectedId((current) => (current && drop.has(current) ? null : current))
-    commit(nextNodes, nextEdges)
+    commit(nextNodes, nextEdges, { discrete: true })
   }, [commit, setEdges, setNodes])
 
   const toggleNodeDisabled = useCallback((nodeId: string) => {
@@ -586,13 +830,13 @@ function EditorInner({
         : node,
     )
     setNodes(nextNodes)
-    commit(nextNodes, edgesRef.current)
+    commit(nextNodes, edgesRef.current, { discrete: true })
   }, [commit, setNodes])
 
   const deleteEdge = useCallback((edgeId: string) => {
     const nextEdges = edgesRef.current.filter((edge) => edge.id !== edgeId)
     setEdges(nextEdges)
-    commit(nodesRef.current, nextEdges)
+    commit(nodesRef.current, nextEdges, { discrete: true })
   }, [commit, setEdges])
 
   const startingRef = useRef(false)
@@ -675,7 +919,7 @@ function EditorInner({
     setNodes(nextNodes)
     setEdges(nextEdges)
     setSelectedId(node.id)
-    commit(nextNodes, nextEdges)
+    commit(nextNodes, nextEdges, { discrete: true })
   }, [automation, commit, setEdges, setNodes, t])
 
   const canvasChrome = useMemo((): CanvasChrome => {
@@ -1043,7 +1287,7 @@ function EditorInner({
                 pendingAddRef.current = null
               }}
               onPaneClick={closeSheet}
-              onNodeDragStop={() => commit(nodesRef.current, edgesRef.current)}
+              onNodeDragStop={() => commit(nodesRef.current, edgesRef.current, { discrete: true })}
               onNodesDelete={(deleted) => {
                 const ids = new Set(deleted.map((node) => node.id))
                 for (const node of deleted) {
@@ -1059,13 +1303,13 @@ function EditorInner({
                 setSelectedId((prev) => (prev && ids.has(prev) ? null : prev))
                 setNodes(nextNodes)
                 setEdges(nextEdges)
-                commit(nextNodes, nextEdges)
+                commit(nextNodes, nextEdges, { discrete: true })
               }}
               onEdgesDelete={(deleted) => {
                 const ids = new Set(deleted.map((edge) => edge.id))
                 const nextEdges = edgesRef.current.filter((edge) => !ids.has(edge.id))
                 setEdges(nextEdges)
-                commit(nodesRef.current, nextEdges)
+                commit(nodesRef.current, nextEdges, { discrete: true })
               }}
               defaultViewport={defaultViewport}
               onMoveEnd={(_, viewport) => {
@@ -1090,7 +1334,16 @@ function EditorInner({
               colorMode={dark ? 'dark' : 'light'}
             >
               <Background variant={BackgroundVariant.Dots} gap={22} size={1.25} />
-              <CanvasDock hasNodes={nodes.length > 0} english={english} onTidyLayout={tidyLayout} />
+              <CanvasDock
+                hasNodes={nodes.length > 0}
+                sheetOpen={sheetOpen}
+                english={english}
+                canUndo={historyMeta.canUndo}
+                canRedo={historyMeta.canRedo}
+                onUndo={undo}
+                onRedo={redo}
+                onTidyLayout={tidyLayout}
+              />
             </ReactFlow>
           </NodeRunStatusContext.Provider>
           </ValidationContext.Provider>

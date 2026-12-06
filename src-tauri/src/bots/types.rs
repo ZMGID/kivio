@@ -196,6 +196,9 @@ pub struct BotSummary {
     pub bot: Bot,
     pub home_path: String,
     pub soul_summary: Option<String>,
+    pub soul_signature: String,
+    pub memory_signature: String,
+    pub items_last_event_id: i64,
     pub needs_you_count: usize,
     pub working_count: usize,
     pub waiting_count: usize,
@@ -252,8 +255,16 @@ pub struct BotUpdateInput {
     #[serde(default)]
     pub items_stale_days: Option<u32>,
     /// `Some(Some(slot))` sets connector, `Some(None)` clears connector, `None` leaves unchanged.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub connector: Option<Option<BotConnectorSlot>>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -372,6 +383,7 @@ pub struct BotItemQuestion {
 pub enum BotItemLinkKind {
     Delegation,
     Schedule,
+    Automation,
     Url,
     File,
 }
@@ -381,6 +393,7 @@ impl BotItemLinkKind {
         match self {
             Self::Delegation => "delegation",
             Self::Schedule => "schedule",
+            Self::Automation => "automation",
             Self::Url => "url",
             Self::File => "file",
         }
@@ -390,6 +403,7 @@ impl BotItemLinkKind {
         match raw {
             "delegation" => Some(Self::Delegation),
             "schedule" => Some(Self::Schedule),
+            "automation" => Some(Self::Automation),
             "url" => Some(Self::Url),
             "file" => Some(Self::File),
             _ => None,
@@ -403,6 +417,8 @@ pub struct BotItemLink {
     pub kind: BotItemLinkKind,
     #[serde(rename = "ref")]
     pub target_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_conversation_id: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
     pub added_event_id: i64,
@@ -489,4 +505,41 @@ pub struct BotMemoryHistoryEntry {
     #[serde(default)]
     pub undone_by: Option<String>,
     pub created_at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bot_update_connector_distinguishes_omitted_null_and_value() {
+        let omitted: BotUpdateInput = serde_json::from_value(json!({ "name": "A" })).unwrap();
+        assert!(omitted.connector.is_none());
+
+        let cleared: BotUpdateInput = serde_json::from_value(json!({ "connector": null })).unwrap();
+        assert_eq!(cleared.connector, Some(None));
+
+        let assigned: BotUpdateInput = serde_json::from_value(json!({
+            "connector": {
+                "kind": "feishu",
+                "enabled": true,
+                "displayName": "Feishu",
+                "sessionRouting": "home_chat",
+                "allowedSenders": [],
+                "requireApprovalForUnknown": true
+            }
+        }))
+        .unwrap();
+        assert!(matches!(assigned.connector, Some(Some(_))));
+    }
+
+    #[test]
+    fn bot_item_link_kind_round_trips_automation() {
+        assert_eq!(BotItemLinkKind::Automation.as_str(), "automation");
+        assert_eq!(
+            BotItemLinkKind::from_db("automation"),
+            Some(BotItemLinkKind::Automation)
+        );
+    }
 }

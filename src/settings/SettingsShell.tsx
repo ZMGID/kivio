@@ -31,10 +31,10 @@ import { useSettingsUpdateController } from './useSettingsUpdateController'
 import { useSettingsOcrDownloads } from './useSettingsOcrDownloads'
 import { useSettingsPermissions } from './useSettingsPermissions'
 import { applyProviderDraftIntent, type ProviderDraftIntent } from './providerDraftIntents'
-import { i18n, type Lang } from '../components/i18n'
+import { i18n, LangContext, type Lang } from '../components/i18n'
 import {
   GeneralIcon, HotkeysIcon, TranslateIcon, LensIcon, ChatIcon, MemoryIcon, MixerIcon,
-  CliIcon, ComputerIcon, WebSearchIcon, SessionsIcon, UsageIcon, ProvidersIcon, AboutIcon, HooksIcon,
+  CliIcon, ComputerIcon, WebSearchIcon, SessionsIcon, UsageIcon, ProvidersIcon, AboutIcon, HooksIcon, PluginIcon,
 } from './NavIcons'
 import { formatHotkeyError, getPlatform } from './utils'
 import { type ProviderPreset } from './providerPresets'
@@ -79,7 +79,7 @@ import {
 } from './components'
 import { WebSearchPanel } from './WebSearchPanel'
 
-export type SettingsTab = 'general' | 'themes' | 'hotkeys' | 'translate' | 'lens' | 'chat' | 'memory' | 'mixer' | 'externalAgents' | 'computerControl' | 'hooks' | 'webSearch' | 'sessions' | 'usage' | 'providers' | 'backup' | 'about'
+import type { SettingsTab } from './public/tabs'
 
 type SettingsData = SettingsType
 // UI 字号：以 px 展示、以整体缩放（zoom）实现。CSS 全是 px 硬编码，做不了真正的 rem 基准字号，
@@ -94,12 +94,14 @@ export interface SettingsShellProps {
   reserveTrafficLightSpace?: boolean
   /** 打开设置面板时选中的侧栏项（如 Chat 内嵌设置默认 AI 客户端） */
   initialTab?: SettingsTab
+  onTabChange?: (tab: SettingsTab) => void
   /** embedded 单页模式：隐藏左侧设置导航，只显示 initialTab 对应页（如从扩展点「知识库」进入） */
   hideNav?: boolean
   /** embedded 左栏底部槽位（聊天窗口放账号行，与聊天侧栏一致）。 */
   navFooter?: ReactNode
   /** Chat 宿主提供的领域视图；设置只决定它们出现的位置。 */
   renderSessionCenter?: (lang: Lang) => ReactNode
+  renderPluginCenter?: (lang: Lang) => ReactNode
   renderReleaseNotes: (markdown: string) => ReactNode
 }
 
@@ -144,7 +146,7 @@ function resolveEffectiveChatMaxOutput(settings: SettingsData, fallbackTokens: n
  * 设置面板主组件（standalone / embedded 双宿主）
  */
 export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>(function SettingsShell(
-  { variant, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, hideNav = false, navFooter, renderSessionCenter, renderReleaseNotes },
+  { variant, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, onTabChange, hideNav = false, navFooter, renderSessionCenter, renderPluginCenter, renderReleaseNotes },
   ref,
 ) {
   const onSettingsChangeRef = useRef(onSettingsChange)
@@ -170,15 +172,17 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     })
   }, [editorController])
   const [appVersion, setAppVersion] = useState('')
-  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'general')
+  const [localTab, setLocalTab] = useState<SettingsTab>(initialTab ?? 'general')
+  const activeTab = onTabChange ? initialTab ?? 'general' : localTab
+  const selectTab = onTabChange ?? setLocalTab
 
   const [themeDraft, setThemeDraft] = useState<ThemeDefinition | null>(null)
   const [customProxyDraft, setCustomProxyDraft] = useState<CustomProxyDraft | null>(null)
   const [usageView, setUsageView] = useState<'app' | 'limits' | 'calls' | 'debug'>('app')
   const [usageHeaderActionsHost, setUsageHeaderActionsHost] = useState<HTMLDivElement | null>(null)
   useEffect(() => {
-    if (initialTab) setActiveTab(initialTab)
-  }, [initialTab])
+    if (initialTab && !onTabChange) setLocalTab(initialTab)
+  }, [initialTab, onTabChange])
   // 热键被占用未能注册的警告（保存已成功，只是提醒，不阻断）。
   const [saveWarning, setSaveWarning] = useState('')
   const hotkeyRecorder = useSettingsHotkeyRecorder((update) => editorController.edit(update))
@@ -877,6 +881,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
         { id: 'webSearch' as const, label: t.tabWebSearch, icon: WebSearchIcon },
         { id: 'computerControl' as const, label: zh ? '电脑操控' : 'Computer control', icon: ComputerIcon },
         { id: 'hooks' as const, label: t.tabHooks, icon: HooksIcon },
+        { id: 'plugins' as const, label: t.chatNavPlugins, icon: PluginIcon },
       ],
     },
     {
@@ -961,6 +966,10 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       title: t.tabHooks,
       subtitle: t.hooksPageSubtitle,
     },
+    plugins: {
+      title: t.chatNavPlugins,
+      subtitle: '',
+    },
     sessions: {
       title: t.tabSessions,
       subtitle: t.chatSessionSubtitle,
@@ -1008,7 +1017,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 return (
                   <SidebarNavItem
                     key={item.id}
-                    onClick={() => setActiveTab(item.id)}
+                    onClick={() => selectTab(item.id)}
                     active={activeTab === item.id}
                     icon={<Icon size={18} strokeWidth={1.75} />}
                     label={item.label}
@@ -1031,7 +1040,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setActiveTab(item.id)}
+                    onClick={() => selectTab(item.id)}
                     className={`kv-nav-item ${activeTab === item.id ? 'active' : ''}`}
                     data-tauri-drag-region="false"
                   >
@@ -1048,50 +1057,55 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       </>
     )
 
+  const isPluginsTab = activeTab === 'plugins'
   const settingsMain = (
-        <main className={`kv-content ${variant === 'embedded' ? 'settings-embedded-main' : ''}${activeTab === 'sessions' ? ' kv-content--wide' : activeTab === 'usage' ? ' kv-content--usage' : ''}`}>
-          <header
-            className={`kv-page-header ${variant === 'embedded' ? 'settings-embedded-header' : ''}${activeTab === 'usage' ? ' kv-page-header--usage' : ''}`}
-            onMouseDown={handleSettingsDragMouseDown}
-          >
-            <div className={activeTab === 'usage' ? 'settings-usage-title' : undefined}>
-              <div className={activeTab === 'usage' ? 'usage-header-bar' : 'flex items-center gap-3'}>
-                <div className="kv-page-title">{pageMeta[activeTab].title}</div>
-                {activeTab === 'usage' && (
-                  <>
-                    <div className="usage-nav-tabs" role="tablist" aria-label={pageMeta.usage.title} data-tauri-drag-region="false">
-                      {([
-                        { id: 'app' as const, label: lang === 'zh' ? '应用用量' : 'App usage' },
-                        { id: 'limits' as const, label: t.cliLimitsTitle },
-                        { id: 'calls' as const, label: lang === 'zh' ? '调用明细' : 'Call details' },
-                        { id: 'debug' as const, label: lang === 'zh' ? '请求调试' : 'Request debug' },
-                      ]).map(option => (
-                        <button
-                          key={option.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={usageView === option.id}
-                          className={`usage-nav-tab${usageView === option.id ? ' active' : ''}`}
-                          onClick={() => setUsageView(option.id)}
-                          data-tauri-drag-region="false"
-                        >
-                          {option.label}
-                        </button>
-                      ))}
-                    </div>
-                    <div ref={setUsageHeaderActionsHost} className="usage-header-actions" data-tauri-drag-region="false" />
-                  </>
-                )}
+        <main className={`kv-content ${variant === 'embedded' ? 'settings-embedded-main' : ''}${activeTab === 'sessions' ? ' kv-content--wide' : activeTab === 'usage' ? ' kv-content--usage' : isPluginsTab ? ' kv-content--plugins' : ''}`}>
+          {isPluginsTab ? (
+            <div className="settings-plugins-drag-strip" onMouseDown={handleSettingsDragMouseDown} />
+          ) : (
+            <header
+              className={`kv-page-header ${variant === 'embedded' ? 'settings-embedded-header' : ''}${activeTab === 'usage' ? ' kv-page-header--usage' : ''}`}
+              onMouseDown={handleSettingsDragMouseDown}
+            >
+              <div className={activeTab === 'usage' ? 'settings-usage-title' : undefined}>
+                <div className={activeTab === 'usage' ? 'usage-header-bar' : 'flex items-center gap-3'}>
+                  <div className="kv-page-title">{pageMeta[activeTab].title}</div>
+                  {activeTab === 'usage' && (
+                    <>
+                      <div className="usage-nav-tabs" role="tablist" aria-label={pageMeta.usage.title} data-tauri-drag-region="false">
+                        {([
+                          { id: 'app' as const, label: lang === 'zh' ? '应用用量' : 'App usage' },
+                          { id: 'limits' as const, label: t.cliLimitsTitle },
+                          { id: 'calls' as const, label: lang === 'zh' ? '调用明细' : 'Call details' },
+                          { id: 'debug' as const, label: lang === 'zh' ? '请求调试' : 'Request debug' },
+                        ]).map(option => (
+                          <button
+                            key={option.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={usageView === option.id}
+                            className={`usage-nav-tab${usageView === option.id ? ' active' : ''}`}
+                            onClick={() => setUsageView(option.id)}
+                            data-tauri-drag-region="false"
+                          >
+                            {option.label}
+                          </button>
+                        ))}
+                      </div>
+                      <div ref={setUsageHeaderActionsHost} className="usage-header-actions" data-tauri-drag-region="false" />
+                    </>
+                  )}
+                </div>
+                {pageMeta[activeTab].subtitle ? (
+                  <div className="kv-page-sub">{pageMeta[activeTab].subtitle}</div>
+                ) : null}
               </div>
-              {pageMeta[activeTab].subtitle ? (
-                <div className="kv-page-sub">{pageMeta[activeTab].subtitle}</div>
-              ) : null}
-            </div>
-            {pageMeta[activeTab].right ? <div className="kv-page-header-right">{pageMeta[activeTab].right}</div> : null}
-          </header>
+              {pageMeta[activeTab].right ? <div className="kv-page-header-right">{pageMeta[activeTab].right}</div> : null}
+            </header>
+          )}
 
           <div
-            className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' ? ' kv-scroll--fill' : ''}`}
+            className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' || isPluginsTab ? ' kv-scroll--fill' : ''}${isPluginsTab ? ' kv-scroll--plugins' : ''}`}
           >
             {activeTab === 'backup' && <BackupSection controller={settingsBackup} lang={lang} />}
 
@@ -1290,6 +1304,12 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 hooks={settings.chatTools.hooks ?? []}
                 onChange={(hooks) => updateChatTools({ hooks })}
               />
+            )}
+
+            {activeTab === 'plugins' && renderPluginCenter && (
+              <LangContext.Provider value={lang}>
+                {renderPluginCenter(lang)}
+              </LangContext.Provider>
             )}
 
             {activeTab === 'sessions' && renderSessionCenter?.(lang)}

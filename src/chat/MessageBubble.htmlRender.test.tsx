@@ -122,7 +122,12 @@ describe('HTML render timeline', () => {
     }
     const { unmount } = render(<MessageBubble message={mcpMessage} conversationId="conv_1" />)
     const frame = await screen.findByTitle('Beijing Weather')
-    expect(load).toHaveBeenCalledWith('srv-weather', 'ui://weather/widget')
+    expect(load).toHaveBeenCalledWith({
+      conversationId: 'conv_1',
+      originToolCallId: 'app-tool',
+      serverId: 'srv-weather',
+      resourceUri: 'ui://weather/widget',
+    })
     expect(frame.closest('[aria-label="过程分组"]')).toBeNull()
     unmount()
     expect(release).toHaveBeenCalledWith('mcp-app-1')

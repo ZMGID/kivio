@@ -1,4 +1,5 @@
 //! Token boundaries shared by native skill activation and external CLI dispatch.
+use super::types::AgentRuntimeKind;
 use std::ops::Range;
 
 fn boundary(c: char) -> bool {
@@ -61,13 +62,30 @@ pub(crate) fn command_ranges(content: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-pub(crate) fn goal_objective(content: &str) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BuiltinGoalCommand {
+    Empty,
+    Start(String),
+}
+
+pub(super) fn builtin_goal_command(
+    runtime: AgentRuntimeKind,
+    content: &str,
+) -> Option<BuiltinGoalCommand> {
+    // A CLI can advertise commands with the same name and owns their semantics.
+    if runtime != AgentRuntimeKind::Builtin {
+        return None;
+    }
     let range = command_ranges(content)
         .into_iter()
         .find(|range| content[range.clone()].eq_ignore_ascii_case("/goal"))?;
     let objective = format!("{}{}", &content[..range.start], &content[range.end..]);
     let objective = objective.trim();
-    (!objective.is_empty()).then(|| objective.to_owned())
+    Some(if objective.is_empty() {
+        BuiltinGoalCommand::Empty
+    } else {
+        BuiltinGoalCommand::Start(objective.to_owned())
+    })
 }
 
 #[cfg(test)]
@@ -97,15 +115,34 @@ mod tests {
 
     #[test]
     fn goal_can_be_inserted_in_the_middle_without_losing_surrounding_task() {
+        let parse = |text| builtin_goal_command(AgentRuntimeKind::Builtin, text);
         assert_eq!(
-            goal_objective("请完成/goal 这个任务").as_deref(),
-            Some("请完成 这个任务")
+            parse("请完成/goal 这个任务"),
+            Some(BuiltinGoalCommand::Start("请完成 这个任务".into()))
         );
         assert_eq!(
-            goal_objective("/goal existing task").as_deref(),
-            Some("existing task")
+            parse("/goal existing task"),
+            Some(BuiltinGoalCommand::Start("existing task".into()))
         );
-        assert!(goal_objective("/goal").is_none());
-        assert!(goal_objective("`/goal` examples").is_none());
+        assert_eq!(parse(" /GOAL "), Some(BuiltinGoalCommand::Empty));
+        assert_eq!(parse("`/goal` examples"), None);
+    }
+
+    #[test]
+    fn external_and_chat_messages_do_not_enter_builtin_goal_handling() {
+        for runtime in [AgentRuntimeKind::External, AgentRuntimeKind::Chat] {
+            for text in [
+                "/goal",
+                "/goal pause",
+                "/goal inspect",
+                "请完成/goal 这个任务",
+            ] {
+                assert_eq!(
+                    builtin_goal_command(runtime, text),
+                    None,
+                    "{runtime:?}: {text}"
+                );
+            }
+        }
     }
 }

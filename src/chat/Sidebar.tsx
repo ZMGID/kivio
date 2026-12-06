@@ -7,7 +7,7 @@ import { save } from '@tauri-apps/plugin-dialog'
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Search, Settings, SquarePen } from 'lucide-react'
 import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
 import { HighlightText } from './searchHighlight'
-import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, PluginIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
+import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
 import { ConversationList, type SidebarWaitKind } from './ConversationList'
 import { watchPendingDelegationParents } from './delegation'
 import { useTauriEvent } from './hooks/useTauriEvent'
@@ -180,6 +180,9 @@ function overlayOptimisticConversation(
   if (!real) return optimistic
   const nextPinned = Boolean(real.pinned)
   const pinChanged = nextPinned !== Boolean(optimistic.pinned)
+  const realBotId = conversationBotId(real)
+  const optBotId = conversationBotId(optimistic)
+  const botChanged = Boolean(realBotId && realBotId !== optBotId)
   const optimisticStillAuto =
     isPlaceholderTitle(optimistic.title)
     || isProvisionalTitle(optimistic.title, optimistic.preview)
@@ -188,11 +191,12 @@ function overlayOptimisticConversation(
     && !isPlaceholderTitle(real.title)
     && !isProvisionalTitle(real.title, real.preview)
   const titleChanged = optimisticStillAuto && realHasGeneratedTitle && real.title !== optimistic.title
-  if (!pinChanged && !titleChanged) return optimistic
+  if (!pinChanged && !titleChanged && !botChanged) return optimistic
   return {
     ...optimistic,
     pinned: nextPinned,
     ...(titleChanged ? { title: real.title } : {}),
+    ...(botChanged ? { bot_id: realBotId, botId: realBotId } : {}),
   }
 }
 
@@ -796,6 +800,15 @@ export const Sidebar = memo(function Sidebar({
   }, [pendingParents, delegatedParents, generatingConversationIds, interactionWaits])
   const { tasks: scheduledTasks } = useScheduledTasks()
   const { bots } = useBotsSnapshot()
+  const botHomeIds = useMemo(
+    () => new Set(bots.map((b) => b.homeConversationId).filter((id): id is string => Boolean(id))),
+    [bots],
+  )
+  const isBotConversation = useCallback(
+    (conv: ConversationListItem): boolean =>
+      Boolean(conversationBotId(conv) || botHomeIds.has(conv.id)),
+    [botHomeIds],
+  )
   const scheduledTaskNamesByConversation = useMemo(() => {
     const names = new Map<string, string[]>()
     for (const task of scheduledTasks ?? []) {
@@ -1321,8 +1334,8 @@ export const Sidebar = memo(function Sidebar({
 
   const handleClearAllConversations = async () => {
     const targetConversations = flatView ? flatConversations : selectedProject
-      ? conversations.filter((conv) => conversationBelongsToProject(conv, selectedProject))
-      : conversations.filter((conv) => !conversationBotId(conv))
+      ? conversations.filter((conv) => !isBotConversation(conv) && conversationBelongsToProject(conv, selectedProject))
+      : conversations.filter((conv) => !isBotConversation(conv))
     if (targetConversations.length === 0) return
     const confirmText = flatView
       ? t.chatSidebarClearConfirm
@@ -1396,8 +1409,8 @@ export const Sidebar = memo(function Sidebar({
   const projectConversationMap = useMemo(() => {
     const map = new Map<string, ConversationListItem[]>()
     projects.forEach((project) => {
-      const inProject = visibleConversations.filter((conversation) =>
-        conversationBelongsToProject(conversation, project),
+      const inProject = visibleConversations.filter(
+        (conversation) => !isBotConversation(conversation) && conversationBelongsToProject(conversation, project),
       )
       // 手动拖拽顺序之上，置顶会话始终压在分组顶部。
       map.set(
@@ -1408,7 +1421,7 @@ export const Sidebar = memo(function Sidebar({
       )
     })
     return map
-  }, [conversationPins, projects, visibleConversations])
+  }, [conversationPins, isBotConversation, projects, visibleConversations])
 
   const visibleProjects = projects
 
@@ -1440,6 +1453,8 @@ export const Sidebar = memo(function Sidebar({
   const conversationDrag = useInsertionReorder({
     listRef: groupScrollRef,
     rowSelector: '.kv-conv-row',
+    // 会话标题主要用来点击切换，给触控板按下时的轻微滑动留出余量。
+    verticalDragThreshold: 12,
     onDrop: (id, toIndex, groupId) => {
       if (!groupId) return
       const nextPins = withPinAt(conversationPins[groupId] ?? [], id, toIndex)
@@ -1501,7 +1516,8 @@ export const Sidebar = memo(function Sidebar({
         partitionPinnedFirst(
           applyConversationPins(
             visibleConversations.filter(
-              (conversation) => (conversation.set_id ?? conversation.setId) === set.id,
+              (conversation) =>
+                !isBotConversation(conversation) && (conversation.set_id ?? conversation.setId) === set.id,
             ),
             conversationPins[set.id] ?? [],
           ),
@@ -1509,17 +1525,17 @@ export const Sidebar = memo(function Sidebar({
       )
     })
     return map
-  }, [conversationPins, sets, visibleConversations])
+  }, [conversationPins, isBotConversation, sets, visibleConversations])
 
   // 「最近」标签：跨集/项目的全部普通对话（严格排除 Bot 对话），置顶在前、再按更新时间倒序。
   const recentConversations = useMemo(
     () =>
       partitionPinnedFirst(
         visibleConversations
-          .filter((c) => !conversationBotId(c))
+          .filter((c) => !isBotConversation(c))
           .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)),
       ),
-    [visibleConversations],
+    [isBotConversation, visibleConversations],
   )
 
   const flatScopeOptions = [
@@ -1614,8 +1630,8 @@ export const Sidebar = memo(function Sidebar({
   }, [normalizedSearchQuery, projects, visibleConversations, fullSearchResults])
 
   const clearableConversationCount = flatView ? flatConversations.length : selectedProject
-    ? conversations.filter((conv) => conversationBelongsToProject(conv, selectedProject)).length
-    : conversations.filter((conv) => !conversationBotId(conv)).length
+    ? conversations.filter((conv) => !isBotConversation(conv) && conversationBelongsToProject(conv, selectedProject)).length
+    : conversations.filter((conv) => !isBotConversation(conv)).length
 
   const allVisibleProjectsCollapsed = visibleProjects.length > 0 &&
     visibleProjects.every((project) => collapsedProjectIds.has(project.id))
@@ -1711,12 +1727,6 @@ export const Sidebar = memo(function Sidebar({
           </IconButton>
         </div>
         <NavRow
-          icon={<PluginIcon size={18} strokeWidth={1.75} />}
-          label={t.chatNavPlugins}
-          onClick={() => onOpenExtensionsItem('plugins')}
-          active={extensionsActive === 'plugins'}
-        />
-        <NavRow
           icon={<TasksIcon size={18} strokeWidth={1.75} />}
           label={t.chatNavTasks}
           onClick={() => onOpenExtensionsItem('tasks')}
@@ -1724,12 +1734,12 @@ export const Sidebar = memo(function Sidebar({
         />
         <ExtensionsNav
           entries={extensionEntries}
-          activeItem={extensionsActive === 'plugins' || extensionsActive === 'tasks' ? null : extensionsActive}
+          activeItem={extensionsActive === 'tasks' ? null : extensionsActive}
           onSelectItem={onOpenExtensionsItem}
         />
       </nav>
 
-      <div className="mx-2 border-t border-neutral-200/90" />
+      <div className="mx-2 border-t border-[color-mix(in_srgb,var(--text)_8%,transparent)]" />
 
       <SidebarBotsSection
         lang={lang}
@@ -1771,7 +1781,7 @@ export const Sidebar = memo(function Sidebar({
           </div>
         ) : (
           <>
-            <div className={flatView ? 'flex items-center justify-between px-2 py-1' : 'flex flex-wrap items-center justify-between gap-y-1 px-2 pb-1 pt-3'}>
+            <div className={flatView ? 'flex items-center justify-between px-2 py-1' : 'flex flex-wrap items-center justify-between gap-y-1 px-2 pt-1.5'}>
               {flatView ? (
                 <Select
                   className="min-w-0 flex-1"

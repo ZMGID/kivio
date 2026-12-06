@@ -1,8 +1,11 @@
-import type { ReactNode } from 'react'
-import { Play, Plus, Trash2 } from 'lucide-react'
+import { useEffect, useState, type ReactNode } from 'react'
+import { Play, Plus, Sparkles, Trash2 } from 'lucide-react'
 import { Button, IconButton } from '../../components/Button'
-import { FieldBlock, Input, KeyBadge, Select, TextArea, Toggle } from '../../settings/public/controls'
+import { FieldBlock, HotkeyInput, Input, Select, TextArea, Toggle } from '../../settings/public/controls'
+import { buildHotkey } from '../../settings/public/hotkeys'
 import { useLang, useT } from '../../components/i18n'
+import { BotAvatar } from '../bots/BotAvatar'
+import { resolveBotByRef, useBotsSnapshot } from '../bots/botsStore'
 import { catalogEntry } from './nodeCatalog'
 import { AgentInspector } from './AgentInspector'
 import {
@@ -17,6 +20,8 @@ import {
   MAX_SWITCH_CASES,
   type AgentSlot,
   type Automation,
+  type BotNodeData,
+  type BotNodeMode,
   type ClipboardOp,
   type CommandData,
   type FileOp,
@@ -26,6 +31,34 @@ import {
   type SwitchCase,
 } from '../../api/automationContracts'
 import { isAttachmentType } from './nodeSemantics'
+
+function appendOutputToken(current: string): string {
+  if (!current) return '{{output}}'
+  if (current.endsWith('{{output}}')) return current
+  const sep = current.endsWith('\n') || current.endsWith(' ') ? '' : '\n\n'
+  return `${current}${sep}{{output}}`
+}
+
+function QuickOutputButton({
+  english,
+  onInsert,
+}: {
+  english: boolean
+  onInsert: () => void
+}) {
+  return (
+    <div className="kv-automation-quick-vars">
+      <button
+        type="button"
+        className="kv-automation-quick-var"
+        onClick={onInsert}
+      >
+        <Sparkles size={11} strokeWidth={2} aria-hidden />
+        <span>{english ? '+ {{output}} (previous step)' : '+ 插入 {{output}}（上一步结果）'}</span>
+      </button>
+    </div>
+  )
+}
 
 function InspectorSection({ title, children }: { title: string, children: ReactNode }) {
   return (
@@ -58,10 +91,13 @@ export function NodeInspector({
   const t = useT()
   const english = useLang() === 'en'
   const say = (zh: string, en: string) => (english ? en : zh)
+  const { bots } = useBotsSnapshot()
+  const [recordingHotkey, setRecordingHotkey] = useState(false)
   const entry = catalogEntry(node.type)
   const patchData = (data: FlowNode['data']) => onChange({ ...node, data })
   const slot = slotForNodeType(node.type)
-  const usesTemplates = node.type === 'action.notify'
+  const usesTemplates = node.type === 'action.bot'
+    || node.type === 'action.notify'
     || node.type === 'action.http'
     || node.type === 'action.set'
     || node.type === 'action.clipboard'
@@ -71,6 +107,7 @@ export function NodeInspector({
     || node.type === 'logic.switch'
   const hasParams = node.type === 'trigger.schedule'
     || node.type === 'trigger.hotkey'
+    || node.type === 'action.bot'
     || node.type === 'action.notify'
     || node.type === 'action.http'
     || node.type === 'logic.if'
@@ -102,10 +139,45 @@ export function NodeInspector({
     { value: 'equals', label: t.chatAutomationIfEquals },
     { value: 'notEmpty', label: t.chatAutomationIfNotEmpty },
   ]
-  const hotkeyKeys = (node.data.hotkey?.accelerator ?? '')
-    .split('+')
-    .map((key) => key.trim())
-    .filter(Boolean)
+  const botData: BotNodeData = {
+    botId: node.data.bot?.botId ?? '',
+    mode: node.data.bot?.mode ?? 'inline',
+    prompt: node.data.bot?.prompt ?? '',
+    subject: node.data.bot?.subject ?? '',
+    newTopic: node.data.bot?.newTopic ?? false,
+  }
+  const selectedBot = botData.botId
+    ? resolveBotByRef(bots, { id: botData.botId, name: botData.botId }) ?? null
+    : null
+  const patchBot = (next: Partial<BotNodeData>, nextLabel?: string) =>
+    patchData({
+      ...node.data,
+      ...(nextLabel !== undefined ? { label: nextLabel } : {}),
+      bot: { ...botData, ...next },
+    })
+
+  useEffect(() => {
+    setRecordingHotkey(false)
+  }, [node.id])
+
+  useEffect(() => {
+    if (!recordingHotkey || node.type !== 'trigger.hotkey') return
+    const onKeyDown = (event: KeyboardEvent) => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.key === 'Escape') {
+        setRecordingHotkey(false)
+        return
+      }
+      const built = buildHotkey(event)
+      if (!built) return
+      patchData({ ...node.data, hotkey: { accelerator: built } })
+      setRecordingHotkey(false)
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recordingHotkey, node.id, node.type, node.data])
 
   return (
     <div className="kv-automation-inspector">
@@ -176,7 +248,12 @@ export function NodeInspector({
       ) : null}
 
       {slot ? (
-        <AgentInspector node={node} onChange={onChange} slot={slot} />
+        <AgentInspector
+          node={node}
+          graph={graph}
+          onChange={onChange}
+          slot={slot}
+        />
       ) : null}
 
       {hasParams ? (
@@ -208,7 +285,7 @@ export function NodeInspector({
                 <FieldBlock label={t.chatAutomationScheduleEvery}>
                   <Input
                     type="number"
-                    min={5}
+                    min={1}
                     max={1440}
                     value={String(node.data.schedule.intervalMinutes)}
                     onChange={(value) =>
@@ -216,7 +293,7 @@ export function NodeInspector({
                         ...node.data,
                         schedule: {
                           ...node.data.schedule!,
-                          intervalMinutes: Math.min(1440, Math.max(5, Number(value) || 60)),
+                          intervalMinutes: Math.min(1440, Math.max(1, Number(value) || 60)),
                         },
                       })
                     }
@@ -270,22 +347,131 @@ export function NodeInspector({
 
           {node.type === 'trigger.hotkey' ? (
             <FieldBlock label={t.chatAutomationHotkey}>
-              <Input
-                mono
+              <HotkeyInput
                 value={node.data.hotkey?.accelerator ?? ''}
-                placeholder="Control+Shift+A"
-                onChange={(accelerator) =>
-                  patchData({ ...node.data, hotkey: { accelerator } })
-                }
+                placeholder={say('点击右侧“录制”按下组合键', 'Click Record and press shortcut')}
+                recording={recordingHotkey}
+                onToggleRecording={() => setRecordingHotkey((prev) => !prev)}
+                recordLabel={say('录制', 'Record')}
+                recordingLabel={say('取消', 'Cancel')}
+                recordingPlaceholder={say('请按下组合键（Esc 取消）…', 'Press shortcut (Esc to cancel)…')}
+                onClear={() => patchData({ ...node.data, hotkey: { accelerator: '' } })}
+                clearLabel={say('清除热键', 'Clear hotkey')}
               />
-              {hotkeyKeys.length > 0 ? (
-                <div className="kv-automation-hotkey-preview" aria-hidden>
-                  {hotkeyKeys.map((key, index) => (
-                    <KeyBadge key={`${key}-${index}`}>{key}</KeyBadge>
-                  ))}
-                </div>
-              ) : null}
             </FieldBlock>
+          ) : null}
+
+          {node.type === 'action.bot' ? (
+            <>
+              <FieldBlock label={say('选择数字员工', 'Select Bot')}>
+                {bots.length === 0 ? (
+                  <p className="kv-automation-inspector-foot">
+                    {say(
+                      '当前还没有创建数字员工。请先从左侧栏新建数字员工，再回来选择它参与流程。',
+                      'No Bots created yet. Create a Bot from the sidebar first, then assign it here.',
+                    )}
+                  </p>
+                ) : (
+                  <div className="kv-automation-runtime-grid" role="radiogroup" aria-label={say('选择数字员工', 'Select Bot')}>
+                    {bots.map((bot) => {
+                      const active = selectedBot ? selectedBot.id === bot.id : botData.botId === bot.id
+                      return (
+                        <button
+                          key={bot.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          className={`kv-automation-runtime-chip${active ? ' is-active' : ''}`}
+                          onClick={() => {
+                            const currentLabel = node.data.label?.trim() ?? ''
+                            const shouldSyncLabel = !currentLabel
+                              || currentLabel === t.chatAutomationActionBot
+                              || (selectedBot && currentLabel === selectedBot.name)
+                            patchBot(
+                              { botId: bot.id },
+                              shouldSyncLabel ? bot.name : undefined,
+                            )
+                          }}
+                        >
+                          <BotAvatar avatar={bot.avatar} color={bot.color} size={16} paused={bot.paused} />
+                          <span className="truncate">{bot.name}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </FieldBlock>
+
+              <FieldBlock label={say('参与方式', 'Execution mode')}>
+                <div className="kv-seg kv-workbench-tabs" role="radiogroup" aria-label={say('参与方式', 'Execution mode')}>
+                  {([
+                    ['inline', say('在流程内接力', 'Run inline')],
+                    ['handoff', say('移交到对话跟进', 'Hand off to chat')],
+                  ] as const).map(([modeValue, modeLabel]) => {
+                    const currentMode: BotNodeMode = botData.mode === 'handoff' ? 'handoff' : 'inline'
+                    return (
+                      <button
+                        key={modeValue}
+                        type="button"
+                        role="radio"
+                        aria-checked={currentMode === modeValue}
+                        className={currentMode === modeValue ? 'active' : ''}
+                        onClick={() => patchBot({ mode: modeValue })}
+                      >
+                        {modeLabel}
+                      </button>
+                    )
+                  })}
+                </div>
+                <p className="kv-automation-inspector-note">
+                  {botData.mode === 'handoff'
+                    ? say(
+                        '将指令与上一步结果作为正式移交消息发入该数字员工的对话并唤醒它接手跟进。',
+                        'Sends this step into the Bot’s chat as a formal handoff and wakes it up to follow through.',
+                      )
+                    : say(
+                        '以该数字员工的大脑、SOUL.md、MEMORY.md 与事项工具在后台完成处理，并把输出传给下一个节点（如第二位数字员工）。',
+                        'Runs headlessly with this Bot’s brain, SOUL.md, MEMORY.md, and Items tools, passing its output to the next step.',
+                      )}
+                </p>
+              </FieldBlock>
+
+              {botData.mode === 'handoff' ? (
+                <>
+                  <FieldBlock label={say('移交主题（可选）', 'Handoff subject (optional)')}>
+                    <Input
+                      value={botData.subject ?? ''}
+                      placeholder={say('例如：早报复核交接', 'e.g. Morning brief follow-up')}
+                      onChange={(subject) => patchBot({ subject })}
+                    />
+                  </FieldBlock>
+                  <div className="kv-automation-inspector-toggle">
+                    <span>{say('新建独立子话题对话', 'Open a new topic chat')}</span>
+                    <Toggle
+                      checked={botData.newTopic ?? false}
+                      onChange={(newTopic) => patchBot({ newTopic })}
+                      ariaLabel={say('新建独立子话题对话', 'Open a new topic chat')}
+                    />
+                  </div>
+                </>
+              ) : null}
+
+              <FieldBlock label={say('任务指令', 'Instructions')}>
+                <TextArea
+                  rows={5}
+                  value={botData.prompt}
+                  placeholder={say(
+                    '写明要这位数字员工做的事；需要承接上一步结果时插入 {{output}}。',
+                    'Describe what this Bot should do; use {{output}} to include the previous step’s output.',
+                  )}
+                  onChange={(prompt) => patchBot({ prompt })}
+                />
+                <QuickOutputButton
+                  english={english}
+                  onInsert={() => patchBot({ prompt: appendOutputToken(botData.prompt) })}
+                />
+              </FieldBlock>
+            </>
           ) : null}
 
           {node.type === 'action.notify' ? (
@@ -295,6 +481,15 @@ export function NodeInspector({
                 value={node.data.notify?.body ?? ''}
                 placeholder={t.chatAutomationNotifyPlaceholder}
                 onChange={(body) => patchData({ ...node.data, notify: { body } })}
+              />
+              <QuickOutputButton
+                english={english}
+                onInsert={() =>
+                  patchData({
+                    ...node.data,
+                    notify: { body: appendOutputToken(node.data.notify?.body ?? '') },
+                  })
+                }
               />
             </FieldBlock>
           ) : null}

@@ -111,6 +111,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
             locked={runtimeLocked}
             busy={busy}
             readOnly={readOnly}
+            hideChatRuntime={Boolean(botId)}
             providerId={activeProviderId}
             model={activeModel}
             thinkingLevel={thinkingLevel}
@@ -140,25 +141,30 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
       <div className="flex min-w-0 shrink items-center justify-end gap-1">
         {bot && showDockTab && (
           <div
-            className="flex shrink-0 items-center gap-0.5 rounded-lg border border-neutral-200/80 bg-white/80 px-1 py-0.5 dark:border-neutral-800 dark:bg-neutral-900/70"
+            className="flex shrink-0 items-center gap-0.5 rounded-full border border-[var(--theme-surface-border)] bg-[var(--theme-surface)]/95 py-0.5 pl-1 pr-1 shadow-2xs transition-colors hover:border-[var(--border-strong,var(--theme-surface-border))]"
             data-tauri-drag-region="false"
           >
             <button
               type="button"
               onClick={() => showDockTab('bot_items')}
               title={zh ? '打开事项看板' : 'Open Items Board'}
-              className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-[12px] font-medium text-neutral-800 hover:bg-neutral-900/[0.05] dark:text-neutral-200"
+              className="flex items-center gap-1.5 rounded-full py-0.5 pl-0.5 pr-2 text-[12px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--bg-hover)]"
             >
-              <BotAvatar avatar={bot.avatar} color={bot.color} size={18} paused={bot.paused} />
-              <span className="max-w-[96px] truncate">{bot.name}</span>
+              <BotAvatar avatar={bot.avatar} color={bot.color} size={20} paused={bot.paused} roundedFull />
+              <span className="max-w-[104px] truncate">{bot.name}</span>
               {bot.needsYouCount > 0 ? (
-                <span className="rounded-full bg-amber-500/15 px-1.5 py-0.2 text-[10.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
+                <span className="kv-bot-pop rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
                   {bot.needsYouCount}
                 </span>
+              ) : bot.workingCount > 0 ? (
+                <span className="kv-bot-pop rounded-full bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-sky-700 dark:text-sky-300">
+                  {bot.workingCount}
+                </span>
               ) : (
-                <ListTodo size={13} className="text-neutral-400" />
+                <ListTodo size={12.5} className="text-[var(--text-muted)]" />
               )}
             </button>
+            <span className="h-3.5 w-px bg-[var(--theme-surface-border)]" aria-hidden="true" />
             <IconButton
               size="xs"
               variant="ghost"

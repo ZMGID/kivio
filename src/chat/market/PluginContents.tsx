@@ -28,6 +28,7 @@ export function PluginContents({ packageId, marketplaceId, plugin, version, info
   const kinds = {
     mcp: { label: text('MCP 服务器', 'MCP servers'), Icon: Server },
     skills: { label: text('技能', 'Skills'), Icon: WandSparkles },
+    cli: { label: text('命令行工具', 'Command-line tools'), Icon: Terminal },
     commands: { label: text('命令', 'Commands'), Icon: Terminal },
     agents: { label: text('智能体', 'Agents'), Icon: Bot },
     hooks: { label: 'Hooks', Icon: Anchor },

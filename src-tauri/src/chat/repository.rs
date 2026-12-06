@@ -907,13 +907,33 @@ impl ConversationRepository {
         let lock = self.conversation_lock(id);
         let _conversation = lock.lock().await;
         let mut latest = super::storage::load_conversation(app, id)?;
-        if super::storage::resolve_conversation_project(app, &latest)?.is_some() {
-            return super::storage::resolve_conversation_working_directory(
+        if latest.worktree.is_some()
+            || latest
+                .bot_id
+                .as_deref()
+                .is_some_and(|b| !b.trim().is_empty())
+            || super::storage::resolve_conversation_project(app, &latest)?.is_some()
+        {
+            let resolved = super::storage::resolve_conversation_working_directory(
                 app,
                 &latest,
                 ordinary_working_root,
-            )
-            .map_err(Into::into);
+            )?;
+            if latest.bot_id.is_some() {
+                let _ = std::fs::create_dir_all(&resolved);
+            }
+            return Ok(resolved);
+        }
+        if let Some(cwd) = latest
+            .external_cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let path = PathBuf::from(cwd);
+            if path.is_dir() {
+                return Ok(path);
+            }
         }
 
         let legacy = crate::native_tools::legacy_outputs_dir(&latest.id)?;

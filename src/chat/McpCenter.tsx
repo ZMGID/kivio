@@ -54,6 +54,16 @@ import {
 type TestFeedback = { ok: boolean; message: string; icons?: McpIconImage[] }
 type OAuthClientDraft = { clientId: string; clientSecret?: string; scopesText?: string }
 
+function packageCredentialKeys(server: ChatMcpServer) {
+  return Object.keys(server.env).filter((key) => /_(KEY|TOKEN|SECRET|PASSWORD)$/.test(key))
+}
+
+function editablePackageHeaders(server: ChatMcpServer) {
+  return server.auth?.accessToken
+    ? Object.fromEntries(Object.entries(server.headers).filter(([key]) => key.toLowerCase() !== 'authorization'))
+    : server.headers
+}
+
 export function McpCenter({ heading, conversationId }: { heading?: ReactNode; conversationId?: string } = {}) {
   const t = useT()
   const lang = useLang()
@@ -68,6 +78,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
   const [oauthId, setOauthId] = useState<string | null>(null)
   const [oauthClients, setOauthClients] = useState<Record<string, OAuthClientDraft>>({})
   const [oauthAppOpen, setOauthAppOpen] = useState<Record<string, boolean>>({})
+  const [packageHeaders, setPackageHeaders] = useState<Record<string, string>>({})
   const [testFeedback, setTestFeedback] = useState<Record<string, TestFeedback>>({})
   const [cliScan, setCliScan] = useState<CliImportScan | null>(null)
   const [cliScanning, setCliScanning] = useState(false)
@@ -254,17 +265,20 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
   }
 
   // 变更服务器：先读后端 fresh（保住后端 OAuth 刷新过的 token），再按 id 施加改动后整存。
-  const mutateServers = useCallback(async (fn: (servers: ChatMcpServer[]) => ChatMcpServer[]) => {
+  const mutateServers = useCallback(async (fn: (servers: ChatMcpServer[]) => ChatMcpServer[], preserveManaged = true) => {
     try {
       const saved = await updateSettingsCached((fresh) => {
         const prevServers = fresh.chatTools.servers
-        const nextServers = preservePluginManagedServers(prevServers, fn(prevServers))
+        const editedServers = fn(prevServers)
+        const nextServers = preserveManaged ? preservePluginManagedServers(prevServers, editedServers) : editedServers
         return { ...fresh, chatTools: { ...fresh.chatTools, servers: nextServers } }
       })
       settingsRef.current = saved
       setSettings(saved)
+      return true
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
+      return false
     }
   }, [])
 
@@ -278,6 +292,23 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
       }
       return { ...s, ...updates }
     }))
+  }, [mutateServers])
+
+  const updatePackageCredential = useCallback((id: string, credential: { headers: Record<string, string> } | { envKey: string; value: string }) => {
+    return mutateServers((servers) => servers.map((server) => {
+      if (server.id !== id || !server.id.startsWith('plugin-package-')) return server
+      if ('headers' in credential && server.transport === 'streamable_http') {
+        if (!server.auth?.accessToken) return { ...server, headers: credential.headers }
+        const hasBearerOverride = Object.keys(credential.headers).some((key) => key.toLowerCase() === 'authorization')
+        return hasBearerOverride
+          ? { ...server, headers: credential.headers, auth: { kind: '', accessToken: '', scopes: server.auth.scopes, redirectUri: server.auth.redirectUri } }
+          : { ...server, headers: { ...credential.headers, Authorization: `Bearer ${server.auth.accessToken}` } }
+      }
+      if ('envKey' in credential && server.transport === 'stdio' && packageCredentialKeys(server).includes(credential.envKey)) {
+        return { ...server, env: { ...server.env, [credential.envKey]: credential.value } }
+      }
+      return server
+    }), false)
   }, [mutateServers])
 
   // 启用即连：先落设置（后端按 settings 判定 eligible），再后台预热该 server。
@@ -393,8 +424,10 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
       const client: McpOAuthClient | undefined = draft ? {
         clientId: draft.clientId.trim(), clientSecret: draft.clientSecret,
         scopes: draft.scopesText?.trim() ? draft.scopesText.trim().split(/\s+/) : undefined,
-      } : (!isBuiltinGithubOAuth(url) && server.auth?.clientId ? {
-        clientId: server.auth.clientId, clientSecret: server.auth.clientSecret, scopes: server.auth.scopes,
+        redirectUri: server.auth?.redirectUri,
+      } : (!isBuiltinGithubOAuth(url) && (server.auth?.clientId || server.auth?.redirectUri || server.auth?.scopes?.length) ? {
+        clientId: server.auth.clientId ?? '', clientSecret: server.auth.clientSecret, scopes: server.auth.scopes,
+        redirectUri: server.auth.redirectUri,
       } : undefined)
       const authed = await connectOAuth({ url, name: server.name, client })
       if (!authed) return
@@ -429,7 +462,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
             headers.Authorization = authorization
           }
           const servers = fresh.chatTools.servers.map((s) => s.id === server.id ? { ...s, auth: authed.auth, headers } : s)
-          return { ...fresh, chatTools: { ...fresh.chatTools, servers: preservePluginManagedServers(fresh.chatTools.servers, servers) } }
+          return { ...fresh, chatTools: { ...fresh.chatTools, servers } }
         })
         settingsRef.current = saved
         setSettings(saved)
@@ -510,6 +543,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
     const status = statusView(server)
     const address = isHttp ? server.url : [server.command, ...server.args].filter(Boolean).join(' ')
     const oauthKey = `${server.id}:${server.url}`
+    const headerDraft = packageHeaders[server.id]
     const actions = (
       <div className="kv-mcp-actions">
         <Button size="sm" onClick={() => void handleTest(server)} disabled={testingId === server.id}>
@@ -581,6 +615,35 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
               <>
                 {note && <p className="kv-mcp-note">{note}</p>}
                 {address && <code className="kv-skill-detail-path">{address}</code>}
+                {server.id.startsWith('plugin-package-') && (isHttp || packageCredentialKeys(server).length > 0) && (
+                  <div className="kv-mcp-form">
+                    {isHttp ? (
+                      <>
+                        <label className="kv-mcp-field is-wide">
+                          {t.chatMcpHeadersLabel}
+                          <TextArea mono rows={2} maxRows={8} value={headerDraft ?? envToText(editablePackageHeaders(server))} onChange={(text) => setPackageHeaders((drafts) => ({ ...drafts, [server.id]: text }))} />
+                        </label>
+                        {headerDraft !== undefined && (
+                          <Button size="sm" onClick={async () => {
+                            const saved = await updatePackageCredential(server.id, { headers: textToEnv(headerDraft) })
+                            if (!saved) return
+                            setPackageHeaders((drafts) => {
+                              if (drafts[server.id] !== headerDraft) return drafts
+                              const next = { ...drafts }
+                              delete next[server.id]
+                              return next
+                            })
+                          }}>{t.save}</Button>
+                        )}
+                      </>
+                    ) : packageCredentialKeys(server).map((key) => (
+                      <label key={key} className="kv-mcp-field is-wide">
+                        {key}
+                        <Input type="password" autoComplete="off" value={server.env[key]} onChange={(value) => updatePackageCredential(server.id, { envKey: key, value })} />
+                      </label>
+                    ))}
+                  </div>
+                )}
               </>
             ) : (
               <div className="kv-mcp-form">
@@ -639,6 +702,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
                 >
                   <summary>{isBuiltinGithubOAuth(server.url) ? t.chatMcpOauthAdvancedApp : t.chatMcpOauthApp}</summary>
                   <p className="kv-mcp-note mb-2.5">{t.chatMcpOauthAppHint}</p>
+                  {server.auth?.redirectUri && <code className="kv-skill-detail-path">{server.auth.redirectUri}</code>}
                   <div className="kv-mcp-oauth-fields">
                     {(['clientId', 'clientSecret', 'scopesText'] as const).map((field) => (
                       <label key={field} className="kv-mcp-field">
@@ -827,7 +891,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
     <div className="assistant-center-root kv-market flex h-full min-h-0 flex-col" data-tauri-drag-region="false">
       <OAuthDeviceDialog prompt={devicePrompt} onCancel={cancelOAuth} lang={lang} />
 
-      <main className={heading ? 'kv-market-scroll custom-scrollbar' : 'kv-market-scroll custom-scrollbar pt-7'}>
+      <div className={heading ? 'kv-market-scroll custom-scrollbar' : 'kv-market-scroll custom-scrollbar pt-7'}>
         <div className="w-full pb-4">
           <CenterHeader
             heading={heading ?? (
@@ -973,7 +1037,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
             </div>
           ) : installedView}
         </div>
-      </main>
+      </div>
     </div>
   )
 }

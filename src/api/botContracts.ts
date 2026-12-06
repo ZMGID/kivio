@@ -15,6 +15,120 @@ export function isBotKickoffMessage(content: string | undefined | null): boolean
   return Boolean(content && content.trimStart().startsWith(BOT_KICKOFF_PREFIX))
 }
 
+export type ParsedBotSystemTurn =
+  | { kind: 'kickoff' }
+  | {
+      kind: 'item_wakeup'
+      header: string
+      lines: string[]
+    }
+  | {
+      kind: 'peer_request'
+      senderName: string
+      senderBotId?: string
+      senderKind?: 'bot' | 'conversation'
+      sourceConversationId?: string
+      purpose: string
+      subject: string
+      body: string
+    }
+  | {
+      kind: 'peer_reply'
+      senderName: string
+      senderBotId?: string
+      body: string
+    }
+
+export function parseBotSystemTurnMessage(
+  content: string | undefined | null,
+): ParsedBotSystemTurn | null {
+  if (!content) return null
+  const trimmed = content.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith(BOT_KICKOFF_PREFIX)) {
+    return { kind: 'kickoff' }
+  }
+  if (trimmed.startsWith('[事项看板唤醒 · ')) {
+    const nl = trimmed.indexOf('\n')
+    const rawHeader = (nl >= 0 ? trimmed.slice(0, nl) : trimmed).replace(/^\[|\]$/g, '').trim()
+    const rest = nl >= 0 ? trimmed.slice(nl + 1) : ''
+    const beforeFooter = rest.split(/\n\n请根据上述最新进展继续推进事项/)[0] ?? rest
+    const lines = beforeFooter
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && l !== '主人选择的答复：{}')
+    return {
+      kind: 'item_wakeup',
+      header: rawHeader,
+      lines,
+    }
+  }
+  const isWorkConvRequest = trimmed.startsWith('[工作会话协同请求 · ')
+  if (trimmed.startsWith('[跨数字员工请求 · ') || isWorkConvRequest) {
+    const nl = trimmed.indexOf('\n')
+    const head = nl >= 0 ? trimmed.slice(0, nl) : trimmed
+    const senderName =
+      head.match(/来自(?:对话)?「([^」]+)」/)?.[1]?.trim() ||
+      (isWorkConvRequest ? '当前工作会话' : '其他数字员工')
+    const senderBotId = head.match(/\(id:\s*`([^`]+)`\)/)?.[1]?.trim()
+    const sourceConversationId = head.match(/\(conv:\s*`([^`]+)`\)/)?.[1]?.trim()
+    const purpose = head.match(/类型：([a-z_]+)/i)?.[1]?.trim() || 'question'
+    const subject = head.match(/主题：([^\]]+)/)?.[1]?.trim() || ''
+    const xmlBody = trimmed.match(/<peer_bot_message[^>]*>([\s\S]*?)<\/peer_bot_message>/)?.[1]?.trim()
+    const body = xmlBody ?? (nl >= 0 ? trimmed.slice(nl + 1).trim() : '')
+    return {
+      kind: 'peer_request',
+      senderName,
+      ...(senderBotId ? { senderBotId } : {}),
+      ...(isWorkConvRequest ? { senderKind: 'conversation' as const } : {}),
+      ...(sourceConversationId ? { sourceConversationId } : {}),
+      purpose,
+      subject,
+      body,
+    }
+  }
+  if (trimmed.startsWith('[跨数字员工问题回执 · ')) {
+    const nl = trimmed.indexOf('\n')
+    const head = nl >= 0 ? trimmed.slice(0, nl) : trimmed
+    const senderName = head.match(/来自「([^」]+)」/)?.[1]?.trim() || '其他数字员工'
+    const senderBotId = head.match(/\(id:\s*`([^`]+)`\)/)?.[1]?.trim()
+    const xmlBody = trimmed.match(/<peer_bot_reply[^>]*>([\s\S]*?)<\/peer_bot_reply>/)?.[1]?.trim()
+    const body = xmlBody ?? (nl >= 0 ? trimmed.slice(nl + 1).trim() : '')
+    return {
+      kind: 'peer_reply',
+      senderName,
+      ...(senderBotId ? { senderBotId } : {}),
+      body,
+    }
+  }
+  return null
+}
+
+export function isBotSyntheticUserMessage(content: string | undefined | null): boolean {
+  return parseBotSystemTurnMessage(content) !== null
+}
+
+export function summarizeBotSystemTurnPreview(content: string | undefined | null): string | null {
+  const parsed = parseBotSystemTurnMessage(content)
+  if (!parsed) return null
+  switch (parsed.kind) {
+    case 'kickoff':
+      return '初始建档引导'
+    case 'item_wakeup':
+      return parsed.header
+    case 'peer_request': {
+      const action = parsed.purpose === 'handoff' ? '任务移交' : '协同提问'
+      const prefix =
+        parsed.senderKind === 'conversation'
+          ? `来自对话「${parsed.senderName}」的${action}`
+          : `来自「${parsed.senderName}」的${action}`
+      return parsed.subject ? `${prefix}：${parsed.subject}` : prefix
+    }
+    case 'peer_reply':
+      return `来自「${parsed.senderName}」的协同答复`
+  }
+}
+
 export type BotAvatar =
   | { kind: 'mascot'; id: string }
   | { kind: 'emoji'; emoji: string }
@@ -80,6 +194,9 @@ export interface BotSummary {
   updatedAt: number
   homePath: string
   soulSummary?: string | null
+  soulSignature?: string
+  memorySignature?: string
+  itemsLastEventId?: number
   needsYouCount: number
   workingCount: number
   waitingCount: number
@@ -169,11 +286,12 @@ export interface BotItemQuestion {
   asks: BotItemAsk[]
 }
 
-export type BotItemLinkKind = 'delegation' | 'schedule' | 'url' | 'file'
+export type BotItemLinkKind = 'delegation' | 'schedule' | 'automation' | 'url' | 'file'
 
 export interface BotItemLink {
   kind: BotItemLinkKind
   ref: string
+  targetConversationId?: string | null
   label?: string | null
   addedEventId: number
 }

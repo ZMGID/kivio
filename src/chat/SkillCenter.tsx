@@ -957,7 +957,7 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
 
   return (
     <div className="assistant-center-root kv-market flex h-full min-h-0 flex-col" data-tauri-drag-region="false">
-      <main className={heading ? 'kv-market-scroll custom-scrollbar' : 'kv-market-scroll custom-scrollbar pt-7'}>
+      <div className={heading ? 'kv-market-scroll custom-scrollbar' : 'kv-market-scroll custom-scrollbar pt-7'}>
         <div className="w-full pb-4">
           <CenterHeader
             heading={heading ?? (
@@ -1003,7 +1003,7 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
             </div>
           ) : view === 'import' ? importView : view === 'advanced' ? advancedView : installedView}
         </div>
-      </main>
+      </div>
 
       {selectedSkillPreview && previewMeta && (
         <SkillDetailDialog

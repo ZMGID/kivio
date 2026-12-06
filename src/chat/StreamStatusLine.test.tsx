@@ -9,6 +9,8 @@ import { api } from '../api/tauri'
 import { chatApi } from './api'
 import { useBackgroundTaskWait } from './useBackgroundTaskWait'
 import type { SubagentIrcMessage } from '../generated/chatProtocol'
+import { setBotsSnapshotLocal } from './bots/botsStore'
+import type { BotSummary } from '../api/botContracts'
 
 vi.mock('./conversationTransitionStore', () => ({
   useConversationTransition: () => ({ loading: false }),
@@ -16,9 +18,25 @@ vi.mock('./conversationTransitionStore', () => ({
 
 const moodProbe = vi.fn()
 vi.mock('./KivioBlob', () => ({
-  KivioBlob: ({ mood }: { mood: string }) => {
+  KivioBlob: ({
+    mood,
+    character,
+    label,
+  }: {
+    mood: string
+    character?: { id: string; baseColor: string } | null
+    label?: string
+  }) => {
     moodProbe(mood)
-    return <span data-testid="blob" data-mood={mood} />
+    return (
+      <span
+        data-testid="blob"
+        data-mood={mood}
+        data-character={character?.id ?? ''}
+        data-color={character?.baseColor ?? ''}
+        data-label={label ?? ''}
+      />
+    )
   },
 }))
 
@@ -37,6 +55,7 @@ describe('StreamStatusLine', () => {
   })
 
   afterEach(() => {
+    setBotsSnapshotLocal({ bots: [] })
     vi.restoreAllMocks()
     vi.useRealTimers()
     reset()
@@ -260,5 +279,66 @@ describe('StreamStatusLine', () => {
     expect(container.firstElementChild).toBe(root)
     expect(root).not.toHaveClass('chat-motion-fade-up')
     expect(screen.getByText('0s')).toBeVisible()
+  })
+
+  it('switches StreamStatusLogo to the active Bot mascot or emoji avatar', () => {
+    const baseBot = {
+      slug: 'xiaod',
+      name: '小D',
+      runtime: { followDefault: true, agentRuntime: { kind: 'builtin' as const }, providerId: null, model: null, thinkingLevel: null },
+      inheritGlobalL1: true,
+      paused: false,
+      firstRun: false,
+      templateId: null,
+      tidyUp: { enabled: true, every: 'night', consecutiveFailures: 0 },
+      itemsStaleDays: 5,
+      itemsSeenEventId: 0,
+      itemsLastEventId: 0,
+      needsYouCount: 0,
+      workingCount: 0,
+      waitingCount: 0,
+      unseenItemActivity: false,
+      homePath: '/tmp/bot',
+      soulSummary: '',
+      soulSignature: 's1',
+      memorySignature: 'm1',
+      connector: null,
+      sortOrder: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    } satisfies Omit<BotSummary, 'id' | 'avatar' | 'color' | 'homeConversationId'>
+
+    setBotsSnapshotLocal({
+      bots: [
+        {
+          ...baseBot,
+          id: 'b_xiaod',
+          avatar: { kind: 'mascot', id: 'otter' },
+          color: '#1d8f65',
+          homeConversationId: 'conv_xiaod',
+        },
+        {
+          ...baseBot,
+          id: 'b_emoji',
+          name: '闪电助手',
+          avatar: { kind: 'emoji', emoji: '⚡' },
+          color: '#e07b18',
+          homeConversationId: 'conv_emoji',
+        },
+      ],
+    })
+
+    const { rerender } = render(<StreamStatusLine active={false} botId="b_xiaod" lang="zh" />)
+    const blob = screen.getByTestId('blob')
+    expect(blob.dataset.character).toBe('otter')
+    expect(blob.dataset.color).toBe('#1d8f65')
+    expect(blob.dataset.label).toBe('小D')
+
+    rerender(<StreamStatusLine active={false} botId="b_emoji" lang="zh" />)
+    expect(screen.queryByTestId('blob')).toBeNull()
+    expect(screen.getByText('⚡')).toBeVisible()
+
+    rerender(<StreamStatusLine active={false} botId={null} lang="zh" />)
+    expect(screen.getByTestId('blob').dataset.character).toBe('')
   })
 })

@@ -98,13 +98,17 @@ function postJsonRpcNotification(target: Window | null | undefined, method: stri
 
 export function McpAppFrame({
   reference,
+  conversationId,
   toolCallId,
+  originToolCallId,
   toolArguments,
   onSendPrompt,
   fallback = null,
 }: {
   reference: McpAppReference
+  conversationId: string
   toolCallId?: string
+  originToolCallId: string
   toolArguments?: unknown
   onSendPrompt?: (prompt: string) => void
   fallback?: ReactNode
@@ -128,6 +132,12 @@ export function McpAppFrame({
   const appManagesSizeRef = useRef(false)
 
   const parsedArguments = useMemo(() => parseToolInputArguments(toolArguments), [toolArguments])
+  const origin = useMemo(() => ({
+    conversationId,
+    serverId: reference.serverId,
+    resourceUri: reference.resourceUri,
+    originToolCallId,
+  }), [conversationId, reference.serverId, reference.resourceUri, originToolCallId])
   const inlineSrc = useMemo(() => (previewUrl ? themedFrameUrl(previewUrl) : null), [previewUrl])
   const fullscreenSrc = useMemo(() => (fullscreen && previewUrl ? themedFrameUrl(previewUrl) : null), [fullscreen, previewUrl])
 
@@ -139,7 +149,7 @@ export function McpAppFrame({
     setPreviewUrl(null)
     setMeasured(false)
     appManagesSizeRef.current = false
-    void api.loadMcpAppResource(reference.serverId, reference.resourceUri)
+    void api.loadMcpAppResource(origin)
       .then((loaded) => {
         previewId = loaded.previewId
         if (!active) {
@@ -163,7 +173,7 @@ export function McpAppFrame({
       activeInlineWindowRef.current = null
       if (previewId) void api.releaseHtmlPreview(previewId).catch(() => {})
     }
-  }, [reference.serverId, reference.resourceUri, reloadNonce])
+  }, [origin, reloadNonce])
 
   const syncThemeAndContext = useCallback((target: Window | null | undefined, displayMode: 'inline' | 'fullscreen') => {
     if (!target) return
@@ -272,7 +282,11 @@ export function McpAppFrame({
           postJsonRpcError(target, requestId, -32602, 'Invalid params: missing tool name')
           return
         }
-        void api.callMcpAppTool(reference.serverId, toolName, args)
+        void api.callMcpAppTool({
+          origin,
+          toolName,
+          arguments: args,
+        })
           .then((result) => postJsonRpcResult(target, requestId, result))
           .catch((error) => postJsonRpcError(target, requestId, -32000, String(error)))
         return
@@ -311,18 +325,14 @@ export function McpAppFrame({
         return
       }
 
-      if (method === 'ui/update-model-context') {
-        // 未声明 updateModelContext 能力：如实报错，而不是假成功地吞掉上下文。
-        postJsonRpcError(target, requestId, -32601, `Method not found: ${method}`)
-        return
-      }
-
+      // 未声明 updateModelContext 能力的方法统一落到下面的 method-not-found 分支如实报错，
+      // 而不是假成功地吞掉上下文。
       postJsonRpcError(target, requestId, -32601, `Method not found: ${method}`)
     }
 
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [previewUrl, fullscreen, onSendPrompt, parsedArguments, reference.serverId, reference.toolName, reference.toolResult, t.chatMsgOpenLinkFailed, toolCallId])
+  }, [previewUrl, fullscreen, onSendPrompt, parsedArguments, origin, reference.toolName, reference.toolResult, t.chatMsgOpenLinkFailed, toolCallId])
 
   if (failed) return fallback
 

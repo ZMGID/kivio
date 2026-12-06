@@ -882,7 +882,7 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
         arguments: ArgumentPolicy::Schema,
         bypasses_approval: true,
         read_only: false,
-        read_only_actions: &["list"],
+        read_only_actions: &["list", "items"],
         requires_session_consent: false,
         call: NativeToolCall::Conversation(crate::bots::tools::call_native_bot_send),
     },

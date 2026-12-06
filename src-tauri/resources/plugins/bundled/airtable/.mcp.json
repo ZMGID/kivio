@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "airtable": {
+      "type": "http",
+      "url": "https://mcp.airtable.com/mcp",
+      "description": "Airtable 官方远程 MCP"
+    }
+  }
+}

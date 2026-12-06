@@ -25,6 +25,9 @@ const nativeOrchestrationTools = new Set([
   'kivio_submit_output',
   'tool_search',
   'tool_call',
+  'bot_send',
+  'bot_items',
+  'bot_memory_forget',
 ])
 
 type Invocation = { name: string; args: Record<string, unknown>; nestedStatus?: 'running' | 'completed' | 'error' }

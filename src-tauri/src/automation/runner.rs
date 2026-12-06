@@ -148,15 +148,9 @@ fn enqueue_graph(
             single_node_id,
         ))
         .catch_unwind()
-        .await;
-        if outcome.is_err() {
-            let _ = finish_run(
-                &app_run,
-                &mut record,
-                "error",
-                Some("automation execution panicked".into()),
-            );
-        }
+        .await
+        .unwrap_or_else(|_| GraphOutcome::Failed("automation execution panicked".into()));
+        finish_run(&app_run, &mut record, outcome);
     });
     Ok(AutomationRunStarted { run_id })
 }
@@ -200,13 +194,37 @@ pub fn cancel(app: &AppHandle, id: &str) -> Result<(), String> {
     if !application::mark_run_cancelled(app, id) {
         return Ok(());
     }
-    let agent_node_ids = storage::get(app, id)
+    let nodes = storage::get(app, id)
         .ok()
-        .into_iter()
-        .flat_map(|automation| automation.nodes)
-        .filter(|node| node.node_type == "action.agent")
-        .map(|node| node.id);
+        .map(|automation| automation.nodes)
+        .unwrap_or_default();
+    let agent_node_ids = nodes
+        .iter()
+        .filter(|node| node.node_type == "action.agent" || node.node_type == "action.bot")
+        .map(|node| node.id.clone());
+    let bot_ids: Vec<String> = nodes
+        .iter()
+        .filter_map(|node| {
+            if node.node_type == "action.bot" {
+                node.data
+                    .get("bot")
+                    .and_then(|b| b.get("botId"))
+                    .and_then(Value::as_str)
+            } else if node.node_type == "action.agent" || node.node_type == "agent.runtime" {
+                node.data
+                    .get("agent")
+                    .and_then(|a| a.get("botId"))
+                    .and_then(Value::as_str)
+            } else {
+                None
+            }
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        })
+        .collect();
     application::cancel_agent_generations(app, id, agent_node_ids);
+    application::cancel_bot_agent_generations(app, id, bot_ids);
     Ok(())
 }
 
@@ -242,6 +260,13 @@ fn execution_start<'a>(
     }
 }
 
+enum GraphOutcome {
+    WorkflowCompleted,
+    PreviewCompleted,
+    Failed(String),
+    Cancelled(String),
+}
+
 async fn execute_graph(
     app: &AppHandle,
     automation: Automation,
@@ -251,12 +276,12 @@ async fn execute_graph(
     input: Option<NodeOutput>,
     record: &mut AutomationRun,
     single_node_id: Option<String>,
-) -> Result<(), String> {
+) -> GraphOutcome {
     events::run_started(app, &automation.id, run_id);
 
     let trigger = match execution_start(&automation, origin, single_node_id.as_deref()) {
         Ok(node) => node,
-        Err(error) => return finish_run(app, record, "error", Some(error)),
+        Err(error) => return GraphOutcome::Failed(error),
     };
 
     let mut incoming = if single_node_id.is_some() {
@@ -274,10 +299,10 @@ async fn execute_graph(
             continue;
         }
         if is_cancelled(app, run_id) {
-            return finish_run(app, record, "cancelled", Some("cancelled".into()));
+            return GraphOutcome::Cancelled("cancelled".into());
         }
         let Some(node) = automation.nodes.iter().find(|n| n.id == current_id) else {
-            return finish_run(app, record, "error", Some("missing node".into()));
+            return GraphOutcome::Failed("missing node".into());
         };
 
         let handle_hint = if visited.len() <= recovered {
@@ -286,7 +311,7 @@ async fn execute_graph(
                     incoming = output;
                     handle
                 }
-                Err(error) => return finish_run(app, record, "error", Some(error)),
+                Err(error) => return GraphOutcome::Failed(error),
             }
         } else {
             record.nodes.push(AutomationRunNode {
@@ -347,7 +372,11 @@ async fn execute_graph(
                         None,
                         Some(err.clone()),
                     );
-                    return finish_run(app, record, status, Some(err));
+                    return if cancelled {
+                        GraphOutcome::Cancelled(err)
+                    } else {
+                        GraphOutcome::Failed(err)
+                    };
                 }
             }
         };
@@ -367,23 +396,17 @@ async fn execute_graph(
     }
 
     if visited.len() < recovered {
-        return finish_run(
-            app,
-            record,
-            "error",
-            Some("Workflow history does not match the saved graph".into()),
-        );
+        return GraphOutcome::Failed("Workflow history does not match the saved graph".into());
     }
     if !hit_until {
-        return finish_run(
-            app,
-            record,
-            "error",
-            Some("that step is not on this run's path".into()),
-        );
+        return GraphOutcome::Failed("that step is not on this run's path".into());
     }
 
-    finish_run(app, record, "success", None)
+    if single_node_id.is_none() && until_node_id.is_none() {
+        GraphOutcome::WorkflowCompleted
+    } else {
+        GraphOutcome::PreviewCompleted
+    }
 }
 
 fn restore_checkpoint(
@@ -446,12 +469,13 @@ pub(super) fn finish_run_record(record: &mut AutomationRun, status: &str, error:
     record.error = error;
 }
 
-fn finish_run(
-    app: &AppHandle,
-    record: &mut AutomationRun,
-    status: &str,
-    error: Option<String>,
-) -> Result<(), String> {
+fn finish_run(app: &AppHandle, record: &mut AutomationRun, outcome: GraphOutcome) {
+    let full_workflow = matches!(outcome, GraphOutcome::WorkflowCompleted);
+    let (status, error) = match outcome {
+        GraphOutcome::WorkflowCompleted | GraphOutcome::PreviewCompleted => ("success", None),
+        GraphOutcome::Failed(error) => ("error", Some(error)),
+        GraphOutcome::Cancelled(error) => ("cancelled", Some(error)),
+    };
     finish_run_record(record, status, error.clone());
     for node in &mut record.nodes {
         if node.status == "running" {
@@ -468,9 +492,18 @@ fn finish_run(
             );
         }
     }
-    let _ = history::write_run(app, record);
+    if let Ok(saved) = storage::get(app, &record.automation_id) {
+        let _ = history::write_run(app, record);
+        if full_workflow {
+            crate::bots::items::on_automation_settled(
+                app,
+                &record.automation_id,
+                &saved.name,
+                status,
+            );
+        }
+    }
     events::run_finished(app, &record.automation_id, &record.id, status, error);
-    Ok(())
 }
 
 async fn execute_node(
@@ -496,6 +529,54 @@ async fn execute_node(
     match node.node_type.as_str() {
         t if t.starts_with("trigger.") => Ok((trigger_output(origin, t, prev), None)),
         t if t.starts_with("agent.") => Ok((prev.clone(), None)),
+        "action.bot" => {
+            let bot = node.data.get("bot").cloned().unwrap_or(Value::Null);
+            let bot_id = bot
+                .get("botId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Select a Bot for this step".to_string())?
+                .to_string();
+            let mode = bot
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("inline")
+                .to_string();
+            let raw_prompt = bot
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("{{output}}");
+            let prompt = interpolate(raw_prompt, prev);
+            let subject = bot
+                .get("subject")
+                .and_then(Value::as_str)
+                .map(|s| interpolate(s, prev))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let new_topic = bot
+                .get("newTopic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let output = application::run_bot_node(
+                app,
+                super::types::BotNodeRequest {
+                    automation_id: automation_id.to_string(),
+                    automation_name: automation.name.clone(),
+                    run_id: run_id.to_string(),
+                    node_id: node.id.clone(),
+                    bot_id,
+                    mode,
+                    prompt,
+                    subject,
+                    new_topic,
+                },
+            )
+            .await?;
+            Ok((output, None))
+        }
         "action.agent" => {
             let mut spec = compose_agent_spec(automation, node);
             check_references(&spec, prev)?;
@@ -1092,7 +1173,7 @@ fn compose_agent_spec(automation: &Automation, node: &FlowNode) -> Value {
         };
         // A connected disabled slot still shadows legacy inline configuration.
         let part = if node_disabled(&src.data) {
-            json!({ "runtimeKind": "builtin", "externalAgentId": null, "externalModel": null,
+            json!({ "runtimeKind": "builtin", "botId": null, "externalAgentId": null, "externalModel": null,
                 "providerId": null, "model": null, "prompt": "", "toolIds": [], "skillIds": [] })
         } else {
             src.data.get("agent").cloned().unwrap_or(json!({}))
@@ -1104,6 +1185,7 @@ fn compose_agent_spec(automation: &Automation, node: &FlowNode) -> Value {
                 &part,
                 &[
                     "runtimeKind",
+                    "botId",
                     "externalAgentId",
                     "externalModel",
                     "providerId",
@@ -1153,10 +1235,18 @@ fn compose_agent_spec(automation: &Automation, node: &FlowNode) -> Value {
             Some("external") => {
                 obj.insert("providerId".into(), Value::Null);
                 obj.insert("model".into(), Value::Null);
+                obj.insert("botId".into(), Value::Null);
+            }
+            Some("bot") => {
+                obj.insert("providerId".into(), Value::Null);
+                obj.insert("model".into(), Value::Null);
+                obj.insert("externalAgentId".into(), Value::Null);
+                obj.insert("externalModel".into(), Value::Null);
             }
             _ => {
                 obj.insert("externalAgentId".into(), Value::Null);
                 obj.insert("externalModel".into(), Value::Null);
+                obj.insert("botId".into(), Value::Null);
             }
         }
     }
@@ -1622,5 +1712,61 @@ mod tests {
         assert_eq!(stored.json, input.json);
         assert_eq!(stored.text, input.text);
         assert!(snapshot(&NodeOutput::from_text("大".repeat(512 * 1024))).is_none());
+    }
+
+    #[test]
+    fn compose_agent_spec_merges_bot_runtime_and_cleans_foreign_fields() {
+        let mut agent_node = node("a", "action.agent");
+        agent_node.data = json!({
+            "agent": {
+                "providerId": "stale_provider",
+                "model": "stale_model",
+                "externalAgentId": "stale_cli"
+            }
+        });
+        let mut rt_node = node("rt", "agent.runtime");
+        rt_node.data = json!({
+            "agent": {
+                "runtimeKind": "bot",
+                "botId": "bot_chief",
+                "providerId": "ignored",
+                "externalAgentId": "ignored_cli"
+            }
+        });
+        let mut ctx_node = node("ctx", "agent.context");
+        ctx_node.data = json!({ "agent": { "prompt": "巡检 {{output}}" } });
+
+        let mut auto = graph(vec![
+            node("t", "trigger.manual"),
+            agent_node,
+            rt_node,
+            ctx_node,
+        ]);
+        auto.edges = vec![
+            crate::automation::types::FlowEdge {
+                id: "er".into(),
+                source: "rt".into(),
+                target: "a".into(),
+                source_handle: Some("slot".into()),
+                target_handle: Some("runtime".into()),
+            },
+            crate::automation::types::FlowEdge {
+                id: "ec".into(),
+                source: "ctx".into(),
+                target: "a".into(),
+                source_handle: Some("slot".into()),
+                target_handle: Some("context".into()),
+            },
+        ];
+
+        let target = auto.nodes.iter().find(|n| n.id == "a").unwrap();
+        let spec = compose_agent_spec(&auto, target);
+        assert_eq!(spec["runtimeKind"], "bot");
+        assert_eq!(spec["botId"], "bot_chief");
+        assert_eq!(spec["prompt"], "巡检 {{output}}");
+        assert!(spec["providerId"].is_null());
+        assert!(spec["model"].is_null());
+        assert!(spec["externalAgentId"].is_null());
+        assert!(spec["externalModel"].is_null());
     }
 }

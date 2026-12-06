@@ -335,9 +335,24 @@
   padding-top: 0;
   padding-bottom: 12px;
 }
+.kv-scroll.kv-scroll--plugins {
+  padding: 0;
+}
 .kv-scroll.kv-scroll--fill > * {
   flex: 1;
   min-height: 0;
+}
+.settings-plugins-drag-strip {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 24px;
+  z-index: 10;
+}
+.kv-content--plugins .kv-market-scroll {
+  padding-top: 24px;
+}
+.settings-embedded-under-strip .kv-content--plugins .kv-market-scroll {
+  padding-top: 44px;
 }
 
 @container settings-shell (max-width: 560px) {
@@ -936,7 +951,7 @@ input[type="search"]::-webkit-search-decoration {
 }
 .kv-textarea {
   padding: 7px 9px;
-  resize: vertical;
+  resize: none;
   line-height: 1.5;
 }
 

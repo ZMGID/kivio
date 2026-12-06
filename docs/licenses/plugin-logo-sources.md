@@ -21,6 +21,13 @@
 | terraform | `terraform.svg` | [原文件](https://raw.githubusercontent.com/devicons/devicon/master/icons/terraform/terraform-original.svg) | `0be6427291ae47f057b75f9010dffd6f58a40f0c83c43606ff68851cef1621dc` |
 | vercel | `vercel.svg` | [原文件](https://raw.githubusercontent.com/devicons/devicon/master/icons/vercel/vercel-original.svg) | `ab2bb3dfbed3aa637dc1847e42d1a576e50b0d7717092d781ab43e91073ace23` |
 | github | `github.png` | [原文件](https://cdn-zcode.z.ai/zcode/official-plugin/assets/github/icon.png) | `916da4b4e72d9e80df2b2162ae47d01db372caadaaaad2e3a26339284965a548` |
+| stitch | `stitch.png` | [Google Stitch 官网图标](https://www.gstatic.com/labs-code/stitch/favicon-192x192.png) | `2739ffe633c2841e91866a2d8e6cd674f62d487b4ba008b51a4a0af8ca9ea67c` |
+| notebooklm | `notebooklm.png` | [Google NotebookLM 官网图标](https://www.gstatic.com/tailwind/_/static/branding/v6/light_mode/favicon/apple-touch-icon.png) | `104fc04acd259b3e55dcfadfae7ac0c64b4171410cfc510798a03d1223913437` |
+| chrome-devtools | `chrome-devtools.png` | [官方组织头像](https://github.com/ChromeDevTools.png?size=128) | `a4697934e9220b7d03f4398f2e142d3f95bf9a694d7f8478d850c5304b56236c` |
+| figma | `figma.png` | [官方组织头像](https://github.com/figma.png?size=128) | `71e3f7895ab3866136cc7432d6bf5ae027870c7acb254d62727eeffe8d39968e` |
+| notion | `notion.png` | [官方组织头像](https://github.com/makenotion.png?size=128) | `72c07f79da22edcf6f27c35b7c7b9152703a784a679d08aaea53e7ab10fd1d1e` |
+| shopify | `shopify.png` | [官方组织头像](https://github.com/Shopify.png?size=128) | `54661149cbcfe88d70de34648f59d65d1ea04e2adb38968173408fbaf1d05a60` |
+| posthog | `posthog.png` | [官方组织头像](https://github.com/PostHog.png?size=128) | `668d8846217e2b406f259a98b8c1dfb50ac918db99fb3ddff41784649a9cedda` |
 | gitlab | `gitlab.png` | [原文件](https://cdn-zcode.z.ai/zcode/official-plugin/assets/gitlab/icon.png) | `b67e1ff07805a95f62f01a8ce1797ae3e25be22d79252f074a73056d249c62d5` |
 | aliyun | `aliyun.png` | [原文件](https://cdn-zcode.z.ai/zcode/official-plugin/assets/alibaba-cloud-cli/icon.png) | `37c636a4890e30a7ae7c3654144757b89c7d1a31d61c1b87ef40962d39e2b33c` |
 | dingtalk | `dingtalk.png` | [原文件](https://cdn-zcode.z.ai/zcode/official-plugin/assets/dingtalk-cli/icon.png) | `b3fb0715857df5d23213b5265166fabcb7f7b4b290890d7b5682a027cf39c85d` |
@@ -36,3 +43,14 @@
 | httpie | `httpie.png` | [原文件](https://avatars.githubusercontent.com/u/24454777?v=4) | `2abdc28987da054dd7a8a0c051d73e69b70cf728c8872518bd7020f31c9dd1ce` |
 | feishu-cli | `feishu-cli.png` | [原文件](https://cdn-zcode.z.ai/zcode/official-plugin/assets/lark-cli/icon.png) | `ed459fb792bdd0abef88ee91f1ec82925d9c04fdbfcb3b72cf8d67b02f6f2748` |
 | wecom-cli | `wecom-cli.png` | [原文件](https://cdn-zcode.z.ai/zcode/official-plugin/assets/wecom-cli/icon.png) | `f89d5976ca6382cb1cab856bfd572daa543bd855e39431825cff0b14c1fbd1be` |
+| atlassian | `atlassian.png` | [官方资源](https://github.com/atlassian.png?size=128) | `8a55c4c3669d086fff35240fb00f18f7195990a39f79bc3cd710f66f9884ee6b` |
+| playwright | `playwright.svg` | [官方资源](https://playwright.dev/img/playwright-logo.svg) | `6b0a4367bdeab10995bc239278f04c68c10e48adbec15e799e01909a0d66dcb9` |
+| hubspot | `hubspot.png` | [官方资源](https://github.com/HubSpot.png?size=128) | `95c27ee7f8442122b023157803be53d82d72a9ac9fb341c87bba781c47d0017b` |
+| slack | `slack.png` | [官方资源](https://github.com/slackapi.png?size=128) | `4a911829b52a3d26a0e4fb9dfca116e161e9ddd6808e58a7b3e538021274369f` |
+| google-maps | `google-maps.png` | [官方资源](https://github.com/googlemaps.png?size=128) | `c86d6b7ab3d96d95f50116c9452f937f799f91309e1c4383cb2fa2e2c07f2349` |
+| canva | `canva.png` | [官方资源](https://github.com/canva.png?size=128) | `274f518c7975edbe38630c050bf5e6318278118cc96552f19965837d43562e70` |
+| linear | `linear.png` | [官方资源](https://github.com/linear.png?size=128) | `12e1322ff8b0f08cb2bae49e083f674c13ec79038ecde534bb0814b57c902fd8` |
+| asana | `asana.png` | [官方资源](https://github.com/Asana.png?size=128) | `278c2e66b7a4734d230b962fe2a94d1f573981b0ed28ff70ba6840654e517424` |
+| airtable | `airtable.png` | [官方资源](https://github.com/Airtable.png?size=128) | `81f49460126bb2904d521967ec1a5cb4c38bbb71147af94dc35c72ef017e6600` |
+| amap | `amap.png` | [官方资源](https://a.amap.com/pc/static/img/amaplogo.png) | `e2657e9b7508f71efe9563e915b86357dab4dcbad182b158bfad2592377d4d2e` |
+| cloudbase | `cloudbase.png` | [官方资源](https://docs.cloudbase.net/img/favicon.png) | `873d688c49b620a432147c45e94ce9bee919ba8893c2e757ccf1034f88f4e46b` |

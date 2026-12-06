@@ -73,9 +73,10 @@ pub(crate) async fn chat_get_conversations(
     project_id: Option<String>,
     set_id: Option<String>,
     sidebar: Option<bool>,
+    bot_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let sidebar = sidebar.unwrap_or(false);
-    let (read_offset, read_limit) = if sidebar {
+    let (read_offset, read_limit) = if sidebar || bot_id.is_some() {
         (0, usize::MAX)
     } else {
         (offset, limit)
@@ -84,6 +85,12 @@ pub(crate) async fn chat_get_conversations(
         .list(&app, read_offset, read_limit, folder, project_id, set_id)
         .await
         .map_err(crate::chat::repository::repository_error)?;
+    if let Some(bot_id) = &bot_id {
+        conversations.retain(|item| item.bot_id.as_ref() == Some(bot_id));
+        if !sidebar {
+            conversations = conversations.into_iter().skip(offset).take(limit).collect();
+        }
+    }
     let queue = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>();
     let delegated_parents = if sidebar {
         let owners = queue

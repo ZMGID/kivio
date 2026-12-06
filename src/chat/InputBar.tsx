@@ -34,11 +34,12 @@ import {
   type SlashSkill,
 } from './slashCommands'
 import { useComposerFiles } from './useComposerFiles'
-import { mapExternalCliSlashCommands } from './externalCliSlashCommands'
+import { isCodexGoalDraft, mapExternalCliSlashCommands } from './externalCliSlashCommands'
 import type { ModeOption, ModeTone } from './permissionModes'
 import { isTauriRuntime } from './utils'
 import { isVideoFile } from './attachmentType'
 import { usePopoverMenu } from './usePopoverMenu'
+import { useBotsSnapshot } from './bots/botsStore'
 
 const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tiff', 'tif', 'heic', 'heif']
 type AttachmentOperationScope = ReturnType<typeof beginComposerAttachmentOperation>
@@ -308,10 +309,11 @@ export interface InputBarProps {
   appearance?: 'default' | 'embedded'
   /** 外部 CLI 模式：斜杠命令直通 Agent，不展示 Kivio 弹层 */
   usesExternalRuntime?: boolean
-  /** Kivio Chat：不提供 /plan / 技能斜杠（那些是 Agent 能力） */
+  /** Kivio Chat 不提供 Agent 的 /plan、/goal 和技能命令。 */
   usesChatRuntime?: boolean
   externalAgentName?: string | null
   conversationId?: string | null
+  botId?: string | null
   /** 当前会话的用户消息，按发送时间从旧到新排列。 */
   inputHistory?: readonly string[]
   /** Load older prompts only when the reader starts browsing input history. */
@@ -395,6 +397,7 @@ export const InputBar = memo(function InputBar({
   usesChatRuntime = false,
   externalAgentName = null,
   conversationId = null,
+  botId = null,
   inputHistory = [],
   onLoadInputHistory,
   knowledgeBaseIds = [],
@@ -463,9 +466,11 @@ export const InputBar = memo(function InputBar({
   const [activeToken, setActiveToken] = useState<ComposerToken | null>(null)
   const [commandError, setCommandError] = useState('')
   const [commandStatus, setCommandStatus] = useState('')
-  const [externalCliSlashCommands, setExternalCliSlashCommands] = useState<SlashCommandDefinition[]>([])
-  const [externalCliSlashHint, setExternalCliSlashHint] = useState<string | null>(null)
-  const [externalCliSlashLoading, setExternalCliSlashLoading] = useState(false)
+  const slashScope = usesExternalRuntime && externalAgentName
+    ? JSON.stringify([externalAgentName, conversationId ?? null, projectId ?? null]) : null
+  const [externalSlashCatalog, setExternalSlashCatalog] = useState<{
+    scope: string; commands: SlashCommandDefinition[]; hint: string | null
+  } | null>(null)
   const [slashPanelLeft, setSlashPanelLeft] = useState(0)
   const [optimizing, setOptimizing] = useState(false)
   const [optimizeMotion, setOptimizeMotion] = useState<'idle' | 'out' | 'in'>('idle')
@@ -644,96 +649,99 @@ export const InputBar = memo(function InputBar({
     }
   }, [usesChatRuntime])
 
+  const scopedCatalog = slashScope && externalSlashCatalog?.scope === slashScope ? externalSlashCatalog : null
+  const externalCliSlashLoading = !!slashScope && !scopedCatalog
   const allSlashCommands = useMemo(
     () => {
       if (usesExternalRuntime) {
-        // Keep native commands authoritative. CLIs without a native /reload can
-        // refresh Kivio-attached skills locally, without prompting the model.
-        if (externalCliSlashLoading || externalCliSlashCommands.some(command => command.slash === '/reload')) return externalCliSlashCommands
+        const slash = '/kivio:reload' as const
         const reload = LOCAL_SLASH_COMMANDS.filter(command => command.id === 'reload')
-          .map(command => ({ ...command, description: t.chatSkillReloadDescription }))
-        return [...buildSlashCommands(reload, []), ...externalCliSlashCommands]
+          .map(command => ({ ...command, slash, title: slash, description: t.chatSkillReloadDescription }))
+        return [...reload, ...(scopedCatalog?.commands ?? []).filter(command => command.slash.toLowerCase() !== slash)]
       }
       const local = usesChatRuntime
-        ? LOCAL_SLASH_COMMANDS.filter((command) => command.id !== 'plan')
+        ? LOCAL_SLASH_COMMANDS.filter(command => command.id !== 'plan' && command.id !== 'goal')
         : LOCAL_SLASH_COMMANDS
       return buildSlashCommands(local.map(command => command.id === 'reload'
         ? { ...command, description: t.chatSkillReloadDescription } : command), usesChatRuntime ? [] : enabledSkills)
     },
-    [enabledSkills, externalCliSlashCommands, externalCliSlashLoading, usesChatRuntime, usesExternalRuntime, t.chatSkillReloadDescription],
+    [enabledSkills, scopedCatalog, usesChatRuntime, usesExternalRuntime, t.chatSkillReloadDescription],
   )
 
+  const trigger = activeToken?.trigger
+  const cliPickerOpen = suggestionsOpen && (trigger === '/' || trigger === '$')
   useEffect(() => {
-    if (!usesExternalRuntime || !externalAgentName) {
-      setExternalCliSlashCommands([])
-      setExternalCliSlashHint(null)
-      setExternalCliSlashLoading(false)
-      return
-    }
-
+    if (!cliPickerOpen || !slashScope || !externalAgentName) return
     let cancelled = false
-    setExternalCliSlashLoading(true)
-    void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId)
+    void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId, projectId)
       .then((result) => {
         if (cancelled) return
-        setExternalCliSlashCommands(mapExternalCliSlashCommands(externalAgentName, result.commands))
-        setExternalCliSlashHint(result.message ?? null)
+        setExternalSlashCatalog({
+          scope: slashScope,
+          commands: mapExternalCliSlashCommands(externalAgentName, result.commands),
+          hint: result.message ?? null,
+        })
       })
       .catch((err) => {
         if (cancelled) return
-        setExternalCliSlashCommands([])
-        setExternalCliSlashHint(
-          typeof err === 'string' ? err : err instanceof Error ? err.message : t.chatCliCommandsLoadFailed,
-        )
+        setExternalSlashCatalog({
+          scope: slashScope, commands: [],
+          hint: typeof err === 'string' ? err : err instanceof Error ? err.message : t.chatCliCommandsLoadFailed,
+        })
       })
-      .finally(() => {
-        if (!cancelled) setExternalCliSlashLoading(false)
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [conversationId, externalAgentName, usesExternalRuntime, t])
-
-  const trigger = activeToken?.trigger
-  useEffect(() => {
-    if (!suggestionsOpen || trigger === '@' || !usesExternalRuntime || !externalAgentName) return
-    let cancelled = false
-    void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId)
-      .then((result) => {
-        if (cancelled) return
-        setExternalCliSlashCommands(mapExternalCliSlashCommands(externalAgentName, result.commands))
-        setExternalCliSlashHint(result.message ?? null)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [suggestionsOpen, trigger, conversationId, externalAgentName, usesExternalRuntime])
+    return () => { cancelled = true }
+  }, [cliPickerOpen, conversationId, externalAgentName, projectId, slashScope, t.chatCliCommandsLoadFailed])
+  const { bots: allBots } = useBotsSnapshot()
   const fileQuery = suggestionsOpen && activeToken?.trigger === '@' ? activeToken.query : null
   const fileResult = useComposerFiles(fileQuery, conversationId, projectId)
+  const leadingSlash = trigger === '/' && !input.slice(0, activeToken?.start).trim()
   const suggestions = useMemo(() => {
     if (!suggestionsOpen) return []
     if (trigger === '@') {
-      return (fileResult?.paths ?? []).map(path => ({
+      const q = (activeToken?.query ?? '').trim().toLowerCase()
+      const botItems = allBots
+        .filter((b) => b.id !== botId && (!q || b.name.toLowerCase().includes(q) || b.slug.toLowerCase().includes(q)))
+        .slice(0, 6)
+        .map((b) => ({
+          id: `bot:${b.id}`,
+          label: `@${b.name}`,
+          insert: `@${b.name}`,
+          description: b.soulSummary || (b.paused ? '数字员工（已暂停）' : '数字员工'),
+          argumentHint: '',
+        }))
+      const fileItems = (fileResult?.paths ?? []).map(path => ({
         id: path, label: path, insert: formatComposerFileMention(path), description: '', argumentHint: '',
       }))
+      return [...botItems, ...fileItems]
     }
     const query = activeToken?.query ?? ''
+    const normalizedQuery = query.toLowerCase()
     const reservedActions = trigger === '$'
       ? new Set(allSlashCommands.filter(command => command.kind === 'action').map(command => command.slash))
       : null
+    const rank = (command: SlashCommandDefinition) => {
+      const name = command.slash.slice(1).toLowerCase()
+      if (name === normalizedQuery) return 0
+      if (!usesExternalRuntime) return 1
+      if (name.startsWith(normalizedQuery)) return 1
+      return name.includes(normalizedQuery) ? 2 : 3
+    }
     return allSlashCommands.filter(command => {
+      if (trigger === '/' && command.slash.startsWith('$')) return false
+      if (command.agentId === 'codex' && command.slash === '/goal' && !leadingSlash) return false
       if (reservedActions && (command.kind !== 'skill' || reservedActions.has(command.slash))) return false
+      // A fuzzy match must not turn a typed native /reload into a host action.
+      if (usesExternalRuntime && command.kind === 'action') return command.slash.slice(1).startsWith(normalizedQuery)
       return commandMatches(command, query)
-    }).map(command => ({
+    }).sort((a, b) => rank(a) - rank(b))
+      .map(command => ({
       id: command.id,
       label: trigger === '$' ? `$${command.slash.slice(1)}` : command.slash,
       insert: command.slash,
       description: command.description,
       argumentHint: command.argumentHint,
     }))
-  }, [suggestionsOpen, trigger, fileResult, activeToken?.query, allSlashCommands])
+  }, [suggestionsOpen, trigger, allBots, botId, fileResult, activeToken?.query, allSlashCommands, usesExternalRuntime, leadingSlash])
   const completeSuggestion = useCallback((insert: string) => {
     const token = activeToken
     const editor = editorRef.current
@@ -1021,7 +1029,10 @@ export const InputBar = memo(function InputBar({
   const handleSend = async () => {
     const trimmed = input.trim()
     if (sendPending || (!trimmed && quotes.length === 0 && attachments.length === 0)) return
-    const action = findComposerCommands(input, allSlashCommands).find(item => item.command.kind === 'action' && item.command.id !== 'goal')
+    const codexGoal = usesExternalRuntime && externalAgentName === 'codex' && isCodexGoalDraft(trimmed)
+    const action = codexGoal
+      ? undefined
+      : findComposerCommands(input, allSlashCommands).find(item => item.command.kind === 'action' && item.command.id !== 'goal')
     if (sendDisabledReason && action?.command.id !== 'reload') return
     if (action) {
       if (disabled) return
@@ -1151,7 +1162,8 @@ export const InputBar = memo(function InputBar({
         }
         return
       }
-      if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || trigger === '/' || (trigger === '@' && !fileResult))) {
+      const keepSlashMenuOpen = trigger === '/' && (!usesExternalRuntime || externalCliSlashLoading || !activeToken?.query)
+      if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || keepSlashMenuOpen || (trigger === '@' && !fileResult))) {
         e.preventDefault()
         if (selectedSuggestion) {
           completeSuggestion(selectedSuggestion.insert)
@@ -1718,7 +1730,7 @@ export const InputBar = memo(function InputBar({
             data-tauri-drag-region="false"
           >
             <div role="listbox" className="chat-popover-scroll max-h-[min(184px,34vh)] overflow-x-hidden overflow-y-auto">
-              {suggestions.length > 0 ? (
+              {suggestions.length > 0 && (
                 suggestions.map((item, index) => {
                   const selected = index === suggestionIndex
                   return (
@@ -1750,14 +1762,15 @@ export const InputBar = memo(function InputBar({
                     </button>
                   )
                 })
-              ) : (
+              )}
+              {(suggestions.length === 0 || (cliPickerOpen && externalCliSlashLoading)) && (
                 <div className="flex min-h-[26px] items-center px-2 py-1 text-[11px] font-medium text-neutral-400 [overflow-wrap:anywhere] dark:text-neutral-500">
                   {trigger === '@' ? (fileResult ? fileResult.error || t.dockSearchEmpty : t.dockLoading)
                     : trigger === '$' && !externalCliSlashLoading ? t.chatNoMatchingSkill
                     : usesExternalRuntime
                     ? (externalCliSlashLoading
                       ? t.chatLoadingCliCommands
-                      : externalCliSlashHint ?? t.chatNoMatchingCliCommand)
+                      : scopedCatalog?.hint ?? t.chatNoMatchingCliCommand)
                     : t.chatNoMatchingCommand}
                 </div>
               )}

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "name": "playwright",
+  "version": "1.0.0",
+  "description": "微软官方 Playwright MCP、CLI 和 Skill，用于操作浏览器与网页测试。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Kivio",
+    "homepage": "https://playwright.dev/mcp/introduction",
+    "license": "Apache-2.0",
+    "upstreamRevision": "c872a33cec77fa03c28fa7c6d1ad99d15d04ce42"
+  }
+}

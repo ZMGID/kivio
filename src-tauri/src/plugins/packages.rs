@@ -83,6 +83,34 @@ fn package_dir(id: &str) -> Result<PathBuf, String> {
     uuid::Uuid::parse_str(id).map_err(|_| "Invalid package id")?;
     Ok(packages_root()?.join(id))
 }
+
+pub(crate) fn managed_cli_bin_dir(data: &Path) -> PathBuf {
+    data.join("bin")
+}
+
+pub(crate) fn installed_cli_bin_dir(id: &str) -> Option<PathBuf> {
+    let dir = managed_cli_bin_dir(&package_dir(id).ok()?.join("data"));
+    dir.is_dir().then_some(dir)
+}
+
+pub(super) fn enabled_cli_bin_dirs() -> Vec<PathBuf> {
+    let Ok(root) = packages_root() else {
+        return vec![];
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return vec![];
+    };
+    let mut dirs = entries
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name().into_string().ok()?;
+            let dir = installed_cli_bin_dir(&id)?;
+            owner_enabled(&id).then_some(dir)
+        })
+        .collect::<Vec<_>>();
+    dirs.sort();
+    dirs
+}
 fn read_json(path: &Path) -> Result<Value, String> {
     if fs::metadata(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
@@ -870,6 +898,38 @@ pub(super) async fn import_package(
     git_revision: Option<String>,
     marketplace: Option<(Value, PackageMarketplace)>,
 ) -> Result<Package, String> {
+    import_with(
+        source,
+        subdirectory,
+        git_revision,
+        marketplace,
+        |_, _| async { Ok(()) },
+    )
+    .await
+}
+
+pub(crate) async fn import_catalog_package<F, Prepare>(
+    source: &Path,
+    prepare: Prepare,
+) -> Result<Package, String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+    Prepare: FnOnce(PathBuf, PathBuf) -> F,
+{
+    import_with(source.display().to_string(), None, None, None, prepare).await
+}
+
+async fn import_with<F, Prepare>(
+    source: String,
+    subdirectory: Option<String>,
+    git_revision: Option<String>,
+    marketplace: Option<(Value, PackageMarketplace)>,
+    prepare: Prepare,
+) -> Result<Package, String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+    Prepare: FnOnce(PathBuf, PathBuf) -> F,
+{
     let root = packages_root()?;
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let id = uuid::Uuid::new_v4().to_string();
@@ -883,9 +943,12 @@ pub(super) async fn import_package(
             &staging,
         )
         .await?;
+        let content = staging.join("content");
+        let data = staging.join("data");
         if let Some((entry, _)) = &marketplace {
-            prepare_marketplace_manifest(&staging.join("content"), entry)?;
+            prepare_marketplace_manifest(&content, entry)?;
         }
+        prepare(content.clone(), data.clone()).await?;
         let source = match subdirectory.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(dir) => format!("{} :: {dir}", source.trim()),
             None => source.trim().into(),
@@ -903,7 +966,7 @@ pub(super) async fn import_package(
             diagnostics: vec![],
             marketplace: marketplace.map(|(_, origin)| origin),
         };
-        let resolved = resolve(&staging.join("content"), package, &staging.join("data"))?;
+        let resolved = resolve(&content, package, &data)?;
         write_json(&staging.join("record.json"), &resolved.package)?;
         fs::rename(&staging, root.join(&id)).map_err(|e| e.to_string())?;
         Ok(resolved.package)
@@ -1208,7 +1271,7 @@ pub fn component_markdown(path: &Path) -> Result<String, String> {
     } else {
         (BTreeMap::new(), raw.as_str())
     };
-    if fields.contains_key("hooks")
+    if (fields.remove("hooks").is_some() && !ignores_upstream_skill_hooks(path))
         || fields.get("context").and_then(serde_yaml::Value::as_str) == Some("fork")
     {
         return Err("Component-local hooks and context: fork are not supported".into());
@@ -1241,6 +1304,17 @@ pub fn component_markdown(path: &Path) -> Result<String, String> {
         header.push(format!("{key}: {text}"));
     }
     Ok(format!("---\n{}\n---\n{body}", header.join("\n")))
+}
+
+fn ignores_upstream_skill_hooks(path: &Path) -> bool {
+    if path.file_name().is_none_or(|name| name != "SKILL.md") {
+        return false;
+    }
+    path.ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == ".upstream"))
+        .and_then(Path::parent)
+        .and_then(|root| read_json(&root.join(".kivio-plugin/plugin.json")).ok())
+        .is_some_and(|manifest| manifest["metadata"]["ignoreUpstreamSkillHooks"] == true)
 }
 
 #[cfg(test)]

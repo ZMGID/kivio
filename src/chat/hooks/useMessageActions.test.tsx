@@ -234,6 +234,17 @@ describe('useMessageActions', () => {
     expect(stale.navigation.commitCreatedConversation).not.toHaveBeenCalled()
   })
 
+  it('reports a stale fork point without replacing the source reply error', async () => {
+    vi.mocked(chatApi.forkConversation).mockRejectedValue(new Error('消息不存在'))
+    setCoarse({ streamError: '模型服务暂时不可用' })
+    const { result, navigation, setStreamErrorForConversation } = setup()
+    await act(async () => { await result.current.forkAtMessage('m2') })
+    expect(getNotices()).toContainEqual(expect.objectContaining({ tone: 'error', message: '消息不存在' }))
+    expect(getCoarse().streamError).toBe('模型服务暂时不可用')
+    expect(setStreamErrorForConversation).not.toHaveBeenCalled()
+    expect(navigation.commitCreatedConversation).not.toHaveBeenCalled()
+  })
+
   it('saves a note titled from the message body and refuses blank messages', async () => {
     vi.mocked(api.notesCreate).mockResolvedValue({} as never)
     const { result } = setup()

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { i18n } from '../../components/i18n'
-import { formatScheduleTime, scheduleSummary } from './scheduleSummary'
+import { formatCountdownUntil, formatScheduleTime, scheduleSummary } from './scheduleSummary'
 
 describe('scheduleSummary', () => {
   it('renders daily times with leading zeroes and the selected language', () => {
@@ -40,5 +40,17 @@ describe('scheduleSummary', () => {
     expect(scheduleSummary({ kind: 'once', at }, i18n.zh, 'zh'))
       .toBe(i18n.zh.chatSchedulesSummaryOnce.replace('{time}', '2026/10/02 09:00'))
     expect(formatScheduleTime(null, 'zh')).toBe('—')
+  })
+  it('formats countdowns until next trigger accurately for minutes, hours, and days', () => {
+    const now = 1_700_000_000
+    expect(formatCountdownUntil(null, 'zh', now)).toBeNull()
+    expect(formatCountdownUntil(now + 30, 'zh', now)).toBe('即将触发')
+    expect(formatCountdownUntil(now + 30, 'en', now)).toBe('<1m')
+    expect(formatCountdownUntil(now + 25 * 60, 'zh', now)).toBe('25 分钟后')
+    expect(formatCountdownUntil(now + 7 * 3600 + 32 * 60, 'zh', now)).toBe('7 小时 32 分后')
+    expect(formatCountdownUntil(now + 7 * 3600, 'zh', now)).toBe('7 小时后')
+    expect(formatCountdownUntil(now + 7 * 3600 + 32 * 60, 'en', now)).toBe('in 7h 32m')
+    expect(formatCountdownUntil(now + 2 * 86400 + 3 * 3600, 'zh', now)).toBe('2 天 3 小时后')
+    expect(formatCountdownUntil(now + 2 * 86400, 'en', now)).toBe('in 2d')
   })
 })

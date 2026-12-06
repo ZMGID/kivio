@@ -1,106 +1,68 @@
-import { useEffect, useMemo, useState } from 'react'
-import { FolderOpen, Plug, Save, Trash2 } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowLeft, Check, Copy, FolderOpen, Pause, Plug, Save, Sparkles, Trash2 } from 'lucide-react'
 import { api } from '../../api/tauri'
-import {
-  externalCliSettingsApi,
-  type DetectedExternalAgent,
-} from '../../api/externalCliSettings'
-import type {
-  BotRuntimeSelection,
-  TidyUpFrequency,
-} from '../../api/botContracts'
-import { Button } from '../../components/Button'
-import { Checkbox, Input, Select, Toggle } from '../../settings/public/controls'
+import type { TidyUpFrequency } from '../../api/botContracts'
+import { Button, IconButton } from '../../components/Button'
+import { Checkbox, Select, Toggle } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
 import { confirmDialog } from '../../components/dialogQueue'
 import type { Lang } from '../../components/i18n'
+import { copyToClipboard } from '../../utils/clipboard'
 import { BotAvatarEditor } from './BotAvatar'
-import { botErrorMessage, findBotById, refreshBotsSnapshot, useBotsSnapshot } from './botsStore'
-
-function runtimeSelectionToChoice(runtime: BotRuntimeSelection | undefined): string {
-  if (!runtime || runtime.followDefault) return 'default'
-  if (runtime.agentRuntime.kind === 'external') {
-    const cliId =
-      runtime.agentRuntime.externalAgentId ?? runtime.agentRuntime.external_agent_id ?? ''
-    if (cliId) return `cli:${cliId}`
-  }
-  return 'builtin'
-}
-
-function choiceToRuntimeSelection(choice: string): BotRuntimeSelection {
-  if (choice === 'default') {
-    return {
-      followDefault: true,
-      agentRuntime: { kind: 'builtin' },
-    }
-  }
-  if (choice === 'builtin') {
-    return {
-      followDefault: false,
-      agentRuntime: { kind: 'builtin' },
-    }
-  }
-  const cliId = choice.replace(/^cli:/, '')
-  return {
-    followDefault: false,
-    agentRuntime: {
-      kind: 'external',
-      externalAgentId: cliId,
-      external_agent_id: cliId,
-    },
-  }
-}
+import { BotRuntimeFields } from './BotRuntimeFields'
+import { SmoothCollapse } from './SmoothCollapse'
+import { botErrorMessage, findBotById, refreshBotsSnapshot, saveBotRuntime, useBotsSnapshot, usePendingBotRuntime } from './botsStore'
 
 export function BotSettingsPanel({
   botId,
   active,
   lang,
+  onBack,
+  onBotUpdated,
   onBotDeleted,
 }: {
   botId: string
   active: boolean
   lang: Lang
+  onBack?: () => void
+  onBotUpdated?: (botId: string) => void
   onBotDeleted?: (botId: string) => void
 }) {
   const zh = lang === 'zh'
   const { bots } = useBotsSnapshot()
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
 
+  const pendingRuntime = usePendingBotRuntime(botId)
   const [nameDraft, setNameDraft] = useState(bot?.name ?? '')
-  const [cliAgents, setCliAgents] = useState<DetectedExternalAgent[]>([])
   const [deleteHomeFiles, setDeleteHomeFiles] = useState(false)
   const [savingName, setSavingName] = useState(false)
+  const [copiedPath, setCopiedPath] = useState(false)
+  const [runningTidyNow, setRunningTidyNow] = useState(false)
 
-  // 只在切换 Bot（身份变化）时复位草稿：快照刷新会重建 bot 对象，
-  // 若依赖 [bot] 会把用户正在编辑的名称重置掉；「同时彻底删除家目录」也需随 Bot 复位。
   useEffect(() => {
-    setNameDraft(bot?.name ?? '')
+    if (active) void refreshBotsSnapshot()
+  }, [active, botId])
+
+  // 只有用户没在编辑名称时才跟随服务端同步草稿：快照刷新会重建 bot 对象，
+  // 若无条件覆盖会把正在输入的名称重置掉。
+  const nameDraftDirty = useRef(false)
+  useEffect(() => {
+    nameDraftDirty.current = false
+  }, [botId])
+
+  useEffect(() => {
+    if (nameDraftDirty.current) return
+    if (bot?.name) setNameDraft(bot.name)
+  }, [botId, bot?.name])
+
+  // 「同时彻底删除家目录」必须随 Bot 复位：否则勾选会被带到下一个 Bot 的删除确认里。
+  useEffect(() => {
     setDeleteHomeFiles(false)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bot?.id])
-
-  useEffect(() => {
-    if (!active) return
-    void externalCliSettingsApi
-      .detectExternalAgents(false)
-      .then((list) => setCliAgents(list.filter((a) => a.available && !a.disabled)))
-      .catch(() => {})
-  }, [active])
-
-  const runtimeOptions = useMemo(() => {
-    const base = [
-      { value: 'default', label: zh ? '跟随聊天默认' : 'Follow chat default' },
-      { value: 'builtin', label: zh ? 'Kivio Agent（内置运行时）' : 'Kivio Agent (Built-in)' },
-    ]
-    for (const cli of cliAgents) {
-      base.push({ value: `cli:${cli.id}`, label: cli.name })
-    }
-    return base
-  }, [cliAgents, zh])
+  }, [botId])
 
   if (!bot) {
     return (
-      <div className="p-4 text-[12.5px] text-neutral-500">
+      <div className="p-4 text-[12.5px] text-[var(--text-muted)]">
         {zh ? '正在读取 Bot 配置…' : 'Loading bot settings…'}
       </div>
     )
@@ -110,6 +72,7 @@ export function BotSettingsPanel({
     try {
       await api.botsUpdate(bot.id, patch)
       await refreshBotsSnapshot()
+      onBotUpdated?.(bot.id)
     } catch (err) {
       notifyError(botErrorMessage(err))
     }
@@ -122,10 +85,31 @@ export function BotSettingsPanel({
     try {
       await api.botsUpdate(bot.id, { name: trimmed })
       await refreshBotsSnapshot()
+      onBotUpdated?.(bot.id)
     } catch (err) {
       notifyError(botErrorMessage(err))
     } finally {
       setSavingName(false)
+    }
+  }
+
+  const handleCopyPath = async () => {
+    const ok = await copyToClipboard(bot.homePath)
+    if (!ok) return
+    setCopiedPath(true)
+    window.setTimeout(() => setCopiedPath(false), 1800)
+  }
+
+  const handleRunTidyNow = async () => {
+    if (runningTidyNow) return
+    setRunningTidyNow(true)
+    try {
+      await api.botsRunTidyUpNow(bot.id)
+      await refreshBotsSnapshot()
+    } catch (err) {
+      notifyError(botErrorMessage(err))
+    } finally {
+      setRunningTidyNow(false)
     }
   }
 
@@ -151,73 +135,114 @@ export function BotSettingsPanel({
     }
   }
 
+  const nameChanged = Boolean(nameDraft.trim() && nameDraft.trim() !== bot.name)
+
   return (
-    <div className="custom-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto p-3.5 text-[12.5px]">
-      {/* 形象与名称 */}
-      <section className="space-y-3 rounded-xl border border-neutral-200/85 bg-white p-3 dark:border-neutral-800 dark:bg-neutral-900/70">
-        <p className="text-[12px] font-semibold text-neutral-800 dark:text-neutral-100">
-          {zh ? '身份与形象' : 'Identity'}
-        </p>
-        <div className="flex items-center gap-3">
-          <BotAvatarEditor
-            avatar={bot.avatar}
-            color={bot.color}
-            lang={lang}
-            onChange={(nextAvatar, nextColor) => {
-              void savePatch({ avatar: nextAvatar, color: nextColor })
-            }}
-          />
-          <div className="min-w-0 flex-1 space-y-1.5">
-            <Input
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {onBack && (
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--theme-surface-border)]/70 px-2.5 py-2">
+          <IconButton
+            size="xs"
+            variant="ghost"
+            label={zh ? '返回主页' : 'Back to Home'}
+            onClick={onBack}
+          >
+            <ArrowLeft size={14} strokeWidth={1.85} />
+          </IconButton>
+          <span className="text-[12.5px] font-semibold text-[var(--text)]">
+            {zh ? 'Bot 设置' : 'Bot Settings'}
+          </span>
+        </div>
+      )}
+      <div className="custom-scrollbar min-h-0 flex-1 divide-y divide-[var(--theme-surface-border)] overflow-y-auto px-4 py-1 text-[12.5px]">
+      {/* 1. 形象与无框直编名称（零外框） */}
+      <section className="flex items-center gap-3.5 py-3.5">
+        <BotAvatarEditor
+          avatar={bot.avatar}
+          color={bot.color}
+          size={52}
+          onChange={(nextAvatar, nextColor) => {
+            void savePatch({ avatar: nextAvatar, color: nextColor })
+          }}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              maxLength={64}
               value={nameDraft}
-              onChange={setNameDraft}
+              onChange={(e) => {
+                nameDraftDirty.current = true
+                setNameDraft(e.target.value)
+              }}
               placeholder={zh ? 'Bot 名称' : 'Bot name'}
+              aria-label={zh ? 'Bot 名称' : 'Bot name'}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && nameChanged) {
+                  e.preventDefault()
+                  void handleSaveName()
+                }
+              }}
+              className="kv-bot-name-bare-input !text-[16px] !leading-6"
             />
-            {nameDraft.trim() && nameDraft.trim() !== bot.name && (
-              <div className="flex justify-end">
-                <Button size="sm" variant="primary" disabled={savingName} onClick={() => void handleSaveName()}>
-                  <Save size={12} />
-                  <span>{zh ? '保存名称' : 'Save'}</span>
-                </Button>
-              </div>
+            {nameChanged && (
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={savingName}
+                onClick={() => void handleSaveName()}
+              >
+                <Save size={12} />
+                <span>{zh ? '保存' : 'Save'}</span>
+              </Button>
+            )}
+          </div>
+          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+            <span className="shrink-0 font-mono">@{bot.slug}</span>
+            {bot.paused && (
+              <span className="inline-flex shrink-0 items-center gap-0.5 text-amber-700 dark:text-amber-300">
+                <Pause size={10.5} />
+                <span>{zh ? '已暂停' : 'Paused'}</span>
+              </span>
+            )}
+            {bot.soulSummary && (
+              <span className="min-w-0 truncate">· {bot.soulSummary}</span>
             )}
           </div>
         </div>
       </section>
 
-      {/* 底层智能体 */}
-      <section className="space-y-2 rounded-xl border border-neutral-200/85 bg-white p-3 dark:border-neutral-800 dark:bg-neutral-900/70">
-        <p className="text-[12px] font-semibold text-neutral-800 dark:text-neutral-100">
-          {zh ? '底层大脑（智能体运行时）' : 'Agent Brain'}
+      {/* 2. 底层大脑（智能体与模型） */}
+      <section className="space-y-2 py-3.5">
+        <p className="text-[12px] font-medium text-[var(--text)]">
+          {zh ? '底层大脑（智能体与模型）' : 'Agent Brain & Model'}
         </p>
-        <Select
-          ariaLabel={zh ? '选择智能体运行时' : 'Select agent runtime'}
-          value={runtimeSelectionToChoice(bot.runtime)}
-          onChange={(choice) => void savePatch({ runtime: choiceToRuntimeSelection(choice) })}
-          options={runtimeOptions}
+        <BotRuntimeFields
+          value={pendingRuntime ?? bot.runtime}
+          onChange={nextRuntime => {
+            void saveBotRuntime(botId, nextRuntime)
+              .then(() => onBotUpdated?.(botId))
+              .catch(err => notifyError(botErrorMessage(err)))
+          }}
         />
-        <p className="text-[11px] leading-relaxed text-neutral-500">
+        <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
           {zh
-            ? '切换智能体时，家目录里的 SOUL.md、MEMORY.md、专属 Skills 与事项看板全部原样保留。'
-            : 'Switching brains preserves SOUL.md, MEMORY.md, private skills, and Items.'}
+            ? '切换后同步至主对话与全部活跃子话题；SOUL.md、MEMORY.md、技能与事项原样保留。'
+            : 'Switching brains syncs Home & Topic chats while preserving memory, skills, and items.'}
         </p>
       </section>
 
-      {/* 记忆与自治 */}
-      <section className="space-y-3 rounded-xl border border-neutral-200/85 bg-white p-3 dark:border-neutral-800 dark:bg-neutral-900/70">
-        <p className="text-[12px] font-semibold text-neutral-800 dark:text-neutral-100">
-          {zh ? '记忆边界与夜间整理' : 'Memory & Autonomy'}
-        </p>
-
+      {/* 3. 记忆边界与夜间整理 */}
+      <section className="space-y-3.5 py-3.5">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <div className="font-medium text-neutral-800 dark:text-neutral-200">
+            <div className="font-medium text-[var(--text)]">
               {zh ? '继承全局个人偏好（L1 只读）' : 'Inherit Global Preferences (Read-only)'}
             </div>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-neutral-500">
+            <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
               {zh
-                ? '开启后可读取你的全局称呼与界面偏好，但绝不反向修改全局记忆。'
-                : 'Reads your global L1 preferences without ever mutating global memory.'}
+                ? '读取全局称呼与界面偏好，绝不反向修改全局记忆。'
+                : 'Reads global preferences without mutating global memory.'}
             </p>
           </div>
           <Toggle
@@ -227,16 +252,16 @@ export function BotSettingsPanel({
           />
         </div>
 
-        <div className="border-t border-neutral-100 pt-2.5 dark:border-neutral-800">
+        <div>
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <div className="font-medium text-neutral-800 dark:text-neutral-200">
+              <div className="font-medium text-[var(--text)]">
                 {zh ? '夜间无工具记忆整理（Tidy-Up）' : 'Nightly Memory Tidy-Up'}
               </div>
-              <p className="mt-0.5 text-[11px] leading-relaxed text-neutral-500">
+              <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
                 {zh
-                  ? '凌晨空闲时自动合并重复项、归档过期笔记并下沉专题；长期规则硬锁保护。'
-                  : 'Merges duplicates and archives stale dated notes overnight with standing-rule locks.'}
+                  ? '凌晨空闲时合并重复项、归档过期笔记并下沉专题；长期规则硬锁保护。'
+                  : 'Merges duplicates and archives stale dated notes overnight.'}
               </p>
             </div>
             <Toggle
@@ -247,8 +272,8 @@ export function BotSettingsPanel({
               }
             />
           </div>
-          {bot.tidyUp.enabled && (
-            <div className="mt-2">
+          <SmoothCollapse open={bot.tidyUp.enabled}>
+            <div className="mt-2.5 space-y-2">
               <Select
                 ariaLabel={zh ? '整理频率' : 'Tidy-Up frequency'}
                 value={bot.tidyUp.every}
@@ -262,22 +287,50 @@ export function BotSettingsPanel({
                   { value: 'week', label: zh ? '每周一次' : 'Once a week' },
                 ]}
               />
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                <span className="truncate">
+                  {bot.tidyUp.lastRunAt
+                    ? zh
+                      ? `上次整理：${new Date(bot.tidyUp.lastRunAt * 1000).toLocaleString()}`
+                      : `Last run: ${new Date(bot.tidyUp.lastRunAt * 1000).toLocaleString()}`
+                    : zh
+                      ? '尚未执行过后台整理'
+                      : 'Never run yet'}
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={runningTidyNow}
+                  onClick={() => void handleRunTidyNow()}
+                >
+                  <Sparkles size={12} />
+                  <span>
+                    {runningTidyNow
+                      ? zh
+                        ? '整理中…'
+                        : 'Tidying…'
+                      : zh
+                        ? '立即执行一次'
+                        : 'Run now'}
+                  </span>
+                </Button>
+              </div>
             </div>
-          )}
+          </SmoothCollapse>
         </div>
       </section>
 
-      {/* 运行控制与家目录 */}
-      <section className="space-y-3 rounded-xl border border-neutral-200/85 bg-white p-3 dark:border-neutral-800 dark:bg-neutral-900/70">
+      {/* 4. 运行控制与家目录 */}
+      <section className="space-y-3.5 py-3.5">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <div className="font-medium text-neutral-800 dark:text-neutral-200">
+            <div className="font-medium text-[var(--text)]">
               {zh ? '暂停此数字员工' : 'Pause Bot'}
             </div>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-neutral-500">
+            <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
               {zh
-                ? '暂停期间不响应定时任务、跨 Bot 唤醒与后台记忆整理。'
-                : 'Suspends scheduled runs, peer Bot wakeups, and background Tidy-Up.'}
+                ? '暂停期间不响应定时任务、跨 Bot 唤醒与后台整理。'
+                : 'Suspends scheduled runs, peer wakeups, and Tidy-Up.'}
             </p>
           </div>
           <Toggle
@@ -287,61 +340,69 @@ export function BotSettingsPanel({
           />
         </div>
 
-        <div className="border-t border-neutral-100 pt-2.5 dark:border-neutral-800">
-          <span className="block text-[11px] font-medium text-neutral-500">
-            {zh ? '独立家目录' : 'Isolated Home Directory'}
-          </span>
-          <p className="mt-1 break-all rounded-lg bg-neutral-50 px-2.5 py-1.5 font-mono text-[11px] text-neutral-600 dark:bg-neutral-800/60 dark:text-neutral-300">
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11.5px] text-[var(--text-muted)]">
+              {zh ? '独立家目录' : 'Home Directory'}
+            </span>
+            <div className="flex items-center gap-1">
+              <Button size="sm" variant="ghost" onClick={() => void handleCopyPath()}>
+                {copiedPath ? <Check size={12.5} className="text-emerald-600" /> : <Copy size={12.5} />}
+                <span>{copiedPath ? (zh ? '已复制' : 'Copied') : zh ? '复制路径' : 'Copy Path'}</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  void api
+                    .openLocalFile(bot.homePath)
+                    .catch((err) => notifyError(botErrorMessage(err)))
+                }
+              >
+                <FolderOpen size={12.5} />
+                <span>{zh ? '打开目录' : 'Open'}</span>
+              </Button>
+            </div>
+          </div>
+          <p className="select-text break-all font-mono text-[11px] leading-relaxed text-[var(--text-muted)]">
             {bot.homePath}
           </p>
-          <div className="mt-2 flex justify-end">
-            <Button
-              size="sm"
-              onClick={() => void api.openLocalFile(bot.homePath).catch((err) => notifyError(botErrorMessage(err)))}
-            >
-              <FolderOpen size={13} />
-              <span>{zh ? '在访达 / 资源管理器打开' : 'Open Folder'}</span>
-            </Button>
-          </div>
         </div>
       </section>
 
-      {/* 单连接器预留槽位卡片 */}
-      <section className="space-y-1.5 rounded-xl border border-dashed border-neutral-200 bg-neutral-50/70 p-3 dark:border-neutral-800 dark:bg-neutral-900/40">
+      {/* 5. 外部渠道连接器（单槽位平铺说明） */}
+      <section className="space-y-1 py-3.5">
         <div className="flex items-center justify-between gap-2">
-          <span className="flex items-center gap-1.5 text-[12px] font-semibold text-neutral-800 dark:text-neutral-200">
-            <Plug size={13} className="text-blue-500" />
+          <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text)]">
+            <Plug size={13} className="text-[var(--text-muted)]" />
             <span>{zh ? '外部渠道连接器（单槽位）' : 'External IM Connector (Single Slot)'}</span>
           </span>
-          <span className="rounded-full bg-neutral-200/75 px-2 py-0.5 text-[10.5px] font-medium text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400">
+          <span className="text-[11px] text-[var(--text-muted)]">
             {zh ? '即将推出' : 'Coming soon'}
           </span>
         </div>
-        <p className="text-[11px] leading-relaxed text-neutral-500">
+        <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
           {zh
-            ? '每个数字员工预留 1 个独立外部 IM 接入位（飞书长连接 / 微信 / Telegram 等），入站安全围栏与静默 NO_REPLY 协议已就绪。'
-            : 'Each Bot reserves 1 dedicated IM connector slot with inbound untrusted-message fencing.'}
+            ? '预留 1 个独立外部 IM 接入位，入站安全围栏与静默 NO_REPLY 协议已就绪。'
+            : 'Reserves 1 dedicated IM connector slot with inbound fencing.'}
         </p>
       </section>
 
-      {/* 删除区 */}
-      <section className="space-y-2.5 rounded-xl border border-red-200/70 bg-red-50/40 p-3 dark:border-red-900/50 dark:bg-red-950/20">
-        <p className="text-[12px] font-semibold text-red-700 dark:text-red-300">
-          {zh ? '危险操作' : 'Danger Zone'}
-        </p>
-        <Checkbox
-          checked={deleteHomeFiles}
-          onChange={(v) => setDeleteHomeFiles(v)}
-        >
+      {/* 6. 删除区（平铺，不再套红底卡片） */}
+      <section className="space-y-2.5 py-3.5">
+        <Checkbox checked={deleteHomeFiles} onChange={(v) => setDeleteHomeFiles(v)}>
           {zh
             ? '同时从磁盘彻底删除家目录（含 SOUL.md、MEMORY.md 与产出文件）'
             : 'Also permanently delete home directory files from disk'}
         </Checkbox>
-        <Button size="sm" variant="danger" onClick={() => void handleDelete()}>
-          <Trash2 size={13} />
-          <span>{zh ? '删除此 Bot' : 'Delete Bot'}</span>
-        </Button>
+        <div>
+          <Button size="sm" variant="danger" onClick={() => void handleDelete()}>
+            <Trash2 size={13} />
+            <span>{zh ? '删除此 Bot' : 'Delete Bot'}</span>
+          </Button>
+        </div>
       </section>
+      </div>
     </div>
   )
 }

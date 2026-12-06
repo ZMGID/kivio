@@ -1,72 +1,351 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   AlertCircle,
+  ArrowRight,
+  Check,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   ExternalLink,
   FileText,
+  FolderOpen,
   GitFork,
+  Link2,
   ListTodo,
+  MessageSquare,
   MessageSquarePlus,
+  MoreHorizontal,
+  Pause,
+  Pencil,
+  Play,
   Plus,
-  RefreshCw,
+  Settings,
+  Sparkles,
+  Star,
+  Workflow,
+  X,
+  XCircle,
 } from 'lucide-react'
+import type { AutomationMeta } from '../../api/automationContracts'
 import { api } from '../../api/tauri'
 import type {
   BotItem,
   BotItemDetail,
+  BotItemEvent,
+  BotItemLink,
   BotItemStatus,
 } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
-import { Checkbox, Input, Select, TextArea } from '../../settings/public/controls'
+import { Input, SearchInput, Select, TextArea } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
+import { copyToClipboard } from '../../utils/clipboard'
+import { chatApi } from '../api'
+import { useTauriEvent } from '../hooks/useTauriEvent'
+import { useScheduledTasks } from '../scheduledTasks/useScheduledTasks'
+import { BotAvatar } from './BotAvatar'
+import { SmoothCollapse } from './SmoothCollapse'
 import { botErrorMessage, findBotById, refreshBotsSnapshot, useBotsSnapshot } from './botsStore'
 
-const STATUS_OPTIONS: Array<{ value: BotItemStatus; labelZh: string; labelEn: string }> = [
+const OWNER_STATUS_OPTIONS: Array<{ value: BotItemStatus; labelZh: string; labelEn: string }> = [
   { value: 'planned', labelZh: '计划中', labelEn: 'Planned' },
   { value: 'working', labelZh: '进行中', labelEn: 'Working' },
   { value: 'waiting', labelZh: '等待中', labelEn: 'Waiting' },
-  { value: 'needs_you', labelZh: '待拍板', labelEn: 'Needs you' },
   { value: 'done', labelZh: '已完成', labelEn: 'Done' },
   { value: 'canceled', labelZh: '已取消', labelEn: 'Canceled' },
 ]
 
-function statusBadge(status: BotItemStatus, zh: boolean) {
+function statusLabel(status: string | undefined, zh: boolean): string {
   switch (status) {
     case 'needs_you':
-      return {
-        label: zh ? '待你拍板' : 'Needs you',
-        cls: 'bg-amber-500/15 text-amber-800 dark:text-amber-300',
-      }
+      return zh ? '待你拍板' : 'Needs you'
     case 'working':
-      return {
-        label: zh ? '进行中' : 'Working',
-        cls: 'bg-sky-500/15 text-sky-800 dark:text-sky-300',
-      }
+      return zh ? '进行中' : 'Working'
     case 'waiting':
-      return {
-        label: zh ? '等待中' : 'Waiting',
-        cls: 'bg-violet-500/12 text-violet-800 dark:text-violet-300',
-      }
+      return zh ? '等待中' : 'Waiting'
     case 'done':
-      return {
-        label: zh ? '已完成' : 'Done',
-        cls: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300',
-      }
+      return zh ? '已完成' : 'Done'
     case 'canceled':
-      return {
-        label: zh ? '已取消' : 'Canceled',
-        cls: 'bg-neutral-500/12 text-neutral-600 dark:text-neutral-400',
-      }
+      return zh ? '已取消' : 'Canceled'
     case 'planned':
     default:
-      return {
-        label: zh ? '计划中' : 'Planned',
-        cls: 'bg-neutral-500/12 text-neutral-700 dark:text-neutral-300',
+      return zh ? '计划中' : 'Planned'
+  }
+}
+
+function statusTextTone(status: BotItemStatus): string {
+  switch (status) {
+    case 'needs_you':
+      return 'text-amber-700 dark:text-amber-300 font-medium'
+    case 'working':
+      return 'text-sky-700 dark:text-sky-300'
+    case 'waiting':
+      return 'text-violet-700 dark:text-violet-300'
+    case 'done':
+      return 'text-emerald-700 dark:text-emerald-400'
+    case 'canceled':
+    case 'planned':
+    default:
+      return 'text-[var(--text-muted)]'
+  }
+}
+
+/** 14x14 语义化事项状态几何图标 */
+function ItemStatusGlyph({ status, className = '' }: { status: BotItemStatus; className?: string }) {
+  switch (status) {
+    case 'working':
+      return (
+        <svg
+          viewBox="0 0 14 14"
+          width={14}
+          height={14}
+          aria-hidden="true"
+          className={`shrink-0 text-sky-600 dark:text-sky-400 ${className}`.trim()}
+        >
+          <circle cx="7" cy="7" r="5.3" fill="none" stroke="currentColor" strokeWidth="1.35" />
+          <path d="M7 3.2A3.8 3.8 0 0 1 7 10.8Z" fill="currentColor" />
+        </svg>
+      )
+    case 'waiting':
+      return (
+        <svg
+          viewBox="0 0 14 14"
+          width={14}
+          height={14}
+          aria-hidden="true"
+          className={`shrink-0 text-violet-600 dark:text-violet-400 ${className}`.trim()}
+        >
+          <circle cx="7" cy="7" r="5.3" fill="none" stroke="currentColor" strokeWidth="1.35" />
+          <path
+            d="M7 4.4v2.7l1.85 1.15"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.35"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      )
+    case 'needs_you':
+      return (
+        <svg
+          viewBox="0 0 14 14"
+          width={14}
+          height={14}
+          aria-hidden="true"
+          className={`shrink-0 text-amber-600 dark:text-amber-400 ${className}`.trim()}
+        >
+          <circle cx="7" cy="7" r="5.3" fill="none" stroke="currentColor" strokeWidth="1.35" />
+          <circle cx="7" cy="7" r="2.6" fill="currentColor" />
+        </svg>
+      )
+    case 'done':
+      return (
+        <svg
+          viewBox="0 0 14 14"
+          width={14}
+          height={14}
+          aria-hidden="true"
+          className={`shrink-0 text-emerald-600 dark:text-emerald-400 ${className}`.trim()}
+        >
+          <circle cx="7" cy="7" r="5.8" fill="currentColor" />
+          <path
+            d="M4.6 7.15l1.55 1.55 3.3-3.4"
+            fill="none"
+            stroke="#ffffff"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      )
+    case 'canceled':
+      return (
+        <svg
+          viewBox="0 0 14 14"
+          width={14}
+          height={14}
+          aria-hidden="true"
+          className={`shrink-0 text-neutral-400 dark:text-neutral-500 ${className}`.trim()}
+        >
+          <circle cx="7" cy="7" r="5.3" fill="none" stroke="currentColor" strokeWidth="1.3" />
+          <path
+            d="M4.8 4.8l4.4 4.4"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.3"
+            strokeLinecap="round"
+          />
+        </svg>
+      )
+    case 'planned':
+    default:
+      return (
+        <svg
+          viewBox="0 0 14 14"
+          width={14}
+          height={14}
+          aria-hidden="true"
+          className={`shrink-0 text-neutral-400 dark:text-neutral-500 ${className}`.trim()}
+        >
+          <circle
+            cx="7"
+            cy="7"
+            r="5.3"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.35"
+            strokeDasharray="2.3 2.1"
+          />
+        </svg>
+      )
+  }
+}
+
+function EventTimelineNode({ ev }: { ev: BotItemEvent }) {
+  const data = ev.data ?? {}
+  const dotBase =
+    'flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--theme-surface-soft)_88%,transparent)] backdrop-blur-[2px]'
+  if (ev.kind === 'made') {
+    return (
+      <span className={`${dotBase} text-blue-600 dark:text-blue-400`}>
+        <Plus size={11} strokeWidth={2.3} />
+      </span>
+    )
+  }
+  if (ev.kind === 'status') {
+    const to = typeof data.to === 'string' ? data.to : ''
+    if (to === 'done') {
+      return (
+        <span className={`${dotBase} text-emerald-600 dark:text-emerald-400`}>
+          <CheckCircle2 size={11} strokeWidth={2.2} />
+        </span>
+      )
+    }
+    if (to === 'canceled') {
+      return (
+        <span className={`${dotBase} text-neutral-400`}>
+          <XCircle size={11} strokeWidth={2} />
+        </span>
+      )
+    }
+    return (
+      <span className={`${dotBase} text-sky-600 dark:text-sky-400`}>
+        <ArrowRight size={11} strokeWidth={2.2} />
+      </span>
+    )
+  }
+  if (ev.kind === 'commented') {
+    const isDecision = Array.isArray(data.resolvedLines) || Boolean(data.answers)
+    return (
+      <span
+        className={`${dotBase} ${
+          isDecision
+            ? 'text-amber-600 dark:text-amber-400'
+            : 'text-[var(--text-muted)]'
+        }`}
+      >
+        <MessageSquare size={10.5} strokeWidth={2.1} />
+      </span>
+    )
+  }
+  if (ev.kind === 'linked') {
+    return (
+      <span className={`${dotBase} text-violet-600 dark:text-violet-400`}>
+        <Link2 size={10.5} strokeWidth={2.1} />
+      </span>
+    )
+  }
+  if (ev.kind === 'wait_ended') {
+    return (
+      <span className={`${dotBase} text-emerald-600 dark:text-emerald-400`}>
+        <Clock size={10.5} strokeWidth={2.1} />
+      </span>
+    )
+  }
+  return (
+    <span className={`${dotBase} text-[var(--text-muted)]`}>
+      <Pencil size={10} strokeWidth={2} />
+    </span>
+  )
+}
+
+function resolveFileLinkPath(rawRef: string, homePath?: string): string {
+  const trimmed = rawRef.trim()
+  if (!trimmed || !homePath) return trimmed
+  if (trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return trimmed
+  }
+  const sep = homePath.includes('\\') ? '\\' : '/'
+  return `${homePath.replace(/[\\/]+$/, '')}${sep}${trimmed.replace(/^\.[\\/]+/, '')}`
+}
+
+function formatEventTimestamp(epochSecs: number): string {
+  const dt = new Date(epochSecs * 1000)
+  const month = String(dt.getMonth() + 1).padStart(2, '0')
+  const day = String(dt.getDate()).padStart(2, '0')
+  const hh = String(dt.getHours()).padStart(2, '0')
+  const mm = String(dt.getMinutes()).padStart(2, '0')
+  return `${month}/${day} ${hh}:${mm}`
+}
+
+function formatItemEvent(ev: BotItemEvent, zh: boolean): string {
+  const data = ev.data ?? {}
+  const actorKind = typeof ev.actor?.kind === 'string' ? ev.actor.kind : ''
+  const actorName =
+    actorKind === 'owner'
+      ? zh
+        ? '你'
+        : 'You'
+      : typeof ev.actor?.name === 'string'
+        ? ev.actor.name
+        : 'Bot'
+
+  switch (ev.kind) {
+    case 'made': {
+      const st = typeof data.status === 'string' ? statusLabel(data.status, zh) : ''
+      return zh
+        ? `${actorName}创建事项${st ? `（${st}）` : ''}`
+        : `${actorName} created item${st ? ` (${st})` : ''}`
+    }
+    case 'status': {
+      const to = typeof data.to === 'string' ? statusLabel(data.to, zh) : ''
+      const note = typeof data.closeNote === 'string' && data.closeNote ? ` · ${data.closeNote}` : ''
+      return zh ? `状态变更为「${to}」${note}` : `Status -> ${to}${note}`
+    }
+    case 'edited':
+      return zh ? `${actorName}更新了事项说明` : `${actorName} updated item details`
+    case 'commented': {
+      if (Array.isArray(data.resolvedLines) && data.resolvedLines.length > 0) {
+        const joined = data.resolvedLines.map(String).join('；')
+        return zh ? `你已完成拍板：${joined}` : `You answered: ${joined}`
       }
+      if (data.answers && typeof data.answers === 'object') {
+        const note = typeof data.note === 'string' && data.note ? `（${data.note}）` : ''
+        return zh ? `你已完成拍板${note}` : `You answered${note}`
+      }
+      const body = typeof data.body === 'string' ? data.body : ''
+      return zh ? `${actorName}备注：${body}` : `${actorName}: ${body}`
+    }
+    case 'linked': {
+      const removed = Boolean(data.removed)
+      const ref = typeof data.label === 'string' && data.label ? data.label : String(data.ref ?? '')
+      return removed
+        ? zh
+          ? `移除了关联 ${ref}`
+          : `Unlinked ${ref}`
+        : zh
+          ? `关联了 ${ref}`
+          : `Linked ${ref}`
+    }
+    case 'wait_ended': {
+      const summary = typeof data.summary === 'string' ? data.summary : ''
+      return summary || (zh ? '等待条件已触发' : 'Wait condition triggered')
+    }
+    default:
+      return ev.kind
   }
 }
 
@@ -78,29 +357,85 @@ function makeStableRequestId(uid: string, version: number): string {
   return `ny_${uid}_v${version}_${rand}`
 }
 
+function ItemLinksRow({
+  links,
+  homePath,
+  onOpenConversation,
+}: {
+  links: BotItemLink[]
+  homePath?: string
+  onOpenConversation?: (id: string) => void
+}) {
+  if (links.length === 0) return null
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {links.map((link, idx) => (
+        <button
+          key={`${link.kind}-${link.ref}-${idx}`}
+          type="button"
+          onClick={() => {
+            if (link.kind === 'delegation') {
+              onOpenConversation?.(link.targetConversationId || link.ref)
+            } else if (link.kind === 'schedule') {
+              window.location.hash = `#chat/schedules/${encodeURIComponent(link.ref)}`
+            } else if (link.kind === 'automation') {
+              window.location.hash = `#chat/automations/${encodeURIComponent(link.ref)}`
+            } else if (link.kind === 'file') {
+              const targetPath = resolveFileLinkPath(link.ref, homePath)
+              void api.openLocalFile(targetPath).catch((err) => notifyError(botErrorMessage(err)))
+            } else if (link.kind === 'url') {
+              if (/^https?:\/\//i.test(link.ref.trim())) {
+                window.open(link.ref.trim(), '_blank', 'noopener,noreferrer')
+              }
+            }
+          }}
+          className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-[color-mix(in_srgb,var(--text)_5.5%,transparent)] px-2 py-0.5 text-[11.5px] text-[var(--text)] transition-colors duration-[var(--kv-dur-fast)] hover:bg-[color-mix(in_srgb,var(--text)_9%,transparent)]"
+        >
+          {link.kind === 'delegation' ? (
+            <GitFork size={11} className="shrink-0 text-blue-500" />
+          ) : link.kind === 'schedule' ? (
+            <Clock size={11} className="shrink-0 text-violet-500" />
+          ) : link.kind === 'automation' ? (
+            <Workflow size={11} className="shrink-0 text-amber-600" />
+          ) : link.kind === 'file' ? (
+            <FileText size={11} className="shrink-0 text-emerald-600" />
+          ) : (
+            <ExternalLink size={11} className="shrink-0 text-[var(--text-muted)]" />
+          )}
+          <span className="truncate">{link.label || link.ref}</span>
+        </button>
+      ))}
+    </div>
+  )
+}
+
 function NeedsYouDecisionCard({
   botId,
   item,
+  homePath,
   zh,
+  onOpenConversation,
   onResolved,
+  onCancelItem,
 }: {
   botId: string
   item: BotItem
+  homePath?: string
   zh: boolean
+  onOpenConversation?: (id: string) => void
   onResolved: (updated: BotItem) => void
+  onCancelItem: (item: BotItem) => void
 }) {
   const asks = useMemo(() => item.question?.asks ?? [], [item.question?.asks])
   const [selectedByAsk, setSelectedByAsk] = useState<Record<string, string[]>>(() => {
     const init: Record<string, string[]> = {}
     for (const ask of asks) {
-      if (ask.recommended && ask.options.includes(ask.recommended)) {
-        init[ask.id] = [ask.recommended]
-      } else {
-        init[ask.id] = []
-      }
+      init[ask.id] = []
     }
     return init
   })
+  const [customByAsk, setCustomByAsk] = useState<Record<string, string>>({})
+  const [customOpenByAsk, setCustomOpenByAsk] = useState<Record<string, boolean>>({})
   const [note, setNote] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [requestId] = useState(() => makeStableRequestId(item.uid, item.version))
@@ -114,30 +449,46 @@ function NeedsYouDecisionCard({
           : [...current, option]
         return { ...prev, [askId]: next }
       }
-      return { ...prev, [askId]: [option] }
+      return { ...prev, [askId]: current.includes(option) ? [] : [option] }
     })
   }
 
+  const effectiveAnswers = useMemo(() => {
+    const out: Record<string, string | string[]> = {}
+    for (const ask of asks) {
+      const customText = (customByAsk[ask.id] ?? '').trim()
+      if (ask.options.length === 0) {
+        if (customText) out[ask.id] = customText
+        continue
+      }
+      const chosen = [...(selectedByAsk[ask.id] ?? [])]
+      if (customOpenByAsk[ask.id] && customText) {
+        if (ask.multi) chosen.push(customText)
+        else {
+          out[ask.id] = customText
+          continue
+        }
+      }
+      if (chosen.length > 0) {
+        out[ask.id] = ask.multi ? chosen : chosen[0]
+      }
+    }
+    return out
+  }, [asks, customByAsk, customOpenByAsk, selectedByAsk])
+
   const canSubmit = useMemo(() => {
     if (note.trim().length > 0) return true
-    if (asks.length === 0) return false
-    return asks.some((ask) => (selectedByAsk[ask.id]?.length ?? 0) > 0)
-  }, [asks, note, selectedByAsk])
+    return Object.keys(effectiveAnswers).length > 0
+  }, [effectiveAnswers, note])
 
   const handleSubmit = async () => {
     if (submitting || !canSubmit) return
     setSubmitting(true)
     try {
-      const answers: Record<string, string | string[]> = {}
-      for (const ask of asks) {
-        const chosen = selectedByAsk[ask.id] ?? []
-        if (chosen.length === 0) continue
-        answers[ask.id] = ask.multi ? chosen : chosen[0]
-      }
       const updated = await api.botsAnswerNeedsYou(
         botId,
         item.number,
-        answers,
+        effectiveAnswers,
         note.trim() || null,
         requestId,
       )
@@ -151,59 +502,184 @@ function NeedsYouDecisionCard({
   }
 
   return (
-    <div className="rounded-xl border border-amber-300/80 bg-amber-50/75 p-3 shadow-2xs dark:border-amber-800/70 dark:bg-amber-950/25">
-      <div className="flex items-start gap-2">
-        <AlertCircle size={15} className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-neutral-900 dark:text-neutral-100">
-            <span className="font-mono text-[11.5px] text-amber-700 dark:text-amber-300">
-              #{item.number}
-            </span>
-            <span className="truncate">{item.title}</span>
+    <div
+      className="kv-bot-card-in rounded-xl border border-amber-300/70 bg-amber-50/55 px-3 py-2.5 dark:border-amber-800/60 dark:bg-amber-950/20"
+      onKeyDown={(e) => {
+        if (submitting || asks.length !== 1) return
+        const tag = (e.target as HTMLElement | null)?.tagName
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return
+        if (e.metaKey || e.ctrlKey || e.altKey) return
+        const digit = Number(e.key)
+        const onlyAsk = asks[0]
+        if (Number.isInteger(digit) && digit >= 1 && digit <= onlyAsk.options.length) {
+          e.preventDefault()
+          const picked = onlyAsk.options[digit - 1]
+          if (!onlyAsk.multi) {
+            setCustomOpenByAsk((prev) => ({ ...prev, [onlyAsk.id]: false }))
+          }
+          toggleChoice(onlyAsk.id, picked, onlyAsk.multi)
+        }
+      }}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-start gap-2">
+          <AlertCircle size={14} className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text)]">
+              <span className="font-mono text-[11px] text-amber-700 dark:text-amber-300">
+                #{item.number}
+              </span>
+              <span className="min-w-0 flex-1 truncate">{item.title}</span>
+            </div>
+            {item.question?.comment && (
+              <p className="mt-1 select-text whitespace-pre-wrap text-[12px] leading-relaxed text-[var(--text)]">
+                {item.question.comment}
+              </p>
+            )}
+            {item.description && (
+              <p className="mt-0.5 select-text whitespace-pre-wrap text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                {item.description}
+              </p>
+            )}
           </div>
-          {item.question?.comment && (
-            <p className="mt-1 whitespace-pre-wrap text-[12px] leading-relaxed text-neutral-700 dark:text-neutral-300">
-              {item.question.comment}
-            </p>
-          )}
         </div>
+        {onOpenConversation && item.conversationId && (
+          <IconButton
+            size="xs"
+            variant="ghost"
+            label={zh ? '定位所属对话' : 'Open chat'}
+            onClick={() => onOpenConversation(item.conversationId)}
+          >
+            <MessageSquare size={12} />
+          </IconButton>
+        )}
       </div>
 
+      {item.links.length > 0 && (
+        <div className="mt-2">
+          <ItemLinksRow
+            links={item.links}
+            homePath={homePath}
+            onOpenConversation={onOpenConversation}
+          />
+        </div>
+      )}
+
       {asks.length > 0 && (
-        <div className="mt-2.5 space-y-2.5">
+        <div className="mt-2.5 space-y-2">
           {asks.map((ask) => {
             const chosen = selectedByAsk[ask.id] ?? []
+            const customActive = Boolean(customOpenByAsk[ask.id])
             return (
               <div key={ask.id} className="space-y-1.5">
-                <p className="text-[12px] font-medium text-neutral-800 dark:text-neutral-200">
-                  {ask.question}
-                </p>
-                <div className="flex flex-wrap gap-1.5">
-                  {ask.options.map((opt) => {
-                    const active = chosen.includes(opt)
-                    const isRecommended = ask.recommended === opt
-                    return (
+                <div className="flex items-center gap-1.5">
+                  <p className="select-text text-[12px] font-medium text-[var(--text)]">
+                    {ask.question}
+                  </p>
+                  {ask.multi && ask.options.length > 0 && (
+                    <span className="text-[10.5px] text-amber-700 dark:text-amber-300">
+                      {zh ? '· 可多选' : '· Multi'}
+                    </span>
+                  )}
+                </div>
+
+                {ask.options.length === 0 ? (
+                  <Input
+                    value={customByAsk[ask.id] ?? ''}
+                    onChange={(val) => setCustomByAsk((prev) => ({ ...prev, [ask.id]: val }))}
+                    placeholder={zh ? '输入你的答复…' : 'Type your answer…'}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSubmit) {
+                        e.preventDefault()
+                        void handleSubmit()
+                      }
+                    }}
+                  />
+                ) : (
+                  <>
+                    <div className="flex flex-wrap gap-1.5">
+                      {ask.options.map((opt, optIdx) => {
+                        const active = chosen.includes(opt) && (!customActive || Boolean(ask.multi))
+                        const isRecommended = ask.recommended === opt
+                        return (
+                          <button
+                            key={opt}
+                            type="button"
+                            disabled={submitting}
+                            onClick={() => {
+                              if (!ask.multi) {
+                                setCustomOpenByAsk((prev) => ({ ...prev, [ask.id]: false }))
+                              }
+                              toggleChoice(ask.id, opt, ask.multi)
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] transition-colors duration-[var(--kv-dur-fast)] ${
+                              active
+                                ? 'border-amber-500 bg-[var(--theme-surface)] font-medium text-amber-900 dark:border-amber-500 dark:text-amber-100'
+                                : 'border-transparent bg-[var(--theme-surface)]/85 text-[var(--text)] hover:bg-[var(--theme-surface)]'
+                            }`}
+                          >
+                            {active ? (
+                              <Check
+                                size={11.5}
+                                strokeWidth={2.5}
+                                className="shrink-0 text-amber-600 dark:text-amber-400"
+                              />
+                            ) : optIdx < 9 ? (
+                              <span
+                                aria-hidden="true"
+                                className="font-mono text-[10.5px] text-[var(--text-muted)]"
+                              >
+                                {optIdx + 1}
+                              </span>
+                            ) : null}
+                            <span>{opt}</span>
+                            {isRecommended && (
+                              <span className="inline-flex items-center gap-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                                <Star size={9.5} className="fill-current" aria-hidden="true" />
+                                <span>{zh ? '推荐' : 'Rec'}</span>
+                              </span>
+                            )}
+                          </button>
+                        )
+                      })}
                       <button
-                        key={opt}
                         type="button"
                         disabled={submitting}
-                        onClick={() => toggleChoice(ask.id, opt, ask.multi)}
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[12px] transition-colors ${
-                          active
-                            ? 'border-amber-500 bg-white font-medium text-amber-900 shadow-2xs dark:border-amber-500 dark:bg-amber-900/40 dark:text-amber-100'
-                            : 'border-amber-200/90 bg-white/70 text-neutral-700 hover:bg-white dark:border-neutral-700 dark:bg-neutral-900/60 dark:text-neutral-300'
+                        onClick={() => {
+                          setCustomOpenByAsk((prev) => {
+                            const nextOpen = !prev[ask.id]
+                            if (nextOpen && !ask.multi) {
+                              setSelectedByAsk((sel) => ({ ...sel, [ask.id]: [] }))
+                            }
+                            return { ...prev, [ask.id]: nextOpen }
+                          })
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[12px] transition-colors duration-[var(--kv-dur-fast)] ${
+                          customActive
+                            ? 'border-amber-500 bg-[var(--theme-surface)] font-medium text-amber-900 dark:text-amber-100'
+                            : 'border-transparent text-[var(--text-muted)] hover:bg-[var(--theme-surface)]/70 hover:text-[var(--text)]'
                         }`}
                       >
-                        <span>{opt}</span>
-                        {isRecommended && (
-                          <span className="rounded bg-amber-500/15 px-1 py-0.2 text-[10px] font-medium text-amber-700 dark:text-amber-300">
-                            {zh ? '推荐' : 'Rec'}
-                          </span>
-                        )}
+                        {zh ? '其他…' : 'Other…'}
                       </button>
-                    )
-                  })}
-                </div>
+                    </div>
+                    <SmoothCollapse open={customActive}>
+                      <div className="pt-1">
+                        <Input
+                          value={customByAsk[ask.id] ?? ''}
+                          onChange={(val) => setCustomByAsk((prev) => ({ ...prev, [ask.id]: val }))}
+                          placeholder={zh ? '填写自定义选项…' : 'Custom answer…'}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSubmit) {
+                              e.preventDefault()
+                              void handleSubmit()
+                            }
+                          }}
+                        />
+                      </div>
+                    </SmoothCollapse>
+                  </>
+                )}
               </div>
             )
           })}
@@ -215,8 +691,23 @@ function NeedsYouDecisionCard({
           value={note}
           onChange={setNote}
           placeholder={zh ? '补充说明或直接输入指令…' : 'Add a note or custom instruction…'}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSubmit) {
+              e.preventDefault()
+              void handleSubmit()
+            }
+          }}
         />
-        <div className="flex justify-end">
+        <div className="flex items-center justify-between gap-2">
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={submitting}
+            onClick={() => onCancelItem(item)}
+          >
+            <XCircle size={12} />
+            <span>{zh ? '取消事项' : 'Cancel'}</span>
+          </Button>
           <Button
             size="sm"
             variant="primary"
@@ -245,19 +736,23 @@ export function BotItemsPanel({
   active,
   lang,
   onOpenConversation,
+  onOpenSettings,
 }: {
   botId: string
   active: boolean
   lang: Lang
   onOpenConversation?: (id: string) => void
+  onOpenSettings?: () => void
 }) {
   const zh = lang === 'zh'
   const { bots } = useBotsSnapshot()
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
+  const scheduledState = useScheduledTasks()
 
   const [items, setItems] = useState<BotItem[]>([])
   const [loading, setLoading] = useState(false)
   const [showClosed, setShowClosed] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
   const [creating, setCreating] = useState(false)
   const [newTitle, setNewTitle] = useState('')
   const [newDoneMeans, setNewDoneMeans] = useState('')
@@ -286,40 +781,84 @@ export function BotItemsPanel({
     setNewDescription('')
   }, [botId])
 
-  const loadItems = useCallback(async () => {
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 })
+  const moreBtnRef = useRef<HTMLButtonElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+
+  const [automationsOpen, setAutomationsOpen] = useState(false)
+  const [botTopicIds, setBotTopicIds] = useState<string[]>([])
+  const [allAutomations, setAllAutomations] = useState<AutomationMeta[]>([])
+
+  const loadBotAuxData = useCallback(async () => {
     if (!botId) return
-    const seq = ++itemsRequestSeq.current
-    setLoading(true)
     try {
-      const list = await api.botsListItems(botId, showClosed)
-      if (seq !== itemsRequestSeq.current) return
-      setItems(list)
-    } catch (err) {
-      if (seq !== itemsRequestSeq.current) return
-      notifyError(botErrorMessage(err))
-    } finally {
-      if (seq === itemsRequestSeq.current) setLoading(false)
+      const [conversations, autoList] = await Promise.all([
+        chatApi.getBotConversations(botId),
+        api.automationList ? api.automationList().catch(() => []) : Promise.resolve([]),
+      ])
+      setBotTopicIds(conversations.map(c => c.id))
+      setAllAutomations(Array.isArray(autoList) ? autoList : [])
+    } catch {
+      // Ignore silent background refresh errors
     }
-  }, [botId, showClosed])
+  }, [botId])
 
   useEffect(() => {
     if (!active || !botId) return
-    void loadItems()
-  }, [
-    active,
-    botId,
-    showClosed,
-    bot?.updatedAt,
-    bot?.needsYouCount,
-    bot?.workingCount,
-    bot?.waitingCount,
-    loadItems,
-  ])
+    void loadBotAuxData()
+  }, [active, botId, loadBotAuxData])
+
+  useTauriEvent(
+    api.onChatConversationsChanged,
+    () => {
+      if (active && botId) void loadBotAuxData()
+    },
+    [active, botId, loadBotAuxData],
+  )
+  useTauriEvent(
+    api.onAutomationChanged,
+    () => {
+      if (active && botId) void loadBotAuxData()
+    },
+    [active, botId, loadBotAuxData],
+  )
+  useTauriEvent(
+    api.onAutomationRun,
+    (ev) => {
+      if (active && botId && (ev.kind === 'run_started' || ev.kind === 'run_finished')) {
+        void loadBotAuxData()
+      }
+    },
+    [active, botId, loadBotAuxData],
+  )
+
+  useLayoutEffect(() => {
+    if (!menuOpen || !moreBtnRef.current) return
+    const rect = moreBtnRef.current.getBoundingClientRect()
+    const left = Math.max(8, Math.min(rect.right - 184, window.innerWidth - 196))
+    const top = Math.min(rect.bottom + 6, window.innerHeight - 240)
+    setMenuPos({ left, top })
+  }, [menuOpen])
 
   useEffect(() => {
-    if (!active || !botId || !bot?.unseenItemActivity) return
-    void api.botsMarkItemsSeen(botId).then(() => refreshBotsSnapshot()).catch(() => {})
-  }, [active, bot?.unseenItemActivity, botId])
+    if (!menuOpen) return
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node
+      if (!moreBtnRef.current?.contains(target) && !menuRef.current?.contains(target)) {
+        setMenuOpen(false)
+      }
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [menuOpen])
 
   const loadDetail = useCallback(
     async (itemNumber: number) => {
@@ -332,6 +871,48 @@ export function BotItemsPanel({
     },
     [botId],
   )
+
+  const loadItems = useCallback(async () => {
+    if (!botId) return
+    // 只有最新一次 list 请求的结果才允许写入状态，避免旧响应覆盖新 Bot 的数据
+    const seq = ++itemsRequestSeq.current
+    setLoading(true)
+    try {
+      const list = await api.botsListItems(botId, showClosed)
+      if (seq !== itemsRequestSeq.current) return
+      setItems(list)
+      if (active && bot?.unseenItemActivity) {
+        const maxLoaded = list.reduce((mx, it) => Math.max(mx, it.lastEventId || 0), 0)
+        void api
+          .botsMarkItemsSeen(botId, maxLoaded > 0 ? maxLoaded : undefined)
+          .catch(() => {})
+      }
+    } catch (err) {
+      if (seq !== itemsRequestSeq.current) return
+      notifyError(botErrorMessage(err))
+    } finally {
+      if (seq === itemsRequestSeq.current) setLoading(false)
+    }
+  }, [active, bot?.unseenItemActivity, botId, showClosed])
+
+  useEffect(() => {
+    if (!active || !botId) return
+    void loadItems()
+    if (expandedNumber !== null) {
+      void loadDetail(expandedNumber)
+    }
+  }, [
+    active,
+    botId,
+    showClosed,
+    bot?.itemsLastEventId,
+    bot?.needsYouCount,
+    bot?.workingCount,
+    bot?.waitingCount,
+    expandedNumber,
+    loadDetail,
+    loadItems,
+  ])
 
   const handleToggleExpand = (itemNumber: number) => {
     const next = expandedNumber === itemNumber ? null : itemNumber
@@ -397,53 +978,258 @@ export function BotItemsPanel({
     }
   }
 
+  const filteredItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    return items.filter((it) => {
+      if (showClosed && it.status !== 'done' && it.status !== 'canceled') return false
+      if (!showClosed && (it.status === 'done' || it.status === 'canceled')) return false
+      if (!q) return true
+      return (
+        it.title.toLowerCase().includes(q)
+        || it.description.toLowerCase().includes(q)
+        || `#${it.number}` === q
+      )
+    })
+  }, [items, searchQuery, showClosed])
+
   const needsYouItems = useMemo(
-    () => items.filter((i) => i.status === 'needs_you'),
-    [items],
+    () => (showClosed ? [] : filteredItems.filter((i) => i.status === 'needs_you')),
+    [filteredItems, showClosed],
   )
   const otherItems = useMemo(
-    () => items.filter((i) => i.status !== 'needs_you'),
-    [items],
+    () => filteredItems.filter((i) => i.status !== 'needs_you'),
+    [filteredItems],
   )
+
+  const botScheduledTasks = useMemo(() => {
+    if (!scheduledState.tasks) return []
+    const ownedConvIds = new Set<string>(botTopicIds)
+    if (bot?.homeConversationId) ownedConvIds.add(bot.homeConversationId)
+    if (ownedConvIds.size === 0) return []
+    return scheduledState.tasks.filter((t) => ownedConvIds.has(t.conversationId))
+  }, [bot?.homeConversationId, botTopicIds, scheduledState.tasks])
+
+  const botAutomations = useMemo(() => {
+    if (!botId || allAutomations.length === 0) return []
+    const linkedIds = new Set<string>()
+    for (const it of items) {
+      for (const link of it.links) {
+        if (link.kind === 'automation') linkedIds.add(link.ref)
+      }
+    }
+    return allAutomations.filter(
+      (meta) => meta.botIds?.includes(botId) || linkedIds.has(meta.id),
+    )
+  }, [allAutomations, botId, items])
+
+  const totalScheduledAndAuto = botScheduledTasks.length + botAutomations.length
+
+  const subtitleText = useMemo(() => {
+    if (!bot) return ''
+    if (bot.paused) return zh ? '已暂停自动唤醒' : 'Paused'
+    if (bot.needsYouCount > 0) {
+      return zh ? `${bot.needsYouCount} 项等待你拍板` : `${bot.needsYouCount} waiting on you`
+    }
+    if (bot.workingCount > 0) {
+      return zh ? `${bot.workingCount} 项正在推进` : `${bot.workingCount} working`
+    }
+    return bot.soulSummary || (zh ? '独立家目录与长期记忆已就绪' : 'Ready')
+  }, [bot, zh])
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* 顶栏动作区 */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-neutral-200/80 px-3 py-2 dark:border-neutral-800">
-        <div className="flex min-w-0 items-center gap-2 text-[12px]">
-          <Checkbox
-            checked={showClosed}
-            onChange={(v) => setShowClosed(v)}
-          >
-            {zh ? '显示已完结' : 'Show closed'}
-          </Checkbox>
-        </div>
-        <div className="flex items-center gap-1">
-          <IconButton
-            size="xs"
-            label={zh ? '刷新事项' : 'Refresh items'}
-            onClick={() => void loadItems()}
-          >
-            <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
-          </IconButton>
-          <Button size="sm" onClick={() => setCreating((v) => !v)}>
-            <Plus size={13} />
-            <span>{zh ? '新建事项' : 'New Item'}</span>
-          </Button>
-        </div>
-      </div>
+      {/* 主页顶部数字员工身份头（头像 + 名称简介 + ⚙️ 设置 + ⋯ 更多） */}
+      {bot && (
+        <div className="flex shrink-0 items-center gap-3 px-4 pb-2 pt-3.5">
+          <div className="relative shrink-0">
+            <BotAvatar
+              avatar={bot.avatar}
+              color={bot.color}
+              size={38}
+              paused={bot.paused}
+              cutout={!bot.paused}
+            />
+            {!bot.paused && (
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ${
+                  bot.needsYouCount > 0
+                    ? 'bg-amber-500'
+                    : bot.workingCount > 0
+                      ? 'bg-sky-500'
+                      : 'bg-neutral-300 dark:bg-neutral-600'
+                }`}
+              />
+            )}
+          </div>
 
-      <div className="custom-scrollbar min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
-        {/* 新建事项表单 */}
-        {creating && (
-          <div className="space-y-2 rounded-xl border border-neutral-200 bg-white p-3 shadow-2xs dark:border-neutral-800 dark:bg-neutral-900">
-            <p className="text-[12px] font-semibold text-neutral-800 dark:text-neutral-100">
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[14.5px] font-semibold leading-5 text-[var(--text)]">
+              {bot.name}
+            </div>
+            <div className="mt-0.5 truncate text-[12px] leading-4 text-[var(--text-muted)]">
+              {subtitleText}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            {onOpenSettings && (
+              <IconButton
+                size="sm"
+                variant="ghost"
+                label={zh ? 'Bot 设置' : 'Bot Settings'}
+                onClick={onOpenSettings}
+              >
+                <Settings size={15} strokeWidth={1.75} />
+              </IconButton>
+            )}
+            <button
+              ref={moreBtnRef}
+              type="button"
+              aria-label={zh ? '更多操作' : 'More'}
+              title={zh ? '更多操作' : 'More'}
+              onClick={() => setMenuOpen((v) => !v)}
+              className="kv-icon-btn sm ghost"
+            >
+              <MoreHorizontal size={15} strokeWidth={1.75} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {menuOpen &&
+        bot &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            style={{ position: 'fixed', left: `${menuPos.left}px`, top: `${menuPos.top}px` }}
+            className="kv-menu kv-bot-popover-in z-[240] min-w-[180px]"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="kv-menu-item"
+              onClick={() => {
+                setMenuOpen(false)
+                setShowClosed(false)
+                setCreating(true)
+              }}
+            >
+              <Plus strokeWidth={1.75} />
+              {zh ? '新建事项' : 'New Item'}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="kv-menu-item"
+              onClick={() => {
+                setMenuOpen(false)
+                setShowClosed((v) => !v)
+              }}
+            >
+              <CheckCircle2 strokeWidth={1.75} />
+              {showClosed
+                ? zh
+                  ? '返回推进中事项'
+                  : 'Show Active Items'
+                : zh
+                  ? '查看已完结事项'
+                  : 'Show Closed Items'}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="kv-menu-item"
+              onClick={() => {
+                setMenuOpen(false)
+                void api
+                  .botsUpdate(bot.id, { paused: !bot.paused })
+                  .then(() => refreshBotsSnapshot())
+                  .catch((err) => notifyError(botErrorMessage(err)))
+              }}
+            >
+              {bot.paused ? <Play strokeWidth={1.75} /> : <Pause strokeWidth={1.75} />}
+              {bot.paused ? (zh ? '恢复运行' : 'Resume Bot') : zh ? '暂停此 Bot' : 'Pause Bot'}
+            </button>
+            <div className="my-1 border-t border-[var(--theme-surface-border)]" />
+            <button
+              type="button"
+              role="menuitem"
+              className="kv-menu-item"
+              onClick={() => {
+                setMenuOpen(false)
+                void copyToClipboard(bot.homePath)
+              }}
+            >
+              <Copy strokeWidth={1.75} />
+              {zh ? '复制家目录路径' : 'Copy Home Path'}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="kv-menu-item"
+              onClick={() => {
+                setMenuOpen(false)
+                void api
+                  .openLocalFile(bot.homePath)
+                  .catch((err) => notifyError(botErrorMessage(err)))
+              }}
+            >
+              <FolderOpen strokeWidth={1.75} />
+              {zh ? '打开家目录' : 'Open Home Folder'}
+            </button>
+          </div>,
+          document.body,
+        )}
+
+      {loading && items.length > 0 && (
+        <div className="kv-bot-progress shrink-0" aria-hidden="true" />
+      )}
+
+      <div className="custom-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-3 pt-1">
+        {/* 已完结筛选提示芯片 */}
+        {showClosed && (
+          <div className="mb-2 flex items-center justify-between px-1 text-[11.5px] text-[var(--text-muted)]">
+            <span>{zh ? '已完结与已取消事项' : 'Closed items'}</span>
+            <button
+              type="button"
+              onClick={() => setShowClosed(false)}
+              className="kv-bot-ghost-hover inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:text-[var(--text)]"
+            >
+              <X size={11} />
+              <span>{zh ? '返回推进中' : 'Back'}</span>
+            </button>
+          </div>
+        )}
+
+        {items.length > 5 && (
+          <div className="mb-2 px-0.5">
+            <SearchInput
+              value={searchQuery}
+              onChange={setSearchQuery}
+              clearLabel={zh ? '清空搜索' : 'Clear search'}
+              placeholder={zh ? '搜索事项标题或 #编号…' : 'Filter items…'}
+            />
+          </div>
+        )}
+
+        {/* 平铺新建表单 */}
+        <SmoothCollapse open={creating}>
+          <div className="mb-2.5 space-y-2 border-b border-[var(--theme-surface-border)] px-1 pb-3">
+            <p className="text-[12px] font-medium text-[var(--text-muted)]">
               {zh ? '新建交付事项' : 'Create Deliverable Item'}
             </p>
             <Input
               value={newTitle}
               onChange={setNewTitle}
               placeholder={zh ? '事项标题（例如：整理本周竞品动态）' : 'Item title'}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && newTitle.trim()) {
+                  e.preventDefault()
+                  void handleCreateItem()
+                }
+              }}
             />
             <Input
               value={newDoneMeans}
@@ -456,7 +1242,7 @@ export function BotItemsPanel({
               onChange={setNewDescription}
               placeholder={zh ? '补充背景说明（选填）' : 'Context / notes (optional)'}
             />
-            <div className="flex justify-end gap-1.5">
+            <div className="flex justify-end gap-1.5 pt-0.5">
               <Button size="sm" variant="ghost" onClick={() => setCreating(false)}>
                 {zh ? '取消' : 'Cancel'}
               </Button>
@@ -470,17 +1256,20 @@ export function BotItemsPanel({
               </Button>
             </div>
           </div>
-        )}
+        </SmoothCollapse>
 
         {/* Needs You 优先拍板区 */}
         {needsYouItems.length > 0 && (
-          <section className="space-y-2" aria-label={zh ? '待你拍板' : 'Needs your input'}>
+          <section className="mb-2.5 space-y-2" aria-label={zh ? '待你拍板' : 'Needs your input'}>
             {needsYouItems.map((item) => (
               <NeedsYouDecisionCard
                 key={`${item.uid}-${item.version}`}
                 botId={botId}
                 item={item}
+                homePath={bot?.homePath}
                 zh={zh}
+                onOpenConversation={onOpenConversation}
+                onCancelItem={(target) => void handleStatusChange(target, 'canceled')}
                 onResolved={(updated) => {
                   setItems((prev) =>
                     prev.map((curr) => (curr.uid === updated.uid ? updated : curr)),
@@ -492,89 +1281,132 @@ export function BotItemsPanel({
           </section>
         )}
 
-        {/* 常规事项列表 */}
+        {/* 常规事项列表或极简留白空态 */}
         {otherItems.length > 0 ? (
-          <div className="space-y-2">
+          <div className="space-y-0.5">
             {otherItems.map((item) => {
-              const badge = statusBadge(item.status, zh)
               const expanded = expandedNumber === item.number
               const detail = detailCache[item.number]
-              return (
-                <div
-                  key={item.uid}
-                  className="rounded-xl border border-neutral-200/85 bg-white/90 transition-colors dark:border-neutral-800 dark:bg-neutral-900/70"
-                >
-                  <button
-                    type="button"
-                    onClick={() => handleToggleExpand(item.number)}
-                    aria-expanded={expanded}
-                    className="flex w-full items-start gap-2 px-3 py-2.5 text-left"
-                  >
-                    {expanded ? (
-                      <ChevronDown size={14} className="mt-0.5 shrink-0 text-neutral-400" />
-                    ) : (
-                      <ChevronRight size={14} className="mt-0.5 shrink-0 text-neutral-400" />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-mono text-[11px] text-neutral-400">
-                          #{item.number}
-                        </span>
-                        <span
-                          className={`min-w-0 flex-1 truncate text-[12.5px] font-medium ${
-                            item.status === 'done' || item.status === 'canceled'
-                              ? 'text-neutral-500 line-through'
-                              : 'text-neutral-900 dark:text-neutral-100'
-                          }`}
-                        >
-                          {item.title}
-                        </span>
-                        <span
-                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${badge.cls}`}
-                        >
-                          {badge.label}
-                        </span>
-                      </div>
-                      {item.waitSummary && item.status === 'waiting' && (
-                        <p className="mt-1 flex items-center gap-1 truncate text-[11.5px] text-violet-700 dark:text-violet-300">
-                          <Clock size={11} className="shrink-0" />
-                          <span className="truncate">{item.waitSummary}</span>
-                        </p>
-                      )}
-                      {item.doneMeans && !expanded && (
-                        <p className="mt-0.5 truncate text-[11.5px] text-neutral-500">
-                          {zh ? '验收：' : 'Done: '}
-                          {item.doneMeans}
-                        </p>
-                      )}
-                    </div>
-                  </button>
+              const isClosed = item.status === 'done' || item.status === 'canceled'
+              const statusSelectOptions = OWNER_STATUS_OPTIONS.map((o) => ({
+                value: o.value,
+                label: zh ? o.labelZh : o.labelEn,
+              }))
 
-                  {expanded && (
-                    <div className="space-y-2.5 border-t border-neutral-100 px-3 pb-3 pt-2.5 text-[12px] dark:border-neutral-800">
+              return (
+                <div key={item.uid}>
+                  <div
+                    className={`kv-bot-ghost-hover group/item flex items-start gap-1 rounded-lg pr-1.5 ${
+                      expanded ? 'is-selected' : ''
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleToggleExpand(item.number)}
+                      aria-expanded={expanded}
+                      className="flex min-w-0 flex-1 items-start gap-2 px-2 py-2 text-left"
+                    >
+                      <ItemStatusGlyph status={item.status} className="mt-[3px]" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-baseline gap-1.5">
+                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                            #{item.number}
+                          </span>
+                          <span
+                            className={`min-w-0 flex-1 truncate text-[12.5px] font-medium ${
+                              isClosed
+                                ? 'text-[var(--text-muted)] line-through'
+                                : 'text-[var(--text)]'
+                            }`}
+                          >
+                            {item.title}
+                          </span>
+                        </div>
+                        {item.waitSummary && item.status === 'waiting' && (
+                          <p className="mt-0.5 flex items-center gap-1 truncate text-[11.5px] text-violet-700 dark:text-violet-300">
+                            <Clock size={11} className="shrink-0" />
+                            <span className="truncate">{item.waitSummary}</span>
+                          </p>
+                        )}
+                        {item.doneMeans && !expanded && (
+                          <p className="mt-0.5 truncate text-[11.5px] text-[var(--text-muted)]">
+                            {zh ? '验收：' : 'Done: '}
+                            {item.doneMeans}
+                          </p>
+                        )}
+                      </div>
+                    </button>
+
+                    <div className="flex shrink-0 items-center gap-1 py-1.5">
+                      {!isClosed && (
+                        <IconButton
+                          size="xs"
+                          variant="ghost"
+                          label={zh ? '标记为已完成' : 'Mark done'}
+                          className="opacity-0 transition-opacity duration-[var(--kv-dur-fast)] group-hover/item:opacity-100 focus-visible:opacity-100"
+                          onClick={() => void handleStatusChange(item, 'done')}
+                        >
+                          <Check size={12} className="text-emerald-600 dark:text-emerald-400" />
+                        </IconButton>
+                      )}
+                      {onOpenConversation && item.conversationId && !expanded && (
+                        <IconButton
+                          size="xs"
+                          variant="ghost"
+                          label={zh ? '定位对话' : 'Open Chat'}
+                          className="opacity-0 transition-opacity duration-[var(--kv-dur-fast)] group-hover/item:opacity-100 focus-visible:opacity-100"
+                          onClick={() => onOpenConversation(item.conversationId)}
+                        >
+                          <MessageSquare size={12} />
+                        </IconButton>
+                      )}
+                      <span className={`shrink-0 text-[11px] ${statusTextTone(item.status)}`}>
+                        {statusLabel(item.status, zh)}
+                      </span>
+                      <ChevronRight
+                        size={13}
+                        aria-hidden="true"
+                        className={`shrink-0 text-[var(--text-muted)] transition-transform duration-[var(--kv-dur-fast)] ${
+                          expanded ? 'rotate-90 text-[var(--text)]' : ''
+                        }`}
+                      />
+                    </div>
+                  </div>
+
+                  <SmoothCollapse open={expanded}>
+                    <div className="ml-[15px] space-y-2.5 border-l border-[var(--theme-surface-border)] pb-2.5 pl-3 pr-1 pt-2 text-[12px]">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11.5px] text-neutral-500">
-                          {zh ? '状态流转' : 'Status'}
-                        </span>
-                        <div className="w-36">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11.5px] text-[var(--text-muted)]">
+                            {zh ? '状态' : 'Status'}
+                          </span>
+                          {onOpenConversation && item.conversationId && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => onOpenConversation(item.conversationId)}
+                            >
+                              <MessageSquare size={12} />
+                              <span>{zh ? '定位对话' : 'Open Chat'}</span>
+                            </Button>
+                          )}
+                        </div>
+                        <div className="w-32">
                           <Select
                             ariaLabel={zh ? '切换事项状态' : 'Change item status'}
                             value={item.status}
                             onChange={(val) => void handleStatusChange(item, val as BotItemStatus)}
-                            options={STATUS_OPTIONS.map((o) => ({
-                              value: o.value,
-                              label: zh ? o.labelZh : o.labelEn,
-                            }))}
+                            options={statusSelectOptions}
                           />
                         </div>
                       </div>
 
                       {item.doneMeans && (
                         <div>
-                          <span className="text-[11px] font-medium text-neutral-400">
+                          <span className="text-[11px] text-[var(--text-muted)]">
                             {zh ? '完成标准' : 'Done Means'}
                           </span>
-                          <p className="mt-0.5 whitespace-pre-wrap text-neutral-700 dark:text-neutral-300">
+                          <p className="mt-0.5 select-text whitespace-pre-wrap text-[12px] text-[var(--text)]">
                             {item.doneMeans}
                           </p>
                         </div>
@@ -582,85 +1414,53 @@ export function BotItemsPanel({
 
                       {item.description && (
                         <div>
-                          <span className="text-[11px] font-medium text-neutral-400">
+                          <span className="text-[11px] text-[var(--text-muted)]">
                             {zh ? '详情说明' : 'Description'}
                           </span>
-                          <p className="mt-0.5 whitespace-pre-wrap text-neutral-700 dark:text-neutral-300">
+                          <p className="mt-0.5 select-text whitespace-pre-wrap leading-relaxed text-[var(--text)]">
                             {item.description}
                           </p>
                         </div>
                       )}
 
                       {item.closeNote && (
-                        <div className="rounded-lg bg-neutral-50 p-2 text-[11.5px] text-neutral-600 dark:bg-neutral-800/60 dark:text-neutral-300">
-                          <span className="font-medium">{zh ? '结项结论：' : 'Close note: '}</span>
+                        <div className="select-text border-l-2 border-emerald-500/70 pl-2.5 text-[11.5px] text-[var(--text)]">
+                          <span className="font-medium text-emerald-700 dark:text-emerald-300">
+                            {zh ? '结项结论：' : 'Close note: '}
+                          </span>
                           {item.closeNote}
                         </div>
                       )}
 
                       {item.links.length > 0 && (
                         <div className="space-y-1">
-                          <span className="text-[11px] font-medium text-neutral-400">
+                          <span className="text-[11px] text-[var(--text-muted)]">
                             {zh ? '关联委派与产物' : 'Links'}
                           </span>
-                          <div className="flex flex-wrap gap-1.5">
-                            {item.links.map((link, idx) => {
-                              const chipKey = `${link.kind}-${link.ref}-${idx}`
-                              const chipBody = (
-                                <>
-                                  {link.kind === 'delegation' ? (
-                                    <GitFork size={11} className="shrink-0 text-blue-500" />
-                                  ) : link.kind === 'file' ? (
-                                    <FileText size={11} className="shrink-0 text-emerald-600" />
-                                  ) : link.kind === 'schedule' ? (
-                                    <Clock size={11} className="shrink-0 text-amber-600" />
-                                  ) : (
-                                    <ExternalLink size={11} className="shrink-0 text-neutral-500" />
-                                  )}
-                                  <span className="truncate">{link.label || link.ref}</span>
-                                </>
-                              )
-                              // 定时任务关联（ref 是定时任务 id）没有可跳转目标，渲染为不可点的 chip，避免死按钮
-                              if (link.kind === 'schedule') {
-                                return (
-                                  <span
-                                    key={chipKey}
-                                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-[11.5px] text-neutral-500 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-400"
-                                  >
-                                    {chipBody}
-                                  </span>
-                                )
-                              }
-                              return (
-                                <button
-                                  key={chipKey}
-                                  type="button"
-                                  onClick={() => {
-                                    if (link.kind === 'delegation') {
-                                      onOpenConversation?.(link.ref)
-                                    } else if (link.kind === 'file') {
-                                      void api.openLocalFile(link.ref).catch((err) => notifyError(botErrorMessage(err)))
-                                    } else if (link.kind === 'url') {
-                                      window.open(link.ref, '_blank', 'noopener,noreferrer')
-                                    }
-                                  }}
-                                  className="inline-flex max-w-full items-center gap-1 rounded-md border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-[11.5px] text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200"
-                                >
-                                  {chipBody}
-                                </button>
-                              )
-                            })}
-                          </div>
+                          <ItemLinksRow
+                            links={item.links}
+                            homePath={bot?.homePath}
+                            onOpenConversation={onOpenConversation}
+                          />
                         </div>
                       )}
 
-                      {/* 备注追加 */}
-                      <div className="flex items-center gap-1.5 pt-1">
+                      <div className="flex items-center gap-1.5 pt-0.5">
                         <div className="min-w-0 flex-1">
                           <Input
                             value={commentDraft}
                             onChange={setCommentDraft}
-                            placeholder={zh ? '追加备注记录…' : 'Add comment…'}
+                            placeholder={zh ? '追加备注并唤醒跟进…' : 'Add comment…'}
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === 'Enter'
+                                && !e.nativeEvent.isComposing
+                                && commentDraft.trim()
+                              ) {
+                                e.preventDefault()
+                                void handleSendComment(item)
+                              }
+                            }}
                           />
                         </div>
                         <Button
@@ -673,60 +1473,155 @@ export function BotItemsPanel({
                         </Button>
                       </div>
 
-                      {/* 最近动态流 */}
                       {detail && detail.events.length > 0 && (
-                        <div className="space-y-1 border-t border-neutral-100 pt-2 dark:border-neutral-800">
-                          <span className="text-[11px] font-medium text-neutral-400">
+                        <div className="space-y-1.5 border-t border-[var(--theme-surface-border)]/70 pt-2">
+                          <span className="text-[11px] text-[var(--text-muted)]">
                             {zh ? '动态记录' : 'Activity'}
                           </span>
-                          <div className="max-h-36 space-y-1 overflow-y-auto custom-scrollbar text-[11px] text-neutral-500">
-                            {detail.events.slice(-8).reverse().map((ev) => (
-                              <div key={ev.id} className="flex items-baseline justify-between gap-2">
-                                <span className="truncate">
-                                  {ev.kind === 'created'
-                                    ? zh
-                                      ? '创建事项'
-                                      : 'Created'
-                                    : ev.kind === 'owner_answered'
-                                      ? zh
-                                        ? '你已完成拍板'
-                                        : 'Owner answered'
-                                      : ev.kind === 'status_changed'
-                                        ? `${zh ? '状态变更为' : 'Status ->'} ${String(ev.data?.to ?? '')}`
-                                        : ev.kind === 'comment'
-                                          ? `${zh ? '备注：' : 'Comment: '}${String(ev.data?.body ?? '')}`
-                                          : ev.kind}
-                                </span>
-                                <span className="shrink-0 tabular-nums text-[10.5px] text-neutral-400">
-                                  {new Date(ev.createdAt * 1000).toLocaleTimeString([], {
-                                    hour: '2-digit',
-                                    minute: '2-digit',
-                                  })}
-                                </span>
+                          <div className="kv-bot-timeline custom-scrollbar max-h-44 space-y-1.5 overflow-y-auto pr-1 text-[11.5px]">
+                            {detail.events.slice(0, 15).map((ev) => (
+                              <div key={ev.id} className="relative flex items-start gap-2">
+                                <EventTimelineNode ev={ev} />
+                                <div className="flex min-w-0 flex-1 items-baseline justify-between gap-2 pt-0.5">
+                                  <span className="select-text leading-snug text-[var(--text)]">
+                                    {formatItemEvent(ev, zh)}
+                                  </span>
+                                  <span className="shrink-0 tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                                    {formatEventTimestamp(ev.createdAt)}
+                                  </span>
+                                </div>
                               </div>
                             ))}
                           </div>
                         </div>
                       )}
                     </div>
-                  )}
+                  </SmoothCollapse>
                 </div>
               )
             })}
           </div>
         ) : needsYouItems.length === 0 && !creating ? (
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-neutral-200/90 bg-neutral-50/50 px-4 py-10 text-center dark:border-neutral-800 dark:bg-neutral-900/30">
-            <ListTodo size={26} strokeWidth={1.5} className="mb-2 text-neutral-400" />
-            <p className="text-[13px] font-medium text-neutral-700 dark:text-neutral-200">
-              {zh ? '当前没有跟进中的事项' : 'No active items right now'}
+          <div className="my-auto flex flex-col items-center justify-center px-5 py-10 text-center">
+            <ListTodo size={22} strokeWidth={1.65} className="mb-2.5 text-[var(--text-muted)]" />
+            <p className="text-[14px] font-semibold text-[var(--text)]">
+              {showClosed
+                ? zh
+                  ? '暂无已完结事项'
+                  : 'No closed items yet'
+                : zh
+                  ? '还没有事项'
+                  : 'No items yet'}
             </p>
-            <p className="mt-1 max-w-[240px] text-[11.5px] leading-relaxed text-neutral-500">
-              {zh
-                ? '在对话里交代跨轮次任务、委派子代理或需要你拍板时，事项会自动挂到这里。'
-                : 'Multi-step deliverables, background delegations, and decisions will appear here.'}
+            <p className="mt-1.5 max-w-[244px] text-[12.5px] leading-relaxed text-[var(--text-muted)]">
+              {showClosed
+                ? zh
+                  ? '完结或取消的事项会归档在这里。'
+                  : 'Completed and canceled items are archived here.'
+                : zh
+                  ? `当 ${bot?.name || '数字员工'} 为你接手任务时，会在这里显示它正在做什么，以及需要你做什么`
+                  : `When ${bot?.name || 'this bot'} picks up work, active tasks and decisions appear here.`}
             </p>
           </div>
         ) : null}
+
+        {/* 底部折叠「定时与自动化」分区 */}
+        {bot && (
+          <div className="mt-auto pt-4">
+            <button
+              type="button"
+              aria-expanded={automationsOpen}
+              onClick={() => setAutomationsOpen((v) => !v)}
+              className="kv-bot-ghost-hover flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[12.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
+            >
+              <ChevronRight
+                size={13.5}
+                strokeWidth={2}
+                className={`shrink-0 transition-transform duration-[var(--kv-dur-fast)] ${
+                  automationsOpen ? 'rotate-90' : ''
+                }`}
+              />
+              <span>{zh ? '定时与自动化' : 'Schedules & Automations'}</span>
+              {totalScheduledAndAuto > 0 && (
+                <span className="text-[11px] font-normal tabular-nums opacity-75">
+                  {totalScheduledAndAuto}
+                </span>
+              )}
+            </button>
+
+            <SmoothCollapse open={automationsOpen}>
+              <div className="space-y-1 pl-4 pr-1 pt-1 text-[12px]">
+                {botScheduledTasks.map((task) => (
+                  <button
+                    key={`sched-${task.id}`}
+                    type="button"
+                    onClick={() => {
+                      window.location.hash = `#chat/schedules/${encodeURIComponent(task.id)}`
+                    }}
+                    className="kv-bot-ghost-hover flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <Clock size={12.5} className="shrink-0 text-[var(--text-muted)]" />
+                      <span className="truncate text-[var(--text)]">{task.name}</span>
+                    </span>
+                    <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                      {task.enabled ? (zh ? '已启用' : 'On') : zh ? '已关闭' : 'Off'}
+                    </span>
+                  </button>
+                ))}
+
+                {botAutomations.map((auto) => (
+                  <button
+                    key={`auto-${auto.id}`}
+                    type="button"
+                    onClick={() => {
+                      window.location.hash = `#chat/automations/${encodeURIComponent(auto.id)}`
+                    }}
+                    className="kv-bot-ghost-hover flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <Workflow size={12.5} className="shrink-0 text-[var(--text-muted)]" />
+                      <span className="truncate text-[var(--text)]">{auto.name}</span>
+                    </span>
+                    <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                      {auto.lastRunStatus === 'running'
+                        ? (zh ? '运行中' : 'Running')
+                        : auto.enabled
+                          ? (zh ? '已启用' : 'On')
+                          : (zh ? '草稿/未启用' : 'Off')}
+                    </span>
+                  </button>
+                ))}
+
+                <button
+                  type="button"
+                  onClick={() => onOpenSettings?.()}
+                  className="kv-bot-ghost-hover flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left"
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <Sparkles size={12.5} className="shrink-0 text-[var(--text-muted)]" />
+                    <span className="truncate text-[var(--text)]">
+                      {zh ? '夜间记忆整理' : 'Tidy memory'}
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                    {bot.tidyUp.enabled
+                      ? bot.tidyUp.every === 'week'
+                        ? zh
+                          ? '每周'
+                          : 'Weekly'
+                        : zh
+                          ? '每晚'
+                          : 'Nightly'
+                      : zh
+                        ? '已关闭'
+                        : 'Off'}
+                  </span>
+                </button>
+              </div>
+            </SmoothCollapse>
+          </div>
+        )}
       </div>
     </div>
   )

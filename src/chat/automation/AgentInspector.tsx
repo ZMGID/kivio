@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Sparkles } from 'lucide-react'
 import { api, isTauriRuntime, type ChatToolDefinition, type ModelProvider } from '../../api/tauri'
 import { getSettingsCached } from '../../api/settingsCache'
 import { FieldBlock, Select, TextArea } from '../../settings/public/controls'
 import { isProviderEnabled, type SelectOption } from '../../settings/public/providers'
-import { useT } from '../../components/i18n'
+import { useLang, useT } from '../../components/i18n'
 import { chatApi, type DetectedExternalAgent } from '../api'
 import { AgentIcon } from '../../components/AgentIcon'
-import { normalizeAgent, toAgentData, withRuntimeKind, type NormalizedAgent } from './agentModel'
+import { BotAvatar } from '../bots/BotAvatar'
+import { useBotsSnapshot } from '../bots/botsStore'
+import { isSlotEdge, normalizeAgent, toAgentData, withRuntimeKind, type NormalizedAgent } from './agentModel'
 import { isAutomationOptInTool, pruneAlwaysOnToolIds } from './agentTools'
-import type { AgentSlot, FlowNode } from '../../api/automationContracts'
+import type { AgentSlot, Automation, FlowNode } from '../../api/automationContracts'
 
 function Section({
   id,
@@ -66,15 +69,49 @@ function withOrphanOption(options: SelectOption[], value: string): SelectOption[
 
 export function AgentInspector({
   node,
+  graph,
   onChange,
   slot,
 }: {
   node: FlowNode
+  graph?: Automation
   onChange: (next: FlowNode) => void
   slot: AgentSlot
 }) {
   const t = useT()
+  const zh = useLang() === 'zh'
+  const botsState = useBotsSnapshot()
+  const bots = botsState.bots
   const agent = normalizeAgent(node.data.agent)
+  const effectiveRuntime = useMemo(() => {
+    if (slot === 'runtime' || !graph) return agent
+    const ownerEdge = graph.edges.find((edge) => edge.source === node.id && isSlotEdge(edge))
+    if (!ownerEdge) return agent
+    const ownerId = ownerEdge.target
+    const runtimeEdge = graph.edges.find(
+      (edge) => edge.target === ownerId && isSlotEdge(edge) && edge.targetHandle === 'runtime',
+    )
+    const runtimeNode = runtimeEdge
+      ? graph.nodes.find((item) => item.id === runtimeEdge.source)
+      : graph.nodes.find((item) => item.id === ownerId)
+    if (!runtimeNode || runtimeNode.data.disabled) return normalizeAgent(undefined)
+    return normalizeAgent(runtimeNode.data.agent)
+  }, [agent, graph, node.id, slot])
+  const selectedBot = useMemo(
+    () => (agent.botId ? bots.find((b) => b.id === agent.botId) ?? null : null),
+    [agent.botId, bots],
+  )
+  const effectiveBot = useMemo(
+    () => (effectiveRuntime.botId ? bots.find((b) => b.id === effectiveRuntime.botId) ?? null : null),
+    [bots, effectiveRuntime.botId],
+  )
+  const effectiveUsesExternalCli = useMemo(() => {
+    if (effectiveRuntime.runtimeKind === 'external') return true
+    if (effectiveRuntime.runtimeKind === 'bot' && effectiveBot) {
+      return !effectiveBot.runtime.followDefault && effectiveBot.runtime.agentRuntime.kind === 'external'
+    }
+    return false
+  }, [effectiveBot, effectiveRuntime.runtimeKind])
   const patch = (next: NormalizedAgent, label?: string) =>
     onChange({
       ...node,
@@ -228,8 +265,34 @@ export function AgentInspector({
               {cli.name}
             </button>
           ))}
+          {bots.map((bot) => {
+            const active = agent.runtimeKind === 'bot' && agent.botId === bot.id
+            return (
+              <button
+                key={bot.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={`kv-automation-runtime-chip${active ? ' is-active' : ''}`}
+                onClick={() => patch(withRuntimeKind(agent, 'bot', { botId: bot.id }), bot.name)}
+              >
+                <BotAvatar avatar={bot.avatar} color={bot.color} size={15} />
+                <span className="truncate">{bot.name}</span>
+              </button>
+            )
+          })}
         </div>
-        {agent.runtimeKind !== 'external' ? (
+        {agent.runtimeKind === 'bot' ? (
+          <p className="kv-automation-inspector-note">
+            {selectedBot
+              ? (zh
+                  ? `以数字员工「${selectedBot.name}」的身份在其家目录无头运行，自动沿用它当前的大脑配置、SOUL.md、MEMORY.md 与事项看板工具。`
+                  : `Runs headlessly in "${selectedBot.name}"'s home folder using its configured brain, SOUL.md, MEMORY.md, and Items tools.`)
+              : (zh
+                  ? '所选数字员工不存在或已被删除，请重新选择一位数字员工。'
+                  : 'Selected Bot no longer exists. Please choose an available Bot.')}
+          </p>
+        ) : agent.runtimeKind !== 'external' ? (
           <FieldBlock label={t.chatAutomationAgentModel}>
             <Select
               value={kivioModelValue}
@@ -277,6 +340,23 @@ export function AgentInspector({
           placeholder={t.chatAutomationNodePromptPlaceholder}
           onChange={(prompt) => patch({ ...agent, prompt })}
         />
+        <div className="kv-automation-quick-vars">
+          <button
+            type="button"
+            className="kv-automation-quick-var"
+            onClick={() => {
+              const cur = agent.prompt
+              if (cur.endsWith('{{output}}')) return
+              const next = cur
+                ? `${cur}${cur.endsWith('\n') || cur.endsWith(' ') ? '' : '\n\n'}{{output}}`
+                : '{{output}}'
+              patch({ ...agent, prompt: next })
+            }}
+          >
+            <Sparkles size={11} strokeWidth={2} aria-hidden />
+            <span>{zh ? '+ 插入 {{output}}（上一步结果）' : '+ {{output}} (previous step)'}</span>
+          </button>
+        </div>
         <p className="kv-automation-inspector-note">{t.chatAutomationVarsHint}</p>
       </Section>
       ) : null}
@@ -288,11 +368,17 @@ export function AgentInspector({
         focused={false}
       >
         <p className="kv-automation-inspector-note">
-          {agent.runtimeKind === 'external'
+          {effectiveRuntime.runtimeKind === 'bot'
+            ? (zh
+                ? '数字员工的事项看板（bot_items）、记忆遗忘（bot_memory_forget）与跨员工协同（bot_send）工具默认已挂载。'
+                : 'Bot Items, memory forget, and peer messaging tools are mounted automatically.')
+            : null}
+          {effectiveRuntime.runtimeKind === 'bot' ? ' ' : null}
+          {effectiveUsesExternalCli
             ? t.chatAutomationAgentToolsCliHint
             : t.chatAutomationAgentToolsHint}
         </p>
-        {agent.runtimeKind !== 'external' ? (
+        {!effectiveUsesExternalCli ? (
           <div className="kv-automation-check-list custom-scrollbar">
             {visibleTools.length === 0 ? (
               <p className="kv-automation-inspector-note">{t.chatAutomationAgentToolsEmpty}</p>

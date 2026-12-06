@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "name": "cloudbase",
+  "version": "1.0.0",
+  "description": "腾讯云开发官方 Skills、本地与远程 MCP，以及 CloudBase CLI。",
+  "skills": [
+    "./skills/"
+  ],
+  "mcpServers": "./.mcp.json",
+  "metadata": {
+    "author": "Kivio",
+    "homepage": "https://cloudbase.cloud.tencent.com/developers",
+    "license": "MIT",
+    "upstreamRevision": "47630cf79f9f10e18418fc90b83d67c85b0ca2cb"
+  }
+}

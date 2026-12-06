@@ -29,6 +29,7 @@ export function createOptimisticUserPresentation() {
       const message: ChatMessage = {
         id: `msg_${crypto.randomUUID()}`,
         role: 'user',
+        optimistic: true,
         content,
         attachments: attachments.map(({ id, type, name, path }) => ({ id, type, name, path })),
         timestamp: Math.floor(now / 1000),

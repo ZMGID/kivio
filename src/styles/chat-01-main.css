@@ -189,6 +189,13 @@
   mask-image: linear-gradient(to bottom, #000 calc(100% - 1.75rem), transparent);
 }
 
+.chat-bot-system-body.is-collapsed {
+  max-height: 6.75rem;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 1.75rem), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 1.75rem), transparent);
+}
+
 
 /* 聊天正文的段距统一由渲染根管理，标题前留出额外间距。 */
 .chat-message-list .chat-markdown-flow {

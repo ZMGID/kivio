@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
-import { chatApi } from '../api'
+import { chatApi, normalizeAgentRuntime } from '../api'
+import { isCodexGoalControl } from '../externalCliSlashCommands'
 import { userFollowUpId, userSteerId } from '../segments'
 import type { Conversation, PendingAttachment, ContextCompactionResult } from '../types'
 
@@ -92,6 +93,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     conversationId: string,
     content: string,
     attachments: PendingAttachment[],
+    prioritize = false,
   ): QueuedMessage | null => {
     const trimmed = content.trim()
     if (!trimmed && attachments.length === 0) return null
@@ -101,7 +103,13 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
       attachments,
       steering: false,
     }
-    patch(conversationId, (items) => [...items, message])
+    patch(conversationId, (items) => {
+      if (!prioritize) return [...items, message]
+      const index = items.findIndex(item => (
+        !isQueuedSubmitted(item) && (item.attachments.length > 0 || !isCodexGoalControl(item.content))
+      ))
+      return index < 0 ? [...items, message] : [...items.slice(0, index), message, ...items.slice(index)]
+    })
     return message
   }, [patch])
 
@@ -300,12 +308,22 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     releaseSubmitted(conversationId)
   }, [confirm, drain, hasQueued, releaseSubmitted])
 
-  /** Sending queues the message; only an explicit promotion steers the current run. */
   const sendWhileRunning = useCallback((
     conversation: Conversation,
     content: string,
     attachments: PendingAttachment[],
-  ) => enqueue(conversation.id, content, attachments), [enqueue])
+  ) => {
+    const goalControl = !attachments.length
+      && isCodexGoalControl(content)
+      && normalizeAgentRuntime(conversation).externalAgentId === 'codex'
+    const message = enqueue(conversation.id, content, attachments, goalControl)
+    if (message && goalControl) {
+      // Let the actor stop the current turn if needed. Settlement sends the queued command.
+      void chatApi.steerMessage(conversation.id, message.id, message.content, attachments)
+        .catch((err) => console.error('Failed to notify Codex of a queued goal command:', err))
+    }
+    return message
+  }, [enqueue])
 
   const commands = useMemo(() => ({
     enqueue, enqueueCompact, remove, restoreToComposer, restoreClearedQueue, clearConversation,

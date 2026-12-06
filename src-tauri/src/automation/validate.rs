@@ -583,6 +583,43 @@ fn lint_node_data(issues: &mut Vec<ValidationIssue>, automation: &Automation, no
                 ));
             }
         }
+        "action.bot" => {
+            let bot = node.data.get("bot").cloned().unwrap_or(Value::Null);
+            let bot_id = bot
+                .get("botId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if bot_id.is_empty() {
+                issues.push(ValidationIssue::error(
+                    id.clone(),
+                    "bot.botId is empty; select a Bot for this step",
+                ));
+            }
+            let mode = bot
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("inline");
+            if mode != "inline" && mode != "handoff" {
+                issues.push(ValidationIssue::error(
+                    id.clone(),
+                    format!("bot.mode must be inline or handoff (got '{mode}')"),
+                ));
+            }
+            let prompt = bot
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if prompt.is_empty() {
+                issues.push(ValidationIssue::warning(
+                    id,
+                    "bot.prompt is empty; add instructions or {{output}} for this Bot",
+                ));
+            }
+        }
         "action.agent" => {
             let own_prompt = node
                 .data
@@ -596,8 +633,53 @@ fn lint_node_data(issues: &mut Vec<ValidationIssue>, automation: &Automation, no
             });
             if own_prompt.is_none() && !has_context_slot {
                 issues.push(ValidationIssue::warning(
-                    id,
+                    id.clone(),
                     "action.agent has no prompt and no agent.context slot; the step will fail at run time",
+                ));
+            }
+            let has_runtime_slot = automation.edges.iter().any(|edge| {
+                edge.target == node.id && edge.target_handle.as_deref() == Some("runtime")
+            });
+            if !has_runtime_slot {
+                let is_bot = node
+                    .data
+                    .get("agent")
+                    .and_then(|v| v.get("runtimeKind"))
+                    .and_then(Value::as_str)
+                    == Some("bot");
+                let bot_id = node
+                    .data
+                    .get("agent")
+                    .and_then(|v| v.get("botId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if is_bot && bot_id.is_empty() {
+                    issues.push(ValidationIssue::error(
+                        id,
+                        "agent.botId is empty; select a Bot for this runtime",
+                    ));
+                }
+            }
+        }
+        "agent.runtime" => {
+            let is_bot = node
+                .data
+                .get("agent")
+                .and_then(|v| v.get("runtimeKind"))
+                .and_then(Value::as_str)
+                == Some("bot");
+            let bot_id = node
+                .data
+                .get("agent")
+                .and_then(|v| v.get("botId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if is_bot && bot_id.is_empty() {
+                issues.push(ValidationIssue::error(
+                    id,
+                    "agent.botId is empty; select a Bot for this runtime",
                 ));
             }
         }
@@ -893,5 +975,77 @@ mod tests {
         );
         prepare_for_upsert(&mut automation);
         assert_eq!(automation.nodes[0].id, "n1");
+    }
+
+    #[test]
+    fn bot_runtime_requires_non_empty_bot_id() {
+        let mut rt = node("rt", "agent.runtime");
+        rt.data = json!({ "agent": { "runtimeKind": "bot", "botId": "   " } });
+        let bad = graph(
+            vec![node("t", "trigger.manual"), node("a", "action.agent"), rt],
+            vec![
+                edge("t", "a", None),
+                FlowEdge {
+                    id: "er".into(),
+                    source: "rt".into(),
+                    target: "a".into(),
+                    source_handle: Some("slot".into()),
+                    target_handle: Some("runtime".into()),
+                },
+            ],
+        );
+        assert!(errors_of(&bad).iter().any(|m| m.contains("agent.botId")));
+
+        let mut rt_ok = node("rt", "agent.runtime");
+        rt_ok.data = json!({ "agent": { "runtimeKind": "bot", "botId": "bot_1" } });
+        let ok = graph(
+            vec![
+                node("t", "trigger.manual"),
+                node("a", "action.agent"),
+                rt_ok,
+            ],
+            vec![
+                edge("t", "a", None),
+                FlowEdge {
+                    id: "er".into(),
+                    source: "rt".into(),
+                    target: "a".into(),
+                    source_handle: Some("slot".into()),
+                    target_handle: Some("runtime".into()),
+                },
+            ],
+        );
+        assert!(!has_errors(&validate(&ok)));
+    }
+
+    #[test]
+    fn action_bot_validates_bot_id_mode_and_prompt_warning() {
+        let mut missing = node("b1", "action.bot");
+        missing.data = json!({ "bot": { "botId": "", "mode": "inline", "prompt": "hi" } });
+        let g1 = graph(
+            vec![node("t", "trigger.manual"), missing],
+            vec![edge("t", "b1", None)],
+        );
+        assert!(errors_of(&g1).iter().any(|m| m.contains("bot.botId")));
+
+        let mut bad_mode = node("b1", "action.bot");
+        bad_mode.data = json!({ "bot": { "botId": "bot_1", "mode": "ping", "prompt": "hi" } });
+        let g2 = graph(
+            vec![node("t", "trigger.manual"), bad_mode],
+            vec![edge("t", "b1", None)],
+        );
+        assert!(errors_of(&g2).iter().any(|m| m.contains("bot.mode")));
+
+        let mut ok_bot = node("b1", "action.bot");
+        ok_bot.data = json!({ "bot": { "botId": "bot_1", "mode": "handoff", "prompt": "" } });
+        let g3 = graph(
+            vec![node("t", "trigger.manual"), ok_bot],
+            vec![edge("t", "b1", None)],
+        );
+        let issues = validate(&g3);
+        assert!(!has_errors(&issues));
+        assert!(issues
+            .iter()
+            .any(|i| i.severity == "warning" && i.message.contains("bot.prompt")));
     }
 }

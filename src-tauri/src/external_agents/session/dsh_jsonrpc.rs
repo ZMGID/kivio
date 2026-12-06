@@ -97,7 +97,7 @@ pub struct DshJsonRpcSession {
     /// 轮间父会话唤醒轮：`tool-jobs` 对空闲 owner `followup` 之后的正文。
     idle_wake: IdleWakeState,
     /// `session/open` 之后 `ctx.commands.list` 的快照。空 = 发现失败，菜单走内建兜底。
-    slash_commands: Vec<ExternalCliSlashCommand>,
+    slash_commands: Option<Vec<ExternalCliSlashCommand>>,
 }
 
 struct DshProcess {
@@ -626,7 +626,7 @@ impl DshJsonRpcSession {
                     "{open_error}: resume mismatch (requested={wants_resume}, actual={resumed})"
                 ));
             }
-            let mut slash_commands = Vec::new();
+            let mut slash_commands = None;
             let commands_id = next_rpc_id;
             next_rpc_id += 1;
             if write_rpc(
@@ -711,8 +711,6 @@ impl DshJsonRpcSession {
             // 防止未来有人把 dsh 从启动指纹里删掉后，UI 显示新模型、实际 agent 仍跑旧模型。
             return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
         }
-
-        self.emit_slash_commands(events).await;
 
         self.idle_wake = IdleWakeState::default();
         // 一个 Kivio 回复可能包含多个原生 follow-up 轮次，只在回复边界清零。
@@ -806,6 +804,7 @@ impl DshJsonRpcSession {
                 Ok(SessionCommand::StopTask { task_id }) => {
                     self.send_stop_task(&task_id).await;
                 }
+                Ok(SessionCommand::StageCodexTurnOptions { .. }) => {}
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     return Err("control channel closed".to_string());
@@ -1078,17 +1077,6 @@ impl DshJsonRpcSession {
         let _ = self.stdin.flush().await;
     }
 
-    async fn emit_slash_commands(&self, events: &mpsc::Sender<UnifiedAgentEvent>) {
-        if self.slash_commands.is_empty() {
-            return;
-        }
-        let _ = events
-            .send(UnifiedAgentEvent::SlashCommands {
-                commands: self.slash_commands.clone(),
-            })
-            .await;
-    }
-
     /// 轮次之间 / 轮内都可写：无 ack，面板已乐观置 stopped。
     async fn send_stop_task(&mut self, task_id: &str) {
         let id = self.next_id;
@@ -1221,19 +1209,13 @@ pub fn spawn_dsh_session_actor_with_sink(
         IdleDecision(Option<ApprovalDecision>),
     }
     let (tx, mut rx) = mpsc::channel::<SessionCommand>(8);
-    crate::external_agents::session::live::SessionControl::spawn(tx, async move {
+    let commands = session.slash_commands.take();
+    let control = crate::external_agents::session::live::SessionControl::spawn(tx, async move {
         let mut idle_dead = false;
         let mut idle_hiccups = 0u32;
         let mut idle_pending_asks: HashMap<String, DshInteraction> = HashMap::new();
         let mut idle_pending_user_question_calls: VecDeque<PendingUserQuestionCall> =
             VecDeque::new();
-        if !session.slash_commands.is_empty() {
-            if let Some(sink) = sink.as_ref() {
-                sink(DshIdleEffect::Event(UnifiedAgentEvent::SlashCommands {
-                    commands: session.slash_commands.clone(),
-                }));
-            }
-        }
         loop {
             let step = if idle_dead {
                 ActorStep::Cmd(rx.recv().await)
@@ -1366,13 +1348,18 @@ pub fn spawn_dsh_session_actor_with_sink(
                 SessionCommand::StopTask { task_id } => {
                     session.send_stop_task(&task_id).await;
                 }
+                SessionCommand::StageCodexTurnOptions { .. } => {}
                 SessionCommand::Close => {
                     session.close().await;
                     return;
                 }
             }
         }
-    })
+    });
+    if let Some(commands) = commands {
+        control.slash_commands.replace(commands);
+    }
+    control
 }
 
 const SESSION_ASK_METHOD: &str = "session/ask";
@@ -2586,10 +2573,8 @@ fn stop_job_params(session_id: &str, job_id: &str) -> Value {
     })
 }
 
-fn parse_dsh_slash_commands(result: &Value) -> Vec<ExternalCliSlashCommand> {
-    let Some(items) = result.get("commands").and_then(Value::as_array) else {
-        return Vec::new();
-    };
+fn parse_dsh_slash_commands(result: &Value) -> Option<Vec<ExternalCliSlashCommand>> {
+    let items = result.get("commands")?.as_array()?;
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for item in items {
@@ -2633,7 +2618,7 @@ fn parse_dsh_slash_commands(result: &Value) -> Vec<ExternalCliSlashCommand> {
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
+    Some(out)
 }
 
 fn content_blocks_text(value: Option<&Value>) -> String {
@@ -3364,7 +3349,7 @@ mod tests {
                 context_window: None,
                 map_state: MapSessionState::default(),
                 idle_wake: IdleWakeState::default(),
-                slash_commands: Vec::new(),
+                slash_commands: None,
             };
             let (events, mut output) = mpsc::channel(16);
             let (_tx, mut control) = mpsc::channel(8);
@@ -5205,7 +5190,8 @@ mod tests {
                 { "name": "compact" },
                 { "name": "" },
             ]
-        }));
+        }))
+        .unwrap();
         let names: Vec<&str> = commands
             .iter()
             .map(|command| command.name.as_str())
@@ -5225,8 +5211,10 @@ mod tests {
                 .and_then(|command| command.argument_hint.as_deref()),
             Some("<text>")
         );
-        assert!(parse_dsh_slash_commands(&json!({ "commands": [] })).is_empty());
-        assert!(parse_dsh_slash_commands(&json!({})).is_empty());
+        assert!(parse_dsh_slash_commands(&json!({ "commands": [] }))
+            .unwrap()
+            .is_empty());
+        assert!(parse_dsh_slash_commands(&json!({})).is_none());
     }
 
     #[test]

@@ -28,15 +28,17 @@ import { Button, IconButton } from '../../components/Button'
 import { confirmDialog } from '../../components/dialogQueue'
 import { useLang, useT } from '../../components/i18n'
 import { SearchInput, Select, Toggle } from '../../settings/public/controls'
+import { BotAvatar } from '../bots/BotAvatar'
+import { findBotById, useBotsSnapshot } from '../bots/botsStore'
 import { chatApi, normalizeAgentRuntime } from '../api'
 import {
   conversationHash,
   getScheduleRoute,
   scheduleHash,
-  scheduleRunsHash,
   setHash,
   type ScheduleRoute,
 } from '../chatRoutes'
+import { conversationBotId } from '../conversationFields'
 import type { ChatProject } from '../types'
 import { useClampedMenuPosition } from '../useClampedMenuPosition'
 import { usePopoverMenu } from '../usePopoverMenu'
@@ -45,7 +47,7 @@ import { ScheduledTaskDetail, type TaskDestinationSummary } from './ScheduledTas
 import { ScheduledTaskEditor, type RegisterTaskLeaveGuard } from './ScheduledTaskEditor'
 import {
   buildScheduledTaskTemplates,
-  formatRelativeScheduleTime,
+  formatCountdownUntil,
   formatScheduleTime,
   friendlyScheduleTime,
   getRememberedWebhookUrl,
@@ -244,6 +246,8 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
   const t = useT()
   const lang = useLang()
   const { tasks, liveRuns, revision, error: loadError } = useScheduledTasks()
+  const { bots } = useBotsSnapshot()
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const [route, setRoute] = useState<ScheduleRoute>(() => getScheduleRoute())
   const [pendingRunId, setPendingRunId] = useState<string | null>(null)
   const [editor, setEditor] = useState<{ task: ScheduledTask | null; template?: ScheduledTaskTemplate; initialTab?: 'settings' | 'history' } | null>(null)
@@ -270,6 +274,11 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
   }, [])
 
   useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  useEffect(() => {
     let cancelled = false
     if (typeof chatApi.getProjects !== 'function') return
     void chatApi.getProjects().then(items => {
@@ -293,12 +302,15 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
       const next: Record<string, TaskDestinationSummary | null> = Object.fromEntries(ids.map(id => [id, null]))
       for (const item of items) {
         const projectId = item.project_id ?? item.projectId ?? null
+        const botId = conversationBotId(item)
         const runtime = normalizeAgentRuntime(item)
         const cli = scheduledConversationCli(item)
         const agentKey = runtime.kind === 'external' ? (runtime.externalAgentId || 'external') : runtime.kind
         next[item.id] = {
           title: item.title,
           cli,
+          model: item.model?.trim() || undefined,
+          botId,
           projectId,
           projectName: projectId ? projectNames.get(projectId) : undefined,
           agentKey,
@@ -360,12 +372,16 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
       if (filter.outcome === 'failed' && outcome !== 'failed') return false
       if (filter.outcome === 'skipped' && outcome !== 'skipped' && outcome !== 'interrupted') return false
       const dest = destinations[task.conversationId]
+      const bot = dest?.botId
+        ? findBotById(bots, dest.botId)
+        : bots.find(item => item.homeConversationId === task.conversationId)
       if (filter.projectId && dest?.projectId !== filter.projectId) return false
       if (filter.agentKey && dest?.agentKey !== filter.agentKey) return false
       if (!needle) return true
       return (
         task.name.toLowerCase().includes(needle)
         || task.prompt.toLowerCase().includes(needle)
+        || (bot?.name.toLowerCase().includes(needle) ?? false)
         || (dest?.title.toLowerCase().includes(needle) ?? false)
         || (dest?.projectName?.toLowerCase().includes(needle) ?? false)
         || (dest?.cli.toLowerCase().includes(needle) ?? false)
@@ -383,7 +399,7 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
       return b.createdAt - a.createdAt
     })
     return sorted
-  }, [tasks, searchQuery, filter, destinations, sortMode, lang])
+  }, [tasks, searchQuery, filter, destinations, bots, sortMode, lang])
 
   const activeFilterCount = (filter.status !== 'all' ? 1 : 0)
     + (filter.outcome !== 'all' ? 1 : 0)
@@ -410,29 +426,6 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
       openTaskDetail(selectedId)
     }
   }
-
-  const viewToggle = (
-    <div className="kv-seg" role="tablist" aria-label={t.chatNavSchedules}>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={route.view !== 'runs'}
-        className={route.view !== 'runs' ? 'active' : ''}
-        onClick={() => setHash('#chat/schedules')}
-      >
-        {t.chatSchedulesViewList}
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={route.view === 'runs'}
-        className={route.view === 'runs' ? 'active' : ''}
-        onClick={() => setHash(scheduleRunsHash())}
-      >
-        {t.chatSchedulesViewRuns}
-      </button>
-    </div>
-  )
 
   const templates = useMemo(() => buildScheduledTaskTemplates(t, lang).slice(0, 3), [t, lang])
   const detailTask = route.view === 'detail' ? tasks?.find(item => item.id === route.taskId) ?? null : null
@@ -515,7 +508,6 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
       <>
         <ScheduledRunsDashboard
           revision={revision}
-          viewToggle={viewToggle}
           onOpenRun={(taskId, runId) => openTaskDetail(taskId, runId)}
         />
         {modals}
@@ -579,18 +571,17 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
           ) : (
             <>
               <div className="kv-tasks-toolbar">
-                <div className="kv-tasks-toolbar-left">{viewToggle}</div>
+                <div className="kv-tasks-search-wrap">
+                  <SearchInput
+                    value={searchQuery}
+                    onChange={value => { setSearchQuery(value); setSelectedId(null) }}
+                    onKeyDown={handleSearchKeyDown}
+                    placeholder={t.chatSchedulesSearchPlaceholder}
+                    clearLabel={t.chatSchedulesClearSearch}
+                    aria-label={t.chatSchedulesSearchPlaceholder}
+                  />
+                </div>
                 <div className="kv-tasks-toolbar-right">
-                  <div className="kv-tasks-search-wrap">
-                    <SearchInput
-                      value={searchQuery}
-                      onChange={value => { setSearchQuery(value); setSelectedId(null) }}
-                      onKeyDown={handleSearchKeyDown}
-                      placeholder={t.chatSchedulesSearchPlaceholder}
-                      clearLabel={t.chatSchedulesClearSearch}
-                      aria-label={t.chatSchedulesSearchPlaceholder}
-                    />
-                  </div>
                   <Button
                     size="sm"
                     variant={activeFilterCount > 0 ? 'primary' : 'default'}
@@ -668,10 +659,44 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
                     const live = liveRuns.get(task.id)
                     const running = live?.status === 'running' || live?.status === 'queued' ? live : null
                     const destination = destinations[task.conversationId]
+                    const bot = destination?.botId
+                      ? findBotById(bots, destination.botId)
+                      : bots.find(item => item.homeConversationId === task.conversationId)
                     const rule = scheduleSummary(task.schedule, t, lang)
                     const hasClockTime = task.schedule.kind !== 'interval' && task.schedule.kind !== 'webhook'
-                    const next = task.status === 'completed' ? t.chatSchedulesCompleted : !task.enabled ? t.chatSchedulesDisabled
-                      : task.nextRunAt !== null ? `${t.chatSchedulesNextRun} ${friendlyScheduleTime(task.nextRunAt, t, lang)}` : null
+                    const tz = hasClockTime ? scheduleTimezone(task.schedule.kind === 'once' ? task.schedule.at : task.nextRunAt) : ''
+                    const nowSec = Math.floor(nowMs / 1000)
+                    const nowDate = new Date(nowMs)
+                    const isScheduledActive = task.enabled && task.status !== 'completed'
+                    const countdown = isScheduledActive ? formatCountdownUntil(task.nextRunAt, lang, nowSec) : null
+                    const nextClock = isScheduledActive && task.nextRunAt !== null
+                      ? friendlyScheduleTime(task.nextRunAt, t, lang, nowDate)
+                      : null
+                    const nextLabel = task.status === 'completed'
+                      ? t.chatSchedulesCompleted
+                      : !task.enabled
+                        ? t.chatSchedulesDisabled
+                        : countdown && nextClock
+                          ? `${countdown} · ${nextClock}`
+                          : nextClock
+                    const nextTone = task.status === 'completed'
+                      ? 'is-completed'
+                      : !task.enabled
+                        ? 'is-muted'
+                        : 'is-active'
+                    const targetName = bot?.name || destination?.title || ''
+                    const targetTitle = bot && destination?.title && destination.title !== bot.name
+                      ? `${bot.name} · ${destination.title}`
+                      : (targetName || t.chatSchedulesOpenConversation)
+                    const agentLabel = destination
+                      ? destination.cli || (
+                        destination.agentKey === 'chat'
+                          ? (destination.model ? `${t.chatAutomationKivioChat} · ${destination.model}` : t.chatAutomationKivioChat)
+                          : destination.agentKey === 'builtin'
+                            ? (destination.model ? `${t.chatAutomationKivioAgent} · ${destination.model}` : t.chatAutomationKivioAgent)
+                            : destination.agentKey || ''
+                      )
+                      : ''
                     const iconTone = task.status === 'completed' ? 'is-completed' : task.enabled ? 'is-active' : ''
                     const lastStatus = task.lastRunStatus ?? (task.lastError ? 'failed' : null)
                     return (
@@ -706,7 +731,10 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
                                   {t.chatSchedulesFailed}
                                 </span>
                               ) : lastStatus ? (
-                                <span className={`kv-task-pill ${runStatusTone(lastStatus)}`}>
+                                <span
+                                  title={task.lastRunAt !== null ? `${t.chatSchedulesLastRun} ${formatScheduleTime(task.lastRunAt, lang)}` : undefined}
+                                  className={`kv-task-pill ${runStatusTone(lastStatus)}`}
+                                >
                                   <span className="kv-task-pill-dot" aria-hidden="true" />
                                   {runStatusLabel(lastStatus, null, t)}
                                 </span>
@@ -718,32 +746,52 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
                                 </span>
                               )}
                             </span>
-                            <span className="kv-schedule-prompt">{task.prompt}</span>
                           </button>
-                          <div className="kv-task-card-meta kv-schedule-details">
-                            <span>{rule}{hasClockTime && ` ${scheduleTimezone(task.schedule.kind === 'once' ? task.schedule.at : task.nextRunAt)}`}</span>
-                            {next && <span title={formatScheduleTime(task.nextRunAt, lang)}>{next}</span>}
-                            {task.lastRunAt !== null && (
-                              <span title={formatScheduleTime(task.lastRunAt, lang)}>
-                                {t.chatSchedulesLastRun} {formatRelativeScheduleTime(task.lastRunAt, lang)}
+                          <div className="kv-schedule-facts">
+                            <span className="kv-schedule-fact-rule" title={tz ? `${rule} ${tz}` : rule}>{rule}</span>
+                            {nextLabel && (
+                              <span
+                                className={`kv-schedule-fact-next ${nextTone}`}
+                                title={task.nextRunAt !== null ? `${t.chatSchedulesNextRun} ${formatScheduleTime(task.nextRunAt, lang)}` : undefined}
+                              >
+                                {nextLabel}
                               </span>
                             )}
                             {destination !== null ? (
                               <a
                                 href={conversationHash(task.conversationId)}
-                                title={t.chatSchedulesOpenConversation}
-                                aria-label={destination?.title ? `${t.chatSchedulesOpenConversation} · ${destination.title}` : t.chatSchedulesOpenConversation}
+                                className={`kv-schedule-fact-target${bot ? ' has-avatar' : ''}`}
+                                title={targetTitle}
+                                aria-label={targetName ? `${t.chatSchedulesOpenConversation} · ${targetName}` : t.chatSchedulesOpenConversation}
                                 onClick={event => {
                                   event.preventDefault()
+                                  event.stopPropagation()
                                   onOpenConversation(task.conversationId)
                                 }}
                               >
-                                {destination?.title || t.chatSchedulesOpenConversation}
+                                {bot && (
+                                  <BotAvatar avatar={bot.avatar} color={bot.color} size={16} paused={bot.paused} roundedFull />
+                                )}
+                                <span className="truncate">{targetName || t.chatSchedulesOpenConversation}</span>
                               </a>
-                            ) : <span>{t.chatSchedulesDeletedConversation}</span>}
-                            {destination?.projectName && <span>{destination.projectName}</span>}
-                            {destination?.cli && <span>{destination.cli}</span>}
+                            ) : (
+                              <span className="kv-schedule-fact-muted">{t.chatSchedulesDeletedConversation}</span>
+                            )}
+                            {agentLabel && (
+                              <span className="kv-schedule-fact-agent" title={agentLabel}>{agentLabel}</span>
+                            )}
+                            {destination?.projectName && (
+                              <span className="kv-schedule-fact-muted" title={destination.projectName}>{destination.projectName}</span>
+                            )}
                           </div>
+                          {task.prompt && (
+                            <p
+                              className="kv-schedule-prompt kv-schedule-prompt-compact"
+                              onClick={() => openTaskDetail(task.id)}
+                            >
+                              {task.prompt}
+                            </p>
+                          )}
                         </div>
                         <div className="kv-task-card-side">
                           {running ? (

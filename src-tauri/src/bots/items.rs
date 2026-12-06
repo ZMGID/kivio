@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -35,6 +35,7 @@ pub struct SaveBotItemArgs {
     pub expected_version: Option<i64>,
     pub conversation_id: Option<String>,
     pub actor: Value,
+    pub wake_on_working: bool,
 }
 
 pub fn list_items(
@@ -130,14 +131,16 @@ pub fn save_item(
                 .as_deref()
                 .map(|s| truncate_str(s, 2_000))
                 .unwrap_or_else(|| existing.done_means.clone());
-            let question_json = if status == BotItemStatus::NeedsYou {
-                let q = args.question.or(existing.question);
-                q.map(|val| serde_json::to_string(&val))
-                    .transpose()
-                    .map_err(|e| format!("serialize question: {e}"))?
+            let question_val = if status == BotItemStatus::NeedsYou {
+                args.question.or(existing.question)
             } else {
                 None
             };
+            let question_json = question_val
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| format!("serialize question: {e}"))?;
             let wait_summary = if status == BotItemStatus::Waiting {
                 args.wait_summary
                     .or(existing.wait_summary)
@@ -168,6 +171,14 @@ pub fn save_item(
             } else {
                 "edited"
             };
+            let mail_state = if args.wake_on_working
+                && status == BotItemStatus::Working
+                && existing.status != BotItemStatus::Working
+            {
+                "owed"
+            } else {
+                "none"
+            };
             let ev_id = insert_item_event(
                 &tx,
                 &existing.uid,
@@ -179,8 +190,9 @@ pub fn save_item(
                     "to": status.as_str(),
                     "title": title,
                     "closeNote": close_note,
+                    "question": question_val,
                 }),
-                "none",
+                mail_state,
                 now,
             )?;
 
@@ -288,14 +300,23 @@ pub fn save_item(
             )
             .map_err(|e| format!("insert bot_item: {e}"))?;
 
+            let mail_state = if args.wake_on_working && status == BotItemStatus::Working {
+                "owed"
+            } else {
+                "none"
+            };
             let ev_id = insert_item_event(
                 &tx,
                 &uid,
                 None,
                 "made",
                 &args.actor,
-                &json!({ "status": status.as_str(), "title": title }),
-                "none",
+                &json!({
+                    "status": status.as_str(),
+                    "title": title,
+                    "question": args.question,
+                }),
+                mail_state,
                 now,
             )?;
             tx.execute(
@@ -397,6 +418,38 @@ pub fn answer_needs_you(
         if has_processed_request_id(&tx, &existing.uid, req_id)? {
             return Ok(existing);
         }
+        if !existing.status.is_open() {
+            return Err(format!("事项 #{number} 已完结，无法提交拍板答复"));
+        }
+
+        let mut resolved_lines = Vec::new();
+        if let Some(obj) = answers.as_object() {
+            if let Some(q) = existing.question.as_ref() {
+                for ask in &q.asks {
+                    if let Some(val) = obj.get(&ask.id) {
+                        let rendered = match val {
+                            Value::String(s) => s.trim().to_string(),
+                            Value::Array(arr) => arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("、"),
+                            other => other.to_string(),
+                        };
+                        if !rendered.is_empty() {
+                            resolved_lines.push(format!("- {} -> {}", ask.question, rendered));
+                        }
+                    }
+                }
+            }
+            if resolved_lines.is_empty() {
+                for (k, v) in obj {
+                    resolved_lines.push(format!("- {k} -> {v}"));
+                }
+            }
+        }
 
         let actor = json!({ "kind": "owner" });
         let group_ev = insert_item_event(
@@ -407,6 +460,7 @@ pub fn answer_needs_you(
             &actor,
             &json!({
                 "answers": answers,
+                "resolvedLines": resolved_lines,
                 "note": note.map(str::trim).filter(|s| !s.is_empty()),
                 "requestId": req_id,
             }),
@@ -515,6 +569,12 @@ pub fn set_link(
 /// Drains all `mail_state = 'owed'` item action groups into `OrchestrationQueue` reliably.
 /// Safe to call concurrently and on startup recovery.
 pub async fn drain_owed_item_mail(app: &AppHandle) {
+    static DRAIN_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _single_flight = DRAIN_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
     let Some(bots) = super::try_service(app) else {
         return;
     };
@@ -573,7 +633,9 @@ pub async fn drain_owed_item_mail(app: &AppHandle) {
     };
 
     for (group_id, _uid, number, bot_id, conv_id, title, events) in pending_groups {
-        let target_conv_id = if crate::chat::storage::load_conversation(app, &conv_id).is_ok() {
+        let target_conv_id = if crate::chat::storage::load_conversation(app, &conv_id)
+            .is_ok_and(|conv| !conv.archived)
+        {
             conv_id
         } else if let Ok(home) = super::ensure_home_conversation(app, &bot_id).await {
             home.id
@@ -585,7 +647,21 @@ pub async fn drain_owed_item_mail(app: &AppHandle) {
         let mut is_owner_action = false;
         for (kind, data) in &events {
             if kind == "commented" {
-                if let Some(answers) = data.get("answers").filter(|v| !v.is_null()) {
+                if let Some(lines) = data
+                    .get("resolvedLines")
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                {
+                    is_owner_action = true;
+                    summary_lines.push("主人已完成拍板选择：".to_string());
+                    for line in lines.iter().filter_map(Value::as_str) {
+                        summary_lines.push(line.to_string());
+                    }
+                } else if let Some(answers) = data.get("answers").filter(|v| {
+                    !v.is_null()
+                        && v.as_object().is_none_or(|m| !m.is_empty())
+                        && v.as_array().is_none_or(|a| !a.is_empty())
+                }) {
                     is_owner_action = true;
                     summary_lines.push(format!("主人选择的答复：{}", answers));
                 }
@@ -596,6 +672,15 @@ pub async fn drain_owed_item_mail(app: &AppHandle) {
                 if let Some(body) = data.get("body").and_then(Value::as_str) {
                     is_owner_action = true;
                     summary_lines.push(format!("主人评论：{body}"));
+                }
+            } else if kind == "made" || kind == "status" {
+                is_owner_action = true;
+                if let Some(to) = data
+                    .get("to")
+                    .or_else(|| data.get("status"))
+                    .and_then(Value::as_str)
+                {
+                    summary_lines.push(format!("主人已将此事项设为 {to}，请开始推进。"));
                 }
             } else if kind == "wait_ended" {
                 if let Some(reason) = data.get("summary").and_then(Value::as_str) {
@@ -728,6 +813,83 @@ pub fn on_schedule_settled(
     }
 }
 
+/// Transitions any `waiting` item linked to `automation_id` back to `working` and records `wait_ended` (`mail_state = 'owed'`).
+pub(crate) fn settle_waiting_automation_items(
+    store: &BotStore,
+    automation_id: &str,
+    automation_name: &str,
+    status: &str,
+) -> bool {
+    if status != "success" {
+        return false;
+    }
+    let now = now_secs();
+    let summary = format!("关联自动化工作流「{automation_name}」已完成本次运行。");
+    let mut need_drain = false;
+    let _ = store.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT i.uid
+                 FROM bot_item_links l
+                 JOIN bot_items i ON i.uid = l.item_uid
+                 WHERE l.kind = 'automation' AND l.ref = ?1 AND i.status = 'waiting'",
+            )
+            .map_err(|e| format!("query waiting items for automation: {e}"))?;
+        let uids: Vec<String> = stmt
+            .query_map(params![automation_id], |r| r.get(0))
+            .map_err(|e| format!("map waiting automation items: {e}"))?
+            .filter_map(Result::ok)
+            .collect();
+
+        for uid in uids {
+            need_drain = true;
+            let ev_id = insert_item_event(
+                conn,
+                &uid,
+                None,
+                "wait_ended",
+                &json!({ "kind": "automation", "id": automation_id, "name": automation_name }),
+                &json!({ "summary": summary }),
+                "owed",
+                now,
+            )?;
+            let _ = conn.execute(
+                "UPDATE bot_items SET
+                    status = 'working',
+                    wait_summary = NULL,
+                    version = version + 1,
+                    last_event_id = ?1,
+                    last_activity_at = ?2,
+                    updated_at = ?2
+                 WHERE uid = ?3",
+                params![ev_id, now, uid],
+            );
+        }
+        Ok(())
+    });
+    need_drain
+}
+
+/// Called by `automation` when a canvas automation run finishes successfully.
+/// Transitions any `waiting` item linked to `automation_id` back to `working` and records `wait_ended`.
+pub fn on_automation_settled(
+    app: &AppHandle,
+    automation_id: &str,
+    automation_name: &str,
+    status: &str,
+) {
+    let Some(bots) = super::try_service(app) else {
+        return;
+    };
+    if settle_waiting_automation_items(&bots.store, automation_id, automation_name, status) {
+        super::emit_changed(app);
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            drain_owed_item_mail(&app_clone).await;
+        });
+    }
+}
+
 /// Builds the bounded `<= 12 lines / 1500 bytes` Live Work digest for a Bot + identifies any
 /// idle `working` items belonging to `conversation_id` that have no active background work.
 pub fn build_live_work_digest(
@@ -769,19 +931,22 @@ pub fn build_live_work_digest(
         })
         .unwrap_or_default();
 
-    let has_live_subagents = app.try_state::<crate::state::AppState>().is_some_and(|st| {
-        !st.sub_agents
-            .jobs
-            .undelivered(conversation_id, crate::chat::sub_agent::MAIN_AGENT_ID)
-            .is_empty()
-    });
+    let has_live_subagents = app
+        .try_state::<crate::state::AppState>()
+        .is_some_and(|st| st.sub_agents.jobs.has_running_in_root(conversation_id));
+    let orch_queue = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>();
 
     let mut idle_working = Vec::new();
     for item in &open_items {
         if item.status == BotItemStatus::Working && item.conversation_id == conversation_id {
             let has_active_link = item.links.iter().any(|l| match l.kind {
                 BotItemLinkKind::Schedule => scheduled_active.contains(&l.target_ref),
-                BotItemLinkKind::Delegation => true,
+                BotItemLinkKind::Automation => app
+                    .try_state::<crate::state::AppState>()
+                    .is_some_and(|st| st.automation_runs.active_run(&l.target_ref).is_some()),
+                BotItemLinkKind::Delegation => orch_queue
+                    .as_ref()
+                    .is_some_and(|q| q.is_delegation_ref_active(conversation_id, &l.target_ref)),
                 _ => false,
             });
             if !has_active_link && !has_live_subagents {
@@ -1059,6 +1224,7 @@ fn load_links_for_item(conn: &Connection, item_uid: &str) -> Result<Vec<BotItemL
             Ok(BotItemLink {
                 kind: BotItemLinkKind::from_db(&kind_raw).unwrap_or(BotItemLinkKind::Url),
                 target_ref: r.get(1)?,
+                target_conversation_id: None,
                 label: r.get(2)?,
                 added_event_id: r.get(3)?,
             })
@@ -1093,6 +1259,7 @@ fn load_links_for_bot(
                 BotItemLink {
                     kind: BotItemLinkKind::from_db(&kind_raw).unwrap_or(BotItemLinkKind::Url),
                     target_ref: r.get(2)?,
+                    target_conversation_id: None,
                     label: r.get(3)?,
                     added_event_id: r.get(4)?,
                 },
@@ -1109,6 +1276,18 @@ fn load_links_for_bot(
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+pub fn enrich_item_links_for_ui(app: &AppHandle, item: &mut BotItem) {
+    let Some(orch_queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+    else {
+        return;
+    };
+    for link in &mut item.links {
+        if link.kind == BotItemLinkKind::Delegation {
+            link.target_conversation_id = orch_queue.delegation_thread_id(&link.target_ref);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1221,5 +1400,125 @@ mod tests {
         )
         .unwrap();
         assert!(journal.contains("| #1 | done | 核对季度账单"));
+    }
+
+    #[test]
+    fn sqlite_v1_migration_template_skills_and_automation_settled_wakeup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bots.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE bot_items (
+                    uid TEXT PRIMARY KEY,
+                    number INTEGER NOT NULL UNIQUE,
+                    owner_bot_id TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    done_means TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    question_json TEXT,
+                    wait_summary TEXT,
+                    close_note TEXT,
+                    snoozed_until INTEGER,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    last_event_id INTEGER NOT NULL DEFAULT 0,
+                    last_activity_at INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    closed_at INTEGER
+                );
+                CREATE TABLE bot_item_links (
+                    item_uid TEXT NOT NULL REFERENCES bot_items(uid) ON DELETE CASCADE,
+                    kind TEXT NOT NULL CHECK(kind IN ('delegation','schedule','url','file')),
+                    ref TEXT NOT NULL,
+                    label TEXT,
+                    added_event_id INTEGER NOT NULL,
+                    PRIMARY KEY (item_uid, kind, ref)
+                );",
+            )
+            .unwrap();
+        }
+
+        // Opening BotStore must migrate v1 bot_item_links CHECK constraint cleanly
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot, _) = store
+            .create_bot(crate::bots::types::BotCreateInput {
+                name: "值班管家".into(),
+                template_id: Some("morning-brief".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Template skills must be indexed in AGENTS.md and surfaced to External CLI instructions
+        let agents_md = fs::read_to_string(store.bot_home_dir(&bot).join("AGENTS.md")).unwrap();
+        assert!(agents_md.contains("skills/brief-dashboard/SKILL.md"));
+        let cli_hint =
+            crate::bots::runtime::build_cli_bots_instructions(&store, Some(&bot.id)).unwrap();
+        assert!(cli_hint.contains("brief-dashboard"));
+        assert!(cli_hint.contains("automation"));
+
+        // Create a waiting item linked to an automation
+        let item = save_item(
+            &store,
+            &bot.id,
+            "conv_home",
+            SaveBotItemArgs {
+                title: Some("等待早间数据抓取工作流".into()),
+                status: Some(BotItemStatus::Waiting),
+                wait_summary: Some("等待 auto_fetch_1 完成".into()),
+                actor: json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let linked = set_link(
+            &store,
+            &bot.id,
+            item.number,
+            BotItemLinkKind::Automation,
+            "auto_fetch_1",
+            Some("早间抓取流"),
+            false,
+            &json!({ "kind": "bot", "id": bot.id }),
+        )
+        .unwrap();
+        assert_eq!(linked.links.len(), 1);
+        assert_eq!(linked.links[0].kind, BotItemLinkKind::Automation);
+
+        // Failed automation run must NOT wake the waiting item
+        assert!(!settle_waiting_automation_items(
+            &store,
+            "auto_fetch_1",
+            "早间抓取流",
+            "error"
+        ));
+        let still_waiting = get_item_detail(&store, &bot.id, item.number).unwrap();
+        assert_eq!(still_waiting.item.status, BotItemStatus::Waiting);
+
+        // Successful automation run wakes the item to `working` and queues `owed` mail
+        assert!(settle_waiting_automation_items(
+            &store,
+            "auto_fetch_1",
+            "早间抓取流",
+            "success"
+        ));
+        let woke = get_item_detail(&store, &bot.id, item.number).unwrap();
+        assert_eq!(woke.item.status, BotItemStatus::Working);
+        assert!(woke.item.wait_summary.is_none());
+        assert_eq!(woke.events[0].kind, "wait_ended");
+
+        let owed_count: i64 = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM bot_item_events WHERE item_uid = ?1 AND mail_state = 'owed'",
+                    params![woke.item.uid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_eq!(owed_count, 1);
     }
 }

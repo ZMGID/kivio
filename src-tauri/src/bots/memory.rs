@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::fs;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use regex::Regex;
@@ -7,7 +8,7 @@ use rusqlite::params;
 use uuid::Uuid;
 
 use super::store::{atomic_write_text, now_secs, verify_home_ownership, BotStore};
-use super::types::{BotMemoryHistoryEntry, MemoryLineDiff};
+use super::types::{BotHomeDocument, BotMemoryHistoryEntry, MemoryLineDiff};
 
 pub const MEMORY_PROMPT_MAX_LINES: usize = 200;
 const HISTORY_RETENTION_SECS: i64 = 90 * 24 * 60 * 60;
@@ -17,15 +18,163 @@ struct TurnBaseline {
     bot_id: String,
     baseline_text: String,
     forgotten_facts: Vec<String>,
+    external_removed_norms: HashSet<String>,
 }
 
 #[derive(Default)]
 pub struct MemoryTurnRegistry {
     active_turns: Mutex<HashMap<String, TurnBaseline>>,
+    bot_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl MemoryTurnRegistry {
+    pub fn bot_mutex(&self, bot_id: &str) -> Arc<Mutex<()>> {
+        self.bot_locks
+            .lock()
+            .entry(bot_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn has_active_turn_for_bot(&self, bot_id: &str) -> bool {
+        self.active_turns
+            .lock()
+            .values()
+            .any(|b| b.bot_id == bot_id)
+    }
+
+    pub fn evict_bot(&self, bot_id: &str) {
+        self.active_turns.lock().retain(|_, b| b.bot_id != bot_id);
+        self.bot_locks.lock().remove(bot_id);
+    }
+
+    pub fn reconcile_external_change(
+        &self,
+        bot_id: &str,
+        exclude_conv_id: Option<&str>,
+        prev_text: &str,
+        new_text: &str,
+    ) {
+        let prev_parsed = parse_memory_document(prev_text);
+        let new_parsed = parse_memory_document(new_text);
+        let prev_norms: HashSet<String> = prev_parsed
+            .fact_lines
+            .iter()
+            .map(|l| normalize_fact_for_match(l))
+            .collect();
+        let new_norms: HashSet<String> = new_parsed
+            .fact_lines
+            .iter()
+            .map(|l| normalize_fact_for_match(l))
+            .collect();
+        let removed_norms: HashSet<String> = prev_norms.difference(&new_norms).cloned().collect();
+        let added_lines: Vec<String> = new_parsed
+            .fact_lines
+            .iter()
+            .filter(|l| !prev_norms.contains(&normalize_fact_for_match(l)))
+            .cloned()
+            .collect();
+        if removed_norms.is_empty() && added_lines.is_empty() {
+            return;
+        }
+
+        let mut guard = self.active_turns.lock();
+        for (conv_id, turn) in guard.iter_mut() {
+            if turn.bot_id != bot_id || exclude_conv_id == Some(conv_id.as_str()) {
+                continue;
+            }
+            let base = parse_memory_document(&turn.baseline_text);
+            let mut next_facts: Vec<String> = base
+                .fact_lines
+                .into_iter()
+                .filter(|l| !removed_norms.contains(&normalize_fact_for_match(l)))
+                .collect();
+            let existing_norms: HashSet<String> = next_facts
+                .iter()
+                .map(|l| normalize_fact_for_match(l))
+                .collect();
+            for added in &added_lines {
+                let norm = normalize_fact_for_match(added);
+                turn.external_removed_norms.remove(&norm);
+                if !existing_norms.contains(&norm) {
+                    next_facts.push(added.clone());
+                }
+            }
+            for rem in &removed_norms {
+                turn.external_removed_norms.insert(rem.clone());
+            }
+            turn.baseline_text = rebuild_memory_document(&base.preamble_lines, &next_facts);
+        }
+    }
+
+    pub fn write_owner_memory_doc(
+        &self,
+        store: &BotStore,
+        bot_id: &str,
+        next_content: &str,
+        expected_signature: Option<&str>,
+    ) -> Result<BotHomeDocument, String> {
+        let mutex = self.bot_mutex(bot_id);
+        let _serial = mutex.lock();
+        let prev_doc = store.read_memory_document(bot_id)?;
+        let updated_doc =
+            store.write_home_doc_cas(bot_id, "MEMORY.md", next_content, expected_signature)?;
+
+        let prev_parsed = parse_memory_document(&prev_doc.content);
+        let next_parsed = parse_memory_document(&updated_doc.content);
+        let prev_norms: HashSet<String> = prev_parsed
+            .fact_lines
+            .iter()
+            .map(|l| normalize_fact_for_match(l))
+            .collect();
+        let next_norms: HashSet<String> = next_parsed
+            .fact_lines
+            .iter()
+            .map(|l| normalize_fact_for_match(l))
+            .collect();
+
+        let mut added_diffs = Vec::new();
+        let mut prev_next: Option<String> = None;
+        for line in &next_parsed.fact_lines {
+            if !prev_norms.contains(&normalize_fact_for_match(line)) {
+                added_diffs.push(MemoryLineDiff {
+                    line: line.clone(),
+                    after: prev_next.clone(),
+                });
+            }
+            prev_next = Some(line.clone());
+        }
+
+        let mut removed_diffs = Vec::new();
+        let mut prev_base: Option<String> = None;
+        for line in &prev_parsed.fact_lines {
+            if !next_norms.contains(&normalize_fact_for_match(line)) {
+                removed_diffs.push(MemoryLineDiff {
+                    line: line.clone(),
+                    after: prev_base.clone(),
+                });
+            }
+            prev_base = Some(line.clone());
+        }
+
+        if !added_diffs.is_empty() || !removed_diffs.is_empty() {
+            let _ = record_memory_history(
+                store,
+                bot_id,
+                "owner",
+                None,
+                &added_diffs,
+                &removed_diffs,
+                true,
+            );
+            self.reconcile_external_change(bot_id, None, &prev_doc.content, &updated_doc.content);
+        }
+        Ok(updated_doc)
+    }
+
     pub fn begin_turn(&self, store: &BotStore, bot_id: &str, conversation_id: &str) {
+        let mutex = self.bot_mutex(bot_id);
+        let _serial = mutex.lock();
         let baseline_text = store
             .read_memory_document(bot_id)
             .map(|doc| doc.content)
@@ -36,29 +185,9 @@ impl MemoryTurnRegistry {
                 bot_id: bot_id.to_string(),
                 baseline_text,
                 forgotten_facts: Vec::new(),
+                external_removed_norms: HashSet::new(),
             },
         );
-    }
-
-    /// 主人在回合进行中直接编辑 `MEMORY.md`（右栏编辑器），或同一 Bot 的另一个会话合法删除了事实：
-    /// 把磁盘当前内容写进所有活跃回合的 baseline。否则回合结束的守卫会把这些删除判成“未授权”
-    /// 并原样塞回文件（还会挤到末尾，破坏“最新在前”）。
-    pub fn absorb_external_write(
-        &self,
-        bot_id: &str,
-        content: &str,
-        except_conversation: Option<&str>,
-    ) {
-        let mut guard = self.active_turns.lock();
-        for (conversation_id, entry) in guard.iter_mut() {
-            if entry.bot_id != bot_id {
-                continue;
-            }
-            if Some(conversation_id.as_str()) == except_conversation {
-                continue;
-            }
-            entry.baseline_text = content.to_string();
-        }
     }
 
     /// Explicitly removes matching fact lines from `MEMORY.md` immediately AND authorizes their
@@ -80,6 +209,9 @@ impl MemoryTurnRegistry {
             return Err("facts 不能为空".to_string());
         }
 
+        let mutex = self.bot_mutex(bot_id);
+        let _serial = mutex.lock();
+
         if let Some(conv_id) = conversation_id {
             let mut guard = self.active_turns.lock();
             let entry = guard
@@ -91,6 +223,7 @@ impl MemoryTurnRegistry {
                         .map(|d| d.content)
                         .unwrap_or_default(),
                     forgotten_facts: Vec::new(),
+                    external_removed_norms: HashSet::new(),
                 });
             entry
                 .forgotten_facts
@@ -132,9 +265,10 @@ impl MemoryTurnRegistry {
                 &removed_diffs,
                 true,
             )?;
-            // Update active turn baselines so finish_turn_guard doesn't double-log this removal,
-            // and so a sibling conversation's in-flight turn doesn't restore the lines.
-            self.absorb_external_write(bot_id, &rebuilt, conversation_id);
+            // Rebase every active turn's baseline (this one included) so finish_turn_guard
+            // doesn't double-log this removal and a sibling conversation's in-flight turn can't
+            // restore the lines.
+            self.reconcile_external_change(bot_id, None, &current_doc.content, &rebuilt);
         }
 
         Ok(removed_diffs.len())
@@ -150,6 +284,8 @@ impl MemoryTurnRegistry {
         bot_id: &str,
         conversation_id: &str,
     ) -> Result<MemoryGuardSummary, String> {
+        let mutex = self.bot_mutex(bot_id);
+        let _serial = mutex.lock();
         let Some(turn) = self.active_turns.lock().remove(conversation_id) else {
             return Ok(MemoryGuardSummary::default());
         };
@@ -209,6 +345,9 @@ impl MemoryTurnRegistry {
 
         for line in &curr_parsed.fact_lines {
             let norm = normalize_fact_for_match(line);
+            if turn.external_removed_norms.contains(&norm) {
+                continue;
+            }
             let is_new = !base_norm_set.contains(&norm);
             if is_new && contains_secret(line) {
                 scrubbed_secret_lines += 1;
@@ -272,6 +411,13 @@ impl MemoryTurnRegistry {
             )?;
         }
 
+        self.reconcile_external_change(
+            bot_id,
+            Some(conversation_id),
+            &turn.baseline_text,
+            &final_text,
+        );
+
         Ok(MemoryGuardSummary {
             added_count: added_diffs.len(),
             restored_count: restored_lines.len(),
@@ -303,6 +449,26 @@ pub fn format_memory_prompt_block(store: &BotStore, bot_id: &str) -> Option<Stri
         out.push_str(&format!(
             "\n\n(另有 {omitted} 行未加载进首屏提示，需要时可直接读取家目录 MEMORY.md 或检索 memory/ 目录)"
         ));
+    }
+    if let Ok(bot) = store.get_bot(bot_id) {
+        let mem_dir = store.bot_home_dir(&bot).join("memory");
+        let mut topics: Vec<String> = fs::read_dir(&mem_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                name.ends_with(".md").then_some(name)
+            })
+            .collect();
+        topics.sort();
+        if !topics.is_empty() {
+            out.push_str(&format!(
+                "\n\n(专题记忆目录 memory/ 下可按需查阅的文件：{})",
+                topics.join("、")
+            ));
+        }
     }
     out.push_str("\n</bot_memory>");
     Some(out)
@@ -393,6 +559,39 @@ pub fn undo_memory_change(
         return Err("该记忆变更不可撤销或已被撤销".to_string());
     }
 
+    // Guard against clobbering newer non-undone edits touching the exact same fact lines.
+    let target_touched_norms: HashSet<String> = target
+        .added
+        .iter()
+        .chain(target.removed.iter())
+        .map(|d| normalize_fact_for_match(&d.line))
+        .collect();
+    if !target_touched_norms.is_empty() {
+        let recent = list_memory_history(store, bot_id, 200)?;
+        for newer in recent {
+            if newer.id == target.id {
+                break;
+            }
+            if newer.undone_by.is_some()
+                || newer.actor_kind == "undo"
+                || newer.actor_kind == "chat_kept"
+            {
+                continue;
+            }
+            let newer_overlaps = newer
+                .added
+                .iter()
+                .chain(newer.removed.iter())
+                .any(|d| target_touched_norms.contains(&normalize_fact_for_match(&d.line)));
+            if newer_overlaps {
+                return Err(
+                    "undo_conflict: 后续已有更新的记忆变更修改了同一条事实，请先撤销更新的记录或直接在 MEMORY.md 中编辑"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     let current_doc = store.read_memory_document(bot_id)?;
     let parsed = parse_memory_document(&current_doc.content);
     let to_remove_norms: HashSet<String> = target
@@ -427,8 +626,12 @@ pub fn undo_memory_change(
     }
 
     let next_text = rebuild_memory_document(&parsed.preamble_lines, &facts);
-    atomic_write_text(&home.join("MEMORY.md"), &next_text)?;
-    store.invalidate_file_cache(bot_id, "MEMORY.md");
+    store.write_home_doc_cas(
+        bot_id,
+        "MEMORY.md",
+        &next_text,
+        Some(&current_doc.signature),
+    )?;
 
     let undo_entry_id = record_memory_history(
         store,
@@ -638,7 +841,15 @@ mod tests {
         // Start turn on conv_1
         registry.begin_turn(&store, &bot.id, "conv_1");
 
-        // Model forgets ONLY the port fact legitimately via bot_memory_forget
+        // Unrelated edits made before the forget still need turn-end validation.
+        let home = store.bot_home_dir(&bot);
+        std::fs::write(
+            home.join("MEMORY.md"),
+            "# Memory\n\n- 2026-12-02 旧的临时测试端口是 8089\n- 2026-12-03 周报每周五下午五点汇总\n- 2026-12-03 密钥备份 sk-proj-1234567890abcdefghijklmnop\n",
+        )
+        .unwrap();
+        store.invalidate_file_cache(&bot.id, "MEMORY.md");
+
         let removed_now = registry
             .forget_facts(
                 &store,
@@ -648,16 +859,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(removed_now, 1);
-
-        // Then model overwrites MEMORY.md via write_file: accidentally drops "亮色背景看板",
-        // adds a valid fact, AND accidentally writes an OpenAI secret key!
-        let home = store.bot_home_dir(&bot);
-        std::fs::write(
-            home.join("MEMORY.md"),
-            "# Memory\n\n- 2026-12-03 周报每周五下午五点汇总\n- 2026-12-03 密钥备份 sk-proj-1234567890abcdefghijklmnop\n",
-        )
-        .unwrap();
-        store.invalidate_file_cache(&bot.id, "MEMORY.md");
 
         let summary = registry
             .finish_turn_guard(&store, &bot.id, "conv_1")
@@ -681,5 +882,59 @@ mod tests {
         let after_undo = undo_memory_change(&store, &bot.id, &added_entry.id).unwrap();
         assert!(!after_undo.contains("周报每周五下午五点汇总"));
         assert!(after_undo.contains("主人偏好使用亮色背景看板"));
+    }
+
+    #[test]
+    fn concurrent_owner_edit_during_active_turn_does_not_resurrect_deleted_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let registry = MemoryTurnRegistry::default();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "并发记忆测试员".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        registry
+            .write_owner_memory_doc(
+                &store,
+                &bot.id,
+                "# Memory\n\n- 2026-12-01 保留项 A\n- 2026-12-01 待删项 B\n",
+                None,
+            )
+            .unwrap();
+
+        // Turn starts seeing [A, B]
+        registry.begin_turn(&store, &bot.id, "conv_live");
+
+        // Mid-turn, owner deletes B and adds C in RightDock!
+        registry
+            .write_owner_memory_doc(
+                &store,
+                &bot.id,
+                "# Memory\n\n- 2026-12-01 保留项 A\n- 2026-12-02 新增项 C\n",
+                None,
+            )
+            .unwrap();
+
+        // Meanwhile model overwrites MEMORY.md from its older view [A, B] + new fact D!
+        let home = store.bot_home_dir(&bot);
+        std::fs::write(
+            home.join("MEMORY.md"),
+            "# Memory\n\n- 2026-12-01 保留项 A\n- 2026-12-01 待删项 B\n- 2026-12-03 模型新增项 D\n",
+        )
+        .unwrap();
+        store.invalidate_file_cache(&bot.id, "MEMORY.md");
+
+        registry
+            .finish_turn_guard(&store, &bot.id, "conv_live")
+            .unwrap();
+
+        let final_doc = store.read_memory_document(&bot.id).unwrap();
+        assert!(final_doc.content.contains("保留项 A"));
+        assert!(final_doc.content.contains("新增项 C"));
+        assert!(final_doc.content.contains("模型新增项 D"));
+        assert!(!final_doc.content.contains("待删项 B"));
     }
 }

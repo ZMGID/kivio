@@ -59,7 +59,7 @@ const CHAT: AgentRuntimeConfig = {
 }
 
 /** Same brand mark as Agent; `variant` only changes color treatment so the shape stays identical. */
-function KivioMark({ size = 18, variant = 'agent' }: { size?: number; variant?: 'agent' | 'chat' }) {
+export function KivioMark({ size = 18, variant = 'agent' }: { size?: number; variant?: 'agent' | 'chat' }) {
   return (
     <img
       src={KIVIO_LOGO_SRC}
@@ -74,7 +74,7 @@ function KivioMark({ size = 18, variant = 'agent' }: { size?: number; variant?: 
 }
 
 /** 双闪电图标（前实心闪电 + 右侧平行描边残影）：用于 Ultrafast。 */
-function DoubleZapIcon({ size = 15, className }: { size?: number; className?: string }) {
+export function DoubleZapIcon({ size = 15, className }: { size?: number; className?: string }) {
   return (
     <svg
       width={size}
@@ -125,6 +125,8 @@ export interface AgentModelPickerProps {
   busy?: boolean
   /** Keeps the titlebar visible while the conversation replay is being verified. */
   readOnly?: boolean
+  /** Bot 会话始终需要工具与工作区能力，隐藏纯聊天 Kivio Chat 选项。 */
+  hideChatRuntime?: boolean
   /** 内置运行时的服务商与模型。 */
   providerId: string
   model: string
@@ -146,6 +148,7 @@ function AgentModelPickerBase({
   locked = false,
   busy = false,
   readOnly = false,
+  hideChatRuntime = false,
   providerId,
   model,
   thinkingLevel,
@@ -388,13 +391,15 @@ function AgentModelPickerBase({
                 disabled={(locked || busy) && !usesBuiltinAgent}
                 onSelect={() => switchRuntime(BUILTIN, usesBuiltinAgent)}
               />
-              <AgentOption
-                label="Kivio Chat"
-                icon={<KivioMark size={18} variant="chat" />}
-                active={usesChat}
-                disabled={(locked || busy) && !usesChat}
-                onSelect={() => switchRuntime(CHAT, usesChat)}
-              />
+              {!hideChatRuntime && (
+                <AgentOption
+                  label="Kivio Chat"
+                  icon={<KivioMark size={18} variant="chat" />}
+                  active={usesChat}
+                  disabled={(locked || busy) && !usesChat}
+                  onSelect={() => switchRuntime(CHAT, usesChat)}
+                />
+              )}
               {availableAgents.length > 0 && <span className="kv-agent-picker__rail-sep" aria-hidden="true" />}
               {availableAgents.map((agent) => {
                 const active = usesExternal && agentRuntime.externalAgentId === agent.id

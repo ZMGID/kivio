@@ -11,7 +11,7 @@ import {
 import { getSettingsCached, refreshSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
 import { isPluginManagedServer, preservePluginManagedServers } from '../../settings/public/connectors'
 import { i18n, type Lang } from '../../components/i18n'
-import { notifyError } from '../../components/appNoticeStore'
+import { notifyError, publishNotice } from '../../components/appNoticeStore'
 import { hasEnabledNativeBuiltinTool, hasEnabledSkillRuntime } from '../../api/chatTools'
 import { chatApi, type AgentRuntimeConfig } from '../api'
 import { keepNewerContextMeasurement, mergeContextMeasurement, type ContextMeasurementIncoming } from '../contextPanel'
@@ -371,6 +371,10 @@ export function usePopoutComposer({
     try {
       const result = await chatApi.compressContext(conversationId)
       if (conversationIdRef.current === conversationId) {
+        if (result.status === 'skipped') {
+          publishNotice({ id: `context-compaction-${conversationId}`, message: result.message, tone: 'info' })
+          return
+        }
         setConversation(current => keepNewerContextMeasurement(result.conversation, current))
         patchContextState(result.contextState)
       }

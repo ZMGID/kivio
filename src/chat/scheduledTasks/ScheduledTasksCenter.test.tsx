@@ -1,11 +1,16 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
+import type { BotSummary } from '../../api/botContracts'
 import type { ScheduledTask, ScheduledTaskRun, ScheduledTasksChangedEvent } from '../../api/scheduledTaskContracts'
 import { api } from '../../api/tauri'
 import { chatApi } from '../api'
+import { automationApi } from '../automation/api'
+import { setBotsSnapshotLocal } from '../bots/botsStore'
 import { ScheduledTasksCenter } from './ScheduledTasksCenter'
+import { TasksCenter } from './TasksCenter'
 
 afterEach(() => {
+  setBotsSnapshotLocal({ bots: [] })
   vi.restoreAllMocks()
   window.history.replaceState(null, '', window.location.pathname + window.location.search)
 })
@@ -35,15 +40,76 @@ it('shows a task created in chat and opens its bound conversation directly', asy
   act(() => changed({ taskId: task.id, run: null }))
 
   const link = await screen.findByRole('link', { name: '打开对话 · 科技动态' })
-  expect(screen.getByText(task.prompt)).toBeVisible()
-  expect(screen.getByText(/每天 09:00 GMT/)).toBeVisible()
-  expect(screen.getByText(/下次执行/)).toBeVisible()
+  const rule = screen.getByText('每天 09:00')
+  const prompt = screen.getByText(task.prompt)
+  expect(prompt).toBeVisible()
+  expect(rule).toBeVisible()
+  expect(screen.getByText(/后 · /)).toBeVisible()
   expect(screen.getByText('codex')).toBeVisible()
+  // Key schedule/target/agent facts sit above the prompt preview
+  expect(rule.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(link).toHaveAttribute('href', '#chat/news-thread')
   expect(openThread).not.toHaveBeenCalled()
   fireEvent.click(link)
   expect(open).toHaveBeenCalledWith(task.conversationId)
   expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('highlights trigger rule, countdown, bot avatar/name, and agent above the prompt for bot tasks', async () => {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const nextRunAt = nowSec + 2 * 3600 + 15 * 60
+  const bot: BotSummary = {
+    id: 'bot-assistant',
+    slug: 'daily-assistant',
+    name: '日常全能助理',
+    avatar: { kind: 'emoji', emoji: '🦉' },
+    color: '#ddd6fe',
+    homeConversationId: 'conv-bot-home',
+    runtime: {
+      followDefault: false,
+      agentRuntime: { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-6.2-sol' },
+    },
+    inheritGlobalL1: true,
+    paused: false,
+    firstRun: false,
+    tidyUp: { enabled: false, every: 'night', lastRunAt: null, consecutiveFailures: 0 },
+    itemsStaleDays: 7,
+    itemsSeenEventId: 0,
+    sortOrder: 0,
+    createdAt: 1,
+    updatedAt: 1,
+    homePath: '/tmp/bot',
+    needsYouCount: 0,
+    workingCount: 0,
+    waitingCount: 0,
+    unseenItemActivity: false,
+  }
+  setBotsSnapshotLocal({ bots: [bot] })
+
+  const task: ScheduledTask = {
+    id: 'ai-news', conversationId: 'conv-bot-home', name: 'AI 新闻早报', prompt: '每天在本主对话交付简短的 AI 新闻早报。',
+    schedule: { kind: 'daily', hour: 8, minute: 50 }, enabled: true, status: 'active', nextRunAt,
+    lastRunAt: null, lastError: null, runCount: 0, source: 'user', createdAt: 1, updatedAt: 1,
+  }
+  vi.spyOn(api, 'onScheduledTasksChanged').mockResolvedValue(() => {})
+  vi.spyOn(api, 'scheduledTasksSnapshot').mockResolvedValue({ tasks: [task], liveRuns: [] })
+  vi.spyOn(chatApi, 'getProjects').mockResolvedValue([])
+  vi.spyOn(chatApi, 'getConversationSummaries').mockResolvedValue([{
+    id: 'conv-bot-home', title: '日常全能助理', bot_id: 'bot-assistant',
+    agent_runtime: { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-6.2-sol' },
+    revision: 0, provider_id: '', model: '', message_count: 5, preview: '', created_at: 1, updated_at: 1,
+  }])
+
+  render(<ScheduledTasksCenter onOpenConversation={vi.fn()} onCreateByChat={vi.fn()} renderList={body => body} />)
+  const botLink = await screen.findByRole('link', { name: '打开对话 · 日常全能助理' })
+  expect(botLink).toHaveTextContent('🦉')
+  expect(botLink).toHaveTextContent('日常全能助理')
+  expect(screen.getByText('每天 08:50')).toBeVisible()
+  expect(screen.getByText(/2 小时 1[45] 分后 · /)).toBeVisible()
+  expect(screen.getByText('codex · gpt-6.2-sol')).toBeVisible()
+
+  const prompt = screen.getByText(task.prompt)
+  expect(botLink.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 })
 
 it('filters tasks, cancels a live run, and navigates into task detail and run detail', async () => {
@@ -133,6 +199,9 @@ it('switches to global runs dashboard and issues a webhook URL in detail view', 
     scheduledAt: 1999999000, startedAt: 1999999000, finishedAt: 1999999005,
     conversationId: 'conv-hook', error: 'Network error', createdAt: 1999999000,
   }
+  vi.spyOn(api, 'onAutomationChanged').mockResolvedValue(() => {})
+  vi.spyOn(api, 'onAutomationRun').mockResolvedValue(() => {})
+  vi.spyOn(automationApi, 'list').mockResolvedValue([])
   vi.spyOn(api, 'onScheduledTasksChanged').mockResolvedValue(() => {})
   vi.spyOn(api, 'scheduledTasksSnapshot').mockResolvedValue({ tasks: [webhookTask], liveRuns: [] })
   vi.spyOn(api, 'scheduledTasksRunsDashboard').mockResolvedValue({
@@ -149,14 +218,23 @@ it('switches to global runs dashboard and issues a webhook URL in detail view', 
     { id: 'conv-hook', title: 'Webhook 对话', revision: 0, provider_id: '', model: '', message_count: 1, preview: '', created_at: 1, updated_at: 1 },
   ])
 
-  render(<ScheduledTasksCenter onOpenConversation={vi.fn()} onCreateByChat={vi.fn()} renderList={body => body} />)
+  render(<TasksCenter tab="schedules" onOpenConversation={vi.fn()} onCreateByChat={vi.fn()} onNewProjectChat={vi.fn()} />)
   await screen.findByText('Webhook 通知')
 
-  // Switch to global runs dashboard
+  // The global runs dashboard and workspace board share the task header.
+  const headerTabs = screen.getAllByRole('tab')
+  expect(headerTabs.map(tab => tab.textContent?.replace(/\s+/g, ' ').trim())).toEqual(['任务1', '自动化0', '运行看板', '工作区板'])
+  expect(headerTabs[0]).toHaveAttribute('aria-selected', 'true')
+  expect(screen.queryByText('定时任务')).toBeNull()
+  expect(screen.queryByText('任务列表')).toBeNull()
+
+  // Switch to global runs dashboard from top header
   fireEvent.click(screen.getByRole('tab', { name: '运行看板' }))
   expect(window.location.hash).toBe('#chat/schedules/runs')
   await screen.findByText('Network error')
   expect(screen.getByText('12')).toBeVisible()
+  expect(screen.getByRole('tab', { name: '运行看板' })).toHaveAttribute('aria-selected', 'true')
+  expect(screen.getAllByRole('tab')).toHaveLength(4)
 
   // Click a run row to navigate into its detail, then back to task detail to issue webhook URL
   fireEvent.click(screen.getByRole('button', { name: /Webhook 通知/ }))

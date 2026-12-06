@@ -8,6 +8,7 @@ import {
   type SetStateAction,
 } from 'react'
 import { api } from '../../api/tauri'
+import { publishNotice } from '../../components/appNoticeStore'
 import { chatApi } from '../api'
 import { latestClearBoundaryId } from '../contextClearBoundary'
 import { mergeContextMeasurement } from '../contextPanel'
@@ -149,6 +150,12 @@ export function useConversationContext({
     setContextError('')
     try {
       const result = await chatApi.compressContext(conversationId)
+      if (result.status === 'skipped') {
+        if (currentConversationIdRef.current === conversationId) {
+          publishNotice({ id: `context-compaction-${conversationId}`, message: result.message, tone: 'info' })
+        }
+        return { status: 'skipped' }
+      }
       if (currentConversationIdRef.current === conversationId) {
         patchContextState(result.contextState)
         refreshSidebar()

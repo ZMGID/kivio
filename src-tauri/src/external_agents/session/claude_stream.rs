@@ -365,6 +365,26 @@ fn set_permission_mode_request_line(request_id: &str, mode: &str) -> String {
     )
 }
 
+/// 一条 `apply_flag_settings` 控制请求（含结尾换行），用于在常驻会话内切换 `effortLevel`
+/// 与 `ultracode` 开关（本机 `claude` 2.1.333 实测返回 `control_response` / `subtype:"success"`）。
+fn apply_flag_settings_request_line(request_id: &str, effort: &str, prev_effort: &str) -> String {
+    let settings = if effort == "ultracode" {
+        json!({ "effortLevel": "xhigh", "ultracode": true })
+    } else if prev_effort == "ultracode" {
+        json!({ "effortLevel": effort, "ultracode": false })
+    } else {
+        json!({ "effortLevel": effort })
+    };
+    format!(
+        "{}\n",
+        json!({
+            "type": "control_request",
+            "request_id": request_id,
+            "request": { "subtype": "apply_flag_settings", "settings": settings },
+        })
+    )
+}
+
 /// 一条 `control_response` 是不是在答我们那个 request_id；是的话返回它成功了没有。
 ///
 /// 形状与我们**发出去**的答复同构（`response.subtype` 为 `success` / `error`，
@@ -699,6 +719,9 @@ pub struct ClaudeStreamJsonSession {
     /// 当前会话实际生效的权限档位（启动来自 `--permission-mode`，后续随 `set_permission_mode`
     /// 与 `EnterPlanMode` 批准同步），用于会话内切档而无需重启 `claude` 进程。
     active_permission_mode: String,
+    /// 当前会话实际生效的思考强度（启动来自 `--effort` / `--thinking` 或配置默认，后续随
+    /// `apply_flag_settings` 同步），用于非 `off` 档位间的无重连切换。
+    active_effort: String,
     /// stderr 环形尾部（8KB）。**必须**是 `spawn_stderr_tail` 而不是 `drain_stderr`：
     /// 后者读到 EOF 才返回，长活进程下 `await` 会永久挂死（spec 第 4 条）。
     /// 出错路径 `take()` 走它取尾部折进诊断，`close()` 收尾时 join。
@@ -775,29 +798,32 @@ impl ClaudeStreamJsonSession {
         };
 
         match (pipes, already_exited) {
-            (Ok((stdin, stdout)), None) => Ok(Self {
-                child,
-                stdin,
-                reader: BufReader::new(stdout).lines(),
-                chat_mcp_config: None,
-                handler: create_stream_handler(StreamFormat::ClaudeStreamJson),
-                session_id: crate::external_agents::providers::claude::claude_session_id_from_args(
-                    args,
-                )
-                .unwrap_or_default(),
-                active_model: crate::external_agents::providers::claude::claude_model_from_args(
-                    args,
-                ),
-                active_permission_mode:
-                    crate::external_agents::providers::claude::claude_permission_mode_from_args(
+            (Ok((stdin, stdout)), None) => {
+                Ok(Self {
+                    child,
+                    stdin,
+                    reader: BufReader::new(stdout).lines(),
+                    chat_mcp_config: None,
+                    handler: create_stream_handler(StreamFormat::ClaudeStreamJson),
+                    session_id:
+                        crate::external_agents::providers::claude::claude_session_id_from_args(args)
+                            .unwrap_or_default(),
+                    active_model: crate::external_agents::providers::claude::claude_model_from_args(
                         args,
                     ),
-                stderr_tail: Some(stderr_tail),
-                stale_frames_left: 0,
-                idle_handler: None,
-                idle_wake_text: String::new(),
-                idle_wake_usage: None,
-            }),
+                    active_permission_mode:
+                        crate::external_agents::providers::claude::claude_permission_mode_from_args(
+                            args,
+                        ),
+                    active_effort:
+                        crate::external_agents::providers::claude::claude_effort_from_args(args),
+                    stderr_tail: Some(stderr_tail),
+                    stale_frames_left: 0,
+                    idle_handler: None,
+                    idle_wake_text: String::new(),
+                    idle_wake_usage: None,
+                })
+            }
             (pipes, exited) => {
                 let msg = exited
                     .or_else(|| pipes.err())
@@ -832,10 +858,9 @@ impl ClaudeStreamJsonSession {
     /// 而 `--input-format stream-json` 正是它。**别把 model 加回 `LaunchConfig` 指纹**——
     /// 那等于让用户每换一次模型都付一次冷启动 + 一整段历史重放。
     ///
-    /// `reasoning` 仍然在这里**有意忽略**：`--effort` 的官方入口是
-    /// `applyFlagSettings({effortLevel})`，wire 形状没核实过，所以它（连同 permission-mode）
-    /// 继续由注册表的 `LaunchConfig` 指纹拦下、换进程生效（见 `session/live.rs::LaunchConfig`），
-    /// 而不是在这里假装切换成功。
+    /// 非 `off` 思考强度通过 `apply_flag_settings({effortLevel})` 在常驻会话内切换并等待 ack，
+    /// 超时或旧版 CLI 拒绝时回退 `NEEDS_RECONNECT`；`off` 涉及 `--thinking disabled` 与
+    /// `--thinking-display` 启动参数，仍由 `LaunchConfig` 进程指纹触发换进程。
     ///
     /// **这个读循环有意没有轮次超时**（不是漏了）：
     /// - 一轮**合法地**可以跑很久（连着调几十个工具、一个 `Bash` 跑十分钟），所以任何「总时长
@@ -898,7 +923,9 @@ impl ClaudeStreamJsonSession {
                     let _ = done.send(Err("session busy".to_string()));
                 }
                 // 等待换模型确认期间不处理后台停止请求；用户可在确认后再次操作。
-                Ok(SessionCommand::StopTask { .. }) => {}
+                Ok(
+                    SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. },
+                ) => {}
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     return Err("control channel closed".to_string())
@@ -976,7 +1003,10 @@ impl ClaudeStreamJsonSession {
                 Ok(SessionCommand::RunTurn { done, .. }) => {
                     let _ = done.send(Err("session busy".to_string()));
                 }
-                Ok(SessionCommand::StopTask { .. }) | Err(mpsc::error::TryRecvError::Empty) => {}
+                Ok(
+                    SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. },
+                )
+                | Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     return Err("control channel closed".to_string())
                 }
@@ -1013,11 +1043,89 @@ impl ClaudeStreamJsonSession {
         }
     }
 
+    /// 会话内切换思考强度（`apply_flag_settings` 控制请求），等 ack 成功才更新本地状态；
+    /// 超时、CLI 拒绝或需回退到无配置默认档时返回 `NEEDS_RECONNECT` 换进程续接。
+    async fn apply_effort_change(
+        &mut self,
+        reasoning: Option<&str>,
+        control: &mut mpsc::Receiver<SessionCommand>,
+    ) -> Result<(), String> {
+        let desired =
+            crate::external_agents::providers::claude::claude_effective_reasoning(reasoning);
+        if desired == "off" || desired == self.active_effort {
+            return Ok(());
+        }
+        if desired.is_empty() {
+            return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
+        }
+        let request_id = format!("kivio-set-effort-{}", Uuid::new_v4());
+        let line = apply_flag_settings_request_line(&request_id, &desired, &self.active_effort);
+        if self.stdin.write_all(line.as_bytes()).await.is_err() || self.stdin.flush().await.is_err()
+        {
+            return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
+        }
+
+        let deadline = tokio::time::Instant::now() + SET_MODEL_ACK_TIMEOUT;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
+            }
+            match control.try_recv() {
+                Ok(SessionCommand::Cancel) => return Err("cancelled".to_string()),
+                Ok(SessionCommand::Close) => return Err("closed".to_string()),
+                Ok(SessionCommand::Steer { accepted, .. }) => {
+                    let _ = accepted.send(false);
+                }
+                Ok(SessionCommand::RunTurn { done, .. }) => {
+                    let _ = done.send(Err("session busy".to_string()));
+                }
+                Ok(
+                    SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. },
+                )
+                | Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return Err("control channel closed".to_string())
+                }
+            }
+            match self.next_line().await {
+                ReadStep::Line(line) => {
+                    let Some(frame) = crate::external_agents::spawn::parse_json_line(&line) else {
+                        continue;
+                    };
+                    match control_response_verdict(&frame, &request_id) {
+                        Some(true) => {
+                            self.active_effort = desired;
+                            return Ok(());
+                        }
+                        Some(false) => {
+                            return Err(
+                                crate::external_agents::session::acp::NEEDS_RECONNECT.to_string()
+                            )
+                        }
+                        None => {
+                            if let InboundFrame::Reply(line) = classify_inbound_frame(&frame, false)
+                            {
+                                let _ = self.stdin.write_all(line.as_bytes()).await;
+                                let _ = self.stdin.flush().await;
+                            }
+                        }
+                    }
+                }
+                ReadStep::Idle => continue,
+                ReadStep::Eof | ReadStep::Fatal(_) => {
+                    return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string())
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_turn(
         &mut self,
         delivery: &TurnDelivery,
         prompt: &str,
         model: Option<&str>,
+        reasoning: Option<&str>,
         sandbox: Option<&str>,
         images: &[ImageBlock],
         events: &mpsc::Sender<UnifiedAgentEvent>,
@@ -1025,9 +1133,10 @@ impl ClaudeStreamJsonSession {
         approvals: Option<ApprovalBridge>,
         turn_cancelled: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<(), String> {
-        // 换模型与权限档位：先在**会话内**试控制请求，不行才退回换进程。
+        // 换模型、思考强度与权限档位：先在**会话内**试控制请求，不行才退回换进程。
         // 必须排在写 prompt 之前 —— 否则这一轮的问题已经按旧配置跑起来了。
         self.apply_model_change(model, control).await?;
+        self.apply_effort_change(reasoning, control).await?;
         self.apply_permission_mode_change(sandbox, control).await?;
 
         if turn_cancelled.is_some_and(|token| token.is_cancelled()) {
@@ -1209,6 +1318,7 @@ impl ClaudeStreamJsonSession {
                     let _ = self.stdin.write_all(line.as_bytes()).await;
                     let _ = self.stdin.flush().await;
                 }
+                Ok(SessionCommand::StageCodexTurnOptions { .. }) => {}
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.reject_pending(&mut pending, APPROVAL_ABORTED_MESSAGE)
@@ -1858,6 +1968,7 @@ pub fn spawn_claude_stream_session_actor_with_sink(
                     cancelled,
                     prompt,
                     model,
+                    reasoning,
                     sandbox,
                     images,
                     events,
@@ -1880,6 +1991,7 @@ pub fn spawn_claude_stream_session_actor_with_sink(
                             &delivery,
                             &prompt,
                             model.as_deref(),
+                            reasoning.as_deref(),
                             sandbox.as_deref(),
                             &images,
                             &events,
@@ -1908,6 +2020,7 @@ pub fn spawn_claude_stream_session_actor_with_sink(
                 SessionCommand::StopTask { task_id } => {
                     session.send_stop_task(&task_id).await;
                 }
+                SessionCommand::StageCodexTurnOptions { .. } => {}
                 SessionCommand::Close => {
                     session.close().await;
                     return;
@@ -2264,14 +2377,26 @@ mod tests {
                 continue;
             }
             let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["request"]["subtype"], "set_permission_mode");
+            let subtype = request["request"]["subtype"].as_str().unwrap_or_default();
+            assert!(
+                matches!(subtype, "set_permission_mode" | "apply_flag_settings"),
+                "unexpected subtype: {subtype}"
+            );
+            if let Ok(receipt) = std::env::var("KIVIO_CONTROL_RECEIPT") {
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(receipt)
+                    .unwrap();
+                writeln!(f, "{}", request["request"]).unwrap();
+            }
             let reply = if mode == "error" {
                 serde_json::json!({
                     "type": "control_response",
                     "response": {
                         "subtype": "error",
                         "request_id": request["request_id"],
-                        "error": "unsupported permission mode"
+                        "error": "unsupported control request"
                     }
                 })
             } else {
@@ -2280,7 +2405,7 @@ mod tests {
                     "response": {
                         "subtype": "success",
                         "request_id": request["request_id"],
-                        "response": { "mode": request["request"]["mode"] }
+                        "response": {}
                     }
                 })
             };
@@ -2350,6 +2475,84 @@ mod tests {
             .unwrap();
         let err = failing
             .apply_permission_mode_change(Some("plan"), &mut control)
+            .await
+            .expect_err("error control_response must trigger reconnect");
+        assert_eq!(err, crate::external_agents::session::acp::NEEDS_RECONNECT);
+        failing.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn effort_switches_in_session_via_apply_flag_settings_and_handles_ultracode() {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = std::env::current_exe().unwrap();
+        let exe_escaped = exe.to_string_lossy().replace('\'', "'\\''");
+        let dir = tempfile::tempdir().unwrap();
+        let receipt = dir.path().join("effort.jsonl");
+
+        let ok_bin = dir.path().join("claude-effort-ok");
+        std::fs::write(
+            &ok_bin,
+            format!(
+                "#!/bin/sh\nKIVIO_PERMISSION_MODE_PEER=ok KIVIO_CONTROL_RECEIPT='{}' exec '{exe_escaped}' --exact external_agents::session::claude_stream::tests::permission_mode_ack_peer --nocapture\n",
+                receipt.to_string_lossy().replace('\'', "'\\''")
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let launch_args = vec!["--effort".to_string(), "high".to_string()];
+        let mut session = ClaudeStreamJsonSession::connect(&ok_bin, &launch_args, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(session.active_effort, "high");
+        let (_tx, mut control) = mpsc::channel(8);
+
+        // Same effort sends zero control requests.
+        session
+            .apply_effort_change(Some("high"), &mut control)
+            .await
+            .unwrap();
+        assert!(!receipt.exists());
+
+        // Switch high -> low -> ultracode -> max in-session.
+        for (target, expected) in [("low", "low"), ("ultracode", "ultracode"), ("max", "max")] {
+            session
+                .apply_effort_change(Some(target), &mut control)
+                .await
+                .unwrap();
+            assert_eq!(session.active_effort, expected);
+        }
+        session.close().await;
+
+        let logged: Vec<Value> = std::fs::read_to_string(&receipt)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            logged,
+            vec![
+                json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "low"}}),
+                json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "xhigh", "ultracode": true}}),
+                json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "max", "ultracode": false}}),
+            ]
+        );
+
+        let err_bin = dir.path().join("claude-effort-err");
+        std::fs::write(
+            &err_bin,
+            format!(
+                "#!/bin/sh\nKIVIO_PERMISSION_MODE_PEER=error exec '{exe_escaped}' --exact external_agents::session::claude_stream::tests::permission_mode_ack_peer --nocapture\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&err_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut failing = ClaudeStreamJsonSession::connect(&err_bin, &launch_args, dir.path())
+            .await
+            .unwrap();
+        let err = failing
+            .apply_effort_change(Some("low"), &mut control)
             .await
             .expect_err("error control_response must trigger reconnect");
         assert_eq!(err, crate::external_agents::session::acp::NEEDS_RECONNECT);

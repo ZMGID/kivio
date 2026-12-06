@@ -26,7 +26,7 @@ use crate::mcp::ChatToolDefinition;
 use crate::skills;
 use crate::state::AppState;
 
-use super::types::{AgentNodeRequest, NodeOutput};
+use super::types::{AgentNodeRequest, BotNodeRequest, NodeOutput};
 use super::workspace;
 
 pub(crate) fn begin_run(app: &AppHandle, automation_id: &str, run_id: &str) -> Result<(), String> {
@@ -140,6 +140,59 @@ pub(crate) fn cancel_agent_generations(
 ) {
     let state = app.state::<AppState>();
     cancel_agent_generations_with(&*state, automation_id, agent_node_ids);
+}
+
+pub(crate) fn cancel_bot_agent_generations(
+    app: &AppHandle,
+    automation_id: &str,
+    bot_ids: impl IntoIterator<Item = String>,
+) {
+    let state = app.state::<AppState>();
+    let bots_svc = crate::bots::try_service(app);
+    for raw_id in bot_ids {
+        state.cancel_chat_generation(&workspace::bot_conversation_id(automation_id, &raw_id));
+        if let Some(bots) = bots_svc.as_ref() {
+            if let Some(resolved) = bots.store.find_bot_by_name_or_id(&raw_id) {
+                if resolved.id != raw_id {
+                    state.cancel_chat_generation(&workspace::bot_conversation_id(
+                        automation_id,
+                        &resolved.id,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn cleanup_deleted_automation(
+    app: &AppHandle,
+    automation_id: &str,
+    agent_node_ids: Vec<String>,
+) {
+    let working_dir = automation_working_directory(app);
+    workspace::remove_workbench_dir(&working_dir, automation_id);
+
+    let mut conv_ids = vec![workspace::external_conversation_id(automation_id, "")];
+    for node_id in agent_node_ids {
+        let cid = workspace::external_conversation_id(automation_id, &node_id);
+        if !conv_ids.contains(&cid) {
+            conv_ids.push(cid);
+        }
+    }
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app_handle.state::<AppState>();
+        let repo = crate::chat::repository::repository(&app_handle);
+        for cid in conv_ids {
+            state.cancel_chat_generation(&cid);
+            let _ = state
+                .external_live_sessions()
+                .retire_conversation(&cid)
+                .await;
+            crate::external_agents::session::clear_live_handle(&app_handle, &cid);
+            let _ = repo.delete(&app_handle, &cid).await;
+        }
+    });
 }
 
 pub(crate) fn settings_language(app: &AppHandle) -> String {
@@ -280,6 +333,123 @@ impl ToolExecutor for WorkflowToolExecutor {
     }
 }
 
+struct BotBuiltinRunContext<'a> {
+    bot: &'a crate::bots::types::Bot,
+    provider_id: &'a str,
+    model: &'a str,
+    thinking_level: Option<&'a str>,
+    home_dir: &'a Path,
+}
+
+struct BotExternalRunContext<'a> {
+    bot: &'a crate::bots::types::Bot,
+    runtime: &'a AgentRuntimeConfig,
+    home_dir: &'a Path,
+}
+
+pub(crate) async fn run_bot_node(
+    app: &AppHandle,
+    request: BotNodeRequest,
+) -> Result<NodeOutput, String> {
+    let prompt = request.prompt.trim();
+    if prompt.is_empty() {
+        return Err("Bot prompt is empty".to_string());
+    }
+    if is_run_cancelled(app, &request.run_id) {
+        return Err("cancelled".to_string());
+    }
+    let bots = crate::bots::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
+    let bot_ref = request.bot_id.trim();
+    let bot = bots
+        .store
+        .get_bot(bot_ref)
+        .ok()
+        .or_else(|| bots.store.find_bot_by_name_or_id(bot_ref))
+        .ok_or_else(|| format!("找不到数字员工「{bot_ref}」"))?;
+    if bot.paused {
+        return Err(format!(
+            "数字员工「{}」当前已暂停，跳过本次自动化执行",
+            bot.name
+        ));
+    }
+
+    let mode = match request.mode.trim() {
+        "" => "inline",
+        other => other,
+    };
+    match mode {
+        "inline" => {
+            run_agent_node(
+                app,
+                AgentNodeRequest {
+                    automation_id: request.automation_id,
+                    run_id: request.run_id,
+                    node_id: request.node_id,
+                    spec: serde_json::json!({
+                        "runtimeKind": "bot",
+                        "botId": bot.id,
+                        "prompt": prompt,
+                    }),
+                },
+            )
+            .await
+        }
+        "handoff" => {
+            let auto_name = request.automation_name.trim();
+            let subject = request
+                .subject
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if auto_name.is_empty() {
+                        "自动化流程移交".to_string()
+                    } else {
+                        format!("自动化移交 · {auto_name}")
+                    }
+                });
+            let from_label = if auto_name.is_empty() {
+                "自动化流程".to_string()
+            } else {
+                format!("自动化 · {auto_name}")
+            };
+            let from_conversation_id = format!(
+                "{}__{}",
+                workspace::conversation_id(&request.automation_id),
+                request.run_id
+            );
+            let receipt = crate::bots::peer::dispatch_peer_send(
+                app,
+                &bots.store,
+                crate::bots::peer::PeerSendArgs {
+                    from_bot_id: None,
+                    from_label: Some(from_label),
+                    from_conversation_id,
+                    triggering_message_id: None,
+                    to_target: bot.id.clone(),
+                    purpose: "handoff".to_string(),
+                    subject,
+                    body: prompt.to_string(),
+                    item_number: None,
+                    new_topic: request.new_topic,
+                },
+            )
+            .await?;
+            crate::bots::emit_changed(app);
+            let json_val = serde_json::to_value(&receipt).unwrap_or_else(|_| {
+                serde_json::json!({
+                    "status": receipt.status,
+                    "toBotId": receipt.to_bot_id,
+                    "toBotName": receipt.to_bot_name,
+                })
+            });
+            Ok(NodeOutput::with_json(receipt.note, json_val))
+        }
+        other => Err(format!("Unsupported Bot node mode: {other}")),
+    }
+}
+
 pub(crate) async fn run_agent_node(
     app: &AppHandle,
     request: AgentNodeRequest,
@@ -289,6 +459,59 @@ pub(crate) async fn run_agent_node(
     if prompt.is_empty() {
         return Err("Agent prompt is empty".to_string());
     }
+    if spec.is_bot_runtime {
+        let bot_id = spec
+            .bot_id
+            .as_deref()
+            .ok_or_else(|| "Select a Bot on the Agent runtime slot".to_string())?;
+        let bots =
+            crate::bots::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
+        let bot = bots
+            .store
+            .get_bot(bot_id)
+            .ok()
+            .or_else(|| bots.store.find_bot_by_name_or_id(bot_id))
+            .ok_or_else(|| format!("找不到数字员工「{}」", bot_id.trim()))?;
+        if bot.paused {
+            return Err(format!(
+                "数字员工「{}」当前已暂停，跳过本次自动化执行",
+                bot.name
+            ));
+        }
+        let (bot_runtime, bot_provider, bot_model, bot_thinking) =
+            crate::bots::resolve_effective_bot_runtime_and_model(app, &bot);
+        let bot_home = bots.store.bot_home_dir(&bot);
+        if bot_runtime.is_external() {
+            return run_external_agent_node(
+                app,
+                &request.automation_id,
+                &request.run_id,
+                &request.node_id,
+                &spec,
+                Some(BotExternalRunContext {
+                    bot: &bot,
+                    runtime: &bot_runtime,
+                    home_dir: &bot_home,
+                }),
+            )
+            .await;
+        }
+        return run_builtin_agent_node(
+            app,
+            &request.automation_id,
+            &request.run_id,
+            prompt,
+            &spec,
+            Some(BotBuiltinRunContext {
+                bot: &bot,
+                provider_id: &bot_provider,
+                model: &bot_model,
+                thinking_level: bot_thinking.as_deref(),
+                home_dir: &bot_home,
+            }),
+        )
+        .await;
+    }
     if spec.runtime_kind == AgentRuntimeKind::External {
         return run_external_agent_node(
             app,
@@ -296,15 +519,26 @@ pub(crate) async fn run_agent_node(
             &request.run_id,
             &request.node_id,
             &spec,
+            None,
         )
         .await;
     }
-    run_builtin_agent_node(app, &request.automation_id, &request.run_id, prompt, &spec).await
+    run_builtin_agent_node(
+        app,
+        &request.automation_id,
+        &request.run_id,
+        prompt,
+        &spec,
+        None,
+    )
+    .await
 }
 
 struct AgentSpec {
     prompt: String,
     runtime_kind: AgentRuntimeKind,
+    is_bot_runtime: bool,
+    bot_id: Option<String>,
     external_agent_id: Option<String>,
     external_model: Option<String>,
     provider_id: Option<String>,
@@ -329,7 +563,9 @@ impl AgentSpec {
                 skill_ids.insert(0, legacy);
             }
         }
-        let runtime_kind = match str_field("runtimeKind").as_deref() {
+        let raw_kind = str_field("runtimeKind");
+        let is_bot_runtime = raw_kind.as_deref() == Some("bot");
+        let runtime_kind = match raw_kind.as_deref() {
             Some("chat") => AgentRuntimeKind::Chat,
             Some("external") => AgentRuntimeKind::External,
             _ => AgentRuntimeKind::Builtin,
@@ -341,6 +577,8 @@ impl AgentSpec {
                 .unwrap_or("")
                 .to_string(),
             runtime_kind,
+            is_bot_runtime,
+            bot_id: str_field("botId"),
             external_agent_id: str_field("externalAgentId"),
             external_model: str_field("externalModel"),
             provider_id: str_field("providerId"),
@@ -374,11 +612,16 @@ async fn run_builtin_agent_node(
     run_id: &str,
     prompt: &str,
     spec: &AgentSpec,
+    bot_ctx: Option<BotBuiltinRunContext<'_>>,
 ) -> Result<NodeOutput, String> {
     let state = app.state::<AppState>();
     let state: &AppState = &state;
     let settings = state.settings_read().clone();
-    let (provider_id, model) = resolve_kivio_model(&settings, spec)?;
+    let (provider_id, model) = if let Some(ctx) = bot_ctx.as_ref() {
+        (ctx.provider_id.to_string(), ctx.model.to_string())
+    } else {
+        resolve_kivio_model(&settings, spec)?
+    };
     let provider = settings
         .get_provider(&provider_id)
         .filter(|p| p.enabled && p.authentication_ready())
@@ -388,7 +631,11 @@ async fn run_builtin_agent_node(
                 .to_string()
         })?;
 
-    let conversation_id = workspace::conversation_id(automation_id);
+    let conversation_id = if let Some(ctx) = bot_ctx.as_ref() {
+        workspace::bot_conversation_id(automation_id, &ctx.bot.id)
+    } else {
+        workspace::conversation_id(automation_id)
+    };
     state
         .chat_interactions()
         .grant_session_consent(&conversation_id);
@@ -413,7 +660,7 @@ async fn run_builtin_agent_node(
 
     let catalog = crate::mcp::registry::list_enabled_tool_catalog(app, state).await;
     let mut tools = catalog.tools;
-    let is_chat = spec.runtime_kind == AgentRuntimeKind::Chat;
+    let is_chat = bot_ctx.is_none() && spec.runtime_kind == AgentRuntimeKind::Chat;
     if is_chat {
         crate::chat::commands::apply_chat_mode_tool_filter(
             &mut tools,
@@ -421,7 +668,8 @@ async fn run_builtin_agent_node(
             &settings.chat.chat_mode,
         );
     }
-    apply_agent_tool_whitelist(&mut tools, &spec.tool_ids)?;
+    crate::bots::tools::append_tools(app, &conversation_id, is_chat, &mut tools);
+    apply_agent_tool_whitelist(&mut tools, &spec.tool_ids, bot_ctx.is_some())?;
     strip_workflow_forbidden_tools(&mut tools);
     if !is_chat {
         ensure_skill_activate_tool(&mut tools);
@@ -429,10 +677,14 @@ async fn run_builtin_agent_node(
     crate::chat::tool_on_demand::configure_tools(&mut tools, settings.chat_tools.tools_on_demand);
     let builtin_names = available_builtin_tool_names(&tools);
 
-    let workdir = workspace::workbench_dir(
-        &settings.chat_tools.native_tools.working_directory,
-        automation_id,
-    );
+    let workdir = if let Some(ctx) = bot_ctx.as_ref() {
+        Some(ctx.home_dir.to_path_buf())
+    } else {
+        workspace::workbench_dir(
+            &settings.chat_tools.native_tools.working_directory,
+            automation_id,
+        )
+    };
     let workdir_str = workdir.as_ref().map(|p| p.to_string_lossy().into_owned());
     let registry = state
         .chat_runtime()
@@ -466,6 +718,20 @@ async fn run_builtin_agent_node(
         .clone()
         .unwrap_or_else(|| "zh".to_string());
     let custom_system_prompt = settings.chat.system_prompt.clone();
+    let bot_standing_prompt = bot_ctx.as_ref().and_then(|ctx| {
+        let bots = crate::bots::try_service(app)?;
+        let global_l1 = settings
+            .chat_memory
+            .enabled
+            .then(|| crate::chat::memory::l1_prompt_block(app).ok().flatten())
+            .flatten();
+        Some(crate::bots::runtime::build_bot_standing_instructions(
+            &bots.store,
+            ctx.bot,
+            &conversation_id,
+            global_l1.as_deref(),
+        ))
+    });
     let additional_directories: [crate::chat::types::AdditionalDirectory; 0] = [];
     let mut system_prompt = build_chat_prompt(
         &language,
@@ -478,7 +744,7 @@ async fn run_builtin_agent_node(
         active_skill_id,
         active_skill_detail.as_ref(),
         None,
-        None,
+        bot_standing_prompt.as_deref(),
         &custom_system_prompt,
         is_chat,
         None,
@@ -489,6 +755,16 @@ async fn run_builtin_agent_node(
         None,
         &additional_directories,
     );
+    if bot_ctx.is_none() {
+        if let Some(bots) = crate::bots::try_service(app) {
+            if let Some(roster) =
+                crate::bots::runtime::build_ordinary_chat_bots_context(&bots.store, Some(prompt))
+            {
+                system_prompt.context.push_str("\n\n");
+                system_prompt.context.push_str(&roster);
+            }
+        }
+    }
     crate::chat::tool_on_demand::update_prompt(&mut system_prompt.context, &tools);
     if let Some(extra) = extra_loaded_skill_bodies(&loaded, &spec.skill_ids) {
         system_prompt.context.push_str("\n\n");
@@ -548,7 +824,9 @@ async fn run_builtin_agent_node(
         effective_chat_tools,
         language,
         thinking_enabled: true,
-        thinking_level: None,
+        thinking_level: bot_ctx
+            .as_ref()
+            .and_then(|c| c.thinking_level.map(str::to_string)),
         web_search_mode,
         max_output_tokens,
         retry_attempts,
@@ -574,7 +852,18 @@ async fn run_builtin_agent_node(
         },
         std::sync::Arc::new(control),
     );
+    if let Some(ctx) = bot_ctx.as_ref() {
+        crate::bots::runtime::on_bot_turn_started(app, &ctx.bot.id, &conversation_id);
+    }
     let outcome = run_agent_loop(Box::new(config), host, executor, &events, handle).await;
+    if let Some(ctx) = bot_ctx.as_ref() {
+        if let Some(bots) = crate::bots::try_service(app) {
+            let _ = bots
+                .memory_turns
+                .finish_turn_guard(&bots.store, &ctx.bot.id, &conversation_id);
+            crate::bots::emit_changed(app);
+        }
+    }
     drop(_generation_guard);
     let fallback = events
         .text
@@ -618,13 +907,22 @@ fn resolve_kivio_model(
 fn apply_agent_tool_whitelist(
     tools: &mut Vec<ChatToolDefinition>,
     ids: &[String],
+    is_bot_run: bool,
 ) -> Result<(), String> {
     // Read-only tools and the `skill` loader are always mounted so the Skill
     // slot can load bodies and the model can still `read` / search. `toolIds`
     // only opts in write/side-effect tools. Memory never mounts.
+    // When running as a Bot, its own `bot_items` / `bot_memory_forget` / `bot_send`
+    // tools are always mounted; for ordinary Agent runs, `bot_send` is available too.
     tools.retain(|tool| {
         if is_workflow_forbidden_tool(tool) {
             return false;
+        }
+        if is_bot_run && crate::bots::tools::is_bot_tool_name(&tool.name) {
+            return true;
+        }
+        if !is_bot_run && tool.name == crate::bots::tools::BOT_SEND_TOOL {
+            return true;
         }
         if is_always_on_automation_tool(tool) {
             return true;
@@ -639,7 +937,8 @@ fn apply_agent_tool_whitelist(
 }
 
 fn is_memory_tool(tool: &ChatToolDefinition) -> bool {
-    tool.name.starts_with("memory_") || tool.id.contains("memory_")
+    tool.name != crate::bots::tools::BOT_MEMORY_FORGET_TOOL
+        && (tool.name.starts_with("memory_") || tool.id.contains("memory_"))
 }
 
 fn is_skill_activate_tool(tool: &ChatToolDefinition) -> bool {
@@ -757,17 +1056,28 @@ async fn run_external_agent_node(
     _run_id: &str,
     node_id: &str,
     spec: &AgentSpec,
+    bot_ctx: Option<BotExternalRunContext<'_>>,
 ) -> Result<NodeOutput, String> {
-    let agent_id = spec
-        .external_agent_id
-        .as_deref()
-        .ok_or_else(|| "Select an external CLI on the Agent runtime slot".to_string())?;
+    let agent_id = if let Some(ctx) = bot_ctx.as_ref() {
+        ctx.runtime
+            .external_agent_id
+            .as_deref()
+            .ok_or_else(|| "Bot 的外部 CLI 配置缺失".to_string())?
+    } else {
+        spec.external_agent_id
+            .as_deref()
+            .ok_or_else(|| "Select an external CLI on the Agent runtime slot".to_string())?
+    };
     let mut prompt = spec.prompt.clone();
     let settings = app.state::<AppState>().settings_read().clone();
-    let workdir = workspace::workbench_dir(
-        &settings.chat_tools.native_tools.working_directory,
-        automation_id,
-    );
+    let workdir = if let Some(ctx) = bot_ctx.as_ref() {
+        Some(ctx.home_dir.to_path_buf())
+    } else {
+        workspace::workbench_dir(
+            &settings.chat_tools.native_tools.working_directory,
+            automation_id,
+        )
+    };
     if let Some(extra) = extra_skill_bodies(
         app,
         &settings.chat_tools.skill_scan_paths,
@@ -777,8 +1087,15 @@ async fn run_external_agent_node(
         prompt = format!("{extra}\n\n{prompt}");
     }
 
-    let mut conversation =
-        load_or_create_external_conversation(app, automation_id, node_id, spec, agent_id).await?;
+    let mut conversation = load_or_create_external_conversation(
+        app,
+        automation_id,
+        node_id,
+        spec,
+        agent_id,
+        bot_ctx.as_ref(),
+    )
+    .await?;
     let state = app.state::<AppState>();
     let _reservation =
         crate::chat::commands::ChatSendReservation::try_acquire(&state, &conversation.id)
@@ -795,7 +1112,10 @@ async fn run_external_agent_node(
         .await
         .map_err(crate::chat::repository::repository_error)?;
 
-    crate::external_agents::run_external_cli_reply_in(
+    if let Some(ctx) = bot_ctx.as_ref() {
+        crate::bots::runtime::on_bot_turn_started(app, &ctx.bot.id, &conversation.id);
+    }
+    let reply_outcome = crate::external_agents::run_external_cli_reply_in(
         app,
         &state,
         &mut conversation,
@@ -807,8 +1127,16 @@ async fn run_external_agent_node(
         AgentRunEntry::Send,
         workdir.as_deref(),
     )
-    .await?
-    .require_completed()?;
+    .await;
+    if let Some(ctx) = bot_ctx.as_ref() {
+        if let Some(bots) = crate::bots::try_service(app) {
+            let _ = bots
+                .memory_turns
+                .finish_turn_guard(&bots.store, &ctx.bot.id, &conversation.id);
+            crate::bots::emit_changed(app);
+        }
+    }
+    reply_outcome?.require_completed()?;
 
     let text = conversation
         .messages
@@ -830,26 +1158,46 @@ async fn load_or_create_external_conversation(
     node_id: &str,
     spec: &AgentSpec,
     agent_id: &str,
+    bot_ctx: Option<&BotExternalRunContext<'_>>,
 ) -> Result<Conversation, String> {
     let id = workspace::external_conversation_id(automation_id, node_id);
     let repo = crate::chat::repository::repository(app);
-    let runtime = AgentRuntimeConfig {
-        kind: AgentRuntimeKind::External,
-        external_agent_id: Some(agent_id.to_string()),
-        external_model: spec.external_model.clone(),
-        external_reasoning: None,
-        external_service_tier: None,
-        external_sandbox: None,
-        external_agent_preset: None,
+    let runtime = if let Some(ctx) = bot_ctx {
+        ctx.runtime.clone()
+    } else {
+        AgentRuntimeConfig {
+            kind: AgentRuntimeKind::External,
+            external_agent_id: Some(agent_id.to_string()),
+            external_model: spec.external_model.clone(),
+            external_reasoning: None,
+            external_service_tier: None,
+            external_sandbox: None,
+            external_agent_preset: None,
+        }
     };
+    let bot_id = bot_ctx.map(|ctx| ctx.bot.id.clone());
+    let external_cwd = bot_ctx.map(|ctx| ctx.home_dir.to_string_lossy().into_owned());
     let active_skill_id = spec.skill_ids.first().cloned();
     if repo.get(app, &id).await.is_ok() {
+        let state = app.state::<AppState>();
+        let _ = state
+            .external_live_sessions()
+            .retire_conversation(&id)
+            .await;
+        crate::external_agents::session::clear_live_handle(app, &id);
         return repo
             .mutate(app, &id, {
                 let runtime = runtime.clone();
                 let active_skill_id = active_skill_id.clone();
+                let bot_id = bot_id.clone();
+                let external_cwd = external_cwd.clone();
                 move |latest| {
                     latest.archived = true;
+                    latest.messages.clear();
+                    latest.external_history = None;
+                    latest.context_state = ConversationContextState::default();
+                    latest.bot_id = bot_id;
+                    latest.external_cwd = external_cwd;
                     latest.agent_runtime = runtime;
                     latest.active_skill_id = active_skill_id;
                     Ok(())
@@ -864,7 +1212,7 @@ async fn load_or_create_external_conversation(
         builtin_history: None,
         external_history: None,
         agent_handoffs: Vec::new(),
-        external_cwd: None,
+        external_cwd,
         worktree: None,
         runtime_locked: false,
         id,
@@ -883,7 +1231,7 @@ async fn load_or_create_external_conversation(
         folder: None,
         project_id: None,
         set_id: None,
-        bot_id: None,
+        bot_id,
         context_state: ConversationContextState::default(),
         agent_todo_state: AgentTodoState::default(),
         agent_plan_state: AgentPlanState::default(),
@@ -1018,6 +1366,18 @@ mod tests {
         assert_eq!(spec.model.as_deref(), Some("gpt-4.1"));
     }
 
+    #[test]
+    fn spec_parses_bot_runtime() {
+        let spec = AgentSpec::from_json(&json!({
+            "runtimeKind": "bot",
+            "botId": "bot_123",
+            "prompt": "check items",
+        }));
+        assert!(spec.is_bot_runtime);
+        assert_eq!(spec.bot_id.as_deref(), Some("bot_123"));
+        assert_eq!(spec.prompt, "check items");
+    }
+
     fn tool(id: &str, name: &str) -> ChatToolDefinition {
         ChatToolDefinition {
             id: id.into(),
@@ -1047,9 +1407,33 @@ mod tests {
             tool("native__memory_read", "memory_read"),
             skill_tool(),
         ];
-        apply_agent_tool_whitelist(&mut tools, &[]).unwrap();
+        apply_agent_tool_whitelist(&mut tools, &[], false).unwrap();
         let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["read", "skill"]);
+    }
+
+    #[test]
+    fn bot_run_keeps_bot_tools_without_manual_whitelist() {
+        let mut tools = vec![
+            tool("native__read", "read"),
+            tool("native__bot_items", "bot_items"),
+            tool("native__bot_memory_forget", "bot_memory_forget"),
+            tool("native__bot_send", "bot_send"),
+            tool("native__write_file", "write"),
+            skill_tool(),
+        ];
+        apply_agent_tool_whitelist(&mut tools, &[], true).unwrap();
+        let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "read",
+                "bot_items",
+                "bot_memory_forget",
+                "bot_send",
+                "skill"
+            ]
+        );
     }
 
     #[test]
@@ -1060,7 +1444,7 @@ mod tests {
             tool("native__write_file", "write"),
             skill_tool(),
         ];
-        apply_agent_tool_whitelist(&mut tools, &["bash".into()]).unwrap();
+        apply_agent_tool_whitelist(&mut tools, &["bash".into()], false).unwrap();
         let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["read", "bash", "skill"]);
     }
@@ -1076,6 +1460,7 @@ mod tests {
         apply_agent_tool_whitelist(
             &mut tools,
             &["native__read".into(), "native__memory_read".into()],
+            false,
         )
         .unwrap();
         strip_workflow_forbidden_tools(&mut tools);
@@ -1091,7 +1476,7 @@ mod tests {
             tool("native__automation_list", "automation_list"),
             tool("native__automation_run", "automation_run"),
         ];
-        apply_agent_tool_whitelist(&mut tools, &["automation_run".into()]).unwrap();
+        apply_agent_tool_whitelist(&mut tools, &["automation_run".into()], false).unwrap();
         strip_workflow_forbidden_tools(&mut tools);
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "read");
@@ -1104,7 +1489,7 @@ mod tests {
                 tool("native__read", "read"),
                 tool(&format!("native__{name}"), name),
             ];
-            apply_agent_tool_whitelist(&mut tools, &[name.into()]).unwrap();
+            apply_agent_tool_whitelist(&mut tools, &[name.into()], false).unwrap();
             strip_workflow_forbidden_tools(&mut tools);
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0].name, "read");

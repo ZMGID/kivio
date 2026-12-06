@@ -4,6 +4,7 @@ export type AutomationNodeType =
   | 'trigger.manual'
   | 'trigger.schedule'
   | 'trigger.hotkey'
+  | 'action.bot'
   | 'action.agent'
   | 'action.notify'
   | 'action.http'
@@ -32,7 +33,17 @@ export interface HotkeyData {
   accelerator: string
 }
 
-export type AgentRuntimeKind = 'builtin' | 'chat' | 'external'
+export type AgentRuntimeKind = 'builtin' | 'chat' | 'external' | 'bot'
+
+export type BotNodeMode = 'inline' | 'handoff'
+
+export interface BotNodeData {
+  botId: string
+  mode?: BotNodeMode
+  prompt: string
+  subject?: string
+  newTopic?: boolean
+}
 
 export type AgentSlot = 'runtime' | 'context' | 'tool' | 'skill'
 
@@ -41,6 +52,7 @@ export interface AgentData {
   /** @deprecated 读时并入 skillIds；写新图请用 skillIds。 */
   skillId?: string | null
   runtimeKind?: AgentRuntimeKind
+  botId?: string | null
   externalAgentId?: string | null
   externalModel?: string | null
   providerId?: string | null
@@ -122,6 +134,7 @@ export interface FlowNodeData {
   disabled?: boolean
   schedule?: ScheduleData
   hotkey?: HotkeyData
+  bot?: BotNodeData
   agent?: AgentData
   notify?: NotifyData
   http?: HttpData
@@ -162,13 +175,17 @@ export interface Automation {
   updatedAt: string
 }
 
+export type AutomationRunStatus = 'running' | 'success' | 'error' | 'cancelled'
+
 export interface AutomationMeta {
   id: string
   name: string
   enabled: boolean
   triggerType: string | null
+  triggerDetail?: string | null
+  botIds?: string[]
   updatedAt: string
-  lastRunStatus?: string | null
+  lastRunStatus?: AutomationRunStatus | string | null
   lastRunAt?: string | null
 }
 

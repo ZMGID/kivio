@@ -115,6 +115,7 @@ export interface MessageListProps {
   waitingForBackgroundTasks?: boolean
   density?: 'default' | 'compact'
   conversationId?: string | null
+  botId?: string | null
   messages: ChatMessage[]
   pendingInjections?: QueuedMessage[]
   canInsertQueuedMessage?: boolean
@@ -398,6 +399,7 @@ function MessageListBase({
   compactionInProgress = false,
   animateClearBoundaryId = null,
   lang = 'zh',
+  botId = null,
   focusMessageId = null,
   focusReasoning = false,
   onFocusMessageHandled,
@@ -2939,6 +2941,8 @@ function MessageListBase({
               turnWork={workByMessageId.get(msg.id)}
               readingAnchor={readingAnchor}
               revealReasoning={reasoningReveal?.messageId === msg.id ? reasoningReveal.generation : undefined}
+              isTrailingUserTurn={msg.role === 'user' && tail[tail.length - 1]?.id === msg.id}
+              conversationStreaming={streaming || streamFrozen}
               onUpdateMessage={msg.role === 'assistant' ? onUpdateMessage : undefined}
               // 编辑/重生成入口在任何 run 在飞时都不可用（AC3）。streamFrozen 也算在飞：
               // 本地取消后 send invoke 尚未返回，此窗口内触发只会被 in-flight 兜底静默吞掉
@@ -2955,7 +2959,7 @@ function MessageListBase({
               replyOccupiedModels={
                 lastAssistantTurn?.ids.has(msg.id) ? lastAssistantTurn.occupiedModels : undefined
               }
-              onForkMessage={streaming || streamFrozen ? undefined : onForkMessage}
+              onForkMessage={msg.optimistic ? undefined : onForkMessage}
               onRewindMessage={streaming || streamFrozen ? undefined : onRewindMessage}
               onDeleteMessage={onDeleteMessage}
               onSaveMessageToNote={onSaveMessageToNote}
@@ -2996,7 +3000,7 @@ function MessageListBase({
               replyOccupiedModels={
                 lastAssistantTurn?.ids.has(item.messages[0]?.id) ? lastAssistantTurn.occupiedModels : undefined
               }
-              onForkMessage={streaming || streamFrozen ? undefined : onForkMessage}
+              onForkMessage={onForkMessage}
               onDeleteMessage={streaming || streamFrozen ? undefined : onDeleteMessage}
               deleteLabel={messageDeleteLabel}
               onSaveMessageToNote={onSaveMessageToNote}
@@ -3052,11 +3056,13 @@ function MessageListBase({
           )
         case 'error': {
           const { degraded, retryMessageId } = item
+          // A failed reply can leave a frozen preview. The run command, not
+          // the preview state, guards against concurrent regeneration.
           return (
             <div className="chat-motion-fade-up flex w-full min-w-0 flex-col items-start gap-2 py-3">
               <DegradedAnswerCard degraded={degraded} />
               {retryMessageId && onRegenerateMessage && (
-                <Button size="sm" disabled={streaming || streamFrozen} onClick={() => void onRegenerateMessage(retryMessageId)}>
+                <Button size="sm" onClick={() => void onRegenerateMessage(retryMessageId)}>
                   <RotateCcw size={13} strokeWidth={2} />
                   {i18n[lang].chatRetry}
                 </Button>
@@ -3160,9 +3166,9 @@ function MessageListBase({
       )}
       {/* 墨墨、排队消息和尾部留白一起贴底固定：槽位就是完全滚到底时的位置，排队消息变高也不用另算。 */}
       <div style={pinStatusLine ? { position: 'sticky', bottom: TAIL_BOTTOM_PADDING_PX } : undefined}>
-        {(messages.length > 0 || streaming) && (
+        {(messages.length > 0 || streaming || Boolean(botId)) && (
           <div className="chat-reading-content">
-            <StreamStatusLine conversationId={conversationId} active={streaming && !streamFrozen && !liveGroup}
+            <StreamStatusLine conversationId={conversationId} botId={botId} active={streaming && !streamFrozen && !liveGroup}
               backgroundWait={backgroundWait} lang={lang} />
           </div>
         )}

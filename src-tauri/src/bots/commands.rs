@@ -100,16 +100,6 @@ pub fn bots_read_home_doc(
     }
 }
 
-/// 主人侧的 `MEMORY.md` 写入（编辑器保存 / 撤销 / 整理）都可能发生在某个回合进行中。
-/// 把这些内容写进活跃回合的 baseline，否则回合结束的守卫会把它当成“模型私自删除”而全部回填。
-fn absorb_memory_after_owner_write(app: &AppHandle, bot_id: &str) {
-    let svc = service(app);
-    if let Ok(doc) = svc.store.read_memory_document(bot_id) {
-        svc.memory_turns
-            .absorb_external_write(bot_id, &doc.content, None);
-    }
-}
-
 #[tauri::command]
 pub fn bots_write_home_doc(
     app: AppHandle,
@@ -118,20 +108,22 @@ pub fn bots_write_home_doc(
     content: String,
     expected_signature: Option<String>,
 ) -> Result<BotHomeDocument, String> {
-    let target: &'static str = match file_name.trim() {
-        "SOUL.md" => "SOUL.md",
-        "MEMORY.md" => "MEMORY.md",
+    let bots = service(&app);
+    let doc = match file_name.trim() {
+        "SOUL.md" => bots.store.write_home_doc_cas(
+            &bot_id,
+            "SOUL.md",
+            &content,
+            expected_signature.as_deref(),
+        )?,
+        "MEMORY.md" => bots.memory_turns.write_owner_memory_doc(
+            &bots.store,
+            &bot_id,
+            &content,
+            expected_signature.as_deref(),
+        )?,
         other => return Err(format!("不支持写入该文档: {other}")),
     };
-    let doc = service(&app).store.write_home_doc_cas(
-        &bot_id,
-        target,
-        &content,
-        expected_signature.as_deref(),
-    )?;
-    if target == "MEMORY.md" {
-        absorb_memory_after_owner_write(&app, &bot_id);
-    }
     emit_changed(&app);
     Ok(doc)
 }
@@ -178,11 +170,15 @@ pub fn bots_list_items(
     bot_id: String,
     include_closed: Option<bool>,
 ) -> Result<Vec<BotItem>, String> {
-    items::list_items(
+    let mut list = items::list_items(
         &service(&app).store,
         &bot_id,
         include_closed.unwrap_or(false),
-    )
+    )?;
+    for item in &mut list {
+        items::enrich_item_links_for_ui(&app, item);
+    }
+    Ok(list)
 }
 
 #[tauri::command]
@@ -191,7 +187,9 @@ pub fn bots_get_item_detail(
     bot_id: String,
     number: i64,
 ) -> Result<BotItemDetail, String> {
-    items::get_item_detail(&service(&app).store, &bot_id, number)
+    let mut detail = items::get_item_detail(&service(&app).store, &bot_id, number)?;
+    items::enrich_item_links_for_ui(&app, &mut detail.item);
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -217,9 +215,13 @@ pub async fn bots_save_item(
             expected_version: input.expected_version,
             conversation_id: None,
             actor: json!({ "kind": "owner" }),
+            wake_on_working: true,
         },
     )?;
     emit_changed(&app);
+    if item.status == BotItemStatus::Working {
+        items::drain_owed_item_mail(&app).await;
+    }
     Ok(item)
 }
 
@@ -258,7 +260,7 @@ pub async fn bots_answer_needs_you(
     note: Option<String>,
     request_id: String,
 ) -> Result<BotItem, String> {
-    let item = items::answer_needs_you(
+    let mut item = items::answer_needs_you(
         &service(&app).store,
         &bot_id,
         number,
@@ -266,6 +268,7 @@ pub async fn bots_answer_needs_you(
         note.as_deref(),
         &request_id,
     )?;
+    items::enrich_item_links_for_ui(&app, &mut item);
     emit_changed(&app);
     items::drain_owed_item_mail(&app).await;
     Ok(item)
@@ -286,16 +289,28 @@ pub fn bots_undo_memory_change(
     bot_id: String,
     history_id: String,
 ) -> Result<BotHomeDocument, String> {
-    memory::undo_memory_change(&service(&app).store, &bot_id, &history_id)?;
-    absorb_memory_after_owner_write(&app, &bot_id);
-    let doc = service(&app).store.read_memory_document(&bot_id)?;
+    let bots = service(&app);
+    let doc = {
+        let mutex = bots.memory_turns.bot_mutex(&bot_id);
+        let _serial = mutex.lock();
+        let prev_doc = bots.store.read_memory_document(&bot_id)?;
+        memory::undo_memory_change(&bots.store, &bot_id, &history_id)?;
+        let updated = bots.store.read_memory_document(&bot_id)?;
+        // Rebase active turn baselines so the turn-end guard doesn't refill what was undone.
+        bots.memory_turns.reconcile_external_change(
+            &bot_id,
+            None,
+            &prev_doc.content,
+            &updated.content,
+        );
+        updated
+    };
     emit_changed(&app);
     Ok(doc)
 }
 
 #[tauri::command]
 pub async fn bots_run_tidy_up_now(app: AppHandle, bot_id: String) -> Result<TidyUpOutcome, String> {
-    let outcome = tidy_up::run_tidy_up_now(&app, &bot_id).await?;
-    absorb_memory_after_owner_write(&app, &bot_id);
-    Ok(outcome)
+    // tidy-up rebases active turn baselines itself after applying its ops.
+    tidy_up::run_tidy_up_now(&app, &bot_id).await
 }

@@ -111,6 +111,12 @@ my-plugin/
 
 支持 stdio 与 Streamable HTTP（`type: "http"`、`url`）。加载器也接受直接 server map 和 Codex 的 `mcp_servers` 包装。MCP 服务名应唯一，注册时带插件身份；停用/移除会撤销所属注册。环境变量缺失产生诊断，依赖程序不自动安装。
 
+公开市场中声明 `official` 的条目在包导入的暂存区准备上游 Skill、官方 npm CLI 或对应平台的官方发行二进制。GitHub 源固定到提交，npm 包固定到版本。发行二进制按目录指定校验值或厂商校验文件校验。官方文件保留原有路径及字节，由 Kivio 清单引用。npm CLI 需要符合包版本要求的 Node.js 和 npm。安装完成后由通用插件流程注册 MCP。启用时，内置终端使用包专属的 CLI 路径。该依赖安装流程属于内置市场目录。
+
+远程 MCP 仍按服务方要求授权。插件管理的 MCP 保留清单中的地址和启动命令，用户可在 MCP 设置中补充 HTTP 请求头或清单中已有的凭据环境变量。已注册 OAuth 应用要求固定回调时，清单可通过 `auth.redirectUri` 声明本机 HTTP loopback 地址。
+
+市场包装可在 `metadata.ignoreUpstreamSkillHooks` 中显式标记兼容模式，仅让 `.upstream` 下的 `SKILL.md` 跳过宿主专属的本地 Hook 声明。上游文件原样保留，包级 Hook 和技能的执行上下文仍按插件格式处理。
+
 ## 安装及兼容
 
 插件市场 → 添加，可导入本地包根或 HTTPS Git 仓库及子目录。导入后默认停用，启用后允许执行脚本，作用域为个人。卸载只删除托管副本（包含插件 data）及所属 MCP 注册。

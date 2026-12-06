@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { render } from '../../test/renderWithNotices'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, screen, waitFor } from '@testing-library/react'
@@ -606,5 +607,24 @@ describe('MarketPage', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('queued')
     expect(screen.getByLabelText('插件来源')).toHaveValue('https://github.com/example/retry')
     expect(screen.getByRole('button', { name: '导入' })).toBeEnabled()
+  })
+
+  it('navigates plugin detail without mutating location hash when controlled by Settings', async () => {
+    window.location.hash = '#chat/settings'
+    const onUse = vi.fn().mockResolvedValue(undefined)
+    vi.mocked(marketApi.snapshot).mockResolvedValue(snapshot(plugin({ status: 'ready', enabled: true, error: null })))
+    function Host() {
+      const [selectedId, setSelectedId] = useState<string | null>(null)
+      return <MarketPage selectedId={selectedId} onSelectId={setSelectedId} onUse={onUse} onSkillsChanged={vi.fn()} />
+    }
+    render(<Host />)
+    fireEvent.click(await screen.findByRole('button', { name: '飞书 CLI' }))
+    await screen.findByRole('heading', { name: '飞书 CLI', level: 1 })
+    expect(window.location.hash).toBe('#chat/settings')
+    fireEvent.click(screen.getByRole('button', { name: '使用' }))
+    await waitFor(() => expect(onUse).toHaveBeenCalledTimes(1))
+    fireEvent.click(screen.getByRole('button', { name: '插件' }))
+    expect(await screen.findByRole('heading', { name: '插件市场', level: 1 })).toBeInTheDocument()
+    expect(window.location.hash).toBe('#chat/settings')
   })
 })

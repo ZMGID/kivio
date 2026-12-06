@@ -2,5 +2,5 @@ export { SettingsShell } from '../SettingsShell'
 export type {
   SettingsShellHandle,
   SettingsShellProps,
-  SettingsTab,
 } from '../SettingsShell'
+export type { SettingsTab } from './tabs'

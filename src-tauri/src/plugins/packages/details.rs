@@ -164,7 +164,11 @@ pub(crate) fn describe_bundled(root: &Path) -> Result<Details, String> {
 
 #[tauri::command]
 pub async fn plugin_packages_describe(id: String) -> Result<Details, String> {
-    let dir = package_dir(&id)?;
+    describe_installed(&id)
+}
+
+pub(crate) fn describe_installed(id: &str) -> Result<Details, String> {
+    let dir = package_dir(id)?;
     let record: Package =
         serde_json::from_value(read_json(&dir.join("record.json"))?).map_err(|e| e.to_string())?;
     read(&dir.join("content"), record.marketplace.is_some())

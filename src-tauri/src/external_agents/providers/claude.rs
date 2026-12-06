@@ -83,6 +83,30 @@ pub fn claude_effective_reasoning(reasoning: Option<&str>) -> String {
     }
 }
 
+/// 仅将进程级思考总开关（`--thinking disabled` 与 `--thinking-display summarized`）纳入启动指纹；
+/// 非关闭态下的 `low`/`medium`/`high`/`xhigh`/`max`/`ultracode` 走常驻会话内 `apply_flag_settings`。
+pub fn claude_launch_thinking_flag(reasoning: Option<&str>) -> &'static str {
+    if reasoning.is_some_and(|r| r.trim().eq_ignore_ascii_case("off")) {
+        "thinking:off"
+    } else {
+        ""
+    }
+}
+
+pub fn claude_effort_from_args(args: &[String]) -> String {
+    if args
+        .windows(2)
+        .any(|pair| pair == ["--thinking", "disabled"])
+    {
+        return "off".to_string();
+    }
+    args.windows(2)
+        .find(|pair| pair[0] == "--effort")
+        .map(|pair| pair[1].trim().to_ascii_lowercase())
+        .filter(|effort| !effort.is_empty())
+        .unwrap_or_else(|| claude_effective_reasoning(None))
+}
+
 pub fn normalize_claude_permission_mode(sandbox: Option<&str>) -> &str {
     sandbox
         .map(str::trim)

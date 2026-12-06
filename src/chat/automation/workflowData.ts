@@ -32,6 +32,7 @@ export function templateFields(node: FlowNode): { path: string; value: string }[
     'action.http': ['http.url', 'http.headers', ...(node.data.http?.method && node.data.http.method !== 'GET' ? ['http.body'] : [])],
     'action.notify': ['notify.body'], 'action.file': ['file.path', ...(node.data.file?.op !== 'read' ? ['file.content'] : [])],
     'action.command': ['command.command', 'command.cwd'], 'action.clipboard': node.data.clipboard?.op === 'read' ? [] : ['clipboard.text'],
+    'action.bot': ['bot.prompt', ...(node.data.bot?.mode === 'handoff' ? ['bot.subject'] : [])],
     'action.agent': ['agent.prompt'], 'agent.context': ['agent.prompt'], 'logic.if': ['if.value'],
     'action.set': (node.data.set?.fields ?? []).map((_, index) => `set.fields.${index}.value`),
     'logic.switch': (node.data.switch?.cases ?? []).map((_, index) => `switch.cases.${index}.value`),
@@ -73,6 +74,17 @@ export function workflowIssues(graph: Automation, english = false): ValidationIs
     }
     const rule = required[node.type]
     if (rule && !String(readPath(node.data, rule[0]) ?? '').trim()) issue(rule[1])
+    if (node.type === 'action.bot') {
+      if (!node.data.bot?.botId?.trim()) {
+        issue(say('选择一个数字员工（Bot）', 'Select a Bot for this step'))
+      }
+      if (!node.data.bot?.prompt?.trim()) {
+        issue(say('填写给数字员工的指令或 {{output}}', 'Add instructions or {{output}} for this Bot'), 'warning')
+      }
+    }
+    if (node.type === 'agent.runtime' && node.data.agent?.runtimeKind === 'bot' && !node.data.agent?.botId?.trim()) {
+      issue(say('选择一个数字员工（Bot）', 'Select a Bot'))
+    }
     if (node.type === 'action.agent') {
       const hasPrompt = Boolean(node.data.agent?.prompt?.trim())
       const hasContext = graph.edges.some((edge) =>
@@ -120,6 +132,9 @@ export function localizeValidationIssue(issue: ValidationIssue, english = false)
     'a switch case is missing id': '有分支条件缺少 ID',
     'delay.seconds must be between 1 and 600': '延迟时间必须在 1–600 秒之间',
     'action.agent has no prompt and no agent.context slot; the step will fail at run time': '填写 Agent 提示词，或连接一个 Context 节点；否则运行时会失败',
+    'agent.botId is empty; select a Bot for this runtime': '选择一个数字员工（Bot）',
+    'bot.botId is empty; select a Bot for this step': '选择一个数字员工（Bot）',
+    'bot.prompt is empty; add instructions or {{output}} for this Bot': '填写给数字员工的指令或 {{output}}',
   }
   if (exact[message]) return { ...issue, message: exact[message] }
 
@@ -138,6 +153,7 @@ export function localizeValidationIssue(issue: ValidationIssue, english = false)
     [/^if\.op must be contains, equals, or notEmpty \(got '(.+)'\)$/, (op) => `不支持判断条件“${op}”`],
     [/^duplicate switch case id '(.+)'$/, (id) => `分支条件 ID“${id}”重复`],
     [/^switch case '(.+)' has invalid op '(.+)'$/, (id, op) => `分支条件“${id}”使用了无效操作“${op}”`],
+    [/^bot\.mode must be inline or handoff \(got '(.+)'\)$/, (mode) => `不支持的数字员工协作方式“${mode}”`],
   ]
   for (const [pattern, format] of patterns) {
     const match = message.match(pattern)
