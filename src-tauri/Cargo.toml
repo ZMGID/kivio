@@ -184,6 +184,9 @@ window-vibrancy = "0.8"
 # 直接拿 ICoreWebView2Controller2 设 DefaultBackgroundColor：只设窗口背景不等于 WebView2 的绘制
 # 表面透明——不然 DWM 材质在底下，WebView2 的深色 canvas 盖在上面（拖动时能闪见材质）。
 webview2-com = "0.39"
+# webview2-com 0.39 生成的是 windows-core 0.62 的 COM 类型，而本项目的 `windows` 是 0.61；
+# Interface::cast 必须用同一个 windows-core 版本，否则报「no method named cast」。
+windows-core = "0.62"
 windows = { version = "0.61.3", features = [
   "Foundation",
   "Graphics_Imaging",

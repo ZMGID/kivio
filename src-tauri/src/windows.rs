@@ -143,7 +143,8 @@ pub fn apply_chat_window_chrome(window: &WebviewWindow) {
                 use webview2_com::Microsoft::Web::WebView2::Win32::{
                     ICoreWebView2Controller2, COREWEBVIEW2_COLOR,
                 };
-                use windows::core::Interface;
+                // 必须用 0.62 的 Interface：webview2-com 0.39 的 COM 类型实现在 windows-core 0.62 上。
+                use windows_core::Interface;
                 let _ = window.with_webview(|webview| {
                     let controller = webview.controller();
                     // SAFETY: with_webview 的回调在 WebView2 的 UI 线程执行，controller 由 Tauri 持有。
