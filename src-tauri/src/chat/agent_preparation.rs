@@ -375,6 +375,13 @@ fn build_chat_prompt_with_segments(
     );
 
     if !is_chat_runtime {
+        append_context_segment(
+            &mut context,
+            &mut segments,
+            "runtime_context",
+            "Runtime context",
+            "Link local deliverables directly in the reply using Markdown, for example [Report](./report.pdf) or ![Chart](./chart.png). Use the actual absolute path or a path relative to the conversation's working directory, starting with ./ and using forward slashes. Wrap paths containing spaces in angle brackets. The chat opens file links and previews images directly.",
+        );
         if let Some(project) = project_context {
             append_context_segment(
                 &mut context,
@@ -1140,6 +1147,7 @@ mod tests {
             assert!(!prompt.contains("Instruction scope:"));
             assert!(!prompt.contains("How you work:"));
             assert!(!prompt.contains(&default_chat_system_prompt(false)));
+            assert_eq!(prompt.contains("[Report](./report.pdf)"), !chat_mode);
         }
     }
 
@@ -1670,6 +1678,7 @@ mod tests {
         assert!(prompt.contains("following their descriptions and schemas"));
         assert!(!prompt.contains("Use the enabled tools to carry out action requests."));
         assert!(prompt.contains("/tmp/work"));
+        assert!(prompt.contains("![Chart](./chart.png)"));
         for procedure in [
             "Do not background finite jobs",
             "artifact:art_ID",

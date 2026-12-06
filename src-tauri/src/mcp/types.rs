@@ -742,7 +742,7 @@ pub fn native_present_artifacts_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__present_artifacts".to_string(),
         name: "present_artifacts".to_string(),
-        description: "Select final deliverables (max 16); unselected files stay hidden. Never send contents/bytes/base64/data URLs. Final references: [label](artifact:art_ID), images ![description](artifact:art_ID); known IDs need no call. Hide QA screenshots/frames/drafts/failed attempts by default. Example: {\"artifact_ids\":[\"art_…\"]}".to_string(),
+        description: "Optionally show files during the turn (preview) or register them in Works (prepare), up to 16 files. Ordinary replies can link directly to local paths or existing IDs without this tool. Registered references: [label](artifact:art_ID) for files, ![description](artifact:art_ID) for images. Pass only paths or IDs. Never send contents/bytes/base64/data URLs. Example: {\"artifact_ids\":[\"art_…\"],\"mode\":\"preview\"}".to_string(),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
@@ -766,7 +766,7 @@ pub fn native_present_artifacts_tool() -> ChatToolDefinition {
                 "mode": {
                     "type": "string",
                     "enum": ["prepare", "preview"],
-                    "description": "Default prepare: register without display. preview: immediate display only for explicit user preview/necessary choice."
+                    "description": "prepare (default): register files in Works. preview: show files immediately when the user requests a preview or needs to choose."
                 },
                 "caption": {
                     "type": "string",
@@ -1263,7 +1263,7 @@ mod tests {
     fn present_artifacts_tool_tells_model_to_pass_ids_only() {
         let def = native_present_artifacts_tool();
         assert!(
-            def.description.contains(r#"{"artifact_ids":["art_…"]}"#),
+            def.description.contains(r#"{"artifact_ids":["art_…"],"mode":"preview"}"#),
             "{}",
             def.description
         );

@@ -1617,7 +1617,8 @@ const referencedMarkdownComponents: Components = {
     const rawSrc = decodeKivioInternalUrl(typeof src === 'string' ? src : '')
     const altText = alt ?? ''
     if (rawSrc.startsWith('artifact:')) return <MarkdownArtifactReference url={rawSrc} label={altText} image />
-    const artifact = rawSrc && !isBrowserImageSrc(rawSrc) && !isLocalImageReference(rawSrc)
+    const explicitPath = isLocalImageReference(rawSrc) || /^\.{1,2}[\\/]/.test(rawSrc)
+    const artifact = rawSrc && !explicitPath && !isBrowserImageSrc(rawSrc)
       ? context.artifactLookup.get(artifactKey(rawSrc)) ?? context.artifactLookup.get(artifactBasename(rawSrc))
       : undefined
     return <MarkdownArtifactImage rawSrc={rawSrc} alt={altText} artifact={artifact}

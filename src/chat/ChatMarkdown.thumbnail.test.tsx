@@ -92,14 +92,15 @@ describe('Markdown artifact thumbnail', () => {
     expect(loadAttachmentDataUrl).toHaveBeenCalledTimes(2)
   })
 
-  it('shows a relative screenshot from the workspace and gives the viewer the resolved file', async () => {
+  it('opens the workspace screenshot named by an explicit relative path, even with a same-name attachment', async () => {
     const path = 'C:/Work/Kivio/output/chart.png'
     const src = 'data:image/png;base64,AAAA'
     loadWorkspaceImagePreview.mockResolvedValue({ path, src })
     const opened = vi.fn()
     const unsubscribe = onChatImageViewerOpen(opened)
     try {
-      render(<ChatMarkdown content="![图表](./output/chart.png)" conversationId="cli-conversation" />)
+      render(<ChatMarkdown content="![图表](./output/chart.png)" conversationId="cli-conversation"
+        artifacts={[{ name: 'chart.png', mime_type: 'image/png', data_url: 'data:image/png;base64,BBBB' }]} />)
       expect(await screen.findByRole('img', { name: '图表' })).toHaveAttribute('src', src)
       fireEvent.click(screen.getByRole('button', { name: '预览图片' }))
       expect(opened).toHaveBeenCalledWith(expect.objectContaining({ path, src }))
