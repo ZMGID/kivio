@@ -341,7 +341,6 @@ fn effective_conversation_launch_for_bot(
             cwd: Some(home_dir.to_string_lossy().into_owned()),
             worktree: None,
             bot_id: Some(bot.id.clone()),
-            web_search_providers: None,
         },
     ))
 }

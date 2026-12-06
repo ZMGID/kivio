@@ -1027,7 +1027,6 @@ pub(crate) async fn fork_conversation_snapshot(
         additional_directories: source.additional_directories.clone(),
         thinking_level: source.thinking_level.clone(),
         web_search_mode: source.web_search_mode,
-        web_search_providers: source.web_search_providers,
         reply_models: source.reply_models.clone(),
         group_selections,
         forked_from: Some(ForkOrigin {
@@ -1719,8 +1718,6 @@ pub(crate) async fn chat_update_conversation(
     thinking_level: Option<String>,
     web_search_mode: Option<String>,
     reply_models: Option<Vec<crate::chat::ModelRef>>,
-    // 会话级搜索/Fetch 供应商覆盖：传 `{provider, fetchProvider}` 设置，两个都为空则清除（回退设置）。
-    web_search_providers: Option<crate::chat::types::WebSearchProviderOverride>,
 ) -> Result<serde_json::Value, String> {
     let pauses_goal = project_id.is_some()
         || set_id.is_some()
@@ -1910,9 +1907,6 @@ pub(crate) async fn chat_update_conversation(
                     "third_party" => Some(WebSearchMode::ThirdParty),
                     _ => None,
                 };
-            }
-            if let Some(overrides) = web_search_providers {
-                conversation.web_search_providers = overrides.normalized();
             }
             if let Some(reply_models) = reply_models {
                 // 多模型一问多答（决策 D2/D4）：持久化会话级多答模型集。去重（provider+model）、

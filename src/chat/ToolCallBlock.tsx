@@ -1,17 +1,17 @@
-import { type ComponentType, type ReactNode, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentType, type ReactNode, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useWorkDisclosure } from './workDisclosure'
 import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { Button } from '../components/Button'
 import { ExternalSubagentEvents, SubagentTimelineEvents } from './SubagentTimelineEvents'
 import { McpActionReceipt, ScheduledTasksLink } from './McpActionReceipt'
 import { mcpActionReceipt, scheduleCallLabel, type McpActionReceiptData, type ScheduleCall } from './mcpActionReceipts'
-import { AlertCircle, Brain, ChevronDown, CircleSlash, ExternalLink, ImageOff, SquareTerminal, XCircle, type LucideIcon } from 'lucide-react'
+import { AlertCircle, Brain, ChevronDown, CircleSlash, ExternalLink, ImageOff, XCircle, type LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
 import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import { normalizeToolCallStatus } from './toolStatus'
 import { formatToolResultPreview } from './toolResultPreview'
 import { hasAskUserStructuredContent, isAskUserToolName } from './askUserTools'
-import { COMMAND_ARGUMENT_FIELDS, antigravitySchedule, canonicalToolName, formatWorkDuration, isAcpToolCall, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, resolveToolBrand, summarizeToolGroup, toolCallDiffStats, toolCommandText, toolCommandValue, toolDisplayArguments, toolRecordRawName, toolRecordId } from './segments'
+import { antigravitySchedule, canonicalToolName, formatWorkDuration, isAcpToolCall, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, resolveToolBrand, summarizeToolGroup, toolCallDiffStats, toolDisplayArguments, toolRecordRawName, toolRecordId } from './segments'
 import { requestDockDiffPreview, requestDockPreview } from './dock/dockPreview'
 import { DiffView } from './dock/DiffView'
 import { knowledgeSearchHits, type KbHitView } from './knowledgeBaseHits'
@@ -34,7 +34,6 @@ import { ToolAccessIcon, ToolAgentIcon, ToolArtifactsIcon, ToolAskUserIcon, Tool
 import { ToolBrandIcon } from '../components/ToolBrandIcon'
 import { api } from '../api/tauri'
 import { HistoricalToolResult } from './HistoricalToolResult'
-import { useDeferredToolResultText } from './deferredToolResult'
 import { useLang, useT, type I18n, type Lang } from '../components/i18n'
 import { automationHash, setHash } from './chatRoutes'
 import { loadAttachmentDataUrl } from './attachmentPreview'
@@ -1255,37 +1254,11 @@ function unwrapShellCommand(command: string): string {
   return /^(["'])[\s\S]*\1$/.test(inner) ? inner.slice(1, -1).replace(/\\(["\\])/g, '$1') : inner
 }
 
-function commandArguments(toolCall: ToolCallRecord, args: Record<string, unknown> | null) {
-  // The live preview may end mid-JSON. External CLI calls also carry the original input.
+function shellToolArguments(toolCall: ToolCallRecord, args: Record<string, unknown> | null) {
+  // The live preview may end mid-JSON. External shell calls also carry the original input.
   return args ?? (toolCall.source === 'external_cli' && !toolCall.sensitive
     ? objectValue(toolCall.structured_content ?? toolCall.structuredContent)
     : null)
-}
-
-/** 本次调用参数里的命令原文：只看参数里的命令字段（`command` / `CommandLine` / `cmd` / `script` …），
- *  不看工具名、也不猜它是不是「标准 shell」——带管道、heredoc、多行、非 bash 的命令一样是命令。
- *  原文原样返回（内部换行保留、不截断），只去掉首尾空白。 */
-function toolInvocationCommand(toolCall: ToolCallRecord, args: Record<string, unknown> | null): string {
-  return toolCommandText(commandArguments(toolCall, args)).trim()
-}
-
-/** 命令以外的参数：删掉 `command` / `cmd` / `script` 等同义字段，免得命令在参数里再重复一遍。 */
-function commandOptionArguments(args: Record<string, unknown> | null): Record<string, unknown> | null {
-  if (!args) return null
-  const options: Record<string, unknown> = { ...args }
-  for (const field of COMMAND_ARGUMENT_FIELDS) delete options[field]
-  return Object.keys(options).length ? options : null
-}
-
-function recordedToolResultText(toolCall: ToolCallRecord): string {
-  const value = toolCall.result ?? toolCall.output ?? toolCall.result_preview ?? toolCall.resultPreview
-  if (value == null) return ''
-  if (typeof value === 'string') return value
-  try {
-    return JSON.stringify(value, null, 2)
-  } catch {
-    return String(value)
-  }
 }
 
 /** 只取路径最后一段（Cursor 行内用文件名而非全路径）：`src/a/Lens.tsx` → `Lens.tsx`。 */
@@ -1387,8 +1360,6 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
   }
   const args = parsedArguments(toolCall)
   const path = toolPathArgument(args)
-  // 命令与工具名无关：参数里有命令字段就用它（行内先压成一行，完整原文在展开体与弹窗里）。
-  const command = toolInvocationCommand(toolCall, args)
   const primary = ((): string => {
     switch (raw) {
       case 'skill':
@@ -1419,11 +1390,10 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
       }
       case 'bash':
       case 'run_command': {
-        const commandArgs = commandArguments(toolCall, args)
-        // 命令可能是 argv 数组（codex 的 `shell`）或 `cmd` / `script`（其它 CLI），统一交给 toolCommandText。
+        const commandArgs = shellToolArguments(toolCall, args)
         return compactText(firstString(
           commandArgs?.description,
-          unwrapShellCommand(command),
+          unwrapShellCommand(firstString(commandArgs?.command)),
           commandArgs?.job_id,
           commandArgs?.jobId,
           !toolCall.sensitive && isAcpToolCall(toolCall) ? toolRecordRawName(toolCall) : '',
@@ -1437,7 +1407,6 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
       case 'find': {
         const pattern = compactText(firstString(args?.pattern, args?.glob), 140)
         const dir = firstString(args?.path, args?.SearchDirectory)
-        // 用语言无关的分隔符：英文 "in" 在中文界面里会漏成未翻译词。
         return dir && dir !== '.' ? `${pattern} · ${basename(dir)}` : pattern
       }
       case 'ls':
@@ -1669,8 +1638,6 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
         return formatTodoCounts(structuredTodoState(toolCall)?.items)
     }
   })()
-  // 工具名没认出来（自定义 CLI、MCP 里的 shell 工具）也不漏：参数带命令字段就把它当行内目标。
-  if (!primary && command) return compactText(unwrapShellCommand(command), 160)
   return primary || (isAcpToolCall(toolCall) ? '' : getArgumentPreview(t, toolCall))
 }
 
@@ -1689,13 +1656,12 @@ function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
       return Object.keys(options).length ? `${target}\n\n${previewValue(options, 800)}` : target
     }
   }
-  const command = toolInvocationCommand(toolCall, args)
-  if (command) {
-    // 内置 bash 自身 sensitive=true：命令始终展示，其余参数才受敏感度影响
-    // （敏感调用不展开额外参数，避免把 env 之类的东西印出来）。
-    if (toolCall.sensitive) return command
-    const options = commandOptionArguments(commandArguments(toolCall, args))
-    return options ? `${command}\n\n${previewValue(options, 800)}` : command
+  if (!toolCall.sensitive && (rawName === 'bash' || rawName === 'run_command')) {
+    const commandArgs = shellToolArguments(toolCall, args)
+    if (typeof commandArgs?.command === 'string' && commandArgs.command.trim()) {
+      const { command, ...options } = commandArgs
+      return Object.keys(options).length ? `${command}\n\n${previewValue(options, 800)}` : command
+    }
   }
   if (rawName === 'todo_write') {
     const todos = normalizeTodoItems(args?.todos ?? args?.steps)
@@ -2007,117 +1973,6 @@ function McpArgumentList({ entries }: { entries: McpArgumentEntry[] }) {
   )
 }
 
-function CopyTextButton({ text, label, copiedLabel }: { text: string; label: string; copiedLabel: string }) {
-  const [copied, setCopied] = useState(false)
-  useEffect(() => {
-    if (!copied) return
-    const timer = window.setTimeout(() => setCopied(false), 1200)
-    return () => window.clearTimeout(timer)
-  }, [copied])
-  return (
-    <Button
-      variant="ghost"
-      size="sm"
-      disabled={!text}
-      onClick={() => {
-        // 剪贴板在无权限 / 非安全上下文下不可用：静默失败，不打断阅读。
-        void navigator.clipboard?.writeText(text).then(() => setCopied(true), () => {})
-      }}
-    >
-      {copied ? copiedLabel : label}
-    </Button>
-  )
-}
-
-function CommandDialog({ title, command, output, deferred, onClose }: {
-  title: string
-  command: string
-  output: string
-  deferred?: ToolCallRecord['deferredToolResult']
-  onClose: () => void
-}) {
-  const zh = useLang() === 'zh'
-  const dialogRef = useRef<HTMLDialogElement>(null)
-  const titleId = useId()
-  // 历史记录只存了引用：没读到原文时复用折叠预览那套懒加载（同一请求，不重复拉取）。
-  const { result: deferredResult, retry } = useDeferredToolResultText(deferred)
-  const outputText = deferredResult && 'text' in deferredResult ? deferredResult.text : output
-  const deferredError = deferredResult && 'error' in deferredResult ? deferredResult.error : ''
-  const outputLabel = deferredError || outputText || (deferred && !deferredResult
-    ? (zh ? '加载中…' : 'Loading…')
-    : (zh ? '暂无输出' : 'No output yet'))
-
-  useEffect(() => {
-    const dialog = dialogRef.current
-    if (!dialog) return
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    if (!dialog.open) dialog.showModal()
-    return () => {
-      if (dialog.open) dialog.close()
-      previous?.focus()
-    }
-  }, [])
-
-  // 用主题变量而不是 neutral 色号 + dark: 变体：这两块 <pre> 在 `<dialog>` 顶层里，
-  // 暗色下曾出现「浅底浅字 / 深底深字」的对比失效。
-  const mono = 'whitespace-pre-wrap break-words rounded-md p-2 text-[12px] leading-[1.55]'
-  const monoStyle = { background: 'color-mix(in srgb, var(--text) 6%, transparent)', color: 'var(--text)' } as const
-
-  return (
-    <dialog
-      ref={dialogRef}
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      data-tauri-drag-region="false"
-      className="kv-modal"
-      // .kv-modal 默认 340px：这里要比它宽，用内联样式盖过类选择器的级联顺序问题。
-      style={{ width: 'min(880px, calc(100vw - 48px))', maxWidth: 'min(880px, calc(100vw - 48px))', maxHeight: 'calc(100vh - 64px)', overflow: 'auto' }}
-      onKeyDown={(event) => event.stopPropagation()}
-      onCancel={(event) => {
-        // Esc：交给 onClose 统一卸载，避免原生 dialog 自行关掉后状态不同步。
-        event.preventDefault()
-        onClose()
-      }}
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose()
-      }}
-    >
-      <div className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-3">
-          <h2 id={titleId} className="kv-app-dialog-title">{title}</h2>
-          <Button variant="ghost" size="sm" onClick={onClose}>{zh ? '关闭' : 'Close'}</Button>
-        </div>
-        <div className="space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">{zh ? '命令' : 'Command'}</div>
-            <CopyTextButton
-              text={command}
-              label={zh ? '复制命令' : 'Copy command'}
-              copiedLabel={zh ? '已复制' : 'Copied'}
-            />
-          </div>
-          <pre data-testid="command-text" style={monoStyle} className={`custom-scrollbar max-h-[30vh] overflow-auto ${mono}`}>{command}</pre>
-        </div>
-        <div className="space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
-              {zh ? '已记录输出（可能截断）' : 'Recorded output (may be truncated)'}
-            </div>
-            <CopyTextButton
-              text={outputText}
-              label={zh ? '复制输出' : 'Copy output'}
-              copiedLabel={zh ? '已复制' : 'Copied'}
-            />
-          </div>
-          {deferredError && <Button variant="ghost" size="sm" onClick={retry}>{zh ? '重试' : 'Retry'}</Button>}
-          <pre data-testid="command-output" style={monoStyle} className={`custom-scrollbar max-h-[60vh] overflow-auto ${mono}`}>{outputLabel}</pre>
-        </div>
-      </div>
-    </dialog>
-  )
-}
-
 function DefaultToolCallBlock({
   toolCall,
   defaultOpen = false,
@@ -2136,18 +1991,6 @@ function DefaultToolCallBlock({
   const toolName = scheduleCall ? scheduleCallLabel(t, scheduleCall)
     : advisor ? 'Advisor' : webSearch?.provider ? `Web search · ${webSearch.provider}` : getToolName(t, toolCall)
   const args = useMemo(() => parsedArguments(toolCall), [toolCall])
-  // 命令类工具：命令单独成块（可点开完整命令/输出），参数区只留其余参数。
-  const command = useMemo(() => toolInvocationCommand(toolCall, args), [toolCall, args])
-  // 敏感调用的额外参数不展开（保持原有处理，不新印 env / 密钥）。
-  const commandOptionsPreview = useMemo(
-    () => (command && !toolCall.sensitive
-      ? previewValue(commandOptionArguments(commandArguments(toolCall, args)), 800)
-      : ''),
-    [command, toolCall, args],
-  )
-  const [commandDialogOpen, setCommandDialogOpen] = useState(false)
-  const zh = lang === 'zh'
-  const commandActionLabel = zh ? '查看命令与输出' : 'View command and output'
   const mcpArgEntries = useMemo(
     () => (mcp && !isKivioToolDraft(toolCall) ? mcpArgumentEntries(args) : []),
     [mcp, toolCall, args],
@@ -2222,14 +2065,6 @@ function DefaultToolCallBlock({
   }, [otherDetails, mcp, mcpArgEntries.length, args, argumentSummary, t, toolCall])
   const hasDetails = otherDetails || mcpArgEntries.length > 0 || Boolean(soleArgumentPreview)
   const canPreview = Boolean((previewPath && target) || (hasDiff && (target || inlineStats)))
-  // 命令行不再把命令文本拆成独立按钮：disclosure 按钮的 accessible name 仍是「Run <command>」，
-  // 完整命令/输出改由行尾的小按钮入口（button 不能嵌套 button）。
-  // 只要参数里有命令文本就给入口：不看工具名，也不看它是不是标准 shell。
-  const rowCommand = command
-  // 入口按钮的名字用命令本身（不是行内目标）：目标可能是描述/文件名，命令才说明这按钮开什么。
-  const commandActionTarget = compactText(unwrapShellCommand(command), 140)
-  const commandValue = commandDialogOpen ? toolCommandValue(commandArguments(toolCall, args)) : undefined
-  const commandDialogText = Array.isArray(commandValue) ? JSON.stringify(commandValue, null, 2) : commandValue ?? command
   const stats = inlineStats && <InlineDiffStats {...inlineStats} />
 
   return (
@@ -2253,19 +2088,6 @@ function DefaultToolCallBlock({
           </span>
           {hasDetails && <ChevronDown aria-hidden size={12} className={`shrink-0 text-neutral-400 transition-transform ${open ? 'rotate-180' : ''}`} />}
         </button>
-        {rowCommand && (
-          // 完整命令/输出入口：行内只留一个图标按钮，命令文本本身仍在 disclosure 按钮里，
-          // 这样屏幕阅读器读到的行名仍是「Run <command>」。
-          <button
-            type="button"
-            title={rowCommand}
-            aria-label={`${commandActionLabel}: ${commandActionTarget}`}
-            onClick={() => setCommandDialogOpen(true)}
-            className="inline-flex shrink-0 items-center rounded-md p-0.5 text-neutral-400 transition-colors hover:text-neutral-700 focus-visible:text-neutral-700 dark:text-neutral-500 dark:hover:text-neutral-300"
-          >
-            <SquareTerminal size={13} strokeWidth={1.75} />
-          </button>
-        )}
         {canPreview ? (
           <Button
             variant="ghost"
@@ -2287,51 +2109,16 @@ function DefaultToolCallBlock({
         <ChatDisclosureBody open={open}>
           {() => {
             const showStructuredMcpArgs = Boolean(mcp && mcpArgEntries.length > 0)
-            // 完整参数原文：只要本次调用带参数就给，不按工具名逐个适配。
-            const argumentDetail = showStructuredMcpArgs
-              ? ''
-              : (() => {
-                  const source = command ? commandOptionArguments(args) : args
-                  if (!source || Object.keys(source).length === 0) return ''
-                  try {
-                    return JSON.stringify(source, null, 2)
-                  } catch {
-                    return ''
-                  }
-                })()
             const argumentPreview = showStructuredMcpArgs
               ? ''
               : (mcp && args && Object.keys(args).length === 0)
                 ? ''
-                // 命令单独成块展示，参数区只留其余参数（避免命令重复）。
-                : command
-                  ? commandOptionsPreview
-                  : (argumentSummary || soleArgumentPreview || getArgumentPreview(t, toolCall))
-            // 预览被压成一行且截断时，才额外给完整参数，避免和预览重复渲染同一段文本。
-            const argumentPreviewTruncated =
-              Boolean(argumentDetail) &&
-              (argumentPreview.endsWith('…') || argumentPreview.length >= 150)
+                : (argumentSummary || soleArgumentPreview || getArgumentPreview(t, toolCall))
             const argDiff = edits.length ? argEditDiff(edits) : ''
             return <div className="mt-1.5 ml-1.5 space-y-1.5 border-l border-neutral-900/[0.08] pl-2.5">
               {mcp && (
                 <div className="font-mono text-[11px] text-neutral-400 dark:text-neutral-500">
                   {formatMcpSubtitle(mcp)}
-                </div>
-              )}
-              {command && (
-                <div>
-                  <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
-                    {zh ? '命令' : 'Command'}
-                  </div>
-                  <button
-                    type="button"
-                    title={command}
-                    aria-label={`${commandActionLabel}: ${command}`}
-                    onClick={() => setCommandDialogOpen(true)}
-                    className="block w-full whitespace-pre-wrap break-words rounded-md text-left font-mono text-[12px] leading-[1.5] text-neutral-500 transition-colors hover:text-neutral-700 focus-visible:text-neutral-700 dark:text-neutral-400 dark:hover:text-neutral-200"
-                  >
-                    {command}
-                  </button>
                 </div>
               )}
               {showStructuredMcpArgs ? (
@@ -2346,21 +2133,9 @@ function DefaultToolCallBlock({
                   <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
                     {t.toolCardArgs}
                   </div>
-                  {!argumentPreviewTruncated && (
-                    <div className="whitespace-pre-wrap break-words text-neutral-500">
-                      {argumentPreview}
-                    </div>
-                  )}
-                  {argumentDetail && argumentPreviewTruncated && (
-                    <details className="mt-1">
-                      <summary className="cursor-pointer select-none text-[11px] text-neutral-400 transition-colors hover:text-neutral-600">
-                        {zh ? '查看完整参数' : 'Show full arguments'}
-                      </summary>
-                      <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md bg-neutral-500/5 p-2 text-[11px] leading-[1.5] text-neutral-500">
-                        {argumentDetail}
-                      </pre>
-                    </details>
-                  )})
+                  <div className="whitespace-pre-wrap break-words text-neutral-500">
+                    {argumentPreview}
+                  </div>
                 </div>
               )}
               {advisor?.model && <div className="text-neutral-500">{advisor.model}</div>}
@@ -2416,16 +2191,6 @@ function DefaultToolCallBlock({
             </div>
           }}
         </ChatDisclosureBody>
-      )}
-
-      {commandDialogOpen && command && (
-        <CommandDialog
-          title={toolName || t.toolCardFallbackName}
-          command={commandDialogText}
-          output={recordedToolResultText(toolCall)}
-          deferred={toolCall.deferredToolResult}
-          onClose={() => setCommandDialogOpen(false)}
-        />
       )}
     </div>
   )

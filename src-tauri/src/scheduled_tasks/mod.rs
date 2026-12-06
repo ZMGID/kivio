@@ -1002,7 +1002,6 @@ pub async fn save_task(
                     cwd: None,
                     worktree: None,
                     bot_id: None,
-                    web_search_providers: None,
                 }),
             )
             .await?

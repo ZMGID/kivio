@@ -1276,6 +1276,21 @@ fn binary_document_read_hint(path: &std::path::Path) -> Option<String> {
 
 fn call_web_search(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
     Box::pin(async move {
+        let query = ctx
+            .arguments
+            .get("query")
+            .and_then(|query| query.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if query.is_empty() {
+            return Err("web_search query is empty".to_string());
+        }
+        let retry_attempts = if ctx.settings.retry_enabled {
+            ctx.settings.retry_attempts as usize
+        } else {
+            1
+        };
         let image = match ctx
             .arguments
             .get("image_attachment")
@@ -1310,122 +1325,80 @@ fn call_web_search(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
                 )?)
             }
         };
-        let config = crate::web_search::with_conversation_override(
-            &ctx.settings.lens.web_search,
-            ctx.native_ctx.and_then(|native| {
-                crate::web_search::conversation_overrides(ctx.app, &native.conversation_id)
-            }),
-        );
-        search_web_tool(
-            ctx.app,
+        let results = crate::web_search::search_web(
             ctx.state,
-            ctx.settings,
-            &config,
-            ctx.arguments,
+            &ctx.settings.lens.web_search,
+            &query,
             image.as_deref(),
+            retry_attempts,
+            Some(ctx.app),
         )
-        .await
-    })
-}
-
-pub(crate) async fn search_web_tool(
-    app: &AppHandle,
-    state: &AppState,
-    settings: &Settings,
-    config: &crate::settings::LensWebSearchConfig,
-    arguments: &Value,
-    image: Option<&std::path::Path>,
-) -> Result<McpToolCallResult, String> {
-    let query = arguments
-        .get("query")
-        .and_then(|query| query.as_str())
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if query.is_empty() {
-        return Err("web_search query is empty".to_string());
-    }
-    let retry_attempts = if settings.retry_enabled {
-        settings.retry_attempts as usize
-    } else {
-        1
-    };
-    let results =
-        crate::web_search::search_web(state, config, &query, image, retry_attempts, Some(app))
-            .await?;
-    let raw = serde_json::to_value(&results).unwrap_or(Value::Null);
-    // 带上实际使用的搜索服务名，供前端工具卡片显示「Web search · <provider>」。
-    let provider = crate::web_search::provider_label(config.provider);
-    // 与内置搜索卡同构的富引用列表（title/url 必有；snippet/published_date 尽力而为），
-    // 前端据此渲染可点来源目录，并把答案里的 [n] 锚到对应来源。
-    let citations: Vec<serde_json::Value> = results
-        .iter()
-        .map(|result| {
-            let snippet = (!result.content.is_empty())
-                .then(|| result.content.chars().take(400).collect::<String>());
-            serde_json::json!({
-                "title": result.title,
-                "url": result.url,
-                "snippet": snippet,
-                "published_date": result.published_date,
+        .await?;
+        let raw = serde_json::to_value(&results).unwrap_or(Value::Null);
+        // 带上实际使用的搜索服务名，供前端工具卡片显示「Web search · <provider>」。
+        let provider = crate::web_search::provider_label(ctx.settings.lens.web_search.provider);
+        // 与内置搜索卡同构的富引用列表（title/url 必有；snippet/published_date 尽力而为），
+        // 前端据此渲染可点来源目录，并把答案里的 [n] 锚到对应来源。
+        let citations: Vec<serde_json::Value> = results
+            .iter()
+            .map(|result| {
+                let snippet = (!result.content.is_empty())
+                    .then(|| result.content.chars().take(400).collect::<String>());
+                serde_json::json!({
+                    "title": result.title,
+                    "url": result.url,
+                    "snippet": snippet,
+                    "published_date": result.published_date,
+                })
             })
+            .collect();
+        Ok(McpToolCallResult {
+            content: crate::web_search::format_web_context(&results),
+            is_error: false,
+            raw,
+            artifacts: Vec::new(),
+            structured_content: Some(serde_json::json!({
+                "type": "third_party_web_search",
+                "provider": provider,
+                "queries": [query],
+                "citations": citations,
+            })),
+            follow_up_user_messages: Vec::new(),
         })
-        .collect();
-    Ok(McpToolCallResult {
-        content: crate::web_search::format_web_context(&results),
-        is_error: false,
-        raw,
-        artifacts: Vec::new(),
-        structured_content: Some(serde_json::json!({
-            "type": "third_party_web_search",
-            "provider": provider,
-            "queries": [query],
-            "citations": citations,
-        })),
-        follow_up_user_messages: Vec::new(),
     })
 }
 
 fn call_web_fetch(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
     Box::pin(async move {
-        let config = crate::web_search::with_conversation_override(
-            &ctx.settings.lens.web_search,
-            ctx.native_ctx.and_then(|native| {
-                crate::web_search::conversation_overrides(ctx.app, &native.conversation_id)
-            }),
-        );
-        fetch_web_tool(ctx.app, ctx.state, ctx.settings, &config, ctx.arguments).await
-    })
-}
-
-pub(crate) async fn fetch_web_tool(
-    app: &AppHandle,
-    state: &AppState,
-    settings: &Settings,
-    config: &crate::settings::LensWebSearchConfig,
-    arguments: &Value,
-) -> Result<McpToolCallResult, String> {
-    let url = arguments
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if url.starts_with("https://") && crate::mcp::registry::web_fetch_configured(settings, config) {
-        let retry_attempts = if settings.retry_enabled {
-            settings.retry_attempts as usize
-        } else {
-            1
-        };
-        if let Ok(page) =
-            crate::web_search::fetch_web(state, config, url, retry_attempts, Some(app)).await
-        {
-            if !page.text.trim().is_empty() {
-                return Ok(text_tool_result(crate::web_search::format_web_fetch(&page)));
+        let url = ctx
+            .arguments
+            .get("url")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .unwrap_or_default();
+        if url.starts_with("https://") && crate::mcp::registry::web_fetch_configured(ctx.settings) {
+            let retry_attempts = if ctx.settings.retry_enabled {
+                ctx.settings.retry_attempts as usize
+            } else {
+                1
+            };
+            if let Ok(page) = crate::web_search::fetch_web(
+                ctx.state,
+                &ctx.settings.lens.web_search,
+                url,
+                retry_attempts,
+                Some(ctx.app),
+            )
+            .await
+            {
+                if !page.text.trim().is_empty() {
+                    return Ok(text_tool_result(crate::web_search::format_web_fetch(&page)));
+                }
             }
         }
-    }
-    let content = crate::native_tools::web_fetch(&state.http(), arguments).await?;
-    Ok(text_tool_result(content))
+        let content = crate::native_tools::web_fetch(&ctx.state.http(), ctx.arguments).await?;
+        Ok(text_tool_result(content))
+    })
 }
 
 /// Knowledge-base retrieval (RAG). Embeds the query with each target library's

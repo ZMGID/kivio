@@ -2720,7 +2720,6 @@ async fn launch(
                     // Delegated worker threads never impersonate the parent Bot (`bot_id` stays None);
                     // when `!changed_workspace`, `cwd` already points to the Bot's home folder.
                     bot_id: None,
-                    web_search_providers: None,
                 }),
             )
             .await?
@@ -3290,7 +3289,6 @@ mod kivio_agent_delegation_tests {
                 cwd: None,
                 worktree: None,
                 bot_id: None,
-                web_search_providers: None,
             }),
         )
         .await

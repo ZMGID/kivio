@@ -767,17 +767,8 @@ pub(crate) async fn chat_create_conversation(
     project_id: Option<String>,
     set_id: Option<String>,
     assistant_id: Option<String>,
-    web_search_providers: Option<crate::chat::types::WebSearchProviderOverride>,
 ) -> Result<serde_json::Value, String> {
-    let launch = web_search_providers
-        .and_then(crate::chat::types::WebSearchProviderOverride::normalized)
-        .map(|providers| ConversationLaunch {
-            id: format!("conv_{}", Uuid::new_v4()),
-            title: super::title::PLACEHOLDER_CONVERSATION_TITLE.to_string(),
-            web_search_providers: Some(providers),
-            ..Default::default()
-        });
-    let conversation = create_chat_conversation_configured(
+    let conversation = create_chat_conversation_internal(
         &app,
         state.inner(),
         provider_id,
@@ -787,7 +778,6 @@ pub(crate) async fn chat_create_conversation(
         set_id,
         assistant_id,
         true,
-        launch,
     )
     .await?;
 
@@ -827,13 +817,11 @@ pub(crate) async fn create_chat_conversation_internal(
     .await
 }
 
-#[derive(Default)]
 pub(crate) struct ConversationLaunch {
     pub id: String,
     pub title: String,
     pub runtime: Option<crate::chat::types::AgentRuntimeConfig>,
     pub thinking_level: Option<String>,
-    pub web_search_providers: Option<crate::chat::types::WebSearchProviderOverride>,
     pub cwd: Option<String>,
     pub worktree: Option<crate::chat::types::ConversationWorktree>,
     pub bot_id: Option<String>,
@@ -981,7 +969,6 @@ pub(crate) async fn create_chat_conversation_configured(
                 additional_directories: Vec::new(),
                 thinking_level: None,
                 web_search_mode: None,
-                web_search_providers: None,
                 reply_models: Vec::new(),
                 group_selections: std::collections::HashMap::new(),
                 forked_from: None,
@@ -996,7 +983,6 @@ pub(crate) async fn create_chat_conversation_configured(
                     conversation.agent_runtime = runtime;
                 }
                 conversation.thinking_level = launch.thinking_level;
-                conversation.web_search_providers = launch.web_search_providers;
                 conversation.external_cwd = launch.cwd;
                 conversation.worktree = launch.worktree;
                 if let Some(bot_id) = launch.bot_id.filter(|id| !id.trim().is_empty()) {
@@ -1424,7 +1410,6 @@ pub(crate) async fn chat_create_builder_conversation(
         additional_directories: Vec::new(),
         thinking_level: None,
         web_search_mode: None,
-        web_search_providers: None,
         reply_models: Vec::new(),
         group_selections: std::collections::HashMap::new(),
         forked_from: None,

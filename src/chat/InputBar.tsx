@@ -10,7 +10,6 @@ import { PastedTextEditorModal } from './PastedTextEditorModal'
 import { ComposerAddMenu } from './ComposerAddMenu'
 import { useComposerContextMenu, type ComposerPasteTarget } from './useComposerContextMenu'
 import { SourcesButton } from './SourcesButton'
-import { SearchProviderPicker } from './SearchProviderPicker'
 import { onComposerInsert, onComposerTextInsert } from './composerInsert'
 import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type ComposerAttachment } from './composerDraft'
 import { ComposerEditor, type AttachmentInsertion, type ComposerEditorHandle } from './ComposerEditor'
@@ -20,9 +19,9 @@ import { MultiModelSelector } from './MultiModelSelector'
 import { AgentTodoIndicator } from './AgentTodoIndicator'
 import { Button, IconButton } from '../components/Button'
 import { useT } from '../components/i18n'
-import { api, type ChatToolDefinition, type ChatMcpServer, type WebSearchConfig } from '../api/tauri'
+import { api, type ChatToolDefinition, type ChatMcpServer } from '../api/tauri'
 import { chatApi } from './api'
-import type { AdditionalDirectory, AgentPlanMode, AgentPlanState, AgentTodoState, ChatAssistant, ChatSet, ModelRef, PendingAttachment, WebSearchMode, WebSearchProviderOverride } from './types'
+import type { AdditionalDirectory, AgentPlanMode, AgentPlanState, AgentTodoState, ChatAssistant, ChatSet, ModelRef, PendingAttachment, WebSearchMode } from './types'
 import {
   buildSlashCommands,
   commandMatches,
@@ -330,11 +329,6 @@ export interface InputBarProps {
   /** 网络搜索全局开关（nativeTools.webSearch）；在「来源」弹层内切换 */
   webSearchMode?: WebSearchMode
   onSetWebSearchMode?: (mode: WebSearchMode) => void | Promise<void>
-  /** 全局默认搜索源（settings.lens.webSearch）：搜索供应商选择器据此判断哪些源已配置。 */
-  webSearch?: WebSearchConfig
-  /** 本对话的搜索源覆盖；null/缺省 = 跟随设置默认。 */
-  webSearchProviders?: WebSearchProviderOverride | null
-  onSetWebSearchProviders?: (next: WebSearchProviderOverride) => void | Promise<void>
   builtinWebSearchSupported?: boolean
   /** 多答模型集（会话级 reply_models / replyModels；0/1 个=单模型，≥2=一问多答） */
   replyModels?: ModelRef[]
@@ -408,9 +402,6 @@ export const InputBar = memo(function InputBar({
   onToggleMcpServer,
   webSearchMode = 'off',
   onSetWebSearchMode,
-  webSearch,
-  webSearchProviders = null,
-  onSetWebSearchProviders,
   builtinWebSearchSupported = false,
   replyModels = [],
   onChangeReplyModels,
@@ -1947,16 +1938,6 @@ export const InputBar = memo(function InputBar({
                   placement={layout === 'inline' ? 'down' : 'up'}
                 />
               </div>
-            )}
-
-            {onSetWebSearchProviders && (
-              <SearchProviderPicker
-                webSearch={webSearch}
-                override={webSearchProviders}
-                onSelect={onSetWebSearchProviders}
-                placement={layout === 'inline' ? 'down' : 'up'}
-                disabled={disabled}
-              />
             )}
 
             <IconButton

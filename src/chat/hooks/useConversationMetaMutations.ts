@@ -15,7 +15,6 @@ import type {
   ModelRef,
   ThinkingLevel,
   WebSearchMode,
-  WebSearchProviderOverride,
 } from '../types'
 import type { ComposerDraftSetters } from './useComposerDraft'
 
@@ -27,7 +26,7 @@ export interface UseConversationMetaMutationsOptions {
   /** 没有会话时只改草稿；草稿在首次发送创建会话时落地。传 `useComposerDraft().setters`（稳定）。 */
   draft: Pick<
     ComposerDraftSetters,
-    | 'setProviderModel' | 'setThinkingLevel' | 'setWebSearchMode' | 'setWebSearchProviders' | 'setReplyModels'
+    | 'setProviderModel' | 'setThinkingLevel' | 'setWebSearchMode' | 'setReplyModels'
     | 'setKnowledgeBaseIds' | 'setForceKnowledgeSearch' | 'setAdditionalDirectories' | 'setAgentRuntime'
   >
   draftForceKnowledgeSearch: boolean
@@ -168,14 +167,6 @@ export function useConversationMetaMutations({
     await updateMeta({ webSearchMode: mode }, 'change web search mode', '联网搜索模式切换失败')
   }, [draft, updateMeta])
 
-  const setWebSearchProviders = useCallback(async (next: WebSearchProviderOverride) => {
-    if (!currentConversationRef.current) {
-      draft.setWebSearchProviders(next.provider || next.fetchProvider ? next : null)
-      return
-    }
-    await updateMeta({ webSearchProviders: next }, 'change search provider', '搜索供应商切换失败')
-  }, [currentConversationRef, draft, updateMeta])
-
   // 多模型一问多答：上限 4 由 UI 侧约束。
   const changeReplyModels = useCallback(async (models: ModelRef[]) => {
     draft.setReplyModels(models)
@@ -271,7 +262,6 @@ export function useConversationMetaMutations({
     changeModel,
     changeThinkingLevel,
     setWebSearchMode,
-    setWebSearchProviders,
     changeReplyModels,
     changeKnowledgeBaseIds,
     changeAdditionalDirectories,

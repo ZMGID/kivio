@@ -1,6 +1,5 @@
 // Chat 前端类型定义
 import type { CapabilitySupport, ChatSegmentKind, ChatSegmentPhase } from '../generated/chatProtocol'
-import type { WebSearchProviderId } from '../api/tauri'
 
 export type ToolCallStatus =
   | 'pending'
@@ -661,9 +660,6 @@ export interface Conversation {
   /** 会话级三态联网搜索（任务 07-23）。缺省/null = 跟随全局 nativeTools.webSearch。 */
   web_search_mode?: WebSearchMode | null
   webSearchMode?: WebSearchMode | null
-  /** 会话级搜索源覆盖；缺省/null 或字段为空 = 跟随设置默认（settings.lens.webSearch）。 */
-  web_search_providers?: WebSearchProviderOverride | null
-  webSearchProviders?: WebSearchProviderOverride | null
   /** 多模型一问多答（D2）：会话级持久化的多答模型集合（上限 4）。空或单元素 = 单模型现状。 */
   reply_models?: ModelRef[]
   replyModels?: ModelRef[]
@@ -702,15 +698,6 @@ export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
 /** 会话级三态联网搜索模式（任务 07-23）。off=不联网；builtin=模型原生内置搜索；third_party=search_web 工具。 */
 export type WebSearchMode = 'off' | 'builtin' | 'third_party'
-
-/**
- * 会话级搜索源覆盖：搜索工具用 `provider`，web_fetch 用 `fetchProvider`。
- * 字段缺省 / null = 该环节跟随设置默认；整个对象为空 = 没有覆盖。
- */
-export type WebSearchProviderOverride = {
-  provider?: WebSearchProviderId | null
-  fetchProvider?: WebSearchProviderId | null
-}
 
 export interface ConversationListItem {
   id: string

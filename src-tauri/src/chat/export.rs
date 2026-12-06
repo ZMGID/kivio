@@ -378,7 +378,6 @@ mod tests {
             additional_directories: Vec::new(),
             thinking_level: None,
             web_search_mode: None,
-            web_search_providers: None,
             reply_models: vec![],
             group_selections: HashMap::new(),
             forked_from: None,
