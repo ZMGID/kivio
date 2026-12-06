@@ -614,8 +614,9 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await dock.getByRole('button', { name: '一键撤销' }).click()
   await expect(dock.getByText('已撤销', { exact: true })).toBeVisible()
 
-  // 6. 切到「Bot 设置」标签 -> 验证大脑/模型选择器、家目录复制路径、L1 只读开关、Tidy-Up 开关与单槽位连接器预留卡
-  await dockTabs.getByRole('button', { name: 'Bot 设置', exact: true }).click()
+  // 6. 从主页进入 Bot 设置，验证大脑、记忆与外部渠道配置。
+  await dockTabs.getByRole('button', { name: '主页', exact: true }).click()
+  await dock.getByRole('button', { name: 'Bot 设置', exact: true }).click()
   await expect(dock.getByRole('button', { name: '复制路径' })).toBeVisible()
   await expect(dock.getByText('继承全局个人偏好（L1 只读）')).toBeVisible()
   await expect(dock.getByText('夜间无工具记忆整理（Tidy-Up）')).toBeVisible()
