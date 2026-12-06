@@ -9,7 +9,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use wait_timeout::ChildExt;
 
 const GIT_DIFF_MAX_BYTES: usize = 512 * 1024;
@@ -1928,7 +1928,7 @@ dock_git_mutation!(dock_git_add_to_gitignore, git_add_to_gitignore_sync, (path: 
 
 // ---- 查询命令（status） ----
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct DiscoveredGitWorktree {
     pub path: String,
     pub branch: Option<String>,
@@ -2056,39 +2056,36 @@ fn parse_worktree_list_porcelain(stdout: &str) -> Vec<DiscoveredGitWorktree> {
     items
 }
 
-/// 列出仓库的主目录及所有附加 Git worktree，并附带轻量级已跟踪改动计数与上游超前/落后数。
-/// 非 Git 目录返回 `None`。使用 `-uno` 与 `GIT_OPTIONAL_LOCKS=0`，避免扫描海量未跟踪文件或抢锁。
-pub(crate) fn list_repo_worktrees_summary(workdir: &str) -> Option<Vec<DiscoveredGitWorktree>> {
-    let trimmed = workdir.trim();
-    if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
-        return None;
-    }
-    let output = run_git(trimmed, &["worktree", "list", "--porcelain"]).ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut worktrees = parse_worktree_list_porcelain(&stdout);
-    if worktrees.is_empty() {
-        return None;
-    }
-    for wt in &mut worktrees {
-        if !wt.exists_on_disk {
-            continue;
-        }
-        if let Ok(status_out) = run_git(&wt.path, &["status", "--porcelain=v2", "--branch", "-uno"])
+/// A reachable non-repository has no worktrees. Unavailable directories and Git failures
+/// remain errors so callers can keep their last successful observation.
+pub(crate) fn list_repo_worktrees(workdir: &str) -> Result<Vec<DiscoveredGitWorktree>, String> {
+    let workdir = workdir.trim();
+    match git_success(workdir, &["worktree", "list", "--porcelain"]) {
+        Ok(output) => Ok(parse_worktree_list_porcelain(&output.stdout)),
+        Err(error)
+            if error.starts_with("fatal: not a git repository (or any of the parent directories)") =>
         {
-            if status_out.status.success() {
-                let text = String::from_utf8_lossy(&status_out.stdout);
-                let (changed, conflicted, ahead, behind) = parse_porcelain_v2_counts(&text);
-                wt.changed_files = changed;
-                wt.conflicted_files = conflicted;
-                wt.ahead = ahead;
-                wt.behind = behind;
-            }
+            Ok(Vec::new())
         }
+        Err(error) => Err(error),
     }
-    Some(worktrees)
+}
+
+pub(crate) fn refresh_worktree_status(worktree: &mut DiscoveredGitWorktree) -> Result<(), String> {
+    if !worktree.exists_on_disk {
+        return Ok(());
+    }
+    // -uno avoids scanning untracked files; run_git disables optional Git locks.
+    let output = git_success(
+        &worktree.path,
+        &["status", "--porcelain=v2", "--branch", "-uno"],
+    )?;
+    let (changed, conflicted, ahead, behind) = parse_porcelain_v2_counts(&output.stdout);
+    worktree.changed_files = changed;
+    worktree.conflicted_files = conflicted;
+    worktree.ahead = ahead;
+    worktree.behind = behind;
+    Ok(())
 }
 
 #[tauri::command]

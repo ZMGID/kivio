@@ -68,6 +68,12 @@
   flex-shrink: 0;
 }
 
+.kv-workspace-loading {
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .kv-workspace-search {
   display: flex;
   align-items: center;

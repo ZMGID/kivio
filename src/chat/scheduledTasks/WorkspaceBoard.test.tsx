@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
 import type { WorkspaceBoardSnapshot } from '../../api/workspaceBoardContracts'
@@ -16,6 +16,12 @@ afterEach(() => {
   vi.restoreAllMocks()
   window.localStorage.clear()
 })
+
+function deferred<T>() {
+  let resolve: (value: T) => void = () => {}
+  const promise = new Promise<T>(done => { resolve = done })
+  return { promise, resolve }
+}
 
 function makeSnapshot(): WorkspaceBoardSnapshot {
   const nowSec = Math.floor(Date.now() / 1000)
@@ -184,6 +190,7 @@ describe('WorkspaceBoardPanel & WorkspaceBoard', () => {
     const initial = makeSnapshot()
     vi.spyOn(api, 'onWorkspaceBoardChanged').mockResolvedValue(() => {})
     const snapshotSpy = vi.spyOn(api, 'workspaceBoardSnapshot').mockResolvedValue(initial)
+    vi.spyOn(api, 'workspaceBoardProjectGit').mockResolvedValue([])
     const updateConfigSpy = vi.spyOn(api, 'workspaceBoardUpdateConfig').mockImplementation(async patch => ({
       ...initial.config,
       ...(patch.statuses ? { statuses: patch.statuses } : {}),
@@ -285,6 +292,103 @@ describe('WorkspaceBoardPanel & WorkspaceBoard', () => {
     expect(openConv).toHaveBeenCalledWith('conv-created')
   })
 
+  it('opens catalog conversations immediately and adds Git results as each project finishes', async () => {
+    const initial = makeSnapshot()
+    const [root, worktree] = initial.workspaces
+    const otherProject = initial.projects[1]
+    const otherRoot = {
+      ...root,
+      id: JSON.stringify([otherProject.id, otherProject.root_path]),
+      projectId: otherProject.id,
+      projectName: otherProject.name,
+      path: otherProject.root_path ?? '',
+      conversations: [],
+      branch: null,
+      changedFiles: 0,
+      ahead: 0,
+      behind: 0,
+    }
+    const catalog = { ...initial, workspaces: [
+      { ...root, branch: null, changedFiles: 0, ahead: 0, behind: 0 },
+      otherRoot,
+    ] }
+    const fastGit = deferred<WorkspaceBoardSnapshot['workspaces']>()
+    const slowGit = deferred<WorkspaceBoardSnapshot['workspaces']>()
+    vi.spyOn(api, 'onWorkspaceBoardChanged').mockResolvedValue(() => {})
+    vi.spyOn(api, 'workspaceBoardSnapshot').mockResolvedValue(catalog)
+    vi.spyOn(api, 'workspaceBoardProjectGit').mockImplementation(projectId =>
+      projectId === root.projectId ? fastGit.promise : slowGit.promise,
+    )
+    vi.spyOn(api, 'workspaceBoardUpdateItems').mockResolvedValue()
+    vi.spyOn(dockApi, 'availableEditors').mockResolvedValue([])
+    const openConversation = vi.fn()
+
+    render(<WorkspaceBoardPanel
+      refreshKey={0}
+      activeConversationIds={new Set()}
+      onOpenConversation={openConversation}
+      onNewProjectChat={vi.fn()}
+    />)
+
+    const card = await screen.findByRole('article', { name: 'Kivio' })
+    fireEvent.click(within(card).getByRole('button', { name: /优化工作区看板/ }))
+    expect(openConversation).toHaveBeenCalledWith('conv-1')
+    expect(within(card).queryByText('3 处改动')).toBeNull()
+    expect(screen.queryByRole('article', { name: 'feat/board-dnd' })).toBeNull()
+
+    fireEvent.contextMenu(card)
+    fireEvent.click(within(await screen.findByRole('menu')).getByRole('menuitemradio', { name: '待办' }))
+    await act(async () => fastGit.resolve([{ ...root, conversations: [] }, worktree]))
+
+    expect(screen.getByRole('article', { name: 'feat/board-dnd' })).toBeVisible()
+    const updatedCard = screen.getByRole('article', { name: 'Kivio' })
+    expect(within(updatedCard).getByText('3 处改动')).toBeVisible()
+    expect(within(updatedCard).getByRole('button', { name: /优化工作区看板/ })).toBeVisible()
+    fireEvent.contextMenu(updatedCard)
+    expect(within(await screen.findByRole('menu')).getByRole('menuitemradio', { name: '待办' })).toBeChecked()
+    expect(screen.getByText('加载中…')).toBeVisible()
+
+    await act(async () => slowGit.resolve([{ ...otherRoot, branch: 'other-main' }]))
+    expect(within(screen.getByRole('article', { name: otherProject.name })).getByText('other-main')).toBeVisible()
+    expect(screen.queryByText('加载中…')).toBeNull()
+  })
+
+  it('shows cached worktrees on a new mount and removes them after a successful rescan', async () => {
+    const initial = makeSnapshot()
+    const [root, cachedWorktree] = initial.workspaces
+    const cached = {
+      ...initial,
+      projects: initial.projects.slice(0, 1),
+      workspaces: [{ ...root, branch: null, changedFiles: 0 }],
+      cachedGit: [{ ...root, conversations: [] }, cachedWorktree],
+    }
+    const refreshed = deferred<WorkspaceBoardSnapshot['workspaces']>()
+    vi.spyOn(api, 'onWorkspaceBoardChanged').mockResolvedValue(() => {})
+    vi.spyOn(api, 'workspaceBoardSnapshot').mockResolvedValue(cached)
+    vi.spyOn(api, 'workspaceBoardProjectGit')
+      .mockRejectedValueOnce(new Error('Git unavailable'))
+      .mockReturnValue(refreshed.promise)
+    vi.spyOn(dockApi, 'availableEditors').mockResolvedValue([])
+    const props = {
+      activeConversationIds: new Set<string>(),
+      onOpenConversation: vi.fn(),
+      onNewProjectChat: vi.fn(),
+    }
+
+    const { rerender } = render(<WorkspaceBoardPanel {...props} refreshKey={0} />)
+    expect(await screen.findByRole('article', { name: 'feat/board-dnd' })).toBeVisible()
+    expect(within(screen.getByRole('article', { name: 'Kivio' })).getByText('3 处改动')).toBeVisible()
+
+    rerender(<WorkspaceBoardPanel {...props} refreshKey={1} />)
+    expect(screen.getByRole('article', { name: 'feat/board-dnd' })).toBeVisible()
+    await act(async () => refreshed.resolve([{ ...root, conversations: [], changedFiles: 1 }]))
+
+    expect(screen.queryByRole('article', { name: 'feat/board-dnd' })).toBeNull()
+    const refreshedRoot = screen.getByRole('article', { name: 'Kivio' })
+    expect(within(refreshedRoot).getByText('1 处改动')).toBeVisible()
+    expect(within(refreshedRoot).getByRole('button', { name: /优化工作区看板/ })).toBeVisible()
+  })
+
   it('migrates legacy localStorage pin and status keys once into backend items', async () => {
     const wsId = JSON.stringify(['proj-kivio', '/Users/zmair/ZM database/Kivio'])
     window.localStorage.setItem(`kivio.workspace-board.v1.pin.${wsId}`, '1')
@@ -292,6 +396,7 @@ describe('WorkspaceBoardPanel & WorkspaceBoard', () => {
 
     vi.spyOn(api, 'onWorkspaceBoardChanged').mockResolvedValue(() => {})
     vi.spyOn(api, 'workspaceBoardSnapshot').mockResolvedValue(makeSnapshot())
+    vi.spyOn(api, 'workspaceBoardProjectGit').mockResolvedValue([])
     const migrateSpy = vi.spyOn(api, 'workspaceBoardUpdateItems').mockResolvedValue()
     vi.spyOn(dockApi, 'availableEditors').mockResolvedValue([])
 
@@ -325,7 +430,22 @@ describe('WorkspaceBoardPanel & WorkspaceBoard', () => {
         updated_at: 10,
       },
     ])
-    vi.spyOn(chatApi, 'getConversations').mockResolvedValue([
+    const conversations = deferred<Awaited<ReturnType<typeof chatApi.getConversations>>>()
+    vi.spyOn(chatApi, 'getConversations').mockReturnValue(conversations.promise)
+
+    render(
+      <WorkspaceBoardPanel
+        refreshKey={0}
+        activeConversationIds={new Set()}
+        onOpenConversation={vi.fn()}
+        onNewProjectChat={vi.fn()}
+      />,
+    )
+
+    const card = await screen.findByRole('article', { name: 'Chat Probe' })
+    expect(within(card).queryByText('查看上下文')).toBeNull()
+
+    await act(async () => conversations.resolve([
       {
         id: 'conv-probe',
         title: '查看上下文',
@@ -339,18 +459,7 @@ describe('WorkspaceBoardPanel & WorkspaceBoard', () => {
         created_at: 5,
         updated_at: 20,
       },
-    ])
-
-    render(
-      <WorkspaceBoardPanel
-        refreshKey={0}
-        activeConversationIds={new Set()}
-        onOpenConversation={vi.fn()}
-        onNewProjectChat={vi.fn()}
-      />,
-    )
-
-    const card = await screen.findByRole('article', { name: 'Chat Probe' })
+    ]))
     expect(within(card).getByText('查看上下文')).toBeVisible()
     expect(screen.queryByText(/工作区板加载失败/)).toBeNull()
 

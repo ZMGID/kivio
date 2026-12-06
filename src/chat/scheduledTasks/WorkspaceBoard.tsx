@@ -650,7 +650,7 @@ export function WorkspaceBoard({
   const hasAnyProjects = projects.length > 0 || workspaces.length > 0
 
   return (
-    <div className="kv-workspace-board" style={boardStyle} aria-busy={loading}>
+    <div className="kv-workspace-board" style={boardStyle} aria-busy={loading && !hasAnyProjects}>
       <div className="kv-workspace-toolbar">
         <div className="kv-workspace-toolbar-left">
           <div className="kv-workspace-search">
@@ -699,6 +699,9 @@ export function WorkspaceBoard({
         </div>
 
         <div className="kv-workspace-toolbar-right">
+          {loading && hasAnyProjects && (
+            <span className="kv-workspace-loading" role="status">{t.chatSchedulesLoading}</span>
+          )}
           <div className="kv-workspace-filter-btn-wrap">
             <IconButton
               size="sm"
@@ -768,7 +771,7 @@ export function WorkspaceBoard({
             </section>
           )}
 
-          {projection.matchingCount === 0 && (projection.isFilteringByQuery || pinnedOnly) ? (
+          {!loading && projection.matchingCount === 0 && (projection.isFilteringByQuery || pinnedOnly) ? (
             <div className="kv-workspace-empty" role="status">
               <p>{t.chatWorkspaceBoardNoMatches}</p>
               <Button variant="ghost" size="sm" onClick={() => {
@@ -875,7 +878,7 @@ export function WorkspaceBoard({
                             <div className="kv-workspace-drop-line" aria-hidden="true" />
                           )}
                         </>
-                      ) : (
+                      ) : !loading && (
                         <div className="kv-workspace-lane-empty">
                           {showFilteredFraction ? t.chatWorkspaceBoardLaneNoMatches : t.chatWorkspaceBoardLaneEmpty}
                         </div>

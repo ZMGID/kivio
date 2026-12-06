@@ -106,31 +106,19 @@ function applyOptimisticItemPatches(
   }
 }
 
-async function enrichWorkspacesWithGitStatus(
-  workspaces: readonly WorkspaceBoardEntry[],
-): Promise<WorkspaceBoardEntry[]> {
-  if (!isTauriRuntime() || !workspaces.length) return [...workspaces]
-  return Promise.all(workspaces.map(async ws => {
-    try {
-      const state = await dockApi.gitStatus(ws.path)
-      if (state.status !== 'ready') return ws
-      const detached = state.head === '(detached)' || !state.head
-      const trackedChanged = state.entries.filter(entry => !entry.untracked).length
-      const conflicted = state.entries.filter(entry => entry.conflicted).length
-      return {
-        ...ws,
-        isGitRepo: true,
-        branch: detached ? ws.branch : state.head,
-        detached,
-        changedFiles: trackedChanged,
-        conflictedFiles: conflicted,
-        ahead: state.ahead,
-        behind: state.behind,
-      }
-    } catch {
-      return ws
-    }
-  }))
+function withGitStatus(workspace: WorkspaceBoardEntry, git: WorkspaceBoardEntry): WorkspaceBoardEntry {
+  return {
+    ...workspace,
+    isGitRepo: git.isGitRepo,
+    branch: git.branch,
+    headSha: git.headSha,
+    detached: git.detached,
+    existsOnDisk: git.existsOnDisk,
+    changedFiles: git.changedFiles,
+    conflictedFiles: git.conflictedFiles,
+    ahead: git.ahead,
+    behind: git.behind,
+  }
 }
 
 function hasBackendBoardCandidate(): boolean {
@@ -155,6 +143,7 @@ export function WorkspaceBoardPanel({
   const t = useT()
   const [snapshot, setSnapshot] = useState<WorkspaceBoardSnapshot | null>(null)
   const [availableEditors, setAvailableEditors] = useState<readonly string[]>([])
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [retry, setRetry] = useState(0)
   const loadGenRef = useRef(0)
@@ -168,27 +157,53 @@ export function WorkspaceBoardPanel({
   const loadFallbackCatalogSnapshot = useCallback(async (gen: number) => {
     fallbackConfigRef.current = readFallbackBoardConfig() ?? fallbackConfigRef.current
     fallbackItemsRef.current = readFallbackBoardItems()
-    const [projects, conversations] = await Promise.all([
-      chatApi.getProjects(),
-      chatApi.getConversations(0, Number.MAX_SAFE_INTEGER),
-    ])
-    if (gen !== loadGenRef.current) return
-    const base = buildBoardSnapshotFromCatalog({
+    const build = (
+      projects: Awaited<ReturnType<typeof chatApi.getProjects>>,
+      conversations: Awaited<ReturnType<typeof chatApi.getConversations>>,
+    ) => buildBoardSnapshotFromCatalog({
       projects,
       conversations,
       config: fallbackConfigRef.current,
       itemOverrides: fallbackItemsRef.current,
     })
+    const [projects, conversations] = await Promise.all([
+      chatApi.getProjects().then(projects => {
+        if (gen === loadGenRef.current) setSnapshot(current => current ?? build(projects, []))
+        return projects
+      }),
+      chatApi.getConversations(0, Number.MAX_SAFE_INTEGER),
+    ])
+    if (gen !== loadGenRef.current) return
+    const base = build(projects, conversations)
     setSnapshot(base)
-    const enriched = await enrichWorkspacesWithGitStatus(base.workspaces)
-    if (gen === loadGenRef.current) {
-      setSnapshot(current => current ? { ...current, workspaces: enriched } : { ...base, workspaces: enriched })
-    }
+    if (!isTauriRuntime()) return
+
+    await Promise.allSettled(base.workspaces.map(async ({ id, path }) => {
+      const state = await dockApi.gitStatus(path)
+      if (state.status !== 'ready' || gen !== loadGenRef.current) return
+      const detached = state.head === '(detached)' || !state.head
+      const trackedChanged = state.entries.filter(entry => !entry.untracked).length
+      const conflicted = state.entries.filter(entry => entry.conflicted).length
+      setSnapshot(current => current && {
+        ...current,
+        workspaces: current.workspaces.map(ws => ws.id === id ? {
+          ...ws,
+          isGitRepo: true,
+          branch: detached ? ws.branch : state.head,
+          detached,
+          changedFiles: trackedChanged,
+          conflictedFiles: conflicted,
+          ahead: state.ahead,
+          behind: state.behind,
+        } : ws),
+      })
+    }))
   }, [])
 
   const loadSnapshot = useCallback(async () => {
     const gen = ++loadGenRef.current
     setError('')
+    setLoading(true)
     try {
       if (hasBackendBoardCandidate() && !backendUnsupportedRef.current) {
         try {
@@ -203,9 +218,52 @@ export function WorkspaceBoardPanel({
             }
             migratedRef.current = true
           }
-          const next = await api.workspaceBoardSnapshot()
+          const { cachedGit = [], ...next } = await api.workspaceBoardSnapshot()
           clearLegacyLocalStorageMigration()
-          if (gen === loadGenRef.current) setSnapshot(next)
+          if (gen !== loadGenRef.current) return
+          const catalog = new Map(next.workspaces.map(ws => [ws.id, ws]))
+          const cachedById = new Map(cachedGit.map(ws => [ws.id, ws]))
+          // Restore Git details before scanning and keep already visible cards during refresh.
+          setSnapshot(current => {
+            const previousWorkspaces = current?.workspaces ?? []
+            const retainedProjects = new Set(previousWorkspaces
+              .filter(ws => ws.isRoot && catalog.has(ws.id))
+              .map(ws => ws.projectId))
+            const previous = new Map(previousWorkspaces
+              .filter(ws => retainedProjects.has(ws.projectId))
+              .map(ws => [ws.id, ws]))
+            return {
+              ...next,
+              workspaces: [
+                ...next.workspaces.map(ws => {
+                  const prior = previous.get(ws.id) ?? cachedById.get(ws.id)
+                  return prior ? { ...withGitStatus(ws, prior), existsOnDisk: ws.existsOnDisk } : ws
+                }),
+                ...cachedGit.filter(ws => !catalog.has(ws.id)),
+                ...previousWorkspaces.filter(ws => retainedProjects.has(ws.projectId)
+                  && !catalog.has(ws.id) && !cachedById.has(ws.id) && ws.conversations.length === 0),
+              ],
+            }
+          })
+
+          await Promise.allSettled(next.projects.map(async project => {
+            const discovered = await api.workspaceBoardProjectGit(project.id)
+            if (gen !== loadGenRef.current) return
+            const root = discovered.find(ws => ws.isRoot)
+            if (root && !catalog.has(root.id)) return
+            const byId = new Map(discovered.map(ws => [ws.id, ws]))
+            setSnapshot(current => current && {
+              ...current,
+              workspaces: [
+                ...current.workspaces.flatMap(ws => {
+                  if (ws.projectId !== project.id) return [ws]
+                  const base = catalog.get(ws.id)
+                  return base ? [withGitStatus(ws, byId.get(ws.id) ?? base)] : []
+                }),
+                ...discovered.filter(ws => !catalog.has(ws.id)),
+              ],
+            })
+          }))
           return
         } catch (err) {
           if (!isMissingWorkspaceBoardCommand(err)) throw err
@@ -217,6 +275,8 @@ export function WorkspaceBoardPanel({
       await loadFallbackCatalogSnapshot(gen)
     } catch (err) {
       if (gen === loadGenRef.current) setError(String(err))
+    } finally {
+      if (gen === loadGenRef.current) setLoading(false)
     }
   }, [loadFallbackCatalogSnapshot])
 
@@ -306,7 +366,7 @@ export function WorkspaceBoardPanel({
     if (hasBackendBoardCandidate() && !backendUnsupportedRef.current) {
       try {
         const result = await api.workspaceBoardCreateWorkspace(input)
-        await loadSnapshot()
+        void loadSnapshot()
         if (result.conversationId && input.openChat !== false) {
           onOpenConversation(result.conversationId)
         }
@@ -334,7 +394,7 @@ export function WorkspaceBoardPanel({
           status: input.status,
           displayName: input.displayName,
         }])
-        await loadSnapshot()
+        void loadSnapshot()
         if (input.openChat !== false) onOpenConversation(conv.id)
         return {
           workspaceId: wsId,
@@ -377,7 +437,7 @@ export function WorkspaceBoardPanel({
       availableEditors={availableEditors}
       activeConversationIds={activeConversationIds}
       waitingConversations={waitingConversations}
-      loading={snapshot === null}
+      loading={loading}
       onOpenConversation={onOpenConversation}
       onNewProjectChat={onNewProjectChat}
       onUpdateConfig={handleUpdateConfig}

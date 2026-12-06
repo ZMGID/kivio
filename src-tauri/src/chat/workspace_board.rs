@@ -3,15 +3,16 @@
 //! 负责：
 //! - 看板状态列定义（名称、色调、图标、顺序）、列宽、排序与显示偏好的规范化与持久化（`{app_data_dir}/workspace_board.json`）；
 //! - 单个或批量工作区卡片元数据（所属状态列、置顶、手动顺序、显示别名、备注、归档）的原子更新与删除列回退迁移；
-//! - 汇总已登记项目、磁盘 Git 工作树（`git worktree list --porcelain`）与关联项目对话，输出前端直接消费的完整看板快照；
+//! - 汇总已登记项目、磁盘 Git 工作树（`git worktree list --porcelain`）与关联项目对话，先输出目录与对话快照，再按项目返回 Git 工作树与状态；
 //! - 从看板列或现有工作树一键创建新工作树 / 新对话，并写入目标列状态。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
@@ -21,7 +22,7 @@ use crate::chat::storage::{self, atomic_write};
 use crate::chat::types::{
     AgentRuntimeConfig, ChatProject, ConversationListItem, ConversationWorktree,
 };
-use crate::dock::git::DiscoveredGitWorktree;
+use crate::dock::git::{self, DiscoveredGitWorktree};
 use crate::state::AppState;
 
 pub const WORKSPACE_BOARD_CHANGED_EVENT: &str = "workspace-board-changed";
@@ -463,6 +464,8 @@ pub struct WorkspaceBoardSnapshot {
     pub config: WorkspaceBoardConfig,
     pub projects: Vec<ChatProject>,
     pub workspaces: Vec<WorkspaceBoardEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cached_git: Vec<WorkspaceBoardEntry>,
 }
 
 pub fn compose_workspace_id(project_id: &str, path: &str) -> String {
@@ -584,274 +587,140 @@ fn lookup_item_meta<'a>(
         .or_else(|| legacy_raw_id.and_then(|legacy| items.get(legacy)))
 }
 
+fn workspace_entry(
+    board: &PersistedWorkspaceBoardFile,
+    project: &ChatProject,
+    raw_path: &str,
+    path: String,
+    is_root: bool,
+    exists_on_disk: bool,
+) -> WorkspaceBoardEntry {
+    let id = compose_workspace_id(&project.id, &path);
+    let legacy_id = (raw_path != path).then(|| compose_workspace_id(&project.id, raw_path));
+    let meta = lookup_item_meta(&board.items, &id, legacy_id.as_deref());
+    let last_activity_at = meta.map_or(0, |m| m.updated_at);
+    WorkspaceBoardEntry {
+        id,
+        project_id: project.id.clone(),
+        project_name: project.name.clone(),
+        project_color: project.color.clone(),
+        exists_on_disk,
+        path,
+        is_root,
+        is_git_repo: !is_root,
+        branch: None,
+        head_sha: None,
+        detached: false,
+        changed_files: 0,
+        conflicted_files: 0,
+        ahead: 0,
+        behind: 0,
+        status: resolve_workspace_status(
+            meta.and_then(|m| m.status.as_deref()),
+            &board.config.statuses,
+        ),
+        pinned: meta.is_some_and(|m| m.pinned),
+        manual_order: meta.and_then(|m| m.manual_order),
+        display_name: meta.and_then(|m| m.display_name.clone()),
+        comment: meta.and_then(|m| m.comment.clone()),
+        archived: meta.is_some_and(|m| m.archived),
+        last_activity_at: if is_root {
+            last_activity_at.max(project.updated_at)
+        } else {
+            last_activity_at
+        },
+        conversations: Vec::new(),
+    }
+}
+
 fn build_snapshot_sync(app: &AppHandle) -> Result<WorkspaceBoardSnapshot, String> {
     let board_file = {
         let _guard = board_mutation_lock();
         read_board_file(&board_file_path(app)?)?
     };
-    let all_projects = storage::get_projects(app)?;
-    let conv_index = storage::load_index_or_scan(app)?;
-
-    let active_projects: Vec<(ChatProject, String, String)> = all_projects
+    // Legacy folders without a registered root cannot appear on the board.
+    let projects: Vec<_> = storage::load_project_index(app)?
+        .projects
         .into_iter()
-        .filter_map(|project| {
-            let raw = project.root_path.as_deref()?.trim();
-            if raw.is_empty() {
-                return None;
-            }
-            let normalized = normalize_workspace_path(raw);
-            if normalized.is_empty() {
-                return None;
-            }
-            let raw_owned = raw.to_string();
-            Some((project, raw_owned, normalized))
-        })
+        .filter(|project| project.root_path.is_some())
         .collect();
-
-    // 并行探测各项目的 Git worktrees 与状态，避免串行阻塞。
-    let git_by_project_id: HashMap<String, Option<Vec<DiscoveredGitWorktree>>> =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = active_projects
-                .iter()
-                .map(|(project, _, normalized_root)| {
-                    let project_id = project.id.clone();
-                    let root = normalized_root.clone();
-                    scope.spawn(move || {
-                        (
-                            project_id,
-                            crate::dock::git::list_repo_worktrees_summary(&root),
-                        )
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .collect()
-        });
+    let conv_index = storage::load_index_or_scan(app)?;
 
     let mut by_project_name = HashMap::new();
     let mut project_roots = HashMap::new();
-    for (project, raw_root, normalized_root) in &active_projects {
+    let mut workspaces = HashMap::new();
+    let mut cached_git = Vec::new();
+    let cache_dir = workspace_git_cache_dir(app);
+    for project in &projects {
+        let Some(raw_root) = project.root_path.as_deref() else {
+            continue;
+        };
+        let path = normalize_workspace_path(raw_root);
         by_project_name.insert(project.name.as_str(), project.id.as_str());
-        project_roots.insert(
-            project.id.as_str(),
-            (project, raw_root.as_str(), normalized_root.as_str()),
-        );
-    }
-
-    // 初始化工作区表：主目录 + Git 发现的所有附加 worktree
-    let mut workspace_map: HashMap<String, WorkspaceBoardEntry> = HashMap::new();
-    let mut workspace_order_keys: Vec<String> = Vec::new();
-
-    for (project, raw_root, normalized_root) in &active_projects {
-        let root_id = compose_workspace_id(&project.id, normalized_root);
-        let legacy_root_id = (raw_root != normalized_root)
-            .then(|| compose_workspace_id(&project.id, raw_root));
-        let discovered = git_by_project_id
-            .get(&project.id)
-            .and_then(|opt| opt.as_ref());
-
-        let root_git = discovered.and_then(|list| {
-            list.iter()
-                .find(|wt| normalize_workspace_path(&wt.path) == *normalized_root)
-                .or_else(|| list.iter().find(|wt| wt.is_primary))
-        });
-
-        let root_meta = lookup_item_meta(
-            &board_file.items,
-            &root_id,
-            legacy_root_id.as_deref(),
-        );
-        workspace_order_keys.push(root_id.clone());
-        workspace_map.insert(
-            root_id.clone(),
-            WorkspaceBoardEntry {
-                id: root_id,
-                project_id: project.id.clone(),
-                project_name: project.name.clone(),
-                project_color: project.color.clone(),
-                path: normalized_root.clone(),
-                is_root: true,
-                is_git_repo: discovered.is_some(),
-                branch: root_git.and_then(|g| g.branch.clone()),
-                head_sha: root_git.and_then(|g| g.head_sha.clone()),
-                detached: root_git.is_some_and(|g| g.detached),
-                exists_on_disk: Path::new(normalized_root).is_dir(),
-                changed_files: root_git.map_or(0, |g| g.changed_files),
-                conflicted_files: root_git.map_or(0, |g| g.conflicted_files),
-                ahead: root_git.map_or(0, |g| g.ahead),
-                behind: root_git.map_or(0, |g| g.behind),
-                status: resolve_workspace_status(
-                    root_meta.and_then(|m| m.status.as_deref()),
-                    &board_file.config.statuses,
-                ),
-                pinned: root_meta.is_some_and(|m| m.pinned),
-                manual_order: root_meta.and_then(|m| m.manual_order),
-                display_name: root_meta.and_then(|m| m.display_name.clone()),
-                comment: root_meta.and_then(|m| m.comment.clone()),
-                archived: root_meta.is_some_and(|m| m.archived),
-                last_activity_at: root_meta
-                    .map(|m| m.updated_at)
-                    .unwrap_or(0)
-                    .max(project.updated_at),
-                conversations: Vec::new(),
-            },
-        );
-
-        if let Some(worktrees) = discovered {
-            for wt in worktrees {
-                let wt_norm = normalize_workspace_path(&wt.path);
-                if wt_norm.is_empty() || wt_norm == *normalized_root {
-                    continue;
-                }
-                let wt_id = compose_workspace_id(&project.id, &wt_norm);
-                if workspace_map.contains_key(&wt_id) {
-                    continue;
-                }
-                let legacy_wt_id = (wt.path != wt_norm)
-                    .then(|| compose_workspace_id(&project.id, &wt.path));
-                let meta = lookup_item_meta(
-                    &board_file.items,
-                    &wt_id,
-                    legacy_wt_id.as_deref(),
-                );
-                // 已被 Git 标记 prunable 且磁盘目录已删除、也没有关联对话的工作树后面若无对话则跳过。
-                if wt.prunable && !wt.exists_on_disk && meta.is_none() {
-                    continue;
-                }
-                workspace_order_keys.push(wt_id.clone());
-                workspace_map.insert(
-                    wt_id.clone(),
-                    WorkspaceBoardEntry {
-                        id: wt_id,
-                        project_id: project.id.clone(),
-                        project_name: project.name.clone(),
-                        project_color: project.color.clone(),
-                        path: wt_norm,
-                        is_root: false,
-                        is_git_repo: true,
-                        branch: wt.branch.clone(),
-                        head_sha: wt.head_sha.clone(),
-                        detached: wt.detached,
-                        exists_on_disk: wt.exists_on_disk,
-                        changed_files: wt.changed_files,
-                        conflicted_files: wt.conflicted_files,
-                        ahead: wt.ahead,
-                        behind: wt.behind,
-                        status: resolve_workspace_status(
-                            meta.and_then(|m| m.status.as_deref()),
-                            &board_file.config.statuses,
-                        ),
-                        pinned: meta.is_some_and(|m| m.pinned),
-                        manual_order: meta.and_then(|m| m.manual_order),
-                        display_name: meta.and_then(|m| m.display_name.clone()),
-                        comment: meta.and_then(|m| m.comment.clone()),
-                        archived: meta.is_some_and(|m| m.archived),
-                        last_activity_at: meta.map_or(0, |m| m.updated_at),
-                        conversations: Vec::new(),
-                    },
-                );
-            }
+        project_roots.insert(project.id.as_str(), (project, path.clone()));
+        let root_exists = Path::new(&path).is_dir();
+        let root = workspace_entry(&board_file, project, raw_root, path, true, root_exists);
+        if let Some(cached) = cache_dir.as_ref().and_then(|dir| {
+            read_project_git_cache(&project_git_cache_path(dir, &project.id), &root.path)
+        }) {
+            cached_git.extend(project_git_workspaces(
+                &board_file,
+                project,
+                root.clone(),
+                cached.worktrees,
+            ));
         }
+        workspaces.insert(root.id.clone(), root);
     }
 
-    // 归入各工作区的对话（同时补齐已被移除 git worktree 但仍有历史对话的工作区）
     for conv in &conv_index.conversations {
         if conv.archived || conv.set_id.is_some() || conv.bot_id.is_some() {
             continue;
         }
-        let resolved_project_id = conv
-            .project_id
-            .as_deref()
-            .or_else(|| {
-                conv.folder
-                    .as_deref()
-                    .map(str::trim)
-                    .and_then(|folder| by_project_name.get(folder).copied())
-            });
-        let Some(project_id) = resolved_project_id else {
-            continue;
-        };
-        let Some((project, _, normalized_root)) = project_roots.get(project_id).copied() else {
+        let resolved_project_id = conv.project_id.as_deref().or_else(|| {
+            conv.folder
+                .as_deref()
+                .map(str::trim)
+                .and_then(|folder| by_project_name.get(folder).copied())
+        });
+        let Some((project, root)) = resolved_project_id.and_then(|id| project_roots.get(id)) else {
             continue;
         };
 
-        let target_id = match conv.worktree.as_ref() {
-            Some(wt) if !wt.path.trim().is_empty() => {
-                let wt_norm = normalize_workspace_path(&wt.path);
-                if wt_norm.is_empty() || wt_norm == normalized_root {
-                    compose_workspace_id(&project.id, normalized_root)
-                } else {
-                    let wt_id = compose_workspace_id(&project.id, &wt_norm);
-                    if !workspace_map.contains_key(&wt_id) {
-                        let raw_trimmed = wt.path.trim();
-                        let legacy_id = (raw_trimmed != wt_norm)
-                            .then(|| compose_workspace_id(&project.id, raw_trimmed));
-                        let meta = lookup_item_meta(
-                            &board_file.items,
-                            &wt_id,
-                            legacy_id.as_deref(),
-                        );
-                        workspace_order_keys.push(wt_id.clone());
-                        workspace_map.insert(
-                            wt_id.clone(),
-                            WorkspaceBoardEntry {
-                                id: wt_id.clone(),
-                                project_id: project.id.clone(),
-                                project_name: project.name.clone(),
-                                project_color: project.color.clone(),
-                                path: wt_norm.clone(),
-                                is_root: false,
-                                is_git_repo: true,
-                                branch: (!wt.branch.trim().is_empty())
-                                    .then(|| wt.branch.trim().to_string()),
-                                head_sha: None,
-                                detached: false,
-                                exists_on_disk: Path::new(&wt_norm).is_dir(),
-                                changed_files: 0,
-                                conflicted_files: 0,
-                                ahead: 0,
-                                behind: 0,
-                                status: resolve_workspace_status(
-                                    meta.and_then(|m| m.status.as_deref()),
-                                    &board_file.config.statuses,
-                                ),
-                                pinned: meta.is_some_and(|m| m.pinned),
-                                manual_order: meta.and_then(|m| m.manual_order),
-                                display_name: meta.and_then(|m| m.display_name.clone()),
-                                comment: meta.and_then(|m| m.comment.clone()),
-                                archived: meta.is_some_and(|m| m.archived),
-                                last_activity_at: meta.map_or(0, |m| m.updated_at),
-                                conversations: Vec::new(),
-                            },
-                        );
-                    }
-                    wt_id
-                }
-            }
-            _ => compose_workspace_id(&project.id, normalized_root),
+        let worktree = conv.worktree.as_ref().and_then(|wt| {
+            let path = normalize_workspace_path(&wt.path);
+            (!path.is_empty() && path != *root).then_some((wt, path))
+        });
+        let entry = if let Some((wt, path)) = worktree {
+            let id = compose_workspace_id(&project.id, &path);
+            workspaces.entry(id).or_insert_with(|| {
+                let exists = Path::new(&path).is_dir();
+                let mut entry =
+                    workspace_entry(&board_file, project, wt.path.trim(), path, false, exists);
+                let branch = wt.branch.trim();
+                entry.branch = (!branch.is_empty()).then(|| branch.to_string());
+                entry
+            })
+        } else {
+            let Some(entry) = workspaces.get_mut(&compose_workspace_id(&project.id, root)) else {
+                continue;
+            };
+            entry
         };
-
-        if let Some(entry) = workspace_map.get_mut(&target_id) {
-            entry.last_activity_at = entry.last_activity_at.max(conv.updated_at);
-            entry.conversations.push(WorkspaceBoardConversation::from(conv));
-        }
+        entry.last_activity_at = entry.last_activity_at.max(conv.updated_at);
+        entry
+            .conversations
+            .push(WorkspaceBoardConversation::from(conv));
     }
 
-    let mut workspaces: Vec<WorkspaceBoardEntry> = workspace_order_keys
-        .into_iter()
-        .filter_map(|key| workspace_map.remove(&key))
-        .collect();
-
+    let mut workspaces: Vec<_> = workspaces.into_values().collect();
     for ws in &mut workspaces {
-        ws.conversations
-            .sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
-        if let Some(latest_conv) = ws.conversations.first() {
-            ws.last_activity_at = ws.last_activity_at.max(latest_conv.updated_at);
-        }
+        ws.conversations.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
     }
-
     workspaces.sort_by(|a, b| {
         b.last_activity_at
             .cmp(&a.last_activity_at)
@@ -859,13 +728,181 @@ fn build_snapshot_sync(app: &AppHandle) -> Result<WorkspaceBoardSnapshot, String
             .then_with(|| b.is_root.cmp(&a.is_root))
             .then_with(|| a.path.cmp(&b.path))
     });
-
-    let projects = active_projects.into_iter().map(|(p, _, _)| p).collect();
     Ok(WorkspaceBoardSnapshot {
         config: board_file.config,
         projects,
         workspaces,
+        cached_git,
     })
+}
+
+fn apply_worktree_git(entry: &mut WorkspaceBoardEntry, git: &DiscoveredGitWorktree) {
+    entry.branch.clone_from(&git.branch);
+    entry.head_sha.clone_from(&git.head_sha);
+    entry.detached = git.detached;
+    entry.changed_files = git.changed_files;
+    entry.conflicted_files = git.conflicted_files;
+    entry.ahead = git.ahead;
+    entry.behind = git.behind;
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct ProjectGitCache {
+    root_path: String,
+    worktrees: Vec<BoardGitWorktree>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct BoardGitWorktree {
+    path: String,
+    git: DiscoveredGitWorktree,
+}
+
+fn workspace_git_cache_dir(app: &AppHandle) -> Option<PathBuf> {
+    Some(app.path().app_cache_dir().ok()?.join("workspace-board"))
+}
+
+fn project_git_cache_path(cache_dir: &Path, project_id: &str) -> PathBuf {
+    cache_dir.join(format!(
+        "{:x}.v1.json",
+        Sha256::digest(project_id.as_bytes())
+    ))
+}
+
+fn read_project_git_cache(path: &Path, root_path: &str) -> Option<ProjectGitCache> {
+    let cached: ProjectGitCache = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    (cached.root_path == root_path).then_some(cached)
+}
+
+fn project_git_scan_lock(project_id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks.get(project_id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(project_id.to_string(), Arc::downgrade(&lock));
+    lock
+}
+
+fn refresh_project_git_cache(
+    cache_path: Option<&Path>,
+    root_path: &str,
+) -> Result<ProjectGitCache, String> {
+    let previous = cache_path.and_then(|path| read_project_git_cache(path, root_path));
+    let by_path: HashMap<_, _> = previous
+        .iter()
+        .flat_map(|cached| &cached.worktrees)
+        .map(|worktree| (worktree.path.as_str(), &worktree.git))
+        .collect();
+    let worktrees = git::list_repo_worktrees(root_path)?
+        .into_iter()
+        .map(|mut git| {
+            let path = normalize_workspace_path(&git.path);
+            if git::refresh_worktree_status(&mut git).is_err() {
+                if let Some(prior) = by_path
+                    .get(path.as_str())
+                    .filter(|prior| prior.head_sha == git.head_sha && prior.branch == git.branch)
+                {
+                    git.changed_files = prior.changed_files;
+                    git.conflicted_files = prior.conflicted_files;
+                    git.ahead = prior.ahead;
+                    git.behind = prior.behind;
+                }
+            }
+            BoardGitWorktree { path, git }
+        })
+        .collect();
+    let refreshed = ProjectGitCache {
+        root_path: root_path.to_string(),
+        worktrees,
+    };
+    if previous.as_ref() != Some(&refreshed) {
+        if let Some(path) = cache_path {
+            let result = serde_json::to_vec(&refreshed)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| {
+                    storage::atomic_write_bytes(path, &bytes, "workspace board Git cache")
+                });
+            if let Err(error) = result {
+                eprintln!("Could not save workspace board Git cache: {error}");
+            }
+        }
+    }
+    Ok(refreshed)
+}
+
+fn project_git_workspaces(
+    board: &PersistedWorkspaceBoardFile,
+    project: &ChatProject,
+    mut root: WorkspaceBoardEntry,
+    worktrees: Vec<BoardGitWorktree>,
+) -> Vec<WorkspaceBoardEntry> {
+    if worktrees.is_empty() {
+        return Vec::new();
+    }
+    root.is_git_repo = true;
+    let root_git = worktrees
+        .iter()
+        .find(|worktree| worktree.path == root.path)
+        .or_else(|| worktrees.iter().find(|worktree| worktree.git.is_primary));
+    if let Some(worktree) = root_git {
+        apply_worktree_git(&mut root, &worktree.git);
+    }
+
+    let mut seen = HashSet::from([root.id.clone()]);
+    let mut entries = vec![root];
+    for BoardGitWorktree { path, git } in worktrees {
+        if path.is_empty() {
+            continue;
+        }
+        let mut entry = workspace_entry(board, project, &git.path, path, false, git.exists_on_disk);
+        if !seen.insert(entry.id.clone()) {
+            continue;
+        }
+        // Historical conversations still surface a prunable worktree via the initial catalog.
+        if git.prunable && !git.exists_on_disk {
+            let legacy_id =
+                (git.path != entry.path).then(|| compose_workspace_id(&project.id, &git.path));
+            if lookup_item_meta(&board.items, &entry.id, legacy_id.as_deref()).is_none() {
+                continue;
+            }
+        }
+        apply_worktree_git(&mut entry, &git);
+        entries.push(entry);
+    }
+    entries
+}
+
+fn load_project_git(app: &AppHandle, project_id: &str) -> Result<Vec<WorkspaceBoardEntry>, String> {
+    // Serialize refreshes for this project; the first-paint cache read uses the atomic file directly.
+    let lock = project_git_scan_lock(project_id);
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let project = storage::find_project_by_id(app, project_id)?;
+    let Some(raw_root) = project.root_path.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let root_path = normalize_workspace_path(raw_root);
+    let cache_path =
+        workspace_git_cache_dir(app).map(|dir| project_git_cache_path(&dir, project_id));
+    let discovered = refresh_project_git_cache(cache_path.as_deref(), &root_path)?;
+    let board = {
+        let _guard = board_mutation_lock();
+        read_board_file(&board_file_path(app)?)?
+    };
+
+    let root_exists = Path::new(&root_path).is_dir();
+    let root = workspace_entry(&board, &project, raw_root, root_path, true, root_exists);
+    Ok(project_git_workspaces(
+        &board,
+        &project,
+        root,
+        discovered.worktrees,
+    ))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -904,6 +941,16 @@ pub async fn workspace_board_snapshot(app: AppHandle) -> Result<WorkspaceBoardSn
     tauri::async_runtime::spawn_blocking(move || build_snapshot_sync(&app))
         .await
         .map_err(|e| format!("workspace_board_snapshot join: {e}"))?
+}
+
+#[tauri::command]
+pub async fn workspace_board_project_git(
+    app: AppHandle,
+    project_id: String,
+) -> Result<Vec<WorkspaceBoardEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || load_project_git(&app, &project_id))
+        .await
+        .map_err(|e| format!("workspace_board_project_git join: {e}"))?
 }
 
 #[tauri::command]
@@ -1022,7 +1069,8 @@ pub async fn workspace_board_create_workspace(
             {
                 Some(explicit) => explicit.to_string(),
                 None => tauri::async_runtime::spawn_blocking(move || {
-                    crate::dock::git::list_repo_worktrees_summary(&norm_for_git)
+                    git::list_repo_worktrees(&norm_for_git)
+                        .ok()
                         .and_then(|list| {
                             list.into_iter()
                                 .find(|item| normalize_workspace_path(&item.path) == norm_for_git)
@@ -1120,6 +1168,76 @@ pub async fn workspace_board_create_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_cache_preserves_worktrees_during_git_failure_and_reconciles_the_next_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let worktree = temp.path().join("worktree");
+        let cache_path = project_git_cache_path(&temp.path().join("cache"), "proj_test");
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Board Test",
+                    "-c",
+                    "user.email=board@example.test",
+                ])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", temp.path().join("git-config"))
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.join("tracked.txt"), "original").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&["commit", "-m", "initial"]);
+        git(&[
+            "worktree",
+            "add",
+            "-b",
+            "feature",
+            worktree.to_str().unwrap(),
+        ]);
+        fs::write(worktree.join("tracked.txt"), "changed").unwrap();
+
+        let root = normalize_workspace_path(repo.to_str().unwrap());
+        refresh_project_git_cache(Some(&cache_path), &root).unwrap();
+        let reopened = read_project_git_cache(&cache_path, &root).unwrap();
+        assert_eq!(reopened.worktrees.len(), 2);
+        assert!(reopened.worktrees.iter().any(|worktree| {
+            worktree.git.branch.as_deref() == Some("feature") && worktree.git.changed_files == 1
+        }));
+        assert!(read_project_git_cache(&cache_path, worktree.to_str().unwrap()).is_none());
+
+        let git_dir = repo.join(".git");
+        let moved_git_dir = temp.path().join("repo-git");
+        fs::rename(&git_dir, &moved_git_dir).unwrap();
+        fs::write(&git_dir, "gitdir: ../unavailable\n").unwrap();
+        assert!(refresh_project_git_cache(Some(&cache_path), &root).is_err());
+        assert_eq!(read_project_git_cache(&cache_path, &root), Some(reopened));
+        fs::remove_file(&git_dir).unwrap();
+        fs::rename(&moved_git_dir, &git_dir).unwrap();
+
+        git(&["worktree", "remove", "--force", worktree.to_str().unwrap()]);
+        refresh_project_git_cache(Some(&cache_path), &root).unwrap();
+        let reconciled = read_project_git_cache(&cache_path, &root).unwrap();
+        assert_eq!(reconciled.worktrees.len(), 1);
+        assert_eq!(reconciled.worktrees[0].git.branch.as_deref(), Some("main"));
+
+        fs::write(&cache_path, "malformed JSON").unwrap();
+        assert!(read_project_git_cache(&cache_path, &root).is_none());
+        refresh_project_git_cache(Some(&cache_path), &root).unwrap();
+        assert_eq!(read_project_git_cache(&cache_path, &root), Some(reconciled));
+    }
 
     #[test]
     fn normalizes_statuses_with_unique_slugs_and_defaults() {

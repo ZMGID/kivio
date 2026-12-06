@@ -759,6 +759,7 @@ pub fn run() {
             chat::commands::worktree::chat_create_conversation_worktree,
             chat::commands::worktree::chat_generate_commit_message,
             chat::workspace_board::workspace_board_snapshot,
+            chat::workspace_board::workspace_board_project_git,
             chat::workspace_board::workspace_board_update_config,
             chat::workspace_board::workspace_board_update_items,
             chat::workspace_board::workspace_board_create_workspace,

@@ -634,9 +634,9 @@ export function CreateWorkspaceDialog({
   const effectiveMode = isGitRepo ? mode : 'root'
 
   useEffect(() => {
-    setMode(rootGitByProjectId.get(projectId) ? 'new_worktree' : 'root')
+    setMode(isGitRepo ? 'new_worktree' : 'root')
     setBaseBranch('')
-  }, [projectId, rootGitByProjectId])
+  }, [projectId, isGitRepo])
 
   useEffect(() => {
     const rootPath = (selectedProject?.root_path ?? selectedProject?.rootPath)?.trim()

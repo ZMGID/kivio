@@ -52,8 +52,9 @@ import type {
   CreateBoardWorkspaceResult,
   WorkspaceBoardConfig,
   WorkspaceBoardConfigPatch,
+  WorkspaceBoardEntry,
   WorkspaceBoardItemPatch,
-  WorkspaceBoardSnapshot,
+  WorkspaceBoardSnapshotResponse,
 } from './workspaceBoardContracts'
 import { normalizeGitDiffStat, normalizeGitRepoState, type GitSnapshot } from './dockContracts'
 import type { ThemeDefinition } from '../theme/types'
@@ -2898,7 +2899,9 @@ export const api = {
     on<BotsSnapshot>('bots-changed', (payload) => listener(payload)),
 
   // ========== 工作区看板（Workspace Board） ==========
-  workspaceBoardSnapshot: () => invoke<WorkspaceBoardSnapshot>('workspace_board_snapshot'),
+  workspaceBoardSnapshot: () => invoke<WorkspaceBoardSnapshotResponse>('workspace_board_snapshot'),
+  workspaceBoardProjectGit: (projectId: string) =>
+    invoke<WorkspaceBoardEntry[]>('workspace_board_project_git', { projectId }),
   workspaceBoardUpdateConfig: (patch: WorkspaceBoardConfigPatch) =>
     invoke<WorkspaceBoardConfig>('workspace_board_update_config', { patch }),
   workspaceBoardUpdateItems: (updates: WorkspaceBoardItemPatch[]) =>

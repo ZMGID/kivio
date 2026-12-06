@@ -117,6 +117,10 @@ export interface WorkspaceBoardSnapshot {
   workspaces: WorkspaceBoardEntry[]
 }
 
+export interface WorkspaceBoardSnapshotResponse extends WorkspaceBoardSnapshot {
+  cachedGit?: WorkspaceBoardEntry[]
+}
+
 export interface CreateBoardWorkspaceInput {
   projectId: string
   mode: 'new_worktree' | 'existing_worktree' | 'root'
