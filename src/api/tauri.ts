@@ -1416,6 +1416,8 @@ export type Settings = {
   imageArchivePath?: string
   /** 收藏并置顶的模型键（"providerId:model"）；顺序即置顶顺序。chat 模型选择器用。 */
   favoriteModels: string[]
+  /** 已查看过的重大版本更新弹窗 ID 列表 */
+  seenReleaseHighlights?: string[]
 }
 
 /** Monotonic identity for one canonical settings snapshot.
@@ -2009,6 +2011,9 @@ export const api = {
   /** 轻量持久化收藏模型；后端返回最终 canonical Settings 供缓存原样采用。 */
   setFavoriteModels: (models: string[]) =>
     invoke<SettingsSnapshot>('set_favorite_models', { models }).then(normalizeSettingsSnapshot),
+  /** 轻量记录已读的重大版本更新弹窗 ID；后端追加去重并返回最新 canonical Settings。 */
+  markReleaseHighlightsSeen: (ids: string[]) =>
+    invoke<SettingsSnapshot>('mark_release_highlights_seen', { ids }).then(normalizeSettingsSnapshot),
   /** 轻量持久化快速翻译卡宽度（拖拽缩放记忆；高度始终自动）。 */
   setTranslateCardSize: (width: number) =>
     invoke<SettingsSnapshot>('set_translate_card_size', { width }).then(normalizeSettingsSnapshot),
@@ -2821,6 +2826,10 @@ export const api = {
   /** 启动时若发现新版，后端 emit 此事件让 Settings UI 自动展示更新提示 */
   onUpdateAvailable: (listener: (info: UpdateInfo) => void) =>
     on<UpdateInfo>('update-available', (payload) => listener(payload)),
+
+  /** 主聊天窗口被再次呼出（例如后台驻留时从托盘/快捷键重新打开页面）时触发 */
+  onChatOpenRequest: (listener: (payload: void) => void) =>
+    on<void>('chat-open-request', (payload) => listener(payload)),
 
   // ========== RapidOCR 离线 OCR ==========
 

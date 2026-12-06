@@ -1,7 +1,7 @@
 import { FolderIcon as Folder } from '../components/FileIcon'
 import { SidebarNavItem as NavRow } from '../components/SidebarNavItem'
 import { notifyError } from '../components/appNoticeStore'
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { save } from '@tauri-apps/plugin-dialog'
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Settings, SquarePen } from 'lucide-react'
@@ -24,8 +24,8 @@ import { SidebarAccountMenu } from './SidebarAccountMenu'
 import { VoiceTrigger } from './voice/VoiceTrigger'
 import { getSettingsCached, peekSettingsSnapshot } from '../api/settingsCache'
 import { IconButton } from '../components/Button'
-import { api } from '../api/tauri'
 import { Select } from '../settings/public/controls'
+import { getSharedAppUpdateStore } from '../settings/public/updates'
 import { chatApi, type SidebarConversations } from './api'
 import { applyIdOrder, moveIdToIndex } from '../utils/pointerReorder'
 import { useInsertionReorder } from '../utils/insertionReorder'
@@ -249,32 +249,30 @@ function SidebarUserFooter({
   const rowRef = useRef<HTMLDivElement>(null)
   const t = i18n[lang]
 
-  const [updateAvailable, setUpdateAvailable] = useState(false)
+  const updateStore = getSharedAppUpdateStore()
+  const updateSnapshot = useSyncExternalStore(
+    updateStore.subscribe,
+    updateStore.getSnapshot,
+    updateStore.getSnapshot,
+  )
+  const updateAvailable =
+    (updateSnapshot.status === 'available' && Boolean(updateSnapshot.info?.available) && !updateSnapshot.info?.checkFailed)
+    || updateSnapshot.downloadState === 'downloading'
+    || updateSnapshot.downloadState === 'downloaded'
 
   useEffect(() => {
     let cancelled = false
-    let unlisten: (() => void) | undefined
-    let receivedEvent = false
     void (async () => {
       try {
-        const dispose = await api.onUpdateAvailable((info) => {
-          if (cancelled) return
-          receivedEvent = true
-          setUpdateAvailable(info.available && !info.checkFailed)
-        })
-        if (cancelled) { dispose(); return }
-        unlisten = dispose
         const settings = await getSettingsCached()
-        if (cancelled || settings.autoCheckUpdate === false) return
-        // The sidebar may mount after the startup notification has already fired.
-        const info = await api.checkUpdate()
-        if (!cancelled && !receivedEvent) setUpdateAvailable(info.available && !info.checkFailed)
+        if (cancelled) return
+        updateStore.syncAutoCheck(settings.autoCheckUpdate !== false)
       } catch {
         // An unavailable check must not advertise a new version.
       }
     })()
-    return () => { cancelled = true; unlisten?.() }
-  }, [])
+    return () => { cancelled = true }
+  }, [updateStore])
 
   const toggleMenu = () => {
     if (menuRect) {
@@ -320,6 +318,10 @@ function SidebarUserFooter({
             label={lang === 'zh' ? '发现新版本' : 'Update available'}
             onClick={() => {
               setMenuRect(null)
+              if (!settingsActive && (updateSnapshot.cardCollapsed || updateSnapshot.cardDismissedForSession)) {
+                updateStore.revealCard()
+                return
+              }
               onOpenSettings('about')
             }}
           >

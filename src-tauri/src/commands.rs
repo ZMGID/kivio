@@ -155,6 +155,23 @@ pub(crate) fn set_favorite_models(
     })
 }
 
+/// 轻量记录已读的重大版本更新弹窗 ID（追加去重，不重跑热键/托盘重注册）。
+#[tauri::command]
+pub(crate) fn mark_release_highlights_seen(
+    app: AppHandle,
+    state: State<AppState>,
+    ids: Vec<String>,
+) -> Result<SettingsSnapshot, SettingsError> {
+    let incoming = dedup_preserve_order(ids);
+    update_settings(&app, &state, move |settings| {
+        let mut combined = settings.seen_release_highlights.clone();
+        combined.extend(incoming);
+        settings.seen_release_highlights =
+            crate::settings::normalize_release_highlight_ids(combined);
+        Ok(())
+    })
+}
+
 /// 轻量持久化快速翻译卡宽度（拖拽缩放的记忆；高度始终自动不持久化）。
 /// 与 set_favorite_models 同理：不走 apply_settings 的热键/托盘重应用。
 /// clamp 到 360–720 与设置页一致。

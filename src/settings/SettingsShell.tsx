@@ -103,6 +103,8 @@ export interface SettingsShellProps {
   renderSessionCenter?: (lang: Lang) => ReactNode
   renderPluginCenter?: (lang: Lang) => ReactNode
   renderReleaseNotes: (markdown: string) => ReactNode
+  onOpenReleaseHighlights?: (appVersion: string) => void
+  resolveReleaseHighlightsLabel?: (appVersion: string, lang: Lang) => string | undefined
 }
 
 export interface SettingsShellHandle {
@@ -146,7 +148,7 @@ function resolveEffectiveChatMaxOutput(settings: SettingsData, fallbackTokens: n
  * 设置面板主组件（standalone / embedded 双宿主）
  */
 export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>(function SettingsShell(
-  { variant, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, onTabChange, hideNav = false, navFooter, renderSessionCenter, renderPluginCenter, renderReleaseNotes },
+  { variant, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, onTabChange, hideNav = false, navFooter, renderSessionCenter, renderPluginCenter, renderReleaseNotes, onOpenReleaseHighlights, resolveReleaseHighlightsLabel },
   ref,
 ) {
   const onSettingsChangeRef = useRef(onSettingsChange)
@@ -1379,11 +1381,19 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             )}
 
             {/* ===== 关于标签页 ===== */}
-            {activeTab === 'about' && (
-              <>
-                <AppInfoGroup t={t} lang={lang} appVersion={appVersion} />
+            {activeTab === 'about' && (() => {
+              const highlightsLabel = resolveReleaseHighlightsLabel?.(appVersion, lang)
+              return (
+                <>
+                  <AppInfoGroup
+                    t={t}
+                    lang={lang}
+                    appVersion={appVersion}
+                    releaseHighlightsLabel={highlightsLabel}
+                    onOpenReleaseHighlights={highlightsLabel && onOpenReleaseHighlights ? () => onOpenReleaseHighlights(appVersion) : undefined}
+                  />
 
-                <UpdateGroup
+                  <UpdateGroup
                   settings={settings}
                   t={t}
                   update={{

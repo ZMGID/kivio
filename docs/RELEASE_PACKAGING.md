@@ -34,6 +34,10 @@ npm run build
 
 GitHub release packaging (this is the official path — do not build installers locally):
 
+0. **Confirm whether this release needs a Major Release Spotlight Modal (`重大更新专属导览弹窗`)**:
+   - **Mandatory gate before bumping versions or tagging:** Always ask the user first whether this release includes a major feature or milestone update that warrants an in-app spotlight modal on first launch after upgrade (see [Major Release Spotlight Modal](#major-release-spotlight-modal)).
+   - If **no** (routine fixes or minor iterations): leave `RELEASE_HIGHLIGHTS` in `src/chat/releaseHighlights/catalog.ts` without an entry matching `X.Y.Z` so users upgrade with zero modal interruption.
+   - If **yes**: author the dedicated `ReleaseHighlightEntry` in `src/chat/releaseHighlights/catalog.ts` (and any custom visual in `src/chat/releaseHighlights/`), preview/screenshot it for user sign-off, and commit it **before** cutting the release tag (the modal ships inside the new version's frontend bundle).
 1. Bump versions in `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`.
 2. Write the bilingual GitHub body under `docs/releases/vX.Y.Z.md`. On the READMEs, **only** bump the version pointer in 功能 / Features (see [README format](#readme-format)). Do not restyle or replace `README.md` / `README.en.md`.
 3. Commit and push `main`. Wait for `.github/workflows/ci.yml` on `main` to pass (lint / typecheck / frontend tests / Rust tests).
@@ -72,6 +76,18 @@ GitHub release packaging (this is the official path — do not build installers 
    ```bash
    gh release edit vX.Y.Z --repo ZMGID/kivio --notes-file docs/releases/vX.Y.Z.md
    ```
+
+## Major Release Spotlight Modal
+
+Kivio supports an optional, curated two-column spotlight modal (`src/chat/releaseHighlights/ReleaseHighlightsModal.tsx`) shown **once** on first launch after an existing user upgrades to a matching version:
+
+- **Authoring entry point:** `src/chat/releaseHighlights/catalog.ts` (`RELEASE_HIGHLIGHTS`).
+- **Not every version has one:** Only add an entry when the user explicitly confirms that the upcoming release ships a flagship feature or major update worth highlighting.
+- **Version matching & persistence:**
+  - `id`: globally unique string (e.g. `'release-4.1-bots'`), recorded into `settings.seenReleaseHighlights` once closed or acted upon so it never repeats.
+  - `version`: exact version (`'4.1.0'`) or series prefix (`'4.1.'` / `'4.1.x'` so hotfix patch releases like `4.1.1` still show the `4.1` spotlight once to users upgrading from `4.0.x`).
+  - Fresh installs going through first-run onboarding (`onboardingStatus === 'pending'`) automatically mark the current version's highlight as seen upon exiting onboarding, avoiding back-to-back modals.
+- **Preview before tagging:** Open `设置 → 关于 → 版本导览` in `npm run dev` (or capture Playwright screenshots) and get user confirmation on copy and visuals before pushing the `vX.Y.Z` tag.
 
 ## Resources That Must Be Packaged
 

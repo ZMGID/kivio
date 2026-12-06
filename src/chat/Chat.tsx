@@ -130,6 +130,9 @@ import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../a
 import { knownChatConversationRevision, recordChatConversationRevision, setExclusiveConversationIds } from '../api/chatProtocol'
 import { notifyError, publishNotice } from '../components/appNoticeStore'
 import type { SettingsShellHandle, SettingsTab } from '../settings/public/shell'
+import { UpdateCard } from '../settings/public/updates'
+import { useChatUpdateExperience } from './hooks/useChatUpdateExperience'
+import { ReleaseHighlightsModal } from './releaseHighlights/ReleaseHighlightsModal'
 import { AppDialogHost } from '../components/AppDialog'
 import { confirmDialog } from '../components/dialogQueue'
 import { i18n, LangContext, type Lang } from '../components/i18n'
@@ -248,6 +251,8 @@ const ChatSettingsPane = memo(function ChatSettingsPane({
   onOpenSettings,
   onSelectLang,
   onOpenUsage,
+  onOpenReleaseHighlights,
+  resolveReleaseHighlightsLabel,
   onRender,
 }: {
   settingsRef: Ref<SettingsShellHandle>
@@ -264,6 +269,8 @@ const ChatSettingsPane = memo(function ChatSettingsPane({
   onOpenSettings: (tab?: 'about') => void
   onSelectLang: (lang: Lang) => void
   onOpenUsage: () => void
+  onOpenReleaseHighlights: (appVersion: string) => void
+  resolveReleaseHighlightsLabel: (appVersion: string, lang: Lang) => string | undefined
   onRender: ProfilerOnRenderCallback
 }) {
   // 首次懒加载期间先挂好同构双栏外壳，保证半透明模式下左栏 scrim 与右栏阅读底色零闪白。
@@ -300,6 +307,8 @@ const ChatSettingsPane = memo(function ChatSettingsPane({
                 <ChatMarkdown content={markdown} />
               </Suspense>
             )}
+            onOpenReleaseHighlights={onOpenReleaseHighlights}
+            resolveReleaseHighlightsLabel={resolveReleaseHighlightsLabel}
           />
         </Profiler>
       </div>
@@ -1143,10 +1152,16 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   const selectPlugin = useCallback((pluginId: string | null) => openSettingsRoute({ tab: 'plugins', pluginId }), [openSettingsRoute])
   const extensionsActive = chatView === 'extensions' && extensionId && extensions.enabled.includes(extensionId) ? `extension:${extensionId}` as const : extensionsNavItemForView(chatView)
 
+  const updateExperience = useChatUpdateExperience({
+    chatView,
+    onOpenSettingsTab: openEmbeddedSettings,
+  })
+
   const handleOnboardingExit = useCallback(() => {
+    updateExperience.markOnboardingFinished()
     setChatView('conversation')
     syncConversationRoute(null)
-  }, [syncConversationRoute])
+  }, [syncConversationRoute, updateExperience])
 
   const reloadConversation = navigation.reloadConversation
   const handleSelectConversation = navigation.selectConversation
@@ -3185,6 +3200,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
             onOpenSettings={handleSidebarOpenSettings}
             onSelectLang={handleSidebarSelectLang}
             onOpenUsage={handleSidebarOpenUsage}
+            onOpenReleaseHighlights={updateExperience.openReleaseHighlightsFromAbout}
+            resolveReleaseHighlightsLabel={updateExperience.resolveReleaseHighlightsLabel}
             onRender={onChatPerfProfiler}
           />
         ) : chatView === 'assistants' ? (
@@ -3382,6 +3399,16 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     </ChatDockTabContext.Provider>
     </Profiler>
     </AsyncQuestionsContext.Provider>
+    <UpdateCard
+      lang={uiLang}
+      suppressed={chatView === 'onboarding' || Boolean(updateExperience.activeHighlight)}
+    />
+    <ReleaseHighlightsModal
+      entry={updateExperience.activeHighlight}
+      lang={uiLang}
+      onClose={updateExperience.closeHighlightModal}
+      onAction={updateExperience.handleHighlightAction}
+    />
     <AppDialogHost />
     </LangContext.Provider>
   )

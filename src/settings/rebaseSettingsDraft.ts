@@ -112,9 +112,9 @@ function mergeValue(base: unknown, local: unknown, remote: unknown, path: string
       const keyed = mergeKeyedCollection(base, local, remote, path)
       if (keyed) return keyed
     }
-    if (path === 'favoriteModels') {
-      const favorites = mergeFavoriteModels(base, local, remote)
-      if (favorites) return { value: favorites, conflicts: [] }
+    if (path === 'favoriteModels' || path === 'seenReleaseHighlights') {
+      const mergedIds = mergeFavoriteModels(base, local, remote)
+      if (mergedIds) return { value: mergedIds, conflicts: [] }
     }
   }
 

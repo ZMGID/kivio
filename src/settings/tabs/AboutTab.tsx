@@ -12,10 +12,14 @@ export function AppInfoGroup({
   t,
   lang,
   appVersion,
+  onOpenReleaseHighlights,
+  releaseHighlightsLabel,
 }: {
   t: I18n
   lang: Lang
   appVersion: string
+  onOpenReleaseHighlights?: () => void
+  releaseHighlightsLabel?: string
 }) {
   return (
     <SettingsGroup title={lang === 'zh' ? '应用' : 'Application'}>
@@ -32,6 +36,20 @@ export function AppInfoGroup({
           <span className="kv-tag tabular-nums">v{appVersion}</span>
         </div>
       </div>
+      {onOpenReleaseHighlights && releaseHighlightsLabel && (
+        <SettingRow
+          label={lang === 'zh' ? '版本导览' : 'Release spotlight'}
+          description={lang === 'zh' ? '查看重要版本的专题功能介绍。' : 'View curated highlights for major releases.'}
+        >
+          <Button
+            size="sm"
+            onClick={onOpenReleaseHighlights}
+            data-tauri-drag-region="false"
+          >
+            {releaseHighlightsLabel}
+          </Button>
+        </SettingRow>
+      )}
       <SettingRow label={lang === 'zh' ? '开发者' : 'Developer'}>
         <span className="text-[13px] text-[var(--text-muted)]">ZM</span>
       </SettingRow>

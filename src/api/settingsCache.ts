@@ -239,6 +239,14 @@ export async function setFavoriteModelsCached(models: string[]): Promise<void> {
   acceptSnapshot(saved, requestSequence, true)
 }
 
+export async function markReleaseHighlightsSeenCached(ids: string[]): Promise<void> {
+  const cleaned = ids.map((id) => id.trim()).filter(Boolean)
+  if (cleaned.length === 0) return
+  const requestSequence = beginRequest()
+  const saved = await api.markReleaseHighlightsSeen(cleaned)
+  acceptSnapshot(saved, requestSequence, true)
+}
+
 export async function setTranslateCardSizeCached(width: number): Promise<void> {
   const requestSequence = beginRequest()
   const saved = await api.setTranslateCardSize(width)

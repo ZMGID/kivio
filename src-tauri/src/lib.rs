@@ -587,6 +587,7 @@ pub fn run() {
             commands::get_default_prompt_templates,
             commands::save_settings,
             commands::set_favorite_models,
+            commands::mark_release_highlights_seen,
             commands::set_translate_card_size,
             backup::webdav::webdav_load,
             backup::webdav::webdav_save,

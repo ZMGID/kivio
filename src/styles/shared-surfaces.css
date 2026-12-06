@@ -388,6 +388,121 @@ html[data-focus-source="pointer"] :focus-visible:not(
 .kv-notice summary { cursor: pointer; color: var(--text-muted); }
 .kv-notice-detail { max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 0; }
 
+/* 右下角应用更新浮卡（开启自动检查更新或下载进行中时常驻主窗右下角）。 */
+.kv-update-card {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 9500;
+  box-sizing: border-box;
+  width: min(324px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 1px solid var(--theme-surface-border);
+  border-radius: 14px;
+  background: var(--theme-surface);
+  color: var(--text);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 10%), 0 2px 8px rgb(0 0 0 / 5%);
+  -webkit-app-region: no-drag;
+  animation: kv-update-card-in var(--kv-dur-normal) var(--kv-ease-standard) backwards;
+}
+.dark .kv-update-card {
+  box-shadow: 0 12px 32px rgb(0 0 0 / 38%), 0 2px 8px rgb(0 0 0 / 24%);
+}
+.kv-update-card.is-leaving {
+  animation: kv-update-card-out var(--kv-dur-fast) var(--kv-ease-in) both;
+  pointer-events: none;
+}
+@keyframes kv-update-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+}
+@keyframes kv-update-card-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+}
+.kv-update-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.kv-update-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+}
+.kv-update-card-summary {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.kv-update-card-error {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.kv-update-card-link {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  transition: color var(--kv-dur-fast) var(--kv-ease-out);
+}
+.kv-update-card-link:hover {
+  color: var(--text);
+}
+.kv-update-card-cta {
+  margin-top: 2px;
+}
+.kv-update-card-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 2px;
+}
+.kv-update-card-progress {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 11%, transparent);
+  overflow: hidden;
+}
+.kv-update-card-progress > div {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width var(--kv-dur-normal) var(--kv-ease-out);
+}
+.kv-update-card-progress-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
 /* Shared navigation rows for the chat and settings sidebars. */
 .kv-sidebar-nav-item {
   display: flex;

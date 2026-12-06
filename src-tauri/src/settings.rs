@@ -2295,6 +2295,9 @@ pub struct Settings {
     /// 只在 chat 模型选择器里展示为顶部"收藏"组；失效项（provider 删/禁用/模型没了）展示时过滤。
     #[serde(default)]
     pub favorite_models: Vec<String>,
+    /// 已查看过的重大版本更新弹窗 ID 列表，防止同一更新介绍在后续打开时重复弹出。
+    #[serde(default)]
+    pub seen_release_highlights: Vec<String>,
     // 旧版字段，用于迁移
     #[serde(skip_serializing_if = "Option::is_none")]
     pub openai: Option<OpenAIConfig>,
@@ -2453,6 +2456,7 @@ impl Default for Settings {
             image_archive_enabled: false,
             image_archive_path: String::new(),
             favorite_models: Vec::new(),
+            seen_release_highlights: Vec::new(),
             openai: None,
         }
     }
@@ -3431,10 +3435,32 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
     }
 
     settings.onboarding_status = normalize_onboarding_status(&settings);
+    settings.seen_release_highlights =
+        normalize_release_highlight_ids(settings.seen_release_highlights);
 
     sanitize_external_cli_agents(&mut settings.chat.external_cli_agents);
 
     settings
+}
+
+pub(crate) fn normalize_release_highlight_ids(ids: Vec<String>) -> Vec<String> {
+    const MAX_SEEN_RELEASE_HIGHLIGHTS: usize = 64;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if out.len() > MAX_SEEN_RELEASE_HIGHLIGHTS {
+        let drop_count = out.len() - MAX_SEEN_RELEASE_HIGHLIGHTS;
+        out.drain(0..drop_count);
+    }
+    out
 }
 
 /// settings.json 是用户可手改的文件：环境变量名/模型 id 空白或全空格会被原样塞进子进程环境，
@@ -7053,5 +7079,28 @@ mod custom_theme_tests {
         assert_eq!(settings.custom_themes[0].name, "Ocean");
         assert_eq!(settings.custom_themes[0].light, filled_palette("#112233"));
         assert_eq!(settings.custom_themes[0].dark, filled_palette("#445566"));
+    }
+
+    #[test]
+    fn seen_release_highlights_defaults_empty_and_sanitizes_duplicates_and_bounds() {
+        let legacy: Settings = serde_json::from_value(legacy_body()).expect("legacy settings parse");
+        assert!(legacy.seen_release_highlights.is_empty());
+
+        let mut ids: Vec<String> = (0..70).map(|i| format!("release-{i}")).collect();
+        ids.push("  ".to_string());
+        ids.push(" release-69 ".to_string());
+
+        let mut settings = Settings::default();
+        settings.seen_release_highlights = ids;
+        let sanitized = sanitize_settings(settings);
+        assert_eq!(sanitized.seen_release_highlights.len(), 64);
+        assert_eq!(
+            sanitized.seen_release_highlights.first().map(String::as_str),
+            Some("release-6")
+        );
+        assert_eq!(
+            sanitized.seen_release_highlights.last().map(String::as_str),
+            Some("release-69")
+        );
     }
 }
