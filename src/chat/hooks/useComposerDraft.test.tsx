@@ -53,6 +53,7 @@ describe('useComposerDraft', () => {
       result.current.setForceKnowledgeSearch(true)
       result.current.setAdditionalDirectories([{ path: 'C:/work' }])
       result.current.setWebSearchMode('builtin')
+      result.current.setWebSearchProviders({ provider: 'exa' })
       result.current.setReplyModels([{ provider_id: 'provider-b', model: 'model-b' }])
       result.current.setProviderModel('provider-c', 'model-c')
       result.current.setAgentRuntime(EXTERNAL)
@@ -67,6 +68,7 @@ describe('useComposerDraft', () => {
       additionalDirectories: [],
       thinkingLevel: 'medium',
       webSearchMode: 'builtin',
+      webSearchProviders: null,
       replyModels: [{ provider_id: 'provider-b', model: 'model-b' }],
       agentRuntime: EXTERNAL,
       worktree: false,

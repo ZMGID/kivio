@@ -46,6 +46,7 @@ function setup(current: Conversation | null = conversation(), activeAgentRuntime
     setProviderModel: vi.fn(),
     setThinkingLevel: vi.fn(),
     setWebSearchMode: vi.fn(),
+    setWebSearchProviders: vi.fn(),
     setReplyModels: vi.fn(),
     setKnowledgeBaseIds: vi.fn(),
     setForceKnowledgeSearch: vi.fn(),
@@ -90,12 +91,14 @@ describe('useConversationMetaMutations: metadata fields', () => {
     await act(async () => {
       await result.current.changeThinkingLevel('low')
       await result.current.setWebSearchMode('builtin')
+      await result.current.setWebSearchProviders({ provider: 'exa' })
       await result.current.changeReplyModels([{ provider_id: 'p', model: 'a' }])
     })
     expect(draft.setThinkingLevel).toHaveBeenCalledWith('low')
     expect(saveLastThinkingLevel).toHaveBeenCalledWith('low')
     expect(draft.setWebSearchMode).toHaveBeenCalledWith('builtin')
     expect(saveLastWebSearchMode).toHaveBeenCalledWith('builtin')
+    expect(draft.setWebSearchProviders).toHaveBeenCalledWith({ provider: 'exa' })
     expect(draft.setReplyModels).toHaveBeenCalledTimes(1)
     expect(mockUpdate).not.toHaveBeenCalled()
   })

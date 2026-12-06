@@ -102,7 +102,14 @@ impl Service {
             Self::WebSearch
                 if WebSearchMode::resolve(conversation.web_search_mode, settings)
                     == WebSearchMode::ThirdParty
-                    && registry::web_search_configured(settings) =>
+                    && registry::web_search_provider_configured(
+                        settings,
+                        crate::web_search::with_conversation_override(
+                            &settings.lens.web_search,
+                            conversation.web_search_providers,
+                        )
+                        .provider,
+                    ) =>
             {
                 types::native_web_search_tool()
             }
@@ -162,15 +169,21 @@ impl Service {
         crate::chat::tools::schema::validate_arguments(&tool.input_schema, args)?;
         let output = match self {
             Self::WebSearch | Self::WebFetch => {
-                Box::pin(registry::call_tool(
-                    app,
-                    &state,
-                    &tool,
-                    args.clone(),
-                    None,
-                    None,
-                ))
-                .await?
+                let config = crate::web_search::with_conversation_override(
+                    &settings.lens.web_search,
+                    conversation.web_search_providers,
+                );
+                if self == Self::WebSearch {
+                    Box::pin(native_registry::search_web_tool(
+                        app, &state, &settings, &config, args, None,
+                    ))
+                    .await?
+                } else {
+                    Box::pin(native_registry::fetch_web_tool(
+                        app, &state, &settings, &config, args,
+                    ))
+                    .await?
+                }
             }
             Self::KnowledgeSearch => {
                 native_registry::search_knowledge(app, &state, &settings, Some(source), args)

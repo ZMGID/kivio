@@ -19,30 +19,33 @@ function readDeferredToolResult(reference: DeferredToolResult): Promise<string> 
 
 /**
  * 懒拉历史工具结果原文（不截断）。`HistoricalToolResult` 只取格式化预览，
- * 「完整命令 + 完整输出」弹窗需要原文，两者共用这一次拉取，失败后可重试。
+ * 命令输出弹窗需要原文，两者共用这一次拉取，失败后可重试。
  */
 export function useDeferredToolResultText(reference: DeferredToolResult | null | undefined): {
   result?: { text: string } | { error: string }
   retry: () => void
 } {
   const [attempt, setAttempt] = useState(0)
-  const [result, setResult] = useState<{ text: string } | { error: string }>()
+  const [loaded, setLoaded] = useState<{
+    reference: DeferredToolResult
+    result: { text: string } | { error: string }
+  }>()
   useEffect(() => {
-    if (!reference) {
-      setResult(undefined)
-      return
-    }
+    if (!reference) return
     let active = true
     void readDeferredToolResult(reference).then(text => {
-      if (active) setResult({ text })
+      if (active) setLoaded({ reference, result: { text } })
     }, (error: unknown) => {
-      if (active) setResult({ error: error instanceof Error ? error.message : String(error) })
+      if (active) setLoaded({
+        reference,
+        result: { error: error instanceof Error ? error.message : String(error) },
+      })
     })
     return () => { active = false }
   }, [reference, attempt])
   const retry = useCallback(() => {
-    setResult(undefined)
+    setLoaded(undefined)
     setAttempt(n => n + 1)
   }, [])
-  return { result, retry }
+  return { result: loaded && loaded.reference === reference ? loaded.result : undefined, retry }
 }

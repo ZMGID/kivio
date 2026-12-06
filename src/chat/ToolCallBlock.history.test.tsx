@@ -72,7 +72,7 @@ it('shows the lazily fetched full output in the command dialog for a deferred re
   const window = await chatApi.getConversationWindow('deferred')
   ipc.mockResolvedValueOnce('stdout: line 1\nline 2')
   render(<ToolCallBlock toolCall={window.messages[0].tool_calls![0]} />)
-  await userEvent.click(screen.getByRole('button', { name: '查看完整命令与输出: npm test' }))
+  await userEvent.click(screen.getByRole('button', { name: '查看命令与输出: npm test' }))
   // 弹窗自己按引用懒加载：同一请求复用折叠预览的缓存，返回原文而不是 220 字预览。
   expect(await screen.findByTestId('command-output')).toHaveTextContent('line 2')
   expect(screen.getByTestId('command-output').textContent).toBe('stdout: line 1\nline 2')

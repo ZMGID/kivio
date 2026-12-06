@@ -495,6 +495,7 @@ const mockChatApi = {
     folder?: string,
     projectId?: string | null,
     assistantId?: string | null,
+    webSearchProviders?: WebSearchProviderOverride | null,
   ): Promise<Conversation> {
     const now = nowSeconds()
     const assistant = assistantId
@@ -503,6 +504,7 @@ const mockChatApi = {
     const snapshot = assistant ? assistantSnapshot(assistant) : null
     const conversation: Conversation = {
       id: `conv_dev_${crypto.randomUUID()}`,
+      web_search_providers: webSearchProviders ?? null,
       revision: 0,
       title: '新对话',
       provider_id: providerId?.trim() || snapshot?.provider_id || snapshot?.providerId || 'dev-provider',
@@ -1491,11 +1493,12 @@ export const chatApi = {
     projectId?: string | null,
     assistantId?: string | null,
     setId?: string | null,
+    webSearchProviders?: WebSearchProviderOverride | null,
   ): Promise<Conversation> {
-    if (!isTauriRuntime()) return mockChatApi.createConversation(providerId, model, folder, projectId, assistantId)
+    if (!isTauriRuntime()) return mockChatApi.createConversation(providerId, model, folder, projectId, assistantId, webSearchProviders)
     const result = await invoke<{ success: boolean; conversation: Conversation }>(
       'chat_create_conversation',
-      { providerId, model, folder, projectId, setId, assistantId }
+      { providerId, model, folder, projectId, setId, assistantId, webSearchProviders }
     )
     if (!result.success) {
       throw new Error('Failed to create conversation')

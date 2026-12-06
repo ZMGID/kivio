@@ -442,6 +442,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       additionalDirectories: draftAdditionalDirectories,
       thinkingLevel: draftThinkingLevel,
       webSearchMode: draftWebSearchMode,
+      webSearchProviders: draftWebSearchProviders,
       replyModels: draftReplyModels,
       agentRuntime: draftAgentRuntime,
       worktree: draftWorktree,
@@ -1776,6 +1777,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     navigation,
     identity: assistantIdentity,
     welcomeKnowledgeBaseIds: draftKnowledgeBaseIds,
+    welcomeWebSearchProviders: draftWebSearchProviders,
     refreshSidebar,
     refreshContextStats,
     applyConversationIfCurrent,
@@ -1795,6 +1797,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       selectedProject?.id ?? null,
       undefined,
       selectedSet?.id ?? null,
+      draftWebSearchProviders,
     )
     if (!agentRuntimesEqual(normalizeAgentRuntime(conversation), draftAgentRuntime)) {
       conversation = await chatApi.setAgentRuntime(conversation.id, draftAgentRuntime)
@@ -1802,7 +1805,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     refreshSidebar()
     navigation.commitCreatedConversation(creation, conversation)
     return conversation
-  }, [activeModel, activeProviderId, currentConversation, draftAgentRuntime, navigation, refreshSidebar, selectedProject?.id, selectedProject?.name, selectedSet?.id])
+  }, [activeModel, activeProviderId, currentConversation, draftAgentRuntime, draftWebSearchProviders, navigation, refreshSidebar, selectedProject?.id, selectedProject?.name, selectedSet?.id])
 
   const handleAgentPlanModeChange = useCallback(async (mode: AgentPlanMode) => {
     const creation = currentConversation ? null : navigation.beginConversationCreation()
@@ -2005,6 +2008,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           additionalDirectories: options.embedded ? [] : draftAdditionalDirectories,
           thinkingLevel: draftThinkingLevel,
           webSearchMode: draftWebSearchMode,
+          webSearchProviders: options.embedded || target ? null : draftWebSearchProviders,
           rememberedWebSearchMode: loadLastWebSearchMode(),
           replyModels: options.embedded ? [] : draftReplyModels,
           worktree: options.embedded ? false : draftWorktree,
@@ -2021,7 +2025,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [
     activeModel, activeProviderId, currentConversation, draftAgentRuntime,
     draftKnowledgeBaseIds, draftForceKnowledgeSearch, draftAdditionalDirectories,
-    draftThinkingLevel, draftReplyModels, draftWebSearchMode, draftWorktree, providerOAuthTypes,
+    draftThinkingLevel, draftReplyModels, draftWebSearchMode, draftWebSearchProviders, draftWorktree, providerOAuthTypes,
     effectiveSkillId, enabledSkills, usesChatRuntime, selectedProject?.id,
     selectedProject?.name, selectedSet?.id, sendDisabledReason, sendController,
   ])
@@ -2846,7 +2850,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     webSearchMode: activeWebSearchMode,
     onSetWebSearchMode: handleSetWebSearchMode,
     webSearch: webSearchConfig,
-    webSearchProviders: currentConversation?.webSearchProviders ?? currentConversation?.web_search_providers ?? null,
+    webSearchProviders: currentConversation
+      ? currentConversation.webSearchProviders ?? currentConversation.web_search_providers ?? null
+      : draftWebSearchProviders,
     onSetWebSearchProviders: handleSetWebSearchProviders,
     builtinWebSearchSupported: activeBuiltinWebSearchSupported,
     replyModels: activeBotId ? [] : activeReplyModels,
@@ -2878,6 +2884,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     conversationProject,
     currentConversation,
     currentConversationIsBlank,
+    draftWebSearchProviders,
     enabledTools,
     handleAgentPlanModeChange,
     handleReloadSkills,

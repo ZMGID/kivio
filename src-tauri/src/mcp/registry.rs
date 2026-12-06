@@ -1292,8 +1292,11 @@ pub(crate) fn web_search_configured(settings: &crate::settings::Settings) -> boo
     web_search_provider_configured(settings, settings.lens.web_search.provider)
 }
 
-pub(crate) fn web_fetch_configured(settings: &crate::settings::Settings) -> bool {
-    crate::web_search::resolved_fetch_provider(&settings.lens.web_search)
+pub(crate) fn web_fetch_configured(
+    settings: &Settings,
+    config: &crate::settings::LensWebSearchConfig,
+) -> bool {
+    crate::web_search::resolved_fetch_provider(config)
         .is_some_and(|provider| web_search_provider_configured(settings, provider))
 }
 

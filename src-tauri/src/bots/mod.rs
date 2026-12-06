@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use uuid::Uuid;
 
@@ -340,6 +341,7 @@ fn effective_conversation_launch_for_bot(
             cwd: Some(home_dir.to_string_lossy().into_owned()),
             worktree: None,
             bot_id: Some(bot.id.clone()),
+            web_search_providers: None,
         },
     ))
 }
@@ -360,31 +362,51 @@ pub async fn ensure_home_conversation(
         }
     }
 
-    let conv_id = format!("conv_{}", Uuid::new_v4());
-    let (provider_id, model, launch) =
-        effective_conversation_launch_for_bot(app, &bot, conv_id, bot.name.clone())?;
-    let state = app.state::<AppState>();
-    let conv = create_chat_conversation_configured(
-        app,
-        state.inner(),
-        provider_id,
-        model,
-        None,
-        None,
-        None,
-        None,
-        false,
-        Some(launch),
-    )
-    .await?;
+    let previous = bot.home_conversation_id.as_deref();
+    // Reuse the same replacement if either durable write has to be retried after a restart.
+    let conv_id = match previous {
+        Some(id) => format!(
+            "conv_{:x}",
+            Sha256::digest(format!("bot-home:{bot_id}:{id}"))
+        ),
+        None => format!("conv_{}", Uuid::new_v4()),
+    };
+    let conv = match crate::chat::storage::load_conversation(app, &conv_id) {
+        Ok(conversation)
+            if conversation.bot_id.as_deref() == Some(bot_id) && !conversation.archived =>
+        {
+            conversation
+        }
+        Ok(_) => {
+            return Err(format!(
+                "Bot Home Chat replacement is unavailable: {conv_id}"
+            ))
+        }
+        Err(_) => {
+            let (provider_id, model, launch) =
+                effective_conversation_launch_for_bot(app, &bot, conv_id, bot.name.clone())?;
+            let state = app.state::<AppState>();
+            create_chat_conversation_configured(
+                app,
+                state.inner(),
+                provider_id,
+                model,
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some(launch),
+            )
+            .await?
+        }
+    };
+    if let Some(previous) = previous {
+        crate::scheduled_tasks::rebind_conversation_targets(app, previous, &conv.id)?;
+    }
     service(app)
         .store
         .set_home_conversation_id(&bot.id, &conv.id)?;
-    // 模板定时任务一次性绑在旧 Home Chat 上：旧会话被归档/删除后重建，必须把任务一并重绑，
-    // 否则它们会继续投递到已归档（用户看不到）或已删除（每次都报错）的会话。
-    if let Some(previous) = bot.home_conversation_id.as_deref() {
-        let _ = crate::scheduled_tasks::rebind_conversation_targets(app, previous, &conv.id);
-    }
     emit_changed(app);
     Ok(conv)
 }

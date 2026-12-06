@@ -816,7 +816,13 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             let attachments = last_user_idx
                 .map(|index| conversation.messages[index].attachments.as_slice())
                 .unwrap_or_default();
-            apply_web_search_mode_tool_filter(&mut tools, web_search_mode, &settings, attachments);
+            apply_web_search_mode_tool_filter(
+                &mut tools,
+                web_search_mode,
+                &settings,
+                conversation.web_search_providers,
+                attachments,
+            );
         }
         append_voice_orchestration_tools(&mut tools, is_brain);
         crate::chat::plan_document::append_tools(&mut tools, plan_mode && !builder_mode);

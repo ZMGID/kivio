@@ -507,14 +507,16 @@ export function commandText(value: unknown): string {
 /** 可能承载命令的参数名，按优先级排列（`CommandLine` 是 Gemini ACP 的原始字段）。 */
 export const COMMAND_ARGUMENT_FIELDS = ['command', 'CommandLine', 'commandLine', 'command_line', 'cmd', 'script'] as const
 
-/** 参数里的完整命令：`command` 优先，再退到 `cmd` / `script` / `commandLine`（字符串或 argv 数组）。 */
-export function toolCommandText(args: Record<string, unknown> | null | undefined): string {
-  if (!args) return ''
+export function toolCommandValue(args: Record<string, unknown> | null | undefined): string | string[] | undefined {
   for (const field of COMMAND_ARGUMENT_FIELDS) {
-    const text = commandText(args[field])
-    if (text.trim()) return text
+    const value = args?.[field]
+    if (typeof value === 'string' && value.trim()) return value
+    if (Array.isArray(value) && value.every(item => typeof item === 'string') && commandText(value)) return value
   }
-  return ''
+}
+
+export function toolCommandText(args: Record<string, unknown> | null | undefined): string {
+  return commandText(toolCommandValue(args))
 }
 
 function acpCommand(input: Record<string, unknown>): string | undefined {
@@ -568,7 +570,7 @@ export function toolDisplayArguments(toolCall: ToolCallRecord): Record<string, u
     ?? outputFile?.relativePath ?? outputFile?.filePath ?? outputFile?.path
   const args: Record<string, unknown> = input ? { ...input } : {}
   if (input) {
-    const command = acpCommand(input)
+    const command = toolCommandValue(input)
     if (command) {
       // 归一到 `command`，其余同义字段删掉，参数预览里不会重复出现同一条命令。
       args.command = command

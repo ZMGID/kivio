@@ -718,7 +718,7 @@ describe('ToolCallBlock', () => {
     expect(within(row).queryByText(/exit_code/)).not.toBeInTheDocument()
     // 命令仍在 disclosure 按钮里（行名保持「Run <command>」），完整命令/输出走行尾的图标按钮。
     expect(screen.getByRole('button', { name: /^Run npm test$/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '查看完整命令与输出: npm test' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '查看命令与输出: npm test' })).toBeInTheDocument()
   })
 
   it.each([
@@ -764,7 +764,7 @@ describe('ToolCallBlock', () => {
     expect(container).not.toHaveTextContent('GITHUB_TOKEN')
   })
 
-  it('opens the full command and untruncated output from the command in the collapsed row', async () => {
+  it('shows the recorded output and explains that capture may be truncated', async () => {
     const user = userEvent.setup()
     const command = 'for f in src/**/*.ts; do echo "$f"; done'
     const output = Array.from({ length: 30 }, (_, index) => `line ${index}: ${'x'.repeat(60)}`).join('\n')
@@ -778,9 +778,10 @@ describe('ToolCallBlock', () => {
         })}
       />,
     )
-    await user.click(screen.getByRole('button', { name: '查看完整命令与输出: for f in src/**/*.ts; do echo "$f"; done' }))
+    await user.click(screen.getByRole('button', { name: '查看命令与输出: for f in src/**/*.ts; do echo "$f"; done' }))
     const dialog = screen.getByRole('dialog')
     expect(dialog).toHaveAccessibleName('Run')
+    expect(within(dialog).getByText('已记录输出（可能截断）')).toBeVisible()
     expect(within(dialog).getByTestId('command-text').textContent).toBe(command)
     // 折叠行把输出压成一行；弹窗里必须是逐字原文，不被截断。
     expect(within(dialog).getByTestId('command-output').textContent).toBe(output)
@@ -841,7 +842,7 @@ describe('ToolCallBlock', () => {
       expect(row).toHaveTextContent(command.replace(/\s+/g, ' ').trim())
       expect(row).not.toHaveTextContent(`"${field}"`)
       // 行尾入口打开弹窗：命令逐字原文，换行 / 管道 / heredoc 都不动。
-      await user.click(screen.getByRole('button', { name: /^查看完整命令与输出: / }))
+      await user.click(screen.getByRole('button', { name: /^查看命令与输出: / }))
       expect(within(screen.getByRole('dialog')).getByTestId('command-text').textContent).toBe(command)
     })
 
@@ -856,10 +857,10 @@ describe('ToolCallBlock', () => {
 
     it('shows an argv command for a tool name outside the shell aliases', async () => {
       const user = userEvent.setup()
-      const argv = ['bash', '-lc', 'for f in *.md; do wc -l "$f"; done']
+      const argv = ['bash', '-lc', 'for f in *.md; do wc -l "$f"; done', '', '  keep spaces  ']
       render(<ToolCallBlock toolCall={buildToolCall({ toolName: 'custom_exec', arguments: { command: argv } })} />)
-      await user.click(screen.getByRole('button', { name: /^查看完整命令与输出: / }))
-      expect(within(screen.getByRole('dialog')).getByTestId('command-text').textContent).toBe(argv.join(' '))
+      await user.click(screen.getByRole('button', { name: /^查看命令与输出: / }))
+      expect(within(screen.getByRole('dialog')).getByTestId('command-text').textContent).toBe(JSON.stringify(argv, null, 2))
     })
   })
 
@@ -1356,7 +1357,7 @@ describe('ToolCallBlock', () => {
     const row = screen.getByRole('button', { name: /^Run git log --oneline -5$/ })
     expect(row).toHaveTextContent('git log --oneline -5')
     expect(row).not.toHaveTextContent(/pwsh\.exe/)
-    expect(screen.getByRole('button', { name: '查看完整命令与输出: git log --oneline -5' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '查看命令与输出: git log --oneline -5' })).toBeInTheDocument()
   })
 
   it('maps claude Bash to Run + the command', () => {

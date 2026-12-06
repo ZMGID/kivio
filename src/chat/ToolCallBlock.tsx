@@ -11,7 +11,7 @@ import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
 import { normalizeToolCallStatus } from './toolStatus'
 import { formatToolResultPreview } from './toolResultPreview'
 import { hasAskUserStructuredContent, isAskUserToolName } from './askUserTools'
-import { COMMAND_ARGUMENT_FIELDS, antigravitySchedule, canonicalToolName, formatWorkDuration, isAcpToolCall, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, resolveToolBrand, summarizeToolGroup, toolCallDiffStats, toolCommandText, toolDisplayArguments, toolRecordRawName, toolRecordId } from './segments'
+import { COMMAND_ARGUMENT_FIELDS, antigravitySchedule, canonicalToolName, formatWorkDuration, isAcpToolCall, isExternalChildToolCall, isImageReadToolCall, isNativeTaskToolCall, isNativeWaitToolCall, imageReadCount, imageReadItems, lifecycleSubagentProvider, resolveToolBrand, summarizeToolGroup, toolCallDiffStats, toolCommandText, toolCommandValue, toolDisplayArguments, toolRecordRawName, toolRecordId } from './segments'
 import { requestDockDiffPreview, requestDockPreview } from './dock/dockPreview'
 import { DiffView } from './dock/DiffView'
 import { knowledgeSearchHits, type KbHitView } from './knowledgeBaseHits'
@@ -1277,9 +1277,8 @@ function commandOptionArguments(args: Record<string, unknown> | null): Record<st
   return Object.keys(options).length ? options : null
 }
 
-/** 完整命令/输出弹窗里的输出原文：刻意不经过 formatToolResultPreview（那会把输出压成一行并截到 220 字）。 */
-function rawToolResultText(toolCall: ToolCallRecord): string {
-  const value = toolCall.result_preview ?? toolCall.resultPreview ?? toolCall.result ?? toolCall.output
+function recordedToolResultText(toolCall: ToolCallRecord): string {
+  const value = toolCall.result ?? toolCall.output ?? toolCall.result_preview ?? toolCall.resultPreview
   if (value == null) return ''
   if (typeof value === 'string') return value
   try {
@@ -2030,10 +2029,6 @@ function CopyTextButton({ text, label, copiedLabel }: { text: string; label: str
   )
 }
 
-/** 「完整命令 + 完整输出」弹窗：命令与输出都按原文原样铺开（保留换行、不截断、不压行）。
- *
- *  命令太长、输出被折叠行压成一行时靠它看全貌；沿用 AppDialog 的 `.kv-modal` 外观与
- *  showModal/焦点归还行为（AppDialog 只支持标题 + 纯文本消息，装不下两个等宽区块）。 */
 function CommandDialog({ title, command, output, deferred, onClose }: {
   title: string
   command: string
@@ -2045,15 +2040,12 @@ function CommandDialog({ title, command, output, deferred, onClose }: {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const titleId = useId()
   // 历史记录只存了引用：没读到原文时复用折叠预览那套懒加载（同一请求，不重复拉取）。
-  const { result: deferredResult } = useDeferredToolResultText(output ? undefined : deferred)
-  const deferredText = deferredResult && 'text' in deferredResult ? deferredResult.text : ''
+  const { result: deferredResult, retry } = useDeferredToolResultText(deferred)
+  const outputText = deferredResult && 'text' in deferredResult ? deferredResult.text : output
   const deferredError = deferredResult && 'error' in deferredResult ? deferredResult.error : ''
-  const outputText = output || deferredText || deferredError
-  const outputLabel = outputText
-    ? outputText
-    : deferred
-      ? (zh ? '加载中…' : 'Loading…')
-      : (zh ? '暂无输出' : 'No output yet')
+  const outputLabel = deferredError || outputText || (deferred && !deferredResult
+    ? (zh ? '加载中…' : 'Loading…')
+    : (zh ? '暂无输出' : 'No output yet'))
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -2109,13 +2101,16 @@ function CommandDialog({ title, command, output, deferred, onClose }: {
         </div>
         <div className="space-y-1">
           <div className="flex items-center justify-between gap-2">
-            <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">{zh ? '输出' : 'Output'}</div>
+            <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
+              {zh ? '已记录输出（可能截断）' : 'Recorded output (may be truncated)'}
+            </div>
             <CopyTextButton
               text={outputText}
               label={zh ? '复制输出' : 'Copy output'}
               copiedLabel={zh ? '已复制' : 'Copied'}
             />
           </div>
+          {deferredError && <Button variant="ghost" size="sm" onClick={retry}>{zh ? '重试' : 'Retry'}</Button>}
           <pre data-testid="command-output" style={monoStyle} className={`custom-scrollbar max-h-[60vh] overflow-auto ${mono}`}>{outputLabel}</pre>
         </div>
       </div>
@@ -2152,7 +2147,7 @@ function DefaultToolCallBlock({
   )
   const [commandDialogOpen, setCommandDialogOpen] = useState(false)
   const zh = lang === 'zh'
-  const commandActionLabel = zh ? '查看完整命令与输出' : 'View full command and output'
+  const commandActionLabel = zh ? '查看命令与输出' : 'View command and output'
   const mcpArgEntries = useMemo(
     () => (mcp && !isKivioToolDraft(toolCall) ? mcpArgumentEntries(args) : []),
     [mcp, toolCall, args],
@@ -2168,7 +2163,7 @@ function DefaultToolCallBlock({
   const target = useMemo(
     () => scheduleCall ? compactText(scheduleCall.target, 140)
       : automationTarget || compactText(argumentSummary, 140) || getToolTarget(t, lang, toolCall),
-    [scheduleCall, automationTarget, argumentSummary, t, toolCall],
+    [scheduleCall, automationTarget, argumentSummary, t, lang, toolCall],
   )
   const fileMutation = useMemo(() => structuredFileMutation(toolCall), [toolCall])
   const inlineStats = useMemo(
@@ -2233,6 +2228,8 @@ function DefaultToolCallBlock({
   const rowCommand = command
   // 入口按钮的名字用命令本身（不是行内目标）：目标可能是描述/文件名，命令才说明这按钮开什么。
   const commandActionTarget = compactText(unwrapShellCommand(command), 140)
+  const commandValue = commandDialogOpen ? toolCommandValue(commandArguments(toolCall, args)) : undefined
+  const commandDialogText = Array.isArray(commandValue) ? JSON.stringify(commandValue, null, 2) : commandValue ?? command
   const stats = inlineStats && <InlineDiffStats {...inlineStats} />
 
   return (
@@ -2424,8 +2421,8 @@ function DefaultToolCallBlock({
       {commandDialogOpen && command && (
         <CommandDialog
           title={toolName || t.toolCardFallbackName}
-          command={command}
-          output={rawToolResultText(toolCall)}
+          command={commandDialogText}
+          output={recordedToolResultText(toolCall)}
           deferred={toolCall.deferredToolResult}
           onClose={() => setCommandDialogOpen(false)}
         />

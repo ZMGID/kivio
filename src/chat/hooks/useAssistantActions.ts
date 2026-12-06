@@ -3,7 +3,7 @@ import { chatApi } from '../api'
 import type { createChatNavigationController } from '../chatNavigationController'
 import type { AssistantStreamStats } from '../MessageList'
 import { setCoarse as setStreamCoarse } from '../streamingStore'
-import type { ChatAssistant, Conversation } from '../types'
+import type { ChatAssistant, Conversation, WebSearchProviderOverride } from '../types'
 
 type ChatNavigationController = ReturnType<typeof createChatNavigationController>
 
@@ -22,6 +22,7 @@ export interface UseAssistantActionsOptions {
     'beginConversationCreation' | 'isConversationCreationCurrent' | 'commitCreatedConversation'
   >
   welcomeKnowledgeBaseIds?: string[]
+  welcomeWebSearchProviders?: WebSearchProviderOverride | null
   identity: AssistantActionIdentity
   refreshSidebar: () => void
   refreshContextStats: (conversationId: string) => Promise<void>
@@ -44,6 +45,7 @@ export function useAssistantActions({
   navigation,
   identity,
   welcomeKnowledgeBaseIds,
+  welcomeWebSearchProviders,
   refreshSidebar,
   refreshContextStats,
   applyConversationIfCurrent,
@@ -64,6 +66,7 @@ export function useAssistantActions({
         identity.projectId ?? null,
         assistant.id,
         identity.setId ?? null,
+        ...(welcomeWebSearchProviders && !currentConversationRef.current ? [welcomeWebSearchProviders] : []),
       )
       if (draftIds.length) {
         conv = await chatApi.updateConversation(conv.id, { attachKnowledgeBaseIds: draftIds })
@@ -78,7 +81,7 @@ export function useAssistantActions({
         setStreamError(errorMessage(err, '创建助手对话失败'))
       }
     }
-  }, [currentConversationRef, identity, navigation, refreshSidebar, setAssistantStreamStatsByMessageId, welcomeKnowledgeBaseIds])
+  }, [currentConversationRef, identity, navigation, refreshSidebar, setAssistantStreamStatsByMessageId, welcomeKnowledgeBaseIds, welcomeWebSearchProviders])
 
   const startBuilderChat = useCallback(async () => {
     const creation = navigation.beginConversationCreation()

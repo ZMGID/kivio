@@ -55,7 +55,7 @@ describe('SearchProviderPicker', () => {
     expect(optionLabels(group(t.chatSearchProviderSearchGroup))).toEqual(['Tavily', 'Exa', 'Keenable'])
     // 「跟随搜索源」+ 支持 fetch 且已配置的源（Brave / Serper 未配置，不该出现）。
     expect(optionLabels(group(t.chatSearchProviderFetchGroup)))
-      .toEqual([t.chatSearchProviderFollowSearch, 'Tavily', 'Exa'])
+      .toEqual([t.chatSearchProviderDefaultFetch, 'Tavily', 'Exa'])
     expect(within(screen.getByRole('listbox')).queryByText('Serper')).toBeNull()
   })
 
@@ -93,7 +93,7 @@ describe('SearchProviderPicker', () => {
 
     fireEvent.click(trigger())
     fireEvent.click(within(group(t.chatSearchProviderFetchGroup))
-      .getByRole('option', { name: t.chatSearchProviderFollowSearch }))
+      .getByRole('option', { name: t.chatSearchProviderDefaultFetch }))
     expect(onSelect).toHaveBeenLastCalledWith({ provider: 'tavily' })
   })
 

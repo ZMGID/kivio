@@ -138,6 +138,31 @@ impl ScheduledTasks {
         Ok(result)
     }
 
+    fn rebind_targets(&self, from: &str, to: &str, now: i64) -> Result<Vec<String>, String> {
+        let mut current = self.lock_tasks();
+        if from == to || !current.iter().any(|task| task.conversation_id == from) {
+            return Ok(Vec::new());
+        }
+        let mut candidate = current.clone();
+        let mut rebound = Vec::new();
+        for task in candidate
+            .iter_mut()
+            .filter(|task| task.conversation_id == from)
+        {
+            task.conversation_id = to.to_string();
+            task.updated_at = now;
+            task.revision = task.revision.wrapping_add(1);
+            task.last_error = None;
+            rebound.push(task.id.clone());
+        }
+        self.store.save_tasks(&candidate)?;
+        *current = candidate;
+        for id in &rebound {
+            self.cancel_waiters(id);
+        }
+        Ok(rebound)
+    }
+
     /// Creates (no id) or fully replaces a task bound to an existing
     /// conversation. Run history and counters survive edits. A
     /// `NewConversation` target must first be resolved by [`save_task`].
@@ -977,6 +1002,7 @@ pub async fn save_task(
                     cwd: None,
                     worktree: None,
                     bot_id: None,
+                    web_search_providers: None,
                 }),
             )
             .await?
@@ -994,44 +1020,21 @@ pub async fn save_task(
     service(app).save(input, source, now)
 }
 
-/// Repoints every task that delivers into `from` so it delivers into `to` instead.
-///
-/// Template schedules created for a bot are bound to its Home Chat with a one-shot
-/// `Conversation { id }` target. When that Home Chat is archived or deleted,
-/// `ensure_home_conversation` creates a new one — without this the tasks keep posting into a
-/// hidden conversation (looks like "the schedule stopped working") or fail with
-/// "选择的对话不存在" until they are disabled.
-///
-/// In-place mutation on purpose: going through `save` would re-validate the schedule and reject
-/// `Once` tasks whose time already passed.
-pub fn rebind_conversation_targets<R: Runtime>(app: &AppHandle<R>, from: &str, to: &str) -> usize {
-    let from = from.trim();
-    let to = to.trim();
-    if from.is_empty() || to.is_empty() || from == to {
-        return 0;
-    }
+/// Rekey task targets without changing their schedule or pause state.
+pub(crate) fn rebind_conversation_targets<R: Runtime>(
+    app: &AppHandle<R>,
+    from: &str,
+    to: &str,
+) -> Result<(), String> {
     let svc = service(app);
-    let now = now_secs();
-    let rebound: Vec<String> = svc
-        .mutate_tasks(None, |tasks| {
-            let mut rebound = Vec::new();
-            for task in tasks.iter_mut().filter(|task| task.conversation_id == from) {
-                task.conversation_id = to.to_string();
-                task.updated_at = now;
-                task.revision = task.revision.wrapping_add(1);
-                task.last_error = None;
-                rebound.push(task.id.clone());
-            }
-            Ok(rebound)
-        })
-        .unwrap_or_default();
-    for id in &rebound {
-        emit_changed(app, id, None);
-    }
+    let rebound = svc.rebind_targets(from, to, now_secs())?;
     if !rebound.is_empty() {
+        for id in rebound {
+            emit_changed(app, &id, None);
+        }
         svc.wake.notify_one();
     }
-    rebound.len()
+    Ok(())
 }
 
 fn normalize_schedule(schedule: ScheduleRule, now: i64) -> Result<ScheduleRule, String> {
@@ -1601,6 +1604,50 @@ mod tests {
             TASK_NOT_BOUND
         );
         assert_eq!(svc.get(&old.id).unwrap().conversation_id, "conv_2");
+    }
+
+    #[test]
+    fn task_rebind_can_retry_a_failed_save_without_losing_the_target_or_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path());
+        let task = svc
+            .save(
+                input(ScheduleRule::Once { at: 2_000 }),
+                TaskSource::User,
+                1_000,
+            )
+            .unwrap();
+        let (run, _cancel) = svc
+            .queue_run(&task, RunTrigger::Manual, None, 1_000)
+            .unwrap();
+
+        let path = dir.path().join("tasks.json");
+        let backup = dir.path().join("tasks-original.json");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        assert!(svc.rebind_targets("conv_1", "conv_2", 1_100).is_err());
+        assert_eq!(svc.get(&task.id).unwrap().conversation_id, "conv_1");
+        assert_eq!(svc.runs(&task.id).unwrap()[0].status, RunStatus::Queued);
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        assert_eq!(
+            svc.rebind_targets("conv_1", "conv_2", 1_100).unwrap(),
+            [task.id.clone()]
+        );
+        assert!(svc
+            .rebind_targets("conv_1", "conv_2", 1_100)
+            .unwrap()
+            .is_empty());
+        let reopened = service_in(dir.path());
+        let rebound = reopened.get(&task.id).unwrap();
+        assert_eq!(rebound.conversation_id, "conv_2");
+        assert_eq!(rebound.next_run_at, task.next_run_at);
+        assert_eq!(rebound.enabled, task.enabled);
+        let runs = reopened.runs(&task.id).unwrap();
+        assert_eq!(runs[0].id, run.id);
+        assert_eq!(runs[0].skip_kind, Some(TaskSkipKind::Cancelled));
     }
 
     #[test]

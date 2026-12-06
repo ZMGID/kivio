@@ -410,6 +410,24 @@ pub struct ToolCallRecord {
     pub structured_content: Option<Value>,
 }
 
+impl ToolCallRecord {
+    pub(crate) fn is_external_shell(&self) -> bool {
+        self.source == "external_cli"
+            && matches!(
+                self.name.to_ascii_lowercase().as_str(),
+                "bash"
+                    | "shell"
+                    | "run_command"
+                    | "run_shell_command"
+                    | "execute_command"
+                    | "shell_command"
+                    | "local_shell"
+                    | "shell_exec"
+                    | "container.exec"
+            )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatMessageSegmentKind {
@@ -692,6 +710,22 @@ pub struct WebSearchProviderOverride {
     pub provider: Option<crate::settings::WebSearchProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch_provider: Option<crate::settings::WebSearchProvider>,
+}
+
+impl WebSearchProviderOverride {
+    pub(crate) fn normalized(self) -> Option<Self> {
+        use crate::settings::WebSearchProvider;
+
+        let normalized = Self {
+            provider: self
+                .provider
+                .filter(|provider| *provider != WebSearchProvider::Unknown),
+            fetch_provider: self
+                .fetch_provider
+                .filter(|provider| crate::web_search::provider_supports_fetch(*provider)),
+        };
+        (normalized != Self::default()).then_some(normalized)
+    }
 }
 
 /// 会话级联网搜索模式（任务 07-23）。

@@ -5972,7 +5972,14 @@ fn apply_external_tool_result(
     {
         None
     } else {
-        Some(truncate_for_preview(result_content, 800))
+        // Keep the completed shell output supplied by the CLI up to a bounded
+        // capture limit. Streaming updates still carry a short tail.
+        let max_chars = if !record.sensitive && record.is_external_shell() {
+            16 * 1024
+        } else {
+            800
+        };
+        Some(truncate_for_preview(result_content, max_chars))
     };
     record.completed_at = Some(now);
 }
@@ -7614,6 +7621,26 @@ mod tests {
         record.status = ToolCallStatus::Success;
         assert!(!apply_external_tool_partial_output(&mut record, "too late"));
         assert_eq!(record.result_preview, None);
+    }
+
+    #[test]
+    fn completed_shell_output_survives_the_chat_history_projection() {
+        let mut record: ToolCallRecord = serde_json::from_value(serde_json::json!({
+            "id": "cmd", "name": "Bash", "source": "external_cli", "status": "running",
+            "arguments": r#"{"command":"fixture"}"#, "structured_content": {"command":"fixture"}
+        }))
+        .unwrap();
+        let output = format!("{}last line\n", "输出\n".repeat(2_000));
+        apply_external_tool_result(&mut record, &output, false, 99);
+        assert_eq!(record.result_preview.as_deref(), Some(output.as_str()));
+        let mut message: crate::chat::ChatMessage = serde_json::from_value(serde_json::json!({
+            "id":"answer", "role":"assistant", "content":"", "timestamp":100, "tool_calls":[record]
+        }))
+        .unwrap();
+        let results = crate::chat::commands::history_tool_results::extract_results(&mut message);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].2, output);
+        assert!(message.tool_calls[0].result_preview.is_none());
     }
 
     #[test]

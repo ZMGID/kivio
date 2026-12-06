@@ -222,7 +222,7 @@ export const SearchProviderPicker = memo(function SearchProviderPicker({
                 <div role="group" aria-label={t.chatSearchProviderFetchGroup}>
                   <div className="kv-menu-label" aria-hidden="true">{t.chatSearchProviderFetchGroup}</div>
                   <OptionRow
-                    label={t.chatSearchProviderFollowSearch}
+                    label={t.chatSearchProviderDefaultFetch}
                     checked={explicitFetch === null}
                     onSelect={() => selectFetch(null)}
                     icon={<Search size={13} strokeWidth={1.75} />}

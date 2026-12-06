@@ -199,7 +199,11 @@ pub fn chat_window_apply_mica(window: WebviewWindow, dark: bool) -> bool {
                 // 以前这里只打一行 stderr（便携版没控制台＝完全不可见），用户侧表现就是
                 // 「半透明开关打开了、闪一下、再没有任何变化」。按 Mica → Acrylic 降级。
                 eprintln!("[chat-window] failed to apply Mica: {error}; trying Acrylic");
-                let tint = if dark { (18u8, 18u8, 18u8, 170u8) } else { (240u8, 240u8, 240u8, 170u8) };
+                let tint = if dark {
+                    (18u8, 18u8, 18u8, 170u8)
+                } else {
+                    (240u8, 240u8, 240u8, 170u8)
+                };
                 match window_vibrancy::apply_acrylic(&window, Some(tint)) {
                     Ok(()) => true,
                     Err(fallback) => {

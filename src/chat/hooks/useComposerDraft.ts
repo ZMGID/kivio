@@ -5,6 +5,7 @@ import type {
   ModelRef,
   ThinkingLevel,
   WebSearchMode,
+  WebSearchProviderOverride,
 } from '../types'
 
 export interface ComposerDraft {
@@ -15,6 +16,7 @@ export interface ComposerDraft {
   additionalDirectories: AdditionalDirectory[]
   thinkingLevel: ThinkingLevel | null
   webSearchMode: WebSearchMode | undefined
+  webSearchProviders: WebSearchProviderOverride | null
   replyModels: ModelRef[]
   agentRuntime: AgentRuntimeConfig
   /** 新对话环境：true = 首次发送时为项目新建独立 worktree（参照 T3 的 Local / New worktree）。 */
@@ -33,6 +35,7 @@ export function useComposerDraft(initial: ComposerDraftInitial) {
     forceKnowledgeSearch: false,
     additionalDirectories: [],
     webSearchMode: undefined,
+    webSearchProviders: null,
     replyModels: [],
     worktree: false,
   }))
@@ -51,6 +54,7 @@ export function useComposerDraft(initial: ComposerDraftInitial) {
       knowledgeBaseIds: [],
       forceKnowledgeSearch: false,
       additionalDirectories: [],
+      webSearchProviders: null,
       worktree: false,
     }))
   }, [])
@@ -66,6 +70,7 @@ export function useComposerDraft(initial: ComposerDraftInitial) {
     setAdditionalDirectories: (next: AdditionalDirectory[]) => update('additionalDirectories', next),
     setThinkingLevel: (next: ThinkingLevel | null) => update('thinkingLevel', next),
     setWebSearchMode: (next: WebSearchMode | undefined) => update('webSearchMode', next),
+    setWebSearchProviders: (next: WebSearchProviderOverride | null) => update('webSearchProviders', next),
     setReplyModels: (next: ModelRef[]) => update('replyModels', next),
     setAgentRuntime: (next: AgentRuntimeConfig) => update('agentRuntime', next),
     setWorktree: (next: boolean) => update('worktree', next),

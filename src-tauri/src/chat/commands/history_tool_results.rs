@@ -16,12 +16,13 @@ fn ordinary_large_result(tool: &ToolCallRecord) -> bool {
     let Some(preview) = tool.result_preview.as_deref() else {
         return false;
     };
+    let external_shell = tool.is_external_shell();
     if preview.len() <= 4 * 1024
         || tool.status != ToolCallStatus::Success
         || tool.sensitive
         || tool.id.trim().is_empty()
         || !matches!(tool.source.as_str(), "native" | "external_cli")
-        || tool.structured_content.is_some()
+        || (tool.structured_content.is_some() && !external_shell)
         || !tool.artifacts.is_empty()
         || tool.error.is_some()
         || preview.trim().is_empty()
@@ -29,10 +30,12 @@ fn ordinary_large_result(tool: &ToolCallRecord) -> bool {
         return false;
     }
     let name = tool.name.to_ascii_lowercase();
-    if !matches!(
-        name.as_str(),
-        "read" | "read_file" | "bash" | "shell" | "run_command"
-    ) {
+    if !external_shell
+        && !matches!(
+            name.as_str(),
+            "read" | "read_file" | "bash" | "shell" | "run_command"
+        )
+    {
         return false;
     }
     let Ok(Value::Object(args)) = serde_json::from_str(&tool.arguments) else {

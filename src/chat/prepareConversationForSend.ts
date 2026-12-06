@@ -8,6 +8,7 @@ import type {
   ModelRef,
   ThinkingLevel,
   WebSearchMode,
+  WebSearchProviderOverride,
 } from './types'
 
 type Stage = 'create' | 'reservation' | 'runtime' | 'worktree' | 'knowledgeBase' | 'forceKnowledgeSearch'
@@ -29,6 +30,7 @@ export interface SendPreparationIntent {
     additionalDirectories: AdditionalDirectory[]
     thinkingLevel: ThinkingLevel | null
     webSearchMode: WebSearchMode | null | undefined
+    webSearchProviders?: WebSearchProviderOverride | null
     rememberedWebSearchMode: WebSearchMode | undefined
     replyModels: ModelRef[]
     /** 首次发送前为项目对话新建独立 worktree。 */
@@ -87,6 +89,7 @@ export async function prepareConversationForSend(
         intent.projectId,
         undefined,
         intent.setId,
+        ...(intent.draft.webSearchProviders ? [intent.draft.webSearchProviders] : []),
       )
       created = true
       if (onProgress('created', conversation) === false) {

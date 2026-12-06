@@ -313,16 +313,21 @@ pub(super) fn apply_web_search_mode_tool_filter(
     tools: &mut Vec<ChatToolDefinition>,
     mode: crate::chat::types::WebSearchMode,
     settings: &crate::settings::Settings,
+    overrides: Option<crate::chat::types::WebSearchProviderOverride>,
     attachments: &[crate::chat::types::Attachment],
 ) {
+    let provider =
+        crate::web_search::with_conversation_override(&settings.lens.web_search, overrides)
+            .provider;
     const SEARCH_WEB_ID: &str = "native__web_search";
     match mode {
-        crate::chat::types::WebSearchMode::ThirdParty => {
-            let present = tools.iter().any(|t| t.id == SEARCH_WEB_ID);
-            if !present && crate::mcp::registry::web_search_configured(settings) {
+        crate::chat::types::WebSearchMode::ThirdParty
+            if crate::mcp::registry::web_search_provider_configured(settings, provider) =>
+        {
+            if !tools.iter().any(|tool| tool.id == SEARCH_WEB_ID) {
                 tools.push(crate::mcp::types::native_web_search_tool());
             }
-            if settings.lens.web_search.provider == crate::settings::WebSearchProvider::Deepseek {
+            if provider == crate::settings::WebSearchProvider::Deepseek {
                 if let Some(tool) = tools.iter_mut().find(|tool| tool.id == SEARCH_WEB_ID) {
                     let images: Vec<_> = attachments
                         .iter()
@@ -341,7 +346,7 @@ pub(super) fn apply_web_search_mode_tool_filter(
                 }
             }
         }
-        crate::chat::types::WebSearchMode::Builtin | crate::chat::types::WebSearchMode::Off => {
+        _ => {
             tools.retain(|t| t.id != SEARCH_WEB_ID);
         }
     }
@@ -543,7 +548,7 @@ mod web_search_filter_tests {
                 crate::mcp::types::native_web_search_tool(),
                 crate::mcp::types::native_web_fetch_tool(),
             ];
-            apply_web_search_mode_tool_filter(&mut tools, mode, &settings, &[]);
+            apply_web_search_mode_tool_filter(&mut tools, mode, &settings, None, &[]);
             assert!(
                 !tools.iter().any(|t| t.id == "native__web_search"),
                 "search_web should be stripped in {mode:?}"
@@ -556,10 +561,34 @@ mod web_search_filter_tests {
     }
 
     #[test]
-    fn third_party_keeps_existing_search_web() {
-        let settings = crate::settings::Settings::default();
-        let mut tools = vec![crate::mcp::types::native_web_search_tool()];
-        apply_web_search_mode_tool_filter(&mut tools, WebSearchMode::ThirdParty, &settings, &[]);
-        assert!(tools.iter().any(|t| t.id == "native__web_search"));
+    fn third_party_search_is_exposed_only_when_the_selected_provider_is_configured() {
+        use crate::chat::types::WebSearchProviderOverride;
+        use crate::settings::WebSearchProvider;
+
+        let mut settings = crate::settings::Settings::default();
+        settings.lens.web_search.provider = WebSearchProvider::Tavily;
+        settings.lens.web_search.tavily_api_key.clear();
+        let overrides = Some(WebSearchProviderOverride {
+            provider: Some(WebSearchProvider::Keenable),
+            fetch_provider: None,
+        });
+        let mut tools = Vec::new();
+        apply_web_search_mode_tool_filter(
+            &mut tools,
+            WebSearchMode::ThirdParty,
+            &settings,
+            overrides,
+            &[],
+        );
+        assert!(tools.iter().any(|tool| tool.id == "native__web_search"));
+
+        apply_web_search_mode_tool_filter(
+            &mut tools,
+            WebSearchMode::ThirdParty,
+            &settings,
+            None,
+            &[],
+        );
+        assert!(tools.is_empty());
     }
 }

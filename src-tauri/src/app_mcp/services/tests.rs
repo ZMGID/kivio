@@ -172,6 +172,48 @@ fn configured_kivio_services_are_discovered_and_called_over_mcp() {
                 .as_str()
                 .unwrap()
                 .contains(&format!("artifact://{id}")));
+            state.update_settings_for_test(|settings| {
+                let web = &mut settings.lens.web_search;
+                web.provider = WebSearchProvider::Exa;
+                web.exa_api_key.clear();
+                web.fetch_provider = None;
+            });
+            repository(app)
+                .mutate(app, source, |conversation| {
+                    conversation.web_search_providers =
+                        Some(crate::chat::types::WebSearchProviderOverride {
+                            provider: Some(WebSearchProvider::Searxng),
+                            fetch_provider: Some(WebSearchProvider::Tavily),
+                        });
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let search = mcp_call(
+                &client,
+                &lease,
+                "kivio_web_search",
+                json!({"query":"Manual"}),
+            )
+            .await;
+            assert_eq!(
+                search["structuredContent"]["citations"][0]["title"], "Manual",
+                "{search}"
+            );
+            let fetch = mcp_call(
+                &client,
+                &lease,
+                "kivio_web_fetch",
+                json!({"url":"https://example.org/manual"}),
+            )
+            .await;
+            assert!(
+                fetch["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Kivio extract fixture"),
+                "{fetch}"
+            );
             state.update_settings_for_test(|s| s.chat_tools.native_tools.web_search = false);
             assert_eq!(
                 mcp_call(

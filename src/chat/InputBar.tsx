@@ -1949,14 +1949,15 @@ export const InputBar = memo(function InputBar({
               </div>
             )}
 
-            <SearchProviderPicker
-              webSearch={webSearch}
-              override={webSearchProviders}
-              onSelect={onSetWebSearchProviders}
-              placement={layout === 'inline' ? 'down' : 'up'}
-              // 覆盖是按会话存的：欢迎页（无会话）没有落点，别让点击静默丢掉。
-              disabled={disabled}
-            />
+            {onSetWebSearchProviders && (
+              <SearchProviderPicker
+                webSearch={webSearch}
+                override={webSearchProviders}
+                onSelect={onSetWebSearchProviders}
+                placement={layout === 'inline' ? 'down' : 'up'}
+                disabled={disabled}
+              />
+            )}
 
             <IconButton
               size="sm"

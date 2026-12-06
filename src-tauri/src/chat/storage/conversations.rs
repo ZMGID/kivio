@@ -507,7 +507,10 @@ pub fn find_reusable_blank_conversation(
                 continue;
             }
         };
-        if conversation.archived || conversation.bot_id.is_some() {
+        if conversation.archived
+            || conversation.bot_id.is_some()
+            || conversation.web_search_providers.is_some()
+        {
             continue;
         }
         if conversation.messages.is_empty()

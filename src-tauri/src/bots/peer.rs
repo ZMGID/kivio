@@ -410,9 +410,7 @@ pub fn settle_incoming_peer_turn(
     // receipt that never arrives.
     let reply_trimmed = assistant_reply_text
         .map(str::trim)
-        .filter(|text| {
-            !text.is_empty() && !super::connector::should_suppress_outbound_reply(text)
-        })
+        .filter(|text| !text.is_empty() && !super::connector::should_suppress_outbound_reply(text))
         .unwrap_or("");
     let answered = !reply_trimmed.is_empty();
     // Schema allows only ('answered','delivered','dropped'); 'dropped' also re-opens the

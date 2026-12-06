@@ -1912,22 +1912,7 @@ pub(crate) async fn chat_update_conversation(
                 };
             }
             if let Some(overrides) = web_search_providers {
-                // 会话级供应商覆盖：只影响本对话的 web_search / web_fetch，不改全局设置。
-                // 未知/占位服务商（前端列表可能含未接入项）归一为 None，避免存进无效值。
-                use crate::settings::WebSearchProvider;
-                let clean = |provider: Option<WebSearchProvider>| {
-                    provider.filter(|value| *value != WebSearchProvider::Unknown)
-                };
-                let next = crate::chat::types::WebSearchProviderOverride {
-                    provider: clean(overrides.provider),
-                    fetch_provider: clean(overrides.fetch_provider),
-                };
-                conversation.web_search_providers =
-                    if next.provider.is_some() || next.fetch_provider.is_some() {
-                        Some(next)
-                    } else {
-                        None
-                    };
+                conversation.web_search_providers = overrides.normalized();
             }
             if let Some(reply_models) = reply_models {
                 // 多模型一问多答（决策 D2/D4）：持久化会话级多答模型集。去重（provider+model）、

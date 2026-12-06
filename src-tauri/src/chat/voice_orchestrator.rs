@@ -478,6 +478,7 @@ pub(super) async fn create_thread(
             cwd: None,
             worktree: None,
             bot_id: None,
+            web_search_providers: None,
         }),
     )
     .await?;

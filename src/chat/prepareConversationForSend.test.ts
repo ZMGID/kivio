@@ -37,6 +37,24 @@ function intent(overrides: Record<string, unknown> = {}) {
 }
 
 describe('prepare conversation for send', () => {
+  it('persists the welcome-page providers when creating its conversation', async () => {
+    const webSearchProviders = { provider: 'exa', fetchProvider: 'serper' } as const
+    const created = { ...conversation('new-chat'), web_search_providers: webSearchProviders }
+    const persistence = {
+      createConversation: vi.fn().mockResolvedValue(created),
+      setAgentRuntime: vi.fn(),
+      updateConversation: vi.fn(),
+    }
+    const result = await prepareConversationForSend(intent({
+      draft: { ...intent().draft, knowledgeBaseIds: [], webSearchProviders },
+    }), persistence, vi.fn())
+    expect(persistence.createConversation).toHaveBeenCalledWith(
+      'provider', 'model', undefined, null, undefined, null, webSearchProviders,
+    )
+    expect(result).toEqual({ ok: true, conversation: created, created: true })
+    expect(persistence.updateConversation).not.toHaveBeenCalled()
+  })
+
   it('creates the chosen worktree for a new project chat before the first message', async () => {
     const created = conversation('new-wt')
     const withWorktree = { ...created, worktree: { path: '/repo-worktrees/kivio-wt', branch: 'kivio/wt' } }
