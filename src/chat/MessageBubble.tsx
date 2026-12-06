@@ -11,7 +11,7 @@ import {
   RotateCcw,
 } from 'lucide-react'
 import { Button, IconButton } from '../components/Button'
-import { useLang, useT, type I18n, type Lang } from '../components/i18n'
+import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
 import { api } from '../api/tauri'
 import { isBotKickoffMessage } from '../api/botContracts'
@@ -768,13 +768,13 @@ function TimelineSpinner({ size = 16, className }: { size?: number; className?: 
   )
 }
 
-function workingGroupTitle(t: I18n, lang: Lang, generating: boolean, durationMs?: number | null, estimateMs?: number): string {
-  if (generating) return t.chatMsgWorking
+function workingGroupTitle(generating: boolean, durationMs?: number | null, estimateMs?: number): string {
+  if (generating) return 'Working'
   if (durationMs != null && Number.isFinite(durationMs) && durationMs >= 0) {
-    return t.chatMsgWorkedDuration.replace('{duration}', formatWorkDuration(durationMs, lang))
+    return `Worked for ${formatWorkDuration(durationMs)}`
   }
-  if (estimateMs != null) return t.chatMsgWorkedEstimate.replace('{duration}', formatWorkDuration(estimateMs, lang))
-  return t.chatMsgWorked
+  if (estimateMs != null) return `Worked for ≈${formatWorkDuration(estimateMs)}`
+  return 'Worked'
 }
 
 function renderProcessSegments({
@@ -959,11 +959,9 @@ function TimelineWorkHeader({ generating, open, title, onToggle, children }: {
 }
 
 function TurnWorkHeader({ work, title }: { work: TurnWorkDisclosure | undefined; title?: string }) {
-  const t = useT()
-  const lang = useLang()
   if (!work?.showHeader) return null
   return <TimelineWorkHeader generating={work.active} open={work.open}
-    title={title ?? workingGroupTitle(t, lang, work.active)} onToggle={() => work.onOpenChange(!work.open)} />
+    title={title ?? workingGroupTitle(work.active)} onToggle={() => work.onOpenChange(!work.open)} />
 }
 
 function TimelineGroupBlock({
@@ -1094,7 +1092,7 @@ function TimelineSegments({
   artifacts,
   conversationId,
   messageStreaming,
-  workTitle,
+  workTitle = workingGroupTitle(messageStreaming),
   hasActiveWorkTitle = false,
   completed,
   cancelled,
@@ -1132,8 +1130,6 @@ function TimelineSegments({
   revealReasoning?: number
 }) {
   const t = useT()
-  const lang = useLang()
-  const resolvedWorkTitle = workTitle ?? workingGroupTitle(t, lang, messageStreaming)
   // Inspecting a running reply must not open its completed Work by default.
   const [manualOpen, setManualOpen] = useWorkDisclosureChoice(
     completed ? 'timeline-work' : 'live-timeline-work', ownerMessageId,
@@ -1297,7 +1293,7 @@ function TimelineSegments({
         citations={citations}
         conversationId={conversationId}
         messageStreaming={messageStreaming}
-        workTitle={resolvedWorkTitle}
+        workTitle={workTitle}
         reasoningStreaming={reasoningStreaming && segments === lastWork?.segments}
         reasoningDurationMs={reasoningDurationMs}
         reasoningDurationMsBySegmentId={reasoningDurationMsBySegmentId}
@@ -1477,11 +1473,10 @@ function MessageBubbleComponent({
 }: MessageBubbleProps) {
   const t = useT()
   const connectingTitle = messageStreaming && cliConnectingAgent
-    ? t.chatMsgConnecting.replace('{agent}', cliConnectingAgent.replace(/ CLI$/, ''))
+    ? `Connecting ${cliConnectingAgent.replace(/ CLI$/, '')}`
     : undefined
   const isUser = message.role === 'user'
-  const lang = useLang()
-  const zh = lang === 'zh'
+  const zh = useLang() === 'zh'
   const { children: delegations } = useContext(DelegationProjectionContext)
   const openDelegatedConversation = useContext(OpenDelegatedConversation)
   const externalAgentId = useContext(ExternalSubagentRuntimeContext)
@@ -1853,7 +1848,7 @@ function MessageBubbleComponent({
         <TurnWorkHeader work={turnWork} title={activeWorkTitle} />
         {!turnWork && messageStreaming && !hasTimelineSegments
           && (!hasAnswerContent || Boolean(activeWorkTitle) || toolCalls.length > 0 || Boolean(message.reasoning?.trim()) || hasDelegations) && (
-          <TimelineWorkHeader generating open title={activeWorkTitle ?? workingGroupTitle(t, lang, true)} />
+          <TimelineWorkHeader generating open title={activeWorkTitle ?? workingGroupTitle(true)} />
         )}
         {!hasTimelineSegments && delegationRow}
         {toolCalls.length > 0 && !hasTimelineSegments && (
@@ -1923,7 +1918,7 @@ function MessageBubbleComponent({
               artifacts={renderArtifacts}
               conversationId={conversationId}
               messageStreaming={messageStreaming}
-              workTitle={activeWorkTitle ?? workingGroupTitle(t, lang, messageStreaming, message.run_duration_ms, estimatedWorkDurationMs)}
+              workTitle={activeWorkTitle ?? workingGroupTitle(messageStreaming, message.run_duration_ms, estimatedWorkDurationMs)}
               hasActiveWorkTitle={Boolean(activeWorkTitle)}
               completed={completed}
               cancelled={cancelled}

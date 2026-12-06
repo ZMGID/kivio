@@ -1967,7 +1967,7 @@ export function ToolCallCluster({
           currentTool && displayStatus ? <ToolTypeIcon toolCall={currentTool} status={displayStatus} /> : <ToolGenericIcon size={14} className="shrink-0" />}
         <span className={`min-w-0 truncate${target || reasoningPreview ? ' max-w-[60%] shrink-0' : ''}${activeTool && currentStatus === 'running' ? ' chat-motion-tool-shimmer' : ''}`}>
           {open ? t.chatToolActivitiesCount.replace('{n}', String(activityCount ?? segments.length)) :
-            showReasoning ? (messageStreaming && latestReasoning?.streaming ? t.chatMsgThinking : t.chatMsgThought) :
+            showReasoning ? (messageStreaming && latestReasoning?.streaming ? 'Thinking…' : 'Thought') :
               messageStreaming && currentTool ? (imageRead
                 ? fill(activeTool ? t.chatViewingImages : t.chatViewedImages, 'n', imageReadCount(currentTool))
                 : getToolName(t, currentTool)) : summary.text}

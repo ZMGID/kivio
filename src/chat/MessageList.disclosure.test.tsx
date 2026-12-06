@@ -37,7 +37,7 @@ async function mount() {
   ]} />)
   await act(async () => { await Promise.resolve() })
   const viewport = container.querySelector<HTMLElement>('.chat-scroll-viewport')!
-  const button = screen.getByRole('button', { name: /^已工作/ })
+  const button = screen.getByRole('button', { name: /^Worked/ })
   const index = Number(button.closest<HTMLElement>('[data-chat-row-index]')!.dataset.chatRowIndex)
   vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 800, height: 800 } as DOMRect)
   vi.spyOn(button, 'getBoundingClientRect').mockReturnValue({ top: 50, bottom: 70 } as DOMRect)
@@ -50,9 +50,9 @@ async function mount() {
 
 describe('MessageList disclosure scroll anchoring', () => {
   it.each([
-    { lang: 'zh', agent: 'Codex CLI', label: '正在连接 Codex', working: '正在工作' },
-    { lang: 'en', agent: 'Claude Code', label: 'Connecting Claude Code', working: 'Working' },
-  ] as const)('shows $label in the $lang UI until dispatch', async ({ lang, agent, label, working }) => {
+    { lang: 'zh', agent: 'Codex CLI', label: 'Connecting Codex' },
+    { lang: 'en', agent: 'Claude Code', label: 'Connecting Claude Code' },
+  ] as const)('shows $label in the $lang UI until dispatch', async ({ lang, agent, label }) => {
     const preview = createStreamPreviewOwner()
     const owner = createChatStreamLifecycleOwner(createChatExecutionOwner(), preview)
     const identity = { scope: 'run', protocolVersion: CHAT_PROTOCOL_VERSION, conversationId: 'cli', runId: 'run', messageId: 'reply', seq: 1, baseRevision: 0 } as const
@@ -62,17 +62,17 @@ describe('MessageList disclosure scroll anchoring', () => {
       <MessageList conversationId={identity.conversationId} messages={[]} lang={lang} />
     </LangContext.Provider>)
     try {
-      expect(screen.getByRole('button', { name: working })).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Working' })).toBeVisible()
       act(() => owner.receive({ ...identity, type: 'cli_connection_updated', agent }))
       await screen.findByRole('button', { name: label })
-      expect(screen.queryByRole('button', { name: working })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Working' })).toBeNull()
       act(() => {
         expect(owner.receive({ ...identity, runId: 'old-run', type: 'cli_connection_updated', agent: null }))
           .toMatchObject({ kind: 'ignored' })
       })
       expect(screen.getByRole('button', { name: label })).toBeVisible()
       act(() => owner.receive({ ...identity, type: 'cli_connection_updated', agent: null }))
-      await screen.findByRole('button', { name: working })
+      await screen.findByRole('button', { name: 'Working' })
       expect(screen.queryByRole('button', { name: label })).toBeNull()
     } finally {
       preview.dispose()
@@ -80,10 +80,10 @@ describe('MessageList disclosure scroll anchoring', () => {
   })
 
   it.each([
-    { entry: 'send', title: '已工作 ≈1 分 33 秒' },
-    { entry: 'send', recorded: 2450, title: '已工作 2.5 秒' },
-    { entry: 'regenerate', title: '已工作' },
-    { entry: 'send', gap: { start: 1, end: 3 }, title: '已工作' },
+    { entry: 'send', title: 'Worked for ≈1m 33s' },
+    { entry: 'send', recorded: 2450, title: 'Worked for 2.5s' },
+    { entry: 'regenerate', title: 'Worked' },
+    { entry: 'send', gap: { start: 1, end: 3 }, title: 'Worked' },
   ])('shows $title for a saved $entry reply', async ({ entry, recorded, gap, title }) => {
     const messages: ChatMessage[] = [
       { id: 'prompt', role: 'user', content: 'Question', timestamp: 10 },
@@ -117,7 +117,7 @@ describe('MessageList disclosure scroll anchoring', () => {
     act(() => { pending = owner.cancelRun('cancelled', () => new Promise<void>(resolve => { acknowledge = resolve })) })
     expect(getCoarse()).toMatchObject({ streaming: false, cancelling: false })
     expect(screen.getByText('正在核对实际结果')).toBeVisible()
-    expect(screen.getByRole('button', { name: /^已工作/ })).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'true')
     expect(screen.queryByText(/已停止|正在停止/)).not.toBeInTheDocument()
     await act(async () => { acknowledge(); await pending })
     act(() => { owner.receive({ ...identity, type: 'run_cancelled' } as ChatStreamPayload) })
@@ -125,7 +125,7 @@ describe('MessageList disclosure scroll anchoring', () => {
     act(() => { preview.complete('cancelled', { kind: 'persisted', committedMessages: [message] }) })
     await act(async () => { await Promise.resolve() })
     expect(screen.getByText('正在核对实际结果')).toBeVisible()
-    expect(screen.getByRole('button', { name: /^已工作/ })).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'true')
     expect(screen.queryByText(/已停止|正在停止/)).not.toBeInTheDocument()
     rerender(<MessageList conversationId="other" messages={[]} />)
     rerender(<MessageList conversationId="cancelled" messages={[message]} />)
@@ -153,7 +153,7 @@ describe('MessageList disclosure scroll anchoring', () => {
       patchSnapshot({ streaming: false, reasoningStreaming: false })
     })
     expect(screen.queryByTestId('reasoning-preview')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /^已工作/ })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'false')
     expect(screen.getByText('Done')).toBeVisible()
     const message: ChatMessage = { id: 'preview-answer', role: 'assistant', content: 'Done', timestamp: 1, stream_outcome: 'completed', segments: [
       thought, answer,
@@ -163,12 +163,12 @@ describe('MessageList disclosure scroll anchoring', () => {
     await act(async () => { await Promise.resolve() })
     expect(container.querySelector('[data-chat-message-list-item="message"]')).not.toBeNull()
     expect(screen.queryByTestId('reasoning-preview')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /^已工作/ })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'false')
     expect(screen.getByText('Done')).toBeVisible()
     rerender(<MessageList conversationId="other-conversation" messages={[]} />)
     rerender(<MessageList conversationId="preview-commit" messages={[message]} />)
     await act(async () => { await Promise.resolve() })
-    expect(screen.getByRole('button', { name: /^已工作/ })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'false')
   })
 
   it('does not follow an expanded or collapsed process at the bottom of the list', async () => {

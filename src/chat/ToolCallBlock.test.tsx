@@ -325,11 +325,11 @@ describe('ToolCallCluster', () => {
         <ToolCallCluster segments={[segment]} toolCalls={[]} toolCallById={toolIndex()} messageStreaming latestReasoning={{ text: 'private thought', streaming: true }}>{() => null}</ToolCallCluster>
       </ReasoningPreviewContext.Provider>,
     )
-    expect(screen.getByRole('button')).toHaveTextContent('思考中')
+    expect(screen.getByRole('button')).toHaveTextContent('Thinking…')
     expect(screen.getByRole('button')).toHaveAttribute('title', '展开完整思考')
     expect(screen.queryByText('private thought')).not.toBeInTheDocument()
     rerender(<ToolCallCluster segments={[segment]} toolCalls={[]} toolCallById={toolIndex()} messageStreaming={false}>{() => null}</ToolCallCluster>)
-    expect(screen.getByRole('button')).toHaveTextContent('思考')
+    expect(screen.getByRole('button')).toHaveTextContent('Thought')
   })
 })
 
