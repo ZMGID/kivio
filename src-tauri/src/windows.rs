@@ -136,29 +136,6 @@ pub fn apply_chat_window_chrome(window: &WebviewWindow) {
             // Mica 需要透明 WebView 背景（见 ensure_chat_window_with_hash）；不支持 Mica 时
             // 由前端不透明 shell 完整覆盖回退。所以这里不再设主题清屏色。
             let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
-            // Window::set_background_color 改的是窗口，不是 WebView2 自己的绘制表面。
-            // WebView2 默认背景是不透明深色，于是 DWM 材质被这块 canvas 盖住：侧栏看着纯黑，
-            // 拖窗口时因为一次重绘间隙会闪见背后的材质。这里直接把 DefaultBackgroundColor 设成全透明。
-            {
-                use webview2_com::Microsoft::Web::WebView2::Win32::{
-                    ICoreWebView2Controller2, COREWEBVIEW2_COLOR,
-                };
-                use windows::core::Interface;
-                let _ = window.with_webview(|webview| {
-                    let controller = webview.controller();
-                    // SAFETY: with_webview 的回调在 WebView2 的 UI 线程执行，controller 由 Tauri 持有。
-                    unsafe {
-                        if let Ok(controller2) = controller.cast::<ICoreWebView2Controller2>() {
-                            let _ = controller2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                                A: 0,
-                                R: 0,
-                                G: 0,
-                                B: 0,
-                            });
-                        }
-                    }
-                });
-            }
             let _ = window.set_shadow(true);
             apply_windows_chat_window_frame(window);
         }
