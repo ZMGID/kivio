@@ -248,6 +248,7 @@ export function ConversationSearchDialog({
   onClose,
 }: ConversationSearchDialogProps) {
   const t = useT()
+  const dialogRef = useRef<HTMLDialogElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null)
@@ -317,8 +318,11 @@ export function ConversationSearchDialog({
 
   useEffect(() => {
     const previousFocus = document.activeElement
+    const dialog = dialogRef.current
+    if (dialog && !dialog.open) dialog.showModal?.()
     inputRef.current?.focus()
     return () => {
+      if (dialog?.open) dialog.close()
       if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus()
     }
   }, [])
@@ -702,11 +706,14 @@ export function ConversationSearchDialog({
     [scope, scopePills],
   )
 
-  const handleDialogKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+  const handleDialogKeyDown = (event: ReactKeyboardEvent<HTMLDialogElement>) => {
     const key = event.key.toLowerCase()
     const overlapsGlobalShortcut = (event.ctrlKey || event.metaKey) && (key === 'n' || key === 'p')
     if (overlapsGlobalShortcut || key === 'escape') event.stopPropagation()
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+    if (event.nativeEvent.isComposing || event.keyCode === 229) {
+      if (key === 'escape') event.preventDefault()
+      return
+    }
 
     if (key === 'escape') {
       event.preventDefault()
@@ -798,23 +805,21 @@ export function ConversationSearchDialog({
   const nowSec = Math.floor(Date.now() / 1000)
 
   return createPortal(
-    <div
-      className="kv-modal-backdrop kv-modal-backdrop--portal kv-search-backdrop"
-      role="presentation"
+    <dialog
+      ref={dialogRef}
+      className="kv-modal kv-search-dialog"
+      aria-label={t.chatSearchConversations}
       data-tauri-drag-region="false"
-      onMouseDown={(event) => {
+      onCancel={event => {
+        event.preventDefault()
+        onClose()
+      }}
+      onMouseDown={event => {
+        event.stopPropagation()
         if (event.target === event.currentTarget) onClose()
       }}
+      onKeyDown={handleDialogKeyDown}
     >
-      <div
-        className="kv-modal kv-search-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t.chatSearchConversations}
-        data-tauri-drag-region="false"
-        onMouseDown={(event) => event.stopPropagation()}
-        onKeyDown={handleDialogKeyDown}
-      >
         {/* Top Search Input Row */}
         <div className="flex shrink-0 items-center gap-2.5 border-b border-border/80 px-3.5 py-2.5">
           <span className="flex h-5 w-5 shrink-0 items-center justify-center text-muted-foreground">
@@ -1433,8 +1438,7 @@ export function ConversationSearchDialog({
             </span>
           </div>
         </div>
-      </div>
-    </div>,
+    </dialog>,
     document.body,
   )
 }

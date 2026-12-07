@@ -67,6 +67,8 @@ function makeConversation(overrides: Partial<ConversationListItem> & { id: strin
 
 describe('ConversationSearchDialog', () => {
   beforeEach(() => {
+    HTMLDialogElement.prototype.showModal ??= function () { this.open = true }
+    HTMLDialogElement.prototype.close ??= function () { this.open = false }
     vi.restoreAllMocks()
     vi.spyOn(chatApi, 'searchConversations').mockResolvedValue([])
   })
