@@ -97,6 +97,15 @@ type SearchListEntry =
   | { kind: 'section'; key: string; label: string; count?: number }
   | SelectableSearchItem
 
+type BackendSearchResult = {
+  query: string
+  scope?: ConversationSearchScope
+  attempt: number
+} & (
+  | { status: 'success'; items: ConversationSearchHit[] }
+  | { status: 'error' }
+)
+
 function conversationProjectId(conv: ConversationListItem): string | null {
   return conv.project_id ?? conv.projectId ?? null
 }
@@ -246,12 +255,8 @@ export function ConversationSearchDialog({
   const [query, setQuery] = useState('')
   const [scope, setScope] = useState<SearchScopeId>('all')
   const [selectedKey, setSelectedKey] = useState<string>('')
-  const [backendState, setBackendState] = useState<{
-    query: string
-    scope?: ConversationSearchScope
-    items: ConversationSearchHit[]
-    searching: boolean
-  }>({ query: '', items: [], searching: false })
+  const [searchAttempt, setSearchAttempt] = useState(0)
+  const [backendResult, setBackendResult] = useState<BackendSearchResult | null>(null)
 
   const normalizedQuery = query.trim()
   const queryTokens = useMemo(() => splitQueryTokens(query), [query])
@@ -311,7 +316,11 @@ export function ConversationSearchDialog({
   }, [scope, scopePills])
 
   useEffect(() => {
+    const previousFocus = document.activeElement
     inputRef.current?.focus()
+    return () => {
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus()
+    }
   }, [])
 
   const backendScope = useMemo((): ConversationSearchScope | undefined => {
@@ -330,31 +339,33 @@ export function ConversationSearchDialog({
   }, [botByHomeId, generatingConversationIds, projects, scope, sets, waitingConversations])
 
   useEffect(() => {
-    if (!normalizedQuery) {
-      setBackendState({ query: '', items: [], searching: false })
-      return
-    }
+    setBackendResult(null)
+    if (!normalizedQuery) return
     let cancelled = false
-    setBackendState((prev) => ({ ...prev, searching: true }))
+    const request = { query: normalizedQuery, scope: backendScope, attempt: searchAttempt }
     const timer = window.setTimeout(() => {
       void chatApi
-        .searchConversations(normalizedQuery, SEARCH_RESULT_LIMIT, backendScope)
+        .searchConversations(request.query, SEARCH_RESULT_LIMIT, request.scope)
         .then((items) => {
-          if (!cancelled) {
-            setBackendState({ query: normalizedQuery, scope: backendScope, items, searching: false })
-          }
+          if (!cancelled) setBackendResult({ ...request, status: 'success', items })
         })
         .catch(() => {
-          if (!cancelled) {
-            setBackendState({ query: normalizedQuery, scope: backendScope, items: [], searching: false })
-          }
+          if (!cancelled) setBackendResult({ ...request, status: 'error' })
         })
     }, 160)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [backendScope, normalizedQuery])
+  }, [backendScope, normalizedQuery, searchAttempt])
+
+  const currentBackendResult = backendResult?.query === normalizedQuery
+    && backendResult.scope === backendScope
+    && backendResult.attempt === searchAttempt
+    ? backendResult
+    : null
+  const searching = Boolean(normalizedQuery && !currentBackendResult)
+  const searchFailed = currentBackendResult?.status === 'error'
 
   const conversationMatchesScope = useCallback(
     (conv: ConversationListItem): boolean => {
@@ -476,9 +487,7 @@ export function ConversationSearchDialog({
     }
 
     const combined = new Map<string, ConversationSearchHit>()
-    const freshBackendItems = backendState.query === normalizedQuery && backendState.scope === backendScope
-      ? backendState.items
-      : []
+    const freshBackendItems = currentBackendResult?.status === 'success' ? currentBackendResult.items : []
 
     for (const hit of freshBackendItems) {
       const overlaid = localById.get(hit.id)
@@ -509,13 +518,10 @@ export function ConversationSearchDialog({
       .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0))
       .slice(0, SEARCH_RESULT_LIMIT)
   }, [
-    backendState.items,
-    backendState.query,
-    backendState.scope,
-    backendScope,
     conversationMatchesLocalQuery,
     conversationMatchesScope,
     conversations,
+    currentBackendResult,
     normalizedQuery,
   ])
 
@@ -564,24 +570,27 @@ export function ConversationSearchDialog({
         .map((m) => (m.kind === 'bot' ? m.bot.homeConversationId : null))
         .filter((id): id is string => Boolean(id)),
     )
-    const pool = mergedConversations
-      .filter((c) => !listedBotHomeIds.has(c.id))
-      .slice(0, EMPTY_QUERY_LIMIT)
+    const pool = mergedConversations.filter((c) => !listedBotHomeIds.has(c.id))
+    let remaining = EMPTY_QUERY_LIMIT
+    const pushGroup = (key: string, label: string, items: ConversationSearchHit[]) => {
+      const visible = items.slice(0, remaining)
+      if (visible.length === 0) return
+      remaining -= visible.length
+      outEntries.push({ kind: 'section', key, label, count: visible.length })
+      for (const conv of visible) {
+        const selectable: SelectableSearchItem = {
+          kind: 'conversation',
+          key: `conv:${conv.id}`,
+          conversation: conv,
+        }
+        outEntries.push(selectable)
+        outSelectable.push(selectable)
+      }
+    }
 
     if (scope === 'pinned' || scope === 'active') {
       const label = scope === 'active' ? t.chatSearchGroupActive : t.chatPinnedGroup
-      if (pool.length > 0) {
-        outEntries.push({ kind: 'section', key: `sec:${scope}`, label, count: pool.length })
-        for (const conv of pool) {
-          const item: SelectableSearchItem = {
-            kind: 'conversation',
-            key: `conv:${conv.id}`,
-            conversation: conv,
-          }
-          outEntries.push(item)
-          outSelectable.push(item)
-        }
-      }
+      pushGroup(`sec:${scope}`, label, pool)
       return { entries: outEntries, selectableItems: outSelectable }
     }
 
@@ -599,20 +608,6 @@ export function ConversationSearchDialog({
         const list = byBucket.get(bucket)
         if (list) list.push(conv)
         else byBucket.set(bucket, [conv])
-      }
-    }
-
-    const pushGroup = (key: string, label: string, items: ConversationSearchHit[]) => {
-      if (items.length === 0) return
-      outEntries.push({ kind: 'section', key, label, count: items.length })
-      for (const conv of items) {
-        const selectable: SelectableSearchItem = {
-          kind: 'conversation',
-          key: `conv:${conv.id}`,
-          conversation: conv,
-        }
-        outEntries.push(selectable)
-        outSelectable.push(selectable)
       }
     }
 
@@ -707,19 +702,29 @@ export function ConversationSearchDialog({
     [scope, scopePills],
   )
 
-  useEffect(() => {
-    const onWindowKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.isComposing) {
-        event.preventDefault()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onWindowKeyDown)
-    return () => window.removeEventListener('keydown', onWindowKeyDown)
-  }, [onClose])
-
   const handleDialogKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const key = event.key.toLowerCase()
+    const overlapsGlobalShortcut = (event.ctrlKey || event.metaKey) && (key === 'n' || key === 'p')
+    if (overlapsGlobalShortcut || key === 'escape') event.stopPropagation()
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
+
+    if (key === 'escape') {
+      event.preventDefault()
+      onClose()
+      return
+    }
+    if (overlapsGlobalShortcut) event.preventDefault()
+
+    if (key === 'tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+        ':is(input, button):not(:disabled):not([tabindex="-1"])',
+      ))
+      const index = controls.findIndex(control => control === event.target)
+      const direction = event.shiftKey ? -1 : 1
+      event.preventDefault()
+      controls[(index + direction + controls.length) % controls.length]?.focus()
+      return
+    }
 
     const mod = isMac ? event.metaKey : event.ctrlKey
     if (mod && !event.altKey && !event.shiftKey && /^[1-9]$/.test(event.key)) {
@@ -732,38 +737,28 @@ export function ConversationSearchDialog({
       return
     }
 
-    if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    if (event.target !== inputRef.current) return
+    const down = key === 'arrowdown'
+    const up = key === 'arrowup'
+    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && (down || up)) {
       if (scopePills.length > 1) {
         event.preventDefault()
-        cycleScope(event.shiftKey ? -1 : 1)
+        cycleScope(down ? 1 : -1)
       }
       return
     }
 
-    if (
-      event.key === 'ArrowDown'
-      || (event.ctrlKey && !event.metaKey && !event.altKey && (event.key === 'n' || event.key === 'N'))
-    ) {
-      if (selectableItems.length === 0) return
+    const emacsNavigation = event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+    const plainArrow = !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+    const next = (plainArrow && down) || (emacsNavigation && key === 'n')
+    const previous = (plainArrow && up) || (emacsNavigation && key === 'p')
+    if ((next || previous) && activeIndex >= 0) {
       event.preventDefault()
-      const nextIdx = activeIndex < 0 ? 0 : (activeIndex + 1) % selectableItems.length
-      const nextKey = selectableItems[nextIdx].key
-      setSelectedKey(nextKey)
-      revealKeyInList(nextKey)
-      return
-    }
-
-    if (
-      event.key === 'ArrowUp'
-      || (event.ctrlKey && !event.metaKey && !event.altKey && (event.key === 'p' || event.key === 'P'))
-    ) {
-      if (selectableItems.length === 0) return
-      event.preventDefault()
-      const prevIdx =
-        activeIndex <= 0 ? selectableItems.length - 1 : activeIndex - 1
-      const prevKey = selectableItems[prevIdx].key
-      setSelectedKey(prevKey)
-      revealKeyInList(prevKey)
+      const direction = next ? 1 : -1
+      const count = selectableItems.length
+      const nextItem = selectableItems[(activeIndex + direction + count) % count]
+      setSelectedKey(nextItem.key)
+      revealKeyInList(nextItem.key)
       return
     }
 
@@ -823,7 +818,7 @@ export function ConversationSearchDialog({
         {/* Top Search Input Row */}
         <div className="flex shrink-0 items-center gap-2.5 border-b border-border/80 px-3.5 py-2.5">
           <span className="flex h-5 w-5 shrink-0 items-center justify-center text-muted-foreground">
-            {backendState.searching ? (
+            {searching ? (
               <Loader2 size={16} strokeWidth={1.9} className="animate-spin" aria-hidden="true" />
             ) : (
               <Search size={16} strokeWidth={1.9} aria-hidden="true" />
@@ -837,6 +832,7 @@ export function ConversationSearchDialog({
             aria-controls="kv-conversation-search-listbox"
             aria-activedescendant={activeItem ? `kv-search-opt-${activeItem.key}` : undefined}
             aria-label={t.chatSearchConversations}
+            aria-keyshortcuts={scopePills.length > 1 ? 'Alt+ArrowDown Alt+ArrowUp' : undefined}
             value={query}
             autoCapitalize="off"
             autoCorrect="off"
@@ -884,7 +880,7 @@ export function ConversationSearchDialog({
         {scopePills.length > 1 && (
           <div
             className="custom-scrollbar flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border/60 bg-muted/30 px-3 py-1.5"
-            role="tablist"
+            role="group"
             aria-label={t.chatLibScope}
           >
             {scopePills.map((pill) => {
@@ -893,16 +889,14 @@ export function ConversationSearchDialog({
                 <button
                   key={pill.id}
                   type="button"
-                  role="tab"
-                  tabIndex={-1}
-                  aria-selected={selected}
+                  aria-pressed={selected}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => {
                     setScope(selected && pill.id !== 'all' ? 'all' : pill.id)
                     setSelectedKey('')
                     inputRef.current?.focus()
                   }}
-                  className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors ${
+                  className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring ${
                     selected
                       ? 'border-border bg-background text-foreground shadow-2xs'
                       : 'border-transparent text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground'
@@ -939,6 +933,22 @@ export function ConversationSearchDialog({
                 </button>
               )
             })}
+          </div>
+        )}
+
+        {searchFailed && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-border/60 px-3.5 py-1.5">
+            <p role="alert" className="text-[12px] text-danger">{t.chatSearchFullTextFailed}</p>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                inputRef.current?.focus()
+                setSearchAttempt(attempt => attempt + 1)
+              }}
+            >
+              {t.chatRetry}
+            </Button>
           </div>
         )}
 
@@ -1345,19 +1355,21 @@ export function ConversationSearchDialog({
                 </div>
               )
             })
-          ) : (
+          ) : !searchFailed && (
             <div className="flex flex-col items-center justify-center px-6 py-10 text-center">
               <p className="text-[13.5px] font-medium text-foreground/85">
-                {scope !== 'all' ? t.chatSearchEmptyFilteredTitle : t.chatNoMatchingConversations}
-              </p>
-              <p className="mt-1 max-w-[380px] text-[12px] leading-relaxed text-muted-foreground">
-                {backendState.searching
+                {searching
                   ? t.chatSearchSearchingFullText
                   : scope !== 'all'
-                    ? t.chatSearchEmptyFilteredHint
-                    : t.chatSearchEmptyHint}
+                    ? t.chatSearchEmptyFilteredTitle
+                    : t.chatNoMatchingConversations}
               </p>
-              {scope !== 'all' && (
+              {!searching && (
+                <p className="mt-1 max-w-[380px] text-[12px] leading-relaxed text-muted-foreground">
+                  {scope !== 'all' ? t.chatSearchEmptyFilteredHint : t.chatSearchEmptyHint}
+                </p>
+              )}
+              {!searching && scope !== 'all' && (
                 <div className="mt-3">
                   <Button
                     size="sm"
@@ -1379,24 +1391,18 @@ export function ConversationSearchDialog({
         {/* Palette Footer: Status + Session Library Link + Keyboard Hints */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border/75 bg-muted/25 px-3.5 py-2 text-[11px] text-muted-foreground">
           <div className="flex min-w-0 items-center gap-2.5">
-            {backendState.searching ? (
-              <span className="truncate">{t.chatSearchSearchingFullText}</span>
-            ) : normalizedQuery ? (
+            {searching && selectableItems.length > 0 ? (
+              <span role="status" className="truncate">{t.chatSearchSearchingFullText}</span>
+            ) : currentBackendResult?.status === 'success' ? (
               <span className="tabular-nums">
                 {t.chatSearchResultsCount.replace('{n}', String(selectableItems.length))}
               </span>
             ) : null}
             {onOpenSessionLibrary && (
-              <button
-                type="button"
-                tabIndex={-1}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={onOpenSessionLibrary}
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.05] hover:text-foreground"
-              >
+              <Button size="sm" variant="ghost" onClick={onOpenSessionLibrary}>
                 <span>{t.chatSearchOpenLibrary}</span>
                 <ArrowUpRight size={12} aria-hidden="true" />
-              </button>
+              </Button>
             )}
           </div>
 
@@ -1417,7 +1423,7 @@ export function ConversationSearchDialog({
             )}
             {scopePills.length > 1 && (
               <span className="hidden items-center gap-1 whitespace-nowrap sm:inline-flex">
-                <FooterKeyCap>Tab</FooterKeyCap>
+                <FooterKeyCap>{isMac ? '⌥↑↓' : 'Alt+↑↓'}</FooterKeyCap>
                 <span>{t.chatSearchHintScope}</span>
               </span>
             )}

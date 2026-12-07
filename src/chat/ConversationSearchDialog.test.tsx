@@ -82,7 +82,7 @@ describe('ConversationSearchDialog', () => {
       id: 'conv_active',
       title: '构建流水线排查',
       project_id: projectKivio.id,
-      updated_at: nowSec - 30,
+      updated_at: nowSec - 3600,
       worktree: { path: '/Users/zmair/Kivio-wt', branch: 'fix/search' },
     })
     const pinnedSetConv = makeConversation({
@@ -90,16 +90,16 @@ describe('ConversationSearchDialog', () => {
       title: '周报润色模板',
       set_id: writingSet.id,
       pinned: true,
-      updated_at: nowSec - 600,
+      updated_at: nowSec - 7200,
       preview: '请帮我按本周交付整理周报',
     })
-    const recentConv = makeConversation({
-      id: 'conv_recent',
-      title: '搜索页面视觉重构',
+    const recentConversations = Array.from({ length: 24 }, (_, index) => makeConversation({
+      id: `conv_recent_${index}`,
+      title: `搜索页面视觉重构 ${index + 1}`,
       project_id: projectKivio.id,
-      updated_at: nowSec - 1800,
+      updated_at: nowSec - index,
       agent_runtime: { kind: 'external', externalAgentId: 'codex' },
-    })
+    }))
 
     const onSelectConversation = vi.fn()
     const onOpenInPopout = vi.fn()
@@ -107,8 +107,8 @@ describe('ConversationSearchDialog', () => {
 
     render(
       <ConversationSearchDialog
-        conversations={[activeConv, pinnedSetConv, recentConv]}
-        currentConversationId="conv_recent"
+        conversations={[...recentConversations, activeConv, pinnedSetConv]}
+        currentConversationId="conv_recent_0"
         generatingConversationIds={new Set(['conv_active'])}
         projects={[projectKivio]}
         sets={[writingSet]}
@@ -125,8 +125,10 @@ describe('ConversationSearchDialog', () => {
     expect(screen.getByText('当前')).toBeInTheDocument()
 
     const options = screen.getAllByRole('option')
-    expect(options).toHaveLength(3)
+    expect(options).toHaveLength(24)
     expect(options[0]).toHaveAttribute('aria-selected', 'true')
+    expect(options[0]).toHaveAccessibleName(/构建流水线排查/)
+    expect(options[1]).toHaveAccessibleName(/周报润色模板/)
 
     // Move selection down to the pinned Set conversation and press Enter.
     await user.keyboard('{ArrowDown}{Enter}')
@@ -138,7 +140,7 @@ describe('ConversationSearchDialog', () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
-  it('cycles scopes with Tab, supports @ bot shortcut and Backspace reset, and opens Bot home chat', async () => {
+  it('cycles scopes with Alt arrows and supports @ and Backspace for the Bots scope', async () => {
     const user = userEvent.setup()
     const botHomeConv = makeConversation({
       id: 'conv_bot_home',
@@ -168,18 +170,19 @@ describe('ConversationSearchDialog', () => {
     // Typing @ in an empty input enters Bots scope directly.
     const input = screen.getByRole('combobox', { name: '搜索对话' })
     await user.type(input, '@')
-    expect(screen.getByRole('tab', { name: /数字员工/ })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('button', { name: /数字员工/ })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByText('负责日常巡检与告警跟进')).toBeInTheDocument()
     expect(screen.getByText('2 项待确认')).toBeInTheDocument()
 
     // Backspace on empty query exits Bots scope back to All.
     await user.keyboard('{Backspace}')
-    expect(screen.getByRole('tab', { name: '全部' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('button', { name: '全部' })).toHaveAttribute('aria-pressed', 'true')
 
-    // Tab switches to the current project scope pill.
-    await user.keyboard('{Tab}')
-    expect(screen.getByRole('tab', { name: 'Kivio' })).toHaveAttribute('aria-selected', 'true')
+    await user.keyboard('{Alt>}{ArrowDown}{/Alt}')
+    expect(screen.getByRole('button', { name: 'Kivio' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByText('接口契约检查')).toBeInTheDocument()
+    await user.keyboard('{Alt>}{ArrowUp}{/Alt}')
+    expect(screen.getByRole('button', { name: '全部' })).toHaveAttribute('aria-pressed', 'true')
   })
 
   it('merges backend full-text hits with match role badges and jumps to Session Library', async () => {
@@ -237,11 +240,51 @@ describe('ConversationSearchDialog', () => {
     const hitRow = screen.getByText('历史性能优化').closest('[role="option"]') as HTMLElement
     expect(within(hitRow).getByText('思考')).toBeInTheDocument()
 
-    await user.click(screen.getByRole('tab', { name: '项目' }))
+    await user.click(screen.getByRole('button', { name: '项目' }))
     expect(await screen.findByText('旧项目对话')).toBeInTheDocument()
     expect(screen.queryByText('历史性能优化')).not.toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: '打开对话库' }))
+    await user.tab({ shift: true })
+    expect(screen.getByRole('button', { name: '打开对话库' })).toHaveFocus()
+    await user.keyboard('{Enter}')
     expect(onOpenSessionLibrary).toHaveBeenCalledTimes(1)
+    expect(onSelectConversation).not.toHaveBeenCalled()
+  })
+
+  it('keeps local matches on full-text failure and retries the current scope', async () => {
+    const local = makeConversation({ id: 'conv_local', title: '本地报告', preview: '编译记录' })
+    const hit: ConversationSearchHit = {
+      ...makeConversation({ id: 'conv_hit', title: '项目记录', project_id: projectKivio.id }),
+      match_field: 'content',
+      match_message_id: 'message_hit',
+      match_snippet: '这里记录了编译结果',
+    }
+    const search = vi.mocked(chatApi.searchConversations)
+      .mockRejectedValueOnce(new Error('index unavailable'))
+      .mockRejectedValueOnce(new Error('index still unavailable'))
+      .mockResolvedValueOnce([hit])
+    const user = userEvent.setup()
+
+    render(
+      <ConversationSearchDialog
+        conversations={[local]}
+        projects={[projectKivio]}
+        sets={[]}
+        bots={[]}
+        onSelectConversation={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    )
+
+    await user.type(screen.getByRole('combobox'), '编译')
+    expect(await screen.findByRole('alert')).toHaveTextContent('全文检索失败')
+    expect(screen.getByRole('option', { name: /本地报告/ })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '项目' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('全文检索失败')
+    expect(screen.queryByText('当前筛选范围内没有匹配项')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '重试' }))
+    expect(await screen.findByRole('option', { name: /项目记录/ })).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(search).toHaveBeenLastCalledWith('编译', 30, { kind: 'projects', project_ids: [projectKivio.id] })
   })
 })

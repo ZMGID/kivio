@@ -3,6 +3,51 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-performance.html'
 const viewport = '.chat-scroll-viewport'
 
+test('keeps conversation and project shortcuts scoped to the open search', async ({ page }) => {
+  await page.addInitScript(() => {
+    const chats = [
+      { id: 'search-first', title: '第一条搜索对话', updated_at: 2 },
+      { id: 'search-second', title: '第二条搜索对话', updated_at: 1 },
+    ].map(chat => ({
+      ...chat, provider_id: 'demo', model: 'dev-model', agent_runtime: { kind: 'native' },
+      revision: 1, created_at: 1,
+      messages: [{ id: chat.id + '-message', role: 'user', content: '测试消息', timestamp: 1 }],
+    }))
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify(chats))
+  })
+  await page.goto('/#chat/search-first')
+  const searchButton = page.getByRole('button', { name: '搜索', exact: true })
+  await searchButton.focus()
+  await searchButton.press('Enter')
+  const dialog = page.getByRole('dialog', { name: '搜索对话' })
+  const input = dialog.getByRole('combobox')
+  const first = dialog.getByRole('option', { name: /第一条搜索对话/ })
+  const second = dialog.getByRole('option', { name: /第二条搜索对话/ })
+  await expect(first).toHaveAttribute('aria-selected', 'true')
+  await expect(input).toBeFocused()
+  await page.keyboard.press('Shift+Tab')
+  await expect(dialog.getByRole('button', { name: '打开对话库' })).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(input).toBeFocused()
+  await input.press('Control+n')
+  await expect(second).toHaveAttribute('aria-selected', 'true')
+  await expect(page).toHaveURL(/#chat\/search-first$/)
+  await input.press('Control+p')
+  await expect(first).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('dialog')).toHaveCount(1)
+  await input.fill('没有这条对话')
+  await expect(dialog.getByRole('option')).toHaveCount(0)
+  await input.press('Control+n')
+  await input.press('Control+p')
+  await expect(page.getByRole('dialog')).toHaveCount(1)
+  await expect(page).toHaveURL(/#chat\/search-first$/)
+  await input.press('Escape')
+  await expect(dialog).toBeHidden()
+  await expect(searchButton).toBeFocused()
+  await page.keyboard.press('Control+p')
+  await expect(page.getByRole('dialog').getByText('新建项目', { exact: true }).first()).toBeVisible()
+})
+
 test('dims the conversation and closes image preview from the surrounding area', async ({ page }) => {
   await page.addInitScript(() => {
     const image = new URL('/search-icons/grok.png', location.origin)
