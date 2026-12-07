@@ -9,6 +9,7 @@ pub(crate) mod live_orchestration_test;
 
 const PEER: &str = r#"
 import json, pathlib, sys
+sys.stdin.reconfigure(encoding='utf-8', errors='strict')
 root = pathlib.Path(__file__).parent
 if '--version' in sys.argv:
     print('fixture 1.0.0')

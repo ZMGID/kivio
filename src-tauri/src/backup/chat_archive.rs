@@ -957,7 +957,7 @@ mod tests {
             serde_json::json!({
                 "id": id, "title":"test", "provider_id":"p", "model":"m", "created_at":1, "updated_at":2,
                 "messages":[{"id":"msg_a","role":"assistant","timestamp":1,"content":"完整回复",
-                "api_messages":[{"path":root.join("conversations/image.png")}]}]
+                "api_messages":[{"path":root.join("conversations").join("image.png")}]}]
             })
         };
         fs::write(
