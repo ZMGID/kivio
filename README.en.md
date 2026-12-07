@@ -13,7 +13,7 @@
 [![Downloads](https://img.shields.io/github/downloads/ZMGID/kivio/total?style=flat-square&color=0ea5e9)](https://github.com/ZMGID/kivio/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-2563eb?style=flat-square)](LICENSE)
 
-[简体中文](README.md) · **English** · [Release Notes](docs/releases/v4.0.6.md) · [Changelog](https://github.com/ZMGID/kivio/releases)
+[简体中文](README.md) · **English** · [Release Notes](docs/releases/v4.0.7.md) · [Changelog](https://github.com/ZMGID/kivio/releases)
 
 [Download](#download--installation) · [CLI Orchestration](#1-local-multi-cli-control-plane--orchestration) · [Rust Benchmarks](#2-pure-rust-built-in-agent--resource-discipline) · [Translate & Lens](#3-screen-level-ai-translation-ocr--lens) · [Hotkeys](#default-hotkeys) · [Development](#development) · QQ **1104450740**
 

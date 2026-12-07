@@ -13,7 +13,7 @@
 [![Downloads](https://img.shields.io/github/downloads/ZMGID/kivio/total?style=flat-square&color=0ea5e9)](https://github.com/ZMGID/kivio/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-2563eb?style=flat-square)](LICENSE)
 
-**简体中文** · [English](README.en.md) · [发行说明](docs/releases/v4.0.6.md) · [更新日志](https://github.com/ZMGID/kivio/releases)
+**简体中文** · [English](README.en.md) · [发行说明](docs/releases/v4.0.7.md) · [更新日志](https://github.com/ZMGID/kivio/releases)
 
 [下载安装](#下载与安装) · [本地 CLI 编排](#1-本地多-cli-接入与跨代理编排) · [Rust 引擎实测](#2-纯-rust-内置-agent-与轻量控制) · [翻译与 Lens](#3-屏幕级工具翻译ocr-与-lens) · [默认热键](#默认热键) · [开发指南](#本地开发) · QQ 群 **1104450740**
 
