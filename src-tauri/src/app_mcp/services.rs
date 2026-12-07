@@ -120,8 +120,8 @@ impl Service {
                         model: &conversation.model,
                     }),
                 )?;
-                settings.get_provider(&provider)?;
-                let mut image = types::mixer_generate_image_tool_for(Some(&model));
+                let provider = settings.get_provider(&provider)?;
+                let mut image = types::mixer_generate_image_tool_for(Some(&model), Some(provider));
                 image.input_schema["properties"]
                     .as_object_mut()?
                     .remove("paths");

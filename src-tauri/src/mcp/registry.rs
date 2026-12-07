@@ -195,9 +195,9 @@ async fn list_enabled_tool_catalog_inner(
         crate::settings::chat_memory_tools_enabled(&settings),
     );
     if let Some((provider_id, model)) = settings.image_generation_model() {
-        let mut tool = mixer_generate_image_tool_for(Some(&model));
-        let provider_name = settings
-            .get_provider(&provider_id)
+        let provider = settings.get_provider(&provider_id);
+        let mut tool = mixer_generate_image_tool_for(Some(&model), provider);
+        let provider_name = provider
             .map(|provider| {
                 if provider.name.trim().is_empty() {
                     provider.id.clone()

@@ -1,3 +1,5 @@
+mod dashscope;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,12 +24,11 @@ const XAI_MAX_EDIT_IMAGES: usize = 3;
 pub const IMAGE_GENERATION_TIMEOUT_MS: u64 = 300_000;
 const IMAGE_GENERATION_HTTP_TIMEOUT: Duration = Duration::from_millis(IMAGE_GENERATION_TIMEOUT_MS);
 
-/// 出图**端点选择**的唯一运行时枚举（不持久化，不进配置）。`resolve_image_route` 是端点
-/// 判定的单一事实源，收敛此前散落的 `uses_*` 子串表；`generate_image_with_provider` 按此三分支
-/// 调对应 `generate_with_*`。自愈只在 `Chat` ↔ `ImagesApi` 间摆动，`GeminiNative` 由 api_format 决定。
+/// Native endpoints are fixed. Only the two OpenAI-compatible routes learn alternatives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageRoute {
     GeminiNative,
+    DashScopeNative,
     Chat,
     ImagesApi,
 }
@@ -123,16 +124,25 @@ pub(crate) async fn generate_image_with_provider(
     retry_attempts: usize,
     operation: &str,
 ) -> Result<McpToolCallResult, String> {
-    let mut request = parse_request(arguments)?;
+    let resolved_route = resolve_image_route(provider, model);
+    let normalized_model = normalize_model_name(model);
+    let dashscope_model =
+        (resolved_route == ImageRoute::DashScopeNative).then_some(normalized_model.as_str());
+    let mut request = parse_request(dashscope_model, arguments)?;
     reject_excess_reference_images(provider, model, input_images.len())?;
     request.input_images = input_images.to_vec();
     validate_provider(provider)?;
 
-    // 端点选择：先查会话缓存（自愈学到的纠正结果），否则用单一解析器。
-    let normalized_model = normalize_model_name(model);
+    // Only compatible endpoints may be overridden by a previously learned route.
     let cache_key = (provider.id.clone(), normalized_model);
-    let cached_route = state.provider_runtime().image_route(&cache_key);
-    let route = cached_route.unwrap_or_else(|| resolve_image_route(provider, model));
+    let route = if alternate_route(resolved_route).is_some() {
+        state
+            .provider_runtime()
+            .image_route(&cache_key)
+            .unwrap_or(resolved_route)
+    } else {
+        resolved_route
+    };
 
     // fallback_text: 模型有时返回纯文字（澄清/拒绝）而不出图——把这段文字透出，
     // 而不是丢弃后抛硬错误。
@@ -150,7 +160,6 @@ pub(crate) async fn generate_image_with_provider(
         Ok(result) => result,
         // 猜错自愈：选定 route 返回端点错配错误 → 换另一端点（Chat↔ImagesApi）重试一次；
         // 成功则记 (provider_id, normalized_model)→route 到会话缓存，下次同模型直达。
-        // GeminiNative 无 alternate，不参与摆动。
         Err(err) if is_endpoint_mismatch_error(&err) && alternate_route(route).is_some() => {
             let alt = alternate_route(route).expect("checked by guard");
             let result = call_image_route(
@@ -247,6 +256,10 @@ async fn call_image_route(
     route: ImageRoute,
 ) -> Result<(Vec<GeneratedImage>, Option<String>), String> {
     match route {
+        ImageRoute::DashScopeNative => Ok((
+            dashscope::generate(state, provider, model, request, retry_attempts, operation).await?,
+            None,
+        )),
         ImageRoute::GeminiNative => {
             generate_with_gemini_native(state, provider, model, request, retry_attempts, operation)
                 .await
@@ -270,13 +283,19 @@ async fn call_image_route(
     }
 }
 
-/// **端点选择的单一事实源**。优先级：① `api_format==Gemini` → GeminiNative；
-/// ② base_url 含 `openrouter.ai` → Chat；③ 归一化名字启发式 → Chat | ImagesApi。
-/// 收敛了旧 `uses_openrouter_chat_image_generation` 的全部判据（openrouter base、
-/// api.openai.com / api.x.ai 早退、vendor 前缀表 + 裸名子串表合并为一处，均走归一化名）。
+/// Native provider protocols take precedence over proxy and model-name heuristics.
 pub(crate) fn resolve_image_route(provider: &ModelProvider, model: &str) -> ImageRoute {
     if provider.api_format_kind() == ProviderApiFormat::Gemini {
         return ImageRoute::GeminiNative;
+    }
+    let normalized = normalize_model_name(model);
+    if matches!(
+        provider.api_format_kind(),
+        ProviderApiFormat::OpenAiChat | ProviderApiFormat::OpenAiResponses
+    ) && dashscope::is_image_model(&normalized)
+        && dashscope::is_host(&provider.base_url)
+    {
+        return ImageRoute::DashScopeNative;
     }
     if is_openrouter_base_url(&provider.base_url) {
         return ImageRoute::Chat;
@@ -286,7 +305,6 @@ pub(crate) fn resolve_image_route(provider: &ModelProvider, model: &str) -> Imag
     if base_url.contains("api.openai.com") || base_url.contains("api.x.ai") {
         return ImageRoute::ImagesApi;
     }
-    let normalized = normalize_model_name(model);
     if OPENROUTER_CHAT_VENDOR_PREFIXES
         .iter()
         .any(|prefix| normalized.starts_with(prefix))
@@ -306,12 +324,21 @@ pub(crate) fn resolve_image_route(provider: &ModelProvider, model: &str) -> Imag
     ImageRoute::ImagesApi
 }
 
-/// 自愈时的另一端点：Chat↔ImagesApi 互为备选；GeminiNative 由 api_format 决定，无备选。
+/// Expose the same output count to the tool caller that the selected endpoint accepts.
+pub(crate) fn output_image_limit(provider: &ModelProvider, model: &str) -> u64 {
+    if resolve_image_route(provider, model) == ImageRoute::DashScopeNative {
+        dashscope::max_output_images(&normalize_model_name(model))
+    } else {
+        4
+    }
+}
+
+/// Only the two OpenAI-compatible endpoints can substitute for one another.
 fn alternate_route(route: ImageRoute) -> Option<ImageRoute> {
     match route {
         ImageRoute::Chat => Some(ImageRoute::ImagesApi),
         ImageRoute::ImagesApi => Some(ImageRoute::Chat),
-        ImageRoute::GeminiNative => None,
+        ImageRoute::GeminiNative | ImageRoute::DashScopeNative => None,
     }
 }
 
@@ -332,28 +359,25 @@ pub(crate) fn has_known_direct_image_generation_route(
     provider: &ModelProvider,
     model: &str,
 ) -> bool {
-    // xAI 也算：`resolve_image_route` 已把 api.x.ai 判到 ImagesApi、`uses_xai_images_api`
-    // 认得 grok-imagine，管子是通的，只差这道门。不放行的话，用 Grok 预设（xai_responses）
-    // 的用户选 grok-imagine 模型直接打 prompt 会退化成一次普通文本请求。
-    if !matches!(
+    let openai_chat_or_xai = matches!(
         provider.api_format_kind(),
         ProviderApiFormat::OpenAiChat | ProviderApiFormat::XaiResponses
-    ) {
-        return false;
-    }
-    // 判据来源换成单一 resolver，但**不扩大直连范围**：Chat route 恒为已知直连；ImagesApi route
-    // 仅当命中已知 images API 模型（xai grok-imagine / gpt-image / dall-e）才算已知直连，
-    // 与旧 `openrouter_chat || xai_images || openai_images_model` 逐例等价。
+    );
     match resolve_image_route(provider, model) {
-        ImageRoute::Chat => true,
+        ImageRoute::DashScopeNative => true,
+        ImageRoute::Chat => openai_chat_or_xai,
         ImageRoute::ImagesApi => {
-            uses_xai_images_api(provider, model) || uses_openai_images_api_model(model)
+            openai_chat_or_xai
+                && (uses_xai_images_api(provider, model) || uses_openai_images_api_model(model))
         }
         ImageRoute::GeminiNative => false,
     }
 }
 
-fn parse_request(arguments: &Value) -> Result<ImageGenerationRequest, String> {
+fn parse_request(
+    dashscope_model: Option<&str>,
+    arguments: &Value,
+) -> Result<ImageGenerationRequest, String> {
     let prompt = arguments
         .get("prompt")
         .and_then(|value| value.as_str())
@@ -362,6 +386,7 @@ fn parse_request(arguments: &Value) -> Result<ImageGenerationRequest, String> {
         .ok_or_else(|| "Image generation requires prompt".to_string())?;
     let prompt = truncate_chars(prompt, MAX_PROMPT_CHARS);
     let size = parse_size_arg(
+        dashscope_model.is_some(),
         arguments
             .get("size")
             .and_then(|value| value.as_str())
@@ -383,11 +408,12 @@ fn parse_request(arguments: &Value) -> Result<ImageGenerationRequest, String> {
         valid @ ("auto" | "low" | "medium" | "high") => valid,
         other => return Err(format!("Unsupported image quality: {other}")),
     };
+    let max_images = dashscope_model.map_or(4, dashscope::max_output_images);
     let n = arguments
         .get("n")
         .and_then(|value| value.as_u64())
         .unwrap_or(1)
-        .clamp(1, 4) as usize;
+        .clamp(1, max_images) as usize;
 
     Ok(ImageGenerationRequest {
         prompt,
@@ -439,26 +465,14 @@ async fn generate_with_images_api(
     let url = images_api_url(&provider.base_url, false);
     let body = images_generations_json_body(provider, model, request);
 
-    let response = send_with_failover(
+    let response = post_images_json(
         state,
-        operation,
+        provider,
+        &url,
+        &body,
+        None,
         retry_attempts,
-        &provider.id,
-        &provider.request_keys()?,
-        |key| {
-            crate::provider_request::apply(
-                crate::provider_request::apply_api_key_auth(
-                    state.client_for(provider).post(&url),
-                    crate::settings::ProviderApiFormat::OpenAiChat,
-                    key,
-                ),
-                provider,
-                None,
-            )
-            .timeout(IMAGE_GENERATION_HTTP_TIMEOUT)
-            .json(&body)
-            .send()
-        },
+        operation,
     )
     .await?;
     read_images_api_response(state, provider, response).await
@@ -481,6 +495,7 @@ async fn generate_with_images_edits(
             provider,
             &url,
             &xai_edits_body(model, request),
+            None,
             retry_attempts,
             operation,
         )
@@ -511,8 +526,16 @@ async fn generate_with_images_edits(
         .await?
     } else {
         let mut body = openai_compat_edits_json_body(model, request);
-        let response =
-            post_images_json(state, provider, &url, &body, retry_attempts, operation).await;
+        let response = post_images_json(
+            state,
+            provider,
+            &url,
+            &body,
+            None,
+            retry_attempts,
+            operation,
+        )
+        .await;
         match response {
             Err(error) if requires_images_image_url(&error) => {
                 // The proxy explicitly rejected the reference field before
@@ -528,7 +551,16 @@ async fn generate_with_images_edits(
                         .map(|image| serde_json::json!({"image_url": data_url_for_input(image)}))
                         .collect(),
                 );
-                post_images_json(state, provider, &url, &body, retry_attempts, operation).await?
+                post_images_json(
+                    state,
+                    provider,
+                    &url,
+                    &body,
+                    None,
+                    retry_attempts,
+                    operation,
+                )
+                .await?
             }
             result => result?,
         }
@@ -545,6 +577,7 @@ async fn post_images_json(
     provider: &ModelProvider,
     url: &str,
     body: &Value,
+    header: Option<(&str, &str)>,
     retry_attempts: usize,
     operation: &str,
 ) -> Result<reqwest::Response, String> {
@@ -555,7 +588,7 @@ async fn post_images_json(
         &provider.id,
         &provider.request_keys()?,
         |key| {
-            crate::provider_request::apply(
+            let builder = crate::provider_request::apply(
                 crate::provider_request::apply_api_key_auth(
                     state.client_for(provider).post(url),
                     crate::settings::ProviderApiFormat::OpenAiChat,
@@ -563,10 +596,15 @@ async fn post_images_json(
                 ),
                 provider,
                 None,
-            )
-            .timeout(IMAGE_GENERATION_HTTP_TIMEOUT)
-            .json(body)
-            .send()
+            );
+            let builder = match header {
+                Some((name, value)) => builder.header(name, value),
+                None => builder,
+            };
+            builder
+                .timeout(IMAGE_GENERATION_HTTP_TIMEOUT)
+                .json(body)
+                .send()
         },
     )
     .await
@@ -1114,7 +1152,7 @@ const XAI_ASPECT_RATIOS: &[&str] = &[
     "9:20", "21:9", "5:2",
 ];
 
-fn parse_size_arg(raw: &str) -> Result<String, String> {
+fn parse_size_arg(dashscope: bool, raw: &str) -> Result<String, String> {
     let size = raw.trim();
     if size.is_empty() || size.eq_ignore_ascii_case("auto") {
         return Ok("auto".to_string());
@@ -1135,6 +1173,9 @@ fn parse_size_arg(raw: &str) -> Result<String, String> {
     let Some((width, height)) = parse_pixel_pair(size) else {
         return Err(format!("Unsupported image size: {raw}"));
     };
+    if dashscope {
+        return Ok(format!("{width}x{height}"));
+    }
     let (width, height) = (snap16(width), snap16(height));
     validate_openai_pixels(width, height)?;
     Ok(format!("{width}x{height}"))
@@ -2065,16 +2106,19 @@ mod tests {
 
     #[test]
     fn rejects_empty_prompt() {
-        let err = parse_request(&serde_json::json!({ "prompt": " " })).unwrap_err();
+        let err = parse_request(None, &serde_json::json!({ "prompt": " " })).unwrap_err();
         assert!(err.contains("prompt"));
     }
 
     #[test]
     fn clamps_image_count() {
-        let request = parse_request(&serde_json::json!({
-            "prompt": "draw a small app icon",
-            "n": 99,
-        }))
+        let request = parse_request(
+            None,
+            &serde_json::json!({
+                "prompt": "draw a small app icon",
+                "n": 99,
+            }),
+        )
         .expect("request should parse");
 
         assert_eq!(request.n, 4);
@@ -2082,28 +2126,37 @@ mod tests {
 
     #[test]
     fn parse_request_accepts_resolution_tier_and_custom_pixels() {
-        let request = parse_request(&serde_json::json!({
-            "prompt": "city skyline",
-            "size": "2k",
-            "aspect_ratio": "16:9",
-        }))
+        let request = parse_request(
+            None,
+            &serde_json::json!({
+                "prompt": "city skyline",
+                "size": "2k",
+                "aspect_ratio": "16:9",
+            }),
+        )
         .expect("request should parse");
         assert_eq!(request.size, "2K");
         assert_eq!(request.aspect_ratio, "16:9");
 
-        let custom = parse_request(&serde_json::json!({
-            "prompt": "poster",
-            "size": "1920x1080",
-        }))
+        let custom = parse_request(
+            None,
+            &serde_json::json!({
+                "prompt": "poster",
+                "size": "1920x1080",
+            }),
+        )
         .expect("custom size should snap to 16");
         assert_eq!(custom.size, "1920x1088");
         assert_eq!(custom.aspect_ratio, "auto");
 
-        let four_k = parse_request(&serde_json::json!({
-            "prompt": "poster",
-            "size": "4k",
-            "aspect_ratio": "4:5",
-        }))
+        let four_k = parse_request(
+            None,
+            &serde_json::json!({
+                "prompt": "poster",
+                "size": "4k",
+                "aspect_ratio": "4:5",
+            }),
+        )
         .expect("4K and 4:5 are official Gemini values");
         assert_eq!(four_k.size, "4K");
         assert_eq!(four_k.aspect_ratio, "4:5");
@@ -2318,7 +2371,7 @@ mod tests {
         assert!(validate_provider(&anthropic).is_err());
     }
 
-    fn sample_input_image() -> InputImage {
+    pub(super) fn sample_input_image() -> InputImage {
         InputImage {
             mime_type: "image/png".to_string(),
             base64: "aGVsbG8=".to_string(),
@@ -2448,7 +2501,7 @@ mod tests {
         assert!(auto_body.get("quality").is_none());
     }
 
-    fn images_provider(base_url: &str) -> ModelProvider {
+    pub(super) fn images_provider(base_url: &str) -> ModelProvider {
         ModelProvider {
             id: "img".to_string(),
             name: "Images".to_string(),
@@ -2522,7 +2575,7 @@ mod tests {
         assert_eq!(xai_2k["aspect_ratio"], "16:9");
         assert_eq!(xai_2k["resolution"], "2k");
         let custom = ImageGenerationRequest {
-            size: parse_size_arg("1920x1080").expect("snap 16"),
+            size: parse_size_arg(false, "1920x1080").expect("snap 16"),
             ..auto.clone()
         };
         assert_eq!(

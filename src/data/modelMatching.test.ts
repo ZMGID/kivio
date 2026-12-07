@@ -66,10 +66,11 @@ describe('matchModel', () => {
   })
 
   it('recognizes uncatalogued image generation naming patterns', () => {
-    for (const id of ['gpt-image-new', 'grok-imagine-image-new', 'nano-banana-new', 'qwen-image-new']) {
+    for (const id of ['gpt-image-new', 'grok-imagine-image-new', 'nano-banana-new', 'qwen-image-new', 'wan2.7-image-pro']) {
       expect(matchModelExact(id)).toBeNull()
       expect(matchModel(id)?.capabilities).toMatchObject({ vision: true, imageGeneration: true })
     }
+    expect(matchModel('z-image-turbo')?.capabilities).toMatchObject({ vision: false, imageGeneration: true })
     expect(matchModel('dall-e-3')?.capabilities).toMatchObject({ vision: false, imageGeneration: true })
     expect(matchModel('other/gpt-image-new')?.displayName).toBe('GPT Image New')
   })

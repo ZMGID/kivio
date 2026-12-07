@@ -629,7 +629,10 @@ fn image_generation_model_name_heuristic(provider: &ModelProvider, model: &str) 
     ]
     .iter()
     .any(|needle| descriptor.contains(needle));
-    if known_image_model {
+    if known_image_model
+        || crate::chat::image_generation::resolve_image_route(provider, model)
+            == crate::chat::image_generation::ImageRoute::DashScopeNative
+    {
         Some(true)
     } else {
         None

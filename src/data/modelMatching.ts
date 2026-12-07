@@ -277,8 +277,12 @@ function matchKnownImageGenerationModel(modelName: string): ModelInfo | null {
     /^grok-imagine-image(?:-|$)/.test(modelName)
     || /^nano-banana(?:-|$)/.test(modelName)
     || /^qwen-image(?:-|$)/.test(modelName)
+    || /^wan\d+\.\d+-image(?:-|$)/.test(modelName)
   ) {
     return knownImageGenerationModelInfo(modelName, true)
+  }
+  if (/^z-image(?:-|$)/.test(modelName)) {
+    return knownImageGenerationModelInfo(modelName, false)
   }
   return null
 }
