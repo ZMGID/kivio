@@ -6,7 +6,7 @@ use crate::chat::attachments::{
     stored_image_paths_for_attachments, title_source_for_user_message, TextAttachmentInput,
 };
 use crate::chat::slash_commands::{builtin_goal_command, BuiltinGoalCommand};
-use crate::chat::storage::{conversation_attachments_dir, load_conversation};
+use crate::chat::storage::conversation_attachments_dir;
 use crate::chat::Attachment;
 use crate::chat::{ChatMessage, Conversation, ToolCallRecord, ToolCallStatus};
 use crate::state::AppState;
@@ -34,7 +34,7 @@ pub(crate) async fn chat_continue_goal(
         return Ok(serde_json::json!({ "success": false, "error": CHAT_REPLY_BUSY_ERROR }));
     };
     let interruption_epoch = send_reservation.interruption_epoch();
-    let mut conversation = load_conversation(&app, &conversation_id)?;
+    let mut conversation = crate::bots::load_conversation_for_turn(&app, &conversation_id).await?;
     let goal = conversation.goal_state.as_ref().ok_or("No Goal exists")?;
     if !crate::chat::goal::is_running(goal.status) {
         return Err("Goal is not active".into());
@@ -468,7 +468,7 @@ pub(crate) async fn resume_subagents_when_idle(
     if !pending || state.sub_agents.user_interrupted(conversation_id) {
         return Ok(());
     }
-    let mut conversation = load_conversation(app, conversation_id)?;
+    let mut conversation = crate::bots::load_conversation_for_turn(app, conversation_id).await?;
     if state.sub_agents.user_interrupted(conversation_id) {
         return Ok(());
     }
@@ -852,6 +852,27 @@ mod automation_send_tests {
     }
 
     #[test]
+    fn only_checked_direct_delivery_can_reuse_its_saved_tail_input() {
+        let id = "msg_dm_f4cf611a-f1fd-4292-b7c0-4373f6ee3493";
+        let mut messages: Vec<ChatMessage> = serde_json::from_value(json!([{
+            "id": id, "role": "user", "content": "private mail", "timestamp": 1,
+            "botDirectMessage": { "messageId": id }
+        }]))
+        .unwrap();
+        assert!(reuse_saved_input(&messages, id, true).unwrap());
+        assert!(reuse_saved_input(&messages, id, false).is_err());
+        assert!(!reuse_saved_input(&messages, "another-id", true).unwrap());
+        messages.push(
+            serde_json::from_value(json!({
+                "id": "later", "role": "user", "content": "later input", "timestamp": 2
+            }))
+            .unwrap(),
+        );
+        assert!(reuse_saved_input(&messages, id, true).is_err());
+        assert!(reuse_saved_input(&messages, "later", true).is_err());
+    }
+
+    #[test]
     fn automation_cannot_trigger_slash_commands_or_plan_approval() {
         for text in [
             "  ",
@@ -924,6 +945,25 @@ mod automation_send_tests {
     }
 }
 
+fn reuse_saved_input(
+    messages: &[ChatMessage],
+    id: &str,
+    direct_input: bool,
+) -> Result<bool, String> {
+    if direct_input
+        && messages
+            .last()
+            .and_then(crate::bots::direct::saved_input_id)
+            == Some(id)
+    {
+        return Ok(true);
+    }
+    if messages.iter().any(|message| message.id == id) {
+        return Err("User message already exists".into());
+    }
+    Ok(false)
+}
+
 /// The send transaction; the caller already holds the conversation's send reservation.
 #[allow(clippy::too_many_arguments)]
 async fn send_reserved(
@@ -970,14 +1010,11 @@ async fn send_reserved(
     // 内存文本附件（粘贴长文本虚拟 txt）：前端总传；缺省为空数组以兼容旧调用。
     let mut text_attachments = text_attachments.unwrap_or_default();
 
-    let mut conversation = load_conversation(&app, &conversation_id)?;
-    if conversation
-        .messages
-        .iter()
-        .any(|message| message.id == user_message_id)
-    {
-        return Err("User message already exists".into());
-    }
+    let mut conversation = crate::bots::load_conversation_for_turn(&app, &conversation_id).await?;
+    let direct_input =
+        check_target.is_some() && user_message_id.starts_with(crate::bots::direct::PREFIX);
+    let is_direct_retry =
+        reuse_saved_input(&conversation.messages, &user_message_id, direct_input)?;
 
     if let Some(id) = bot_direct_reply_to.as_deref() {
         if content.trim().is_empty() {
@@ -1201,20 +1238,13 @@ async fn send_reserved(
         None
     };
 
-    let is_direct_retry = check_target.is_some()
-        && user_message_id.starts_with(crate::bots::direct::PREFIX)
-        && conversation.messages.last().is_some_and(|item| {
-            item.id == user_message_id && item.role == "user" && item.bot_direct_message.is_some()
-        });
     // 创建用户消息
     let user_message = ChatMessage {
         turn_model: None,
         turn_diff: None,
         delegation_task_id,
         bot_direct_reply_to: bot_direct_reply_to.clone(),
-        bot_direct_message: if check_target.is_some()
-            && user_message_id.starts_with(crate::bots::direct::PREFIX)
-        {
+        bot_direct_message: if direct_input {
             Some(crate::bots::direct::incoming(
                 &app,
                 &conversation,
@@ -1294,40 +1324,31 @@ async fn send_reserved(
                 if let Some(check) = check_target {
                     check(latest)?;
                 }
-                let reusing_direct_input = user_message.bot_direct_message.is_some()
-                    && latest.messages.last().is_some_and(|item| {
-                        item.id == user_message.id
-                            && item.role == "user"
-                            && item.bot_direct_message.is_some()
-                    });
-                if user_message.bot_direct_message.is_some() {
-                    crate::bots::direct::incoming(&app,latest,&user_message.id,reusing_direct_input)?;
+                if reuse_saved_input(&latest.messages, &user_message.id, direct_input)? != is_direct_retry {
+                    return Err("接收话题的私聊输入已变更".into());
+                }
+                if direct_input {
+                    crate::bots::direct::incoming(&app,latest,&user_message.id,is_direct_retry)?;
                 }
                 if let Some(quoted)=user_message.bot_direct_reply_to.as_deref() {
                     let bot=latest.bot_id.as_deref().ok_or("当前话题不属于 Bot")?;
                     crate::bots::routing::validate_binding(latest,bot)?;
                     crate::bots::service(&app).store.direct_check_quote(quoted,bot,&latest.id)?;
                 }
-                if reusing_direct_input {
+                if is_direct_retry {
                     if !latest.agent_runtime.is_external() {
                         crate::chat::session_history::ensure_migrated(latest)?;
                         crate::chat::session_history::admit_pending_reports(latest)?;
                     }
                     if let Some(last) = latest.messages.last_mut() {
                         last.stream_outcome = None;
+                        last.group_id = user_message.group_id.clone();
                     }
                     if !fan_out {
                         let index = latest.messages.len() - 1;
                         record_turn_model(latest, index, &app_state.settings_read());
                     }
                 } else {
-                    if latest
-                        .messages
-                        .iter()
-                        .any(|item| item.id == user_message.id)
-                    {
-                        return Err(format!("message already exists: {}", user_message.id));
-                    }
                     if latest.agent_runtime.is_external() {
                         crate::external_agents::session::handoff::check_before_user_append(&app, latest)?;
                     } else {

@@ -493,10 +493,7 @@ pub(crate) async fn chat_regenerate_message(
     let interruption_epoch = send_reservation.interruption_epoch();
 
     let repository = crate::chat::repository::repository(&app);
-    let mut snapshot = repository
-        .get(&app, &conversation_id)
-        .await
-        .map_err(crate::chat::repository::repository_error)?;
+    let mut snapshot = crate::bots::load_conversation_for_turn(&app, &conversation_id).await?;
     let mut attempt = 0;
     let mut warning = None;
     let mut conversation = loop {
@@ -1744,6 +1741,9 @@ pub(crate) async fn chat_update_conversation(
     web_search_mode: Option<String>,
     reply_models: Option<Vec<crate::chat::ModelRef>>,
 ) -> Result<serde_json::Value, String> {
+    if provider_id.is_some() || model.is_some() || thinking_level.is_some() {
+        crate::bots::apply_runtime_before_topic_edit(&app, &conversation_id).await?;
+    }
     let pauses_goal = project_id.is_some()
         || set_id.is_some()
         || provider_id.is_some()
@@ -2362,10 +2362,7 @@ pub(crate) async fn chat_reply_with_model(
     let interruption_epoch = send_reservation.interruption_epoch();
 
     let repository = crate::chat::repository::repository(&app);
-    let mut conversation = repository
-        .get(&app, &conversation_id)
-        .await
-        .map_err(crate::chat::repository::repository_error)?;
+    let mut conversation = crate::bots::load_conversation_for_turn(&app, &conversation_id).await?;
     let prep = match prepare_reply_with_model(
         &conversation,
         &message_id,

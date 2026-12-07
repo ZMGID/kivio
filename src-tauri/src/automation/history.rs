@@ -3,8 +3,10 @@ use std::path::{Path, PathBuf};
 
 use tauri::AppHandle;
 
+use crate::bots::peer::{automation_handoff_origin, automation_handoff_status};
+
 use super::storage::{automations_dir, validate_id};
-use super::types::{AutomationRun, AutomationRunSummary};
+use super::types::{AutomationHandoff, AutomationRun, AutomationRunSummary};
 
 const MAX_RUNS_PER_AUTOMATION: usize = 50;
 
@@ -114,6 +116,58 @@ pub(crate) fn get(
     read_run_file(&run_path(app, automation_id, run_id)?)
 }
 
+pub(super) fn handoff_from_output(
+    status: &str,
+    node_type: &str,
+    output: &serde_json::Value,
+) -> Option<AutomationHandoff> {
+    if status == "success"
+        && node_type == "action.bot"
+        && output["receiptKind"] == "work_request"
+        && output["purpose"] == "handoff"
+    {
+        Some(AutomationHandoff {
+            request_id: output["messageId"].as_str()?.to_owned(),
+            status: None,
+        })
+    } else {
+        None
+    }
+}
+
+pub(super) fn get_details(
+    app: &AppHandle,
+    automation_id: &str,
+    run_id: &str,
+) -> Result<AutomationRun, String> {
+    let mut run = get(app, automation_id, run_id)?;
+    let bots = crate::bots::try_service(app);
+    attach_handoffs(bots.as_ref().map(|bots| &bots.store), &mut run)?;
+    Ok(run)
+}
+
+fn attach_handoffs(
+    store: Option<&crate::bots::store::BotStore>,
+    run: &mut AutomationRun,
+) -> Result<(), String> {
+    let origin = automation_handoff_origin(&run.automation_id, &run.id);
+    for node in &mut run.nodes {
+        if node.status == "skipped" {
+            node.handoff = None;
+            continue;
+        }
+        if node.handoff.is_none() {
+            node.handoff = node.result.as_ref().and_then(|result| {
+                handoff_from_output(&node.status, &node.node_type, &result.json)
+            });
+        }
+        if let (Some(store), Some(handoff)) = (store, &mut node.handoff) {
+            handoff.status = automation_handoff_status(store, &origin, &handoff.request_id)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn read_run_file(path: &PathBuf) -> Result<AutomationRun, String> {
     let raw = fs::read_to_string(path).map_err(|err| format!("read run failed: {err}"))?;
     serde_json::from_str(&raw).map_err(|err| format!("parse run failed: {err}"))
@@ -122,6 +176,40 @@ pub(super) fn read_run_file(path: &PathBuf) -> Result<AutomationRun, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn skipped_bot_does_not_claim_an_upstream_handoff_in_new_or_legacy_runs() {
+        use super::super::{runner::success_node_record, types::NodeOutput};
+        let output = NodeOutput {
+            text: "handoff submitted".into(),
+            json: serde_json::json!({"receiptKind":"work_request","purpose":"handoff","messageId":"upstream"}),
+            sources: Default::default(),
+        };
+        let mut sender =
+            success_node_record("sender", "action.bot", false, &output, &mut output.clone());
+        let skipped =
+            success_node_record("disabled", "action.bot", true, &output, &mut output.clone());
+        assert!(skipped.handoff.is_none());
+        let mut legacy_skipped = skipped.clone();
+        legacy_skipped.handoff = sender.handoff.take();
+        assert!(legacy_skipped.handoff.is_some());
+        let mut run = AutomationRun {
+            id: "run".into(),
+            automation_id: "auto".into(),
+            origin: "manual".into(),
+            status: "success".into(),
+            started_at: String::new(),
+            finished_at: None,
+            error: None,
+            nodes: vec![sender, skipped, legacy_skipped],
+        };
+        attach_handoffs(None, &mut run).unwrap();
+        assert_eq!(
+            run.nodes[0].handoff.as_ref().unwrap().request_id,
+            "upstream"
+        );
+        assert!(run.nodes[1..].iter().all(|node| node.handoff.is_none()));
+    }
+
     #[test]
     fn checkpoints_do_not_prune_and_new_runs_keep_the_retention_limit() {
         let dir = tempfile::tempdir().unwrap();

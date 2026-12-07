@@ -187,7 +187,7 @@ pub(crate) fn runs(app: &AppHandle, arguments: &Value) -> Result<McpToolCallResu
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if let Some(run_id) = run_id {
-        let run = history::get(app, &id, run_id)?;
+        let run = history::get_details(app, &id, run_id)?;
         return ok_json(json!({ "run": clip_run(&run) }));
     }
     let runs = history::list(app, &id)?;
@@ -352,6 +352,11 @@ fn clip_run(run: &AutomationRun) -> Value {
             "status": node.status,
             "output": node.output.as_deref().map(|text| clip(text, 2000)),
             "error": node.error,
+            "handoff": node.handoff.as_ref().map(|handoff| json!({
+                "requestId": handoff.request_id,
+                "phase": handoff.status.as_ref().map(|status| &status.phase),
+                "detail": handoff.status.as_ref().and_then(|status| status.detail.as_deref()).map(|text| clip(text, 2000)),
+            })),
         })).collect::<Vec<_>>(),
     })
 }
@@ -597,6 +602,7 @@ mod tests {
                     node_type: "trigger.manual".into(),
                     status: "success".into(),
                     output: Some("agent".into()),
+                    handoff: None,
                     error: None,
                 },
                 crate::automation::types::AutomationRunNode {
@@ -606,6 +612,7 @@ mod tests {
                     node_type: "action.notify".into(),
                     status: "success".into(),
                     output: Some("done".into()),
+                    handoff: None,
                     error: None,
                 },
             ],

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use parking_lot::{Mutex, RwLock};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -72,7 +72,7 @@ impl BotStore {
     pub fn open(root: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&root).map_err(|e| format!("create bots root dir: {e}"))?;
         let db_path = root.join("bots.sqlite");
-        let conn =
+        let mut conn =
             Connection::open(&db_path).map_err(|e| format!("open bots.sqlite failed: {e}"))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -84,6 +84,7 @@ impl BotStore {
         )
         .map_err(|e| format!("configure bots.sqlite pragmas: {e}"))?;
         init_schema(&conn)?;
+        super::peer::recover_automation_handoff_replies(&mut conn)?;
 
         let bots = load_all_bots_from_conn(&conn)?;
         let mut hot = BotHotCache::default();
@@ -428,8 +429,18 @@ impl BotStore {
     }
 
     pub fn update_bot(&self, bot_id: &str, patch: BotUpdateInput) -> Result<Bot, String> {
+        self.update_bot_with_topics(bot_id, patch, &[])
+    }
+
+    pub(super) fn update_bot_with_topics(
+        &self,
+        bot_id: &str,
+        patch: BotUpdateInput,
+        runtime_topics: &[String],
+    ) -> Result<Bot, String> {
         let updated = self.with_conn(|conn| {
-            let all = load_all_bots_from_conn(conn)?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let all = load_all_bots_from_conn(&tx)?;
             let mut bot = all
                 .iter()
                 .find(|b| b.id == bot_id)
@@ -454,6 +465,12 @@ impl BotStore {
             }
             if let Some(runtime) = patch.runtime {
                 bot.runtime = runtime;
+                let mut record = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO bot_pending_runtime (bot_id, conversation_id) VALUES (?1, ?2)"
+                ).map_err(|e| e.to_string())?;
+                for id in runtime_topics {
+                    record.execute(params![bot_id, id]).map_err(|e| e.to_string())?;
+                }
             }
             if let Some(inherit_l1) = patch.inherit_global_l1 {
                 bot.inherit_global_l1 = inherit_l1;
@@ -472,7 +489,8 @@ impl BotStore {
             }
             bot.updated_at = now_secs();
 
-            update_bot_row(conn, &bot)?;
+            update_bot_row(&tx, &bot)?;
+            tx.commit().map_err(|e| e.to_string())?;
             let refreshed = load_all_bots_from_conn(conn)?;
             self.cache.write().rebuild_from(refreshed);
             Ok(bot)
@@ -483,6 +501,36 @@ impl BotStore {
             sync_managed_home_files(&home_dir, &updated)?;
         }
         Ok(updated)
+    }
+
+    pub(super) fn pending_runtime_owner(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<String>, String> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT bot_id FROM bot_pending_runtime WHERE conversation_id = ?1",
+                [conversation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    pub(super) fn finish_runtime_sync(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+    ) -> Result<(), String> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM bot_pending_runtime WHERE bot_id = ?1 AND conversation_id = ?2",
+                params![bot_id, conversation_id],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        })
     }
 
     /// ADR-0004 manual ordering: unmentioned newly created bots stay at the front in their
@@ -1313,6 +1361,11 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_name_nocase
             ON bots(name COLLATE NOCASE);
 
+        CREATE TABLE IF NOT EXISTS bot_pending_runtime (
+            bot_id           TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+            conversation_id  TEXT PRIMARY KEY
+        );
+
         CREATE TABLE IF NOT EXISTS bot_items (
             uid              TEXT PRIMARY KEY,
             number           INTEGER NOT NULL UNIQUE,
@@ -1626,6 +1679,48 @@ pub(crate) fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_runtime_switch_keeps_unapplied_topics_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().into()).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "Runtime test".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let topics = ["home".into(), "busy".into()];
+        for model in ["first", "latest"] {
+            store
+                .update_bot_with_topics(
+                    &bot.id,
+                    BotUpdateInput {
+                        runtime: Some(BotRuntimeSelection {
+                            follow_default: false,
+                            model: Some(model.into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    &topics,
+                )
+                .unwrap();
+        }
+        store.finish_runtime_sync(&bot.id, "home").unwrap();
+        drop(store);
+
+        let store = BotStore::open(dir.path().into()).unwrap();
+        assert_eq!(
+            store.pending_runtime_owner("busy").unwrap(),
+            Some(bot.id.clone())
+        );
+        assert!(store.pending_runtime_owner("home").unwrap().is_none());
+        assert_eq!(
+            store.get_bot(&bot.id).unwrap().runtime.model.as_deref(),
+            Some("latest")
+        );
+    }
 
     #[test]
     fn three_soul_presets_and_placeholder_filtering_work_exact() {

@@ -2896,10 +2896,11 @@ export const api = {
   botsAnswerNeedsYou: (
     botId: string,
     number: number,
+    expectedVersion: number,
     answers: Record<string, string | string[]>,
     note: string | null | undefined,
     requestId: string,
-  ) => invoke<BotItem>('bots_answer_needs_you', { botId, number, answers, note, requestId }),
+  ) => invoke<BotItem>('bots_answer_needs_you', { botId, number, expectedVersion, answers, note, requestId }),
   botsListMemoryHistory: (botId: string, limit = 50) =>
     invoke<BotMemoryHistoryEntry[]>('bots_list_memory_history', { botId, limit }),
   botsUndoMemoryChange: (botId: string, historyId: string) =>

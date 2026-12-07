@@ -9,6 +9,7 @@ use crate::bots::{
     Bots,
 };
 use crate::chat::{
+    agent::loop_::tests::{test_provider, MockModelServer, MockResponse},
     commands::ChatSendReservation,
     repository::{repository, ConversationRepository},
 };
@@ -31,6 +32,7 @@ fn direct_delivery_after_restart_reuses_the_saved_input_and_waits_for_unpause() 
         .any_thread()
         .manage(test_app_state())
         .manage(ConversationRepository::default())
+        .manage(crate::scheduled_tasks::ScheduledTasks::load(dir.path().join("schedules")).unwrap())
         .manage(OrchestrationQueue::load(&dir.path().join("queue")).unwrap())
         .manage(Bots::load(root.clone()).unwrap())
         .build(context)
@@ -198,7 +200,7 @@ fn direct_delivery_after_restart_reuses_the_saved_input_and_waits_for_unpause() 
             .unwrap();
         advance(app, store, &queue, row()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while row().message.delivery != DirectDelivery::Delivered {
+            while !row().message.round_finished {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -271,7 +273,36 @@ fn direct_delivery_after_restart_reuses_the_saved_input_and_waits_for_unpause() 
             .unwrap();
         crate::bots::direct::enrich_page(app, &mut page);
         assert!(page.messages[0].can_retry);
-        crate::bots::direct::retry_delivered(app, &page.messages[0])
+        let first_attempt = queue
+            .lookup_request(BOT_EVENT_OWNER, &format!("bot-peer:{id}"))
+            .unwrap();
+        assert_eq!(first_attempt.status, QueueStatus::Failed);
+        assert_eq!(
+            first_attempt.error.as_deref(),
+            Some("Chat provider not found")
+        );
+
+        let answer = "The email arrived.";
+        let model = MockModelServer::start(vec![MockResponse::Sse(vec![
+            json!({"choices":[{"delta":{"content":answer},"finish_reason":"stop"}]}).to_string(),
+            "[DONE]".into(),
+        ])]);
+        let provider = test_provider(&model.base_url);
+        let provider_id = provider.id.clone();
+        state.update_settings_for_test(|settings| {
+            settings.providers = vec![provider];
+            settings.chat_completion_notifications = false;
+        });
+        repository(app)
+            .mutate(app, "conv_reader", move |chat| {
+                chat.provider_id = provider_id;
+                chat.model = "test-model".into();
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        crate::bots::commands::bot_dm_retry(app.clone(), author.id.clone(), id.clone())
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -286,17 +317,94 @@ fn direct_delivery_after_restart_reuses_the_saved_input_and_waits_for_unpause() 
         })
         .await
         .unwrap();
+        let attempt = queue
+            .lookup_request(BOT_EVENT_OWNER, &format!("bot-peer:{id}"))
+            .unwrap();
         assert_eq!(
-            load_conversation(app, "conv_reader")
+            attempt.status,
+            QueueStatus::Completed,
+            "{:?}",
+            attempt.error
+        );
+        assert_eq!(attempt.response.as_deref(), Some(answer));
+        let requests = model.captured_bodies();
+        assert_eq!(requests.len(), 1);
+        let request: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+        assert_eq!(
+            request["messages"]
+                .as_array()
                 .unwrap()
-                .messages
                 .iter()
-                .filter(|m| m.id == id)
+                .filter(|m| m["role"] == "user"
+                    && m["content"].to_string().contains("Look for an email"))
                 .count(),
             1
         );
-        assert!(row().message.round_finished);
-        assert!(row().message.error.is_some());
+        let chat = load_conversation(app, "conv_reader").unwrap();
+        assert_eq!(chat.messages.iter().filter(|m| m.id == id).count(), 1);
+        assert!(chat
+            .messages
+            .iter()
+            .any(|m| m.role == "assistant" && m.content == answer));
+        // Wait for the ledger acknowledgement following the queue commit.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !row().message.round_finished {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(row().message.error, attempt.error);
+
+        // Old ledgers sometimes contain only the delivery acknowledgement for a terminal queue job.
+        queue.release_finished_direct_attempt(&id).unwrap();
+        queue
+            .save_submission(
+                BOT_EVENT_OWNER,
+                "conv_reader",
+                &row().prompt,
+                Some(&format!("bot-peer:{id}")),
+                Some(format!("bot:{}", reader.id)),
+                QueueStatus::Queued,
+                false,
+                None,
+            )
+            .unwrap();
+        queue
+            .claim_next("conv_reader", Some(&id), Ok(()))
+            .unwrap()
+            .unwrap();
+        queue
+            .finish_turn("conv_reader", &id, AutomationTurnOutcome::Interrupted)
+            .unwrap();
+        store
+            .direct_clear_round(&id, row().message.binding_version)
+            .unwrap();
+        repository(app)
+            .mutate(app, "conv_reader", |latest| {
+                latest.messages.push(
+                    serde_json::from_value(json!({
+                        "id": "msg_later", "role": "user", "content": "Later question", "timestamp": 2
+                    }))
+                    .unwrap(),
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        page.messages[0] = row().message;
+        crate::bots::direct::enrich_page(app, &mut page);
+        assert!(page.messages[0].round_finished);
+        assert_eq!(
+            page.messages[0].error.as_deref(),
+            Some("接收方回合已中断：The chat turn stopped")
+        );
+        assert!(!page.messages[0].can_retry);
+        assert!(
+            crate::bots::commands::bot_dm_retry(app.clone(), author.id.clone(), id.clone())
+                .await
+                .is_err()
+        );
     });
 }
 

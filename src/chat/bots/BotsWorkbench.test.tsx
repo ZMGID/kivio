@@ -554,7 +554,7 @@ describe('BotsWorkbench', () => {
     )
   })
 
-  it('renders Needs You decision card and submits idempotent answer to wake the Bot', async () => {
+  it('refreshes a stale decision card and submits the answer to the current question', async () => {
     const needsYouItem: BotItem = {
       uid: 'item_uid_1',
       number: 3,
@@ -583,11 +583,23 @@ describe('BotsWorkbench', () => {
       links: [],
     }
     vi.mocked(api.botsListItems).mockResolvedValue([needsYouItem])
-    vi.mocked(api.botsAnswerNeedsYou).mockResolvedValue({
+    const currentQuestion = {
       ...needsYouItem,
-      status: 'working',
-      question: null,
       version: 3,
+      question: { asks: [{ id: 'when', question: '哪天发送？', options: ['周五'] }] },
+    }
+    const answered = {
+      ...needsYouItem,
+      status: 'working' as const,
+      question: null,
+      version: 4,
+    }
+    vi.mocked(api.botsAnswerNeedsYou).mockImplementationOnce(async () => {
+      vi.mocked(api.botsListItems).mockResolvedValue([currentQuestion])
+      throw new Error('conflict: 事项已更新')
+    }).mockImplementationOnce(async () => {
+      vi.mocked(api.botsListItems).mockResolvedValue([answered])
+      return answered
     })
 
     render(<BotItemsPanel botId="bot_1" active lang="zh" />)
@@ -606,9 +618,18 @@ describe('BotsWorkbench', () => {
     expect(api.botsAnswerNeedsYou).toHaveBeenCalledWith(
       'bot_1',
       3,
+      2,
       { scope: '仅核心组' },
       '附带本周数据简表',
       expect.stringMatching(/^ny_item_uid_1_v2_/),
+    )
+    expect(await screen.findByText('哪天发送？')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /提交拍板并唤醒/ })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: '周五' }))
+    fireEvent.click(screen.getByRole('button', { name: /提交拍板并唤醒/ }))
+    await waitFor(() => expect(screen.queryByText('哪天发送？')).not.toBeInTheDocument())
+    expect(api.botsAnswerNeedsYou).toHaveBeenLastCalledWith(
+      'bot_1', 3, 3, { when: '周五' }, null, expect.stringMatching(/^ny_item_uid_1_v3_/),
     )
   })
 

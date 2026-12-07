@@ -593,6 +593,7 @@ impl ConversationRepository {
         &self,
         app: &AppHandle,
         bot_id: &str,
+        include_archived: bool,
     ) -> RepositoryResult<Vec<String>> {
         let _barrier = self.barrier.read().await;
         let app = app.clone();
@@ -602,7 +603,10 @@ impl ConversationRepository {
                 Ok(super::storage::load_index_or_scan(&app)?
                     .conversations
                     .into_iter()
-                    .filter(|item| item.bot_id.as_deref() == Some(bot_id.as_str()))
+                    .filter(|item| {
+                        item.bot_id.as_deref() == Some(bot_id.as_str())
+                            && (include_archived || !item.archived)
+                    })
                     .map(|item| item.id)
                     .collect())
             },

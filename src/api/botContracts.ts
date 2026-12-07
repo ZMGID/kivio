@@ -291,6 +291,7 @@ export interface BotSummary {
 export interface BotPeerRequestStatus {
   phase: 'queued' | 'working' | 'waiting' | 'reply_pending' | 'needs_input' | 'completed' | 'failed' | 'reply_failed'
   detail?: string | null
+  automation?: boolean
 }
 
 export interface BotDirectMessageRef {

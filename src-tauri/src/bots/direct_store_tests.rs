@@ -699,4 +699,32 @@ fn settled_failed_round_records_error_and_clear_round_prepares_in_place_retry() 
     assert!(!cleared.round_finished);
     assert!(cleared.error.is_none());
     assert_eq!(cleared.binding_version, sent.binding_version);
+
+    // A pre-fix mailbox can still be waiting on a queue job that was running at shutdown.
+    let owner = crate::chat::orchestration::BOT_EVENT_OWNER;
+    let request_id = format!("bot-peer:{}", sent.message_id);
+    std::fs::write(dir.path().join("orchestration-queue.json"), serde_json::json!({
+        "threads": {"report-chat": {"owner": owner, "messages": [{
+            "id": sent.message_id, "thread_id": "report-chat", "owner": owner, "text": "private message",
+            "created_at": 1, "updated_at": 2, "status": "running",
+            "request": {"id": request_id, "text_sha256": ""}
+        }]}}
+    }).to_string()).unwrap();
+    let queue = crate::chat::orchestration_queue::OrchestrationQueue::load(dir.path()).unwrap();
+    let recovered = queue.lookup_request(owner, &request_id).unwrap();
+    crate::bots::direct::settle_round(&store, &recovered).unwrap();
+    queue
+        .release_finished_direct_attempt(&sent.message_id)
+        .unwrap();
+    let settled = BotStore::open(dir.path().into())
+        .unwrap()
+        .direct_message(&sent.message_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.delivery, DirectDelivery::Delivered);
+    assert!(settled.round_finished);
+    assert_eq!(
+        settled.error.as_deref(),
+        Some("接收方回合已中断：Kivio stopped before recording this turn's result")
+    );
 }

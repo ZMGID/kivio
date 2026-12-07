@@ -816,7 +816,7 @@ impl BotStore {
         self.with_conn(|conn| {
             conn.execute(
                 "UPDATE bot_dm_outbox SET round_finished = 1, error = ?2
-                 WHERE message_id = ?1 AND state = 'delivered'",
+                 WHERE message_id = ?1 AND state = 'delivered' AND (round_finished = 0 OR error IS NOT ?2)",
                 params![id, error],
             )
             .map(|_| ())

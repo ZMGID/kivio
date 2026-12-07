@@ -237,7 +237,9 @@ export function BotDirectReceipt({
             <Button size="sm" variant="ghost" onClick={showHistory}>
               {message?.deliveryState === 'needs_topic'
                 ? (zh ? '选择接收话题' : 'Choose receiving topic')
-                : (zh ? '查看并重试' : 'Review and retry')}
+                : turnFailed && !message?.canRetry
+                  ? (zh ? '查看往来' : 'View exchange')
+                  : (zh ? '查看并重试' : 'Review and retry')}
             </Button>
           )}
         </div>
@@ -384,7 +386,7 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
       const date = new Date(message.createdAt * 1000)
       const turnFailed = message.deliveryState === 'delivered' && !message.hasReply && Boolean(message.error)
       const failed = message.deliveryState === 'needs_topic' || message.deliveryState === 'failed' || turnFailed
-      const recoverable = failed || Boolean(message.canRetry)
+      const recoverable = message.deliveryState === 'needs_topic' || message.deliveryState === 'failed' || Boolean(message.canRetry)
       const kindLabel = kindBadgeLabel(message.kind, zh)
       const showReplyTopic = Boolean(message.replyTo) && Boolean(message.subject)
       return <article

@@ -1,3 +1,5 @@
+import type { BotPeerRequestStatus } from './botContracts'
+
 export const AUTOMATION_SCHEMA_VERSION = 1
 
 export type AutomationNodeType =
@@ -230,6 +232,7 @@ export interface AutomationRun extends AutomationRunSummary {
     result?: NodeOutput | null
     output?: string | null
     error?: string | null
+    handoff?: { requestId: string; status?: BotPeerRequestStatus | null } | null
   }>
 }
 

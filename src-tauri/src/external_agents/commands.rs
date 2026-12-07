@@ -451,6 +451,7 @@ pub(crate) async fn set_agent_runtime(
     conversation_id: &str,
     agent_runtime: AgentRuntimeConfig,
 ) -> Result<crate::chat::types::Conversation, String> {
+    crate::bots::apply_runtime_before_topic_edit(app, conversation_id).await?;
     let persist_agent = agent_runtime.external_agent_id.clone();
     let persist_model = agent_runtime.external_model.clone();
     let persist_reasoning = agent_runtime.external_reasoning.clone();

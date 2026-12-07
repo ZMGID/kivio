@@ -652,6 +652,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   expect(answerCall.args).toMatchObject({
     botId: 'bot_chief_1',
     number: 1,
+    expectedVersion: 1,
     answers: { audience: '全员同步（含亮色 HTML 看板）' },
     note: '顺便附上上周对比曲线',
   })

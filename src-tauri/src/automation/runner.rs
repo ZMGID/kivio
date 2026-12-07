@@ -331,6 +331,7 @@ async fn execute_graph(
                 input: snapshot(&prev),
                 result: None,
                 output: None,
+                handoff: None,
                 error: None,
             });
             let node_index = record.nodes.len() - 1;
@@ -371,6 +372,7 @@ async fn execute_graph(
                         input: snapshot(&prev),
                         result: None,
                         output: None,
+                        handoff: None,
                         error: Some(err.clone()),
                     };
                     events::node_finished(
@@ -462,13 +464,15 @@ pub(super) fn success_node_record(
         node_id.to_string(),
         json!({ "text": output.text, "json": output.json }),
     );
+    let status = if disabled { "skipped" } else { "success" };
     AutomationRunNode {
         node_id: node_id.to_string(),
         node_type: node_type.to_string(),
-        status: if disabled { "skipped" } else { "success" }.into(),
+        status: status.into(),
         input: snapshot(input),
         result: snapshot(output),
         output: Some(clip(&output.text, 2000)),
+        handoff: super::history::handoff_from_output(status, node_type, &output.json),
         error: None,
     }
 }
@@ -1312,6 +1316,7 @@ mod tests {
             input: None,
             result: Some(output),
             output: None,
+            handoff: None,
             error: None,
         };
         let (restored, branch) = restore_checkpoint(&node, &checkpoint).unwrap();

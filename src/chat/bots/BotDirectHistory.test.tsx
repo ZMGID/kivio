@@ -189,9 +189,12 @@ describe('BotDirectHistory & BotChatsPanel', () => {
     await waitFor(() => expect(receiptBtn).toHaveFocus())
   })
 
-  it('opens the receiving topic attached to a delivered message', async () => {
+  it('shows the interruption and opens the receiving topic when a delivered turn cannot be retried', async () => {
     const openTopic = vi.fn()
-    const message = makeMessage({ messageId: 'msg_topic', sequence: 1, targetConversationId: 'conv_mail_inbox' })
+    const message = makeMessage({
+      messageId: 'msg_topic', sequence: 1, targetConversationId: 'conv_mail_inbox',
+      roundFinished: true, error: "接收方回合已中断：Kivio stopped before recording this turn's result",
+    })
     vi.mocked(api.botDirectPage).mockResolvedValue({ messages: [message], hasEarlier: false, hasLater: false })
     render(
       <LangContext.Provider value="zh">
@@ -200,8 +203,12 @@ describe('BotDirectHistory & BotChatsPanel', () => {
         </BotDirectHistoryProvider>
       </LangContext.Provider>,
     )
-    fireEvent.click(screen.getByRole('button', { name: '已发消息给 邮件管家' }))
-    fireEvent.click(await screen.findByRole('button', { name: '打开接收话题' }))
+    expect(await screen.findByText(/接收方回合已中断/)).toBeVisible()
+    expect(screen.queryByRole('button', { name: '查看并重试' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '查看往来' }))
+    await screen.findByRole('button', { name: '打开接收话题' })
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '打开接收话题' }))
     expect(openTopic).toHaveBeenCalledWith('conv_mail_inbox', 'msg_topic')
   })
 

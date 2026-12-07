@@ -446,13 +446,16 @@ export function BotWorkReplyReceipt({
   const displayName = receipt.targetConversationTitle
     || origin?.senderName
     || (zh ? '当前工作会话' : 'Work chat')
-  const deliveryFailed = status?.phase === 'reply_failed' || status?.phase === 'failed'
+  const automation = status?.automation || targetConversationId?.startsWith('auto_')
+  const deliveryFailed = status?.phase === 'reply_failed' || (!automation && status?.phase === 'failed')
   const reportedFailure = receipt.replyKind === 'failed'
   const needsInput = receipt.replyKind === 'needs_input'
-  const actionText = deliveryFailed
-    ? (zh ? '未能回复对话' : 'Failed to reply to chat')
-    : (zh ? '已回复对话' : 'Replied to chat')
-  const phaseSuffix = deliveryFailed
+  const actionText = automation
+    ? (zh ? '已记录自动化回执' : 'Automation reply recorded')
+    : deliveryFailed
+      ? (zh ? '未能回复对话' : 'Failed to reply to chat')
+      : (zh ? '已回复对话' : 'Replied to chat')
+  const phaseSuffix = deliveryFailed && status
     ? peerPhaseLabels[status.phase][zh ? 0 : 1]
     : reportedFailure
       ? (zh ? '协作失败' : 'Failed')
@@ -480,7 +483,7 @@ export function BotWorkReplyReceipt({
       data-timeline-notice="bot-work-reply"
     >
       <div className="kv-timeline-notice-row">
-        {targetConversationId && openConversation ? (
+        {!automation && targetConversationId && openConversation ? (
           <button
             type="button"
             className="kv-timeline-notice-pill"

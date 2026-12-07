@@ -605,7 +605,12 @@ impl ScheduledTasks {
     }
 
     /// Called only after Chat has atomically reserved the idle conversation.
-    fn begin_send(&self, task: &ScheduledTask, run_id: &str) -> bool {
+    fn begin_send(
+        &self,
+        task: &ScheduledTask,
+        run_id: &str,
+        target_bot: Option<(&crate::bots::Bots, &str)>,
+    ) -> bool {
         let tasks = self.lock_tasks();
         if !tasks
             .iter()
@@ -617,6 +622,9 @@ impl ScheduledTasks {
         let Some(entry) = active.get_mut(run_id) else {
             return false;
         };
+        if entry.run.trigger != RunTrigger::Manual && target_bot_paused(target_bot) {
+            return false;
+        }
         entry.sending = true;
         entry.reply_active = true;
         true
@@ -1459,6 +1467,12 @@ fn build_run_usage(
     })
 }
 
+fn target_bot_paused(target: Option<(&crate::bots::Bots, &str)>) -> bool {
+    target
+        .and_then(|(bots, id)| bots.store.get_bot(id).ok())
+        .is_some_and(|bot| bot.paused)
+}
+
 async fn execute(
     app: &AppHandle,
     task: &ScheduledTask,
@@ -1467,17 +1481,17 @@ async fn execute(
     prompt_override: Option<String>,
     mut cancelled: tokio::sync::watch::Receiver<bool>,
 ) -> ExecuteOutcome {
-    if trigger != RunTrigger::Manual {
-        if let Ok(conv) = crate::chat::storage::load_conversation(app, &task.conversation_id) {
-            if let Some(bot_id) = conv.bot_id.as_deref() {
-                if crate::bots::try_service(app)
-                    .and_then(|bots| bots.store.get_bot(bot_id).ok())
-                    .is_some_and(|bot| bot.paused)
-                {
-                    return ExecuteOutcome::Cancelled;
-                }
-            }
-        }
+    let bot_id = if trigger == RunTrigger::Manual {
+        None
+    } else {
+        crate::chat::storage::load_conversation(app, &task.conversation_id)
+            .ok()
+            .and_then(|conv| conv.bot_id)
+    };
+    let bots = crate::bots::try_service(app);
+    let target_bot = bots.as_deref().zip(bot_id.as_deref());
+    if target_bot_paused(target_bot) {
+        return ExecuteOutcome::Cancelled;
     }
     let mut precheck_result = None;
     if trigger == RunTrigger::Schedule {
@@ -1494,7 +1508,7 @@ async fn execute(
     }
     let turn_started_at = now_secs();
     // The binding and prompt are always from the same claimed definition.
-    let on_send_ready = || service(app).begin_send(task, run_id);
+    let on_send_ready = || service(app).begin_send(task, run_id, target_bot);
     let on_user_message_saved = || {
         if let Some(running) = service(app).mark_running(run_id, now_secs()) {
             emit_changed(app, &task.id, Some(&running));
@@ -1708,6 +1722,56 @@ mod tests {
     }
 
     #[test]
+    fn paused_bot_blocks_waiting_automatic_runs_but_allows_manual_send() {
+        use crate::bots::types::{BotCreateInput, BotUpdateInput};
+
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path());
+        let bots = crate::bots::Bots::load(dir.path().join("bots")).unwrap();
+        let (bot, _) = bots
+            .store
+            .create_bot(BotCreateInput {
+                name: "Scheduler".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let target = Some((&bots, bot.id.as_str()));
+        let runs: Vec<_> = [
+            RunTrigger::Schedule,
+            RunTrigger::Webhook,
+            RunTrigger::Manual,
+        ]
+        .into_iter()
+        .map(|trigger| {
+            let task = svc
+                .save(
+                    input(ScheduleRule::Once { at: 2_000 }),
+                    TaskSource::User,
+                    1_000,
+                )
+                .unwrap();
+            let (run, _) = svc.queue_run(&task, trigger, None, 1_010).unwrap();
+            (task, run)
+        })
+        .collect();
+        bots.store
+            .update_bot(
+                &bot.id,
+                BotUpdateInput {
+                    paused: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for (task, run) in runs {
+            assert_eq!(
+                svc.begin_send(&task, &run.id, target),
+                run.trigger == RunTrigger::Manual
+            );
+        }
+    }
+
+    #[test]
     fn paused_task_does_not_fire_and_resumes_from_now() {
         let dir = tempfile::tempdir().unwrap();
         let svc = service_in(dir.path());
@@ -1755,7 +1819,7 @@ mod tests {
         let (run, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1_010)
             .unwrap();
-        assert!(svc.begin_send(&task, &run.id));
+        assert!(svc.begin_send(&task, &run.id, None));
         svc.mark_running(&run.id, 1_011).unwrap();
         let mut edit = input(ScheduleRule::Daily {
             hour: 10,
@@ -1887,7 +1951,7 @@ mod tests {
             .queue_run(&task, RunTrigger::Manual, None, 1010)
             .unwrap();
         assert!(!svc.is_scheduled_conversation_busy("conv_1"));
-        assert!(svc.begin_send(&task, &first.id));
+        assert!(svc.begin_send(&task, &first.id, None));
         svc.mark_running(&first.id, 1011).unwrap();
         let (second, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1012)
@@ -1910,7 +1974,7 @@ mod tests {
         assert!(receiver.is_none());
         assert_eq!(duplicate.status, RunStatus::Skipped);
         assert_eq!(svc.snapshot().live_runs[0].id, second.id);
-        assert!(svc.begin_send(&task, &second.id));
+        assert!(svc.begin_send(&task, &second.id, None));
         assert!(svc.is_scheduled_conversation_busy("conv_1"));
     }
 
@@ -1928,14 +1992,14 @@ mod tests {
         let (running, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1010)
             .unwrap();
-        assert!(svc.begin_send(&task, &running.id));
+        assert!(svc.begin_send(&task, &running.id, None));
         svc.mark_running(&running.id, 1011).unwrap();
         let (waiting, receiver) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1012)
             .unwrap();
         svc.set_enabled(&task.id, false, 1013).unwrap();
         assert!(*receiver.unwrap().borrow());
-        assert!(!svc.begin_send(&task, &waiting.id));
+        assert!(!svc.begin_send(&task, &waiting.id, None));
         assert_eq!(svc.snapshot().live_runs[0].id, running.id);
         assert_eq!(svc.runs(&task.id).unwrap()[0].status, RunStatus::Skipped);
         svc.finish_run(
@@ -1974,7 +2038,7 @@ mod tests {
         };
         let updated = svc.save(edit, TaskSource::User, 1000).unwrap();
         assert!(*receiver.unwrap().borrow());
-        assert!(!svc.begin_send(&task, &waiting.id));
+        assert!(!svc.begin_send(&task, &waiting.id, None));
         assert!(svc
             .queue_run(&task, RunTrigger::Manual, None, 1000)
             .is_err());
@@ -1982,7 +2046,7 @@ mod tests {
             .queue_run(&updated, RunTrigger::Manual, None, 1000)
             .unwrap();
         assert_eq!(new_run.conversation_id.as_deref(), Some("conv_2"));
-        assert!(svc.begin_send(&updated, &new_run.id));
+        assert!(svc.begin_send(&updated, &new_run.id, None));
         assert!(svc.is_scheduled_conversation_busy("conv_2"));
         assert!(!svc.is_scheduled_conversation_busy("conv_1"));
     }
@@ -2001,14 +2065,14 @@ mod tests {
         let (running, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1010)
             .unwrap();
-        assert!(svc.begin_send(&task, &running.id));
+        assert!(svc.begin_send(&task, &running.id, None));
         svc.mark_running(&running.id, 1011).unwrap();
         let (waiting, receiver) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1012)
             .unwrap();
         svc.delete(&task.id).unwrap();
         assert!(*receiver.unwrap().borrow());
-        assert!(!svc.begin_send(&task, &waiting.id));
+        assert!(!svc.begin_send(&task, &waiting.id, None));
         assert!(svc.is_scheduled_conversation_busy("conv_1"));
         assert!(svc
             .finish_run(
@@ -2052,7 +2116,7 @@ mod tests {
         assert!(svc.set_enabled(&task.id, false, 1011).is_err());
         assert!(svc.delete(&task.id).is_err());
         assert!(!*receiver.unwrap().borrow());
-        assert!(svc.begin_send(&task, &waiting.id));
+        assert!(svc.begin_send(&task, &waiting.id, None));
         assert_eq!(svc.runs(&task.id).unwrap()[0].status, RunStatus::Queued);
     }
 
@@ -2070,7 +2134,7 @@ mod tests {
         let (run, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1010)
             .unwrap();
-        assert!(svc.begin_send(&task, &run.id));
+        assert!(svc.begin_send(&task, &run.id, None));
         svc.mark_running(&run.id, 1011).unwrap();
         svc.end_send(&run.id);
         // The next user turn can mutate schedules before outcome persistence completes.
@@ -2112,7 +2176,7 @@ mod tests {
         let (running, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1010)
             .unwrap();
-        assert!(svc.begin_send(&task, &running.id));
+        assert!(svc.begin_send(&task, &running.id, None));
         svc.mark_running(&running.id, 1011).unwrap();
         let (waiting, receiver) = svc
             .queue_run(&task, RunTrigger::Schedule, Some(1012), 1012)
@@ -2128,7 +2192,7 @@ mod tests {
         )
         .unwrap();
         assert!(*receiver.unwrap().borrow());
-        assert!(!svc.begin_send(&task, &waiting.id));
+        assert!(!svc.begin_send(&task, &waiting.id, None));
         assert!(!svc.get(&task.id).unwrap().enabled);
         assert!(svc.snapshot().live_runs.is_empty());
         assert_eq!(svc.runs(&task.id).unwrap()[0].status, RunStatus::Skipped);
@@ -2223,7 +2287,7 @@ mod tests {
         let (running, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1_020)
             .unwrap();
-        assert!(svc.begin_send(&task, &running.id));
+        assert!(svc.begin_send(&task, &running.id, None));
         svc.mark_running(&running.id, 1_021).unwrap();
         match svc
             .prepare_cancel_run(&task.id, &running.id, 1_022)
@@ -2249,7 +2313,7 @@ mod tests {
         let (run1, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, now - 1_000)
             .unwrap();
-        assert!(svc.begin_send(&task, &run1.id));
+        assert!(svc.begin_send(&task, &run1.id, None));
         svc.mark_running(&run1.id, now - 1_000).unwrap();
         svc.finish_run(
             &task,
@@ -2274,7 +2338,7 @@ mod tests {
         let (run2, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, now - 500)
             .unwrap();
-        assert!(svc.begin_send(&task, &run2.id));
+        assert!(svc.begin_send(&task, &run2.id, None));
         svc.mark_running(&run2.id, now - 500).unwrap();
         svc.finish_run(
             &task,

@@ -401,6 +401,7 @@ pub fn answer_needs_you(
     store: &BotStore,
     bot_id: &str,
     number: i64,
+    expected_version: i64,
     answers: Value,
     note: Option<&str>,
     request_id: &str,
@@ -418,8 +419,10 @@ pub fn answer_needs_you(
         if has_processed_request_id(&tx, &existing.uid, req_id)? {
             return Ok(existing);
         }
-        if !existing.status.is_open() {
-            return Err(format!("事项 #{number} 已完结，无法提交拍板答复"));
+        if existing.version != expected_version || existing.status != BotItemStatus::NeedsYou {
+            return Err(format!(
+                "conflict: 事项 #{number} 已更新，请查看当前问题后再拍板"
+            ));
         }
 
         let mut resolved_lines = Vec::new();
@@ -467,24 +470,20 @@ pub fn answer_needs_you(
             "owed",
             now,
         )?;
-        let status_ev = if existing.status == BotItemStatus::NeedsYou {
-            insert_item_event(
-                &tx,
-                &existing.uid,
-                Some(group_ev),
-                "status",
-                &actor,
-                &json!({ "from": "needs_you", "to": "working" }),
-                "owed",
-                now,
-            )?
-        } else {
-            group_ev
-        };
+        let status_ev = insert_item_event(
+            &tx,
+            &existing.uid,
+            Some(group_ev),
+            "status",
+            &actor,
+            &json!({ "from": "needs_you", "to": "working" }),
+            "owed",
+            now,
+        )?;
 
         tx.execute(
             "UPDATE bot_items SET
-                status = CASE WHEN status = 'needs_you' THEN 'working' ELSE status END,
+                status = 'working',
                 question_json = NULL,
                 snoozed_until = NULL,
                 version = version + 1,
@@ -1391,30 +1390,64 @@ mod tests {
         assert_eq!(item.version, 1);
         assert_eq!(item.status, BotItemStatus::NeedsYou);
 
+        let mut replacement = item.question.clone().unwrap();
+        replacement.asks[0].question = "复核后应采用哪种处理方式？".into();
+        let revised = save_item(
+            &store,
+            &bot.id,
+            "conv_home",
+            SaveBotItemArgs {
+                number: Some(item.number),
+                expected_version: Some(item.version),
+                question: Some(replacement),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let stale = answer_needs_you(
+            &store,
+            &bot.id,
+            item.number,
+            item.version,
+            json!({ "action": "保留待查" }),
+            None,
+            "req_old_card",
+        );
+        assert!(stale.unwrap_err().starts_with("conflict:"));
+        let current = get_item_detail(&store, &bot.id, item.number).unwrap().item;
+        assert_eq!(current.status, BotItemStatus::NeedsYou);
+        assert_eq!(current.version, revised.version);
+        assert_eq!(
+            current.question.unwrap().asks[0].question,
+            "复核后应采用哪种处理方式？"
+        );
+
         // Owner answers with request_id -> transitions to working + idempotent on retry
         let answered = answer_needs_you(
             &store,
             &bot.id,
             1,
+            revised.version,
             json!({ "action": "合并剔除" }),
             Some("按推荐方案来"),
             "req_click_1",
         )
         .unwrap();
         assert_eq!(answered.status, BotItemStatus::Working);
-        assert_eq!(answered.version, 2);
+        assert_eq!(answered.version, revised.version + 1);
         assert!(answered.question.is_none());
 
         let duplicate = answer_needs_you(
             &store,
             &bot.id,
             1,
+            revised.version,
             json!({ "action": "合并剔除" }),
             Some("按推荐方案来"),
             "req_click_1",
         )
         .unwrap();
-        assert_eq!(duplicate.version, 2);
+        assert_eq!(duplicate.version, answered.version);
 
         // Stale expected_version must conflict cleanly
         let conflict_err = save_item(
@@ -1441,7 +1474,7 @@ mod tests {
                 number: Some(1),
                 status: Some(BotItemStatus::Done),
                 close_note: Some("已剔除重复项并导出汇总".into()),
-                expected_version: Some(2),
+                expected_version: Some(answered.version),
                 actor: json!({ "kind": "bot" }),
                 ..Default::default()
             },

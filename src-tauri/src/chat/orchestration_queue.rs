@@ -116,6 +116,20 @@ impl SubmittedOutput {
 }
 
 impl QueuedMessage {
+    fn automatic_item_bot(&self) -> Option<&str> {
+        if self.owner == super::orchestration::BOT_EVENT_OWNER
+            && self
+                .request
+                .as_ref()?
+                .id
+                .starts_with(super::orchestration::BOT_EVENT_REQUEST_PREFIX)
+        {
+            self.voice_scope.as_deref()?.strip_prefix("bot:")
+        } else {
+            None
+        }
+    }
+
     fn peer_completion_task_id(&self) -> Option<String> {
         if self.owner != super::orchestration::WORKSPACE_EVENT_OWNER {
             return None;
@@ -664,13 +678,18 @@ impl Snapshot {
             })
     }
 
-    fn pending_in_thread(&self, thread: &str) -> bool {
-        self.threads.get(thread).is_some_and(|queue| {
-            queue
-                .messages
-                .iter()
-                .any(|message| message.status == QueueStatus::Queued)
-        })
+    fn next_queued_index(&self, thread: &str, bots: Option<&crate::bots::Bots>) -> Option<usize> {
+        self.threads
+            .get(thread)?
+            .messages
+            .iter()
+            .position(|message| {
+                message.status == QueueStatus::Queued
+                    && !message.automatic_item_bot().is_some_and(|bot_id| {
+                        bots.and_then(|bots| bots.store.get_bot(bot_id).ok())
+                            .is_some_and(|bot| bot.paused)
+                    })
+            })
     }
 }
 
@@ -881,26 +900,41 @@ impl OrchestrationQueue {
     pub(crate) fn load(directory: &Path) -> Result<Self, String> {
         let path = directory.join(FILE_NAME);
         let mut snapshot = Self::read_snapshot(&path)?;
-        let mut interrupted = false;
+        let mut recovered = false;
         for message in snapshot
             .threads
             .values_mut()
             .flat_map(|thread| thread.messages.iter_mut())
         {
+            // Earlier versions failed a paused item's unclaimed queue entry. A job
+            // with no start time has never appended chat input and keeps its original ID.
+            if message.status == QueueStatus::Failed
+                && message.started_at.is_none()
+                && message.automatic_item_bot().is_some()
+                && message
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with("Bot ") && error.ends_with(" is paused"))
+            {
+                message.status = QueueStatus::Queued;
+                message.finished_at = None;
+                message.error = None;
+                recovered = true;
+            }
             if matches!(message.status, QueueStatus::Running | QueueStatus::Steering) {
                 message.finish(
                     QueueStatus::Interrupted,
                     Some("Kivio stopped before recording this turn's result".into()),
                 );
-                interrupted = true;
+                recovered = true;
             }
             if message.delivering_notice {
                 message.delivering_notice = false;
                 message.reservation = None;
-                interrupted = true;
+                recovered = true;
             }
         }
-        if interrupted {
+        if recovered {
             Self::persist(&path, &snapshot)?;
         }
         Ok(Self {
@@ -2127,15 +2161,29 @@ impl OrchestrationQueue {
                 let _ = app_for_projection.emit("chat-delegation-changed", parents);
             }
         });
-        let threads: Vec<String> = self
-            .state
-            .lock()
-            .unwrap()
-            .snapshot
-            .threads
-            .keys()
-            .cloned()
-            .collect();
+        let (threads, interrupted_direct) = {
+            let state = self.state.lock().unwrap();
+            let queues = &state.snapshot.threads;
+            let threads: Vec<_> = queues.keys().cloned().collect();
+            let interrupted_direct: Vec<_> = queues
+                .values()
+                .flat_map(|q| &q.messages)
+                .filter(|job| {
+                    job.owner == super::orchestration::BOT_EVENT_OWNER
+                        && job.id.starts_with(crate::bots::direct::PREFIX)
+                        && job.status == QueueStatus::Interrupted
+                })
+                .cloned()
+                .collect();
+            (threads, interrupted_direct)
+        };
+        if let Some(bots) = crate::bots::try_service(app) {
+            for job in interrupted_direct {
+                if let Err(error) = crate::bots::direct::settle_round(&bots.store, &job) {
+                    eprintln!("[bots] recover direct round: {error}");
+                }
+            }
+        }
         for thread in threads {
             self.start_worker(app, &thread);
         }
@@ -2334,9 +2382,35 @@ impl OrchestrationQueue {
         })
     }
 
+    pub(crate) fn resume_bot_item_mail(&self, app: &AppHandle, bot_id: &str) {
+        let threads: Vec<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .snapshot
+            .threads
+            .iter()
+            .filter(|(_, queue)| {
+                queue.messages.iter().any(|message| {
+                    message.status == QueueStatus::Queued
+                        && message.automatic_item_bot() == Some(bot_id)
+                })
+            })
+            .map(|(thread, _)| thread.clone())
+            .collect();
+        for thread in threads {
+            self.start_worker(app, &thread);
+        }
+    }
+
     pub(super) fn start_worker(&self, app: &AppHandle, thread: &str) {
         let mut state = self.state.lock().unwrap();
-        if !state.snapshot.pending_in_thread(thread) || !state.workers.insert(thread.to_string()) {
+        if state
+            .snapshot
+            .next_queued_index(thread, crate::bots::try_service(app).as_deref())
+            .is_none()
+            || !state.workers.insert(thread.to_string())
+        {
             return;
         }
         let thread = thread.to_string();
@@ -2351,14 +2425,20 @@ impl OrchestrationQueue {
     }
 
     async fn drain(&self, app: &AppHandle, thread: &str) -> Result<(), String> {
+        let bots = crate::bots::try_service(app);
         loop {
             {
                 let mut state = self.state.lock().unwrap();
-                if !state.snapshot.pending_in_thread(thread) {
+                if state
+                    .snapshot
+                    .next_queued_index(thread, bots.as_deref())
+                    .is_none()
+                {
                     state.workers.remove(thread);
                     return Ok(());
                 }
             }
+            let mut rejected_direct = None;
             let sent = send_automation_with_inputs(
                 app,
                 thread,
@@ -2367,20 +2447,22 @@ impl OrchestrationQueue {
                         let state = self.state.lock().unwrap();
                         state
                             .snapshot
-                            .threads
-                            .get(thread)
-                            .and_then(|queue| {
-                                queue
-                                    .messages
-                                    .iter()
-                                    .find(|job| job.status == QueueStatus::Queued)
-                            })
-                            .map(|message| message.id.clone())
+                            .next_queued_index(thread, bots.as_deref())
+                            .map(|index| state.snapshot.threads[thread].messages[index].id.clone())
                     };
                     let Some(id) = id else { return Ok(None) };
                     let authorized = super::storage::load_conversation(app, thread)
                         .and_then(|target| self.check_delivery(app, &id, &target));
-                    self.claim_for_reservation(thread, Some(&id), authorized, Some(reservation))
+                    if authorized.is_err() && id.starts_with(crate::bots::direct::PREFIX) {
+                        rejected_direct = Some(id.clone());
+                    }
+                    self.claim_for_reservation(
+                        thread,
+                        Some(&id),
+                        authorized,
+                        Some(reservation),
+                        bots.as_deref(),
+                    )
                 },
                 &|id, target| self.check_delivery(app, id, target),
                 |id| {
@@ -2401,8 +2483,17 @@ impl OrchestrationQueue {
             )
             .await?;
             if let Some((id, outcome)) = sent {
+                // A retry reuses this ID. Keep its previous queue result and mailbox receipt together.
+                let _admission = if id.starts_with(crate::bots::direct::PREFIX) {
+                    Some(crate::bots::direct::admission_lock(app).await)
+                } else {
+                    None
+                };
                 self.finish_turn(thread, &id, outcome)?;
                 crate::bots::peer::notify_queue_settled(app, &id);
+            } else if let Some(id) = rejected_direct {
+                let _admission = crate::bots::direct::admission_lock(app).await;
+                crate::bots::direct::finish_round(app, &id);
             }
             self.wake_parents(app);
         }
@@ -2541,7 +2632,7 @@ impl OrchestrationQueue {
         id: &str,
         target: &super::types::Conversation,
     ) -> Result<(), String> {
-        let (owner, registration_scope, target_scope, voice_scope) = {
+        let (owner, registration_scope, target_scope, voice_scope, queue_gates_pause) = {
             let state = self.state.lock().unwrap();
             let queue = state
                 .snapshot
@@ -2572,6 +2663,7 @@ impl OrchestrationQueue {
                 queue.scope.clone(),
                 queue.target_scope.clone(),
                 message.voice_scope.clone(),
+                message.automatic_item_bot().is_some(),
             )
         };
         if owner == super::orchestration::BOT_EVENT_OWNER
@@ -2592,6 +2684,7 @@ impl OrchestrationQueue {
             target_scope.as_deref(),
             voice_scope.as_deref(),
             target,
+            queue_gates_pause,
         )
     }
 
@@ -2602,7 +2695,7 @@ impl OrchestrationQueue {
         expected_id: Option<&str>,
         authorized: Result<(), String>,
     ) -> Result<Option<(String, String)>, String> {
-        self.claim_for_reservation(thread, expected_id, authorized, None)
+        self.claim_for_reservation(thread, expected_id, authorized, None, None)
     }
 
     fn claim_for_reservation(
@@ -2611,14 +2704,10 @@ impl OrchestrationQueue {
         expected_id: Option<&str>,
         authorized: Result<(), String>,
         reservation: Option<&str>,
+        bots: Option<&crate::bots::Bots>,
     ) -> Result<Option<(String, String)>, String> {
         let mut state = self.state.lock().unwrap();
-        let Some(index) = state.snapshot.threads.get(thread).and_then(|queue| {
-            queue
-                .messages
-                .iter()
-                .position(|message| message.status == QueueStatus::Queued)
-        }) else {
+        let Some(index) = state.snapshot.next_queued_index(thread, bots) else {
             return Ok(None);
         };
         if expected_id.is_some_and(|id| state.snapshot.threads[thread].messages[index].id != id) {
@@ -3265,7 +3354,7 @@ mod tests {
             }
             let next = enqueue(&queue, "next");
             queue
-                .claim_for_reservation("child", Some(&next.id), Ok(()), Some("next-run"))
+                .claim_for_reservation("child", Some(&next.id), Ok(()), Some("next-run"), None)
                 .unwrap();
             let (original, reservations) = queue.cancel_task("parent", &first.id, &[]).unwrap();
             assert_eq!(
@@ -3362,7 +3451,7 @@ mod tests {
             )
             .unwrap();
         queue
-            .claim_for_reservation("child", Some(&task.id), Ok(()), Some("this-run"))
+            .claim_for_reservation("child", Some(&task.id), Ok(()), Some("this-run"), None)
             .unwrap();
         let nested = queue
             .save_enqueued("child", "nested", "nested", None)
@@ -3641,6 +3730,98 @@ mod tests {
             queue.claim_next("other-child", None, Ok(())).unwrap(),
             Some((other_item.id, "their work".into()))
         );
+    }
+
+    #[test]
+    fn paused_item_mail_survives_restart_and_owner_input_passes_it() {
+        use super::super::orchestration::BOT_EVENT_OWNER;
+        use crate::bots::types::{BotCreateInput, BotUpdateInput};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bots = crate::bots::Bots::load(dir.path().join("bots")).unwrap();
+        let (bot, _) = bots
+            .store
+            .create_bot(BotCreateInput {
+                name: "Reader".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let queue = queue_at(dir.path());
+        let enqueue_event = |key, grant| {
+            queue
+                .save_submission(
+                    BOT_EVENT_OWNER,
+                    "child",
+                    key,
+                    Some(key),
+                    Some(grant),
+                    QueueStatus::Queued,
+                    false,
+                    None,
+                )
+                .unwrap()
+                .0
+        };
+        let legacy = enqueue_event("bot-event:old-completion", format!("bot:{}", bot.id));
+        // Simulate a pre-upgrade rejection that never reached chat admission.
+        queue
+            .claim_next(
+                "child",
+                Some(&legacy.id),
+                Err("Bot Reader is paused".into()),
+            )
+            .unwrap();
+        let automatic = enqueue_event("bot-event:completion", format!("bot:{}", bot.id));
+        let owner = enqueue_event("bot-event:comment", format!("bot_owner:{}", bot.id));
+        let pause = |paused| {
+            bots.store
+                .update_bot(
+                    &bot.id,
+                    BotUpdateInput {
+                        paused: Some(paused),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        };
+        pause(true);
+        let claim = |queue: &OrchestrationQueue, expected: &str| {
+            queue
+                .claim_for_reservation("child", Some(expected), Ok(()), Some("turn"), Some(&bots))
+                .unwrap()
+                .map(|(id, _)| id)
+        };
+        assert_eq!(claim(&queue, &automatic.id), None);
+        assert_eq!(claim(&queue, &owner.id).as_deref(), Some(owner.id.as_str()));
+        queue
+            .finish_turn(
+                "child",
+                &owner.id,
+                AutomationTurnOutcome::Completed("done".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            queue.get(BOT_EVENT_OWNER, &automatic.id).unwrap().status,
+            QueueStatus::Queued
+        );
+
+        drop(queue);
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        assert_eq!(claim(&queue, &legacy.id), None);
+        pause(false);
+        for job in [&legacy, &automatic] {
+            assert_eq!(claim(&queue, &job.id).as_deref(), Some(job.id.as_str()));
+            queue
+                .finish_turn(
+                    "child",
+                    &job.id,
+                    AutomationTurnOutcome::Completed("done".into()),
+                )
+                .unwrap();
+        }
+        drop(queue);
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        assert_eq!(claim(&queue, &automatic.id), None);
     }
 
     #[test]
@@ -3968,7 +4149,13 @@ mod tests {
         let child_msg = queue.publish_child(&child, None, None).unwrap().unwrap();
         assert_eq!(
             queue
-                .claim_for_reservation(&child.id, Some(&child_msg.id), Ok(()), Some("res-child"))
+                .claim_for_reservation(
+                    &child.id,
+                    Some(&child_msg.id),
+                    Ok(()),
+                    Some("res-child"),
+                    None
+                )
                 .unwrap(),
             Some((child_msg.id.clone(), "child work".into()))
         );

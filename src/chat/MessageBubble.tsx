@@ -1544,13 +1544,14 @@ export function BotSystemTurnCard({
     : failed ? (zh ? '协作失败' : 'Failed')
       : turn.replyKind === 'needs_input' ? (zh ? '等待补充' : 'Needs input') : null
   const sourceId = turn.sourceConversationId
+  const automation = sourceId?.startsWith('auto_')
 
   return (
     <div className="not-prose kv-timeline-notice" data-standalone="true">
       <div className="kv-timeline-notice-row">
         <button type="button" className="kv-timeline-notice-pill" aria-expanded={expanded}
           aria-controls={bodyId} onClick={() => setExpanded(value => !value)}>
-          <span className="shrink-0">{fromChat ? (zh ? '消息来自对话' : 'Message from chat') : (zh ? '消息来自' : 'Message from')}</span>
+          <span className="shrink-0">{fromChat && !automation ? (zh ? '消息来自对话' : 'Message from chat') : (zh ? '消息来自' : 'Message from')}</span>
           <span className="kv-timeline-notice-entity">
             {senderBot
               ? <BotAvatar avatar={senderBot.avatar} color={senderBot.color} size={16} roundedFull />
@@ -1564,7 +1565,7 @@ export function BotSystemTurnCard({
       <div id={bodyId} hidden={!expanded} className="my-1 max-w-full select-text text-start text-xs text-[var(--text)]">
         {turn.kind === 'work_request' && turn.subject && <p className="mb-1 font-medium">{turn.subject}</p>}
         <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.body}</p>
-        {sourceId && onOpenSourceConversation && (
+        {!automation && sourceId && onOpenSourceConversation && (
           <Button size="sm" variant="ghost" onClick={() => onOpenSourceConversation(sourceId, turn.sourceMessageId)}>
             <ArrowUpRight size={13} aria-hidden="true" />
             {zh ? '查看来源对话' : 'Open source chat'}

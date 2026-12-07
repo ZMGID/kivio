@@ -1078,6 +1078,7 @@ mod tests {
             input: None,
             result: Some(original.clone()),
             output: Some("prior output".into()),
+            handoff: None,
             error: None,
         };
         let failed = AutomationRunNode {
@@ -1087,6 +1088,7 @@ mod tests {
             input: Some(original),
             result: None,
             output: None,
+            handoff: None,
             error: Some("previous failure".into()),
         };
         runtime.histories.borrow_mut().insert(

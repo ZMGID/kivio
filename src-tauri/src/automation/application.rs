@@ -412,10 +412,9 @@ pub(crate) async fn run_bot_node(
             } else {
                 format!("自动化 · {auto_name}")
             };
-            let from_conversation_id = format!(
-                "{}__{}",
-                workspace::conversation_id(&request.automation_id),
-                request.run_id
+            let from_conversation_id = crate::bots::peer::automation_handoff_origin(
+                &request.automation_id,
+                &request.run_id,
             );
             let receipt = crate::bots::peer::dispatch_peer_send(
                 app,

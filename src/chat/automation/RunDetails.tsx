@@ -3,6 +3,8 @@ import { Crosshair, History } from 'lucide-react'
 import { Button } from '../../components/Button'
 import { useLang, useT } from '../../components/i18n'
 import type { Automation, AutomationRun, NodeOutput } from '../../api/automationContracts'
+import type { BotPeerRequestStatus } from '../../api/botContracts'
+import { api } from '../../api/tauri'
 import { automationApi } from './api'
 
 function formatDuration(ms: number): string {
@@ -12,6 +14,17 @@ function formatDuration(ms: number): string {
   const mins = Math.floor(ms / 60_000)
   const secs = Math.round((ms % 60_000) / 1000)
   return `${mins}m ${secs}s`
+}
+
+const handoffLabels: Record<BotPeerRequestStatus['phase'], [string, string]> = {
+  queued: ['等待投递', 'Queued'],
+  working: ['Bot 处理中', 'Bot working'],
+  waiting: ['等待 Bot 回执', 'Awaiting Bot reply'],
+  reply_pending: ['等待回执', 'Reply pending'],
+  needs_input: ['需要补充', 'Needs input'],
+  completed: ['Bot 已完成', 'Bot completed'],
+  failed: ['Bot 任务失败', 'Bot task failed'],
+  reply_failed: ['回执失败', 'Reply failed'],
 }
 
 /** Historical snapshots stay separate from the live run used by execution controls. */
@@ -26,14 +39,39 @@ export function RunDetails({ automation, runId, onClose, onLocate }: {
 
   useEffect(() => {
     let disposed = false
+    let revision = 0
+    let requestIds = new Set<string>()
+    let unlisten: (() => void) | undefined
     setRecord(null)
     setError('')
-    void automationApi.getRun(automation.id, runId).then((run) => {
-      if (!disposed) setRecord(run)
-    }).catch((err: unknown) => {
-      if (!disposed) setError(err instanceof Error ? err.message : String(err))
-    })
-    return () => { disposed = true }
+    const read = (initial = false) => {
+      const version = ++revision
+      void automationApi.getRun(automation.id, runId).then((run) => {
+        if (disposed || version !== revision) return
+        requestIds = new Set(run.nodes.flatMap(node => node.handoff ? [node.handoff.requestId] : []))
+        setRecord(run)
+        if (initial && requestIds.size) {
+          void api.onBotPeerChanged(id => {
+            if (requestIds.has(id)) read()
+          }).then(cleanup => {
+            if (disposed) cleanup()
+            else {
+              unlisten = cleanup
+              read()
+            }
+          }).catch(() => {})
+        }
+      }).catch((err: unknown) => {
+        if (initial && !disposed && revision === version) {
+          setError(err instanceof Error ? err.message : String(err))
+        }
+      })
+    }
+    read(true)
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
   }, [automation.id, runId, attempt])
 
   const status = (value: string) => ({
@@ -98,13 +136,17 @@ export function RunDetails({ automation, runId, onClose, onLocate }: {
 
             {record.nodes.map((node, index) => {
               const current = automation.nodes.find((item) => item.id === node.nodeId)
+              const handoff = node.handoff?.status
+              const nodeStatus = handoff ? handoff.phase : node.status
               return (
                 <details key={node.nodeId} className="kv-run-step-card" open={node.status === 'error'}>
                   <summary>
                     <span className="min-w-0 flex-1 truncate">
                       {index + 1}. {current?.data.label || node.nodeType}
                     </span>
-                    <span className={`kv-run-status-pill is-${node.status}`}>{status(node.status)}</span>
+                    <span className={`kv-run-status-pill is-${nodeStatus}`}>
+                      {handoff ? handoffLabels[handoff.phase][english ? 1 : 0] : status(node.status)}
+                    </span>
                   </summary>
                   <div className="kv-run-step-body">
                     {current ? (
@@ -116,6 +158,12 @@ export function RunDetails({ automation, runId, onClose, onLocate }: {
                       <p className="kv-automation-inspector-note">{english ? 'This node has been deleted.' : '此节点已从画布删除。'}</p>
                     )}
                     {node.error && <p className="kv-workbench-alert" role="alert">{node.error}</p>}
+                    {handoff?.detail && (
+                      <>
+                        <h3>{english ? 'Bot reply' : 'Bot 回执'}</h3>
+                        <pre className="kv-workbench-code custom-scrollbar">{handoff.detail}</pre>
+                      </>
+                    )}
                     <h3>{english ? 'Input' : '输入'}</h3>
                     <Snapshot value={node.input} english={english} />
                     <h3>{english ? 'Output' : '输出'}</h3>

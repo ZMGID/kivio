@@ -57,6 +57,7 @@ pub(crate) enum Tool {
 pub(crate) const VOICE_OWNER: &str = "@voice-orchestration";
 pub(super) const WORKSPACE_EVENT_OWNER: &str = "@workspace-event";
 pub(crate) const BOT_EVENT_OWNER: &str = "@bot-event";
+pub(super) const BOT_EVENT_REQUEST_PREFIX: &str = "bot-event:";
 pub(super) const BOT_PEER_REQUEST_PREFIX: &str = "bot-peer:";
 pub(crate) const SUBMIT_OUTPUT_TOOL_NAME: &str = "kivio_submit_output";
 pub(crate) const SUBMIT_OUTPUT_DESCRIPTION: &str = "Submit this turn's structured JSON result in `value` when the prompt requested an output_schema. Validation errors explain what did not match so you can fix `value` and call again; the parent reads the accepted output via task_status.";
@@ -231,7 +232,7 @@ pub(crate) async fn enqueue_bot_event(
     allow_when_paused: bool,
 ) -> Result<String, String> {
     let request = format!(
-        "bot-event:{:x}",
+        "{BOT_EVENT_REQUEST_PREFIX}{:x}",
         Sha256::digest(
             serde_json::to_vec(&[bot_id, conversation_id, request_id]).map_err(|e| e.to_string())?
         )
@@ -270,7 +271,7 @@ async fn enqueue_bot_message(
     if target.archived {
         return Err("目标会话已归档，无法投递".into());
     }
-    authorize_delivery_target(app, BOT_EVENT_OWNER, "", None, Some(&grant), &target)?;
+    authorize_delivery_target(app, BOT_EVENT_OWNER, "", None, Some(&grant), &target, false)?;
     let queue = app
         .try_state::<OrchestrationQueue>()
         .ok_or("协作队列不可用")?;
@@ -2303,6 +2304,7 @@ pub(super) fn authorize_delivery_target(
     target_scope: Option<&str>,
     expected_voice_scope: Option<&str>,
     target: &Conversation,
+    queue_gates_bot_pause: bool,
 ) -> Result<(), String> {
     if owner == BOT_EVENT_OWNER {
         let Some(grant) = expected_voice_scope else {
@@ -2335,7 +2337,7 @@ pub(super) fn authorize_delivery_target(
         let bots = crate::bots::try_service(app).ok_or_else(|| "Bots unavailable".to_string())?;
         bots.ensure_available(bot_id)?;
         let bot = bots.store.get_bot(bot_id)?;
-        if bot.paused && !allow_paused {
+        if bot.paused && !allow_paused && !queue_gates_bot_pause {
             return Err(format!("Bot {} is paused", bot.name));
         }
         return Ok(());

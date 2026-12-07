@@ -559,7 +559,7 @@ mod tests {
             .unwrap();
         let other_task = call("caller", false, create.clone()).unwrap();
         let other_task_id = other_task["created"]["id"].as_str().unwrap();
-        assert!(svc.begin_send(&fire.task, &run.id));
+        assert!(svc.begin_send(&fire.task, &run.id, None));
         assert!(call("caller", false, create)
             .unwrap_err()
             .contains("定时任务触发"));

@@ -684,126 +684,161 @@ pub async fn create_bot_and_home_chat_with_kickoff(
     Ok((summary, home_conv))
 }
 
+/// Caller holds the Bot's home lock and the conversation's send reservation.
+async fn apply_pending_runtime(
+    app: &AppHandle,
+    bot: &Bot,
+    conversation_id: &str,
+) -> Result<Option<Conversation>, String> {
+    let bots = service(app);
+    let (runtime, provider, model, thinking) = resolve_effective_bot_runtime_and_model(app, bot);
+    let changed = crate::chat::repository::repository(app)
+        .mutate_if(app, conversation_id, None, |conv| {
+            if conv.bot_id.as_deref() != Some(bot.id.as_str())
+                || conv.archived
+                || conv.runtime_locked
+            {
+                return Ok(false);
+            }
+            if runtime.is_external() {
+                crate::external_agents::context::reset_changed_external_meter(
+                    &mut conv.context_state,
+                    runtime.external_agent_id.as_deref().unwrap_or_default(),
+                    runtime.external_model.as_deref().unwrap_or_default(),
+                );
+            }
+            conv.agent_runtime = runtime;
+            conv.provider_id = provider;
+            conv.model = model;
+            conv.thinking_level = thinking;
+            conv.external_cwd
+                .get_or_insert_with(|| bots.store.bot_home_dir(bot).to_string_lossy().into_owned());
+            // The repository applies the handoff and retires any old live session.
+            Ok(true)
+        })
+        .await
+        .map_err(crate::chat::repository::repository_error)?;
+    bots.store.finish_runtime_sync(&bot.id, conversation_id)?;
+    Ok(changed)
+}
+
+/// Read a turn's selection after acquiring its send reservation. A Bot setting changed
+/// during the preceding turn is durable even if the app exited before this read.
+pub(crate) async fn load_conversation_for_turn(
+    app: &AppHandle,
+    conversation_id: &str,
+) -> Result<Conversation, String> {
+    let conv = crate::chat::repository::repository(app)
+        .get(app, conversation_id)
+        .await
+        .map_err(crate::chat::repository::repository_error)?;
+    let Some(bot_id) = conv.bot_id.as_deref() else {
+        return Ok(conv);
+    };
+    let bots = try_service(app).ok_or("Bots 服务尚未初始化")?;
+    let lock = bots.home_mutex(bot_id);
+    let _guard = lock.lock().await;
+    if bots
+        .store
+        .pending_runtime_owner(conversation_id)?
+        .as_deref()
+        != Some(bot_id)
+    {
+        return Ok(conv);
+    }
+    let bot = bots.store.get_bot(bot_id)?;
+    Ok(apply_pending_runtime(app, &bot, conversation_id)
+        .await?
+        .unwrap_or(conv))
+}
+
+/// A topic model edit made after a Bot switch must take precedence over that switch.
+pub(crate) async fn apply_runtime_before_topic_edit(
+    app: &AppHandle,
+    id: &str,
+) -> Result<(), String> {
+    let Some(bots) = try_service(app) else {
+        return Ok(());
+    };
+    let Some(bot_id) = bots.store.pending_runtime_owner(id)? else {
+        return Ok(());
+    };
+    let lock = bots.home_mutex(&bot_id);
+    let _guard = lock.lock().await;
+    if bots.store.pending_runtime_owner(id)?.as_deref() == Some(bot_id.as_str()) {
+        let state = app.state::<AppState>();
+        let _reservation = crate::chat::commands::ChatSendReservation::try_acquire(&state, id)
+            .ok_or(crate::chat::commands::CHAT_REPLY_BUSY_ERROR)?;
+        apply_pending_runtime(app, &bots.store.get_bot(&bot_id)?, id).await?;
+    }
+    Ok(())
+}
+
 pub async fn update_bot_and_sync(
     app: &AppHandle,
     bot_id: &str,
     patch: BotUpdateInput,
 ) -> Result<BotSummary, String> {
-    service(app).ensure_available(bot_id)?;
+    let bots = service(app);
     let runtime_changed = patch.runtime.is_some();
     let name_changed = patch.name.is_some();
     let unpaused = patch.paused == Some(false);
-    let updated = {
-        let _admission = if patch.paused.is_some() {
+    {
+        // Peer routing also takes admission before the Bot home/creation lock.
+        let admission = if patch.paused.is_some() {
             Some(direct::admission_lock(app).await)
         } else {
             None
         };
-        let bots = service(app);
-        let bot = bots.store.update_bot(bot_id, patch)?;
+        let home = bots.home_mutex(bot_id);
+        let _guard = home.lock().await;
+        bots.ensure_available(bot_id)?;
+        let repo = crate::chat::repository::repository(app);
+        let runtime_topics = if runtime_changed {
+            repo.bot_conversation_ids(app, bot_id, false)
+                .await
+                .map_err(crate::chat::repository::repository_error)?
+        } else {
+            Vec::new()
+        };
+        let updated = bots
+            .store
+            .update_bot_with_topics(bot_id, patch, &runtime_topics)?;
         if unpaused {
+            if let Some(queue) =
+                app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+            {
+                queue.resume_bot_item_mail(app, bot_id);
+            }
             bots.store.direct_resume(bot_id)?;
         }
         bots.peer_mail_changed.notify_one();
-        bot
-    };
+        drop(admission);
 
-    // Synchronize Home Chat + Topic Chats through `agent_handoff::update_selection` (parking live CLI
-    // processes, preserving/suspending history, and resetting context meters cleanly).
-    if runtime_changed || name_changed {
-        let (target_runtime, target_provider, target_model, target_thinking) =
-            resolve_effective_bot_runtime_and_model(app, &updated);
-        let home_dir_str = service(app)
-            .store
-            .bot_home_dir(&updated)
-            .to_string_lossy()
-            .into_owned();
-        let repo = crate::chat::repository::repository(app);
-        let state = app.state::<AppState>();
-
-        let mut target_conv_ids: Vec<String> = repo
-            .list(app, 0, 10_000, None, None, None)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| !c.archived && c.bot_id.as_deref() == Some(bot_id))
-            .map(|c| c.id)
-            .collect();
-        if let Some(home_id) = updated.home_conversation_id.as_ref() {
-            if !target_conv_ids.contains(home_id) {
-                target_conv_ids.push(home_id.clone());
-            }
-        }
-
-        for conv_id in target_conv_ids {
-            let is_home = updated.home_conversation_id.as_deref() == Some(conv_id.as_str());
-            if !runtime_changed && !is_home {
-                continue;
-            }
-            let _reservation = if runtime_changed {
-                crate::chat::commands::ChatSendReservation::try_acquire(state.inner(), &conv_id)
-            } else {
-                None
-            };
-            if runtime_changed && _reservation.is_none() {
-                // Skip runtime handoff on a currently streaming chat; rename still applies if Home Chat.
-                if is_home && name_changed {
-                    let _ = repo
-                        .mutate(app, &conv_id, |conv| {
-                            conv.title = updated.name.clone();
-                            Ok(())
-                        })
-                        .await;
+        if let Some(home_id) = updated
+            .home_conversation_id
+            .as_deref()
+            .filter(|_| name_changed)
+        {
+            repo.mutate_if(app, home_id, None, |conv| {
+                if conv.bot_id.as_deref() != Some(bot_id)
+                    || conv.archived
+                    || conv.title == updated.name
+                {
+                    return Ok(false);
                 }
-                continue;
-            }
-            let mut retires_old_cli = false;
-            let _ = repo
-                .mutate(app, &conv_id, |conv| {
-                    if conv.bot_id.as_deref() != Some(bot_id) || conv.archived {
-                        return Ok(());
-                    }
-                    if is_home && name_changed {
-                        conv.title = updated.name.clone();
-                    }
-                    if runtime_changed && !conv.runtime_locked {
-                        let prev_runtime = conv.agent_runtime.clone();
-                        let prev_provider = conv.provider_id.clone();
-                        let prev_model = conv.model.clone();
-                        conv.agent_runtime = target_runtime.clone();
-                        conv.provider_id = target_provider.clone();
-                        conv.model = target_model.clone();
-                        conv.thinking_level = target_thinking.clone();
-                        if conv.external_cwd.is_none() {
-                            conv.external_cwd = Some(home_dir_str.clone());
-                        }
-                        if target_runtime.is_external() {
-                            crate::external_agents::context::reset_changed_external_meter(
-                                &mut conv.context_state,
-                                target_runtime
-                                    .external_agent_id
-                                    .as_deref()
-                                    .unwrap_or_default(),
-                                target_runtime.external_model.as_deref().unwrap_or_default(),
-                            );
-                        }
-                        retires_old_cli = crate::chat::agent_handoff::update_selection(
-                            app,
-                            conv,
-                            &prev_runtime,
-                            &prev_provider,
-                            &prev_model,
-                            conv.runtime_locked,
-                        )?;
-                    }
-                    Ok(())
-                })
-                .await;
-            if retires_old_cli {
-                let _ = state
-                    .external_live_sessions()
-                    .retire_conversation(&conv_id)
-                    .await;
+                conv.title = updated.name.clone();
+                Ok(true)
+            })
+            .await
+            .map_err(crate::chat::repository::repository_error)?;
+        }
+        let state = app.state::<AppState>();
+        for id in runtime_topics {
+            if let Some(_reservation) =
+                crate::chat::commands::ChatSendReservation::try_acquire(state.inner(), &id)
+            {
+                apply_pending_runtime(app, &updated, &id).await?;
             }
         }
     }
@@ -816,7 +851,7 @@ pub async fn update_bot_and_sync(
     let summary = snapshot
         .bots
         .iter()
-        .find(|s| s.bot.id == updated.id)
+        .find(|s| s.bot.id == bot_id)
         .cloned()
         .ok_or_else(|| "读取更新后的 Bot 快照失败".to_string())?;
     let _ = app.emit(CHANGED_EVENT, snapshot);
@@ -832,7 +867,7 @@ pub async fn delete_bot_and_cleanup(app: &AppHandle, bot_id: &str) -> Result<(),
     let mut roots: HashSet<String> = {
         let home = bots.home_mutex(bot_id);
         let _creation = home.lock().await;
-        repo.bot_conversation_ids(app, bot_id)
+        repo.bot_conversation_ids(app, bot_id, true)
             .await
             .map_err(crate::chat::repository::repository_error)?
             .into_iter()
@@ -925,4 +960,98 @@ mod deletion_tests {
         drop(deletion);
         assert!(bots.begin_activity(&bot.id, "new-turn").is_ok());
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn bot_runtime_switch_reaches_next_reserved_turn() {
+    use crate::chat::commands::ChatSendReservation;
+    use crate::chat::repository::{repository, ConversationRepository};
+    use tauri::utils::config::AppDirectoriesOverride;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+    context.config_mut().app.app_directories_override =
+        Some(AppDirectoriesOverride::Root(dir.path().join("app")));
+    let application = tauri::Builder::<tauri::Wry>::default()
+        .any_thread()
+        .manage(crate::state::test_app_state())
+        .manage(ConversationRepository::default())
+        .manage(Bots::load(dir.path().join("bots")).unwrap())
+        .build(context)
+        .unwrap();
+    let app = application.handle();
+    let bots = service(app);
+    let (bot, _) = bots
+        .store
+        .create_bot(BotCreateInput {
+            name: "Switching Bot".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    tauri::async_runtime::block_on(async {
+        for id in ["conv_home", "conv_active", "conv_override"] {
+            let chat = serde_json::from_value(serde_json::json!({
+                "id": id, "bot_id": bot.id, "title": id, "provider_id": "test", "model": "before",
+                "messages": [], "created_at": 1, "updated_at": 1
+            }))
+            .unwrap();
+            repository(app).create(app, chat).await.unwrap();
+        }
+        bots.store
+            .set_home_conversation_id(&bot.id, "conv_home")
+            .unwrap();
+        let state = app.state::<AppState>();
+        let active = ChatSendReservation::try_acquire(&state, "conv_active").unwrap();
+        let overridden = ChatSendReservation::try_acquire(&state, "conv_override").unwrap();
+        update_bot_and_sync(
+            app,
+            &bot.id,
+            BotUpdateInput {
+                runtime: Some(types::BotRuntimeSelection {
+                    follow_default: false,
+                    provider_id: Some("test".into()),
+                    model: Some("after".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            repository(app).get(app, "conv_home").await.unwrap().model,
+            "after"
+        );
+        assert_eq!(
+            repository(app).get(app, "conv_active").await.unwrap().model,
+            "before"
+        );
+        drop(active);
+        let _next = ChatSendReservation::try_acquire(&state, "conv_active").unwrap();
+        assert_eq!(
+            load_conversation_for_turn(app, "conv_active")
+                .await
+                .unwrap()
+                .model,
+            "after"
+        );
+        drop(overridden);
+        crate::external_agents::commands::set_agent_runtime(
+            app,
+            "conv_override",
+            AgentRuntimeConfig {
+                kind: AgentRuntimeKind::Chat,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let _override_turn = ChatSendReservation::try_acquire(&state, "conv_override").unwrap();
+        let edited = load_conversation_for_turn(app, "conv_override")
+            .await
+            .unwrap();
+        assert_eq!(edited.model, "after");
+        assert_eq!(edited.agent_runtime.kind, AgentRuntimeKind::Chat);
+    });
 }

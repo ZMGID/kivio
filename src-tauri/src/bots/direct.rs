@@ -4,9 +4,9 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::chat::{
     orchestration::{enqueue_peer_bot_message, BOT_EVENT_OWNER},
-    orchestration_queue::{OrchestrationQueue, QueueStatus},
+    orchestration_queue::{OrchestrationQueue, QueueStatus, QueuedMessage},
     storage::load_conversation,
-    types::Conversation,
+    types::{ChatMessage, Conversation},
 };
 
 use super::{
@@ -205,6 +205,15 @@ pub(super) async fn write(
     receipt(store, &message)
 }
 
+pub(crate) fn saved_input_id(message: &ChatMessage) -> Option<&str> {
+    let id = message
+        .bot_direct_message
+        .as_ref()?
+        .get("messageId")?
+        .as_str()?;
+    (message.role == "user" && id == message.id).then_some(id)
+}
+
 pub(crate) fn incoming(
     app: &AppHandle,
     target: &Conversation,
@@ -247,6 +256,29 @@ pub(crate) fn input_saved(app: &AppHandle, id: &str) {
     bots.peer_mail_changed.notify_one();
 }
 
+fn round_result(job: &QueuedMessage) -> Option<Result<(), String>> {
+    match job.status {
+        QueueStatus::Completed => Some(Ok(())),
+        QueueStatus::Failed => Some(Err(job
+            .error
+            .clone()
+            .unwrap_or_else(|| "接收方回合执行失败".into()))),
+        QueueStatus::Interrupted => Some(Err(match job.error.as_deref() {
+            Some(reason) => format!("接收方回合已中断：{reason}"),
+            None => "接收方回合已中断".into(),
+        })),
+        QueueStatus::Cancelled => Some(Err("接收方回合已取消".into())),
+        _ => None,
+    }
+}
+
+pub(crate) fn settle_round(store: &BotStore, job: &QueuedMessage) -> Result<(), String> {
+    if let Some(result) = round_result(job) {
+        store.direct_settle_round(&job.id, result.err().as_deref())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn finish_round(app: &AppHandle, id: &str) {
     if id.starts_with(PREFIX) {
         if let Some(bots) = super::try_service(app) {
@@ -254,17 +286,8 @@ pub(crate) fn finish_round(app: &AppHandle, id: &str) {
                 .state::<OrchestrationQueue>()
                 .lookup_request(BOT_EVENT_OWNER, &format!("bot-peer:{id}"))
             {
-                let settled = match job.status {
-                    QueueStatus::Completed => Some(None),
-                    QueueStatus::Failed => {
-                        Some(Some(job.error.as_deref().unwrap_or("接收方回合执行失败")))
-                    }
-                    _ => None,
-                };
-                if let Some(error) = settled {
-                    if let Err(e) = bots.store.direct_settle_round(id, error) {
-                        eprintln!("[bots] settle direct round: {e}");
-                    }
+                if let Err(e) = settle_round(&bots.store, &job) {
+                    eprintln!("[bots] settle direct round: {e}");
                 }
             }
             changed(app, id);
@@ -288,18 +311,14 @@ pub(crate) fn enrich_page(app: &AppHandle, page: &mut super::store::direct::Dire
         let job = queue
             .as_ref()
             .and_then(|q| q.lookup_request(BOT_EVENT_OWNER, &format!("bot-peer:{}", m.message_id)));
-        if job.as_ref().is_some_and(|j| j.status.is_pending()) {
-            continue;
-        }
         if let Some(j) = job.as_ref() {
-            if j.status == QueueStatus::Failed && m.error.is_none() {
-                m.error = Some(
-                    j.error
-                        .clone()
-                        .unwrap_or_else(|| "接收方回合执行失败".into()),
-                );
-                m.round_finished = true;
-            } else if j.status == QueueStatus::Completed {
+            if j.status.is_pending() {
+                m.error = None;
+                m.round_finished = false;
+                continue;
+            }
+            if let Some(result) = round_result(j) {
+                m.error = result.err();
                 m.round_finished = true;
             }
         }
@@ -320,8 +339,8 @@ pub(crate) fn enrich_page(app: &AppHandle, page: &mut super::store::direct::Dire
                     .and_then(|c| {
                         c.messages
                             .last()
-                            .filter(|msg| msg.role == "user")
-                            .map(|msg| msg.id.clone())
+                            .and_then(saved_input_id)
+                            .map(str::to_owned)
                     })
             });
         if tail_user_id.as_deref() == Some(m.message_id.as_str()) {
@@ -330,7 +349,7 @@ pub(crate) fn enrich_page(app: &AppHandle, page: &mut super::store::direct::Dire
     }
 }
 
-pub(crate) async fn retry_delivered(app: &AppHandle, m: &DirectMessage) -> Result<(), String> {
+pub(super) async fn retry_delivered(app: &AppHandle, m: &DirectMessage) -> Result<(), String> {
     if m.has_reply {
         return Ok(());
     }
@@ -339,9 +358,8 @@ pub(crate) async fn retry_delivered(app: &AppHandle, m: &DirectMessage) -> Resul
     let queue = app
         .try_state::<OrchestrationQueue>()
         .ok_or("协作队列不可用")?;
-    if queue
-        .lookup_request(BOT_EVENT_OWNER, &format!("bot-peer:{}", m.message_id))
-        .is_some_and(|j| j.status.is_pending())
+    let previous = queue.lookup_request(BOT_EVENT_OWNER, &format!("bot-peer:{}", m.message_id));
+    if previous.as_ref().is_some_and(|j| j.status.is_pending())
         || app
             .state::<crate::state::AppState>()
             .chat_runtime()
@@ -349,14 +367,22 @@ pub(crate) async fn retry_delivered(app: &AppHandle, m: &DirectMessage) -> Resul
     {
         return Err("接收话题正在处理中，请稍后再试".into());
     }
+    if previous
+        .as_ref()
+        .and_then(round_result)
+        .map_or(m.round_finished && m.error.is_none(), |result| {
+            result.is_ok()
+        })
+    {
+        return Err("接收方回合已完成，请引用该私聊追问".into());
+    }
     let target = load_conversation(app, &m.target_conversation_id)?;
     routing::validate_receiving_topic(app, &target, &m.to_bot_id)?;
-    if target
-        .messages
-        .last()
-        .is_none_or(|last| last.id != m.message_id || last.role != "user")
-    {
+    if target.messages.last().and_then(saved_input_id) != Some(m.message_id.as_str()) {
         return Err("接收话题已有后续消息，请打开接收话题继续处理或引用该私聊追问".into());
+    }
+    if bots.store.get_bot(&m.to_bot_id)?.paused {
+        return Err("收件 Bot 已暂停".into());
     }
     let outbox = bots
         .store
@@ -365,14 +391,20 @@ pub(crate) async fn retry_delivered(app: &AppHandle, m: &DirectMessage) -> Resul
     queue.release_finished_direct_attempt(&m.message_id)?;
     bots.store
         .direct_clear_round(&m.message_id, m.binding_version)?;
-    enqueue_peer_bot_message(
+    if let Err(error) = enqueue_peer_bot_message(
         app,
         Some(&m.to_bot_id),
         &m.target_conversation_id,
         &outbox.prompt,
         &m.message_id,
     )
-    .await?;
+    .await
+    {
+        bots.store
+            .direct_settle_round(&m.message_id, Some(&error))?;
+        changed(app, &m.message_id);
+        return Err(error);
+    }
     changed(app, &m.message_id);
     bots.peer_mail_changed.notify_one();
     Ok(())
@@ -419,21 +451,9 @@ pub(crate) async fn advance(
             .any(|entry| entry.id == m.message_id && entry.role == "user")
     }) {
         set(DirectDelivery::Delivered, None, 0)?;
-        if let Some(j) = job.as_ref() {
-            match j.status {
-                QueueStatus::Completed => {
-                    store.direct_settle_round(&m.message_id, None)?;
-                    changed(app, &m.message_id);
-                }
-                QueueStatus::Failed => {
-                    store.direct_settle_round(
-                        &m.message_id,
-                        Some(j.error.as_deref().unwrap_or("接收方回合执行失败")),
-                    )?;
-                    changed(app, &m.message_id);
-                }
-                _ => {}
-            }
+        if let Some(job) = job.as_ref().filter(|j| !j.status.is_pending()) {
+            settle_round(store, job)?;
+            changed(app, &m.message_id);
         }
         return Ok(());
     }

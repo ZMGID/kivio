@@ -416,6 +416,7 @@ function NeedsYouDecisionCard({
   zh,
   onOpenConversation,
   onResolved,
+  onConflict,
   onCancelItem,
 }: {
   botId: string
@@ -424,6 +425,7 @@ function NeedsYouDecisionCard({
   zh: boolean
   onOpenConversation?: (id: string) => void
   onResolved: (updated: BotItem) => void
+  onConflict: () => void
   onCancelItem: (item: BotItem) => void
 }) {
   const asks = useMemo(() => item.question?.asks ?? [], [item.question?.asks])
@@ -488,6 +490,7 @@ function NeedsYouDecisionCard({
       const updated = await api.botsAnswerNeedsYou(
         botId,
         item.number,
+        item.version,
         effectiveAnswers,
         note.trim() || null,
         requestId,
@@ -495,7 +498,9 @@ function NeedsYouDecisionCard({
       onResolved(updated)
       await refreshBotsSnapshot()
     } catch (err) {
-      notifyError(botErrorMessage(err))
+      const message = botErrorMessage(err)
+      notifyError(message)
+      if (message.startsWith('conflict:')) onConflict()
     } finally {
       setSubmitting(false)
     }
@@ -1268,6 +1273,7 @@ export function BotItemsPanel({
                 zh={zh}
                 onOpenConversation={onOpenConversation}
                 onCancelItem={(target) => void handleStatusChange(target, 'canceled')}
+                onConflict={loadItems}
                 onResolved={(updated) => {
                   setItems((prev) =>
                     prev.map((curr) => (curr.uid === updated.uid ? updated : curr)),

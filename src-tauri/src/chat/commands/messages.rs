@@ -634,7 +634,12 @@ pub(super) async fn persist_partial_assistant_snapshot(
     crate::chat::repository::repository(app)
         .with_existing_conversation_storage(app, conversation_id, move |app, id| {
             crate::chat::draft_journal::append_session_draft(
-                app, id, draft, history, source_anchor, source_branch_id,
+                app,
+                id,
+                draft,
+                history,
+                source_anchor,
+                source_branch_id,
             )
         })
         .await

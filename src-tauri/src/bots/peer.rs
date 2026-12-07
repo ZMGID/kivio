@@ -19,6 +19,19 @@ pub const PEER_CHANGED_EVENT: &str = "bot-peer-changed";
 const MAX_DELIVERY_ATTEMPTS: i64 = 8;
 const PEER_MESSAGE_PREFIX: &str = "msg_peer_";
 
+pub(crate) fn automation_handoff_origin(automation_id: &str, run_id: &str) -> String {
+    format!("auto_{automation_id}__{run_id}")
+}
+
+fn is_automation_handoff_origin(origin: &str) -> bool {
+    origin
+        .strip_prefix("auto_")
+        .and_then(|value| value.rsplit_once("__"))
+        .is_some_and(|(automation_id, run_id)| {
+            !automation_id.is_empty() && Uuid::parse_str(run_id).is_ok()
+        })
+}
+
 fn new_message_id() -> String {
     format!("{PEER_MESSAGE_PREFIX}{}", Uuid::new_v4())
 }
@@ -383,7 +396,12 @@ pub(crate) async fn dispatch_peer_send(
         purpose: admitted.purpose,
         target_conversation_id: Some(target_conversation_id),
         message_id: Some(message_id),
-        note: "协作请求已保存并等待投递。对方的答复会返回发起对话。".into(),
+        note: if is_automation_handoff_origin(&args.from_conversation_id) {
+            "移交请求已保存并等待投递。回执可在本次自动化运行详情中查看。"
+        } else {
+            "协作请求已保存并等待投递。对方的答复会返回发起对话。"
+        }
+        .into(),
     })
 }
 
@@ -425,6 +443,7 @@ pub(crate) fn build_work_reply_receipt(
         .flatten()
         .map(|(id, label)| (Some(id), label))
         .unwrap_or((None, None));
+    let target_conv_id = target_conv_id.filter(|id| !is_automation_handoff_origin(id));
     let target_title = target_conv_id
         .as_deref()
         .and_then(|id| crate::chat::storage::load_conversation(app, id).ok())
@@ -546,7 +565,9 @@ pub fn record_peer_reply(
             return Err("只有收到请求的 Bot 对话可以回复".into());
         }
         let kind_name = kind.as_str();
-        let payload = if kind.is_silent() {
+        let automation = is_automation_handoff_origin(&origin.sender_chat);
+        let needs_chat_delivery = !automation && !kind.is_silent();
+        let payload = if !needs_chat_delivery {
             body.to_owned()
         } else {
             let safe_body = body.replace("</peer_bot_reply", "</peer_bot\u{2060}_reply");
@@ -556,7 +577,7 @@ pub fn record_peer_reply(
                  <peer_bot_reply from=\"{responder_name}\">\n{safe_body}\n</peer_bot_reply>"
             )
         };
-        if !kind.is_silent() {
+        if needs_chat_delivery {
             OrchestrationQueue::validate_submission(&payload, None)?;
         }
         if let Some((previous_id, previous_kind, previous_body)) = tx.query_row(
@@ -581,35 +602,59 @@ pub fn record_peer_reply(
                (message_id, request_id, source_conversation, target_conversation, kind, body, delivery)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![message_id, request_id, responder_chat, origin.sender_chat, kind_name, payload,
-                if kind.is_silent() { "delivered" } else { "pending" }],
+                if needs_chat_delivery { "pending" } else { "delivered" }],
         ).map_err(|error| error.to_string())?;
+        if automation && matches!(kind, PeerReplyKind::Completed | PeerReplyKind::Failed) {
+            tx.execute(
+                "UPDATE bot_requests SET awaiting = 0, outcome = 'answered' WHERE message_id = ?1",
+                [request_id],
+            ).map_err(|error| error.to_string())?;
+        }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(message_id)
     })
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerRequestStatus {
     pub phase: String,
     pub detail: Option<String>,
+    pub automation: bool,
 }
 
 pub fn peer_request_status(
     store: &BotStore,
     request_id: &str,
 ) -> Result<Option<PeerRequestStatus>, String> {
+    request_status(store, request_id, None)
+}
+
+pub(crate) fn automation_handoff_status(
+    store: &BotStore,
+    origin: &str,
+    request_id: &str,
+) -> Result<Option<PeerRequestStatus>, String> {
+    request_status(store, request_id, Some(origin))
+}
+
+fn request_status(
+    store: &BotStore,
+    request_id: &str,
+    origin: Option<&str>,
+) -> Result<Option<PeerRequestStatus>, String> {
     store.with_conn(|conn| {
         conn.query_row(
-            "SELECT original.delivery, original.error, latest.kind, latest.delivery, latest.error, latest.body
+            "SELECT original.delivery, original.error, latest.kind, latest.delivery, latest.error,
+                    latest.body, original.source_conversation
              FROM bot_work_requests r
              JOIN bot_peer_mail original ON original.message_id = r.message_id AND original.kind = 'request'
              LEFT JOIN bot_peer_mail latest ON latest.rowid = (
                  SELECT rowid FROM bot_peer_mail WHERE request_id = r.message_id AND kind <> 'request'
                  ORDER BY rowid DESC LIMIT 1
              )
-             WHERE r.message_id = ?1",
-            [request_id],
+             WHERE r.message_id = ?1 AND (?2 IS NULL OR original.source_conversation = ?2)",
+            params![request_id, origin],
             |row| {
                 let delivery: String = row.get(0)?;
                 let request_error: Option<String> = row.get(1)?;
@@ -617,7 +662,11 @@ pub fn peer_request_status(
                 let reply_delivery: Option<String> = row.get(3)?;
                 let reply_error: Option<String> = row.get(4)?;
                 let reply_body: Option<String> = row.get(5)?;
+                let source: String = row.get(6)?;
+                let automation = is_automation_handoff_origin(&source);
                 let (phase, detail) = match (delivery.as_str(), reply_kind.as_deref(), reply_delivery.as_deref()) {
+                    (_, Some(kind @ ("completed" | "failed" | "needs_input")), Some("delivered"))
+                        if automation => (kind, reply_body),
                     (_, Some("completed"), Some("delivered")) => ("completed", None),
                     ("failed", _, _) => ("failed", request_error),
                     (_, _, Some("failed")) => ("reply_failed", reply_error),
@@ -629,10 +678,60 @@ pub fn peer_request_status(
                     ("delivered", _, _) => ("waiting", None),
                     _ => ("queued", request_error),
                 };
-                Ok(PeerRequestStatus { phase: phase.into(), detail })
+                Ok(PeerRequestStatus { phase: phase.into(), detail, automation })
             },
         ).optional().map_err(|error| error.to_string())
     })
+}
+
+pub(super) fn recover_automation_handoff_replies(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    let legacy = {
+        let mut read = tx.prepare(
+            "SELECT reply.message_id, reply.request_id, reply.target_conversation, reply.kind, reply.body
+             FROM bot_peer_mail reply
+             JOIN bot_peer_mail original ON original.message_id = reply.request_id
+             WHERE reply.kind IN ('needs_input','completed','failed') AND reply.delivery <> 'delivered'
+               AND reply.target_conversation GLOB 'auto_*__*'
+               AND original.source_conversation = reply.target_conversation",
+        ).map_err(|error| error.to_string())?;
+        let rows = read
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?
+    };
+    for (message_id, request_id, origin, kind, body) in legacy {
+        if !is_automation_handoff_origin(&origin) {
+            continue;
+        }
+        let body = body
+            .split_once("\n\n<peer_bot_reply from=\"")
+            .and_then(|(_, envelope)| envelope.split_once("\">\n"))
+            .and_then(|(_, body)| body.strip_suffix("\n</peer_bot_reply>"))
+            .unwrap_or(&body)
+            .replace("</peer_bot\u{2060}_reply", "</peer_bot_reply");
+        tx.execute(
+            "UPDATE bot_peer_mail SET body = ?2, delivery = 'delivered', error = NULL WHERE message_id = ?1",
+            params![message_id, body],
+        ).map_err(|error| error.to_string())?;
+        if matches!(kind.as_str(), "completed" | "failed") {
+            tx.execute(
+                "UPDATE bot_requests SET awaiting = 0, outcome = 'answered' WHERE message_id = ?1",
+                [request_id],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+    }
+    tx.commit().map_err(|error| error.to_string())
 }
 
 struct PendingMail {
@@ -1111,6 +1210,97 @@ mod tests {
             "Late update"
         )
         .is_err());
+    }
+
+    #[test]
+    fn automation_handoff_replies_settle_without_a_chat_delivery() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let store = BotStore::open(root.clone()).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "Reviewer".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let source = "auto_radar__37dae51b-c943-4a00-a2fd-9b3790b128ae";
+        let request = admit_peer_send(
+            &store,
+            &PeerSendArgs {
+                from_bot_id: None,
+                from_label: Some("Automation".into()),
+                from_conversation_id: source.into(),
+                triggering_message_id: None,
+                to_target: bot.id.clone(),
+                purpose: "handoff".into(),
+                subject: "Review".into(),
+                body: "Report the result".into(),
+                destination: SendDestination::Home,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        record_peer_request(&store, "handoff", source, "conv_review", &request).unwrap();
+        let original = pending_mail(&store).unwrap().pop().unwrap();
+        finish_mail(&store, &original, None).unwrap();
+        record_peer_reply(
+            &store,
+            "handoff",
+            "conv_review",
+            &bot.id,
+            PeerReplyKind::NeedsInput,
+            "Please confirm the title",
+        )
+        .unwrap();
+        let status = automation_handoff_status(&store, source, "handoff")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (status.phase.as_str(), status.detail.as_deref()),
+            ("needs_input", Some("Please confirm the title")),
+        );
+        let reply_id = record_peer_reply(
+            &store,
+            "handoff",
+            "conv_review",
+            &bot.id,
+            PeerReplyKind::Completed,
+            "Review complete",
+        )
+        .unwrap();
+        assert_eq!(
+            peer_request_status(&store, "handoff")
+                .unwrap()
+                .unwrap()
+                .phase,
+            "completed",
+        );
+        assert!(pending_mail(&store).unwrap().is_empty());
+        let other_run = automation_handoff_origin("radar", &Uuid::new_v4().to_string());
+        assert!(automation_handoff_status(&store, &other_run, "handoff")
+            .unwrap()
+            .is_none());
+
+        // A reply already persisted by the old version, before its chat delivery was rejected.
+        store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_peer_mail SET delivery = 'failed', error = ?2, body = ?3 WHERE message_id = ?1",
+                params![reply_id, format!("Invalid conversation id: {source}"),
+                    "[工作会话咨询回执]\n\n<peer_bot_reply from=\"Reviewer\">\nReview complete\n</peer_bot_reply>"],
+            ).map(|_| ()).map_err(|error| error.to_string())
+        }).unwrap();
+        drop(store);
+        for _ in 0..2 {
+            let reopened = BotStore::open(root.clone()).unwrap();
+            let status = automation_handoff_status(&reopened, source, "handoff")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (status.phase.as_str(), status.detail.as_deref()),
+                ("completed", Some("Review complete")),
+            );
+            assert!(pending_mail(&reopened).unwrap().is_empty());
+        }
     }
 
     #[test]
