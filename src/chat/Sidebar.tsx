@@ -1,7 +1,7 @@
 import { FolderIcon as Folder } from '../components/FileIcon'
 import { SidebarNavItem as NavRow } from '../components/SidebarNavItem'
 import { notifyError } from '../components/appNoticeStore'
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { save } from '@tauri-apps/plugin-dialog'
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Settings, SquarePen } from 'lucide-react'
@@ -198,6 +198,7 @@ export interface SidebarProps {
    */
   openConversation?: ConversationListItem | null
   selectedProject?: ChatProject | null
+  createProjectRef?: React.Ref<() => void>
   onSelectProject: (project: ChatProject | null) => void
   selectedSet?: ChatSet | null
   onSelectSet: (set: ChatSet | null) => void
@@ -481,6 +482,7 @@ export const Sidebar = memo(function Sidebar({
   optimisticConversations = [],
   openConversation = null,
   selectedProject = null,
+  createProjectRef,
   onSelectProject,
   selectedSet = null,
   onSelectSet,
@@ -1059,6 +1061,8 @@ export const Sidebar = memo(function Sidebar({
     setDialogProject(null)
     setProjectError('')
   }
+
+  useImperativeHandle(createProjectRef, () => openCreateProjectDialog, [])
 
   const openProjectMenu = (projectId: string, button: HTMLButtonElement) => {
     const rect = button.getBoundingClientRect()

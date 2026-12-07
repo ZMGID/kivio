@@ -1,7 +1,7 @@
 // 复刻 T3 Code threadDetailsPanelStyles / ThreadDetailsControl：32px 圆角行，静止无底色，悬停淡填充；
 // 拆分按钮 = 主按钮 + 悬停才显示的分隔线 + 右侧 chevron，下拉与整组同宽。
 // 动效复用全局 chat-motion-popover / -out / -menu-cascade（见 workspacePanelMotion），reduced-motion 由全局兜底。
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronDown } from 'lucide-react'
 import { motionClass, usePresence } from './workspacePanelMotion'
@@ -79,7 +79,7 @@ export function SplitRow({ icon, label, meta, onPrimary, disabled, hint, menuLab
   const [open, setOpen] = useState(false)
   const presence = usePresence(open)
   const groupRef = useRef<HTMLDivElement>(null)
-  const close = () => setOpen(false)
+  const close = useCallback(() => setOpen(false), [])
   const toggle = () => setOpen((prev) => !prev)
   const primary = onPrimary ?? (menu ? toggle : undefined)
   return (
@@ -110,7 +110,7 @@ export function SplitRow({ icon, label, meta, onPrimary, disabled, hint, menuLab
             <ChevronDown className={`${PANEL_ICON} transition-transform ease-kv-standard ${open ? 'rotate-180' : ''}`} />
           </button>
           {presence.present && (
-            <SplitMenu anchor={groupRef} closing={presence.closing} onClose={close}>{menu(close)}</SplitMenu>
+            <WorkspacePickerMenu anchor={groupRef} closing={presence.closing} onClose={close}>{menu(close)}</WorkspacePickerMenu>
           )}
         </>
       )}
@@ -121,9 +121,11 @@ export function SplitRow({ icon, label, meta, onPrimary, disabled, hint, menuLab
 const MENU_ITEM_SELECTOR = '[role^="menuitem"]:not(:disabled)'
 
 /** 下拉挂到 body：不被面板滚动区裁切；点外部、滚动或 Esc 关闭，Esc 不连带关掉面板。方向键在项间移动。 */
-function SplitMenu({ anchor, closing, onClose, children }: {
+export function WorkspacePickerMenu({ anchor, closing = false, preferredWidth, preferAbove, onClose, children }: {
   anchor: RefObject<HTMLDivElement | null>
-  closing: boolean
+  closing?: boolean
+  preferredWidth?: number
+  preferAbove?: boolean
   onClose: () => void
   children: ReactNode
 }) {
@@ -131,7 +133,7 @@ function SplitMenu({ anchor, closing, onClose, children }: {
   const [rect, setRect] = useState<DOMRect | null>(null)
   useLayoutEffect(() => { setRect(anchor.current?.getBoundingClientRect() ?? null) }, [anchor])
   useEffect(() => {
-    if (closing) return
+    if (closing || !rect) return
     const menu = menuRef.current
     ;(menu?.querySelector<HTMLElement>('input') ?? menu?.querySelector<HTMLElement>(MENU_ITEM_SELECTOR))?.focus({ preventScroll: true })
     const onDown = (event: PointerEvent) => {
@@ -157,23 +159,25 @@ function SplitMenu({ anchor, closing, onClose, children }: {
       window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('resize', onClose)
     }
-  }, [anchor, closing, onClose])
+  }, [anchor, closing, onClose, rect])
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const items = [...(menuRef.current?.querySelectorAll<HTMLElement>(MENU_ITEM_SELECTOR) ?? [])]
     if (!items.length) return
+    if (event.target instanceof HTMLInputElement && (event.key === 'Home' || event.key === 'End')) return
     const index = items.indexOf(document.activeElement as HTMLElement)
     const next = event.key === 'ArrowDown' ? (index + 1) % items.length
-      : event.key === 'ArrowUp' ? (index - 1 + items.length) % items.length
+      : event.key === 'ArrowUp' ? (index < 0 ? items.length - 1 : (index - 1 + items.length) % items.length)
         : event.key === 'Home' ? 0
           : event.key === 'End' ? items.length - 1
             : -1
     if (next < 0) return
     event.preventDefault()
-    items[next].focus({ preventScroll: true })
+    items[next].focus()
   }
   if (!rect) return null
   const below = window.innerHeight - rect.bottom - 12
-  const placeAbove = below < 160 && rect.top > below
+  const placeAbove = preferAbove ? rect.top >= 320 || rect.top > below : below < 160 && rect.top > below
+  const width = Math.min(preferredWidth ?? rect.width, window.innerWidth - 16)
   return createPortal(
     <div
       ref={menuRef}
@@ -184,8 +188,8 @@ function SplitMenu({ anchor, closing, onClose, children }: {
       data-tauri-drag-region="false"
       className={`kv-menu custom-scrollbar fixed z-50 overflow-y-auto overscroll-contain ${motionClass(closing)}`}
       style={{
-        left: rect.left,
-        width: rect.width,
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
+        width,
         maxHeight: Math.min(320, Math.max(placeAbove ? rect.top - 12 : below, 96)),
         ['--chat-popover-origin' as string]: placeAbove ? 'bottom center' : 'top center',
         ['--chat-popover-start-y' as string]: placeAbove ? '3px' : '-3px',

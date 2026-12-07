@@ -400,6 +400,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     setWidth: handleSidebarWidthChange,
   } = useSidebarLayout()
   const [searchOpen, setSearchOpen] = useState(false)
+  const createProjectRef = useRef<() => void>(null)
   const [selectedProject, setSelectedProject] = useState<ChatProject | null>(null)
   const [selectedSet, setSelectedSet] = useState<ChatSet | null>(null)
   // 流式高频状态已移到 streamingStore（useSyncExternalStore）。Chat 只订阅 coarse 这一片
@@ -1844,6 +1845,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [applyConversationIfCurrent, currentConversation, ensureConversationForAgentPlan, navigation, refreshContextStats, refreshSidebar, setStreamErrorForConversation])
 
   const handleSelectProject = useCallback((project: ChatProject | null) => {
+    composerDraftSetters.setWorktree(false)
     setSelectedProject(project)
     setSelectedSet(null)
     setAssistantStreamStatsByMessageId({})
@@ -1851,9 +1853,10 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     clearDisplayedConversation()
     syncConversationRoute(null)
     setStreamError('')
-  }, [clearDisplayedConversation, rememberDisplayedConversation, syncConversationRoute])
+  }, [clearDisplayedConversation, composerDraftSetters, rememberDisplayedConversation, syncConversationRoute])
 
   const handleSelectSet = useCallback((set: ChatSet | null) => {
+    composerDraftSetters.setWorktree(false)
     setSelectedSet(set)
     setSelectedProject(null)
     setAssistantStreamStatsByMessageId({})
@@ -1861,7 +1864,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     clearDisplayedConversation()
     syncConversationRoute(null)
     setStreamError('')
-  }, [clearDisplayedConversation, rememberDisplayedConversation, syncConversationRoute])
+  }, [clearDisplayedConversation, composerDraftSetters, rememberDisplayedConversation, syncConversationRoute])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -2852,6 +2855,13 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     enabledSkills: usesChatRuntime ? [] : slashSkills,
     onOpenSkillSettings: openSkillCenter,
     projectId: selectedProject?.id ?? conversationProject?.id,
+    workspacePicker: currentConversation ? undefined : {
+      project: selectedProject,
+      worktree: draftWorktree,
+      onWorktreeChange: composerDraftSetters.setWorktree,
+      onSelectProject: handleSidebarSelectProject,
+      onCreateProject: () => createProjectRef.current?.(),
+    },
     selectedSet,
     onSelectSet: handleSidebarSelectSet,
     currentAssistant: activeBotId ? null : composerCurrentAssistant,
@@ -2898,6 +2908,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     activeReplyModels,
     activeWebSearchMode,
     composerModes,
+    composerDraftSetters,
+    draftWorktree,
+    handleSidebarSelectProject,
     composerPresets,
     composerContextSlot,
     composerCurrentAssistant,
@@ -3112,6 +3125,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           conversationRunMarks={conversationRunMarks}
           optimisticConversations={optimisticSidebarConversations}
           openConversation={openSidebarConversation}
+          createProjectRef={createProjectRef}
           selectedProject={selectedProject}
           onSelectProject={handleSidebarSelectProject}
           selectedSet={selectedSet}
