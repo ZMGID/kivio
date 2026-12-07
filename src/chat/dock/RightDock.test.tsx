@@ -57,7 +57,7 @@ vi.mock('../../api/settingsCache', () => ({
   peekSettings: () => null,
   subscribeSettings: () => () => {},
 }))
-vi.mock('../../api/tauri', () => ({ api: {
+vi.mock('../../api/tauri', () => ({ isTauriRuntime: () => false, api: {
   openLocalFile: vi.fn(async () => {}),
   chatListBackgroundTasks: vi.fn(),
   chatWorkflowRuns: vi.fn(async () => ({ runs: [] })),

@@ -163,7 +163,7 @@ export function UpdateGroup({
             </div>
           )}
 
-          {downloadState === 'failed' && downloadError && (
+          {downloadError && (
             <div className="kv-inline-error mb-3">
               {t.downloadFailed}: {downloadError}
             </div>
@@ -203,6 +203,12 @@ export function UpdateGroup({
               >
                 <Download size={12} />
                 {t.installAndRestart}
+              </Button>
+            )}
+            {downloadState === 'installing' && (
+              <Button disabled>
+                <RefreshCw size={12} className="animate-spin" />
+                {t.installingUpdate}
               </Button>
             )}
             {downloadState === 'failed' && (

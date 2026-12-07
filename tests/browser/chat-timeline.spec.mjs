@@ -360,7 +360,8 @@ for (const provider of ['Codex', 'Antigravity']) {
     await page.evaluate(call => chatTimeline.beginTool({
       ...call, argumentsPreview: JSON.stringify(call.structuredContent),
     }), call)
-    await expect(page.getByRole('button', { name: '正在创建定时任务 Daily news' })).toBeVisible()
+    const creating = page.getByRole('status', { name: '正在创建定时任务 Daily news' })
+    await expect(creating).toBeVisible()
     await page.evaluate(({ call, provider }) => {
       const receipt = { created: { id: 'daily-news', name: 'Daily news', nextRunAt: '2026-12-01 09:00 +08:00 (Tue)' } }
       const wire = JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(receipt) }], structuredContent: receipt })
@@ -370,15 +371,16 @@ for (const provider of ['Codex', 'Antigravity']) {
           : { ...call.structuredContent, kivioMcpText: call.name },
       })
     }, { call, provider })
-    await expect(page.getByRole('button', { name: '正在创建定时任务 Daily news' })).toHaveCount(0)
+    await expect(creating).toHaveCount(0)
+    const completed = page.getByRole('button', {
+      name: provider === 'Codex' ? '已创建定时任务 Daily news' : '创建定时任务 · 调用已结束 Daily news',
+    })
     if (provider === 'Codex') {
-      await expect(page.getByText('已创建定时任务', { exact: true })).toBeVisible()
-      await expect(page.getByText('下次执行 2026-12-01 09:00 +08:00 (Tue)', { exact: true })).toBeVisible()
+      await expect(completed).toHaveAttribute('title', /下次执行 2026-12-01 09:00 \+08:00 \(Tue\)$/)
     } else {
-      await expect(page.getByRole('button', { name: '创建定时任务 · 调用已结束 Daily news' })).toBeVisible()
       await expect(page.getByText('已创建定时任务', { exact: true })).toHaveCount(0)
     }
-    await page.getByRole('button', { name: '查看定时任务' }).click()
+    await completed.click()
     await expect(page).toHaveURL(
       provider === 'Codex' ? /#chat\/schedules\/daily-news$/ : /#chat\/schedules$/,
     )

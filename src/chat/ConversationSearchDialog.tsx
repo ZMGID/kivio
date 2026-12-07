@@ -44,11 +44,12 @@ import { HighlightText } from './searchHighlight'
 import { dayBucket, dayBucketLabel, formatCompactAge, shortModelName } from './sessionLibrary/format'
 import type { ConversationSelectionScope } from './Sidebar'
 import { SwapTitle } from './SwapTitle'
-import type { ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
+import type { ChatProject, ChatSet, ConversationListItem, ConversationSearchHit, ConversationSearchScope } from './types'
 
 const modKeyLabel = isMac ? '⌘' : 'Ctrl'
 const EMPTY_QUERY_LIMIT = 24
 const SEARCH_RESULT_LIMIT = 30
+const NO_GENERATING_CONVERSATIONS: ReadonlySet<string> = new Set()
 
 const EXTERNAL_AGENT_LABELS: Record<string, string> = {
   claude: 'Claude Code',
@@ -222,7 +223,7 @@ export interface ConversationSearchDialogProps {
 export function ConversationSearchDialog({
   conversations,
   currentConversationId,
-  generatingConversationIds = new Set(),
+  generatingConversationIds = NO_GENERATING_CONVERSATIONS,
   waitingConversations,
   conversationRunMarks,
   scheduledTaskNamesByConversation,
@@ -247,6 +248,7 @@ export function ConversationSearchDialog({
   const [selectedKey, setSelectedKey] = useState<string>('')
   const [backendState, setBackendState] = useState<{
     query: string
+    scope?: ConversationSearchScope
     items: ConversationSearchHit[]
     searching: boolean
   }>({ query: '', items: [], searching: false })
@@ -312,36 +314,47 @@ export function ConversationSearchDialog({
     inputRef.current?.focus()
   }, [])
 
-  // Debounced full-text index search across all stored conversations (beyond the loaded sidebar slice).
+  const backendScope = useMemo((): ConversationSearchScope | undefined => {
+    if (scope === 'all') return undefined
+    if (scope === 'active') {
+      return { kind: 'ids', ids: [...new Set([...generatingConversationIds, ...(waitingConversations?.keys() ?? [])])] }
+    }
+    if (scope === 'pinned') return { kind: 'pinned' }
+    if (scope === 'bots') return { kind: 'bots', home_ids: [...botByHomeId.keys()] }
+    if (scope === 'projects') return { kind: 'projects', project_ids: projects.map(project => project.id) }
+    if (scope === 'sets') return { kind: 'sets', ids: sets.map(set => set.id) }
+    if (scope.startsWith('set:')) return { kind: 'sets', ids: [scope.slice('set:'.length)] }
+    const project = projects.find(project => project.id === scope.slice('project:'.length))
+    if (project) return { kind: 'project', id: project.id, name: project.name }
+    return { kind: 'ids', ids: [] }
+  }, [botByHomeId, generatingConversationIds, projects, scope, sets, waitingConversations])
+
   useEffect(() => {
     if (!normalizedQuery) {
       setBackendState({ query: '', items: [], searching: false })
       return
     }
     let cancelled = false
-    let started = false
     setBackendState((prev) => ({ ...prev, searching: true }))
     const timer = window.setTimeout(() => {
-      started = true
       void chatApi
-        .searchConversations(normalizedQuery, SEARCH_RESULT_LIMIT)
+        .searchConversations(normalizedQuery, SEARCH_RESULT_LIMIT, backendScope)
         .then((items) => {
           if (!cancelled) {
-            setBackendState({ query: normalizedQuery, items, searching: false })
+            setBackendState({ query: normalizedQuery, scope: backendScope, items, searching: false })
           }
         })
         .catch(() => {
           if (!cancelled) {
-            setBackendState({ query: normalizedQuery, items: [], searching: false })
+            setBackendState({ query: normalizedQuery, scope: backendScope, items: [], searching: false })
           }
         })
     }, 160)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
-      if (started) void chatApi.searchConversations('', 0).catch(() => {})
     }
-  }, [normalizedQuery])
+  }, [backendScope, normalizedQuery])
 
   const conversationMatchesScope = useCallback(
     (conv: ConversationListItem): boolean => {
@@ -463,7 +476,9 @@ export function ConversationSearchDialog({
     }
 
     const combined = new Map<string, ConversationSearchHit>()
-    const freshBackendItems = backendState.query === normalizedQuery ? backendState.items : []
+    const freshBackendItems = backendState.query === normalizedQuery && backendState.scope === backendScope
+      ? backendState.items
+      : []
 
     for (const hit of freshBackendItems) {
       const overlaid = localById.get(hit.id)
@@ -496,6 +511,8 @@ export function ConversationSearchDialog({
   }, [
     backendState.items,
     backendState.query,
+    backendState.scope,
+    backendScope,
     conversationMatchesLocalQuery,
     conversationMatchesScope,
     conversations,

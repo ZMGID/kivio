@@ -463,7 +463,11 @@ export const InputBar = memo(function InputBar({
   const [externalSlashCatalog, setExternalSlashCatalog] = useState<{
     scope: string; commands: SlashCommandDefinition[]; hint: string | null
   } | null>(null)
-  const [slashPanelLeft, setSlashPanelLeft] = useState(0)
+  const [suggestionPanel, setSuggestionPanel] = useState<{
+    left: number; direction: 'up' | 'down'; maxHeight: number
+  } | null>(null)
+  const suggestionListRef = useRef<HTMLDivElement>(null)
+  const keyboardSuggestionRef = useRef(false)
   const [optimizing, setOptimizing] = useState(false)
   const [optimizeMotion, setOptimizeMotion] = useState<'idle' | 'out' | 'in'>('idle')
   const [optimizeError, setOptimizeError] = useState('')
@@ -1145,19 +1149,13 @@ export const InputBar = memo(function InputBar({
     }
 
     if (suggestionsOpen) {
-      if (e.key === 'ArrowDown') {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault()
         if (suggestions.length > 0) {
-          setSuggestionIndex((index) => (index + 1) % suggestions.length)
-        }
-        return
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        if (suggestions.length > 0) {
-          setSuggestionIndex((index) => (
-            index - 1 + suggestions.length
-          ) % suggestions.length)
+          const step = e.key === 'ArrowDown' ? 1 : -1
+          const index = (suggestionIndex + step + suggestions.length) % suggestions.length
+          keyboardSuggestionRef.current = true
+          setSuggestionIndex(index)
         }
         return
       }
@@ -1549,34 +1547,59 @@ export const InputBar = memo(function InputBar({
   }, [suggestionsOpen])
 
   useLayoutEffect(() => {
-    if (!suggestionsOpen) return
+    const inner = innerRef.current
+    const editor = editorRef.current?.dom
+    if (!suggestionsOpen || !inner || !editor) return
 
-    const updateSlashPanelLeft = () => {
-      const inner = innerRef.current
-      const textarea = editorRef.current
-      if (!inner || !textarea) return
+    const boundary = inner.closest('.chat-empty-hero, .chat-main-pane')
+    const updateSuggestionPanel = () => {
+      const anchor = inner.getBoundingClientRect()
+      const bounds = boundary?.getBoundingClientRect()
+      // Leave a 4px gap by the composer and an 8px inset inside the visible pane.
+      const above = anchor.top - Math.max(0, bounds?.top ?? 0) - 12
+      const below = Math.min(window.innerHeight, bounds?.bottom ?? window.innerHeight) - anchor.bottom - 12
+      // Keep the welcome menu below the composer if there is room for a few rows.
+      const direction = layout === 'inline' && (below >= 112 || below >= above) ? 'down' : 'up'
+      const maxHeight = Math.max(0, Math.floor(direction === 'down' ? below : above))
+      const left = Math.max(0, Math.round(editor.getBoundingClientRect().left - anchor.left))
 
-      const innerRect = inner.getBoundingClientRect()
-      const textareaRect = textarea.dom.getBoundingClientRect()
-      setSlashPanelLeft(Math.max(0, Math.round(textareaRect.left - innerRect.left)))
+      setSuggestionPanel(previous => previous?.left === left && previous.direction === direction
+        && previous.maxHeight === maxHeight ? previous : { left, direction, maxHeight })
     }
 
-    updateSlashPanelLeft()
-    window.addEventListener('resize', updateSlashPanelLeft)
+    updateSuggestionPanel()
+    window.addEventListener('resize', updateSuggestionPanel)
+    boundary?.addEventListener('scroll', updateSuggestionPanel, { passive: true })
 
     const resizeObserver = typeof ResizeObserver === 'undefined'
       ? null
-      : new ResizeObserver(updateSlashPanelLeft)
+      : new ResizeObserver(updateSuggestionPanel)
     if (resizeObserver) {
-      if (innerRef.current) resizeObserver.observe(innerRef.current)
-      if (editorRef.current) resizeObserver.observe(editorRef.current.dom)
+      resizeObserver.observe(inner)
+      resizeObserver.observe(editor)
+      if (boundary) resizeObserver.observe(boundary)
+      const heroStack = inner.closest('.chat-empty-hero-stack')
+      if (heroStack) resizeObserver.observe(heroStack)
     }
 
     return () => {
-      window.removeEventListener('resize', updateSlashPanelLeft)
+      window.removeEventListener('resize', updateSuggestionPanel)
+      boundary?.removeEventListener('scroll', updateSuggestionPanel)
       resizeObserver?.disconnect()
     }
-  }, [suggestionsOpen])
+  }, [layout, suggestionsOpen])
+
+  useLayoutEffect(() => {
+    if (!suggestionsOpen || !keyboardSuggestionRef.current) return
+    const list = suggestionListRef.current
+    const option = list?.children[suggestionIndex]
+    if (!list || !option) return
+
+    const viewport = list.getBoundingClientRect()
+    const row = option.getBoundingClientRect()
+    // Scroll only the list so keyboard navigation keeps the welcome page in place.
+    list.scrollTop += Math.min(0, row.top - viewport.top) + Math.max(0, row.bottom - viewport.bottom)
+  }, [suggestionIndex, suggestionPanel, suggestions.length, suggestionsOpen])
 
   useEffect(() => {
     if (!disabled) return
@@ -1585,8 +1608,9 @@ export const InputBar = memo(function InputBar({
   }, [disabled])
 
   useEffect(() => {
+    keyboardSuggestionRef.current = false
     setSuggestionIndex(0)
-  }, [trigger, activeToken?.query])
+  }, [trigger, activeToken?.query, suggestionsOpen])
 
   useEffect(() => {
     if (suggestionIndex < suggestions.length) return
@@ -1652,10 +1676,13 @@ export const InputBar = memo(function InputBar({
       : 'chat-composer-footer shrink-0 px-6 pb-4 pt-2'
 
   const innerClass = layout === 'inline' ? 'w-full' : 'mx-auto w-full max-w-4xl'
-  const slashPanelPlacementClass = layout === 'inline'
-    ? 'top-full mt-1'
-    : 'bottom-full mb-1'
-  const slashPanelOrigin = layout === 'inline' ? 'top left' : 'bottom left'
+  const suggestionPanelDown = suggestionPanel ? suggestionPanel.direction === 'down' : layout === 'inline'
+  const suggestionPanelLeft = suggestionPanel?.left ?? 0
+  const hoverSuggestion = (index: number) => {
+    keyboardSuggestionRef.current = false
+    setSuggestionIndex(index)
+  }
+  const menuOrigin = layout === 'inline' ? 'top left' : 'bottom left'
   const menuPlacementClass = layout === 'inline'
     ? 'top-full mt-1.5'
     : 'bottom-full mb-1.5'
@@ -1675,7 +1702,7 @@ export const InputBar = memo(function InputBar({
             <div
               ref={toolPanelRef}
               className={`chat-motion-popover absolute inset-x-0 z-40 overflow-hidden kv-menu ${menuPlacementClass}`}
-              style={{ ['--chat-popover-origin' as string]: slashPanelOrigin }}
+              style={{ ['--chat-popover-origin' as string]: menuOrigin }}
               data-tauri-drag-region="false"
             >
               <div className="space-y-1.5 px-3 py-2">
@@ -1725,17 +1752,24 @@ export const InputBar = memo(function InputBar({
         )}
         {suggestionsOpen && (
           <div
-            className={`chat-motion-popover absolute z-40 overflow-hidden kv-menu font-sans ${slashPanelPlacementClass}`}
+            className={`chat-motion-popover absolute z-40 flex flex-col overflow-hidden kv-menu font-sans ${suggestionPanelDown ? 'top-full mt-1' : 'bottom-full mb-1'}`}
             style={{
-              ['--chat-popover-origin' as string]: slashPanelOrigin,
+              ['--chat-popover-origin' as string]: suggestionPanelDown ? 'top left' : 'bottom left',
               ['--chat-popover-start-y' as string]: '0px',
-              left: slashPanelLeft,
-              width: `calc(100% - ${slashPanelLeft}px)`,
+              left: suggestionPanelLeft,
+              maxHeight: suggestionPanel?.maxHeight,
+              width: trigger === '@'
+                ? `min(324px, calc(100% - ${suggestionPanelLeft}px))`
+                : `calc(100% - ${suggestionPanelLeft}px)`,
             }}
             data-chat-slash-panel="true"
             data-tauri-drag-region="false"
           >
-            <div role="listbox" className="chat-popover-scroll max-h-[min(184px,34vh)] overflow-x-hidden overflow-y-auto">
+            <div
+              ref={suggestionListRef}
+              role="listbox"
+              className={`chat-popover-scroll min-h-0 ${trigger === '@' ? 'max-h-[min(308px,46vh)] p-1' : 'max-h-[min(184px,34vh)]'} overflow-x-hidden overflow-y-auto overscroll-contain`}
+            >
               {suggestions.length > 0 && (
                 suggestions.map((item, index) => {
                   const selected = index === suggestionIndex
@@ -1745,7 +1779,7 @@ export const InputBar = memo(function InputBar({
                       type="button"
                       role="option"
                       aria-selected={selected}
-                      onMouseEnter={() => setSuggestionIndex(index)}
+                      onMouseMove={() => hoverSuggestion(index)}
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={() => completeSuggestion(item.insert)}
                       className={`flex h-[26px] w-full min-w-0 items-center gap-1.5 rounded-md px-2 text-left transition-colors ${

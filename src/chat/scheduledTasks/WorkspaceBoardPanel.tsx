@@ -9,7 +9,7 @@ import type {
   WorkspaceBoardSnapshot,
 } from '../../api/workspaceBoardContracts'
 import { ErrorNotice } from '../../components/AppNotice'
-import { notifyError } from '../../components/appNoticeStore'
+import { notifyError, publishNotice } from '../../components/appNoticeStore'
 import { Button } from '../../components/Button'
 import { useT } from '../../components/i18n'
 import { chatApi } from '../api'
@@ -367,6 +367,13 @@ export function WorkspaceBoardPanel({
       try {
         const result = await api.workspaceBoardCreateWorkspace(input)
         void loadSnapshot()
+        if (result.warnings?.length) {
+          publishNotice({
+            id: `workspace-created-${result.workspaceId}`,
+            tone: 'warning',
+            message: `${t.chatWorkspaceBoardCreatedWithWarnings}\n${result.path}\n${result.warnings.join('\n')}`,
+          })
+        }
         if (result.conversationId && input.openChat !== false) {
           onOpenConversation(result.conversationId)
         }
@@ -415,7 +422,7 @@ export function WorkspaceBoardPanel({
       workspaceId: JSON.stringify([project.id, project.root_path ?? project.rootPath ?? '']),
       path: project.root_path ?? project.rootPath ?? '',
     }
-  }, [loadSnapshot, onNewProjectChat, onOpenConversation, persistFallbackItems, snapshot?.projects])
+  }, [loadSnapshot, onNewProjectChat, onOpenConversation, persistFallbackItems, snapshot?.projects, t.chatWorkspaceBoardCreatedWithWarnings])
 
   const effectiveSnapshot = snapshot ?? {
     config: createDefaultBoardConfig(),

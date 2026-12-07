@@ -618,6 +618,7 @@ impl ConversationRepository {
         owner: &str,
         query: &str,
         limit: usize,
+        scope: super::storage::ConversationSearchScope,
     ) -> RepositoryResult<Vec<super::ConversationSearchHit>> {
         let generation = self
             .search_generations
@@ -645,7 +646,7 @@ impl ConversationRepository {
         let hits = Self::spawn_storage(
             move || {
                 let _slot = slot;
-                super::storage::search_conversations(&app_for_read, &query, limit, || {
+                super::storage::search_conversations(&app_for_read, &query, limit, &scope, || {
                     generation.load(Ordering::Relaxed) != current
                 })
             },

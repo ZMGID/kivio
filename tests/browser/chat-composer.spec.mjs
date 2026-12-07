@@ -270,6 +270,51 @@ test('keeps a long file search error readable in the mention menu', async ({ pag
   expect(scrollWidth).toBe(clientWidth)
 })
 
+test('keeps welcome mentions inside the window without shifting the composer', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 540 })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.goto('/#chat')
+  await page.evaluate(async () => {
+    const { dockApi } = await import('/src/chat/dock/api.ts')
+    dockApi.resolveCwd = async () => '/workspace'
+    dockApi.fsList = () => new Promise(resolve => {
+      window.finishMentionSearch = () => resolve({
+        entries: Array.from({ length: 20 }, (_, index) => ({ path: `report-${index}.md`, kind: 'file' })),
+      })
+    })
+  })
+
+  const hero = page.locator('.chat-empty-hero')
+  const composer = hero.locator('[data-chat-composer]')
+  const editor = composer.getByRole('textbox')
+  await editor.click()
+  const before = await composer.boundingBox()
+  await editor.press('@')
+  await page.waitForFunction(() => window.finishMentionSearch)
+  await page.evaluate(() => window.finishMentionSearch())
+
+  const list = hero.getByRole('listbox')
+  const last = list.getByRole('option', { name: 'report-19.md' })
+  await expect(last).toBeAttached()
+  const menu = hero.locator('[data-chat-slash-panel]')
+  const bounds = await menu.boundingBox()
+  expect.soft(bounds.y + bounds.height).toBeLessThanOrEqual(540)
+  expect.soft(await composer.boundingBox()).toEqual(before)
+
+  await page.setViewportSize({ width: 900, height: 400 })
+  await expect.poll(async () => {
+    const { y, height } = await menu.boundingBox()
+    return y >= 0 && y + height <= (await composer.boundingBox()).y
+  }).toBe(true)
+
+  await editor.press('ArrowUp')
+  await expect(last).toHaveAttribute('aria-selected', 'true')
+  await expect(last).toBeInViewport({ ratio: 1 })
+  await editor.press('Enter')
+  await expect(editor).toContainText('report-19.md')
+  await expect(list).toBeHidden()
+})
+
 test('pastes over the captured selection and keeps later typing after a pending image', async ({ page }) => {
   await page.addInitScript(() => {
     const pending = new Map()

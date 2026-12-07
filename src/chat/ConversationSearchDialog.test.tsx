@@ -200,7 +200,15 @@ describe('ConversationSearchDialog', () => {
       match_message_id: 'msg_42',
       match_snippet: '…定位到 Kivio 侧栏全量重绘瓶颈…',
     }
-    vi.mocked(chatApi.searchConversations).mockResolvedValue([backendHit])
+    const olderProjectHit = {
+      ...backendHit,
+      id: 'conv_older_project',
+      title: '旧项目对话',
+      project_id: projectKivio.id,
+    }
+    vi.mocked(chatApi.searchConversations).mockImplementation(async (_query, _limit, scope) =>
+      scope?.kind === 'projects' ? [olderProjectHit] : [backendHit],
+    )
 
     const onSelectConversation = vi.fn()
     const onOpenSessionLibrary = vi.fn()
@@ -228,6 +236,10 @@ describe('ConversationSearchDialog', () => {
 
     const hitRow = screen.getByText('历史性能优化').closest('[role="option"]') as HTMLElement
     expect(within(hitRow).getByText('思考')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('tab', { name: '项目' }))
+    expect(await screen.findByText('旧项目对话')).toBeInTheDocument()
+    expect(screen.queryByText('历史性能优化')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: '打开对话库' }))
     expect(onOpenSessionLibrary).toHaveBeenCalledTimes(1)

@@ -12,7 +12,7 @@ export type SettingsUpdatePort = Pick<
 >
 
 export type AppUpdateStatus = 'idle' | 'checking' | 'up-to-date' | 'available' | 'check-failed'
-export type AppUpdateDownloadState = 'idle' | 'downloading' | 'downloaded' | 'failed'
+export type AppUpdateDownloadState = 'idle' | 'downloading' | 'downloaded' | 'installing' | 'failed'
 
 export interface AppUpdateSnapshot {
   status: AppUpdateStatus
@@ -29,7 +29,11 @@ export interface AppUpdateSnapshot {
 }
 
 export function isUpdateCardVisible(snapshot: AppUpdateSnapshot): boolean {
-  if (snapshot.downloadState === 'downloading' || snapshot.downloadState === 'downloaded') {
+  if (
+    snapshot.downloadState === 'downloading'
+    || snapshot.downloadState === 'downloaded'
+    || snapshot.downloadState === 'installing'
+  ) {
     return !snapshot.cardCollapsed
   }
   if (snapshot.downloadState === 'failed') {
@@ -110,6 +114,7 @@ export function createAppUpdateStore(port: SettingsUpdatePort = api): AppUpdateS
     void port
       .onUpdateAvailable((available) => {
         if (!live || !wantEventSubscription) return
+        if (downloadFlight || state.downloadState === 'installing') return
         checkSequence += 1
         if (available.available && !available.checkFailed) {
           patch({
@@ -157,7 +162,7 @@ export function createAppUpdateStore(port: SettingsUpdatePort = api): AppUpdateS
 
   const runSilentCheck = () => {
     if (!live) return
-    if (state.status === 'checking' || state.downloadState === 'downloading') return
+    if (state.status === 'checking' || state.downloadState === 'downloading' || state.downloadState === 'installing') return
     const sequence = ++checkSequence
     void port
       .checkUpdate()
@@ -209,6 +214,7 @@ export function createAppUpdateStore(port: SettingsUpdatePort = api): AppUpdateS
   }
 
   const check = async () => {
+    if (downloadFlight || state.downloadState === 'installing') return
     ensureEventSubscription()
     const sequence = ++checkSequence
     patch({ status: 'checking' })
@@ -260,14 +266,33 @@ export function createAppUpdateStore(port: SettingsUpdatePort = api): AppUpdateS
     }
   }
 
+  const installPath = async (path: string) => {
+    if (!live || state.downloadState === 'installing') return
+    const sequence = downloadSequence
+    patch({ downloadedPath: path, downloadState: 'installing', downloadPercent: 100, downloadError: '' })
+    try {
+      await port.installUpdate(path)
+    } catch (error) {
+      console.error('Install update failed:', error)
+      if (live && sequence === downloadSequence) {
+        patch({
+          downloadError: error instanceof Error ? error.message : String(error),
+          downloadState: 'downloaded',
+          cardCollapsed: false,
+        })
+      }
+    }
+  }
+
   const downloadAndInstall = async () => {
     const version = state.info?.version
-    if (!version || downloadFlight) return
+    if (!version || downloadFlight || state.downloadState === 'installing') return
     downloadFlight = true
     const sequence = ++downloadSequence
     patch({
       downloadState: 'downloading',
       downloadPercent: 0,
+      downloadedPath: '',
       downloadError: '',
       cardDismissedForSession: false,
       cardCollapsed: false,
@@ -283,14 +308,9 @@ export function createAppUpdateStore(port: SettingsUpdatePort = api): AppUpdateS
       })
       const path = await port.downloadUpdate(version)
       if (!live || sequence !== downloadSequence) return
-      patch({
-        downloadedPath: path,
-        downloadState: 'downloaded',
-        downloadPercent: 100,
-      })
-      await port.installUpdate(path)
+      await installPath(path)
     } catch (error) {
-      console.error('Download or install update failed:', error)
+      console.error('Download update failed:', error)
       if (live && sequence === downloadSequence) {
         patch({
           downloadError: error instanceof Error ? error.message : String(error),
@@ -305,20 +325,12 @@ export function createAppUpdateStore(port: SettingsUpdatePort = api): AppUpdateS
   }
 
   const install = async () => {
-    if (!state.downloadedPath) return
-    try {
-      await port.installUpdate(state.downloadedPath)
-    } catch (error) {
-      console.error('Install update failed:', error)
-      patch({
-        downloadError: error instanceof Error ? error.message : String(error),
-        downloadState: 'failed',
-        cardCollapsed: false,
-      })
-    }
+    if (state.downloadState !== 'downloaded' || !state.downloadedPath) return
+    await installPath(state.downloadedPath)
   }
 
   const dismiss = () => {
+    if (state.downloadState === 'installing') return
     checkSequence += 1
     downloadSequence += 1
     if (upToDateTimer) clearTimeout(upToDateTimer)

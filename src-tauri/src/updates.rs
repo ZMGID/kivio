@@ -401,6 +401,9 @@ async fn install_windows_update(app: &AppHandle, path: String) -> Result<(), Str
 /// - Windows（.exe）：ShellExecute 跑 NSIS 静默更新，立即 exit 让 installer 能覆盖正在运行的 exe
 #[tauri::command]
 pub(crate) async fn install_update_and_quit(app: AppHandle, path: String) -> Result<(), String> {
+    // A successful launch keeps the slot while the event loop shuts the app down.
+    static INSTALL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _install_slot = INSTALL.try_acquire().map_err(|_| "更新安装正在进行")?;
     if crate::app_data::is_dev() {
         return Err("Kivio Dev 请通过源码构建更新，不安装正式版更新".to_string());
     }
@@ -485,6 +488,7 @@ pub(crate) async fn install_update_and_quit(app: AppHandle, path: String) -> Res
             .args(["-n", &target.to_string_lossy()])
             .spawn()
             .map_err(|e| format!("open 新版本失败: {e}"))?;
+        _install_slot.forget();
         app.exit(0);
         return Ok(());
     }
@@ -492,6 +496,7 @@ pub(crate) async fn install_update_and_quit(app: AppHandle, path: String) -> Res
     #[cfg(target_os = "windows")]
     {
         install_windows_update(&app, path).await?;
+        _install_slot.forget();
         app.exit(0);
         return Ok(());
     }

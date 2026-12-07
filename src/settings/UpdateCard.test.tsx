@@ -82,6 +82,7 @@ describe('UpdateCard & appUpdateStore', () => {
 
   it('transitions in-place to downloading progress, supports minimize/reveal, and installs when complete', async () => {
     const downloadDeferred = deferred<string>()
+    const installDeferred = deferred<void>()
     let emitProgress: (p: { percent: number; downloadedBytes: number; totalBytes: number }) => void = () => {}
 
     const port = makePort({
@@ -95,6 +96,7 @@ describe('UpdateCard & appUpdateStore', () => {
         return () => {}
       }),
       downloadUpdate: vi.fn(() => downloadDeferred.promise),
+      installUpdate: vi.fn(() => installDeferred.promise),
     })
     const store = createAppUpdateStore(port)
 
@@ -131,6 +133,20 @@ describe('UpdateCard & appUpdateStore', () => {
       await downloadDeferred.promise
     })
     expect(port.installUpdate).toHaveBeenCalledWith('/tmp/kivio-4.2.0.dmg')
+    expect(screen.getByRole('heading', { name: '正在安装更新' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '重启并更新' })).toBeNull()
+    await act(async () => {
+      await store.install()
+      await store.downloadAndInstall()
+    })
+    expect(port.installUpdate).toHaveBeenCalledOnce()
+
+    // The native process can fail to launch the installer after download.
+    await act(async () => {
+      installDeferred.reject(new Error('Installer could not start'))
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('Installer could not start')
+    expect(screen.getByRole('button', { name: '重启并更新' })).toBeEnabled()
 
     store.dispose()
   })

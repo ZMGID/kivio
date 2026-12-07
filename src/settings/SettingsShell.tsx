@@ -1412,8 +1412,9 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   onDismiss={updates.dismiss}
                   renderReleaseNotes={renderReleaseNotes}
                 />
-              </>
-            )}
+                </>
+              )
+            })()}
           </div>
 
           <ErrorNotice message={visibleSaveError} />

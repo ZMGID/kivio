@@ -27,6 +27,7 @@ import type {
   ConversationLibraryQuery,
   ConversationListItem,
   ConversationSearchHit,
+  ConversationSearchScope,
   DeferredToolResult,
   AgentPlanMode,
   GoalState,
@@ -1285,13 +1286,13 @@ export const chatApi = {
   },
 
   // 全量索引搜索对话（覆盖所有对话，不止侧栏默认加载的前 N 个）
-  async searchConversations(query: string, limit = 30): Promise<ConversationSearchHit[]> {
+  async searchConversations(query: string, limit = 30, scope?: ConversationSearchScope): Promise<ConversationSearchHit[]> {
     if (!isTauriRuntime()) return []
     const trimmed = query.trim()
     if (!trimmed) return []
     const result = await invoke<{ success: boolean; conversations: ConversationSearchHit[] }>(
       'chat_search_conversations',
-      { query: trimmed, limit }
+      { query: trimmed, limit, scope }
     )
     return result.success ? result.conversations : []
   },

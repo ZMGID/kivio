@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
 import type { WorkspaceBoardSnapshot } from '../../api/workspaceBoardContracts'
+import { dismissNotice, getNotices } from '../../components/appNoticeStore'
 import { chatApi } from '../api'
 import { dockApi } from '../dock/api'
 import { WorkspaceBoardPanel } from './WorkspaceBoardPanel'
@@ -15,6 +16,7 @@ import {
 afterEach(() => {
   vi.restoreAllMocks()
   window.localStorage.clear()
+  getNotices().forEach(notice => dismissNotice(notice.id))
 })
 
 function deferred<T>() {
@@ -205,6 +207,7 @@ describe('WorkspaceBoardPanel & WorkspaceBoard', () => {
       path: '/tmp/wt-new',
       branch: 'kivio/new01',
       conversationId: 'conv-created',
+      warnings: ['Could not save the workspace display name'],
     })
     vi.spyOn(dockApi, 'availableEditors').mockResolvedValue(['vscode', 'cursor'])
     vi.spyOn(dockApi, 'gitBranches').mockResolvedValue({
@@ -290,6 +293,10 @@ describe('WorkspaceBoardPanel & WorkspaceBoard', () => {
     })))
     expect(snapshotSpy).toHaveBeenCalledTimes(2)
     expect(openConv).toHaveBeenCalledWith('conv-created')
+    expect(getNotices()).toContainEqual(expect.objectContaining({
+      tone: 'warning',
+      message: expect.stringContaining('/tmp/wt-new'),
+    }))
   })
 
   it('opens catalog conversations immediately and adds Git results as each project finishes', async () => {

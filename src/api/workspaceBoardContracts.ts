@@ -138,4 +138,5 @@ export interface CreateBoardWorkspaceResult {
   path: string
   branch?: string | null
   conversationId?: string | null
+  warnings?: string[]
 }

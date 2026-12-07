@@ -734,6 +734,13 @@ export interface ConversationListItem {
 }
 
 /** 全局搜索命中：列表项 + 首个匹配位置（后端 flatten 序列化）。 */
+export type ConversationSearchScope =
+  | { kind: 'ids' | 'sets'; ids: string[] }
+  | { kind: 'pinned' }
+  | { kind: 'bots'; home_ids: string[] }
+  | { kind: 'projects'; project_ids: string[] }
+  | { kind: 'project'; id: string; name: string }
+
 export interface ConversationSearchHit extends ConversationListItem {
   match_field?: string
   matchField?: string

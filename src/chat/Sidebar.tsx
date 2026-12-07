@@ -259,6 +259,7 @@ function SidebarUserFooter({
     (updateSnapshot.status === 'available' && Boolean(updateSnapshot.info?.available) && !updateSnapshot.info?.checkFailed)
     || updateSnapshot.downloadState === 'downloading'
     || updateSnapshot.downloadState === 'downloaded'
+    || updateSnapshot.downloadState === 'installing'
 
   useEffect(() => {
     let cancelled = false

@@ -62,6 +62,7 @@ for line in sys.stdin:
             models=dict(currentModelId='fixture-model', availableModels=[dict(modelId='fixture-model', name='Fixture')]))
         if mode == 'opencode-slash':
             result['availableCommands'] = [dict(name='listed')]
+            result['modes'] = dict(currentModeId='build', availableModes=[dict(id='build'), dict(id='plan')])
         send(dict(id=rid, result=result))
     elif method == 'session/set_config_option':
         marker = root / 'config-failed'

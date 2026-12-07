@@ -256,9 +256,16 @@ pub(crate) async fn chat_search_conversations(
     window: tauri::WebviewWindow,
     query: String,
     limit: usize,
+    scope: Option<crate::chat::storage::ConversationSearchScope>,
 ) -> Result<serde_json::Value, String> {
     let conversations = crate::chat::repository::repository(&app)
-        .search(&app, window.label(), &query, limit)
+        .search(
+            &app,
+            window.label(),
+            &query,
+            limit,
+            scope.unwrap_or_default(),
+        )
         .await
         .map_err(crate::chat::repository::repository_error)?;
     Ok(serde_json::json!({

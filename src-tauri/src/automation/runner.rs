@@ -56,7 +56,7 @@ fn enqueue_mode(
     enqueue_graph(
         app,
         automation,
-        origin,
+        RunSource::SavedAutomation(origin),
         until_node_id,
         input,
         single_node_id,
@@ -81,7 +81,7 @@ pub(super) fn enqueue_workflow(
     enqueue_graph(
         app,
         automation,
-        RunOrigin::Agent,
+        RunSource::ConversationWorkflow,
         None,
         Some(input),
         None,
@@ -90,16 +90,26 @@ pub(super) fn enqueue_workflow(
     )
 }
 
+#[derive(Clone, Copy)]
+enum RunSource {
+    SavedAutomation(RunOrigin),
+    ConversationWorkflow,
+}
+
 fn enqueue_graph(
     app: AppHandle,
     automation: Automation,
-    origin: RunOrigin,
+    source: RunSource,
     until_node_id: Option<String>,
     input: Option<NodeOutput>,
     single_node_id: Option<String>,
     run_id: String,
     completed: Vec<AutomationRunNode>,
 ) -> Result<AutomationRunStarted, String> {
+    let origin = match source {
+        RunSource::SavedAutomation(origin) => origin,
+        RunSource::ConversationWorkflow => RunOrigin::Agent,
+    };
     let id = automation.id.clone();
     if single_node_id.is_none() {
         super::validate::ensure_runnable(&automation)?;
@@ -150,7 +160,7 @@ fn enqueue_graph(
         .catch_unwind()
         .await
         .unwrap_or_else(|_| GraphOutcome::Failed("automation execution panicked".into()));
-        finish_run(&app_run, &mut record, outcome);
+        finish_run(&app_run, &mut record, source, outcome);
     });
     Ok(AutomationRunStarted { run_id })
 }
@@ -469,7 +479,12 @@ pub(super) fn finish_run_record(record: &mut AutomationRun, status: &str, error:
     record.error = error;
 }
 
-fn finish_run(app: &AppHandle, record: &mut AutomationRun, outcome: GraphOutcome) {
+fn finish_run(
+    app: &AppHandle,
+    record: &mut AutomationRun,
+    source: RunSource,
+    outcome: GraphOutcome,
+) {
     let full_workflow = matches!(outcome, GraphOutcome::WorkflowCompleted);
     let (status, error) = match outcome {
         GraphOutcome::WorkflowCompleted | GraphOutcome::PreviewCompleted => ("success", None),
@@ -492,9 +507,14 @@ fn finish_run(app: &AppHandle, record: &mut AutomationRun, outcome: GraphOutcome
             );
         }
     }
-    if let Ok(saved) = storage::get(app, &record.automation_id) {
-        let _ = history::write_run(app, record);
-        if full_workflow {
+    let saved = match source {
+        RunSource::SavedAutomation(_) => storage::get(app, &record.automation_id).ok(),
+        RunSource::ConversationWorkflow => None,
+    };
+    if matches!(source, RunSource::ConversationWorkflow) || saved.is_some() {
+        if let Err(error) = history::write_run(app, record) {
+            eprintln!("[automation] Could not save run {}: {error}", record.id);
+        } else if let Some(saved) = saved.filter(|_| full_workflow) {
             crate::bots::items::on_automation_settled(
                 app,
                 &record.automation_id,

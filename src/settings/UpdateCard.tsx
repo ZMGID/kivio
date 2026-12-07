@@ -50,18 +50,21 @@ export function UpdateCard({
   const version = snapshot.info?.version ?? ''
   const isDownloading = snapshot.downloadState === 'downloading'
   const isDownloaded = snapshot.downloadState === 'downloaded'
-  const isFailed = snapshot.downloadState === 'failed'
+  const isInstalling = snapshot.downloadState === 'installing'
+  const isFailed = Boolean(snapshot.downloadError) || snapshot.downloadState === 'failed'
 
-  const title = isDownloading
-    ? (zh ? '下载更新' : 'Downloading Update')
-    : isDownloaded
-      ? (zh ? '准备安装更新' : 'Ready to Install')
+  const title = isInstalling
+    ? (zh ? '正在安装更新' : 'Installing Update')
+    : isDownloading
+      ? (zh ? '下载更新' : 'Downloading Update')
       : isFailed
         ? (zh ? '更新未完成' : 'Update Failed')
-        : (zh ? '可用更新' : 'Update Available')
+        : isDownloaded
+          ? (zh ? '准备安装更新' : 'Ready to Install')
+          : (zh ? '可用更新' : 'Update Available')
 
   const handleCloseOrMinimize = () => {
-    if (isDownloading || isDownloaded) {
+    if (isDownloading || isDownloaded || isInstalling) {
       store.collapseCard()
     } else {
       store.dismissCard()
@@ -92,7 +95,7 @@ export function UpdateCard({
     >
       <div className="kv-update-card-head">
         <h3 className="kv-update-card-title">{title}</h3>
-        {isDownloading || isDownloaded ? (
+        {isDownloading || isDownloaded || isInstalling ? (
           <IconButton
             variant="ghost"
             size="xs"
@@ -119,7 +122,7 @@ export function UpdateCard({
         <p className="kv-update-card-error" role="alert">
           {snapshot.downloadError || (zh ? '下载或安装更新包失败，请重试。' : 'Failed to download or install the update.')}
         </p>
-      ) : (
+      ) : isInstalling ? null : (
         <p className="kv-update-card-summary">
           {isDownloading
             ? (zh ? `Kivio v${version} 正在下载` : `Kivio v${version} is downloading`)
@@ -156,7 +159,7 @@ export function UpdateCard({
             {zh ? `下载中... ${snapshot.downloadPercent}%` : `Downloading... ${snapshot.downloadPercent}%`}
           </p>
         </div>
-      ) : isDownloaded ? (
+      ) : isInstalling ? null : isDownloaded ? (
         <div className="kv-update-card-cta">
           <Button
             variant="primary"

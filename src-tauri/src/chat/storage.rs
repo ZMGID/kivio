@@ -23,6 +23,7 @@ use search::{
 };
 pub use search::{
     query_conversations, search_conversations, ConversationLibraryPage, ConversationLibraryQuery,
+    ConversationSearchScope,
 };
 
 mod assistants;

@@ -1,6 +1,6 @@
 use std::{cmp::Ordering, collections::HashSet, fs};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
 use crate::chat::{Conversation, ConversationListItem, ConversationSearchHit};
@@ -198,13 +198,67 @@ pub(super) fn compare_library_items(
     }
 }
 
-/// 全量索引搜索：在所有对话（不止侧栏默认加载的前 N 个）的标题/预览/文件夹里做大小写
+#[derive(Debug, Default, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConversationSearchScope {
+    #[default]
+    All,
+    Ids {
+        ids: HashSet<String>,
+    },
+    Pinned,
+    Bots {
+        home_ids: HashSet<String>,
+    },
+    Projects {
+        project_ids: HashSet<String>,
+    },
+    Project {
+        id: String,
+        name: String,
+    },
+    Sets {
+        ids: HashSet<String>,
+    },
+}
+
+impl ConversationSearchScope {
+    fn includes(&self, item: &ConversationListItem) -> bool {
+        match self {
+            Self::All => true,
+            Self::Ids { ids } => ids.contains(&item.id),
+            Self::Pinned => item.pinned,
+            Self::Bots { home_ids } => item.bot_id.is_some() || home_ids.contains(&item.id),
+            Self::Projects { project_ids } => {
+                item.bot_id.is_none()
+                    && (item
+                        .project_id
+                        .as_ref()
+                        .is_some_and(|id| project_ids.contains(id))
+                        || item.folder.as_ref().is_some_and(|name| !name.is_empty()))
+            }
+            Self::Project { id, name } => {
+                item.bot_id.is_none()
+                    && match item.project_id.as_deref() {
+                        Some(project) => project == id,
+                        None => item.folder.as_deref() == Some(name.as_str()),
+                    }
+            }
+            Self::Sets { ids } => {
+                item.bot_id.is_none() && item.set_id.as_ref().is_some_and(|id| ids.contains(id))
+            }
+        }
+    }
+}
+
+/// 全量索引搜索：在所选范围内的对话标题/预览/文件夹里做大小写
 /// 不敏感子串匹配，按更新时间倒序返回前 limit 个。元数据未命中的条目才读正文；
 /// 损坏或不可读的单个会话按未命中处理，不阻断其他搜索结果。
 pub fn search_conversations(
     app: &AppHandle,
     query: &str,
     limit: usize,
+    scope: &ConversationSearchScope,
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<ConversationSearchHit>, String> {
     // Keep empty/disabled searches side-effect free: the legacy entry point returned before
@@ -218,6 +272,7 @@ pub fn search_conversations(
         index.conversations,
         query,
         limit,
+        scope,
         |item, needle| match_conversation_for_search(app, item, needle),
         cancelled,
     ))
@@ -227,6 +282,7 @@ fn search_ranked_items<F>(
     items: Vec<ConversationListItem>,
     query: &str,
     limit: usize,
+    scope: &ConversationSearchScope,
     mut matcher: F,
     cancelled: impl Fn() -> bool,
 ) -> Vec<ConversationSearchHit>
@@ -239,6 +295,10 @@ where
     }
 
     let mut hits = Vec::new();
+    let items = items
+        .into_iter()
+        .filter(|item| scope.includes(item))
+        .collect();
     for item in rank_conversations_for_search(items) {
         if cancelled() {
             return Vec::new();
@@ -272,7 +332,10 @@ fn match_conversation_for_search(
 }
 
 fn split_search_tokens(needle: &str) -> Vec<&str> {
-    needle.split_whitespace().filter(|tok| !tok.is_empty()).collect()
+    needle
+        .split_whitespace()
+        .filter(|tok| !tok.is_empty())
+        .collect()
 }
 
 fn text_matches_tokens(lower_text: &str, needle: &str, tokens: &[&str]) -> bool {
@@ -390,11 +453,12 @@ where
     }
 
     if tokens.len() > 1 && item_meta_matches(&item, needle, &tokens) {
-        let snippet = if !preview_lower.is_empty() && tokens.iter().any(|t| preview_lower.contains(t)) {
-            Some(make_search_snippet(&item.preview, needle))
-        } else {
-            item.folder.clone().or_else(|| item.assistant_name.clone())
-        };
+        let snippet =
+            if !preview_lower.is_empty() && tokens.iter().any(|t| preview_lower.contains(t)) {
+                Some(make_search_snippet(&item.preview, needle))
+            } else {
+                item.folder.clone().or_else(|| item.assistant_name.clone())
+            };
         return Some(ConversationSearchHit {
             match_field: "preview".into(),
             match_role: None,
@@ -486,7 +550,8 @@ fn conversation_matches_with_meta(
         .collect();
     let raw_hint = missing_tokens.first().copied().unwrap_or(needle);
     load_conversation_for_search(app, &item.id, raw_hint).is_some_and(|conv| {
-        messages_match(&conv, needle) || cross_message_token_match(&conv, &missing_tokens, needle).is_some()
+        messages_match(&conv, needle)
+            || cross_message_token_match(&conv, &missing_tokens, needle).is_some()
     })
 }
 
@@ -726,6 +791,7 @@ mod tests {
             ],
             "needle",
             10,
+            &ConversationSearchScope::All,
             |_, _| {
                 reads.set(reads.get() + 1);
                 None
@@ -748,27 +814,44 @@ mod tests {
             .unwrap();
         }
 
-        let hits = search_ranked_items(
-            vec![
-                search_item("conv_old", 1, false),
-                search_item("conv_new", 9, false),
-                search_item("conv_middle", 5, false),
-            ],
-            "needle",
-            2,
-            |item, needle| {
-                match_conversation_with_loader(item, needle, |id, needle| {
-                    load_conversation_file_for_search(&dir.join(format!("{id}.json")), needle)
-                })
-            },
-            || false,
-        );
+        let mut old = search_item("conv_old", 1, false);
+        old.folder = Some("Legacy".into());
+        let mut new = search_item("conv_new", 9, false);
+        new.project_id = Some("other".into());
+        let mut middle = search_item("conv_middle", 5, false);
+        middle.project_id = Some("project".into());
+        let items = vec![old, new, middle];
+        let search = |scope| {
+            search_ranked_items(
+                items.clone(),
+                "needle",
+                2,
+                scope,
+                |item, needle| {
+                    match_conversation_with_loader(item, needle, |id, needle| {
+                        load_conversation_file_for_search(&dir.join(format!("{id}.json")), needle)
+                    })
+                },
+                || false,
+            )
+        };
 
         assert_eq!(
-            hits.iter()
+            search(&ConversationSearchScope::All)
+                .iter()
                 .map(|hit| hit.item.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["conv_new", "conv_middle"]
+        );
+        assert_eq!(
+            search(&ConversationSearchScope::Project {
+                id: "project".into(),
+                name: "Legacy".into()
+            })
+            .iter()
+            .map(|hit| hit.item.id.as_str())
+            .collect::<Vec<_>>(),
+            vec!["conv_middle", "conv_old"]
         );
         fs::remove_dir_all(dir).ok();
     }
@@ -791,6 +874,7 @@ mod tests {
             ],
             "needle",
             10,
+            &ConversationSearchScope::All,
             |item, needle| {
                 match_conversation_with_loader(item, needle, |id, needle| {
                     load_conversation_file_for_search(&dir.join(format!("{id}.json")), needle)
@@ -870,7 +954,11 @@ mod tests {
         .unwrap();
         assert_eq!(cross_hit.match_field, "content");
         assert_eq!(cross_hit.match_role.as_deref(), Some("user"));
-        assert!(cross_hit.match_snippet.as_deref().unwrap_or("").contains("知识库"));
+        assert!(cross_hit
+            .match_snippet
+            .as_deref()
+            .unwrap_or("")
+            .contains("知识库"));
     }
 
     #[test]

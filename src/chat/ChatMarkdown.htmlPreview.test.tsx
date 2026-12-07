@@ -4,7 +4,7 @@ import { ChatMarkdown } from './ChatMarkdown'
 import { MarkdownStreamingContext } from './markdownStreaming'
 import { api } from '../api/tauri'
 
-vi.mock('../api/tauri', () => ({ api: {
+vi.mock('../api/tauri', () => ({ isTauriRuntime: () => false, api: {
   createHtmlPreview: vi.fn(async () => ({ id: 'preview-id', url: 'kivio-preview://localhost/preview-id' })),
   releaseHtmlPreview: vi.fn(async () => {}),
   openHtmlPreview: vi.fn(async () => {}),

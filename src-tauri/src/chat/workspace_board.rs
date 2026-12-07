@@ -341,7 +341,8 @@ struct PersistedWorkspaceBoardFile {
 impl PersistedWorkspaceBoardFile {
     fn normalize(&mut self) {
         self.version = 1;
-        self.config.statuses = normalize_workspace_statuses(std::mem::take(&mut self.config.statuses));
+        self.config.statuses =
+            normalize_workspace_statuses(std::mem::take(&mut self.config.statuses));
         self.config.column_width = clamp_column_width(self.config.column_width);
     }
 }
@@ -356,9 +357,10 @@ fn read_board_file(path: &Path) -> Result<PersistedWorkspaceBoardFile, String> {
         fresh.normalize();
         return Ok(fresh);
     }
-    let content = fs::read_to_string(path).map_err(|e| format!("read workspace_board.json: {e}"))?;
-    let mut parsed: PersistedWorkspaceBoardFile = serde_json::from_str(&content)
-        .map_err(|e| format!("parse workspace_board.json: {e}"))?;
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("read workspace_board.json: {e}"))?;
+    let mut parsed: PersistedWorkspaceBoardFile =
+        serde_json::from_str(&content).map_err(|e| format!("parse workspace_board.json: {e}"))?;
     parsed.normalize();
     Ok(parsed)
 }
@@ -494,10 +496,7 @@ fn normalize_workspace_path(raw: &str) -> String {
     text.into_owned()
 }
 
-fn apply_config_patch(
-    file: &mut PersistedWorkspaceBoardFile,
-    patch: WorkspaceBoardConfigPatch,
-) {
+fn apply_config_patch(file: &mut PersistedWorkspaceBoardFile, patch: WorkspaceBoardConfigPatch) {
     if let Some(raw_statuses) = patch.statuses {
         let old_statuses = file.config.statuses.clone();
         let next_statuses = normalize_workspace_statuses(raw_statuses);
@@ -934,6 +933,8 @@ pub struct CreateBoardWorkspaceResult {
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[tauri::command]
@@ -1092,6 +1093,8 @@ pub async fn workspace_board_create_workspace(
     };
 
     let workspace_id = compose_workspace_id(&project.id, &target_path);
+    let created_worktree = input.mode == "new_worktree";
+    let mut warnings = Vec::new();
 
     if input.status.is_some()
         || input.display_name.is_some()
@@ -1103,7 +1106,7 @@ pub async fn workspace_board_create_workspace(
         let status = input.status.clone();
         let display_name = input.display_name.clone();
         let comment = input.comment.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        let saved = tauri::async_runtime::spawn_blocking(move || {
             let _guard = board_mutation_lock();
             let path = board_file_path(&app_for_save)?;
             let mut file = read_board_file(&path)?;
@@ -1124,7 +1127,13 @@ pub async fn workspace_board_create_workspace(
             write_board_file(&path, &file)
         })
         .await
-        .map_err(|e| format!("save created workspace meta join: {e}"))??;
+        .unwrap_or_else(|error| Err(format!("Could not save the workspace board: {error}")));
+        if let Err(error) = saved {
+            if !created_worktree {
+                return Err(error);
+            }
+            warnings.push(error);
+        }
     }
 
     let conversation_id = if input.open_chat {
@@ -1150,8 +1159,15 @@ pub async fn workspace_board_create_workspace(
             reuse_blank,
             launch,
         )
-        .await?;
-        Some(created.id)
+        .await;
+        match created {
+            Ok(conversation) => Some(conversation.id),
+            Err(error) if created_worktree => {
+                warnings.push(error);
+                None
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
@@ -1162,6 +1178,7 @@ pub async fn workspace_board_create_workspace(
         path: target_path,
         branch: target_branch,
         conversation_id,
+        warnings,
     })
 }
 
@@ -1329,7 +1346,9 @@ mod tests {
             },
         );
         assert_eq!(
-            file.items.get("ws-review").and_then(|m| m.status.as_deref()),
+            file.items
+                .get("ws-review")
+                .and_then(|m| m.status.as_deref()),
             Some("in-progress")
         );
         assert_eq!(
